@@ -13,8 +13,10 @@
 #include <map>
 #include <memory_resource>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "src/ui/scenic/lib/display/fidl_id_types.h"
 #include "src/ui/scenic/lib/flatland/engine/display_compositor.h"
@@ -112,6 +114,11 @@ class Engine {
                             const FlatlandDisplay* display,
                             scheduling::FramePresentedCallback callback);
 
+  // Multi-display overload rendering all non-dark attached `displays` in a single frame.
+  void RenderScheduledFrame(uint64_t frame_number, zx::time presentation_time,
+                            std::span<const FlatlandDisplay* const> displays,
+                            scheduling::FramePresentedCallback callback);
+
   // Dispatches updated layout information (coordinate transforms, view dimensions,
   // device pixel ratio, etc.) to layout observers and link watchers based on the
   // current frame's scene state.
@@ -127,6 +134,13 @@ class Engine {
   // against the root of `scene_state_`'s global topology when non-empty.
   view_tree::GeneratedSubtreeSnapshot GenerateViewTreeSnapshot(
       const TransformHandle& root_transform);
+
+  // Multi-display overload: returns a single SubtreeSnapshot covering all `displays`. When only
+  // one display has content, returns its SubtreeSnapshot directly; when multiple displays have
+  // disjoint roots, attaches them under a synthetic forest root ViewNode so ViewTreeSnapshotter
+  // preserves a single connected tree.
+  view_tree::GeneratedSubtreeSnapshot GenerateViewTreeSnapshot(
+      std::span<const std::shared_ptr<FlatlandDisplay>> displays);
 
   // Checks whether any unculled, non-released layer exists on the display without realizing GPU
   // imports or invoking `DisplayCompositor::PrepareLayersForGpuComposition()`. Main thread only;
@@ -150,6 +164,7 @@ class Engine {
 
   static constexpr uint32_t kNumDisplayFramebuffers = 2;
   void AddDisplay(display::Display& display, uint32_t num_vmos = kNumDisplayFramebuffers);
+  void RemoveDisplay(display::DisplayId display_id);
 
   const SceneState& scene_state_for_test() const { return scene_state_; }
 
@@ -177,10 +192,39 @@ class Engine {
   // a container using this pool, so the pool outlives those containers.
   std::pmr::unsynchronized_pool_resource link_map_pool_;
 
-  // Persistent global transform state, maintained across frames by `PrepareSceneState()`.
-  SceneState scene_state_{&link_map_pool_};
+  // Per-display cached scene state for multi-display rendering.
+  struct PerDisplayRenderState {
+    explicit PerDisplayRenderState(std::pmr::memory_resource* resource) : scene_state(resource) {}
+    SceneState scene_state;
+    TransformHandle last_root_transform;
+  };
 
-  bool first_frame_with_image_is_rendered_ = false;
+  PerDisplayRenderState& GetOrCreateDisplayState(display::DisplayId display_id);
+  const std::shared_ptr<const types::ViewRef>& EnsureMultiDisplayForestRootViewRef();
+
+  // Persistent global transform state used on every one-display frame (and single-display tests).
+  // TODO(https://fxbug.dev/597931136): Deduplicate single-display and multi-display state/paths.
+  SceneState scene_state_{&link_map_pool_};
+  std::optional<display::DisplayId> single_display_id_;
+  TransformHandle single_display_root_transform_;
+
+  // Per-display persistent scene state used in multi-display frames.
+  std::map<display::DisplayId, std::unique_ptr<PerDisplayRenderState>> per_display_states_;
+
+  // Lazy synthetic ViewRef used as the forest root when merging >=2 disjoint display subtrees.
+  // TODO(https://fxbug.dev/597933261): Evaluate true per-display ViewTree forest vs synthetic root.
+  zx::eventpair multi_display_forest_root_control_;
+  std::shared_ptr<const types::ViewRef> multi_display_forest_root_view_ref_;
+  std::optional<uint64_t> multi_display_view_tree_generation_;
+
+  // Displays that have rendered at least one non-empty frame (shared across 1-display and
+  // multi-display paths).
+  std::unordered_set<display::DisplayId> first_frame_rendered_displays_;
+
+  // Displays that have previously rendered layers to `DisplayCompositor` and have not yet been
+  // cleared to an empty scene or removed. Used to submit an empty `RenderData` when a display's
+  // `FlatlandDisplay` closes while another display continues rendering.
+  std::unordered_set<display::DisplayId> rendered_active_displays_;
 
   // The `scene_state_` link topology generation that the last generated view tree reflects.
   // Empty until the first view tree, which is always generated: a subtree generator may not
@@ -189,6 +233,8 @@ class Engine {
 
   // Used to skip rendering until the display is added.
   std::map<display::DisplayId, bool> seen_display_ids_;
+  std::map<display::DisplayId, uint64_t> display_add_generations_;
+  uint64_t next_display_add_generation_ = 1;
 
   inspect::Node inspect_node_;
   inspect::LazyNode inspect_scene_dump_;

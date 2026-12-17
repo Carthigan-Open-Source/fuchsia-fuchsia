@@ -27,6 +27,14 @@ class FixedRateSchedulingPolicy final : public FrameSchedulingPolicy {
                             std::unique_ptr<FramePredictor> frame_predictor);
   ~FixedRateSchedulingPolicy() override = default;
 
+  void SetVsyncTiming(std::shared_ptr<const VsyncTiming> vsync_timing) override {
+    vsync_timing_ = std::move(vsync_timing);
+  }
+
+  std::unique_ptr<FramePredictor> TakeFramePredictor() override {
+    return std::move(frame_predictor_);
+  }
+
   std::vector<FuturePresentationInfo> GetFuturePresentationInfos(
       zx::time now, zx::duration requested_prediction_span) const override;
 
@@ -46,8 +54,8 @@ class FixedRateSchedulingPolicy final : public FrameSchedulingPolicy {
       zx::time now, zx::time requested_presentation_time) const override;
 
  private:
-  const std::shared_ptr<const VsyncTiming> vsync_timing_;
-  const std::unique_ptr<FramePredictor> frame_predictor_;
+  std::shared_ptr<const VsyncTiming> vsync_timing_;
+  std::unique_ptr<FramePredictor> frame_predictor_;
 };
 
 }  // namespace scheduling

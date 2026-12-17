@@ -538,6 +538,13 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
           input_manager_.AsyncCall(&input::InputManager::RegisterMouseSourceV2,
                                    std::move(mouse_source_v2), view_ref_koid);
         });
+    flatland_manager_->SetDisplayLookup(
+        [this](display::DisplayId display_id) {
+          return display_manager_ ? display_manager_->GetDisplay(display_id) : nullptr;
+        },
+        [this]() {
+          return display_manager_ ? display_manager_->default_display_shared() : nullptr;
+        });
 
     // TODO(https://fxbug.dev/42146099): these should be moved into `FlatlandManager`.
     {
@@ -550,8 +557,10 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
     }
     {
       FX_CHECK(app_context_->outgoing()->AddProtocol<fuchsia_ui_composition::FlatlandDisplay>(
-                   fit::bind_member(flatland_manager_.get(),
-                                    &flatland::FlatlandManager::CreateFlatlandDisplay)) == ZX_OK);
+                   [flatland_manager = flatland_manager_.get()](
+                       fidl::ServerEnd<fuchsia_ui_composition::FlatlandDisplay> request) {
+                     flatland_manager->CreateFlatlandDisplay(std::move(request));
+                   }) == ZX_OK);
     }
     {
       flatland_factory_ = std::make_unique<flatland::FlatlandFactoryImpl>(flatland_manager_);
@@ -604,12 +613,60 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
           return display ? std::optional<flatland::TransformHandle>(display->root_transform())
                          : std::nullopt;
         });
+    multi_display_coordinator_.emplace(MultiDisplayCoordinator::Callbacks{
+        .get_displays = [this]() -> const auto& { return display_manager_->displays(); },
+        .is_multi_display_enabled = [this]() {
+          return display_manager_ && display_manager_->multi_display_enabled();
+        },
+        .is_display_dark = [this](display::DisplayId display_id) {
+          return flatland_compositor_ && flatland_compositor_->IsDisplayDark(display_id);
+        },
+        .set_compositor_power_mode = [this](display::DisplayId display_id,
+                                            fuchsia_hardware_display_types::PowerMode mode) {
+          FX_DCHECK(flatland_compositor_);
+          return flatland_compositor_->SetDisplayPowerMode(display_id, mode);
+        },
+        .set_vsync_timing = [this](std::shared_ptr<const scheduling::VsyncTiming> timing,
+                                   scheduling::SchedulingMode mode) {
+          frame_scheduler_.SetVsyncTiming(std::move(timing), mode);
+        },
+        .has_renderables = [this](display::DisplayId display_id) {
+          auto target_display = flatland_manager_->GetFlatlandDisplayForRendering(display_id);
+          return target_display && flatland_engine_->HasRenderables(*target_display);
+        },
+        .force_render_frame = [this]() { frame_scheduler_.ForceRenderFrame(); },
+        .notify_expected_present = [this](display::DisplayId display_id,
+                                          zx::time expected_present_time,
+                                          zx::duration frame_interval) {
+          if (!display_manager_) {
+            return;
+          }
+          if (const auto& coordinator_proxy = display_manager_->coordinator_proxy()) {
+            coordinator_proxy->NotifyExpectedPresent(display_id, expected_present_time,
+                                                     frame_interval);
+          }
+        },
+    });
     display_manager_->SetDisplayAddedCallback(
-        [weak_engine = std::weak_ptr{flatland_engine_}](display::Display& display) {
+        [this, weak_engine = std::weak_ptr{flatland_engine_}](display::Display& display) {
           if (auto engine = weak_engine.lock()) {
             engine->AddDisplay(display);
           }
+          if (multi_display_coordinator_) {
+            multi_display_coordinator_->OnDisplayAdded();
+          }
         });
+    display_manager_->SetDisplayRemovedCallback([this](display::DisplayId display_id) {
+      if (flatland_manager_) {
+        flatland_manager_->OnDisplayRemoved(display_id);
+      }
+      if (flatland_engine_) {
+        flatland_engine_->RemoveDisplay(display_id);
+      }
+      if (multi_display_coordinator_) {
+        multi_display_coordinator_->OnDisplayRemoved();
+      }
+    });
   }
 
   // Make `ScreenCaptureManager`.
@@ -694,31 +751,13 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
     display_power_manager_.emplace(
         inspect_node_,
         /*set_display_power_mode=*/[this](fuchsia_hardware_display_types::PowerMode mode) {
-          // `fuchsia.ui.display.singleton.DisplayPower` controls the default display, the
-          // only one Scenic renders to.
+          // `fuchsia.ui.display.singleton.DisplayPower` controls the default display.
           const display::Display* display = display_manager_->default_display();
           if (!display) {
             FX_LOGS(WARNING) << "SetDisplayPowerMode: no default display";
             return ZX_ERR_NOT_FOUND;
           }
-          const display::DisplayId display_id = display->display_id();
-          FX_DCHECK(flatland_compositor_);
-          const bool was_dark = flatland_compositor_->IsDisplayDark(display_id);
-          const zx_status_t status = flatland_compositor_->SetDisplayPowerMode(display_id, mode);
-          // Frames scheduled while dark were skipped, not rendered, so the display is
-          // showing the black config committed at power-off. Render the current scene
-          // now rather than leaving it black until some client presents. Skip this when
-          // the scene has no renderables: the forced frame would only re-commit black,
-          // and `DefaultFrameScheduler` allows one frame in flight, so an empty frame
-          // waiting on the first post-wake vsync would delay the waking client's first
-          // real frame by a vsync period.
-          if (status == ZX_OK && was_dark && !flatland_compositor_->IsDisplayDark(display_id)) {
-            if (auto primary_display = flatland_manager_->GetPrimaryFlatlandDisplayForRendering();
-                primary_display && flatland_engine_->HasRenderables(*primary_display)) {
-              frame_scheduler_.ForceRenderFrame();
-            }
-          }
-          return status;
+          return SetDisplayPowerMode(display->display_id(), mode);
         });
     FX_CHECK(app_context_->outgoing()->AddProtocol<fuchsia_ui_display_singleton::DisplayPower>(
                  display_power_manager_->GetHandler()) == ZX_OK);
@@ -816,10 +855,11 @@ void App::InitializeHeartbeat(display::Display& display) {
     // We create one per compositor.
     std::vector<view_tree::SubtreeSnapshotGenerator> subtrees_generator_callbacks;
     subtrees_generator_callbacks.emplace_back([this] {
-      if (auto display = flatland_manager_->GetPrimaryFlatlandDisplayForRendering()) {
-        return flatland_engine_->GenerateViewTreeSnapshot(display->root_transform());
+      auto displays = flatland_manager_->GetFlatlandDisplaysForRendering();
+      if (displays.empty()) {
+        return view_tree::GeneratedSubtreeSnapshot(std::make_unique<view_tree::SubtreeSnapshot>());
       }
-      return view_tree::GeneratedSubtreeSnapshot(std::make_unique<view_tree::SubtreeSnapshot>());
+      return flatland_engine_->GenerateViewTreeSnapshot(displays);
     });
 
     // All subscriber callbacks get called with the new snapshot every time one is generated (once
@@ -887,32 +927,36 @@ void App::InitializeHeartbeat(display::Display& display) {
       /*render_scheduled_frame*/
       [this](auto frame_number, auto presentation_time, auto frame_presented_callback) {
         TRACE_DURATION("gfx", "App render_scheduled_frame");
-        flatland_engine_->RenderScheduledFrame(
-            frame_number, presentation_time,
-            flatland_manager_->GetPrimaryFlatlandDisplayForRendering().get(),
-            std::move(frame_presented_callback));
+        auto displays = flatland_manager_->GetFlatlandDisplaysForRendering();
+        std::vector<const flatland::FlatlandDisplay*> raw_displays;
+        raw_displays.reserve(displays.size());
+        for (const auto& d : displays) {
+          raw_displays.push_back(d.get());
+        }
+        flatland_engine_->RenderScheduledFrame(frame_number, presentation_time, raw_displays,
+                                               std::move(frame_presented_callback));
       },
       display.vrr_config().has_value() ? scheduling::SchedulingMode::kVrr
                                        : scheduling::SchedulingMode::kFixedRate,
       /*notify_expected_present*/
       [this](zx::time expected_present_time, zx::duration frame_interval) {
         TRACE_DURATION("gfx", "App notify_expected_present");
-        if (!display_manager_) {
+        if (!display_manager_ || !multi_display_coordinator_) {
           return;
         }
-        const display::Display* default_display = display_manager_->default_display();
-        const auto& coordinator_proxy = display_manager_->coordinator_proxy();
-        if (!default_display || !coordinator_proxy ||
-            (flatland_compositor_ &&
-             flatland_compositor_->IsDisplayDark(default_display->display_id()))) {
-          return;
-        }
-        coordinator_proxy->NotifyExpectedPresent(default_display->display_id(),
-                                                 expected_present_time, frame_interval);
+        multi_display_coordinator_->NotifyExpectedPresent(expected_present_time, frame_interval);
       });
-
   display.SetHardwareVsyncEdgeCallback(
       [this](zx::time_monotonic timestamp) { frame_scheduler_.OnHardwareVsyncEdge(timestamp); });
+  if (multi_display_coordinator_) {
+    multi_display_coordinator_->MarkFrameSchedulerInitialized();
+  }
+}
+
+zx_status_t App::SetDisplayPowerMode(display::DisplayId display_id,
+                                     fuchsia_hardware_display_types::PowerMode mode) {
+  FX_DCHECK(multi_display_coordinator_);
+  return multi_display_coordinator_->SetDisplayPowerMode(display_id, mode);
 }
 
 void PrefetchBinary(zx_handle_t pkg_dir, const char* binary_path) {

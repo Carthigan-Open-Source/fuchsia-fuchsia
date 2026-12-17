@@ -56,6 +56,9 @@ class StubSchedulingPolicy final : public FrameSchedulingPolicy {
   StubSchedulingPolicy(ScheduledFrameTimes asap_times, ScheduledFrameTimes predicted_times)
       : asap_times_(asap_times), predicted_times_(predicted_times) {}
 
+  void SetVsyncTiming(std::shared_ptr<const VsyncTiming> vsync_timing) override {}
+  std::unique_ptr<FramePredictor> TakeFramePredictor() override { return nullptr; }
+
   std::vector<FuturePresentationInfo> GetFuturePresentationInfos(
       zx::time now, zx::duration requested_prediction_span) const override {
     return {};

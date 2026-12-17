@@ -8,12 +8,14 @@
 #include <lib/zx/time.h>
 
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <tuple>
 #include <vector>
 
 #include "src/ui/scenic/lib/scheduling/frame_predictor.h"
 #include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
+#include "src/ui/scenic/lib/scheduling/vsync_timing.h"
 
 namespace scheduling {
 
@@ -158,6 +160,16 @@ struct WakeupCandidates {
 class FrameSchedulingPolicy {
  public:
   virtual ~FrameSchedulingPolicy() = default;
+
+  // Updates the VSync timing source used by this scheduling policy (e.g., when switching the
+  // active display on a multi-display device).
+  // Precondition: `vsync_timing != nullptr`.
+  virtual void SetVsyncTiming(std::shared_ptr<const VsyncTiming> vsync_timing) = 0;
+
+  // Transfers ownership of the underlying `FramePredictor` out of this policy so
+  // `DefaultFrameScheduler` can rebuild a policy with a different `SchedulingMode` without losing
+  // predictor history. The policy must not be used after calling this.
+  virtual std::unique_ptr<FramePredictor> TakeFramePredictor() = 0;
 
   // Evaluates all non-empty raw (unsnapped) candidates in `candidates` at `now` (snapping them
   // against current `vsync_timing_` inside the policy) and returns the winning candidate under

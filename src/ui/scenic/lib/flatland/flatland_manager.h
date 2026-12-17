@@ -58,12 +58,27 @@ class FlatlandManager {
       fidl::ServerEnd<fuchsia_ui_composition::Flatland> flatland,
       const FlatlandConfig& config = FlatlandConfig{});
 
-  // TODO(https://fxbug.dev/42156949): This creates a FlatlandDisplay attached to the "primary"
-  // hardware display (i.e. the only one supported). In the future there will be APIs that allow
-  // clients to enumerate the displays, and to allow creation of a FlatlandDisplay bound to a
-  // specific one of them. For now, attempts to create a second concurrent FlatlandDisplay (or
-  // gfx::DisplayCompositor) will fail.
+  // Creates a FlatlandDisplay bound to the specified hardware display ID.
+  // Returns ZX_ERR_NOT_FOUND if no display with `display_id` exists, or ZX_ERR_ALREADY_BOUND if
+  // the display is already claimed by another FlatlandDisplay. Main thread only.
+  zx_status_t CreateFlatlandDisplay(
+      display::DisplayId display_id,
+      fidl::ServerEnd<fuchsia_ui_composition::FlatlandDisplay> flatland);
+
+  // Creates a FlatlandDisplay attached to the current default hardware display (resolved via
+  // `default_display_lookup_` if registered, or `primary_display_` otherwise). Main thread only.
   void CreateFlatlandDisplay(fidl::ServerEnd<fuchsia_ui_composition::FlatlandDisplay> flatland);
+
+  // Registers lookup callbacks for resolving hardware displays by ID and resolving the current
+  // default display (e.g. after primary display disconnect/promotion). Main thread only.
+  using DisplayLookupFunc = std::function<std::shared_ptr<display::Display>(display::DisplayId)>;
+  using DefaultDisplayLookupFunc = std::function<std::shared_ptr<display::Display>()>;
+  void SetDisplayLookup(DisplayLookupFunc display_lookup,
+                        DefaultDisplayLookupFunc default_display_lookup = nullptr);
+
+  // Tears down any FlatlandDisplay bound to a disconnected hardware display and clears
+  // `primary_display_` if it matches `display_id`. Main thread only.
+  void OnDisplayRemoved(display::DisplayId display_id);
 
   // Called at FrameScheduler UpdateSessions time.
   void UpdateInstances(
@@ -85,9 +100,18 @@ class FlatlandManager {
   // Sessions still alive (but which might have been remove from FlatlandManager).
   size_t GetAliveSessionCount() const { return alive_sessions_; }
 
-  // TODO(https://fxbug.dev/42156949): This is method assumes that there are either 0 or 1
-  // displays with attached Flatland content.
+  // Returns the FlatlandDisplay attached to the current default display, or the attached display
+  // with the lowest DisplayId if the default display is unbound (or nullptr if none is bound).
+  // Main thread only.
   std::shared_ptr<FlatlandDisplay> GetPrimaryFlatlandDisplayForRendering();
+
+  // Returns all attached FlatlandDisplay instances, ordered deterministically by DisplayId.
+  // Main thread only.
+  std::vector<std::shared_ptr<FlatlandDisplay>> GetFlatlandDisplaysForRendering();
+
+  // Returns the FlatlandDisplay attached to `display_id`, or nullptr if none is bound.
+  // Main thread only.
+  std::shared_ptr<FlatlandDisplay> GetFlatlandDisplayForRendering(display::DisplayId display_id);
 
   async_dispatcher_t* GetSessionDispatcherForTest(scheduling::SessionId session_id) const;
   std::vector<scheduling::SessionId> GetSessionIdsForTest() const;
@@ -172,9 +196,11 @@ class FlatlandManager {
   std::unordered_map<scheduling::SessionId, std::unique_ptr<FlatlandDisplayInstance>>
       flatland_display_instances_;
 
-  // Eventually we will support multiple displays, but as we bootstrap Flatland we assume that
-  // there is a single primary display.
+  std::shared_ptr<display::Display> ResolveDefaultDisplay() const;
+
   std::shared_ptr<display::Display> primary_display_;
+  DisplayLookupFunc display_lookup_;
+  DefaultDisplayLookupFunc default_display_lookup_;
 
   // The number of flatland instances currently alive. Used to ensure that the flatland manager gets
   // destroyed after all instances in |flatland_instances_| and |flatland_display_instances_| are

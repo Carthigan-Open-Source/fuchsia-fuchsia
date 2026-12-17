@@ -60,6 +60,7 @@
 #include "src/ui/scenic/lib/utils/helpers.h"
 #include "src/ui/scenic/lib/utils/logging.h"
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
+#include "src/ui/scenic/lib/view_tree/view_tree_snapshotter.h"
 #include "src/ui/scenic/tests/utils/promise.h"
 
 #include <glm/gtx/matrix_transform_2d.hpp>
@@ -5773,6 +5774,694 @@ TEST_F(DisplayCompositorTest, PerDisplayColorConversionStateMachine) {
         .WillOnce(Return());
   }
   EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, EngineMultiDisplayRenderTransitionsAndOrphanClear) {
+  auto flatland_presenter =
+      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
+  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
+  auto link_system =
+      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
+  flatland::Engine engine(
+      display_compositor_, flatland_presenter, uber_struct_system, link_system, inspect::Node(),
+      []() -> std::optional<flatland::TransformHandle> { return std::nullopt; });
+
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
+  const glm::uvec2 kResolution(1024, 768);
+  auto display1 = std::make_shared<display::Display>(kDisplayId1.ToFidl(), kResolution.x,
+                                                     kResolution.y, kMaxDisplayLayersCount);
+  auto display2 = std::make_shared<display::Display>(kDisplayId2.ToFidl(), kResolution.x,
+                                                     kResolution.y, kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(2 * (kMaxDisplayLayersCount + 1))
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
+      .Times(2)
+      .WillRepeatedly(Return(kPixelFormat));
+
+  engine.AddDisplay(*display1, /*num_vmos=*/0);
+  RunLoopUntilIdle();
+
+  auto make_display_session = [&](std::shared_ptr<display::Display> hw_disp) {
+    const auto sid = uber_struct_system->GetNextInstanceId();
+    auto [c, s] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    auto queue = uber_struct_system->AllocateQueueForSession(sid);
+    auto fd = FlatlandDisplay::New(
+        std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(s), sid,
+        std::move(hw_disp), [] {}, flatland_presenter, link_system, queue);
+    return std::make_tuple(sid, std::move(c), std::move(queue), std::move(fd));
+  };
+
+  auto push_image_layer = [&](scheduling::SessionId sid,
+                              const std::shared_ptr<UberStructSystem::UberStructQueue>& queue,
+                              TransformHandle root, uint64_t present_id,
+                              const std::shared_ptr<ImportedImage>& image, bool recompute_scene) {
+    auto us = std::make_unique<flatland::UberStruct>();
+    us->local_topology = {{root, 0}};
+    if (image) {
+      flatland::LayerHandle lh(sid, 1);
+      us->layer_stacks[root] = std::pmr::vector<flatland::LayerHandle>({lh}, us->resource());
+      flatland::UberStructLayer layer;
+      layer.common.display_rect = types::Rectangle::From(
+          types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 100, .height = 100}));
+      layer.content = flatland::UberStructLayer::ImageModeProperties{
+          .sample_rect =
+              types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
+                                      types::Extent2F({.width = 100.f, .height = 100.f})),
+          .image_id = image->metadata().identifier,
+          .image_width = 100,
+          .image_height = 100,
+          .image = image,
+      };
+      us->layers[lh] = layer;
+    }
+    queue->Push(present_id, std::move(us), /*recompute_view_tree=*/true,
+                /*recompute_scene_state=*/recompute_scene);
+    uber_struct_system->ForceUpdateAllSessions();
+  };
+
+  auto [sid1, c1, queue1, fd1] = make_display_session(display1);
+  auto [sid2, c2, queue2, fd2] = make_display_session(display2);
+  auto stub1 = StubClientImage::MakeDisplayReady();
+  auto stub1b = StubClientImage::MakeDisplayReady();
+  auto stub2 = StubClientImage::MakeDisplayReady();
+
+  // Import stub2's image into CoordinatorProxy so releasing it after Frame 7 exercises
+  // CoordinatorProxy::ReleaseImage() cleanly.
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+  ASSERT_EQ(
+      coordinator_proxy_
+          ->ImportImage(
+              types::Extent2({.width = static_cast<int32_t>(stub2.image->metadata().width),
+                              .height = static_cast<int32_t>(stub2.image->metadata().height)}),
+              /*image_tiling_type=*/0,
+              display::WireBufferCollectionId{.value = stub2.image->metadata().collection_id},
+              stub2.image->metadata().vmo_index,
+              display::ImageId(stub2.image->metadata().identifier))
+          .status_value(),
+      ZX_OK);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillRepeatedly(
+          testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+            completer.Reply(display::WireConfigResult::kOk);
+          }));
+  // Total expected CommitConfig calls: 9 rendered frames (2, 3, 4, 5, 6, 7, 8, 10, 11) +
+  // 2 black-config commits on SetDisplayPowerMode(kOff) = 11. Frames 1, 9, and 12 skip rendering.
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(11).WillRepeatedly(Return());
+
+  // Frame 1 (1 display, empty): first-frame gating skips render.
+  push_image_layer(sid1, queue1, fd1->root_transform(), 1, nullptr, true);
+  bool cb = false;
+  engine.RenderScheduledFrame(1, zx::time(1000), fd1.get(),
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(cb);
+
+  // Frame 2 (1 display with image): renders on display 1 (stamp 1).
+  push_image_layer(sid1, queue1, fd1->root_transform(), 2, stub1.image, true);
+  cb = false;
+  engine.RenderScheduledFrame(2, zx::time(2000), fd1.get(),
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  EXPECT_FALSE(cb);
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(1));
+  EXPECT_TRUE(cb);
+
+  // Frame 3 (1 -> 2 transition, display 2 unseen): only display 1 renders (stamp 2).
+  push_image_layer(sid2, queue2, fd2->root_transform(), 1, nullptr, true);
+  const FlatlandDisplay* both_ptrs[2] = {fd1.get(), fd2.get()};
+  cb = false;
+  engine.RenderScheduledFrame(3, zx::time(3000), both_ptrs,
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(2));
+  EXPECT_TRUE(cb);
+
+  // Add display 2, still empty: display 2's independent first-frame gate skips display 2 while
+  // display 1 renders (stamp 3).
+  engine.AddDisplay(*display2, /*num_vmos=*/0);
+  RunLoopUntilIdle();
+  cb = false;
+  engine.RenderScheduledFrame(4, zx::time(4000), both_ptrs,
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(3));
+  EXPECT_TRUE(cb);
+
+  // Frame 5: give display 2 an image -> BOTH displays render in one CommitConfig (stamp 4).
+  push_image_layer(sid2, queue2, fd2->root_transform(), 2, stub2.image, true);
+  cb = false;
+  engine.RenderScheduledFrame(5, zx::time(5000), both_ptrs,
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(4));
+  EXPECT_FALSE(cb);
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(4));
+  EXPECT_TRUE(cb);
+
+  // Frame 6: image-only update on display 1 (recompute_scene_state = false) reuses per-display
+  // SceneState without hitting memoization DCHECK (stamp 5).
+  push_image_layer(sid1, queue1, fd1->root_transform(), 3, stub1b.image, false);
+  cb = false;
+  engine.RenderScheduledFrame(6, zx::time(6000), both_ptrs,
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(5));
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(5));
+  EXPECT_TRUE(cb);
+
+  // Frame 7 (2 -> 1 transition with orphaned display 2): close fd2 while display 2 stays
+  // connected, then render on surviving fd1 (stamp 6). Engine must include an empty RenderData for
+  // display 2 switching it to its empty_scene_layer so releasing stub2's image never aborts!
+  FlushCoordinatorLoop();
+  fd2.reset();
+  const display::WireLayerId kDisplay2EmptyLayer{.value = kMaxDisplayLayersCount + 2};
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      SetDisplayLayers(
+          testing::AllOf(MatchRequestField(SetDisplayLayers, display_id, Eq(kDisplayId2.ToFidl())),
+                         MatchRequestField(SetDisplayLayers, layer_ids,
+                                           testing::ElementsAre(kDisplay2EmptyLayer))),
+          _))
+      .Times(1)
+      .WillOnce(Return())
+      .RetiresOnSaturation();
+  cb = false;
+  engine.RenderScheduledFrame(7, zx::time(7000), fd1.get(),
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(6));
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(6));
+  EXPECT_TRUE(cb);
+
+  // Release display 2's image on CoordinatorProxy and render frame 8 on surviving display 1:
+  // must NOT abort on `FX_CHECK(draft_image_ != kInvalidImageId)`.
+  FlushCoordinatorLoop();
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(1).WillOnce(Return());
+  coordinator_proxy_->ReleaseImage(display::ImageId(stub2.image->metadata().identifier));
+  cb = false;
+  engine.RenderScheduledFrame(8, zx::time(8000), fd1.get(),
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(7));
+  EXPECT_TRUE(cb);
+
+  // Frame 9 (1 -> 0 transition with empty span) clears state and skips render.
+  cb = false;
+  engine.RenderScheduledFrame(9, zx::time(9000), std::span<const FlatlandDisplay* const>{},
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(cb);
+
+  // Reopen fd1 (new root_transform) and fd2 (0 -> 1 -> 2 transition), verifying clean rebuilds.
+  fd1.reset();
+  auto [sid1_new, c1_new, queue1_new, fd1_new] = make_display_session(display1);
+  auto [sid2_new, c2_new, queue2_new, fd2_new] = make_display_session(display2);
+  push_image_layer(sid1_new, queue1_new, fd1_new->root_transform(), 1, stub1.image, true);
+  push_image_layer(sid2_new, queue2_new, fd2_new->root_transform(), 1, stub1b.image, true);
+
+  cb = false;
+  engine.RenderScheduledFrame(10, zx::time(10000), fd1_new.get(),
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(8));
+  EXPECT_TRUE(cb);
+
+  const FlatlandDisplay* both_new[2] = {fd1_new.get(), fd2_new.get()};
+  cb = false;
+  engine.RenderScheduledFrame(11, zx::time(11000), both_new,
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  SendOnVsyncEvent(kDisplayId1, display::WireConfigStamp(9));
+  SendOnVsyncEvent(kDisplayId2, display::WireConfigStamp(9));
+  EXPECT_TRUE(cb);
+
+  // Power off both displays: multi-display RenderScheduledFrame skips when all displays are dark.
+  FlushCoordinatorLoop();
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOff, ZX_OK);
+  ASSERT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId1, fuchsia_hardware_display_types::PowerMode::kOff),
+            ZX_OK);
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOff, ZX_OK);
+  ASSERT_EQ(display_compositor_->SetDisplayPowerMode(
+                kDisplayId2, fuchsia_hardware_display_types::PowerMode::kOff),
+            ZX_OK);
+  cb = false;
+  engine.RenderScheduledFrame(12, zx::time(12000), both_new,
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(cb);
+
+  fd1_new.reset();
+  fd2_new.reset();
+  RunLoopUntilIdle();
+  for (uint64_t i = 1; i < next_layer; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, EngineMultiDisplayViewTreeForestHitTestingAndLinkWatchers) {
+  auto flatland_presenter =
+      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
+  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
+  auto link_system =
+      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
+  flatland::Engine engine(
+      display_compositor_, flatland_presenter, uber_struct_system, link_system, inspect::Node(),
+      []() -> std::optional<flatland::TransformHandle> { return std::nullopt; });
+
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
+  auto display1 =
+      std::make_shared<display::Display>(kDisplayId1.ToFidl(), 1080, 2342, kMaxDisplayLayersCount);
+  auto display2 =
+      std::make_shared<display::Display>(kDisplayId2.ToFidl(), 2152, 2076, kMaxDisplayLayersCount);
+
+  auto dispatcher_holder = std::make_shared<utils::UnownedDispatcherHolder>(dispatcher());
+  auto make_display_and_linked_child = [&](std::shared_ptr<display::Display> hw_disp) {
+    const auto disp_sid = uber_struct_system->GetNextInstanceId();
+    auto [dc, ds] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    auto disp_queue = uber_struct_system->AllocateQueueForSession(disp_sid);
+    auto fd = FlatlandDisplay::New(
+        dispatcher_holder, std::move(ds), disp_sid, std::move(hw_disp), [] {}, flatland_presenter,
+        link_system, disp_queue);
+
+    const auto child_sid = uber_struct_system->GetNextInstanceId();
+    auto child_queue = uber_struct_system->AllocateQueueForSession(child_sid);
+    const TransformHandle child_root(child_sid, 1);
+
+    zx::channel ep1, ep2;
+    FX_CHECK(zx::channel::create(0, &ep1, &ep2) == ZX_OK);
+    auto [pvw_c, pvw_s] = fidl::Endpoints<fuchsia_ui_composition::ParentViewportWatcher>::Create();
+    fidl::Client<fuchsia_ui_composition::ParentViewportWatcher> pvw(std::move(pvw_c), dispatcher());
+    auto [cvw_c, cvw_s] = fidl::Endpoints<fuchsia_ui_composition::ChildViewWatcher>::Create();
+    fidl::Client<fuchsia_ui_composition::ChildViewWatcher> cvw(std::move(cvw_c), dispatcher());
+
+    zx::eventpair vr_ctrl, vr_ref;
+    FX_CHECK(zx::eventpair::create(0, &vr_ctrl, &vr_ref) == ZX_OK);
+    zx::eventpair vr_ref_restricted;
+    FX_CHECK(vr_ref.replace(ZX_RIGHTS_BASIC, &vr_ref_restricted) == ZX_OK);
+    auto child_view_ref = std::make_shared<const types::ViewRef>(
+        fuchsia_ui_views::ViewRef(std::move(vr_ref_restricted)));
+
+    auto ltp = link_system->CreateLinkToParent(
+        dispatcher_holder, fuchsia_ui_views::ViewCreationToken({.value = std::move(ep1)}),
+        /*view_identity=*/std::nullopt, std::move(pvw_s), child_root,
+        [](const std::string& err) { GTEST_FAIL() << err; });
+    fuchsia_ui_composition::ViewportProperties props;
+    props.logical_size(fuchsia_math::SizeU{{.width = 500, .height = 500}});
+    props.inset(fuchsia_math::Inset{{.top = 0, .right = 0, .bottom = 0, .left = 0}});
+    auto ltc = link_system->CreateLinkToChild(
+        dispatcher_holder, fuchsia_ui_views::ViewportCreationToken({.value = std::move(ep2)}),
+        std::move(props), std::move(cvw_s), fd->root_transform(),
+        [](const std::string& err) { GTEST_FAIL() << err; });
+
+    auto disp_us = std::make_unique<flatland::UberStruct>();
+    disp_us->local_topology = {{fd->root_transform(), 1}, {ltc.internal_link_handle, 0}};
+    disp_queue->Push(1, std::move(disp_us), /*recompute_view_tree=*/true);
+
+    auto child_us = std::make_unique<flatland::UberStruct>();
+    child_us->view_ref = child_view_ref;
+    child_us->local_topology = {{child_root, 0}};
+    child_us->local_hit_regions_map[child_root] = {flatland::HitRegion(
+        types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
+                                types::Extent2F({.width = 500.f, .height = 500.f})),
+        fuchsia_ui_composition::HitTestInteraction::kDefault)};
+    child_queue->Push(1, std::move(child_us), /*recompute_view_tree=*/true);
+
+    return std::make_tuple(std::move(dc), std::move(fd), std::move(pvw), std::move(cvw),
+                           std::move(ltp), std::move(ltc), std::move(vr_ctrl), child_view_ref,
+                           std::move(child_queue), child_root);
+  };
+
+  auto [dc1, fd1, pvw1, cvw1, ltp1, ltc1, ctrl1, vr1, child_q1, child_root1] =
+      make_display_and_linked_child(display1);
+  auto [dc2, fd2, pvw2, cvw2, ltp2, ltc2, ctrl2, vr2, child_q2, child_root2] =
+      make_display_and_linked_child(display2);
+
+  // Add a genuinely unconnected view so we verify connected views on the other display are pruned
+  // from `unconnected_views` while truly unconnected views remain.
+  const auto orphan_sid = uber_struct_system->GetNextInstanceId();
+  auto orphan_queue = uber_struct_system->AllocateQueueForSession(orphan_sid);
+  zx::eventpair orphan_ctrl, orphan_ref;
+  ASSERT_EQ(zx::eventpair::create(0, &orphan_ctrl, &orphan_ref), ZX_OK);
+  zx::eventpair orphan_ref_restricted;
+  ASSERT_EQ(orphan_ref.replace(ZX_RIGHTS_BASIC, &orphan_ref_restricted), ZX_OK);
+  auto orphan_vr = std::make_shared<const types::ViewRef>(
+      fuchsia_ui_views::ViewRef(std::move(orphan_ref_restricted)));
+  {
+    auto us = std::make_unique<flatland::UberStruct>();
+    us->view_ref = orphan_vr;
+    us->local_topology = {{TransformHandle(orphan_sid, 1), 0}};
+    orphan_queue->Push(1, std::move(us), /*recompute_view_tree=*/true);
+  }
+  uber_struct_system->ForceUpdateAllSessions();
+
+  // 1. Empty span -> empty snapshot.
+  {
+    auto snap =
+        engine.GenerateViewTreeSnapshot(std::span<const std::shared_ptr<FlatlandDisplay>>{});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<view_tree::SubtreeSnapshot>>(snap));
+    EXPECT_TRUE(std::get<std::unique_ptr<view_tree::SubtreeSnapshot>>(snap)->view_tree.empty());
+  }
+
+  // 2. Single-display span -> single display root (no synthetic forest root).
+  engine.RenderScheduledFrame(1, zx::time(1000), fd1.get(), [](const scheduling::Timestamps&) {});
+  {
+    std::array<std::shared_ptr<FlatlandDisplay>, 1> one = {fd1};
+    auto snap = engine.GenerateViewTreeSnapshot(one);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<view_tree::SubtreeSnapshot>>(snap));
+    auto& tree = std::get<std::unique_ptr<view_tree::SubtreeSnapshot>>(snap);
+    EXPECT_EQ(tree->root, vr1->koid());
+    EXPECT_FALSE(tree->view_tree.at(tree->root).is_multi_display_forest_root);
+  }
+
+  // 3. Two populated displays -> synthetic forest root with exact ZX_RIGHTS_BASIC rights,
+  // stable KOID across calls, reparented display roots, pruned unconnected_views, working
+  // hit_tester, and passing ViewTreeSnapshotter::UpdateSnapshot().
+  const FlatlandDisplay* both_raw[2] = {fd1.get(), fd2.get()};
+  std::array<std::shared_ptr<FlatlandDisplay>, 2> both_shared = {fd1, fd2};
+  engine.RenderScheduledFrame(2, zx::time(2000), both_raw, [](const scheduling::Timestamps&) {});
+
+  zx_koid_t forest_koid = ZX_KOID_INVALID;
+  {
+    std::shared_ptr<const view_tree::Snapshot> published_snapshot;
+    std::vector<view_tree::SubtreeSnapshotGenerator> generators;
+    generators.push_back([&]() { return engine.GenerateViewTreeSnapshot(both_shared); });
+    std::vector<view_tree::ViewTreeSnapshotter::Subscriber> subscribers;
+    subscribers.push_back(view_tree::ViewTreeSnapshotter::Subscriber{
+        .on_new_view_tree = [&](std::shared_ptr<const view_tree::Snapshot> s) {
+          published_snapshot = std::move(s);
+        },
+    });
+    view_tree::ViewTreeSnapshotter snapshotter(std::move(generators), std::move(subscribers));
+    EXPECT_TRUE(snapshotter.UpdateSnapshot());
+    ASSERT_NE(published_snapshot, nullptr);
+
+    forest_koid = published_snapshot->root;
+    ASSERT_NE(forest_koid, ZX_KOID_INVALID);
+    const auto& forest_node = published_snapshot->view_tree.at(forest_koid);
+    EXPECT_TRUE(forest_node.is_multi_display_forest_root);
+    EXPECT_TRUE(forest_node.is_focusable);
+    EXPECT_THAT(forest_node.children, testing::UnorderedElementsAre(vr1->koid(), vr2->koid()));
+    EXPECT_EQ(published_snapshot->view_tree.at(vr1->koid()).parent, forest_koid);
+    EXPECT_EQ(published_snapshot->view_tree.at(vr2->koid()).parent, forest_koid);
+
+    // Verify exact ZX_RIGHTS_BASIC rights on forest root ViewRef handle (no ZX_RIGHT_SIGNAL or
+    // ZX_RIGHT_SIGNAL_PEER).
+    ASSERT_NE(forest_node.view_ref, nullptr);
+    zx_info_handle_basic_t handle_info{};
+    ASSERT_EQ(forest_node.view_ref->eventpair().get_info(ZX_INFO_HANDLE_BASIC, &handle_info,
+                                                         sizeof(handle_info), nullptr, nullptr),
+              ZX_OK);
+    EXPECT_EQ(handle_info.rights, ZX_RIGHTS_BASIC);
+
+    // Connected views on each display are NOT in unconnected_views; orphan view IS.
+    EXPECT_FALSE(published_snapshot->unconnected_views.contains(vr1->koid()));
+    EXPECT_FALSE(published_snapshot->unconnected_views.contains(vr2->koid()));
+    EXPECT_TRUE(published_snapshot->unconnected_views.contains(orphan_vr->koid()));
+
+    // Hit tester routes to each display's subtree and returns empty for unknown nodes.
+    EXPECT_THAT(published_snapshot->HitTest(vr1->koid(), glm::vec2(10.f, 10.f), false),
+                testing::ElementsAre(vr1->koid()));
+    EXPECT_THAT(published_snapshot->HitTest(vr2->koid(), glm::vec2(10.f, 10.f), false),
+                testing::ElementsAre(vr2->koid()));
+    EXPECT_TRUE(published_snapshot->HitTest(999999, glm::vec2(10.f, 10.f), false).empty());
+  }
+
+  // Unchanged multi-display state returns SubtreeSnapshotNoDiff.
+  {
+    auto no_diff = engine.GenerateViewTreeSnapshot(both_shared);
+    EXPECT_TRUE(std::holds_alternative<view_tree::SubtreeSnapshotNoDiff>(no_diff));
+  }
+
+  // After an UberStruct change, GenerateViewTreeSnapshot regenerates with the SAME stable forest
+  // root KOID.
+  {
+    auto us = std::make_unique<flatland::UberStruct>();
+    us->view_ref = vr1;
+    us->local_topology = {{child_root1, 0}};
+    child_q1->Push(2, std::move(us), /*recompute_view_tree=*/true);
+    uber_struct_system->ForceUpdateAllSessions();
+    engine.RenderScheduledFrame(3, zx::time(3000), both_raw, [](const scheduling::Timestamps&) {});
+    auto regenerated = engine.GenerateViewTreeSnapshot(both_shared);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<view_tree::SubtreeSnapshot>>(regenerated));
+    EXPECT_EQ(std::get<std::unique_ptr<view_tree::SubtreeSnapshot>>(regenerated)->root,
+              forest_koid);
+  }
+
+  // UpdateLinkWatchersAfterViewTreePublished() reports kConnectedToDisplay on BOTH displays
+  // simultaneously across updates, and transitions both to kDisconnectedFromDisplay when cleared.
+  std::optional<fuchsia_ui_composition::ParentViewportStatus> status1;
+  std::optional<fuchsia_ui_composition::ParentViewportStatus> status2;
+  pvw1->GetStatus().Then([&](auto& res) {
+    ASSERT_TRUE(res.is_ok());
+    status1 = res->status();
+  });
+  pvw2->GetStatus().Then([&](auto& res) {
+    ASSERT_TRUE(res.is_ok());
+    status2 = res->status();
+  });
+  engine.UpdateLinkWatchersAfterViewTreePublished();
+  RunLoopUntilIdle();
+  EXPECT_EQ(status1, fuchsia_ui_composition::ParentViewportStatus::kConnectedToDisplay);
+  EXPECT_EQ(status2, fuchsia_ui_composition::ParentViewportStatus::kConnectedToDisplay);
+
+  // Clear all displays -> both watchers transition to kDisconnectedFromDisplay.
+  status1.reset();
+  status2.reset();
+  pvw1->GetStatus().Then([&](auto& res) {
+    ASSERT_TRUE(res.is_ok());
+    status1 = res->status();
+  });
+  pvw2->GetStatus().Then([&](auto& res) {
+    ASSERT_TRUE(res.is_ok());
+    status2 = res->status();
+  });
+  engine.RenderScheduledFrame(4, zx::time(4000), std::span<const FlatlandDisplay* const>{},
+                              [](const scheduling::Timestamps&) {});
+  engine.UpdateLinkWatchersAfterViewTreePublished();
+  RunLoopUntilIdle();
+  EXPECT_EQ(status1, fuchsia_ui_composition::ParentViewportStatus::kDisconnectedFromDisplay);
+  EXPECT_EQ(status2, fuchsia_ui_composition::ParentViewportStatus::kDisconnectedFromDisplay);
+
+  fd1.reset();
+  fd2.reset();
+  RunLoopUntilIdle();
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, EngineRemoveDisplayMidFlightAndReAddGenerationGuard) {
+  std::unique_ptr<FakeRenderTargetSysmem> fake_rt_sysmem;
+  auto [sysmem_client_end, sysmem_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::Allocator>::Create();
+  {
+    libsync::Completion bound;
+    async::PostTask(display_coordinator_loop_.dispatcher(),
+                    [&, server_end = std::move(sysmem_server_end)]() mutable {
+                      fake_rt_sysmem = std::make_unique<FakeRenderTargetSysmem>(
+                          display_coordinator_loop_.dispatcher());
+                      fake_rt_sysmem->Bind(std::move(server_end));
+                      bound.Signal();
+                    });
+    bound.Wait();
+  }
+  fidl::WireClient<fuchsia_sysmem2::Allocator> fake_sysmem_client(std::move(sysmem_client_end),
+                                                                  dispatcher());
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  display_compositor_ = std::make_shared<flatland::DisplayCompositor>(
+      dispatcher(), coordinator_proxy_, renderer_, std::move(fake_sysmem_client), image_importer_,
+      DisplayCompositorConfig{});
+
+  auto flatland_presenter =
+      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
+  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
+  auto link_system =
+      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
+  flatland::Engine engine(
+      display_compositor_, flatland_presenter, uber_struct_system, link_system, inspect::Node(),
+      []() -> std::optional<flatland::TransformHandle> { return std::nullopt; });
+
+  const display::DisplayId kDisplayId(1);
+  auto display =
+      std::make_shared<display::Display>(kDisplayId.ToFidl(), 1024, 768, kMaxDisplayLayersCount);
+
+  uint64_t next_layer = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(2 * (kMaxDisplayLayersCount + 1))
+      .WillRepeatedly(testing::Invoke(
+          [&](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                  request,
+              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
+      .Times(2)
+      .WillRepeatedly(Return(kPixelFormat));
+  EXPECT_CALL(*renderer_, SupportsRenderInProtected()).Times(2).WillRepeatedly(Return(false));
+
+  fpromise::bridge<> add1_bridge;
+  fpromise::bridge<> add2_bridge;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(_, _, _, BufferCollectionUsage::kRenderTarget, _))
+      .WillOnce(testing::Invoke(
+          [&](allocation::GlobalBufferCollectionId, fidl::WireClient<fuchsia_sysmem2::Allocator>&,
+              fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>, BufferCollectionUsage,
+              std::optional<fuchsia_math::SizeU>) { return add1_bridge.consumer.promise(); }))
+      .WillOnce(testing::Invoke(
+          [&](allocation::GlobalBufferCollectionId, fidl::WireClient<fuchsia_sysmem2::Allocator>&,
+              fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>, BufferCollectionUsage,
+              std::optional<fuchsia_math::SizeU>) { return add2_bridge.consumer.promise(); }));
+
+  // Start AddDisplay #1, then RemoveDisplay and immediately re-AddDisplay #2 with the same
+  // DisplayId while #1 is still in flight.
+  engine.AddDisplay(*display, /*num_vmos=*/1);
+  FlushCoordinatorLoop();
+  for (uint64_t i = 1; i <= kMaxDisplayLayersCount + 1; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  engine.RemoveDisplay(kDisplayId);
+  engine.AddDisplay(*display, /*num_vmos=*/1);
+
+  // Set up coordinator/renderer expectations for both completions: add1's late target must be
+  // immediately released (no ImportEvent), while add2 populates render targets and imports 1 event.
+  EXPECT_CALL(*mock_display_coordinator_, ImportBufferCollection(_, _))
+      .Times(2)
+      .WillRepeatedly(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest*,
+             MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, SetBufferCollectionConstraints(_, _))
+      .Times(2)
+      .WillRepeatedly(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+             MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, BufferCollectionUsage::kRenderTarget))
+      .Times(2)
+      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
+      .Times(2)
+      .WillRepeatedly(
+          testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                             MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(_)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseBufferCollection(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(_, BufferCollectionUsage::kRenderTarget))
+      .Times(1)
+      .WillOnce(Return());
+
+  // Complete stale AddDisplay #1 first: must NOT mark `seen_display_ids_[kDisplayId]` ready.
+  add1_bridge.completer.complete_ok();
+  PumpLoops();
+
+  const auto sid = uber_struct_system->GetNextInstanceId();
+  auto [dc, ds] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  auto queue = uber_struct_system->AllocateQueueForSession(sid);
+  auto fd = FlatlandDisplay::New(
+      std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(ds), sid, display,
+      [] {}, flatland_presenter, link_system, queue);
+  auto stub = StubClientImage::MakeDisplayReady();
+  {
+    auto us = std::make_unique<flatland::UberStruct>();
+    us->local_topology = {{fd->root_transform(), 0}};
+    flatland::LayerHandle lh(sid, 1);
+    us->layer_stacks[fd->root_transform()] =
+        std::pmr::vector<flatland::LayerHandle>({lh}, us->resource());
+    flatland::UberStructLayer layer;
+    layer.common.display_rect = types::Rectangle::From(
+        types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 100, .height = 100}));
+    layer.content = flatland::UberStructLayer::ImageModeProperties{
+        .sample_rect = types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
+                                               types::Extent2F({.width = 100.f, .height = 100.f})),
+        .image_id = stub.image->metadata().identifier,
+        .image_width = 100,
+        .image_height = 100,
+        .image = stub.image,
+    };
+    us->layers[lh] = layer;
+    queue->Push(1, std::move(us), /*recompute_view_tree=*/true);
+    uber_struct_system->ForceUpdateAllSessions();
+  }
+
+  // Rendering while AddDisplay #2 is still pending must skip (CommitConfig not called).
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(0);
+  bool cb = false;
+  engine.RenderScheduledFrame(1, zx::time(1000), fd.get(),
+                              [&](const scheduling::Timestamps&) { cb = true; });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(cb);
+
+  // Now complete AddDisplay #2: imports 1 wait event and marks display ready!
+  EXPECT_CALL(*mock_display_coordinator_, ImportEvent(_, _)).Times(1).WillOnce(Return());
+  add2_bridge.completer.complete_ok();
+  PumpLoops();
+
+  // RemoveDisplay cleans up AddDisplay #2's resources cleanly.
+  FlushCoordinatorLoop();
+  for (uint64_t i = kMaxDisplayLayersCount + 2; i < next_layer; ++i) {
+    EXPECT_CALL(
+        *mock_display_coordinator_,
+        DestroyLayer(
+            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        .Times(1)
+        .WillOnce(Return());
+  }
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseEvent(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(_)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseBufferCollection(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(_, BufferCollectionUsage::kRenderTarget))
+      .Times(1)
+      .WillOnce(Return());
+  engine.RemoveDisplay(kDisplayId);
+
+  fd.reset();
+  RunLoopUntilIdle();
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  display_compositor_.reset();
+  FlushCoordinatorLoop();
+
+  libsync::Completion destroyed;
+  async::PostTask(display_coordinator_loop_.dispatcher(), [&]() {
+    fake_rt_sysmem.reset();
+    destroyed.Signal();
+  });
+  destroyed.Wait();
 }
 
 }  // namespace flatland::test

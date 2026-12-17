@@ -51,6 +51,9 @@ struct ViewNode {
   BoundingBox bounding_box;
   glm::mat4 local_from_world_transform = glm::mat4(1.f);
   bool is_focusable = true;
+  // True only for the synthetic container root that joins independent per-display subtrees when
+  // multi-display support is active.
+  bool is_multi_display_forest_root = false;
 
   std::shared_ptr<const types::ViewRef> view_ref = nullptr;
 

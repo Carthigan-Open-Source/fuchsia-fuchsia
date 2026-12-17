@@ -798,4 +798,112 @@ TEST_F(FocusManagerInspectTest, InspectTest) {
   EXPECT_THAT(GetInspectFocusChain(), testing::ElementsAre(kNodeA));
 }
 
+namespace {
+
+constexpr zx_koid_t kForestRoot = 100;
+constexpr zx_koid_t kDisplay1Root = 101;
+constexpr zx_koid_t kDisplay1App = 102;
+constexpr zx_koid_t kDisplay2Root = 103;
+constexpr zx_koid_t kDisplay2App = 104;
+
+std::shared_ptr<view_tree::Snapshot> MakeSingleDisplaySnapshot() {
+  auto snapshot = std::make_shared<view_tree::Snapshot>();
+  snapshot->sequence_number = g_next_sequence_number++;
+  snapshot->root = kDisplay1Root;
+  snapshot->view_tree[kDisplay1Root] =
+      ViewNode{.parent = ZX_KOID_INVALID, .children = {kDisplay1App}};
+  snapshot->view_tree[kDisplay1App] = ViewNode{.parent = kDisplay1Root};
+  return snapshot;
+}
+
+std::shared_ptr<view_tree::Snapshot> MakeMultiDisplayForestSnapshot(
+    bool is_multi_display_forest_root = true) {
+  auto snapshot = std::make_shared<view_tree::Snapshot>();
+  snapshot->sequence_number = g_next_sequence_number++;
+  snapshot->root = kForestRoot;
+  snapshot->view_tree[kForestRoot] = ViewNode{
+      .parent = ZX_KOID_INVALID,
+      .children = {kDisplay1Root, kDisplay2Root},
+      .is_focusable = true,
+      .is_multi_display_forest_root = is_multi_display_forest_root,
+  };
+  snapshot->view_tree[kDisplay1Root] = ViewNode{.parent = kForestRoot, .children = {kDisplay1App}};
+  snapshot->view_tree[kDisplay1App] = ViewNode{.parent = kDisplay1Root};
+  snapshot->view_tree[kDisplay2Root] = ViewNode{.parent = kForestRoot, .children = {kDisplay2App}};
+  snapshot->view_tree[kDisplay2App] = ViewNode{.parent = kDisplay2Root};
+  return snapshot;
+}
+
+}  // namespace
+
+TEST_F(FocusManagerTest, MultiDisplayForestRootPreservesFocusAndAuthorizesDisplayRoots) {
+  // Start single-display with focus on kDisplay1App.
+  snapshot_holder_->SetSnapshot(MakeSingleDisplaySnapshot());
+  EXPECT_EQ(focus_manager_.RequestFocusForTest(kDisplay1Root, kDisplay1App),
+            FocusChangeStatus::kAccept);
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(),
+              testing::ElementsAre(kDisplay1Root, kDisplay1App));
+
+  // Second display attaches -> wrapped under synthetic forest root without dropping focus.
+  snapshot_holder_->SetSnapshot(MakeMultiDisplayForestSnapshot());
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(),
+              testing::ElementsAre(kForestRoot, kDisplay1Root, kDisplay1App));
+
+  // Under a forest root with focus on Display 1, a non-root view on Display 2 cannot hijack focus,
+  // and Display 2's root cannot request focus on Display 1's subtree.
+  EXPECT_EQ(focus_manager_.RequestFocusForTest(kDisplay2App, kDisplay2App),
+            FocusChangeStatus::kErrorRequesterNotAuthorized);
+  EXPECT_EQ(focus_manager_.RequestFocusForTest(kDisplay2Root, kDisplay1App),
+            FocusChangeStatus::kErrorRequesterNotRequestAncestor);
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(),
+              testing::ElementsAre(kForestRoot, kDisplay1Root, kDisplay1App));
+
+  // Display 2's root is authorized to request focus within its subtree.
+  EXPECT_EQ(focus_manager_.RequestFocusForTest(kDisplay2Root, kDisplay2App),
+            FocusChangeStatus::kAccept);
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(),
+              testing::ElementsAre(kForestRoot, kDisplay2Root, kDisplay2App));
+
+  // Display 1's root remains authorized to reclaim focus within its subtree.
+  EXPECT_EQ(focus_manager_.RequestFocusForTest(kDisplay1Root, kDisplay1App),
+            FocusChangeStatus::kAccept);
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(),
+              testing::ElementsAre(kForestRoot, kDisplay1Root, kDisplay1App));
+
+  // Second display detaches -> unwrapped back to single-display root without dropping focus.
+  snapshot_holder_->SetSnapshot(MakeSingleDisplaySnapshot());
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(),
+              testing::ElementsAre(kDisplay1Root, kDisplay1App));
+}
+
+TEST_F(FocusManagerTest, MultiDisplayForestRootDetachAndNonForestRootReset) {
+  // Boot directly into a multi-display forest: focus starts on [kForestRoot].
+  snapshot_holder_->SetSnapshot(MakeMultiDisplayForestSnapshot());
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(), testing::ElementsAre(kForestRoot));
+
+  // Detaching Display 2 while focus is [kForestRoot] resets focus to [kDisplay1Root].
+  snapshot_holder_->SetSnapshot(MakeSingleDisplaySnapshot());
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(), testing::ElementsAre(kDisplay1Root));
+
+  // Re-attach Display 2, focus Display 2's app, then detach Display 2 -> resets to [kDisplay1Root].
+  snapshot_holder_->SetSnapshot(MakeMultiDisplayForestSnapshot());
+  EXPECT_EQ(focus_manager_.RequestFocusForTest(kDisplay2Root, kDisplay2App),
+            FocusChangeStatus::kAccept);
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(),
+              testing::ElementsAre(kForestRoot, kDisplay2Root, kDisplay2App));
+
+  snapshot_holder_->SetSnapshot(MakeSingleDisplaySnapshot());
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(), testing::ElementsAre(kDisplay1Root));
+
+  // Wrapping [kDisplay1Root, kDisplay1App] under a new root with `is_multi_display_forest_root`
+  // false must reset focus to the new root rather than preserving the old chain.
+  EXPECT_EQ(focus_manager_.RequestFocusForTest(kDisplay1Root, kDisplay1App),
+            FocusChangeStatus::kAccept);
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(),
+              testing::ElementsAre(kDisplay1Root, kDisplay1App));
+  snapshot_holder_->SetSnapshot(
+      MakeMultiDisplayForestSnapshot(/*is_multi_display_forest_root=*/false));
+  EXPECT_THAT(focus_manager_.GetFocusChainForTest(), testing::ElementsAre(kForestRoot));
+}
+
 }  // namespace focus::test

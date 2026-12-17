@@ -18,6 +18,7 @@
 #include "src/lib/fsl/io/device_watcher.h"
 #include "src/ui/lib/escher/escher.h"
 #include "src/ui/scenic/bin/health_inspector.h"
+#include "src/ui/scenic/bin/multi_display_coordinator.h"
 #include "src/ui/scenic/lib/allocation/allocator.h"
 #include "src/ui/scenic/lib/display/color_converter.h"
 #include "src/ui/scenic/lib/display/display_manager.h"
@@ -99,6 +100,9 @@ class App {
 
   void InitializeInput();
 
+  zx_status_t SetDisplayPowerMode(display::DisplayId display_id,
+                                  fuchsia_hardware_display_types::PowerMode mode);
+
   async::Executor executor_;
   async_dispatcher_t* const flatland_dispatcher_;
   async_dispatcher_t* const input_dispatcher_;
@@ -146,6 +150,7 @@ class App {
   std::unique_ptr<flatland::TrustedFlatlandFactoryImpl> trusted_flatland_factory_;
   std::shared_ptr<flatland::DisplayCompositor> flatland_compositor_;
   std::shared_ptr<flatland::Engine> flatland_engine_;
+  std::optional<MultiDisplayCoordinator> multi_display_coordinator_;
   // Its closure calls into `flatland_compositor_` and `frame_scheduler_`, so it is
   // declared after them and destroyed first.
   std::optional<display::DisplayPowerManager> display_power_manager_;
