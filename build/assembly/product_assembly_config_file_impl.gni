@@ -53,8 +53,8 @@ template("product_assembly_config_file") {
   # is the following:
   #
   #  {
-  #    node_path = "foo.bar"
-  #    items = [ "field" ]
+  #    node_path = "platform.foo.bar"
+  #    fields = [ "field" ]
   #  }
 
   config_file_potential_inputs = [
@@ -72,12 +72,10 @@ template("product_assembly_config_file") {
     {
       node_path = "product.component_policy"
       fields = [ "product_policies" ]
-      is_list = true
     },
     {
       node_path = "platform.diagnostics.sampler"
       fields = [ "project_configs" ]
-      is_list = true
     },
     {
       node_path = "platform.diagnostics.sampler.fire"
@@ -85,7 +83,6 @@ template("product_assembly_config_file") {
         "component_configs",
         "project_templates",
       ]
-      is_list = true
     },
     {
       node_path = "platform.forensics.cobalt"
@@ -98,7 +95,6 @@ template("product_assembly_config_file") {
     {
       node_path = "platform.software_delivery"
       fields = [ "tuf_config_paths" ]
-      is_list = true
     },
     {
       node_path = "platform.connectivity.network"
@@ -230,7 +226,7 @@ template("product_assembly_config_file") {
       foreach(_field_name, potential_input.fields) {
         if (defined(_node[_field_name])) {
           _file_paths = []
-          if (defined(potential_input.is_list) && potential_input.is_list) {
+          if (type(_node[_field_name]) == "list") {
             _file_paths += _node[_field_name]
           } else {
             _file_paths += [ _node[_field_name] ]
