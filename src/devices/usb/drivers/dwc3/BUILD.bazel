@@ -149,7 +149,7 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/dwc3.cm",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 fx_cc_test_binary(

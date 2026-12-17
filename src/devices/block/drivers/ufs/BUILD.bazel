@@ -263,7 +263,7 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/ufs-pdev.cm",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 fx_package(
@@ -278,7 +278,7 @@ fx_package(
     package_name = "ufs-rust-pdev",
     components = [":ufs-rust-pdev"],
     package_repository_name = "fuchsia.com",
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 # Transitional prebuilt package wrapper backed by GN
@@ -293,7 +293,7 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/ufs-rust-pdev.cm",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 # @bazel2gn:raw_attribute:public = []

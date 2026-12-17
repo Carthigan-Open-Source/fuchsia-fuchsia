@@ -211,11 +211,11 @@ fuchsia_product_configuration(
         },
     },
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/products:__subpackages__"],
 )
 
 fuchsia_prebuilt_package(
     name = "workbench_session",
     archive = "@gn_targets//products/workbench/workbench_session:workbench_session_archive",
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/tests:__subpackages__"],
 )

@@ -13,7 +13,7 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/brcmfmac.cm",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 fuchsia_prebuilt_package(
@@ -23,7 +23,7 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/brcmfmac.cm",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 fuchsia_prebuilt_package(
@@ -33,5 +33,5 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/brcmfmac.cm",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )

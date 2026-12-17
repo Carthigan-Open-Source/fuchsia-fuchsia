@@ -61,7 +61,7 @@ fx_package(
     package_name = "odpm_util",
     package_repository_name = "fuchsia.com",
     resources = [":odpm_util_packaged_bin"],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 # Kept as a prebuilt package wrapper around GN `odpm_util` for downstream SDK
@@ -71,5 +71,5 @@ fx_package(
 fuchsia_prebuilt_package(
     name = "odpm_util",
     archive = "@gn_targets//src/devices/power/bin/odpm-util:odpm_util",
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )

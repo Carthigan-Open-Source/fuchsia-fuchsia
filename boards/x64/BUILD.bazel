@@ -129,7 +129,7 @@ fuchsia_board_input_bundle_set(
         ":platform_drivers",
     ],
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 fuchsia_prebuilt_board_input_bundle(
