@@ -91,29 +91,11 @@ class SupplicantStaIfaceCallbackServer(
         client: Channel,
         server: Channel,
         verbose: bool = True,
-        retain_wake_leases: bool = False,
     ) -> None:
-        """Initializes the callback server (serving starts on `__aenter__`).
-
-        Args:
-            client: Client end passed to `SupplicantStaIface.RegisterCallback`.
-            server: Server end served by this callback server.
-            verbose: Whether to log each received callback request.
-            retain_wake_leases: Controls whether incoming `wake_lease` eventpair
-                handles on callback requests are kept open when queued. When
-                False (default), each callback immediately closes its
-                `wake_lease` handle and clears the field so tests that do not
-                inspect wake leases cannot leak them and prevent the DUT from
-                suspending. Set to True only in tests that verify or explicitly
-                manage callback wake leases; callers must then close the handle
-                on every event popped from `state_change_queue` (`__aexit__`
-                drains and closes any remaining queued handles).
-        """
         # Defer initialization of parent class to __aenter__
         self.client = client
         self.server = server
         self.verbose = verbose
-        self.retain_wake_leases = retain_wake_leases
         self.server_task: asyncio.Task[None] | None = None
 
     def on_state_changed(
@@ -122,8 +104,7 @@ class SupplicantStaIfaceCallbackServer(
     ) -> None:
         if self.verbose:
             logger.info("State changed: %s", request)
-        if not self.retain_wake_leases:
-            _drop_request_wake_lease(request)
+        _drop_request_wake_lease(request)
         self.state_change_queue.put_nowait(request)
 
     def on_disconnected(
@@ -132,8 +113,7 @@ class SupplicantStaIfaceCallbackServer(
     ) -> None:
         if self.verbose:
             logger.info("Disconnected: %s", request)
-        if not self.retain_wake_leases:
-            _drop_request_wake_lease(request)
+        _drop_request_wake_lease(request)
         self.state_change_queue.put_nowait(request)
 
     def on_association_rejected(
@@ -142,8 +122,7 @@ class SupplicantStaIfaceCallbackServer(
     ) -> None:
         if self.verbose:
             logger.info("Association rejected: %s", request)
-        if not self.retain_wake_leases:
-            _drop_request_wake_lease(request)
+        _drop_request_wake_lease(request)
         self.state_change_queue.put_nowait(request)
 
     def on_network_not_found(
@@ -168,24 +147,12 @@ class SupplicantStaIfaceCallbackServer(
         )
 
     async def __aexit__(self, *args: Any, **kwargs: Any) -> None:
-        try:
+        if self.server_task is not None:
+            self.server_task.cancel()
             try:
-                if self.server_task is not None:
-                    self.server_task.cancel()
-                    try:
-                        await self.server_task
-                    except asyncio.CancelledError:
-                        pass
-            finally:
-                while not self.state_change_queue.empty():
-                    try:
-                        _drop_request_wake_lease(
-                            self.state_change_queue.get_nowait()
-                        )
-                    except asyncio.QueueEmpty:
-                        break
-        finally:
-            self.server.close()
+                await self.server_task
+            except asyncio.CancelledError:
+                pass
 
 
 @dataclass

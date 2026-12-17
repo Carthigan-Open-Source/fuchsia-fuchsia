@@ -25,7 +25,6 @@ py_library(
         "//src/connectivity/wlan/tests/wlanix/power:__pkg__",
     ],
     deps = [
-        "//src/connectivity/wlan/tests/common",
         "//src/connectivity/wlan/wlanix:fuchsia.wlan.wlanix_python",
         "//src/developer/fuchsia-controller:fuchsia_controller_py",
         "//src/testing/end_to_end/honeydew",
