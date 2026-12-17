@@ -74,8 +74,10 @@ TEST(RpmbIntegrationTest, GetDeviceInfo) {
               ASSERT_TRUE(result->info().emmc_info().has_value());
               // RPMB_SIZE_MULT must be greater than zero if the RPMB service is available.
               EXPECT_GT(result->info().emmc_info()->rpmb_size(), 0);
-              // REL_WR_SEC_C must be one per the eMMC specification.
-              EXPECT_EQ(result->info().emmc_info()->reliable_write_sector_count(), 1);
+              // REL_WR_SEC_C must be one per the eMMC specification. UFS drivers also report
+              // through EmmcDeviceInfo (https://fxbug.dev/588007123) and derive this field from
+              // bRPMB_ReadWriteSize (up to driver and device buffer limits), which can exceed one.
+              EXPECT_GT(result->info().emmc_info()->reliable_write_sector_count(), 0);
             });
       };
 
