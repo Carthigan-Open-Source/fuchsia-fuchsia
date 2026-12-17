@@ -416,6 +416,7 @@ impl fmt::Debug for TypecPort {
                 .field("vbus_seen_below_present", &state.runner.hw.vbus_seen_below_present)
                 .field("vbus_sink_enabled", &state.runner.hw.vbus_sink.is_enabled())
                 .field("role_control_synced", &state.runner.hw.role_sync.is_role_synced())
+                .field("needs_clear_attached", &state.runner.hw.needs_clear_attached)
                 .field("is_disabled", &state.machine.is_disabled())
                 .field("drp_try", &state.machine.drp_try)
                 .field("try_snk_cooldown", &state.machine.try_snk_cooldown)

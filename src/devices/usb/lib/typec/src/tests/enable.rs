@@ -970,8 +970,9 @@ fn test_disable_from_attached_source_discharges_residual_vbus() {
     assert_eq!(
         h.tcpc.hw_writes(),
         vec![
-            HwWrite::Role(RoleControl::FORCE_OPEN),
             HwWrite::Source(false),
+            HwWrite::ClearAttached,
+            HwWrite::Role(RoleControl::FORCE_OPEN),
             HwWrite::Discharge(true),
             HwWrite::Sink(false),
         ]

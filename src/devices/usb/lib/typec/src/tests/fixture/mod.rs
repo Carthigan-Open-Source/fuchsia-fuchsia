@@ -127,6 +127,14 @@ impl FakeTcpc {
         self.port.state.lock().runner.hw.vbus_sink
     }
 
+    pub(in crate::tests) fn needs_clear_attached(&self) -> bool {
+        self.port.state.lock().runner.hw.needs_clear_attached
+    }
+
+    pub(in crate::tests) fn set_needs_clear_attached(&self, configured: bool) {
+        self.port.state.lock().runner.hw.needs_clear_attached = configured;
+    }
+
     pub(in crate::tests) fn cached_discharge(&self) -> PowerPathState {
         self.port.state.lock().runner.hw.vbus_discharge
     }
@@ -416,6 +424,15 @@ impl PortController for FakeTcpc {
     async fn write_role_control(&self, role: RoleControl) -> Result<()> {
         let mut hooks = self.hooks();
         let mut hw = self.hw();
+        assert!(
+            !hw.hw_attached_configured
+                || (role == RoleControl::FORCE_OPEN
+                    && (hw.vbus.local_sourced
+                        || hw.hw_vconn == Some(true)
+                        || hw.vbus_cut_failed
+                        || hw.vconn_cut_failed)),
+            "must clear attached state before writing ROLE_CONTROL {role:?}"
+        );
         if role.drp {
             assert!(
                 role.cc1 == role.cc2 && matches!(role.cc1, CcTermination::Rp | CcTermination::Rd),
@@ -452,6 +469,10 @@ impl PortController for FakeTcpc {
 
     async fn look_for_connection(&self) -> Result<()> {
         let mut hw = self.hw();
+        assert!(
+            !hw.hw_attached_configured,
+            "must clear attached state before calling look_for_connection"
+        );
         let role = hw.presented_role;
         assert_ne!(
             role,
@@ -488,13 +509,19 @@ impl PortController for FakeTcpc {
         }
         if enable {
             hw.faults.source_enable.check("simulated VBUS source enable failure")?;
-        } else {
-            hw.faults.source_disable.check("simulated VBUS source disable failure")?;
+        } else if let Err(e) =
+            hw.faults.source_disable.check("simulated VBUS source disable failure")
+        {
+            hw.vbus_cut_failed = true;
+            return Err(e);
         }
         if let Some(hook) = hooks.write_vbus_source.as_mut()
             && let Some(res) = hook(enable, &mut hw)
         {
             return res;
+        }
+        if !enable {
+            hw.vbus_cut_failed = false;
         }
         hw.vbus.local_sourced = enable;
         hw.writes.push(HwWrite::Source(enable));
@@ -519,13 +546,17 @@ impl PortController for FakeTcpc {
                 "VCONN orientation {orientation:?} must match committed CC orientation"
             );
             hw.faults.vconn_enable.check("simulated VCONN enable failure")?;
-        } else {
-            hw.faults.vconn_disable.check("simulated VCONN disable failure")?;
+        } else if let Err(e) = hw.faults.vconn_disable.check("simulated VCONN disable failure") {
+            hw.vconn_cut_failed = true;
+            return Err(e);
         }
         if let Some(hook) = hooks.write_vconn.as_mut()
             && let Some(res) = hook(orientation, &mut hw)
         {
             return res;
+        }
+        if orientation.is_none() {
+            hw.vconn_cut_failed = false;
         }
         hw.hw_vconn = Some(orientation.is_some());
         hw.writes.push(HwWrite::Vconn(orientation));
@@ -545,6 +576,41 @@ impl PortController for FakeTcpc {
         hw.hw_sink = Some(open);
         hw.writes.push(HwWrite::Sink(enable));
         Ok(open)
+    }
+
+    async fn configure_attached(
+        &self,
+        role: PowerRole,
+        orientation: fconnector::Orientation,
+    ) -> Result<()> {
+        let mut hw = self.hw();
+        let presented = hw.presented_role;
+        assert!(
+            !presented.drp && presented != RoleControl::FORCE_OPEN,
+            "must not configure attached state while ROLE_CONTROL is {presented:?}"
+        );
+        assert!(
+            !hw.hw_attached_configured,
+            "must clear previous attached controller state before configure_attached"
+        );
+        assert!(
+            !hw.vbus.local_sourced && hw.hw_vconn != Some(true),
+            "must call configure_attached before enabling VBUS or VCONN sourcing"
+        );
+        hw.configure_attached_attempts += 1;
+        hw.faults.configure_attached.check("simulated configure_attached failure")?;
+        hw.hw_attached_configured = true;
+        hw.writes.push(HwWrite::ConfigureAttached(role, orientation));
+        Ok(())
+    }
+
+    async fn clear_attached(&self) -> Result<()> {
+        let mut hw = self.hw();
+        hw.clear_attached_attempts += 1;
+        hw.faults.clear_attached.check("simulated clear_attached failure")?;
+        hw.hw_attached_configured = false;
+        hw.writes.push(HwWrite::ClearAttached);
+        Ok(())
     }
 }
 
@@ -672,6 +738,9 @@ impl Typec for FakeTcpc {
         hw.hw_discharge = None;
         hw.hw_vconn = None;
         hw.hw_discharge_bleeding = false;
+        hw.hw_attached_configured = false;
+        hw.vbus_cut_failed = false;
+        hw.vconn_cut_failed = false;
         hw.hw_sink = None;
         hw.hw_role = None;
         hw.presented_role = presented;

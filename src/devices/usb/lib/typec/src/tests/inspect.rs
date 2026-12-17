@@ -72,6 +72,7 @@ async fn test_inspect_sink_rp_level() {
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
+        needs_clear_attached: true,
         role_control: "Rp/Rp",
         pending_timer: "none",
         detection_pending: false,
@@ -191,6 +192,7 @@ async fn test_inspect_pending_timers_port_types_and_non_duplicable_lease() {
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
         typec_state: "Disabled",
         role_control: "open",
+        needs_clear_attached: false,
     });
 }
 
@@ -234,6 +236,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert!(custom_port.state.lock().machine.sink_debug_accessory_mode);
     assert!(format!("{default_port:?}").contains("TypecPort"));
     assert!(format!("{default_port:?}").contains("role_control_synced"));
+    assert!(format!("{default_port:?}").contains("needs_clear_attached: true"));
     assert!(format!("{default_port:?}").contains("detection_pending: false"));
     assert!(format!("{default_port:?}").contains("detection_retry"));
     {
@@ -268,6 +271,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
+        needs_clear_attached: true,
         pending_timer: "none",
         partner_held: false,
         partner_held_reason: "none",

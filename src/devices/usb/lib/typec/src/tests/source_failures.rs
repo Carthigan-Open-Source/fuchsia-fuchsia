@@ -945,7 +945,7 @@ fn test_client_disable_force_open_and_cut_failure_recovers_on_vbus_alert() {
     assert!(h.tcpc.is_vbus_source_enabled());
     assert!(!h.tcpc.is_role_control_synced());
     assert_eq!(h.tcpc.role_control(), None);
-    assert_eq!(h.tcpc.telemetry().disable_failure_count, 2);
+    assert_eq!(h.tcpc.telemetry().disable_failure_count, 1);
     assert_eq!(h.tcpc.pending_timer(), "none");
 
     h.tcpc.hw().faults.source_disable = Fault::Ok;
@@ -1367,8 +1367,9 @@ fn test_supply_lost_bulk_discharge_timeout_and_cancellation() {
 /// cancelling `EnableHold` via `set_enabled(false)` or scope cancellation releases the wake lease.
 #[fuchsia::test(logging = false)]
 fn test_client_enable_cuts_stuck_vbus_before_enable_hold() {
-    const REMAINING_HOLD: zx::BootDuration =
-        zx::BootDuration::from_nanos(T_ERROR_RECOVERY.into_nanos() - PARTIAL_HOLD_DELAY.into_nanos());
+    const REMAINING_HOLD: zx::BootDuration = zx::BootDuration::from_nanos(
+        T_ERROR_RECOVERY.into_nanos() - PARTIAL_HOLD_DELAY.into_nanos(),
+    );
 
     // 1. Stuck VBUS rejects `set_enabled(true)` immediately without entering `EnableHold`;
     // clearing the fault cuts VBUS before entering `EnableHold` and completes after `tErrorRecovery`.
@@ -1505,14 +1506,15 @@ fn test_enable_hold_keeps_client_lease_mid_hold() {
     h.cancel_scope();
 }
 
-/// Verifies that a pre-sync boot-source cut failure (triggered via `set_enabled(true)`,
-/// `handle_vbus_change`, `sync_initial_state`, or `recover_from_reset`) rejects `EnableHold`,
-/// updates stuck-source Inspect/telemetry state, and recovers cleanly via `set_enabled(false)` once
-/// the fault clears.
+/// Verifies that a pre-sync boot-source cut failure (triggered via `set_enabled(false)`,
+/// `set_enabled(true)`, `handle_vbus_change`, `sync_initial_state`, or `recover_from_reset`)
+/// rejects `EnableHold`, updates stuck-source Inspect/telemetry state, and recovers cleanly via
+/// `set_enabled(false)` once the fault clears.
 #[fuchsia::test(logging = false)]
 fn test_pre_sync_boot_source_cut_failure_blocks_enable_hold() {
     #[derive(Clone, Copy)]
     enum BootCutTrigger {
+        DisablePort,
         EnablePort,
         VbusAlert,
         InitialSync,
@@ -1520,17 +1522,27 @@ fn test_pre_sync_boot_source_cut_failure_blocks_enable_hold() {
     }
 
     for trigger in [
+        BootCutTrigger::DisablePort,
         BootCutTrigger::EnablePort,
         BootCutTrigger::VbusAlert,
         BootCutTrigger::InitialSync,
         BootCutTrigger::RecoverFromReset,
     ] {
         let mut h = hold_harness();
-        let tcpc = Arc::clone(&h.tcpc);
-        h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
+        if !matches!(trigger, BootCutTrigger::DisablePort) {
+            let tcpc = Arc::clone(&h.tcpc);
+            h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
+            // Cold-boot `set_enabled(false)` already confirmed boot VBUS off, so restore `Unknown`
+            // here to exercise the pre-sync disabled triggers.
+            h.tcpc.port.state.lock().runner.hw.vbus_source = crate::power::SourceState::Unknown;
+        }
 
         h.tcpc.hw().faults.source_disable = Fault::Always;
         match trigger {
+            BootCutTrigger::DisablePort => {
+                let tcpc = Arc::clone(&h.tcpc);
+                assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
+            }
             BootCutTrigger::EnablePort => {
                 let tcpc = Arc::clone(&h.tcpc);
                 assert!(h.run(async move { tcpc.set_enabled(true, None).await }).is_err());

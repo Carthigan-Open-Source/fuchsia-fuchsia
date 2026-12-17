@@ -106,6 +106,11 @@ impl DetectOpts {
 pub(crate) const STUCK_VBUS_DISABLED_ERR: &str =
     "VBUS or VCONN sourcing could not be stopped; the port is disabled";
 
+struct DisableSourceCut {
+    all_off: bool,
+    vbus_cut: bool,
+}
+
 impl<T: Typec> PortActor<'_, T> {
     /// Cuts any startup-unknown VCONN or VBUS source, recording `SourceStuck` if stopping
     /// fails while `Disabled` (or self-disabling if enabled).
@@ -339,9 +344,23 @@ impl<T: Typec> PortActor<'_, T> {
             }
             DesiredHw { role, discharge, ..DesiredHw::default() }
         };
+        let had_role_target = desired.role.is_some();
         let outcome = self.reconcile_hw(desired).await;
         if let Some(e) = outcome.role_err {
             log::warn!("Failed to retry Sink ROLE_CONTROL commit: {e:?}");
+        } else if had_role_target
+            && let Some(orientation) = self.orientation()
+            && let Err(e) = self
+                .apply_configure_attached(
+                    "configure attached Sink controller state after deferred commit",
+                    PowerRole::Sink,
+                    orientation,
+                )
+                .await
+        {
+            log::warn!(
+                "Failed to configure attached state after deferred Sink ROLE_CONTROL commit: {e:?}"
+            );
         }
     }
 
@@ -898,20 +917,29 @@ impl<T: Typec> PortActor<'_, T> {
         outcome
     }
 
-    /// Rewrites `ROLE_CONTROL::FORCE_OPEN` (and optionally closes an unclosed disabled sink path)
-    /// while disabled.
+    /// Rewrites `ROLE_CONTROL::FORCE_OPEN` (and optionally closes an unclosed disabled sink path or
+    /// clears pending attached controller state once sourcing is off) while disabled.
     async fn reconcile_disabled_hw(self, sync: DisabledSync) -> Result<()> {
         debug_assert!(self.is_disabled());
         let full = matches!(sync, DisabledSync::Full);
-        let (needs_role, needs_sink) = {
+        let (needs_role, needs_sink, needs_clear) = {
             let state = self.state();
             (
                 !state.runner.hw.role_sync.is_role_synced(),
                 full && state.has_unclosed_disabled_sink(),
+                full && !state.runner.hw.is_any_source_enabled() && state.runner.hw.needs_clear_attached,
             )
         };
-        if !needs_role && !needs_sink {
+        if !needs_role && !needs_sink && !needs_clear {
             return Ok(());
+        }
+        let clear_err = if needs_clear && !needs_role {
+            self.ensure_attached_cleared().await.err()
+        } else {
+            None
+        };
+        if !needs_role && !needs_sink {
+            return clear_err.map_or(Ok(()), Err);
         }
         let outcome = self
             .reconcile_hw(DesiredHw {
@@ -929,6 +957,9 @@ impl<T: Typec> PortActor<'_, T> {
             return Err(e);
         }
         if let Some(e) = outcome.sink_err {
+            return Err(e);
+        }
+        if let Some(e) = clear_err {
             return Err(e);
         }
         Ok(())
@@ -1030,18 +1061,91 @@ impl<T: Typec> PortActor<'_, T> {
         }
     }
 
-    /// Disables the port: forces `ROLE_CONTROL` open first, then stops VBUS sourcing, detaches any
-    /// partner, closes the sink path, bleeds any residual Source VBUS, and invokes
-    /// [`Typec::on_port_disabled`]. If `FORCE_OPEN` fails, non-Source states stay unchanged, while
-    /// an active Source session cuts VBUS, detaches to stop external Source VBUS, and holds a
-    /// steady Sink in `AttachWait.SRC` (`Held`) (or resets an already-disconnecting Source session
-    /// to `Unattached`) until CC changes or disable is retried.
-    pub(crate) async fn disable_port(self, reply: oneshot::Sender<Result<()>>) -> CommandReplies {
+    /// Cuts active or boot-unknown VCONN (via `ensure_vconn_off`, matching `cut_sourced_power`)
+    /// and active or boot-unknown Source VBUS (via `ensure_vbus_source_off`, matching
+    /// `ensure_boot_sources_off`) before `FORCE_OPEN`.
+    async fn stop_sources_for_disable(self) -> DisableSourceCut {
+        let (was_sourcing_session, was_sourcing_hw, vconn_unknown, vbus_unknown) = {
+            let state = self.state();
+            (
+                state.machine.typec_state().is_sourcing_vbus()
+                    || state.runner.hw.is_any_source_enabled(),
+                state.runner.hw.is_source_enabled(),
+                state.runner.hw.vconn == SourceState::Unknown && state.machine.vconn_source,
+                state.runner.hw.vbus_source == SourceState::Unknown,
+            )
+        };
+        if !was_sourcing_session && !vconn_unknown && !vbus_unknown {
+            return DisableSourceCut { all_off: true, vbus_cut: false };
+        }
+        let vconn_off = self.ensure_vconn_off().await.is_ok();
+        let vbus_off = self.ensure_vbus_source_off().await.is_ok();
+        DisableSourceCut { all_off: vconn_off && vbus_off, vbus_cut: was_sourcing_hw && vbus_off }
+    }
+
+    async fn bleed_source_and_detach(self, vbus_cut: bool, was_attached: bool, context: &str) {
+        if vbus_cut {
+            let _ = self.arm_residual_vbus_discharge(context).await;
+        }
+        if was_attached {
+            self.notify_detached().await;
+        }
+    }
+
+    async fn handle_failed_force_open(self, err: anyhow::Error, vbus_cut: bool) -> anyhow::Error {
         enum FailedSourceDisable {
             HoldPartner,
             EnterUnattached,
         }
 
+        log::error!("Failed to disable the port: {err:?}");
+        let tear_down_source = {
+            let mut state = self.state();
+            state.machine.telemetry.disable_failure_count += 1;
+            if state.machine.typec_state().is_sourcing_vbus() {
+                let disconnecting =
+                    state.machine.debounce_timer() == Some(DebounceTimer::SrcDisconnect);
+                let was_attached = state.begin_forced_detach();
+                debug_assert!(was_attached);
+                Some(if disconnecting {
+                    state.reset_connection();
+                    state.runner.hw.role_sync.mark_detection_pending();
+                    FailedSourceDisable::EnterUnattached
+                } else {
+                    state.hold_detached_source();
+                    FailedSourceDisable::HoldPartner
+                })
+            } else {
+                None
+            }
+        };
+        let was_attached = tear_down_source.is_some();
+        let context = if was_attached {
+            "after failed Source port disable"
+        } else {
+            "after failed port disable"
+        };
+        self.bleed_source_and_detach(vbus_cut, was_attached, context).await;
+        if let Some(teardown) = tear_down_source {
+            if matches!(teardown, FailedSourceDisable::EnterUnattached) {
+                self.on_unattached().await;
+            }
+        } else {
+            debug_assert!(!self.is_vbus_source_enabled() && !self.is_vconn_enabled());
+        }
+        self.maybe_start_vsafe0v_timer(context).await;
+        err
+    }
+
+    /// Disables the port: stops VCONN and VBUS sourcing first, clears attached controller state
+    /// (unless sourcing stayed stuck), forces `ROLE_CONTROL` open, bleeds any residual Source VBUS,
+    /// detaches any partner, closes the sink path, and invokes [`Typec::on_port_disabled`]. If
+    /// `FORCE_OPEN` fails, non-Source sessions keep attach configuration cleared for the rest of
+    /// that session and otherwise stay unchanged (unless stopping sourcing failed), while an active
+    /// Source session bleeds residual VBUS, detaches to stop external Source VBUS, and holds a
+    /// steady Sink in `AttachWait.SRC` (`Held`) (or resets an already-disconnecting Source session
+    /// to `Unattached`) until CC changes or disable is retried.
+    pub(crate) async fn disable_port(self, reply: oneshot::Sender<Result<()>>) -> CommandReplies {
         if self.state().machine.is_disabled() {
             let (mut replies, try_cut) = {
                 let mut state = self.state();
@@ -1062,54 +1166,30 @@ impl<T: Typec> PortActor<'_, T> {
             replies.push((reply, res));
             return replies;
         }
+        // Stop VCONN and Source VBUS before clearing attached state (`Figure 4-25` p.95); if
+        // cutting fails, `disable_while_sourcing` skips `clear_attached` before `FORCE_OPEN`
+        // (`Connected_Invalid`, `Figure 4-19` p.89, `§4.6` p.88) until sourcing later stops.
+        let cut = self.stop_sources_for_disable().await;
+        if !cut.all_off {
+            let was_attached = self.state().detach_and_reset_connection();
+            self.bleed_source_and_detach(
+                cut.vbus_cut,
+                was_attached,
+                "after disabling Source session",
+            )
+            .await;
+            self.disable_while_sourcing(was_attached).await;
+            return vec![(reply, Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR)))];
+        }
         if let Err(e) = self.set_role_control(RoleControl::FORCE_OPEN).await {
-            log::error!("Failed to disable the port: {e:?}");
-            let tear_down_source = {
-                let mut state = self.state();
-                state.machine.telemetry.disable_failure_count += 1;
-                if state.machine.typec_state().is_sourcing_vbus() {
-                    let disconnecting =
-                        state.machine.debounce_timer() == Some(DebounceTimer::SrcDisconnect);
-                    let was_attached = state.begin_forced_detach();
-                    debug_assert!(was_attached);
-                    Some(if disconnecting {
-                        state.reset_connection();
-                        state.runner.hw.role_sync.mark_detection_pending();
-                        FailedSourceDisable::EnterUnattached
-                    } else {
-                        state.hold_detached_source();
-                        FailedSourceDisable::HoldPartner
-                    })
-                } else {
-                    None
-                }
-            };
-            if let Some(teardown) = tear_down_source {
-                // Stop external Source VBUS via `on_partner_detached`; keep a steady Sink held in
-                // `AttachWait.SRC` so `Rp` still on CC cannot re-source VBUS until CC changes or
-                // disable succeeds (skipping the hold and restoring `Unattached` handling when
-                // `tSRCDisconnect` was already running so a same-orientation replug is not
-                // absorbed), and bleed residual VBUS toward `vSafe0V`.
-                if !self.cut_source_and_detach(true, "after failed Source port disable").await {
-                    self.disable_while_sourcing(true).await;
-                    return vec![(reply, Err(e))];
-                }
-                if matches!(teardown, FailedSourceDisable::EnterUnattached) {
-                    self.on_unattached().await;
-                }
-                self.maybe_start_vsafe0v_timer("after failed Source port disable").await;
-                return vec![(reply, Err(e))];
-            }
-            debug_assert!(!self.state().runner.hw.is_any_source_enabled());
-            self.maybe_start_vsafe0v_timer("after failed port disable").await;
-            return vec![(reply, Err(e))];
+            return vec![(reply, Err(self.handle_failed_force_open(e, cut.vbus_cut).await))];
         }
         // Evaluated before transitioning to `Disabled`, while `allows_vsafe0v_disarm()` and
         // `is_sourcing_vbus()` still describe the session just ended.
         let (was_attached, was_sourcing, disarm_failed_in_sink_session) = {
             let mut state = self.state();
-            let was_sourcing = state.machine.typec_state().is_sourcing_vbus()
-                || state.runner.hw.is_source_enabled();
+            debug_assert!(!state.runner.hw.is_any_source_enabled());
+            let was_sourcing = cut.vbus_cut || state.machine.typec_state().is_sourcing_vbus();
             let disarm_failed_in_sink_session =
                 state.runner.hw.vbus_discharge.is_unconfirmed_enabled()
                     && !state.machine.allows_vsafe0v_disarm()
@@ -1120,10 +1200,10 @@ impl<T: Typec> PortActor<'_, T> {
             state.runner.disabled_at = Some(fasync::BootInstant::now());
             (was_attached, was_sourcing, disarm_failed_in_sink_session)
         };
-        // Cut VBUS this port was sourcing and bleed residual rail before partner callbacks
+        // Bleed any residual VBUS from a stopped Source session before partner detach callbacks
         // (R2.5 §4.5.2.2.9.2).
-        let cut_ok =
-            self.cut_source_and_detach(was_attached, "after disabling Source session").await;
+        self.bleed_source_and_detach(cut.vbus_cut, was_attached, "after disabling Source session")
+            .await;
         // Close the sink path before updating discharge: CC is open (`> zOPEN`, R2.5 §4.5.2.2.1),
         // so `COMMAND.DisableSinkVbus` (`0x44`, TCPCI Table 4-27) safely cuts the sink path while
         // non-Source sessions only retry a stuck disarm fault without clamping live partner VBUS.
@@ -1136,20 +1216,6 @@ impl<T: Typec> PortActor<'_, T> {
             })
             .await;
         self.maybe_start_vsafe0v_timer("after disabling the port").await;
-        if !cut_ok {
-            log::error!("VBUS or VCONN sourcing could not be stopped; leaving the port disabled");
-            {
-                let mut state = self.state();
-                state.machine.telemetry.source_stuck_count += 1;
-                state.machine.disabled_reason = Some(DisabledReasonLabel::SourceStuck);
-            }
-            self.on_port_disabled(
-                DisableReason::SourceStuck { detached_partner: was_attached },
-                self.wake_lease,
-            )
-            .await;
-            return vec![(reply, Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR)))];
-        }
         self.on_port_disabled(
             DisableReason::Requested { detached_partner: was_attached },
             self.wake_lease,
@@ -1439,6 +1505,7 @@ impl<T: Typec> PortActor<'_, T> {
             // discharge; enabled updates discharge first and writes `PortType`'s `ROLE_CONTROL`
             // directly (rather than forcing `FORCE_OPEN` + `tErrorRecovery`) so fixed-`Rd`
             // controllers can recover (callers wanting `tErrorRecovery` can toggle `set_enabled`).
+            debug_assert!(!actor.state().runner.hw.needs_clear_attached);
             let outcome = actor
                 .reconcile_hw(DesiredHw {
                     role: Some(RoleTarget::Disabled(Target::retry(RoleControl::FORCE_OPEN))),
@@ -1739,16 +1806,19 @@ impl<T: Typec> PortActor<'_, T> {
     /// fails.
     async fn attach_partner(self, role: PowerRole) -> Result<()> {
         let desired_role = desired_attach_role(&self.state(), role);
+        let mut configured_attached = false;
         let res = async {
             debug_assert!(
                 role != PowerRole::Sink || !self.state().runner.hw.is_any_source_enabled()
             );
             // A cold-boot attach or an `AttachWait` whose `ROLE_CONTROL` write failed may still
             // have `DRP = 1`: commit `DRP = 0` before touching `POWER_CONTROL` (TCPCI Figure 4-19)
-            // or attaching (`Attached.SRC` must fail rather than source 5 V while toggling), then
-            // close/open the sink path and disarm any active discharge. Disarm strictly before
-            // sourcing `vSafe5V`; warn and continue on Sink attach so a sticky disarm fault does
-            // not block charging against live partner VBUS.
+            // or attaching (`Attached.SRC` must fail rather than source 5 V while toggling), close
+            // or open the sink path and disarm any active discharge, then configure attached
+            // controller state. Source configures before enabling VCONN and VBUS (TCPCI Figure
+            // 4-24) and aborts on failure; Sink intentionally opens the sink path in `reconcile_hw`
+            // before `configure_attached` (differing from Figure 4-24) so a dead-battery / live
+            // charging path is prioritized and logs-and-continues on optional attach-config error.
             match role {
                 PowerRole::Source => {
                     self.reconcile_hw_strict(DesiredHw {
@@ -1756,6 +1826,21 @@ impl<T: Typec> PortActor<'_, T> {
                         sink: Some(Target::retry(false)),
                         discharge: Some(Target::retry(false)),
                     })
+                    .await?;
+                    // Clear any cold-boot or previously failed `clear_attached` state even when
+                    // `desired_role` is `None` (static `Rp/Rp`), before configuring attached state.
+                    self.ensure_attached_cleared().await?;
+                    let orientation = self.orientation().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Attached.SRC requires resolved CC orientation before configure_attached"
+                        )
+                    })?;
+                    configured_attached = true;
+                    self.apply_configure_attached(
+                        "configure attached Source controller state",
+                        PowerRole::Source,
+                        orientation,
+                    )
                     .await?;
                     // Enable VCONN before VBUS (R2.5 Table 4-32 Note 1, TCPCI Figure 4-24).
                     let vconn_orientation = self.state().machine.vconn_orientation();
@@ -1773,12 +1858,35 @@ impl<T: Typec> PortActor<'_, T> {
                             discharge: Some(Target::retry(false)),
                         })
                         .await;
-                    if let Some(e) = outcome.role_err {
+                    if let Some(ref e) = outcome.role_err {
                         log::warn!("Failed to commit Sink ROLE_CONTROL: {e:?}");
                         self.state().machine.telemetry.sink_role_commit_failure_count += 1;
                     }
                     if let Some(e) = outcome.sink_err {
                         return Err(e);
+                    }
+                    if outcome.role_err.is_none()
+                        && let Some(orientation) = self.orientation()
+                    {
+                        if self.ensure_attached_cleared().await.is_ok() {
+                            configured_attached = true;
+                            if let Err(e) = self
+                                .apply_configure_attached(
+                                    "configure attached Sink controller state",
+                                    PowerRole::Sink,
+                                    orientation,
+                                )
+                                .await
+                            {
+                                log::warn!(
+                                    "Failed to configure attached Sink controller state: {e:?}"
+                                );
+                            }
+                        } else {
+                            log::warn!(
+                                "Skipping attached Sink controller configuration after clear_attached failure"
+                            );
+                        }
                     }
                 }
             }
@@ -1810,6 +1918,11 @@ impl<T: Typec> PortActor<'_, T> {
                     self.disable_while_sourcing(false).await;
                     return Err(e);
                 }
+            }
+            // Best-effort: logs and leaves `needs_clear_attached` set so the next role write retries.
+            debug_assert!(!self.state().runner.hw.is_any_source_enabled());
+            if configured_attached {
+                let _ = self.ensure_attached_cleared().await;
             }
             return Err(e);
         }
@@ -2196,6 +2309,7 @@ impl PortState {
         self.reset_connection();
         self.cancel_vsafe0v_timer();
         self.runner.hw = HardwareState::new();
+        self.runner.hw.needs_clear_attached = false;
         self.runner.was_sourcing_vconn = false;
         self.runner.discharge_timer.clear();
         self.runner.detection_retry.clear();

@@ -16,6 +16,8 @@ pub(in crate::tests) enum HwWrite {
     Discharge(bool),
     Source(bool),
     Vconn(Option<fconnector::Orientation>),
+    ConfigureAttached(PowerRole, fconnector::Orientation),
+    ClearAttached,
 }
 
 /// Fault injection schedule for a [`super::FakeTcpc`] operation.
@@ -78,6 +80,8 @@ pub(in crate::tests) struct Faults {
     pub(in crate::tests) source_disable: Fault,
     pub(in crate::tests) vconn_enable: Fault,
     pub(in crate::tests) vconn_disable: Fault,
+    pub(in crate::tests) configure_attached: Fault,
+    pub(in crate::tests) clear_attached: Fault,
     pub(in crate::tests) attach: Fault,
 }
 
@@ -96,6 +100,8 @@ impl Faults {
             source_disable,
             vconn_enable,
             vconn_disable,
+            configure_attached,
+            clear_attached,
             attach,
         } = self;
         for fault in [
@@ -111,6 +117,8 @@ impl Faults {
             source_disable,
             vconn_enable,
             vconn_disable,
+            configure_attached,
+            clear_attached,
             attach,
         ] {
             fault.clear_on_reset();
@@ -298,6 +306,9 @@ pub(in crate::tests) struct HwState {
     pub(in crate::tests) hw_discharge: Option<bool>,
     pub(in crate::tests) hw_vconn: Option<bool>,
     pub(in crate::tests) hw_discharge_bleeding: bool,
+    pub(in crate::tests) hw_attached_configured: bool,
+    pub(in crate::tests) vbus_cut_failed: bool,
+    pub(in crate::tests) vconn_cut_failed: bool,
     pub(super) writes: WriteLog,
     pub(super) events: Vec<CallbackEvent>,
     pub(in crate::tests) cc_read_count: usize,
@@ -305,6 +316,8 @@ pub(in crate::tests) struct HwState {
     pub(in crate::tests) unattached_count: usize,
     pub(in crate::tests) toggle_count: usize,
     pub(in crate::tests) discharge_write_attempts: usize,
+    pub(in crate::tests) configure_attached_attempts: usize,
+    pub(in crate::tests) clear_attached_attempts: usize,
     pub(in crate::tests) source_enabled_at_attach: Option<bool>,
     pub(in crate::tests) source_enabled_at_detach: Option<bool>,
     pub(in crate::tests) reentrant_query_in_callbacks: bool,
@@ -326,6 +339,9 @@ impl HwState {
             hw_discharge: None,
             hw_vconn: None,
             hw_discharge_bleeding: false,
+            hw_attached_configured: false,
+            vbus_cut_failed: false,
+            vconn_cut_failed: false,
             writes: WriteLog::default(),
             events: Vec::new(),
             cc_read_count: 0,
@@ -333,6 +349,8 @@ impl HwState {
             unattached_count: 0,
             toggle_count: 0,
             discharge_write_attempts: 0,
+            configure_attached_attempts: 0,
+            clear_attached_attempts: 0,
             source_enabled_at_attach: None,
             source_enabled_at_detach: None,
             reentrant_query_in_callbacks: false,
@@ -357,11 +375,16 @@ impl HwState {
         self.hw_discharge = None;
         self.hw_vconn = None;
         self.hw_discharge_bleeding = false;
+        self.hw_attached_configured = false;
+        self.vbus_cut_failed = false;
+        self.vconn_cut_failed = false;
         self.hw_sink = None;
         self.hw_role = None;
         self.writes.clear_all();
         self.events.clear();
         self.discharge_write_attempts = 0;
+        self.configure_attached_attempts = 0;
+        self.clear_attached_attempts = 0;
     }
 }
 

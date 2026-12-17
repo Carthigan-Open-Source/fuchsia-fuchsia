@@ -26,6 +26,7 @@ const INSPECTOR_PROP_VCONN_ENABLED: &str = "vconn_enabled";
 const INSPECTOR_PROP_VBUS_DISCHARGE_ARMED: &str = "vbus_discharge_armed";
 const INSPECTOR_PROP_VBUS_SINK_ENABLED: &str = "vbus_sink_enabled";
 const INSPECTOR_PROP_ROLE_CONTROL_SYNCED: &str = "role_control_synced";
+const INSPECTOR_PROP_NEEDS_CLEAR_ATTACHED: &str = "needs_clear_attached";
 const INSPECTOR_PROP_DISABLED_REASON: &str = "disabled_reason";
 const INSPECTOR_PROP_ROLE_CONTROL: &str = "role_control";
 const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
@@ -94,6 +95,7 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         INSPECTOR_PROP_ROLE_CONTROL_SYNCED,
         state.runner.hw.role_sync.is_role_synced(),
     );
+    node.record_bool(INSPECTOR_PROP_NEEDS_CLEAR_ATTACHED, state.runner.hw.needs_clear_attached);
     if let Some(reason) = machine.disabled_reason {
         node.record_string(INSPECTOR_PROP_DISABLED_REASON, reason.as_str());
     }

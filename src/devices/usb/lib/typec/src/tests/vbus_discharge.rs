@@ -2000,6 +2000,7 @@ async fn test_write_vbus_sink_unsupported_and_stuck_open() {
 async fn test_reconcile_hw_write_ordering() {
     let scope = fasync::Scope::new();
     let tcpc = FakeTcpc::new(&scope, OPEN);
+    tcpc.set_needs_clear_attached(false);
 
     // `BeforePower` role -> close sink -> arm discharge.
     let outcome = PortActor::new(&tcpc, None)
@@ -2058,6 +2059,7 @@ async fn test_reconcile_hw_write_ordering() {
 async fn test_reconcile_hw_strict_aborts_on_first_error() {
     let scope = fasync::Scope::new();
     let tcpc = FakeTcpc::new(&scope, OPEN);
+    tcpc.set_needs_clear_attached(false);
 
     tcpc.hw().faults.role_write = Fault::Once;
     PortActor::new(&tcpc, None)
@@ -2111,6 +2113,7 @@ async fn test_reconcile_hw_strict_aborts_on_first_error() {
 async fn test_reconcile_hw_best_effort_continues_and_records_errors() {
     let scope = fasync::Scope::new();
     let tcpc = FakeTcpc::new(&scope, OPEN);
+    tcpc.set_needs_clear_attached(false);
     tcpc.hw().faults.role_write = Fault::Always;
     tcpc.hw().faults.sink = Fault::Always;
 

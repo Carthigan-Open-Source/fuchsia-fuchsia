@@ -418,10 +418,30 @@ async fn test_handle_vconn_fault_and_inspect() {
     tcpc.hw().faults.vconn_disable = Fault::Always;
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert!(tcpc.is_disabled() && tcpc.is_vconn_enabled());
+    assert!(tcpc.hw().hw_attached_configured);
     tcpc.hw().faults.vconn_disable = Fault::Ok;
     tcpc.handle_vconn_fault(None).await.unwrap();
     assert!(!tcpc.is_vconn_enabled());
+    assert!(!tcpc.hw().hw_attached_configured);
     assert_eq!(tcpc.telemetry().vconn_fault_count, 2);
+
+    // If `clear_attached` fails while `handle_vconn_fault` cuts stuck VCONN on a disabled port,
+    // a subsequent VBUS alert still clears attached state via `retry_stuck_sources`.
+    tcpc.set_cc(OPEN);
+    tcpc.set_enabled(true, None).await.unwrap();
+    settle_cc(&tcpc, SRC_RD_RA_CC1).await;
+    tcpc.hw().faults.vconn_disable = Fault::Always;
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.hw().hw_attached_configured);
+    tcpc.hw().faults.vconn_disable = Fault::Ok;
+    tcpc.hw().faults.clear_attached = Fault::Always;
+    tcpc.handle_vconn_fault(None).await.unwrap();
+    assert!(!tcpc.is_vconn_enabled());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.telemetry().vconn_fault_count, 3);
+    tcpc.hw().faults.clear_attached = Fault::Ok;
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert!(!tcpc.hw().hw_attached_configured);
 }
 
 /// Verifies that R2.5 Table 4-34's 240 ms `tErrorRecovery` minimum applies when the port was

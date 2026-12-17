@@ -41,6 +41,10 @@ rustc_library(
     name = "typec",
     srcs = _LIB_SRCS,
     edition = "2024",
+    visibility = [
+        "//src/devices/usb:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
     deps = _LIB_DEPS,
 )
 

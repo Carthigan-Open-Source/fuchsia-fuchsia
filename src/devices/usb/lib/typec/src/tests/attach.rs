@@ -4,6 +4,20 @@
 
 use super::*;
 
+const RETRY_ATTEMPTS: usize = 2;
+
+fn assert_write_order(writes: &[HwWrite], matchers: &[&dyn Fn(&HwWrite) -> bool]) {
+    let mut prev_pos = None;
+    for (step, matches) in matchers.iter().enumerate() {
+        let start = prev_pos.map_or(0, |p| p + 1);
+        let rel_pos = writes[start..]
+            .iter()
+            .position(|op| matches(op))
+            .unwrap_or_else(|| panic!("missing write step {step} after index {start}: {writes:?}"));
+        prev_pos = Some(start + rel_pos);
+    }
+}
+
 /// Verifies that attach debounce handles cancellation, role/pin swaps during `tCCDebounce`, and
 /// `on_partner_attached` failure rollback.
 #[fuchsia::test(logging = false)]
@@ -335,4 +349,1110 @@ fn test_sink_open_glitch_restarts_cc_debounce() {
         assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
         h.cancel_scope();
     }
+}
+
+/// Verifies that `clear_attached` retries once on transient errors and aborts `FORCE_OPEN`,
+/// `DRP = 1`, and `look_for_connection` until clearing succeeds.
+#[fuchsia::test(logging = false)]
+async fn test_clear_attached_retries_and_blocks_force_open_drp_and_look4connection() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    // 1. Transient single failure on Sink detach retries once and clears before DRP / L4C.
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.clear_attached = Fault::Once;
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.clear_hw_writes();
+    let toggles_before = tcpc.hw().toggle_count;
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().toggle_count, toggles_before + 1);
+    assert!(!tcpc.is_detection_pending());
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[&|op| *op == HwWrite::Sink(false), &|op| *op == HwWrite::ClearAttached, &|op| {
+            *op == HwWrite::Role(PortType::Drp(TryRole::None).role_control())
+        }],
+    );
+
+    // 2. Persistent `clear_attached` failure on `set_enabled(false)` aborts before `FORCE_OPEN`.
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.clear_attached = Fault::Always;
+    tcpc.hw().clear_attached_attempts = 0;
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.telemetry().disable_failure_count, 1);
+    assert_eq!(tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert!(!tcpc.is_disabled());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_ne!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+
+    tcpc.hw().faults.clear_attached = Fault::Ok;
+    tcpc.clear_hw_writes();
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert!(tcpc.is_disabled());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[
+            &|op| *op == HwWrite::ClearAttached,
+            &|op| *op == HwWrite::Role(RoleControl::FORCE_OPEN),
+            &|op| *op == HwWrite::Sink(false),
+        ],
+    );
+    tcpc.set_cc(OPEN);
+    tcpc.set_vbus_present(false);
+    tcpc.set_enabled(true, None).await.unwrap();
+
+    // 3. Persistent `clear_attached` failure on Sink detach holds off DRP / L4C and recovers on alert.
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.clear_attached = Fault::Always;
+    let toggles_before = tcpc.hw().toggle_count;
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(tcpc.hw().hw_attached_configured);
+    assert!(tcpc.is_detection_pending());
+    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
+    assert_eq!(tcpc.hw().toggle_count, toggles_before);
+
+    tcpc.hw().faults.clear_attached = Fault::Ok;
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert!(!tcpc.is_detection_pending());
+    assert_eq!(tcpc.hw().toggle_count, toggles_before + 1);
+    assert_eq!(tcpc.hw().hw_role, Some(PortType::Drp(TryRole::None).role_control()));
+}
+
+/// Verifies that a DRP Sink attach skips `configure_attached` while `ROLE_CONTROL` remains at
+/// `DRP = 1` and completes it once `reconcile_settled_faults` commits static `Rd`.
+#[fuchsia::test(logging = false)]
+async fn test_sink_attach_skips_configure_attached_while_drp_until_role_commits() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    tcpc.hw().faults.role_write = Fault::Always;
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.hw().hw_role, Some(PortType::Drp(TryRole::None).role_control()));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.telemetry().sink_role_commit_failure_count, 1);
+
+    tcpc.hw().faults.role_write = Fault::Ok;
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+
+    // 2. Persistent `configure_attached` failure during deferred commit still commits `Rd`, keeps
+    // `AttachedSnk`, and retains cleanup tracking for detach.
+    tcpc.hw().faults.role_write = Fault::Always;
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert!(!tcpc.needs_clear_attached());
+
+    tcpc.hw().faults.role_write = Fault::Ok;
+    tcpc.hw().faults.configure_attached = Fault::Always;
+    tcpc.hw().configure_attached_attempts = 0;
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
+    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
+    assert!(tcpc.needs_clear_attached());
+
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
+    assert!(!tcpc.needs_clear_attached());
+}
+
+/// Verifies that Source attach configures attached controller state before enabling Source VBUS
+/// (TCPCI Figure 4-24), retries a transient `configure_attached` error once, and holds the partner
+/// without pulsing VBUS on persistent `configure_attached` failure.
+#[fuchsia::test(logging = false)]
+async fn test_source_attach_configures_attached_before_vbus_and_avoids_pulse_on_error() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    // 1. Transient `configure_attached` failure retries once and configures strictly before VBUS.
+    tcpc.hw().faults.configure_attached = Fault::Once;
+    tcpc.hw().configure_attached_attempts = 0;
+    tcpc.clear_hw_writes();
+    settle_cc(&tcpc, SRC_CC1).await;
+
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(tcpc.is_vbus_source_enabled());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[&|op| matches!(op, HwWrite::ConfigureAttached(..)), &|op| *op == HwWrite::Source(true)],
+    );
+
+    settle_cc(&tcpc, OPEN).await;
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+
+    // 2. Persistent `configure_attached` failure aborts before sourcing VBUS and clears state.
+    tcpc.hw().faults.configure_attached = Fault::Always;
+    tcpc.hw().configure_attached_attempts = 0;
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.clear_hw_writes();
+    settle_cc(&tcpc, SRC_CC1).await;
+
+    assert!(tcpc.hold_reason().is_some());
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
+    assert!(!tcpc.hw_writes().contains(&HwWrite::Source(true)));
+}
+
+/// Verifies that Source unplug (`EnterUnattached`), `handle_vbus_fault`, and `set_enabled(false)`
+/// all cut Source VBUS strictly before clearing attached controller state, and clear attached state
+/// before returning `ROLE_CONTROL` to `DRP` / `look_for_connection` or `FORCE_OPEN` (TCPCI Figure
+/// 4-25).
+#[fuchsia::test(logging = false)]
+async fn test_source_detach_and_fault_cut_vbus_before_clear_attached() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    // 1. Natural Source detach cuts VBUS before `clear_attached`, then sets DRP + Look4Connection.
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.clear_hw_writes();
+    let toggles_before = tcpc.hw().toggle_count;
+    settle_cc(&tcpc, OPEN).await;
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().toggle_count, toggles_before + 1);
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[
+            &|op| *op == HwWrite::Source(false),
+            &|op| *op == HwWrite::ClearAttached,
+            &|op| matches!(op, HwWrite::Role(rc) if rc.drp),
+        ],
+    );
+
+    // 2. VBUS fault while sourcing cuts VBUS strictly before `clear_attached` while holding partner.
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.clear_hw_writes();
+    tcpc.handle_vbus_fault(None).await.unwrap();
+    assert!(tcpc.hold_reason().is_some());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[&|op| *op == HwWrite::Source(false), &|op| *op == HwWrite::ClearAttached],
+    );
+}
+
+/// Verifies that Sink `configure_attached` retries once on transient error and logs/continues on
+/// persistent error without blocking charging, while keeping cleanup tracking active for detach.
+#[fuchsia::test(logging = false)]
+async fn test_sink_configure_attached_retries_and_warns_without_blocking_charge() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    // 1. Transient `configure_attached` failure retries once and completes Sink attach.
+    tcpc.hw().faults.configure_attached = Fault::Once;
+    tcpc.hw().configure_attached_attempts = 0;
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
+
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(!tcpc.hw().hw_attached_configured);
+
+    // 2. Persistent `configure_attached` failure still enters `AttachedSnk`, invokes
+    // `on_partner_attached`, and still runs `clear_attached` on detach.
+    tcpc.hw().faults.configure_attached = Fault::Always;
+    tcpc.hw().configure_attached_attempts = 0;
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.clear_events();
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
+    );
+    assert!(tcpc.needs_clear_attached());
+
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
+    assert!(!tcpc.needs_clear_attached());
+}
+
+/// Verifies that when `set_enabled(false)` fails to write `RoleControl::FORCE_OPEN` while attached
+/// as a Sink, `disable_port` clears attached controller state before `FORCE_OPEN` without
+/// re-invoking `configure_attached`.
+#[fuchsia::test(logging = false)]
+async fn test_sink_disable_force_open_failure_clears_attached_without_restore() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.role_write = Fault::Always;
+    tcpc.hw().configure_attached_attempts = 0;
+    tcpc.clear_hw_writes();
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(!tcpc.is_disabled());
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert!(!tcpc.needs_clear_attached());
+    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
+    assert_eq!(tcpc.hw_writes(), vec![HwWrite::ClearAttached]);
+}
+
+/// Verifies that when `set_enabled(false)` fails `FORCE_OPEN` from `Attached.SRC` and cutting
+/// VBUS or VCONN also fails, `disable_port` still invokes `on_partner_detached`, arms residual
+/// discharge if VBUS stopped while VCONN stayed stuck, and self-disables with `SourceStuck`.
+#[fuchsia::test(logging = false)]
+async fn test_disable_from_attached_source_cuts_and_detaches_when_force_open_and_cut_fail() {
+    const SRC_RD_RA_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRa);
+
+    // VBUS cut succeeds while VCONN cut and `FORCE_OPEN` fail: residual discharge arms before
+    // detaching and self-disabling.
+    let scope = fasync::Scope::new();
+    let port = default_test_port(&scope).with_vconn_source(true);
+    let tcpc = FakeTcpc::new_drp_with_port(port, OPEN);
+    tcpc.sync_initial_state(None).await.unwrap();
+    settle_cc(&tcpc, SRC_RD_RA_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(tcpc.is_vconn_enabled());
+
+    tcpc.clear_events();
+    tcpc.clear_hw_writes();
+    tcpc.set_vsafe0v(false);
+    tcpc.hw().faults.vconn_disable = Fault::Always;
+    tcpc.hw().faults.role_write = Fault::Always;
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert!(tcpc.is_vconn_enabled());
+    assert!(tcpc.is_vbus_discharge_armed());
+    assert!(tcpc.hw_writes().contains(&HwWrite::Source(false)));
+    assert!(tcpc.hw_writes().contains(&HwWrite::Discharge(true)));
+    assert_eq!(
+        tcpc.events(),
+        vec![
+            CallbackEvent::Detached { lease: false },
+            CallbackEvent::PortDisabled {
+                reason: DisableReason::SourceStuck { detached_partner: true },
+                role: Some(RESOLVED_SRC),
+                lease: false,
+            },
+        ]
+    );
+}
+
+/// Verifies that cold-boot `sync_initial_state` and cold-boot `set_enabled(false)` both run
+/// `clear_attached` before presenting `Unattached` `ROLE_CONTROL` / `Look4Connection` or
+/// `FORCE_OPEN`, with cold-boot `set_enabled(false)` cutting unknown bootloader VCONN (when
+/// `with_vconn_source(true)`) and Source VBUS beforehand.
+#[fuchsia::test]
+async fn test_cold_boot_clear_attached_runs_before_unattached_and_disable() {
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, OPEN);
+    tcpc.hw().hw_attached_configured = true;
+    tcpc.sync_initial_state(None).await.unwrap();
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[&|op| *op == HwWrite::ClearAttached, &|op| matches!(op, HwWrite::Role(rc) if rc.drp)],
+    );
+
+    let scope = fasync::Scope::new();
+    let port = default_test_port(&scope).with_vconn_source(true);
+    let tcpc = FakeTcpc::new_drp_with_port(port, OPEN);
+    tcpc.hw().hw_attached_configured = true;
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert!(tcpc.is_disabled());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[
+            &|op| *op == HwWrite::Vconn(None),
+            &|op| *op == HwWrite::Source(false),
+            &|op| *op == HwWrite::ClearAttached,
+            &|op| *op == HwWrite::Role(RoleControl::FORCE_OPEN),
+        ],
+    );
+}
+
+/// Verifies that `set_port_type` `ErrorRecovery` teardown clears attached state before
+/// `FORCE_OPEN` without nested 4x retries on persistent `clear_attached` failure.
+#[fuchsia::test(logging = false)]
+fn test_port_type_error_recovery_clears_attached_without_nested_retry() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(100);
+    const ERROR_RECOVERY: zx::BootDuration = zx::BootDuration::from_millis(25);
+
+    let mut h = FakeTimeHarness::new(OPEN, |p| {
+        p.with_cc_debounce(CC_DEB).with_error_recovery(ERROR_RECOVERY)
+    });
+    h.sync(None).unwrap();
+
+    // 1. From `Attached.SRC`, `ClearAttached` runs strictly after `Source(false)` and before
+    // `FORCE_OPEN`.
+    h.cc_alert(SRC_CC1, None).unwrap();
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+
+    h.tcpc.clear_hw_writes();
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.set_port_type(PortType::Sink, None).await }).unwrap();
+    assert_write_order(
+        &h.tcpc.hw_writes(),
+        &[&|op| *op == HwWrite::Source(false), &|op| *op == HwWrite::ClearAttached, &|op| {
+            *op == HwWrite::Role(RoleControl::FORCE_OPEN)
+        }],
+    );
+    assert!(!h.tcpc.hw().hw_attached_configured);
+    h.advance_to_expiry(ERROR_RECOVERY);
+
+    // 2. From `Attached.SRC`, a persistent `clear_attached` error fails after 2 attempts (not 4).
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.set_port_type(PortType::Drp(TryRole::None), None).await }).unwrap();
+    h.cc_alert(SRC_CC1, None).unwrap();
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(h.tcpc.hw().hw_attached_configured);
+
+    h.tcpc.hw().faults.clear_attached = Fault::Always;
+    h.tcpc.hw().clear_attached_attempts = 0;
+    let tcpc = Arc::clone(&h.tcpc);
+    assert!(h.run(async move { tcpc.set_port_type(PortType::Sink, None).await }).is_err());
+    assert_eq!(h.tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert!(h.tcpc.hw().hw_attached_configured);
+    h.cancel_scope();
+}
+
+/// Verifies that entering `Try.SNK` (`STATIC_RD`) directly from cold-boot `AttachWait.SRC` clears
+/// any lingering attached controller state before writing static `ROLE_CONTROL`.
+#[fuchsia::test]
+fn test_cold_boot_try_snk_clears_attached_before_static_role_write() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(100);
+
+    let mut h = FakeTimeHarness::new(SRC_CC1, |p| {
+        p.with_port_type(PortType::Drp(TryRole::Sink)).with_cc_debounce(CC_DEB)
+    });
+    h.tcpc.set_vsafe0v(true);
+    h.tcpc.hw().hw_attached_configured = true;
+    h.sync(None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(h.tcpc.hw().hw_attached_configured);
+
+    h.tcpc.clear_hw_writes();
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
+    assert!(!h.tcpc.hw().hw_attached_configured);
+    assert_eq!(
+        h.tcpc.hw_writes(),
+        vec![
+            HwWrite::ClearAttached,
+            HwWrite::Role(RoleControl::STATIC_RD),
+            HwWrite::Discharge(false),
+        ]
+    );
+    h.cancel_scope();
+}
+
+/// Verifies that when cold-boot `set_enabled(false)` fails to cut unknown VCONN and fails
+/// `FORCE_OPEN` outside a Source session, the port self-disables with `SourceStuck`.
+#[fuchsia::test(logging = false)]
+async fn test_cold_boot_disable_stuck_vconn_and_force_open_failure_self_disables() {
+    let scope = fasync::Scope::new();
+    let port = default_test_port(&scope).with_vconn_source(true);
+    let tcpc = FakeTcpc::new_drp_with_port(port, OPEN);
+
+    tcpc.hw().faults.vconn_disable = Fault::Always;
+    tcpc.hw().faults.role_write = Fault::Always;
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.is_vconn_enabled());
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::PortDisabled {
+            reason: DisableReason::SourceStuck { detached_partner: false },
+            role: None,
+            lease: false,
+        }]
+    );
+}
+
+/// Verifies that when cold-boot `set_enabled(false)` fails to cut unknown Source VBUS, it
+/// self-disables via `SourceStuck` with `FORCE_OPEN` without clearing attached state or arming
+/// discharge, and a subsequent `set_enabled(false)` cuts Source VBUS and clears attached state.
+#[fuchsia::test(logging = false)]
+async fn test_cold_boot_disable_stuck_source_self_disables_and_recovers() {
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, OPEN);
+    tcpc.set_vsafe0v(false);
+    tcpc.hw().hw_attached_configured = true;
+    tcpc.hw().faults.source_disable = Fault::Always;
+
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.is_vbus_source_enabled());
+    assert!(!tcpc.is_vbus_discharge_armed());
+    assert!(tcpc.needs_clear_attached());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+    assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::PortDisabled {
+            reason: DisableReason::SourceStuck { detached_partner: false },
+            role: Some(RoleControl::FORCE_OPEN),
+            lease: false,
+        }]
+    );
+
+    tcpc.hw().faults.source_disable = Fault::Ok;
+    tcpc.clear_hw_writes();
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert!(tcpc.is_disabled());
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert!(tcpc.is_vbus_discharge_armed());
+    assert!(!tcpc.needs_clear_attached());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(
+        tcpc.hw_writes(),
+        vec![HwWrite::Source(false), HwWrite::Discharge(true), HwWrite::ClearAttached]
+    );
+}
+
+/// Verifies that a failed Sink `on_partner_attached` callback clears `configure_attached` state
+/// and leaves the partner held in `AttachWait.SNK`.
+#[fuchsia::test(logging = false)]
+async fn test_failed_sink_attach_callback_clears_attached_config() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    tcpc.hw().faults.attach = Fault::Always;
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.clear_hw_writes();
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+
+    assert!(tcpc.hold_reason().is_some());
+    assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
+    assert!(!tcpc.needs_clear_attached());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
+    assert!(tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+}
+
+/// Verifies that `recover_from_reset` clears `needs_clear_attached` without issuing
+/// `clear_attached` because the controller register reset already returned hardware to defaults.
+#[fuchsia::test]
+async fn test_recover_from_reset_clears_needs_clear_attached_without_clear_attached() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    // 1. Reset during `Attached.SNK` emits no `ClearAttached`.
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, SNK_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert!(tcpc.needs_clear_attached());
+
+    tcpc.clear_hw_writes();
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.recover_from_reset(None).await.unwrap();
+    assert!(!tcpc.needs_clear_attached());
+    assert_eq!(tcpc.hw().clear_attached_attempts, 0);
+    assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+
+    // 2. Reset during `Attached.SRC` cuts VBUS and emits no `ClearAttached`.
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(tcpc.needs_clear_attached());
+
+    tcpc.clear_hw_writes();
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.set_cc(OPEN);
+    tcpc.recover_from_reset(None).await.unwrap();
+    assert!(!tcpc.needs_clear_attached());
+    assert_eq!(tcpc.hw().clear_attached_attempts, 0);
+    assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+}
+
+/// Verifies that cold-boot Sink attach still opens the Sink power path and defers
+/// `configure_attached` when `clear_attached` fails before committing static `Rd`, then completes
+/// role commit and `configure_attached` on the next alert.
+#[fuchsia::test(logging = false)]
+async fn test_cold_boot_sink_attach_clear_attached_failure_opens_sink_and_defers_config() {
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, SNK_CC1);
+    tcpc.set_vbus_present(true);
+    tcpc.set_vsafe0v(true);
+    tcpc.hw().faults.clear_attached = Fault::Always;
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.hw().configure_attached_attempts = 0;
+
+    tcpc.sync_initial_state(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.telemetry().sink_role_commit_failure_count, 1);
+    assert_eq!(tcpc.hw().hw_sink, Some(true));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
+    assert_eq!(tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert!(tcpc.needs_clear_attached());
+
+    tcpc.hw().faults.clear_attached = Fault::Ok;
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
+    assert!(tcpc.hw().hw_attached_configured);
+}
+
+/// Verifies that cold-boot Source attach aborts without invoking `configure_attached` or pulsing
+/// Source VBUS when `clear_attached` fails before committing static `Rp`.
+#[fuchsia::test(logging = false)]
+fn test_cold_boot_source_attach_clear_attached_failure_aborts_without_vbus() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(100);
+
+    let mut h = FakeTimeHarness::new(SRC_CC1, |p| p.with_cc_debounce(CC_DEB));
+    h.tcpc.set_vsafe0v(true);
+    h.tcpc.hw().faults.clear_attached = Fault::Always;
+    h.tcpc.clear_hw_writes();
+
+    h.sync(None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    h.advance_to_expiry(CC_DEB);
+
+    assert!(h.tcpc.hold_reason().is_some());
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(!h.tcpc.is_vbus_source_enabled());
+    assert!(!h.tcpc.hw_writes().contains(&HwWrite::Source(true)));
+    assert_eq!(h.tcpc.hw().configure_attached_attempts, 0);
+    h.cancel_scope();
+}
+
+/// Verifies that Source attach with `SRC.Ra` runs `configure_attached` strictly before enabling
+/// VCONN and sourcing VBUS (TCPCI Figure 4-24).
+#[fuchsia::test]
+async fn test_source_attach_configures_attached_before_vconn_and_vbus() {
+    const SRC_RD_RA_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRa);
+
+    let scope = fasync::Scope::new();
+    let port = default_test_port(&scope).with_vconn_source(true);
+    let tcpc = FakeTcpc::new_drp_with_port(port, OPEN);
+    tcpc.set_vsafe0v(true);
+    tcpc.sync_initial_state(None).await.unwrap();
+
+    tcpc.clear_hw_writes();
+    settle_cc(&tcpc, SRC_RD_RA_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(tcpc.is_vconn_enabled());
+    assert!(tcpc.is_vbus_source_enabled());
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[
+            &|op| {
+                *op == HwWrite::ConfigureAttached(PowerRole::Source, fconnector::Orientation::Normal)
+            },
+            &|op| *op == HwWrite::Vconn(Some(fconnector::Orientation::Normal)),
+            &|op| *op == HwWrite::Source(true),
+        ],
+    );
+}
+
+/// Verifies that when Source VBUS cannot be stopped on `set_enabled(false)` or
+/// `handle_vbus_fault`, `FORCE_OPEN` skips `clear_attached` (entering `Connected_Invalid`) until
+/// sourcing is later cut while still disabled or before re-enabling returns to `Unattached`.
+#[fuchsia::test(logging = false)]
+async fn test_stuck_source_force_open_skips_clear_attached_until_source_cut() {
+    // 1. `set_enabled(false)` with failing `write_vbus_source(false)` keeps `AutoDischargeDisconnect`
+    // armed across `FORCE_OPEN`, then clears it once sourcing stops before re-enabling.
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert!(tcpc.is_vbus_source_enabled());
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.clear_hw_writes();
+    tcpc.hw().faults.source_disable = Fault::Always;
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.is_vbus_source_enabled());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert!(tcpc.needs_clear_attached());
+    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+    assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+
+    tcpc.hw().faults.source_disable = Fault::Ok;
+    tcpc.set_cc(OPEN);
+    tcpc.clear_hw_writes();
+    tcpc.set_enabled(true, None).await.unwrap();
+    assert!(!tcpc.is_disabled());
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert!(!tcpc.needs_clear_attached());
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[
+            &|op| *op == HwWrite::Source(false),
+            &|op| *op == HwWrite::ClearAttached,
+            &|op| matches!(op, HwWrite::Role(rc) if rc.drp),
+        ],
+    );
+
+    // 2. `handle_vbus_fault` -> `disable_while_sourcing` skips `clear_attached` before `FORCE_OPEN`,
+    // then clears attached state once sourcing stops while still disabled (`Connected_Invalid` exit).
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    settle_cc(&tcpc, SRC_CC1).await;
+    tcpc.clear_hw_writes();
+    tcpc.hw().faults.source_disable = Fault::Always;
+    assert!(tcpc.handle_vbus_fault(None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.is_vbus_source_enabled());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+    assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+
+    tcpc.hw().faults.source_disable = Fault::Ok;
+    tcpc.set_cc(OPEN);
+    tcpc.clear_hw_writes();
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert!(tcpc.is_disabled());
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert!(!tcpc.needs_clear_attached());
+    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[&|op| *op == HwWrite::Source(false), &|op| *op == HwWrite::ClearAttached],
+    );
+
+    tcpc.set_enabled(true, None).await.unwrap();
+    assert!(!tcpc.is_disabled());
+}
+
+/// Verifies that when a disabled port's stuck-source recovery cuts sourcing while
+/// `clear_attached` fails (leaving `needs_clear_attached == true`, `role_control_synced == true`,
+/// and sourcing off), `handle_cc_status`, `set_enabled(false)`, and `set_enabled(true)` each
+/// retry `clear_attached` rather than skipping or silently masking it (`set_enabled(true)` reports
+/// `EnableFailed` while keeping cleanup pending).
+#[fuchsia::test(logging = false)]
+async fn test_disabled_connected_invalid_recovery_retries_across_cc_alert_disable_and_enable() {
+    // 1. `handle_cc_status` does not fast-skip while `needs_clear_attached` is set.
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.source_disable = Fault::Always;
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.is_role_control_synced());
+    assert!(tcpc.needs_clear_attached());
+
+    tcpc.hw().faults.source_disable = Fault::Ok;
+    tcpc.hw().faults.clear_attached = Fault::Always;
+    tcpc.set_cc(OPEN);
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert!(tcpc.is_role_control_synced());
+    assert!(tcpc.needs_clear_attached());
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.clear_attached = Fault::Ok;
+    tcpc.clear_hw_writes();
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert!(!tcpc.needs_clear_attached());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert!(tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+
+    // 2. Retrying `set_enabled(false)` retries `clear_attached`, and `set_enabled(true)` reports
+    // `EnableFailed` while keeping `needs_clear_attached` armed for a later retry.
+    tcpc.set_enabled(true, None).await.unwrap();
+    settle_cc(&tcpc, SRC_CC1).await;
+    tcpc.hw().faults.source_disable = Fault::Always;
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+
+    tcpc.hw().faults.source_disable = Fault::Ok;
+    tcpc.hw().faults.clear_attached = Fault::Always;
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert!(tcpc.needs_clear_attached());
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.clear_hw_writes();
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.needs_clear_attached());
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.clear_events();
+    tcpc.clear_hw_writes();
+    assert!(tcpc.set_enabled(true, None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.needs_clear_attached());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.telemetry().enable_failure_count, 1);
+    let pending_inspector = fuchsia_inspect::Inspector::default();
+    tcpc.record_typec_inspect(pending_inspector.root());
+    assert_data_tree!(pending_inspector, root: contains {
+        typec_state: "Disabled",
+        needs_clear_attached: true,
+    });
+    assert_eq!(
+        tcpc.events(),
+        vec![
+            CallbackEvent::PortEnabling { lease: false },
+            CallbackEvent::PortDisabled {
+                reason: DisableReason::EnableFailed,
+                role: Some(RoleControl::FORCE_OPEN),
+                lease: false,
+            },
+        ]
+    );
+
+    tcpc.hw().faults.clear_attached = Fault::Ok;
+    tcpc.clear_hw_writes();
+    assert!(tcpc.set_enabled(false, None).await.is_ok());
+    assert!(!tcpc.needs_clear_attached());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw_writes(), vec![HwWrite::ClearAttached, HwWrite::Role(RoleControl::FORCE_OPEN)]);
+    let cleared_inspector = fuchsia_inspect::Inspector::default();
+    tcpc.record_typec_inspect(cleared_inspector.root());
+    assert_data_tree!(cleared_inspector, root: contains {
+        typec_state: "Disabled",
+        needs_clear_attached: false,
+    });
+
+    assert!(tcpc.set_enabled(true, None).await.is_ok());
+    assert!(!tcpc.is_disabled());
+}
+
+/// Verifies that a cold-boot static-`Rp` `PortType::Drp` attach with no `ROLE_CONTROL` write
+/// still clears lingering attached state before invoking `configure_attached` and sourcing VBUS.
+#[fuchsia::test]
+fn test_cold_boot_static_rp_source_attach_clears_attached_before_configure() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(100);
+
+    let mut h = FakeTimeHarness::new(SRC_CC1, |p| {
+        p.with_port_type(PortType::Drp(TryRole::None)).with_cc_debounce(CC_DEB)
+    });
+    let static_rp = RoleControl::DRP_RP.resolved(PowerRole::Source, None);
+    h.tcpc.hw().hw_role = Some(static_rp);
+    h.tcpc.hw().presented_role = static_rp;
+    h.tcpc.hw().hw_attached_configured = true;
+    h.sync(None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(h.tcpc.hw().hw_attached_configured);
+
+    h.tcpc.clear_hw_writes();
+    h.tcpc.set_vsafe0v(true);
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(!h.tcpc.hw_writes().iter().any(|op| matches!(op, HwWrite::Role(..))));
+    assert_write_order(
+        &h.tcpc.hw_writes(),
+        &[
+            &|op| *op == HwWrite::ClearAttached,
+            &|op| {
+                *op == HwWrite::ConfigureAttached(PowerRole::Source, fconnector::Orientation::Normal)
+            },
+            &|op| *op == HwWrite::Source(true),
+        ],
+    );
+    h.cancel_scope();
+}
+
+/// Verifies that a post-attach Sink `Rp` change skips `configure_attached` while `DRP = 1` remains
+/// uncommitted, then runs `configure_attached` once a subsequent alert commits `ROLE_CONTROL`.
+#[fuchsia::test(logging = false)]
+async fn test_sink_rp_change_skips_configure_until_role_commits() {
+    const SNK_CC1_MID: CcStatus = CcStatus::new(CcPinState::SnkPower1_5, CcPinState::Open);
+    const SNK_CC1_HIGH: CcStatus = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
+
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+    tcpc.set_vbus_present(true);
+
+    tcpc.hw().faults.role_write = Fault::Always;
+    settle_cc(&tcpc, SNK_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Normal));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
+
+    tcpc.clear_hw_writes();
+    tcpc.clear_events();
+    settle_cc(&tcpc, SNK_CC1_MID).await;
+    assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Normal));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::SinkRp { rp: RpValue::Rp1_5A, lease: false }]);
+
+    // Once `role_write` succeeds before the next `Rp` change, `NotifySinkRp` commits `ROLE_CONTROL`
+    // and runs deferred `configure_attached`.
+    tcpc.hw().faults.role_write = Fault::Ok;
+    tcpc.clear_hw_writes();
+    tcpc.clear_events();
+    settle_cc(&tcpc, SNK_CC1_HIGH).await;
+    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_eq!(
+        tcpc.hw_writes(),
+        vec![
+            HwWrite::Role(SINK_CC1_RD),
+            HwWrite::ConfigureAttached(PowerRole::Sink, fconnector::Orientation::Normal),
+        ]
+    );
+    assert_eq!(tcpc.events(), vec![CallbackEvent::SinkRp { rp: RpValue::Rp3_0A, lease: false }]);
+}
+
+/// Verifies that persistent `clear_attached` failure in `teardown_source_session` leaves
+/// `needs_clear_attached` set so the next `ROLE_CONTROL` write retries clearing first.
+#[fuchsia::test(logging = false)]
+async fn test_source_teardown_clear_attached_failure_retries_before_next_role_write() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.clear_attached = Fault::Always;
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.clear_hw_writes();
+    tcpc.handle_vbus_fault(None).await.unwrap();
+    assert!(tcpc.hold_reason().is_some());
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert_eq!(tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert!(tcpc.needs_clear_attached());
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.clear_attached = Fault::Ok;
+    tcpc.hw().clear_attached_attempts = 0;
+    tcpc.clear_hw_writes();
+    settle_cc(&tcpc, OPEN).await;
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
+    assert!(!tcpc.needs_clear_attached());
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert_write_order(
+        &tcpc.hw_writes(),
+        &[&|op| *op == HwWrite::ClearAttached, &|op| matches!(op, HwWrite::Role(rc) if rc.drp)],
+    );
+}
+
+/// Verifies that when a Source attach callback fails and cutting Source VBUS also fails, the
+/// rollback self-disables via `SourceStuck` without calling `clear_attached` while sourcing is
+/// stuck.
+#[fuchsia::test(logging = false)]
+async fn test_failed_source_attach_with_stuck_vbus_skips_clear_attached() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+
+    tcpc.hw().faults.attach = Fault::Always;
+    tcpc.hw().faults.source_disable = Fault::Always;
+    tcpc.clear_hw_writes();
+    settle_cc(&tcpc, SRC_CC1).await;
+
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.is_vbus_source_enabled());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert!(tcpc.needs_clear_attached());
+    assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+}
+
+/// Verifies that unoriented `DebugAccessory.SNK` skips `configure_attached` (both on attach and
+/// after deferred `ROLE_CONTROL` commit), while oriented `DebugAccessory.SNK` invokes it.
+#[fuchsia::test(logging = false)]
+async fn test_unoriented_debug_accessory_snk_skips_configure_attached() {
+    const DAM_SNK_UNORIENTED: CcStatus =
+        CcStatus::new(CcPinState::SnkDefault, CcPinState::SnkDefault);
+    const DAM_SNK_ORIENTED: CcStatus =
+        CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
+
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    tcpc.set_vsafe0v(true);
+    tcpc.set_vbus_present(true);
+
+    // 1. Direct attach when unoriented skips `configure_attached`.
+    tcpc.clear_hw_writes();
+    settle_cc(&tcpc, DAM_SNK_UNORIENTED).await;
+    assert_eq!(tcpc.typec_state(), TypecState::DebugAccessorySnk);
+    assert_eq!(tcpc.orientation(), None);
+    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert!(!tcpc.needs_clear_attached());
+    assert!(!tcpc.hw_writes().iter().any(|op| matches!(op, HwWrite::ConfigureAttached(..))));
+
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+
+    // 2. Deferred `ROLE_CONTROL` commit when unoriented also skips `configure_attached`.
+    tcpc.hw().faults.role_write = Fault::Always;
+    tcpc.set_vbus_present(true);
+    settle_cc(&tcpc, DAM_SNK_UNORIENTED).await;
+    assert_eq!(tcpc.typec_state(), TypecState::DebugAccessorySnk);
+    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
+
+    tcpc.hw().faults.role_write = Fault::Ok;
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::STATIC_RD));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
+    assert!(!tcpc.hw().hw_attached_configured);
+    assert!(!tcpc.needs_clear_attached());
+
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+
+    // 3. Oriented `DebugAccessory.SNK` invokes `configure_attached`.
+    tcpc.set_vbus_present(true);
+    tcpc.clear_hw_writes();
+    settle_cc(&tcpc, DAM_SNK_ORIENTED).await;
+    assert_eq!(tcpc.typec_state(), TypecState::DebugAccessorySnk);
+    assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Normal));
+    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
+    assert!(tcpc.hw().hw_attached_configured);
+    assert!(tcpc.needs_clear_attached());
+    assert!(
+        tcpc.hw_writes()
+            .contains(&HwWrite::ConfigureAttached(PowerRole::Sink, fconnector::Orientation::Normal))
+    );
+}
+
+/// Verifies that when `set_enabled(false)` fails both to cut Source VBUS and to write
+/// `FORCE_OPEN`, it increments `disable_failure_count` once and a subsequent alert resynchronizes
+/// `FORCE_OPEN` via `reconcile_disabled_hw` without calling `clear_attached` while VBUS stays stuck.
+#[fuchsia::test(logging = false)]
+async fn test_reconcile_disabled_hw_skips_clear_attached_while_source_stuck() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert!(tcpc.hw().hw_attached_configured);
+
+    tcpc.hw().faults.source_disable = Fault::Always;
+    tcpc.hw().faults.role_write = Fault::Always;
+    tcpc.clear_hw_writes();
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.is_disabled());
+    assert!(!tcpc.is_role_control_synced());
+    assert!(tcpc.is_vbus_source_enabled());
+    assert_eq!(tcpc.telemetry().disable_failure_count, 1);
+    assert!(tcpc.hw().hw_attached_configured);
+    assert!(tcpc.needs_clear_attached());
+    assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+
+    tcpc.hw().faults.role_write = Fault::Ok;
+    tcpc.clear_hw_writes();
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert!(tcpc.is_disabled());
+    assert!(tcpc.is_role_control_synced());
+    assert!(tcpc.is_vbus_source_enabled());
+    assert!(tcpc.hw().hw_attached_configured);
+    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+    assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
+}
+
+/// Verifies that on a cold-boot static-`Rd` Sink attach with no `ROLE_CONTROL` write, a
+/// persistent `clear_attached` failure warns and skips `configure_attached` without retrying,
+/// while keeping `needs_clear_attached` armed so the subsequent detach still clears it.
+#[fuchsia::test(logging = false)]
+fn test_cold_boot_static_rd_sink_attach_clear_attached_failure_skips_configure() {
+    let mut h = FakeTimeHarness::new(SNK_CC1, |p| p.with_port_type(PortType::Sink));
+    h.tcpc.hw().hw_role = Some(RoleControl::STATIC_RD);
+    h.tcpc.hw().presented_role = RoleControl::STATIC_RD;
+    h.tcpc.hw().hw_attached_configured = true;
+    h.tcpc.set_vbus_present(true);
+    h.tcpc.hw().faults.clear_attached = Fault::Always;
+
+    h.sync(None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+    assert!(!h.tcpc.hw_writes().iter().any(|op| matches!(op, HwWrite::Role(..))));
+    assert!(h.tcpc.hw_writes().contains(&HwWrite::Sink(true)));
+    assert_eq!(h.tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(h.tcpc.hw().configure_attached_attempts, 0);
+    assert!(h.tcpc.hw().hw_attached_configured);
+    assert!(h.tcpc.needs_clear_attached());
+
+    // Settled follow-up alert does not retry `configure_attached`; detach closes sink then clears.
+    h.tcpc.hw().faults.clear_attached = Fault::Ok;
+    h.cc_alert(SNK_CC1, None).unwrap();
+    assert_eq!(h.tcpc.hw().configure_attached_attempts, 0);
+    assert!(h.tcpc.needs_clear_attached());
+
+    h.tcpc.clear_hw_writes();
+    h.tcpc.set_vbus_present(false);
+    h.tcpc.set_cc(OPEN);
+    h.vbus_alert(None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(!h.tcpc.hw().hw_attached_configured);
+    assert!(!h.tcpc.needs_clear_attached());
+    assert_write_order(
+        &h.tcpc.hw_writes(),
+        &[&|op| *op == HwWrite::Sink(false), &|op| *op == HwWrite::ClearAttached],
+    );
+    h.cancel_scope();
 }

@@ -1460,6 +1460,7 @@ fn test_source_attach_wait_and_attach_hw_write_order() {
             HwWrite::Role(RESOLVED_SRC),
             HwWrite::Sink(false),
             HwWrite::Discharge(false),
+            HwWrite::ConfigureAttached(PowerRole::Source, Orientation::Normal),
             HwWrite::Source(true),
         ]
     );

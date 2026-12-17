@@ -47,11 +47,13 @@ pub(crate) enum ErrorRecoveryReason {
 }
 
 impl<T: Typec> PortActor<'_, T> {
-    /// Cuts a stuck VBUS or VCONN source while the port is `Disabled`, arming `vSafe0V` monitoring
-    /// whenever VBUS was sourcing and stops (even if VCONN stays stuck).
+    /// Cuts a stuck VBUS or VCONN source while the port is `Disabled`, clearing any remaining
+    /// attached state (`Connected_Invalid` exit) and arming residual VBUS discharge + `vSafe0V`
+    /// monitoring whenever VBUS was sourcing and stops (even if VCONN stays stuck).
     pub(crate) async fn try_cut_stuck_sources_while_disabled(self, context: &str) -> bool {
         let had_vbus = self.is_vbus_source_enabled();
         let cut_ok = self.cut_sourced_power(context).await;
+        self.clear_attached_if_disabled_unpowered().await;
         if had_vbus && !self.is_vbus_source_enabled() {
             self.maybe_start_vsafe0v_timer(context).await;
         }
@@ -94,9 +96,11 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
-    /// Enters `Disabled` with `DisabledReasonLabel::SourceStuck`: cancels pending debounce timers,
-    /// forces `ROLE_CONTROL` open (R2.5 §4.5.2.2.1.1), closes the sink path, and reports `reason`
-    /// through [`Typec::on_port_disabled`].
+    /// Enters `Disabled` with `DisabledReasonLabel::SourceStuck`: cancels pending debounce
+    /// timers, forces `ROLE_CONTROL` open (R2.5 §4.5.2.2.1.1; skipping `clear_attached` while
+    /// VBUS/VCONN sourcing stays stuck so `AutoDischargeDisconnect = 1` deliberately moves the TCPC
+    /// into `Connected_Invalid` per TCPCI Figure 4-19 p.89 and §4.6 p.88), closes the sink path, and
+    /// reports `reason` through [`Typec::on_port_disabled`].
     async fn enter_disabled_hw(self, reason: DisableReason, context: &str) {
         {
             let mut state = self.state();
@@ -317,13 +321,16 @@ impl<T: Typec> PortActor<'_, T> {
             TeardownPlan::Active(session) => session,
         };
         log::warn!("{cause:?}; tearing down the Source session");
-        // Cut VCONN and VBUS before notifying detach: the fault or missing supply is on the
-        // sourced VBUS rail.
+        // Cut VCONN and VBUS before detaching and clearing `AutoDischargeDisconnect`
+        // (`EnableVconn = 0` -> `DisableSourceVbus` -> `AutoDischargeDisconnect = 0`, TCPCI Rev
+        // 2.0 Ver 1.3 Figure 4-25 p.95).
         let source_off = self.cut_source_and_detach(was_attached, "after Source teardown").await;
         if !source_off {
             self.disable_while_sourcing(was_attached).await;
             return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
         }
+        // Best-effort: logs and leaves `needs_clear_attached` set so the next role write retries.
+        let _ = self.ensure_attached_cleared().await;
         // `hold_source_partner` cancelled an uncommitted `tSRCDisconnect` and restored the
         // committed `cc_status`; re-sample CC now so a genuine unplug exits `Held` to `Unattached`
         // while a brief glitch back to `SRC.Rd` stays held for `reason`.
@@ -367,6 +374,9 @@ impl<T: Typec> PortActor<'_, T> {
             return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
         }
         self.state().with_machine(Machine::clear_attached_vconn);
+        if was_disabled {
+            self.clear_attached_if_disabled_unpowered().await;
+        }
         Ok(())
     }
 

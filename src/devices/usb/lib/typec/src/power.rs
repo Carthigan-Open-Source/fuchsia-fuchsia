@@ -127,6 +127,10 @@ pub(crate) struct HardwareState {
     pub(crate) vbus_seen_below_present: bool,
     /// Sync status of `ROLE_CONTROL` and `Unattached` connection detection.
     pub(crate) role_sync: RoleSync,
+    /// Whether [`crate::PortController::clear_attached`] must run before writing `ROLE_CONTROL`
+    /// or restarting connection detection (initialized `true` at cold boot so any bootloader-armed
+    /// state clears first; cleared on confirmed `clear_attached` or controller register reset).
+    pub(crate) needs_clear_attached: bool,
 }
 
 impl HardwareState {
@@ -140,6 +144,7 @@ impl HardwareState {
             vbus_sink: PowerPathState::Unknown,
             vbus_seen_below_present: false,
             role_sync: RoleSync::Synced,
+            needs_clear_attached: true,
         }
     }
 
@@ -163,6 +168,10 @@ impl HardwareState {
         matches!(self.vconn, SourceState::Off)
     }
 
+    pub(crate) fn should_skip_clear_attached(&self, role: RoleControl) -> bool {
+        role == RoleControl::FORCE_OPEN && self.is_any_source_enabled()
+    }
+
     /// Invalidates cached hardware power-path and termination assumptions after a controller
     /// register reset, preserving [`SourceState::Enabled`] so recovery still cuts an active VBUS
     /// source or VCONN rail and resetting non-enabled VBUS/VCONN states to
@@ -180,6 +189,7 @@ impl HardwareState {
         self.vbus_sink = PowerPathState::Unknown;
         self.vbus_seen_below_present = false;
         self.role_sync = RoleSync::ResetUnsynced;
+        self.needs_clear_attached = false;
     }
 
     /// Returns the static `ROLE_CONTROL` target to commit for `role` when attached.
@@ -463,6 +473,14 @@ impl<T: Typec> PortActor<'_, T> {
             RoleTarget::Unattached(t) => (true, "present Unattached ROLE_CONTROL", t),
         };
         let role = role_target.value;
+        // Pre-clear outside attempt() so a transient clear_attached error does not nest 2x2 retries.
+        let skip_clear = self.state().runner.hw.should_skip_clear_attached(role);
+        if !skip_clear && let Err(e) = self.ensure_attached_cleared().await {
+            if is_unattached {
+                self.state().runner.hw.role_sync.mark_detection_pending();
+            }
+            return Err(e);
+        }
         let res =
             attempt(role_target.retry, action, || self.write_role_control_if_changed(role)).await;
         if let Err(ref e) = res
@@ -584,21 +602,40 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
-    /// Retries stopping a stuck VBUS or VCONN source outside `Attached.SRC`, arming residual
-    /// discharge and `vSafe0V` monitoring once a stuck VBUS source is cut.
+    /// Clears attached controller state when the port is `Disabled` and both VBUS and VCONN
+    /// sourcing are off (`Connected_Invalid` exit).
+    pub(crate) async fn clear_attached_if_disabled_unpowered(self) {
+        let should_clear = {
+            let state = self.state();
+            state.machine.is_disabled() && !state.runner.hw.is_any_source_enabled()
+        };
+        if should_clear {
+            let _ = self.ensure_attached_cleared().await;
+        }
+    }
+
+    /// Retries stopping a stuck VBUS or VCONN source outside `Attached.SRC`, clearing any
+    /// remaining attached state while disabled and arming residual discharge + `vSafe0V`
+    /// monitoring once a stuck VBUS source is cut.
     pub(crate) async fn retry_stuck_sources(self, context: &str) {
-        let retry_vconn = self.is_vconn_enabled() && !self.state().machine.should_source_vconn();
-        let retry_vbus = self.is_vbus_source_enabled() && !self.typec_state().is_sourcing_vbus();
-        if !retry_vconn && !retry_vbus {
+        let (retry_vconn, retry_vbus, retry_clear) = {
+            let state = self.state();
+            let hw = &state.runner.hw;
+            (
+                hw.is_vconn_enabled() && !state.machine.should_source_vconn(),
+                hw.is_source_enabled() && !state.machine.typec_state().is_sourcing_vbus(),
+                state.machine.is_disabled() && !hw.is_any_source_enabled() && hw.needs_clear_attached,
+            )
+        };
+        if !retry_vconn && !retry_vbus && !retry_clear {
             return;
         }
         if retry_vconn {
             let _ = self.ensure_vconn_off().await;
         }
-        if retry_vbus
-            && self.ensure_vbus_source_off().await.is_ok()
-            && self.state().machine.allows_vsafe0v_disarm()
-        {
+        let vbus_cut = retry_vbus && self.ensure_vbus_source_off().await.is_ok();
+        self.clear_attached_if_disabled_unpowered().await;
+        if vbus_cut && self.state().machine.allows_vsafe0v_disarm() {
             let _ = self.arm_residual_vbus_discharge(context).await;
             self.maybe_start_vsafe0v_timer(context).await;
         }
@@ -819,6 +856,32 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
+    /// Applies [`crate::PortController::configure_attached`], retrying once on error, and marks
+    /// `needs_clear_attached` beforehand so even a partial failure triggers
+    /// [`Self::ensure_attached_cleared`] before the next `ROLE_CONTROL` write or `Look4Connection`.
+    pub(crate) async fn apply_configure_attached(
+        self,
+        action: &str,
+        role: PowerRole,
+        orientation: Orientation,
+    ) -> Result<()> {
+        self.state().runner.hw.needs_clear_attached = true;
+        retry_once(action, || self.configure_attached(role, orientation)).await
+    }
+
+    /// Clears controller state set by [`Self::apply_configure_attached`], retrying once on error,
+    /// before allowing `ROLE_CONTROL` writes or `Look4Connection`.
+    pub(crate) async fn ensure_attached_cleared(self) -> Result<()> {
+        if !self.state().runner.hw.needs_clear_attached {
+            return Ok(());
+        }
+        retry_once("clear attached controller state", || self.clear_attached())
+            .await
+            .inspect_err(|e| log::error!("Failed to clear attached controller state: {e:?}"))?;
+        self.state().runner.hw.needs_clear_attached = false;
+        Ok(())
+    }
+
     /// Restarts connection detection with `COMMAND.Look4Connection` once the port is enabled and
     /// unattached, first presenting the `Unattached` sub-state's `ROLE_CONTROL`.
     ///
@@ -827,6 +890,13 @@ impl<T: Typec> PortActor<'_, T> {
     pub(crate) async fn start_look_for_connection(self) -> Result<()> {
         if self.is_disabled() || !self.typec_state().is_unattached() {
             return Ok(());
+        }
+        // `write_role_control_if_changed` skips writing when `ROLE_CONTROL` is already synced and
+        // unchanged, so clear attached state explicitly before `COMMAND.Look4Connection`
+        // (TCPCI Rev 2.0 Ver 1.3 Table 4-27 p.68, Figure 4-25 p.95).
+        if let Err(e) = self.ensure_attached_cleared().await {
+            self.state().runner.hw.role_sync.mark_detection_pending();
+            return Err(e);
         }
         let target = self.state().machine.unattached_role_control();
         let res = match self.write_role_control_if_changed(target).await {
@@ -1160,11 +1230,15 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
-    /// Writes `role_control` through [`crate::PortController::write_role_control`] and records it
+    /// Writes `role_control` through [`crate::PortController::write_role_control`] (clearing
+    /// attached state beforehand unless forcing open while sourcing stays stuck) and records it
     /// once confirmed, leaving any prior cached value intact on error. When resynchronizing an
-    /// unsynchronized `Disabled` port with [`RoleControl::FORCE_OPEN`], refreshes `disabled_at`
-    /// so `tErrorRecovery` runs from when open terminations were restored.
+    /// unsynchronized `Disabled` port with [`RoleControl::FORCE_OPEN`], refreshes `disabled_at` so
+    /// `tErrorRecovery` runs from when open terminations were restored.
     pub(crate) async fn set_role_control(self, role_control: RoleControl) -> Result<()> {
+        if !self.state().runner.hw.should_skip_clear_attached(role_control) {
+            self.ensure_attached_cleared().await?;
+        }
         self.write_role_control(role_control).await?;
         let mut state = self.state();
         let now = fasync::BootInstant::now();

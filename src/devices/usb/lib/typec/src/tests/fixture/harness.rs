@@ -30,7 +30,7 @@ pub(in crate::tests) fn is_lease_closed(observer: &zx::EventPair) -> bool {
 }
 
 /// Zero-debounce [`TypecPort`] defaults used across unit tests.
-pub(super) fn default_test_port(scope: &fasync::Scope) -> TypecPort {
+pub(in crate::tests) fn default_test_port(scope: &fasync::Scope) -> TypecPort {
     TypecPort::new(scope.to_handle())
         .with_port_type(PortType::Drp(TryRole::None))
         .with_cc_debounce(zx::BootDuration::ZERO)
