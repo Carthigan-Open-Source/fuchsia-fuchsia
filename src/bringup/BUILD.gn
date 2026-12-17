@@ -20,6 +20,7 @@ bazel_test_suite("bazel_tests") {
     # Exported by :bazel_bootfs_tests instead, only in builds that install
     # them in BootFS.
     "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
+    "//src/bringup/bin/sysinfo:sysinfo-bootfs-test",
     "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
 
     # Runs from //src/bringup/tests:emulator_tests instead, only on bringup
@@ -33,7 +34,10 @@ bazel_test_suite("bazel_tests") {
 # includes the bringup BootFS test files package.
 bazel_test_suite("bazel_bootfs_tests") {
   visibility = [ "//src/bringup/tests:*" ]
-  tests = [ "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test" ]
+  tests = [
+    "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
+    "//src/bringup/bin/sysinfo:sysinfo-bootfs-test",
+  ]
 }
 
 group("boot_tests") {
