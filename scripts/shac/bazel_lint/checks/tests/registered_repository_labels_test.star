@@ -49,6 +49,23 @@ local_repository(
     path = "third_party/spirv-headers/src",
 )
 
+local_repository(
+    name = "local_pkg",
+    path = "third_party/local_pkg",
+)
+
+# Nested path under an already-registered directory to verify longest-prefix matching.
+local_repository(
+    name = "local_pkg_nested",
+    path = "third_party/local_pkg/nested",
+)
+
+custom_new_local_repo(
+    name = "new_local_pkg",
+    build_file = "//third_party/new_local_pkg:BUILD.bazel",
+    path = "third_party/new_local_pkg",
+)
+
 custom_new_local_repo(
     name = "freetype2",
     build_file = "//third_party/freetype2:BUILD.bazel",
@@ -219,6 +236,10 @@ filegroup(name = "freetype_pkg", deps = ["//third_party/freetype2"])
 filegroup(name = "freetype_vis", visibility = ["//third_party/freetype2:__pkg__"])
 filegroup(name = "freetype_nested", deps = ["//third_party/freetype2/nested:lib"])
 filegroup(name = "spirv_headers_dep", deps = ["//third_party/spirv-headers/src:headers"])
+filegroup(name = "local_pkg_dep", deps = ["//third_party/local_pkg"])
+filegroup(name = "local_pkg_vis", visibility = ["//third_party/local_pkg:__pkg__"])
+filegroup(name = "local_pkg_nested", deps = ["//third_party/local_pkg/nested:lib"])
+filegroup(name = "new_local_pkg_dep", deps = ["//third_party/new_local_pkg"])
 filegroup(name = "perfetto_pkg", deps = ["//third_party/perfetto"])
 """,
     })
@@ -257,9 +278,41 @@ filegroup(name = "perfetto_pkg", deps = ["//third_party/perfetto"])
         ),
         testing.finding(
             level = "error",
-            message = _msg("//third_party/perfetto", "third_party/perfetto", "fuchsia_perfetto_protos", "@fuchsia_perfetto_protos//:perfetto"),
+            message = _msg("//third_party/local_pkg", "third_party/local_pkg", "local_pkg", "@local_pkg"),
             filepath = "src/BUILD.bazel",
             line = 6,
+            col = 44,
+            end_col = 67,
+        ),
+        testing.finding(
+            level = "error",
+            message = _msg("//third_party/local_pkg:__pkg__", "third_party/local_pkg", "local_pkg", "@local_pkg//:__pkg__"),
+            filepath = "src/BUILD.bazel",
+            line = 7,
+            col = 50,
+            end_col = 81,
+        ),
+        testing.finding(
+            level = "error",
+            message = _msg("//third_party/local_pkg/nested:lib", "third_party/local_pkg/nested", "local_pkg_nested", "@local_pkg_nested//:lib"),
+            filepath = "src/BUILD.bazel",
+            line = 8,
+            col = 47,
+            end_col = 81,
+        ),
+        testing.finding(
+            level = "error",
+            message = _msg("//third_party/new_local_pkg", "third_party/new_local_pkg", "new_local_pkg", "@new_local_pkg"),
+            filepath = "src/BUILD.bazel",
+            line = 9,
+            col = 48,
+            end_col = 75,
+        ),
+        testing.finding(
+            level = "error",
+            message = _msg("//third_party/perfetto", "third_party/perfetto", "fuchsia_perfetto_protos", "@fuchsia_perfetto_protos//:perfetto"),
+            filepath = "src/BUILD.bazel",
+            line = 10,
             col = 43,
             end_col = 65,
         ),
@@ -300,6 +353,10 @@ def helper(label):
     if label == "//third_party/zlib":
         fail("//third_party/zlib: disallowed; use @zlib instead.")
 
+def other_helper():
+    """//third_party/zlib:lib"""
+    pass
+
 my_rule = rule(
     doc = "//third_party/zlib",
     attrs = {
@@ -314,7 +371,10 @@ my_rule = rule(
 def test_ignored_file_types():
     res = _run_registered_repository_labels_test({
         "MODULE.bazel": _VIOLATION_TARGET,
-        "custom.MODULE.bazel": 'new_local_repository(name = "freetype2", build_file = "//third_party/freetype2:BUILD.bazel", path = "third_party/freetype2")\n',
+        "custom.MODULE.bazel": (
+            'new_local_repository(name = "zlib", build_file = "//third_party/zlib:BUILD.bazel", path = "third_party/zlib")\n' +
+            'new_local_repository(name = "freetype2", build_file = "//third_party/freetype2:BUILD.bazel", path = "third_party/freetype2")\n'
+        ),
         "WORKSPACE.bazel": _VIOLATION_TARGET,
         "REPO.bazel": _VIOLATION_TARGET,
     })
@@ -329,6 +389,7 @@ def test_real_toplevel_module_violations():
 filegroup(name = "zlib_minizip", deps = ["//third_party/zlib:minizip"])
 filegroup(name = "gtest_src", deps = ["//third_party/googletest/src:gtest"])
 filegroup(name = "freetype_vis", visibility = ["//third_party/freetype2:__pkg__"])
+filegroup(name = "spirv_tools_dep", deps = ["//third_party/spirv-tools/src:spirv_tools"])
 """,
         },
         use_real_module = True,
@@ -357,6 +418,14 @@ filegroup(name = "freetype_vis", visibility = ["//third_party/freetype2:__pkg__"
             line = 4,
             col = 49,
             end_col = 80,
+        ),
+        testing.finding(
+            level = "error",
+            message = _msg("//third_party/spirv-tools/src:spirv_tools", "third_party/spirv-tools/src", "spirv_tools", "@spirv_tools//:spirv_tools"),
+            filepath = "src/violating/BUILD.bazel",
+            line = 5,
+            col = 46,
+            end_col = 87,
         ),
     ))
 
