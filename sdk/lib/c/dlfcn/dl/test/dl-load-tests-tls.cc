@@ -91,7 +91,6 @@ struct TlsLoadedSymbolNames {
   const char* early_module;
   const char* data_symbol;
   const char* bss_symbol;
-  const char* weak_symbol;
 };
 
 // Number of threads for TLS Tests.
@@ -120,17 +119,6 @@ constexpr const char* kEarlyLoadedModuleSymbolName = "get_tls_initial_dep_data";
 // Initial data values for get_tls_dep_data/get_tls_ld_dep_data
 constexpr int kTlsGdDataInitialVal = 42;
 constexpr int kTlsLdDataInitialVal = 23;
-
-struct TlsTestCtx {
-  // The tls_dep_data initial value: 42 for GD, 23 for LD.
-  int tls_data_initial_val;
-  // The bss initial value: Always 0.
-  char bss_initial_val = {0};
-  // Are we testing the TLSDESC case?
-  bool is_tlsdesc;
-  // Are we testing the LD case?
-  bool is_local_dynamic;
-};
 
 class TestThreadRunner {
  public:
@@ -331,7 +319,7 @@ void AccessEarlyLoadedVar(const OpenModule<Test>& early_loaded_module) {
 // only be relied upon for testing the fast path, because that is the only thing
 // we can guarantee for all implementations.
 template <class Test>
-void DynamicTlsFastPath(Test& self, const TlsLoadedSymbolNames& names, const TlsTestCtx& ctx) {
+void DynamicTlsFastPath(Test& self, const TlsLoadedSymbolNames& names, int tls_data_initial_val) {
   // Load an 'early' module so that we can check dlclose doesn't cause
   // existing TLS modules to misbehave at the end of the test.
   OpenModule early_module(self);
@@ -355,27 +343,17 @@ void DynamicTlsFastPath(Test& self, const TlsLoadedSymbolNames& names, const Tls
     GTEST_SKIP() << "Test module disabled at compile time.";
   }
 
-  if (!ctx.is_local_dynamic) {
-    // The get_dep_weak symbol is only defined for the GD case.
-    mod.InitSymbols({names.weak_symbol});
-  }
-
   // Access TLS data from the 'early' module.
   auto access_early_var = [&self, &early_module = std::as_const(early_module)] {
     self.PrepareForTlsAccess();
     AccessEarlyLoadedVar(early_module);
   };
 
-  auto access_tls_vars = [&self, &names, &mod = std::as_const(mod), &ctx]() {
+  auto access_tls_vars = [&self, &names, &mod = std::as_const(mod), tls_data_initial_val] {
     self.PrepareForTlsAccess();
     EXPECT_THAT(mod.template TryAccess<int>(names.data_symbol),
-                std::optional(std::pair{ctx.tls_data_initial_val, ctx.tls_data_initial_val + 1}));
+                std::optional(std::pair{tls_data_initial_val, tls_data_initial_val + 1}));
     EXPECT_THAT(mod.template TryAccess<char>(names.bss_symbol), std::optional(std::pair{0, 1}));
-
-    if (!ctx.is_local_dynamic && ctx.is_tlsdesc) {
-      // Only the TLSDESC case is guaranteed to return a nullptr for a missing weak symbol.
-      EXPECT_EQ(RunFunction<int*>(mod[names.weak_symbol]), nullptr);
-    }
   };
 
   // On the fast path, we access the TLS vars before launching new threads.
@@ -406,16 +384,9 @@ TYPED_TEST(DlTests, TlsDescGlobalDynamicFastPath) {
       .early_module = kTlsDescEarlyLoadedModuleName,
       .data_symbol = kGdDataSymbolName,
       .bss_symbol = kGdBss1SymbolName,
-      .weak_symbol = kGdWeakSymbolName,
   };
 
-  TlsTestCtx ctx = {
-      .tls_data_initial_val = kTlsGdDataInitialVal,
-      .bss_initial_val = 0,
-      .is_tlsdesc = true,
-      .is_local_dynamic = false,
-  };
-  DynamicTlsFastPath(*this, kModuleNames, ctx);
+  DynamicTlsFastPath(*this, kModuleNames, kTlsGdDataInitialVal);
 }
 
 TYPED_TEST(DlTests, TlsGetAddrGlobalDynamicFastPath) {
@@ -425,17 +396,9 @@ TYPED_TEST(DlTests, TlsGetAddrGlobalDynamicFastPath) {
       .early_module = kTraditionalTlsEarlyLoadedModuleName,
       .data_symbol = kGdDataSymbolName,
       .bss_symbol = kGdBss1SymbolName,
-      .weak_symbol = kGdWeakSymbolName,
   };
 
-  TlsTestCtx ctx = {
-      .tls_data_initial_val = kTlsGdDataInitialVal,
-      .bss_initial_val = 0,
-      .is_tlsdesc = false,
-      .is_local_dynamic = false,
-  };
-
-  DynamicTlsFastPath(*this, kModuleNames, ctx);
+  DynamicTlsFastPath(*this, kModuleNames, kTlsGdDataInitialVal);
 }
 
 TYPED_TEST(DlTests, TlsDescLocalDynamicFastPath) {
@@ -445,17 +408,9 @@ TYPED_TEST(DlTests, TlsDescLocalDynamicFastPath) {
       .early_module = kTlsDescEarlyLoadedModuleName,
       .data_symbol = kLdDataSymbolName,
       .bss_symbol = kLdBss1SymbolName,
-      .weak_symbol = nullptr,
   };
 
-  TlsTestCtx ctx = {
-      .tls_data_initial_val = kTlsLdDataInitialVal,
-      .bss_initial_val = 0,
-      .is_tlsdesc = true,
-      .is_local_dynamic = true,
-  };
-
-  DynamicTlsFastPath(*this, kModuleNames, ctx);
+  DynamicTlsFastPath(*this, kModuleNames, kTlsLdDataInitialVal);
 }
 
 TYPED_TEST(DlTests, TlsGetAddrLocalDynamicFastPath) {
@@ -465,17 +420,9 @@ TYPED_TEST(DlTests, TlsGetAddrLocalDynamicFastPath) {
       .early_module = kTraditionalTlsEarlyLoadedModuleName,
       .data_symbol = kLdDataSymbolName,
       .bss_symbol = kLdBss1SymbolName,
-      .weak_symbol = nullptr,
   };
 
-  TlsTestCtx ctx = {
-      .tls_data_initial_val = kTlsLdDataInitialVal,
-      .bss_initial_val = 0,
-      .is_tlsdesc = false,
-      .is_local_dynamic = true,
-  };
-
-  DynamicTlsFastPath(*this, kModuleNames, ctx);
+  DynamicTlsFastPath(*this, kModuleNames, kTlsLdDataInitialVal);
 }
 
 // A routine that exercises the slow path for TLS accesses.
@@ -502,7 +449,7 @@ TYPED_TEST(DlTests, TlsGetAddrLocalDynamicFastPath) {
 //  8. The module is dlclosed.
 //  9. The remaining threads complete, accessing any pre-existing TLS state.
 template <class Test>
-void DynamicTlsSlowPath(Test& self, const TlsLoadedSymbolNames& names, const TlsTestCtx& ctx) {
+void DynamicTlsSlowPath(Test& self, const TlsLoadedSymbolNames& names, int tls_data_initial_val) {
   // Load an 'early' module so that we can check dlclose doesn't cause
   // existing TLS modules to misbehave at the end of the test.
   OpenModule early_module(self);
@@ -517,15 +464,11 @@ void DynamicTlsSlowPath(Test& self, const TlsLoadedSymbolNames& names, const Tls
 
   OpenModule mod(self);
 
-  auto access_tls_vars = [&self, &names, &mod = std::as_const(mod), &ctx]() {
+  auto access_tls_vars = [&self, &names, &mod = std::as_const(mod), tls_data_initial_val] {
     self.PrepareForTlsAccess();
     EXPECT_THAT(mod.template TryAccess<int>(names.data_symbol),
-                std::optional(std::pair{ctx.tls_data_initial_val, ctx.tls_data_initial_val + 1}));
+                std::optional(std::pair{tls_data_initial_val, tls_data_initial_val + 1}));
     EXPECT_THAT(mod.template TryAccess<char>(names.bss_symbol), std::optional(std::pair{0, 1}));
-    if (!ctx.is_local_dynamic && ctx.is_tlsdesc) {
-      // Only the TLSDESC case is guaranteed to return a nullptr for a missing weak symbol.
-      EXPECT_EQ(RunFunction<int*>(mod[names.weak_symbol]), nullptr);
-    }
   };
 
   // Access TLS data from the 'early' module.
@@ -552,11 +495,6 @@ void DynamicTlsSlowPath(Test& self, const TlsLoadedSymbolNames& names, const Tls
     GTEST_SKIP() << "Test module disabled at compile time.";
   }
 
-  if (!ctx.is_local_dynamic) {
-    // The get_dep_weak symbol is only defined for the GD case.
-    mod.InitSymbols({names.weak_symbol});
-  }
-
   // Let the worker threads start, and wait for them to complete.
   tr.MainLetWorkersRun();
   tr.MainWaitForWorkerDone();
@@ -581,17 +519,9 @@ TYPED_TEST(DlTests, TlsDescGlobalDynamicSlowPath) {
       .early_module = kTlsDescEarlyLoadedModuleName,
       .data_symbol = kGdDataSymbolName,
       .bss_symbol = kGdBss1SymbolName,
-      .weak_symbol = kGdWeakSymbolName,
   };
 
-  TlsTestCtx ctx = {
-      .tls_data_initial_val = kTlsGdDataInitialVal,
-      .bss_initial_val = 0,
-      .is_tlsdesc = true,
-      .is_local_dynamic = false,
-  };
-
-  DynamicTlsSlowPath(*this, kModuleNames, ctx);
+  DynamicTlsSlowPath(*this, kModuleNames, kTlsGdDataInitialVal);
 }
 
 TYPED_TEST(DlTests, TlsGetAddrGlobalDynamicSlowPath) {
@@ -601,17 +531,9 @@ TYPED_TEST(DlTests, TlsGetAddrGlobalDynamicSlowPath) {
       .early_module = kTraditionalTlsEarlyLoadedModuleName,
       .data_symbol = kGdDataSymbolName,
       .bss_symbol = kGdBss1SymbolName,
-      .weak_symbol = kGdWeakSymbolName,
   };
 
-  TlsTestCtx ctx = {
-      .tls_data_initial_val = kTlsGdDataInitialVal,
-      .bss_initial_val = 0,
-      .is_tlsdesc = false,
-      .is_local_dynamic = false,
-  };
-
-  DynamicTlsSlowPath(*this, kModuleNames, ctx);
+  DynamicTlsSlowPath(*this, kModuleNames, kTlsGdDataInitialVal);
 }
 
 TYPED_TEST(DlTests, TlsDescLocalDynamicSlowPath) {
@@ -621,17 +543,9 @@ TYPED_TEST(DlTests, TlsDescLocalDynamicSlowPath) {
       .early_module = kTlsDescEarlyLoadedModuleName,
       .data_symbol = kLdDataSymbolName,
       .bss_symbol = kLdBss1SymbolName,
-      .weak_symbol = nullptr,
   };
 
-  TlsTestCtx ctx = {
-      .tls_data_initial_val = kTlsLdDataInitialVal,
-      .bss_initial_val = 0,
-      .is_tlsdesc = true,
-      .is_local_dynamic = true,
-  };
-
-  DynamicTlsSlowPath(*this, kModuleNames, ctx);
+  DynamicTlsSlowPath(*this, kModuleNames, kTlsLdDataInitialVal);
 }
 
 TYPED_TEST(DlTests, TlsGetAddrLocalDynamicSlowPath) {
@@ -641,17 +555,25 @@ TYPED_TEST(DlTests, TlsGetAddrLocalDynamicSlowPath) {
       .early_module = kTraditionalTlsEarlyLoadedModuleName,
       .data_symbol = kLdDataSymbolName,
       .bss_symbol = kLdBss1SymbolName,
-      .weak_symbol = nullptr,
   };
 
-  TlsTestCtx ctx = {
-      .tls_data_initial_val = kTlsLdDataInitialVal,
-      .bss_initial_val = 0,
-      .is_tlsdesc = false,
-      .is_local_dynamic = true,
-  };
+  DynamicTlsSlowPath(*this, kModuleNames, kTlsLdDataInitialVal);
+}
 
-  DynamicTlsSlowPath(*this, kModuleNames, ctx);
+// Test that an undefined weak TLS symbol resolves to nullptr with TLSDESC.
+TYPED_TEST(DlTests, TlsDescUndefinedWeak) {
+  OpenModule mod(*this);
+  ASSERT_NO_FATAL_FAILURE(mod.InitModule(kTlsDescGdModuleName, RTLD_NOW | RTLD_LOCAL,
+                                         {kGdWeakSymbolName}, kGdWeakSymbolName));
+  if (mod.Skip()) {
+    // If the module wasn't compiled to have the right type of TLS relocations,
+    // then the symbol won't exist in the module, and we should skip the rest of
+    // the test.
+    GTEST_SKIP() << "Test module disabled at compile time.";
+  }
+
+  ASSERT_NO_FATAL_FAILURE(this->PrepareForTlsAccess());
+  EXPECT_EQ(RunFunction<int*>(mod[kGdWeakSymbolName]), nullptr);
 }
 
 // Test that the relocations for TLS variables with global dynamic access are
