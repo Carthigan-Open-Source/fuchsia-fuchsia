@@ -15,12 +15,12 @@ from attenuator import (
     get_attenuators_for_device,
 )
 from honeydew.affordances.connectivity.netstack.errors import (
-    HoneydewNetstackError,
+    NetstackError,
 )
 from honeydew.affordances.connectivity.netstack.types import PortClass
 from honeydew.affordances.connectivity.wlan.core import wlan_core
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
@@ -317,7 +317,7 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     channels=[target_channel],
                 )
                 break
-            except HoneydewWlanError as e:
+            except WlanError as e:
                 logger.warning(
                     f"Association attempt {associate_counter + 1} failed: {e}"
                 )
@@ -456,7 +456,7 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     try:
                         logger.debug("Getting DUT IP address")
                         await self._wait_for_dut_ip(ip_version)
-                    except HoneydewNetstackError:
+                    except NetstackError:
                         logger.info(
                             f"Association succeeded, but unable to get DUT IP address. Marking a 0 {REPORTING_SPEED_UNITS} "
                             "for throughput. Skipping running traffic and disconnecting."
@@ -467,7 +467,7 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                         await iface.disconnect()
                         return 0
                     self._restart_iperf_server()
-                except HoneydewWlanError:
+                except WlanError:
                     logger.info(
                         f"Association failed. Marking a 0 {REPORTING_SPEED_UNITS} "
                         "for throughput. Skipping running traffic."
@@ -487,7 +487,7 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 interval=timedelta(milliseconds=100),
             )
             ping_ok = ping_result.any_pings_received
-        except HoneydewNetstackError as e:
+        except NetstackError as e:
             logger.debug(f"Ping failed with error: {e}")
             ping_ok = False
 

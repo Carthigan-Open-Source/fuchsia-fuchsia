@@ -14,15 +14,15 @@ from collections.abc import Sequence
 
 import serial
 from honeydew.affordances.connectivity.thread.errors import (
-    HoneydewThreadError,
     ThreadCommandError,
+    ThreadError,
 )
 from honeydew.affordances.connectivity.thread.types import ThreadRole
 from honeydew.affordances.connectivity.thread.utils import ot_cli
 from honeydew.utils import serial_utils
 
 _FACTORY_RESET_POLL_ERRORS: tuple[type[Exception], ...] = (
-    HoneydewThreadError,
+    ThreadError,
     *serial_utils.SERIAL_ERRORS,
 )
 
@@ -83,7 +83,7 @@ def _parse_ping(command: str, raw_output: str) -> PingResult:
                 received=int(match.group("rx")),
             )
 
-    raise HoneydewThreadError(
+    raise ThreadError(
         f"Failed to parse ping statistics from '{command}': {raw_output!r}"
     )
 
@@ -157,7 +157,7 @@ class Nrf52840Device:
             self._serial.write(f"{wire_cmd}\r\n".encode("utf-8"))
             self._serial.flush()
         except serial_utils.SERIAL_ERRORS as err:
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Failed to write OT CLI command '{wire_cmd}' on {self.serial_port}: {err}"
             ) from err
 
@@ -170,7 +170,7 @@ class Nrf52840Device:
                 # re-check `deadline` without busy-waiting.
                 raw_line = self._serial.readline()
             except serial_utils.SERIAL_ERRORS as err:
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"Failed reading serial output for '{wire_cmd}' on {self.serial_port}: {err}"
                 ) from err
 
@@ -228,7 +228,7 @@ class Nrf52840Device:
                     ot_cli.parse_response(cmd_stripped, "\n".join(lines))
                 )
 
-        raise HoneydewThreadError(
+        raise ThreadError(
             f"Timed out after {cmd_timeout}s waiting for 'Done' on {self.serial_port} "
             f"for command '{wire_cmd}'. Partial output:\n" + "\n".join(lines)
         )
@@ -276,19 +276,19 @@ class Nrf52840Device:
                 `_FACTORY_RESET_TIMEOUT_SEC` (15.0s).
 
         Raises:
-            HoneydewThreadError: If the device cannot be contacted before reset
+            ThreadError: If the device cannot be contacted before reset
                 or fails to reconnect in the `disabled` state before `timeout`.
         """
         deadline = time.monotonic() + timeout
         if deadline - time.monotonic() <= 0:
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Timed out after {timeout}s before starting factoryreset on {self.serial_port}"
             )
         if not self._serial.is_open:
             try:
                 self._serial = self._open_serial()
             except serial_utils.SERIAL_ERRORS as err:
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"Failed to reopen {self.serial_port} before factoryreset: {err}"
                 ) from err
 
@@ -304,7 +304,7 @@ class Nrf52840Device:
         if self._use_ot_prefix is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"Timed out after {timeout}s before probing {self.serial_port} "
                     f"for factoryreset"
                 )
@@ -316,7 +316,7 @@ class Nrf52840Device:
                 pass
 
         if deadline - time.monotonic() <= 0:
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Timed out after {timeout}s before writing factoryreset on {self.serial_port}"
             )
 
@@ -336,7 +336,7 @@ class Nrf52840Device:
             self._serial.write(f"{wire_cmd}\r\n".encode("utf-8"))
         except serial_utils.SERIAL_ERRORS as err:
             self.close()
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Failed to write '{wire_cmd}' on {self.serial_port}: {err}"
             ) from err
         try:
@@ -383,7 +383,7 @@ class Nrf52840Device:
                 if role == ThreadRole.DISABLED:
                     ready = True
                     return
-                last_err = HoneydewThreadError(
+                last_err = ThreadError(
                     f"Expected 'disabled' role after factoryreset on "
                     f"{self.serial_port}, got {role}"
                 )
@@ -401,7 +401,7 @@ class Nrf52840Device:
                 break
             time.sleep(sleep_sec)
 
-        raise HoneydewThreadError(
+        raise ThreadError(
             f"Timed out after {timeout}s waiting for {self.serial_port} to "
             f"reconnect in 'disabled' state after factoryreset"
         ) from last_err
@@ -421,12 +421,12 @@ class Nrf52840Device:
         if len(addrs) == 1:
             return addrs[0]
         if len(addrs) > 1:
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Expected a single IPv6 address from '{command}' on "
                 f"{self.serial_port}, got {len(addrs)}: {addrs!r}"
             )
         if output.strip():
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Malformed IPv6 address output from '{command}' on "
                 f"{self.serial_port}: {output!r}"
             )
@@ -488,7 +488,7 @@ class Nrf52840Device:
             ValueError: If `target_ip` has a scope ID or numeric parameters are
                 out of range.
             ThreadCommandError: If the CLI reports a command error.
-            HoneydewThreadError: If the CLI output cannot be parsed or times out.
+            ThreadError: If the CLI output cannot be parsed or times out.
         """
         if target_ip.scope_id is not None:
             raise ValueError(

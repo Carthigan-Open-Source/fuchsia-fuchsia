@@ -23,8 +23,8 @@ from honeydew.affordances.affordance import (
     ensure_ready,
 )
 from honeydew.affordances.connectivity.thread.errors import (
-    HoneydewThreadError,
     ThreadDeviceNotFoundError,
+    ThreadError,
 )
 from honeydew.affordances.connectivity.thread.types import (
     BorderRoutingPrefixes,
@@ -256,9 +256,7 @@ class Thread(Affordance, AsyncLazyReady):
         while "\n" not in self._rx_buffer:
             chunk = await self._ot_cli_socket.read()
             if not chunk:
-                raise HoneydewThreadError(
-                    "OT CLI socket closed unexpectedly (EOF)"
-                )
+                raise ThreadError("OT CLI socket closed unexpectedly (EOF)")
             self._rx_buffer += self._utf8_decoder.decode(chunk)
         raw_line, self._rx_buffer = self._rx_buffer.split("\n", 1)
         return raw_line.rstrip("\r")
@@ -275,7 +273,7 @@ class Thread(Affordance, AsyncLazyReady):
                 Leading/trailing whitespace is stripped and a trailing newline
                 (`"\\n"`) is appended before sending.
             timeout: Maximum time in seconds to wait for a terminal `"Done"` or
-                `"Error ..."` line before raising `HoneydewThreadError`.
+                `"Error ..."` line before raising `ThreadError`.
                 Defaults to `_DEFAULT_CLI_TIMEOUT` (30.0s).
 
         Returns:
@@ -283,7 +281,7 @@ class Thread(Affordance, AsyncLazyReady):
             including the terminal `"Done"` or `"Error ..."` line.
 
         Raises:
-            HoneydewThreadError: If the command times out, the socket hits EOF,
+            ThreadError: If the command times out, the socket hits EOF,
                 or a Zircon/Fuchsia Controller transport error occurs.
         """
         assert self._ot_cli_socket is not None
@@ -305,12 +303,12 @@ class Thread(Affordance, AsyncLazyReady):
                             break
                 return "\r\n".join(collected_lines) + "\r\n"
             except TimeoutError as err:
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"Timed out after {timeout}s waiting for OT CLI response to '{command}'"
                 ) from err
             except (FcTransportStatus, ZxStatus) as err:
                 self._close()
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"Transport error on OT CLI socket during '{command}'"
                 ) from err
 
@@ -325,7 +323,7 @@ class Thread(Affordance, AsyncLazyReady):
             trailing `Done` marker stripped.
 
         Raises:
-            HoneydewThreadError: If the CLI returns an `Error` line or the socket times out.
+            ThreadError: If the CLI returns an `Error` line or the socket times out.
         """
         raw_output = await self._send_raw_command(command)
         lines = ot_cli.parse_response(command, raw_output)
@@ -373,7 +371,7 @@ class Thread(Affordance, AsyncLazyReady):
             res = await device_proxy.watch_device_state()
             return ThreadRole.from_fidl(res.device_combined_state)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Device.WatchDeviceState FIDL Error on '{self._interface_name}'"
             ) from err
 
@@ -387,7 +385,7 @@ class Thread(Affordance, AsyncLazyReady):
             return bytes(res.dataset).hex()
         except (FcTransportStatus, ZxStatus) as err:
             self._dataset_proxy = None
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Dataset.GetActiveTlvs FIDL Error on '{self._interface_name}'"
             ) from err
 
@@ -399,19 +397,19 @@ class Thread(Affordance, AsyncLazyReady):
             dataset_tlvs: Hex-encoded Operational Dataset TLV string.
 
         Raises:
-            HoneydewThreadError: If `dataset_tlvs` is not valid hex or if the FIDL call fails.
+            ThreadError: If `dataset_tlvs` is not valid hex or if the FIDL call fails.
         """
         try:
             raw_tlvs = list(bytes.fromhex(dataset_tlvs.strip()))
         except ValueError as err:
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Invalid hex dataset TLVs: {dataset_tlvs!r}"
             ) from err
         try:
             await self._get_dataset_proxy().set_active_tlvs(dataset=raw_tlvs)
         except (FcTransportStatus, ZxStatus) as err:
             self._dataset_proxy = None
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Dataset.SetActiveTlvs FIDL Error on '{self._interface_name}'"
             ) from err
 
@@ -426,12 +424,12 @@ class Thread(Affordance, AsyncLazyReady):
             Delay timer in milliseconds (`delay_ms`) before nodes switch to the new dataset.
 
         Raises:
-            HoneydewThreadError: If `dataset_tlvs` is not valid hex or if the FIDL call fails.
+            ThreadError: If `dataset_tlvs` is not valid hex or if the FIDL call fails.
         """
         try:
             raw_tlvs = list(bytes.fromhex(dataset_tlvs.strip()))
         except ValueError as err:
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Invalid hex dataset TLVs: {dataset_tlvs!r}"
             ) from err
         try:
@@ -441,7 +439,7 @@ class Thread(Affordance, AsyncLazyReady):
             return int(res.delay_ms)
         except (FcTransportStatus, ZxStatus) as err:
             self._dataset_proxy = None
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Dataset.AttachAllNodesTo FIDL Error on '{self._interface_name}'"
             ) from err
 
@@ -473,7 +471,7 @@ class Thread(Affordance, AsyncLazyReady):
             Hex-encoded Active Operational Dataset TLV string of the newly formed network.
 
         Raises:
-            HoneydewThreadError: If `ext_pan_id` or `network_key` is not valid hex of the
+            ThreadError: If `ext_pan_id` or `network_key` is not valid hex of the
                 expected length, or if the underlying LoWPAN FIDL call fails.
         """
         effective_name = (
@@ -484,11 +482,11 @@ class Thread(Affordance, AsyncLazyReady):
             try:
                 parsed_xpanid = bytes.fromhex(ext_pan_id.strip())
             except ValueError as err:
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"Invalid hex ext_pan_id: {ext_pan_id!r}"
                 ) from err
             if len(parsed_xpanid) != 8:
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"ext_pan_id must be 8 bytes (16 hex chars), got {ext_pan_id!r}"
                 )
             xpanid_bytes = list(parsed_xpanid)
@@ -498,11 +496,11 @@ class Thread(Affordance, AsyncLazyReady):
             try:
                 parsed_key = bytes.fromhex(network_key.strip())
             except ValueError as err:
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"Invalid hex network_key: {network_key!r}"
                 ) from err
             if len(parsed_key) != 16:
-                raise HoneydewThreadError(
+                raise ThreadError(
                     f"network_key must be 16 bytes (32 hex chars), got {network_key!r}"
                 )
             credential = f_lowpan_device.Credential(
@@ -525,7 +523,7 @@ class Thread(Affordance, AsyncLazyReady):
             await device_proxy.set_active(active=True)
         except (FcTransportStatus, ZxStatus) as err:
             self._device_proxy = None
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Device.ProvisionNetwork/SetActive FIDL Error on '{self._interface_name}'"
             ) from err
         return await self.get_active_dataset_tlvs()
@@ -539,7 +537,7 @@ class Thread(Affordance, AsyncLazyReady):
             await device_proxy.set_active(active=False)
         except (FcTransportStatus, ZxStatus) as err:
             self._device_proxy = None
-            raise HoneydewThreadError(
+            raise ThreadError(
                 f"Device.LeaveNetwork/SetActive FIDL Error on '{self._interface_name}'"
             ) from err
 

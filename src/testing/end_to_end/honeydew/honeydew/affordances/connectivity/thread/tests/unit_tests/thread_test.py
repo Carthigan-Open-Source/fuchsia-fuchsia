@@ -16,8 +16,8 @@ from fuchsia_controller_py import FcTransportStatus
 from honeydew import affordances_capable, errors
 from honeydew.affordances.connectivity.thread import thread as thread_affordance
 from honeydew.affordances.connectivity.thread.errors import (
-    HoneydewThreadError,
     ThreadDeviceNotFoundError,
+    ThreadError,
 )
 from honeydew.affordances.connectivity.thread.types import (
     BorderRoutingPrefixes,
@@ -241,7 +241,7 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(
             self.thread, "_connect_device_proxy", return_value=mock_device_proxy
         ):
-            with self.assertRaises(HoneydewThreadError):
+            with self.assertRaises(ThreadError):
                 await self.thread.get_role()
 
         mock_socket = mock.MagicMock()
@@ -250,7 +250,7 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
         )
         self.thread._ot_cli_socket = mock_socket
         self.thread._ready = True
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             await self.thread.get_border_routing_state()
 
     async def test_border_routing_and_prefix_methods(self) -> None:

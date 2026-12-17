@@ -4,15 +4,15 @@
 
 import logging
 
-logger = logging.getLogger(__name__)
-
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.wlan.utils import errors as wlan_errors
+from honeydew.affordances.connectivity.wlan import errors as wlan_errors
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
 )
 from mobly import asserts, signals, test_runner
+
+logger = logging.getLogger(__name__)
 
 
 class RegulatoryRecoveryTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
@@ -30,7 +30,7 @@ class RegulatoryRecoveryTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 f_wlan_policy.OperatingBand.ANY,
             )
             await self.dut.wlan_policy_ap.stop_all()
-        except wlan_errors.HoneydewWlanError:
+        except wlan_errors.WlanError:
             logger.info(
                 "Detected this device does not support an access point interface."
             )

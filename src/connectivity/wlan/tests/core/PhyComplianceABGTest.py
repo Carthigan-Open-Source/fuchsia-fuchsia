@@ -10,8 +10,8 @@ from dataclasses import dataclass
 import fidl_fuchsia_wlan_internal as fidl_security
 import fuchsia_wlan_base_test
 from honeydew.affordances.connectivity.wlan.core import wlan_core
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
@@ -299,7 +299,7 @@ class PhyComplianceABGTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     channels=[target_channel],
                 )
                 break
-            except HoneydewWlanError:
+            except WlanError:
                 if attempt == max_attempts - 1:
                     raise
         status = await iface.status()

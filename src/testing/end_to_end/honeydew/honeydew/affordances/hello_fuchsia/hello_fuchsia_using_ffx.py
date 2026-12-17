@@ -50,17 +50,17 @@ class HelloFuchsiaUsingFfx(hello_fuchsia.HelloFuchsia):
             greeting's message str
 
         Raises:
-            HelloFuchsiaAffordanceError: Failed to construct greeting's message.
+            HelloFuchsiaError: Failed to construct greeting's message.
         """
         try:
             target_name: str = self._ffx.get_target_name()
         except errors.HoneydewError as err:
-            raise hello_fuchsia_errors.HelloFuchsiaAffordanceError(
+            raise hello_fuchsia_errors.HelloFuchsiaError(
                 f"Failed to get target name from {self._device_name}"
             ) from err
 
         if name and name.lower() == target_name.lower():
-            raise hello_fuchsia_errors.HelloFuchsiaAffordanceError(
+            raise hello_fuchsia_errors.HelloFuchsiaError(
                 f"Invalid value passed in name argument: {name}"
             )
 

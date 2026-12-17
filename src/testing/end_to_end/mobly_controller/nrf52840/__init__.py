@@ -7,7 +7,7 @@ import logging
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
-from honeydew.affordances.connectivity.thread.errors import HoneydewThreadError
+from honeydew.affordances.connectivity.thread.errors import ThreadError
 from honeydew.utils import serial_utils
 from nrf52840.nrf52840_device import (
     DEFAULT_BAUDRATE,
@@ -20,7 +20,7 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 MOBLY_CONTROLLER_CONFIG_NAME: str = "Nrf52840"
 
 _DESTROY_RESET_ERRORS: tuple[type[Exception], ...] = (
-    HoneydewThreadError,
+    ThreadError,
     *serial_utils.SERIAL_ERRORS,
 )
 

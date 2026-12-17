@@ -21,7 +21,7 @@ from honeydew import affordances_capable
 from honeydew import errors as honeydew_errors
 from honeydew.affordances.connectivity.netstack import netstack
 from honeydew.affordances.connectivity.netstack.errors import (
-    HoneydewNetstackError,
+    NetstackError,
 )
 from honeydew.affordances.connectivity.netstack.types import (
     InterfaceProperties,
@@ -462,7 +462,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             lambda *args, **kwargs: _async_response(mac_result)
         )
 
-        with self.assertRaises(HoneydewNetstackError) as context:
+        with self.assertRaises(NetstackError) as context:
             await self.netstack_obj.wait_for_ipv6_addr(
                 interface_id=_TEST_INTERFACE_ID, timeout=timedelta(seconds=2)
             )
@@ -518,7 +518,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             lambda *args, **kwargs: _async_response(mac_result)
         )
 
-        with self.assertRaises(HoneydewNetstackError) as context:
+        with self.assertRaises(NetstackError) as context:
             await self.netstack_obj.wait_for_ipv4_addr(
                 interface_id=_TEST_INTERFACE_ID, timeout=timedelta(seconds=2)
             )
@@ -621,7 +621,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             lambda *args, **kwargs: _async_response(mac_result)
         )
 
-        with self.assertRaises(HoneydewNetstackError) as context:
+        with self.assertRaises(NetstackError) as context:
             await self.netstack_obj.wait_for_interface(
                 port_class=PortClass.WLAN_CLIENT, timeout=timedelta(seconds=2)
             )
@@ -732,12 +732,12 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ping_raises_on_unexpected_honeydew_error(self) -> None:
         """Test ping wraps other Honeydew errors from the shell command in
-        HoneydewNetstackError."""
+        NetstackError."""
         self.ffx_transport_obj.run_shell_cmd.side_effect = (
             honeydew_errors.DeviceNotConnectedError("not connected")
         )
 
-        with self.assertRaises(HoneydewNetstackError):
+        with self.assertRaises(NetstackError):
             await self.netstack_obj.ping("8.8.8.8", count=3)
 
     async def test_ping_propagates_unexpected_exceptions(self) -> None:
@@ -775,7 +775,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
 
         self.ffx_transport_obj.run_shell_cmd.side_effect = fce
 
-        with self.assertRaises(HoneydewNetstackError) as context:
+        with self.assertRaises(NetstackError) as context:
             await self.netstack_obj.ping("8.8.8.8", count=3)
 
         self.assertIn("exit status 1", str(context.exception))

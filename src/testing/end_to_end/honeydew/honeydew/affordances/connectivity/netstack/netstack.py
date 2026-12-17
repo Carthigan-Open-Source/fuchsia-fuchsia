@@ -18,7 +18,7 @@ from honeydew import affordances_capable
 from honeydew import errors as honeydew_errors
 from honeydew.affordances.affordance import Affordance
 from honeydew.affordances.connectivity.netstack.errors import (
-    HoneydewNetstackError,
+    NetstackError,
 )
 from honeydew.affordances.connectivity.netstack.types import (
     InterfaceProperties,
@@ -130,7 +130,7 @@ class Netstack(Affordance):
             Information on all interfaces on the device.
 
         Raises:
-            HoneydewNetstackError: Error from the netstack.
+            NetstackError: Error from the netstack.
             TypeError: Received invalid Watcher events from netstack.
         """
         client, server = self._fc_transport.channel_create()
@@ -148,7 +148,7 @@ class Netstack(Affordance):
                 watcher=server.take(),
             )
         except FcTransportStatus as status:
-            raise HoneydewNetstackError(
+            raise NetstackError(
                 f"State.GetWatcher() error {status}"
             ) from status
 
@@ -158,7 +158,7 @@ class Netstack(Affordance):
             try:
                 resp = await watcher.watch()
             except FcTransportStatus as status:
-                raise HoneydewNetstackError(
+                raise NetstackError(
                     f"Watcher.Watch() error {status}"
                 ) from status
 
@@ -189,7 +189,7 @@ class Netstack(Affordance):
                         else None
                     )
                 except (FcTransportStatus, ZxStatus) as status:
-                    raise HoneydewNetstackError(
+                    raise NetstackError(
                         f"Interfaces.GetMac() error {status}"
                     ) from status
 
@@ -200,7 +200,7 @@ class Netstack(Affordance):
                 # No more information readily available.
                 break
             else:
-                raise HoneydewNetstackError(
+                raise NetstackError(
                     "Received invalid Watcher event from netstack. "
                     f"Expected existing or idle events, got {event}"
                 )
@@ -231,7 +231,7 @@ class Netstack(Affordance):
             Result of the ping operation.
 
         Raises:
-            HoneydewNetstackError: Error executing ping.
+            NetstackError: Error executing ping.
         """
         cmd_str = (
             f"ping -c {count} -i {int(interval.total_seconds() * 1000)} "
@@ -257,17 +257,17 @@ class Netstack(Affordance):
             if isinstance(cause, subprocess.CalledProcessError):
                 stdout_str = cause.stdout or ""
                 stderr_str = cause.stderr or ""
-                raise HoneydewNetstackError(
+                raise NetstackError(
                     f"Ping command '{cmd_str}' failed (exit status {cause.returncode}).\n"
                     f"Stdout: {stdout_str}\nStderr: {stderr_str}"
                 ) from e
             else:
-                raise HoneydewNetstackError(
+                raise NetstackError(
                     f"Failed to execute ping command '{cmd_str}': {e}"
                 ) from e
         except honeydew_errors.HoneydewError as e:
             # Other errors from `run_shell_cmd()`, e.g. `DeviceNotConnectedError`.
-            raise HoneydewNetstackError(
+            raise NetstackError(
                 f"Unexpected error executing ping '{cmd_str}': {e}"
             ) from e
         stats_match = re.search(
@@ -301,7 +301,7 @@ class Netstack(Affordance):
             if received > 0 or failures > 0:
                 transmitted = received + failures
             else:
-                raise HoneydewNetstackError(
+                raise NetstackError(
                     f"Failed to parse ping statistics from output:\n{stdout_str}"
                 )
 
@@ -332,7 +332,7 @@ class Netstack(Affordance):
             The first assigned IPv4Address on the interface.
 
         Raises:
-            HoneydewNetstackError: If timeout occurs before an address is assigned.
+            NetstackError: If timeout occurs before an address is assigned.
         """
         end_time = time.time() + timeout.total_seconds()
         while time.time() < end_time:
@@ -341,7 +341,7 @@ class Netstack(Affordance):
                 if iface.id_ == interface_id and iface.ipv4_addresses:
                     return iface.ipv4_addresses[0]
             await asyncio.sleep(1)
-        raise HoneydewNetstackError(
+        raise NetstackError(
             f"Timed out after {timeout.total_seconds():.0f} seconds waiting for an IPv4 address"
             f" on interface ID {interface_id}"
         )
@@ -366,7 +366,7 @@ class Netstack(Affordance):
             The first assigned IPv6Address on the interface matching the filter.
 
         Raises:
-            HoneydewNetstackError: If timeout occurs before an address is assigned.
+            NetstackError: If timeout occurs before an address is assigned.
         """
         end_time = time.time() + timeout.total_seconds()
         while time.time() < end_time:
@@ -382,7 +382,7 @@ class Netstack(Affordance):
             if include_link_local
             else "a routable (non-link-local) IPv6"
         )
-        raise HoneydewNetstackError(
+        raise NetstackError(
             f"Timed out after {timeout.total_seconds():.0f} seconds waiting for {addr_type_str} address"
             f" on interface ID {interface_id}"
         )
@@ -402,7 +402,7 @@ class Netstack(Affordance):
             Interface properties of the matching interface.
 
         Raises:
-            HoneydewNetstackError: If timeout occurs before interface is found.
+            NetstackError: If timeout occurs before interface is found.
         """
         end_time = time.time() + timeout.total_seconds()
         while time.time() < end_time:
@@ -411,6 +411,6 @@ class Netstack(Affordance):
                 if interface.port_class is port_class:
                     return interface
             await asyncio.sleep(1)
-        raise HoneydewNetstackError(
+        raise NetstackError(
             f"Timed out after {timeout.total_seconds():.0f} seconds waiting for a {port_class.name} interface"
         )

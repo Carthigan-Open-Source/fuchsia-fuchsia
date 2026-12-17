@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from honeydew import errors
 from honeydew.affordances.power.system_power_state_controller import (
-    system_power_state_controller as spsc_interface,
+    errors as spsc_errors,
 )
 from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller_using_usb_cli as usb_cli_controller,
@@ -226,7 +226,7 @@ async def suspend_and_resume(
                     duration=duration_secs,
                     verify_duration=False,
                 )
-            except spsc_interface.SystemPowerStateControllerError as err:
+            except spsc_errors.SystemPowerStateControllerError as err:
                 if "Based on SAG inspect data" in str(err):
                     _LOGGER.warning(
                         "SAG did not suspend during idle (%s); retrying...",

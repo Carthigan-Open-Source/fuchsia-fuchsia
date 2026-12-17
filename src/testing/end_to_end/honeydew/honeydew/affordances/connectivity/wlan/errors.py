@@ -7,11 +7,11 @@ import fidl_fuchsia_wlan_policy as f_wlan_policy
 from honeydew import errors
 
 
-class HoneydewWlanError(errors.HoneydewError):
+class WlanError(errors.AffordanceError):
     """Raised by WLAN affordances."""
 
 
-class HoneydewWlanRequestRejectedError(HoneydewWlanError):
+class WlanRequestRejectedError(WlanError):
     """WLAN stack rejected a request.
 
     Read the `reason` member variable for details on why this request has been
@@ -21,15 +21,15 @@ class HoneydewWlanRequestRejectedError(HoneydewWlanError):
     def __init__(
         self, method: str, reason: f_wlan_policy.RequestStatus
     ) -> None:
-        """Initialize a HoneydewWlanRequestRejectedError.
+        """Initialize a WlanRequestRejectedError.
 
         Args:
-            name: name of the request that failed
+            method: name of the request that failed
             reason: additional information about the failed request.
         """
         super().__init__(f"{method} rejected with RequestStatus {reason.name}")
         self.reason = reason
 
 
-class NetworkInterfaceNotFoundError(errors.HoneydewError):
+class NetworkInterfaceNotFoundError(WlanError):
     """Raised when a matching network interface is not found."""

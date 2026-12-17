@@ -481,7 +481,7 @@ class WmmTransceiver:
                     size=25,
                 )
                 return ping_output.any_pings_received
-            except netstack_errors.HoneydewNetstackError:
+            except netstack_errors.NetstackError:
                 return False
 
         assert self._ssh_server is not None

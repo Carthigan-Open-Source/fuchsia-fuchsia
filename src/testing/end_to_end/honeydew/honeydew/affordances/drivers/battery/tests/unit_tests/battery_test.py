@@ -838,9 +838,9 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
         with self.subTest(scenario="transport_error"):
             self.mock_charger.clear_overrides.reset_mock()
             self.mock_charger.set_override.side_effect = (
-                charger_errors.HoneydewChargerError("reply lost")
+                charger_errors.ChargerError("reply lost")
             )
-            with self.assertRaises(charger_errors.HoneydewChargerError):
+            with self.assertRaises(charger_errors.ChargerError):
                 await self.battery.drain(target_soc_percent=50)
             self.mock_charger.clear_overrides.assert_awaited_once_with(
                 expected_control
@@ -862,7 +862,7 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
         with self.subTest(scenario="transient_retry_succeeds"):
             self.mock_charger.clear_overrides.reset_mock()
             self.mock_charger.clear_overrides.side_effect = (
-                charger_errors.HoneydewChargerError("io"),
+                charger_errors.ChargerError("io"),
                 None,
             )
             self.get_status_mock.side_effect = (
@@ -880,14 +880,14 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
         with self.subTest(scenario="persistent_error_on_normal_return"):
             self.mock_charger.clear_overrides.reset_mock()
             self.mock_charger.clear_overrides.side_effect = (
-                charger_errors.HoneydewChargerError("io")
+                charger_errors.ChargerError("io")
             )
             self.get_status_mock.side_effect = (
                 _battery_status(60.0),
                 _battery_status(50.0),
             )
             with _fake_clock():
-                with self.assertRaises(charger_errors.HoneydewChargerError):
+                with self.assertRaises(charger_errors.ChargerError):
                     await self.battery.drain(
                         target_soc_percent=50,
                         poll_interval=datetime.timedelta(seconds=10),
@@ -900,7 +900,7 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
         with self.subTest(scenario="persistent_error_while_unwinding"):
             self.mock_charger.clear_overrides.reset_mock()
             self.mock_charger.clear_overrides.side_effect = (
-                charger_errors.HoneydewChargerError("io")
+                charger_errors.ChargerError("io")
             )
             self.get_status_mock.side_effect = (
                 _battery_status(60.0),

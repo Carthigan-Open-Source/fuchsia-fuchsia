@@ -11,6 +11,9 @@ import subprocess
 
 from honeydew import affordances_capable, errors
 from honeydew.affordances.power.system_power_state_controller import (
+    errors as system_power_state_controller_errors,
+)
+from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller as system_power_state_controller_interface,
 )
 from honeydew.affordances.power.system_power_state_controller import (
@@ -229,7 +232,7 @@ class SystemPowerStateControllerUsingUsbCli(
             finally:
                 self._cleanup_usb_cli_process(proc=proc)
         except errors.HoneydewError as err:
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"'{self._device_name}' failed to go offline after usb-cli cable-breaker"
             ) from err
         finally:
@@ -237,7 +240,7 @@ class SystemPowerStateControllerUsingUsbCli(
                 await self._reboot_affordance.wait_for_online()
                 self._usb.after_connect()
             except errors.HoneydewError as err:
-                raise system_power_state_controller_interface.SystemPowerStateControllerError(
+                raise system_power_state_controller_errors.SystemPowerStateControllerError(
                     f"'{self._device_name}' failed to come back online after usb-cli cable-breaker"
                 ) from err
 
@@ -278,7 +281,7 @@ class SystemPowerStateControllerUsingUsbCli(
         except (OSError, errors.HoneydewError) as err:
             # `OSError` if the `ffx` process cannot be started, or
             # `HoneydewError` from generating the `ffx` command.
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Failed to start usb-cli cable-breaker on {self._device_name}"
             ) from err
 
@@ -299,7 +302,7 @@ class SystemPowerStateControllerUsingUsbCli(
             and "Breaking Type-C cable connection" not in output
             and "Connection to the device has been lost" not in output
         ):
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"usb-cli cable-breaker failed on {self._device_name} with "
                 f"returncode={proc.returncode}, output='{output}'"
             )

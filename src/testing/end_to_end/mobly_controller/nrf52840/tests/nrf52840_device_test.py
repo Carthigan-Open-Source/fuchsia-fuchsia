@@ -15,8 +15,8 @@ from unittest import mock
 import nrf52840
 import serial
 from honeydew.affordances.connectivity.thread.errors import (
-    HoneydewThreadError,
     ThreadCommandError,
+    ThreadError,
 )
 from honeydew.affordances.connectivity.thread.types import ThreadRole
 from honeydew.utils import serial_utils
@@ -121,7 +121,7 @@ class Nrf52840ControllerTests(unittest.TestCase):
         self.mock_open_serial.return_value = self.mock_serial
         self.mock_serial.readline.side_effect = fake_readline
 
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             nrf52840.create(
                 [
                     {
@@ -148,7 +148,7 @@ class Nrf52840ControllerTests(unittest.TestCase):
             second_serial,
         ]
 
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             nrf52840.create(
                 [
                     {"serial_port": "/dev/ttyACM0"},
@@ -170,7 +170,7 @@ class Nrf52840ControllerTests(unittest.TestCase):
     def test_destroy_continues_on_reset_error_and_closes_all(self) -> None:
         dev1 = mock.create_autospec(Nrf52840Device, instance=True)
         dev1.serial_port = "/dev/ttyACM0"
-        dev1.factory_reset.side_effect = HoneydewThreadError("reset failed")
+        dev1.factory_reset.side_effect = ThreadError("reset failed")
         dev2 = mock.create_autospec(Nrf52840Device, instance=True)
         dev2.serial_port = "/dev/ttyACM1"
 
@@ -345,7 +345,7 @@ class Nrf52840FactoryResetTests(unittest.TestCase):
         )
         self.mock_serial.readline.side_effect = [b"disabled\r\n", b"Done\r\n"]
 
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.factory_reset(timeout=0.9)
 
         # Sleeps must clamp strictly to deadline (0.5 settle + 0.25 + 0.15).
@@ -353,7 +353,7 @@ class Nrf52840FactoryResetTests(unittest.TestCase):
 
     def test_expired_deadline_does_not_write_factoryreset(self) -> None:
         self.device._use_ot_prefix = False
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.factory_reset(timeout=0.0)
         self.mock_serial.write.assert_not_called()
 
@@ -370,7 +370,7 @@ class Nrf52840FactoryResetTests(unittest.TestCase):
         self.mock_serial.is_open = False
         self.mock_open_serial.side_effect = fake_open
 
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.factory_reset(timeout=1.0)
         reopened.write.assert_not_called()
 
@@ -379,7 +379,7 @@ class Nrf52840FactoryResetTests(unittest.TestCase):
         self.mock_serial.write.side_effect = termios.error(
             5, "Input/output error"
         )
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.factory_reset(timeout=5.0)
         self.mock_serial.close.assert_called_once()
 
@@ -412,14 +412,14 @@ class Nrf52840DeviceTests(unittest.TestCase):
         self.mock_serial.flush.side_effect = termios.error(
             5, "Input/output error"
         )
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.send_ot_cli_command("state")
 
         self.mock_serial.flush.side_effect = None
         self.mock_serial.readline.side_effect = termios.error(
             5, "Input/output error"
         )
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.send_ot_cli_command("state")
 
     def test_send_ot_cli_command_propagates_non_serial_exception(self) -> None:
@@ -447,7 +447,7 @@ class Nrf52840DeviceTests(unittest.TestCase):
         mock_time.monotonic.side_effect = fake_monotonic
         self.mock_serial.readline.side_effect = fake_readline
 
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.send_ot_cli_command("state", timeout=1.0)
 
         # Total elapsed time must respect the original 1.0s budget (0.6 + 0.2 + 0.2).
@@ -475,7 +475,7 @@ class Nrf52840DeviceTests(unittest.TestCase):
         mock_time.monotonic.side_effect = fake_monotonic
         self.mock_serial.readline.side_effect = fake_readline
 
-        with self.assertRaises(HoneydewThreadError) as ctx:
+        with self.assertRaises(ThreadError) as ctx:
             self.device.send_ot_cli_command("state", timeout=1.0)
 
         self.assertIn("1.0s", str(ctx.exception))
@@ -503,7 +503,7 @@ class Nrf52840DeviceTests(unittest.TestCase):
 
     def test_send_ot_cli_command_timeout_raises(self) -> None:
         self.mock_serial.readline.return_value = b""
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.send_ot_cli_command("state", timeout=0.05)
 
     def test_join_and_leave_network(self) -> None:
@@ -601,17 +601,17 @@ class Nrf52840DeviceTests(unittest.TestCase):
         ]
         self.assertSequenceEqual(self.device.get_omr_addresses(), ())
 
-        # Malformed ML-EID raises HoneydewThreadError instead of crashing later.
+        # Malformed ML-EID raises ThreadError instead of crashing later.
         self.mock_serial.readline.side_effect = [
             b"fd11:22::1234\r\n",
             b"Done\r\n",
             b"not-an-ipv6\r\n",
             b"Done\r\n",
         ]
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.get_omr_addresses()
 
-        # Multiple addresses from a single-address query raise HoneydewThreadError.
+        # Multiple addresses from a single-address query raise ThreadError.
         self.mock_serial.readline.side_effect = [
             b"fd11:22::1234\r\n",
             b"Done\r\n",
@@ -619,7 +619,7 @@ class Nrf52840DeviceTests(unittest.TestCase):
             b"fdde:ad00:beef:0:99aa:bbcc:ddee:ff00\r\n",
             b"Done\r\n",
         ]
-        with self.assertRaises(HoneydewThreadError):
+        with self.assertRaises(ThreadError):
             self.device.get_omr_addresses()
 
         # Mobly abort signals must propagate instead of being swallowed.
@@ -690,7 +690,7 @@ class Nrf52840DeviceTests(unittest.TestCase):
             "send_ot_cli_command",
             return_value="unexpected output\r\nDone\r\n",
         ):
-            with self.assertRaises(HoneydewThreadError):
+            with self.assertRaises(ThreadError):
                 self.device.ping(target_ip)
 
         with mock.patch.object(

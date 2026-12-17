@@ -704,7 +704,7 @@ configs: {
             "src/connectivity/wlan/tests/core/ConnectToApTest.py",
             "src/testing/end_to_end/driver_stress_test/BUILD.gn",
             "src/testing/end_to_end/honeydew/honeydew/affordances/"
-            "connectivity/wlan/utils/errors.py",
+            "connectivity/wlan/errors.py",
             "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
             "openwrt_access_point.py",
             "src/tests/end_to_end/battery/battery_test.py",
@@ -720,7 +720,7 @@ configs: {
             "src/connectivity/wlan/tests/core/ConnectToApTest.py",
             "src/testing/end_to_end/driver_stress_test/BUILD.gn",
             "src/testing/end_to_end/honeydew/honeydew/affordances/"
-            "connectivity/wlan/utils/errors.py",
+            "connectivity/wlan/errors.py",
             "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
             "openwrt_access_point.py",
             "src/tests/end_to_end/battery/battery_test.py",

@@ -7,19 +7,23 @@ import fidl_fuchsia_hardware_power_charger as f_charger
 from honeydew import errors
 
 
-class HoneydewBatteryManagerError(errors.HoneydewError):
+class BatteryManagerError(errors.AffordanceError):
     """Base error raised by the battery_manager affordance."""
 
 
-class BatteryManagerNotFoundError(HoneydewBatteryManagerError):
+# TODO(https://fxbug.dev/597478809): Remove once vendor/google migrates.
+HoneydewBatteryManagerError = BatteryManagerError
+
+
+class BatteryManagerNotFoundError(BatteryManagerError):
     """Raised when connecting to GovernorDebug on battery-manager fails."""
 
 
-class GovernorNotFoundError(HoneydewBatteryManagerError, LookupError):
+class GovernorNotFoundError(BatteryManagerError):
     """Raised when a requested charge governor is not configured."""
 
 
-class BatteryManagerRequestError(HoneydewBatteryManagerError):
+class BatteryManagerRequestError(BatteryManagerError):
     """Raised when a GovernorDebug or Governor FIDL method returns an error."""
 
     def __init__(

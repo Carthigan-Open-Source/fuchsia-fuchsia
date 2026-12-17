@@ -51,9 +51,9 @@ class OtCliParserTests(unittest.TestCase):
             ),
             types.BorderRoutingState.STOPPED,
         )
-        with self.assertRaises(errors.HoneydewThreadError):
+        with self.assertRaises(errors.ThreadError):
             ot_cli.parse_border_routing_state("br state", "Done\r\n")
-        with self.assertRaises(errors.HoneydewThreadError):
+        with self.assertRaises(errors.ThreadError):
             ot_cli.parse_border_routing_state(
                 "br state", "bogus_state\r\nDone\r\n"
             )
@@ -78,11 +78,11 @@ class OtCliParserTests(unittest.TestCase):
             ),
             types.BorderRoutingPrefixes(local=None, favored=None),
         )
-        with self.assertRaises(errors.HoneydewThreadError):
+        with self.assertRaises(errors.ThreadError):
             ot_cli.parse_br_prefixes(
                 "br omrprefix", "Local: not/a/cidr\r\nDone\r\n"
             )
-        with self.assertRaises(errors.HoneydewThreadError):
+        with self.assertRaises(errors.ThreadError):
             ot_cli.parse_br_prefixes(
                 "br omrprefix", "fdfc:1ff5:1512:5622::/64\r\nDone\r\n"
             )
