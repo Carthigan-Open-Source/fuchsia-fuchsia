@@ -1,0 +1,68 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "fake_battery_cli_bin",
+    srcs = ["src/main.rs"],
+    binary_name = "fake-battery-cli",
+    crate_name = "fake_battery_cli",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/power/testing/fake-hardware-power-control:test.hardwarepowercontrol_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake_battery_cli_bin_packaged",
+    binary = ":fake_battery_cli_bin",
+    binary_name = "fake-battery-cli",
+)
+
+# Package to be included for developer/eng builds or injected via component
+# explore.
+fx_package(
+    name = "package",
+    package_name = "fake_battery_cli_pkg",
+    resources = [":fake_battery_cli_bin_packaged"],
+)
+
+rustc_test(
+    name = "fake_battery_cli_bin_test",
+    crate = ":fake_battery_cli_bin",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+# Run with `fx test fake-battery-cli-unittests`.
+fx_unittest_package(
+    name = "fake-battery-cli-unittests",
+    max_log_severity = "ERROR",
+    unit_tests = [":fake_battery_cli_bin_test"],
+)
