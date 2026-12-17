@@ -14,8 +14,6 @@
 #include <lib/fdio/directory.h>
 #include <lib/fdio/watcher.h>
 #include <lib/usb-virtual-bus-launcher/usb-virtual-bus-launcher.h>
-#include <lib/zx/clock.h>
-#include <lib/zx/time.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -104,17 +102,15 @@ class UsbCdcAcmTest : public ::testing::Test {
   fbl::String devpath_;
 };
 
-// TODO(https://fxbug.dev/317170136): Fix flakes and re-enable
-TEST_F(UsbCdcAcmTest, DISABLED_ReadAndWriteTest) {
+TEST_F(UsbCdcAcmTest, ReadAndWriteTest) {
   zx::result result = component::ConnectAt<fuchsia_hardware_serial::DeviceProxy>(
       fdio_cpp::UnownedFdioCaller(bus_->GetRootFd()).directory(), devpath_.c_str());
   ASSERT_OK(result.status_value());
   auto [client_end, server] = fidl::Endpoints<fuchsia_hardware_serial::Device>::Create();
   ASSERT_OK(fidl::WireCall(result.value())->GetChannel(std::move(server)).status());
 
-  auto assert_read_with_timeout = [&client_end = client_end](cpp20::span<uint8_t> write_data) {
-    for (zx::time deadline = zx::deadline_after(zx::sec(5));
-         zx::clock::get_monotonic() < deadline;) {
+  auto assert_read = [&client_end = client_end](cpp20::span<uint8_t> write_data) {
+    while (true) {
       const fidl::WireResult result = fidl::WireCall(client_end)->Read();
       ASSERT_OK(result.status());
       const fit::result response = result.value();
@@ -127,7 +123,6 @@ TEST_F(UsbCdcAcmTest, DISABLED_ReadAndWriteTest) {
       ASSERT_EQ(memcmp(data.data(), write_data.data(), write_data.size_bytes()), 0);
       return;
     }
-    FAIL() << "timed out";
   };
 
   {
@@ -137,7 +132,7 @@ TEST_F(UsbCdcAcmTest, DISABLED_ReadAndWriteTest) {
     ASSERT_OK(result.status());
     const fit::result response = result.value();
     ASSERT_TRUE(response.is_ok()) << zx_status_get_string(response.error_value());
-    ASSERT_NO_FATAL_FAILURE(assert_read_with_timeout(cpp20::span(write_data)));
+    ASSERT_NO_FATAL_FAILURE(assert_read(cpp20::span(write_data)));
   }
 
   {
@@ -147,7 +142,7 @@ TEST_F(UsbCdcAcmTest, DISABLED_ReadAndWriteTest) {
     ASSERT_OK(result.status());
     const fit::result response = result.value();
     ASSERT_TRUE(response.is_ok()) << zx_status_get_string(response.error_value());
-    ASSERT_NO_FATAL_FAILURE(assert_read_with_timeout(cpp20::span(write_data)));
+    ASSERT_NO_FATAL_FAILURE(assert_read(cpp20::span(write_data)));
   }
 }
 
