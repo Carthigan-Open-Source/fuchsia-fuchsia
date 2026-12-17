@@ -58,6 +58,11 @@ fuchsia_component("integration-test-realm-no-boot-items") {
   manifest = "../meta/integration-test-realm-no-boot-items.cml"
 }
 
+fuchsia_component("integration-test-realm-no-mac-boot-item") {
+  testonly = true
+  manifest = "../meta/integration-test-realm-no-mac-boot-item.cml"
+}
+
 fuchsia_test_package("tests") {
   package_name = "device-name-provider-tests"
   subpackages = [ "fake_boot_items" ]
@@ -74,5 +79,6 @@ fuchsia_test_package("tests") {
     ":device-name-provider-test-component",
     ":integration-test-realm",
     ":integration-test-realm-no-boot-items",
+    ":integration-test-realm-no-mac-boot-item",
   ]
 }
