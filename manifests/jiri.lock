@@ -826,8 +826,8 @@
     },
     {
         "package": "fuchsia/tools/futility/linux-amd64",
-        "version": "git_revision:3337c63ca292c3781e22440ea4a14c4047c5e734",
-        "instance_id": "4Psnn6BjFsckPKnDL_tkxut539fTd91vZFlUg_UJNCoC"
+        "version": "git_revision:f6f4436cebd3fe74077b0314a6cb3e2542b133c1",
+        "instance_id": "TchUCkIX0DzvNke6Jtpxs3z9K8fOIhhY9x5t3BlDQ48C"
     },
     {
         "package": "fuchsia/tools/jiri/linux-amd64",
