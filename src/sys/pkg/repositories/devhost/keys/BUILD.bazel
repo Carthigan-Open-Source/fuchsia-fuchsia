@@ -16,6 +16,7 @@ fuchsia_repository_keys(
     ],
     visibility = [
         "//products:__subpackages__",
+        "//src/developer/ffx/lib/e2e_emu:__pkg__",
         "//src/security/lib/scrutiny:__subpackages__",
         "//vendor/google:__subpackages__",
     ],

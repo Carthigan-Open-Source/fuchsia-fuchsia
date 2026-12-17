@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "metadata",
+    testonly = True,
+    srcs = [
+        "metadata/1.root.json",
+        "metadata/2.root.json",
+        "metadata/3.root.json",
+        "metadata/4.root.json",
+        "metadata/5.root.json",
+        "metadata/6.root.json",
+        "metadata/7.root.json",
+        "metadata/8.root.json",
+        "metadata/9.root.json",
+    ],
+    visibility = ["//src/developer/ffx/lib/e2e_emu:__pkg__"],
+)

@@ -11,6 +11,8 @@ package_group(
     packages = [
         "//examples/...",
         "//products/...",
+        "//src/developer/ffx/...",
+        "//src/memory/tools/dupefinder/tests/e2e/...",
         "//vendor/...",
     ],
 )

@@ -4,8 +4,33 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load(":ffx_e2e_package_repository.bzl", "ffx_e2e_package_repository")
+load(":ffx_e2e_product_bundle.bzl", "ffx_e2e_product_bundle")
 
 package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:skip
+ffx_e2e_package_repository(
+    name = "empty_package_repository",
+    visibility = [
+        "//src/developer/ffx:__subpackages__",
+        "//src/memory/tools/dupefinder/tests/e2e:__pkg__",
+    ],
+)
+
+# @bazel2gn:skip
+ffx_e2e_product_bundle(
+    name = "default_ffx_e2e_emu_product",
+    product_configuration = {
+        "platform": {
+            "build_type": "eng",
+        },
+    },
+    visibility = [
+        "//src/developer/ffx:__subpackages__",
+        "//src/memory/tools/dupefinder/tests/e2e:__pkg__",
+    ],
+)
 
 rustc_library(
     name = "e2e_emu",

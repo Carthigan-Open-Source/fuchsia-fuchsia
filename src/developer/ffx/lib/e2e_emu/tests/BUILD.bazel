@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//src/developer/ffx/lib/e2e_emu:ffx_e2e_package_repository.bzl", "ffx_e2e_package_repository")
+load("//src/developer/ffx/lib/e2e_emu:ffx_e2e_product_bundle.bzl", "ffx_e2e_product_bundle")
+load(
+    ":ffx_e2e_rules_analysis_test.bzl",
+    "fake_fuchsia_package",
+    "ffx_e2e_package_repository_test",
+    "ffx_e2e_product_bundle_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:skip
+fake_fuchsia_package(
+    name = "fake_test_package",
+    testonly = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
+)
+
+# @bazel2gn:skip
+ffx_e2e_package_repository(
+    name = "test_repo_with_packages",
+    packages = [":fake_test_package"],
+    visibility = ["//visibility:private"],
+)
+
+# @bazel2gn:skip
+ffx_e2e_product_bundle(
+    name = "test_pb_with_base_packages",
+    base_packages = [":fake_test_package"],
+    product_configuration = {
+        "platform": {
+            "build_type": "eng",
+        },
+    },
+    visibility = ["//visibility:private"],
+)
+
+# @bazel2gn:skip
+ffx_e2e_package_repository_test(
+    name = "ffx_e2e_package_repository_analysis_test",
+    tags = ["manual"],
+    target_under_test = ":test_repo_with_packages",
+)
+
+# @bazel2gn:skip
+ffx_e2e_product_bundle_test(
+    name = "ffx_e2e_product_bundle_analysis_test",
+    tags = ["manual"],
+    target_under_test = ":test_pb_with_base_packages.assembly_config",
+)
+
+# @bazel2gn:skip
+test_suite(
+    name = "analysis_tests",
+    tags = ["manual"],
+    tests = [
+        ":ffx_e2e_package_repository_analysis_test",
+        ":ffx_e2e_product_bundle_analysis_test",
+    ],
+)

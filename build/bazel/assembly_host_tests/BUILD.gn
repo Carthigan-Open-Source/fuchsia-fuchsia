@@ -48,7 +48,10 @@ bazel_action("assembly_host_tests") {
   if (target_cpu == "x64") {
     deps += [ "//boards/x64:x64.bazel_input" ]
   } else if (target_cpu == "arm64") {
-    deps += [ "//boards/qemu-arm64:qemu-arm64.bazel_input" ]
+    deps += [
+      "//boards/arm64:arm64.bazel_input",
+      "//boards/qemu-arm64:qemu-arm64.bazel_input",
+    ]
   } else if (target_cpu == "riscv64") {
     deps += [ "//boards/riscv64:riscv64.bazel_input" ]
   }

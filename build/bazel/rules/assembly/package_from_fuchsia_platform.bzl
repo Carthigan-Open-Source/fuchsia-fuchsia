@@ -15,6 +15,7 @@ load("//build/bazel/platforms/transitions:transitions.bzl", "sdk_to_platform_tra
 
 visibility([
     "//products/...",
+    "//src/developer/ffx/lib/e2e_emu",
     "//tools/emulator/emulatortest",
     "//vendor/google/products/...",
 ])

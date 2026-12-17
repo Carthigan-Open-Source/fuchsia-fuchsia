@@ -379,6 +379,10 @@ fx_package(
         "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    visibility = [
+        "//src/developer/ffx:__subpackages__",
+        "//src/memory/tools/dupefinder/tests/e2e:__subpackages__",
+    ],
 )
 
 fx_cc_binary(

@@ -324,6 +324,10 @@
             ]
         },
         {
+            "path": "src/developer/ffx/lib/e2e_emu/ffx_e2e_product_bundle.bzl",
+            "bug": "https://fxbug.dev/590722095"
+        },
+        {
             "path": "src/security/tests/scrutiny_ffx_integration/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [
