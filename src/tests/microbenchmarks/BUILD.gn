@@ -31,6 +31,7 @@ fuchsia_microbenchmark_sources = [
   "round_trips_futex.cc",
   "round_trips_posix.cc",
   "stdcompat.cc",
+  "trace_reader.cc",
 ]
 
 fuchsia_microbenchmark_shared_process_sources = [ "main.cc" ]
@@ -138,7 +139,7 @@ executable("fuchsia_microbenchmarks_bin") {
   board_is_vim3 = board_name == "vim3"
   defines = [ "BOARD_IS_VIM3=${board_is_vim3}" ]
 
-  deps = fuchsia_microbenchmark_deps
+  deps = fuchsia_microbenchmark_deps + [ "//zircon/system/ulib/trace-reader" ]
 }
 
 # Like fuchsia_microbenchmark_bin, except:
