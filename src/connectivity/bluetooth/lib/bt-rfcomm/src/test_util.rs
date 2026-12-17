@@ -212,7 +212,10 @@ pub fn expect_peer_frame(remote: &mut FakeChannel) -> Frame {
 /// contents of the data received.
 #[track_caller]
 pub fn expect_frame_received_by_peer(remote: &mut FakeChannel) {
-    assert!(run_until_stalled(&mut remote.next()).is_ready());
+    let _ = run_until_stalled(&mut remote.next())
+        .expect("frame ready")
+        .expect("some bytes")
+        .expect("ok bytes");
 }
 
 pub fn poll_stream<T>(receiver: &mut (impl Stream<Item = T> + Unpin)) -> Poll<Option<T>> {
