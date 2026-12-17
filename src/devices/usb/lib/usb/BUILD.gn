@@ -56,6 +56,30 @@ if (is_fuchsia) {
   }
 }
 if (is_fuchsia) {
+  source_set("interface-list") {
+    sources = [ "interface-list.cc" ]
+    public = [ "include/usb/interface-list.h" ]
+    deps = [ "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp" ]
+    public_configs = [ ":includes" ]
+    visibility = [
+      ":*",
+      "//src/camera/drivers/usb_video/*",
+      "//src/connectivity/bluetooth/hci/transport/usb/*",
+      "//src/connectivity/ethernet/drivers/*",
+      "//src/devices/block/drivers/usb-mass-storage/*",
+      "//src/devices/serial/drivers/*",
+      "//src/devices/usb/*",
+      "//src/media/audio/drivers/usb-audio/*",
+      "//src/ui/input/drivers/usb-hid/*",
+    ]
+    public_deps = [
+      ":descriptors",
+      "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
   source_set("usb-fidl") {
     public = [
       "include/usb/internal/request-fidl.h",
