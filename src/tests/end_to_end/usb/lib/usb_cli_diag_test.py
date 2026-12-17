@@ -13,12 +13,39 @@ from usb_lib import usb_cli_diag
 from usb_lib.usb_cli_diag import (
     find_diag_problems,
     find_dut_diag_problems,
+    find_dut_empty_diag_problems,
+    find_empty_diag_problems,
     find_stuck_endpoints,
     get_endpoint_bytes,
     get_endpoint_types,
     parse_dwc3_endpoints,
     run_usb_cli_diag,
 )
+
+_EMPTY_DIAG_OUTPUT = """\
+=========================== USB HEALTH DASHBOARD ===========================
+  Cable:            Connected (VBUS present)
+  Data Role:        Device
+  USB Peripheral:   Powered (Address: 0)
+    ADB:            Not configured
+    CDC Ethernet:   Not configured
+    VSOCK:          Not configured
+============================================================================
+=== Device-Side USB Inspect Diagnostics ===
+=== Synopsys DWC3 Controller Diagnostics ===
+  dwc3:
+    endpoints:
+      endpoint-0x00:
+        enabled: false
+        type: 0 (Control)
+      endpoint-0x01:
+        enabled: false
+        type: 0 (Control)
+      endpoint-0x02:
+        enabled: false
+        type: 2 (Bulk)
+[usb-cli:DONE]
+"""
 
 _DIAG_OUTPUT = """\
 === USB Function Health ===
@@ -310,48 +337,52 @@ class EndpointSummaryTest(unittest.TestCase):
 class RunUsbCliDiagTest(unittest.TestCase):
     """Tests `run_usb_cli_diag`."""
 
-    def test_ssh_preferred(self) -> None:
+    def test_ffx_preferred(self) -> None:
         dut = mock.MagicMock()
         dut.ffx.run.return_value = _DIAG_OUTPUT
-        self.assertEqual(run_usb_cli_diag(dut, over_ssh=True), _DIAG_OUTPUT)
+        self.assertEqual(run_usb_cli_diag(dut, over_ffx=True), _DIAG_OUTPUT)
+        dut.ffx.run.assert_called_once()
+        self.assertEqual(
+            dut.ffx.run.call_args.args[0], ["target", "shell", "usb-cli diag"]
+        )
         dut.serial.send_and_recv.assert_not_called()
 
-    def test_ssh_failure_falls_back_to_serial(self) -> None:
+    def test_ffx_failure_falls_back_to_serial(self) -> None:
         dut = mock.MagicMock()
-        dut.ffx.run.side_effect = honeydew_errors.HoneydewError("ssh down")
+        dut.ffx.run.side_effect = honeydew_errors.HoneydewError("ffx down")
         dut.serial.send_and_recv.return_value = _DIAG_OUTPUT
-        self.assertEqual(run_usb_cli_diag(dut, over_ssh=True), _DIAG_OUTPUT)
+        self.assertEqual(run_usb_cli_diag(dut, over_ffx=True), _DIAG_OUTPUT)
         dut.serial.send_and_recv.assert_called_once()
 
     def test_serial_only(self) -> None:
         dut = mock.MagicMock()
         dut.serial.send_and_recv.return_value = _DIAG_OUTPUT
-        run_usb_cli_diag(dut, over_ssh=False)
+        run_usb_cli_diag(dut, over_ffx=False)
         dut.ffx.run.assert_not_called()
 
-    def test_ssh_failure_without_serial_reports_ssh_error(self) -> None:
+    def test_ffx_failure_without_serial_reports_ffx_error(self) -> None:
         dut = mock.MagicMock()
-        ssh_error = honeydew_errors.HoneydewError("ssh down")
-        dut.ffx.run.side_effect = ssh_error
+        ffx_error = honeydew_errors.HoneydewError("ffx down")
+        dut.ffx.run.side_effect = ffx_error
         type(dut).serial = mock.PropertyMock(
             side_effect=honeydew_errors.FuchsiaDeviceError("no serial_socket")
         )
         with self.assertRaises(honeydew_errors.HoneydewError) as ctx:
-            run_usb_cli_diag(dut, over_ssh=True)
-        self.assertIs(ctx.exception, ssh_error)
+            run_usb_cli_diag(dut, over_ffx=True)
+        self.assertIs(ctx.exception, ffx_error)
 
     def test_both_transports_fail(self) -> None:
         dut = mock.MagicMock()
-        ssh_error = honeydew_errors.HoneydewError("ssh down")
-        dut.ffx.run.side_effect = ssh_error
+        ffx_error = honeydew_errors.HoneydewError("ffx down")
+        dut.ffx.run.side_effect = ffx_error
         dut.serial.send_and_recv.side_effect = honeydew_errors.HoneydewError(
             "serial down"
         )
         with self.assertRaisesRegex(
             honeydew_errors.HoneydewError, "serial"
         ) as ctx:
-            run_usb_cli_diag(dut, over_ssh=True)
-        self.assertIs(ctx.exception.__cause__, ssh_error)
+            run_usb_cli_diag(dut, over_ffx=True)
+        self.assertIs(ctx.exception.__cause__, ffx_error)
 
 
 class FindDutDiagProblemsTest(unittest.TestCase):
@@ -364,7 +395,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         )
         dut = mock.MagicMock()
         dut.ffx.run.side_effect = [transient, _DIAG_OUTPUT]
-        problems, output = find_dut_diag_problems(dut, over_ssh=True)
+        problems, output = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, [])
         self.assertEqual(output, _DIAG_OUTPUT)
         self.assertEqual(dut.ffx.run.call_count, 2)
@@ -374,13 +405,14 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         dut = mock.MagicMock()
         dut.serial.send_and_recv.return_value = _DIAG_OUTPUT
         problems, _ = find_dut_diag_problems(
-            dut, over_ssh=False, timeout_sec=12.5
+            dut, over_ffx=False, timeout_sec=12.5
         )
         self.assertEqual(problems, [])
         dut.ffx.run.assert_not_called()
-        self.assertEqual(
-            dut.serial.send_and_recv.call_args.kwargs["timeout_sec"], 12.5
-        )
+        kwargs = dut.serial.send_and_recv.call_args.kwargs
+        self.assertEqual(kwargs["timeout_sec"], 12.5)
+        # usb-cli diag prints nothing while it snapshots Inspect.
+        self.assertEqual(kwargs["inactivity_timeout_sec"], 12.5)
 
     @mock.patch.object(usb_cli_diag, "time", autospec=True)
     def test_persistent_stalled_endpoint_is_reported(
@@ -391,7 +423,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         )
         dut = mock.MagicMock()
         dut.ffx.run.return_value = stalled
-        problems, _ = find_dut_diag_problems(dut, over_ssh=True)
+        problems, _ = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, ["endpoint-0x02 is stalled"])
         self.assertEqual(dut.ffx.run.call_count, 2)
 
@@ -410,7 +442,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         )
         dut = mock.MagicMock()
         dut.ffx.run.side_effect = [read1, read2]
-        problems, _ = find_dut_diag_problems(dut, over_ssh=True)
+        problems, _ = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, ["endpoint-0x02 has TRB HWO bits [1, 0]"])
         self.assertEqual(dut.ffx.run.call_count, 2)
 
@@ -437,7 +469,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         ]
         dut = mock.MagicMock()
         dut.ffx.run.side_effect = reads
-        problems, output = find_dut_diag_problems(dut, over_ssh=True)
+        problems, output = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, [])
         self.assertEqual(output, reads[-1])
         self.assertEqual(dut.ffx.run.call_count, 3)
@@ -462,7 +494,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         ]
         dut = mock.MagicMock()
         dut.ffx.run.side_effect = reads
-        problems, _ = find_dut_diag_problems(dut, over_ssh=True)
+        problems, _ = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, ["endpoint-0x02 has TRB HWO bits [1, 0]"])
         self.assertEqual(dut.ffx.run.call_count, 3)
 
@@ -485,9 +517,194 @@ class FindDutDiagProblemsTest(unittest.TestCase):
             wedged_at_10,
             wedged_at_10,
         ]
-        problems, _ = find_dut_diag_problems(dut, over_ssh=False)
+        problems, _ = find_dut_diag_problems(dut, over_ffx=False)
         self.assertEqual(problems, ["endpoint-0x02 has TRB HWO bits [1, 0]"])
         self.assertEqual(dut.serial.send_and_recv.call_count, 3)
+
+
+class FindEmptyDiagProblemsTest(unittest.TestCase):
+    """Tests `find_empty_diag_problems`."""
+
+    def test_healthy_empty_config(self) -> None:
+        self.assertEqual(find_empty_diag_problems(_EMPTY_DIAG_OUTPUT), [])
+
+    def test_healthy_empty_config_ignores_kernel_log_noise(self) -> None:
+        output = _EMPTY_DIAG_OUTPUT.replace(
+            "    ADB:            Not configured\n",
+            "    ADB:            Not configured\n"
+            "[00024.593] 15009:35497> [driver, dwc3] INFO: noise\n",
+        )
+        self.assertEqual(find_empty_diag_problems(output), [])
+
+    def test_reports_dashboard_error_and_unknown(self) -> None:
+        output = _EMPTY_DIAG_OUTPUT.replace(
+            "    ADB:            Not configured",
+            "    ADB:            Error: Teardown failed",
+        ).replace(
+            "    VSOCK:          Not configured",
+            "    VSOCK:          Unknown",
+        )
+        problems = find_empty_diag_problems(output)
+        self.assertIn("ADB:            Error: Teardown failed", problems)
+        self.assertIn("VSOCK:          Unknown", problems)
+        self.assertIn(
+            "Expected ADB to report Not configured in empty config", problems
+        )
+        self.assertIn(
+            "Expected VSOCK to report Not configured in empty config", problems
+        )
+
+    def test_reports_controller_configured_and_address(self) -> None:
+        for state in (
+            "Configured (Address: 7)",
+            "Address (Address: 3)",
+        ):
+            with self.subTest(state=state):
+                replacement = f"  USB Peripheral:   {state}"
+                output = _EMPTY_DIAG_OUTPUT.replace(
+                    "  USB Peripheral:   Powered (Address: 0)",
+                    replacement,
+                )
+                self.assertEqual(
+                    find_empty_diag_problems(output),
+                    [replacement.strip()],
+                )
+
+    def test_reports_disconnected_and_suspended(self) -> None:
+        cases = (
+            (
+                "  Cable:            Connected (VBUS present)",
+                "  Cable:            Disconnected",
+            ),
+            (
+                "  Data Role:        Device",
+                "  Data Role:        None",
+            ),
+            (
+                "  USB Peripheral:   Powered (Address: 0)",
+                "  USB Peripheral:   Not Attached (Address: 0)",
+            ),
+            (
+                "  USB Peripheral:   Powered (Address: 0)",
+                "  USB Peripheral:   Suspended (Address: 0)",
+            ),
+        )
+        for old, new in cases:
+            with self.subTest(line=new.strip()):
+                output = _EMPTY_DIAG_OUTPUT.replace(old, new)
+                self.assertEqual(
+                    find_empty_diag_problems(output),
+                    [new.strip()],
+                )
+
+    def test_reports_function_not_disabled(self) -> None:
+        output = _EMPTY_DIAG_OUTPUT.replace(
+            "    VSOCK:          Not configured",
+            "    VSOCK:          Active and connected",
+        )
+        self.assertEqual(
+            find_empty_diag_problems(output),
+            ["Expected VSOCK to report Not configured in empty config"],
+        )
+
+    def test_reports_enabled_user_endpoint(self) -> None:
+        output = _EMPTY_DIAG_OUTPUT.replace(
+            "      endpoint-0x02:\n        enabled: false",
+            "      endpoint-0x02:\n        enabled: true",
+        )
+        self.assertEqual(
+            find_empty_diag_problems(output),
+            [
+                "Expected all DWC3 endpoints disabled in empty config, got "
+                "['endpoint-0x02']"
+            ],
+        )
+
+    def test_reports_enabled_ep0_endpoint(self) -> None:
+        output = _EMPTY_DIAG_OUTPUT.replace(
+            "      endpoint-0x00:\n        enabled: false",
+            "      endpoint-0x00:\n        enabled: true",
+        )
+        self.assertEqual(
+            find_empty_diag_problems(output),
+            [
+                "Expected all DWC3 endpoints disabled in empty config, got "
+                "['endpoint-0x00']"
+            ],
+        )
+
+    def test_reports_missing_dwc3_endpoints(self) -> None:
+        output = _EMPTY_DIAG_OUTPUT.split("=== Device-Side USB")[0]
+        self.assertEqual(
+            find_empty_diag_problems(output),
+            ["usb-cli diag shows no DWC3 endpoints"],
+        )
+
+
+class FindDutEmptyDiagProblemsTest(unittest.TestCase):
+    """Tests `find_dut_empty_diag_problems`."""
+
+    @mock.patch.object(usb_cli_diag, "time", autospec=True)
+    def test_clean_first_serial_read(self, mock_time: Any) -> None:
+        dut = mock.MagicMock()
+        dut.serial.send_and_recv.return_value = _EMPTY_DIAG_OUTPUT
+
+        problems, output = find_dut_empty_diag_problems(dut)
+
+        self.assertEqual(problems, [])
+        self.assertEqual(output, _EMPTY_DIAG_OUTPUT)
+        dut.ffx.run.assert_not_called()
+        dut.serial.send_and_recv.assert_called_once()
+        mock_time.sleep.assert_not_called()
+
+    @mock.patch.object(usb_cli_diag, "time", autospec=True)
+    def test_transient_garbled_serial_output_retries(
+        self, mock_time: Any
+    ) -> None:
+        garbled = _EMPTY_DIAG_OUTPUT.replace(
+            "    ADB:            Not configured",
+            "    ADB:            Not conf",
+        )
+        dut = mock.MagicMock()
+        dut.serial.send_and_recv.side_effect = [garbled, _EMPTY_DIAG_OUTPUT]
+
+        problems, output = find_dut_empty_diag_problems(dut)
+
+        self.assertEqual(problems, [])
+        self.assertEqual(output, _EMPTY_DIAG_OUTPUT)
+        self.assertEqual(dut.serial.send_and_recv.call_count, 2)
+        mock_time.sleep.assert_called_once_with(1.0)
+
+    @mock.patch.object(usb_cli_diag, "time", autospec=True)
+    def test_persistent_problem_returns_after_max_attempts(
+        self, mock_time: Any
+    ) -> None:
+        broken = _EMPTY_DIAG_OUTPUT.replace(
+            "    ADB:            Not configured",
+            "    ADB:            Error: Teardown failed",
+        )
+        dut = mock.MagicMock()
+        dut.serial.send_and_recv.return_value = broken
+
+        problems, output = find_dut_empty_diag_problems(dut)
+
+        self.assertIn("ADB:            Error: Teardown failed", problems)
+        self.assertEqual(output, broken)
+        self.assertEqual(dut.serial.send_and_recv.call_count, 3)
+        self.assertEqual(mock_time.sleep.call_count, 2)
+
+    @mock.patch.object(usb_cli_diag, "time", autospec=True)
+    def test_propagates_honeydew_error(self, mock_time: Any) -> None:
+        dut = mock.MagicMock()
+        dut.serial.send_and_recv.side_effect = honeydew_errors.HoneydewError(
+            "serial failed"
+        )
+
+        with self.assertRaises(honeydew_errors.HoneydewError):
+            find_dut_empty_diag_problems(dut)
+
+        dut.serial.send_and_recv.assert_called_once()
+        mock_time.sleep.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -51,10 +51,6 @@ enum class Error : uint8_t {
   /// Requesting a token from the provider protocol failed. Maybe the token
   /// provider is not implemented correctly?
   TOKEN_REQUEST,
-  /// Couldn't access the capability for System Activity Governor tokens.
-  ACTIVITY_GOVERNOR_UNAVAILABLE,
-  /// Request to System Activity Governor returned an error.
-  ACTIVITY_GOVERNOR_REQUEST,
   /// fuchsia.power.broker/Topology could not be connected to.
   TOPOLOGY_UNAVAILABLE,
   /// The power configuration could not be retrieved.

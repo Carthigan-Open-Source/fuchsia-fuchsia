@@ -51,7 +51,7 @@ def parse(smaps_path: Path) -> List[SmapEntry]:
     """Reads /proc/*/smaps file into dataclasses."""
     entries = []
     entry: Optional[SmapEntry] = None
-    with open(smaps_path, "rt") as f:
+    with open(smaps_path) as f:
         for line_no, line in enumerate(f, start=1):
             line = line.strip()
             if not line:

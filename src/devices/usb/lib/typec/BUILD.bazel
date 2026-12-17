@@ -41,6 +41,10 @@ rustc_library(
     name = "typec",
     srcs = _LIB_SRCS,
     edition = "2024",
+    visibility = [
+        "//src/devices/usb:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
     deps = _LIB_DEPS,
 )
 
@@ -67,6 +71,7 @@ rustc_test(
         "src/tests/try_snk.rs",
         "src/tests/vbus.rs",
         "src/tests/vbus_discharge.rs",
+        "src/tests/vconn.rs",
     ],
     edition = "2024",
     tags = ["manual"],

@@ -81,7 +81,7 @@ def handle_package_manifest(
 
     subtype = f"{arch}-api-{api_level}"
 
-    with open(input_manifest_path, "r") as manifest_file:
+    with open(input_manifest_path) as manifest_file:
         input_manifest: dict[str, Any] = json.load(manifest_file)
 
     # Re-wire will be relative to package manifest location.

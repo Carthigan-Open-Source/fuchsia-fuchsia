@@ -99,6 +99,7 @@ class IoMapping {
     return handler_->Write(address, value);
   }
 
+  // Installs this mapping's trap on |guest|, which must hold a valid guest handle.
   zx_status_t SetTrap(Guest* guest, async_dispatcher_t* dispatcher);
 
  private:

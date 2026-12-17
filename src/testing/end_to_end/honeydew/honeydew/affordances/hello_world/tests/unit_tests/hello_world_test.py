@@ -75,7 +75,7 @@ class HelloWorldTests(unittest.TestCase):
 
     def test_greeting_error(self) -> None:
         self.ffx_obj.get_target_name.return_value = _TARGET_NAME
-        with self.assertRaises(hello_world_errors.HelloWorldAffordanceError):
+        with self.assertRaises(hello_world_errors.HelloWorldError):
             self.hello_world_obj.greeting(name=_TARGET_NAME)
 
 

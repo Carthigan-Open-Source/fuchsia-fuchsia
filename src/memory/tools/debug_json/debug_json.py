@@ -214,7 +214,7 @@ class ProfileMemoryDebug:
 
 def parse(path: Path):
     """Parses `ffx profile memory --debug-json`"""
-    with open(path, "rt") as f:
+    with open(path) as f:
         # `from_dict` is added by `@dataclass_json` at runtime.
         # pyrefly: ignore[missing-attribute]
         result = ProfileMemoryDebug.from_dict(json.load(f))

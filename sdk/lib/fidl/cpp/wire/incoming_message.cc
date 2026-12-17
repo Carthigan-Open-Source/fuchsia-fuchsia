@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/fidl/cpp/features.h>
+#include <lib/fidl/cpp/wire/coding_errors.h>
 #include <lib/fidl/cpp/wire/incoming_message.h>
 #include <lib/fidl/txn_header.h>
 
@@ -80,6 +81,9 @@ IncomingHeaderAndMessage::~IncomingHeaderAndMessage() = default;
 fidl_epitaph_t* IncomingHeaderAndMessage::maybe_epitaph() const {
   ZX_DEBUG_ASSERT(ok());
   if (unlikely(header()->ordinal == kFidlOrdinalEpitaph)) {
+    if (byte_actual() != sizeof(fidl_epitaph_t) || handle_actual() != 0) {
+      return nullptr;
+    }
     return reinterpret_cast<fidl_epitaph_t*>(bytes());
   }
   return nullptr;
@@ -136,11 +140,26 @@ void IncomingHeaderAndMessage::ValidateHeader() {
   }
 
   // See
-  // https://fuchsia.dev/fuchsia-src/contribute/governance/rfcs/0053_epitaphs?hl=en#wire_format
-  if (unlikely(maybe_epitaph())) {
+  // https://fuchsia.dev/fuchsia-src/reference/fidl/language/wire-format#epitaph
+  if (unlikely(hdr->ordinal == kFidlOrdinalEpitaph)) {
     if (hdr->txid != 0) {
       return SetStatus(fidl::Status::UnexpectedMessage(ZX_ERR_INVALID_ARGS,
                                                        ::fidl::internal::kErrorInvalidHeader));
+    }
+    if (byte_actual() < sizeof(fidl_epitaph_t)) {
+      SetStatus(fidl::Status::DecodeError(ZX_ERR_INVALID_ARGS,
+                                          ::fidl::internal::kCodingErrorDataTooShort));
+      return;
+    }
+    if (byte_actual() > sizeof(fidl_epitaph_t)) {
+      SetStatus(fidl::Status::DecodeError(ZX_ERR_INVALID_ARGS,
+                                          ::fidl::internal::kCodingErrorNotAllBytesConsumed));
+      return;
+    }
+    if (handle_actual() != 0) {
+      SetStatus(fidl::Status::DecodeError(ZX_ERR_INVALID_ARGS,
+                                          ::fidl::internal::kCodingErrorNotAllHandlesConsumed));
+      return;
     }
   }
 }

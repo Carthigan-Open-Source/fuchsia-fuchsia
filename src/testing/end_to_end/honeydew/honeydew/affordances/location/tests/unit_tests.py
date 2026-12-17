@@ -12,7 +12,7 @@ from fuchsia_controller_py import FcTransportStatus
 from honeydew import affordances_capable
 from honeydew.affordances.connectivity.wlan.utils.types import CountryCode
 from honeydew.affordances.location import location
-from honeydew.affordances.location.errors import HoneydewLocationError
+from honeydew.affordances.location.errors import LocationError
 from honeydew.errors import NotSupportedError
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.fuchsia_controller import (
@@ -110,7 +110,7 @@ class LocationFCTests(unittest.IsolatedAsyncioTestCase):
         self.location_obj._regulatory_region_configurator.set_region.side_effect = FcTransportStatus(
             FcTransportStatus.FC_ERR_INTERNAL
         )
-        with self.assertRaises(HoneydewLocationError):
+        with self.assertRaises(LocationError):
             await self.location_obj.set_region(CountryCode("AT"))
 
 

@@ -2917,8 +2917,9 @@ async fn test_encrypted_symlink_has_missing_keys() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -3019,8 +3020,9 @@ async fn test_encrypted_directory_has_unencrypted_child() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -3148,8 +3150,9 @@ async fn test_encrypted_directory_has_legacy_casefold_child() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -3355,8 +3358,9 @@ async fn test_parent_and_child_encrypted_with_different_wrapping_keys() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -3490,8 +3494,9 @@ async fn test_encrypted_directory_no_wrapping_key() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),

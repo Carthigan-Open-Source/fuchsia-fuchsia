@@ -221,7 +221,20 @@ mod test {
     use crate::test_utils::{FakeUsbTargetOptions, spawn_fake_usb_target};
     use addr::TargetAddr;
     use discovery::TargetState;
+    use ffx_config::environment::ExecutableKind;
     use futures::channel::mpsc;
+
+    #[fuchsia::test]
+    async fn test_build_discovery_stream_strict_without_shared_data() {
+        let strict_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
+        let paths =
+            ffx_target::DiscoveryPaths::from_context(DiscoverySources::EMULATOR, &strict_ctx);
+        let (tx, _rx) = mpsc::unbounded();
+        // Should not error on missing EMU_INSTANCE_ROOT_DIR in strict mode.
+        let stream = build_discovery_stream(&strict_ctx, DiscoverySources::EMULATOR, &paths, tx);
+        assert!(stream.is_ok());
+    }
 
     #[fuchsia::test]
     async fn test_single_target_resolver_usb_vsock_discovery() {

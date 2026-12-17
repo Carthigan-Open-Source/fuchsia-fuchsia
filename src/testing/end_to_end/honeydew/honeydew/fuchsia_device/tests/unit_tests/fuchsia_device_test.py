@@ -60,7 +60,13 @@ from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
 )
 from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub as usb_power_hub_interface,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    usb_power_hub_using_cable_breaker,
 )
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.fastboot import fastboot
@@ -1175,6 +1181,199 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj.__dict__.pop("usb", None)
             self.fd_fc_obj._device_info = orig_device_info
 
+    def test_usb_with_cable_breaker_config(self) -> None:
+        """Test case for FuchsiaDevice.usb with use_cable_breaker enabled."""
+        orig_config = self.fd_fc_obj._config
+        self.fd_fc_obj._config = {
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": True,
+                }
+            }
+        }
+        try:
+            with mock.patch.object(
+                usb_power_hub_interface.UsbPowerHub,
+                "from_config",
+            ) as mock_from_config:
+                power_hub = self.fd_fc_obj.usb.power_hub
+            mock_from_config.assert_not_called()
+            self.assertIsInstance(
+                power_hub,
+                usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker,
+            )
+            assert isinstance(
+                power_hub,
+                usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker,
+            )
+            self.assertIs(power_hub._serial, self.fd_fc_obj.serial)
+            self.assertIs(power_hub._ffx, self.fd_fc_obj.ffx)
+        finally:
+            self.fd_fc_obj.__dict__.pop("usb", None)
+            self.fd_fc_obj._config = orig_config
+
+    def test_usb_with_cable_breaker_config_false_uses_from_config(
+        self,
+    ) -> None:
+        """Test case for FuchsiaDevice.usb when use_cable_breaker is False."""
+        orig_config = self.fd_fc_obj._config
+        self.fd_fc_obj._config = {
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": False,
+                }
+            }
+        }
+        mock_power_hub = mock.MagicMock(
+            spec=usb_power_hub_interface.UsbPowerHub
+        )
+        try:
+            with mock.patch.object(
+                usb_power_hub_interface.UsbPowerHub,
+                "from_config",
+                return_value=mock_power_hub,
+            ) as mock_from_config:
+                power_hub = self.fd_fc_obj.usb.power_hub
+            mock_from_config.assert_called_once_with(
+                device_config=self.fd_fc_obj._config,
+            )
+            self.assertIs(power_hub, mock_power_hub)
+        finally:
+            self.fd_fc_obj.__dict__.pop("usb", None)
+            self.fd_fc_obj._config = orig_config
+
+    def test_usb_with_cable_breaker_invalid_type_raises(self) -> None:
+        """Test case for FuchsiaDevice.usb with non-bool use_cable_breaker."""
+        orig_config = self.fd_fc_obj._config
+        self.fd_fc_obj._config = {
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": "true",
+                }
+            }
+        }
+        try:
+            with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
+                _ = self.fd_fc_obj.usb
+        finally:
+            self.fd_fc_obj.__dict__.pop("usb", None)
+            self.fd_fc_obj._config = orig_config
+
+    def test_usb_with_cable_breaker_without_serial_socket_missing_duration(
+        self,
+    ) -> None:
+        """Test case for FuchsiaDevice.usb with use_cable_breaker, no serial, and no duration."""
+        orig_config = self.fd_fc_obj._config
+        orig_device_info = self.fd_fc_obj._device_info
+        self.fd_fc_obj._config = {
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": True,
+                }
+            }
+        }
+        self.fd_fc_obj._device_info = custom_types.DeviceInfo(
+            name=_INPUT_ARGS["device_name"],
+            serial_number=None,
+            address=_INPUT_ARGS["device_ip"],
+            serial_socket=None,
+        )
+        try:
+            power_hub = self.fd_fc_obj.usb.power_hub
+            self.assertIsInstance(
+                power_hub,
+                usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker,
+            )
+            assert isinstance(
+                power_hub,
+                usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker,
+            )
+            self.assertIsNone(power_hub._serial)
+            self.assertIs(power_hub._ffx, self.fd_fc_obj.ffx)
+            self.assertIsNone(power_hub._reconnect_duration_sec)
+            with self.assertRaisesRegex(
+                usb_power_hub_errors.UsbPowerHubError,
+                "reconnect_duration_sec",
+            ):
+                power_hub.power_off()
+        finally:
+            self.fd_fc_obj.__dict__.pop("usb", None)
+            self.fd_fc_obj._config = orig_config
+            self.fd_fc_obj._device_info = orig_device_info
+
+    def test_usb_with_cable_breaker_without_serial_socket_uses_ffx(
+        self,
+    ) -> None:
+        """Test case for FuchsiaDevice.usb falling back to FFX with reconnect_duration_sec."""
+        orig_config = self.fd_fc_obj._config
+        orig_device_info = self.fd_fc_obj._device_info
+        self.fd_fc_obj._config = {
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": True,
+                    "reconnect_duration_sec": 15,
+                }
+            }
+        }
+        self.fd_fc_obj._device_info = custom_types.DeviceInfo(
+            name=_INPUT_ARGS["device_name"],
+            serial_number=None,
+            address=_INPUT_ARGS["device_ip"],
+            serial_socket=None,
+        )
+        try:
+            with mock.patch.object(
+                usb_power_hub_interface.UsbPowerHub,
+                "from_config",
+            ) as mock_from_config:
+                power_hub = self.fd_fc_obj.usb.power_hub
+            mock_from_config.assert_not_called()
+            self.assertIsInstance(
+                power_hub,
+                usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker,
+            )
+            assert isinstance(
+                power_hub,
+                usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker,
+            )
+            self.assertIsNone(power_hub._serial)
+            self.assertIs(power_hub._ffx, self.fd_fc_obj.ffx)
+            self.assertEqual(power_hub._reconnect_duration_sec, 15)
+        finally:
+            self.fd_fc_obj.__dict__.pop("usb", None)
+            self.fd_fc_obj._config = orig_config
+            self.fd_fc_obj._device_info = orig_device_info
+
+    @parameterized.expand(
+        [
+            ("string", "10"),
+            ("bool", True),
+            ("zero", 0),
+            ("negative", -1),
+        ]
+    )
+    def test_usb_with_cable_breaker_invalid_reconnect_duration_raises(
+        self,
+        unused_name: str,
+        reconnect_duration_sec: object,
+    ) -> None:
+        """Test case for FuchsiaDevice.usb with invalid reconnect_duration_sec."""
+        orig_config = self.fd_fc_obj._config
+        self.fd_fc_obj._config = {
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": True,
+                    "reconnect_duration_sec": reconnect_duration_sec,
+                }
+            }
+        }
+        try:
+            with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
+                _ = self.fd_fc_obj.usb
+        finally:
+            self.fd_fc_obj.__dict__.pop("usb", None)
+            self.fd_fc_obj._config = orig_config
+
     @mock.patch.object(
         thread.Thread,
         "__init__",
@@ -1724,6 +1923,35 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
 
         mock_time_limit.assert_called_once()
         mock_get_diagnostic_info.assert_called_once_with(self.fd_fc_obj.usb)
+
+    @mock.patch.object(
+        common,
+        "time_limit",
+        side_effect=errors.HoneydewTimeoutError("health check timed out"),
+        autospec=True,
+    )
+    def test_health_check_diagnostic_info_usb_power_hub_error(
+        self,
+        mock_time_limit: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaDevice.health_check() not letting UsbPowerHubError mask HealthCheckError."""
+        orig_config = self.fd_fc_obj._config
+        self.fd_fc_obj.__dict__.pop("usb", None)
+        self.fd_fc_obj._config = {
+            "auxiliary_devices": {
+                "usb_power_hub": {
+                    "use_cable_breaker": "not_a_bool",
+                }
+            }
+        }
+        try:
+            with self.assertRaises(errors.HealthCheckError):
+                self.fd_fc_obj.health_check()
+        finally:
+            self.fd_fc_obj.__dict__.pop("usb", None)
+            self.fd_fc_obj._config = orig_config
+
+        mock_time_limit.assert_called_once()
 
     @mock.patch.object(
         fc_transport.FuchsiaController,

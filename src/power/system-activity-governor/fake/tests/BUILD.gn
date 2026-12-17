@@ -11,14 +11,11 @@ rustc_test("bin") {
   testonly = true
   edition = "2024"
   deps = [
-    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
-    "//sdk/rust/zx",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component-test",
-    "//src/power/broker/client",
     "//src/power/system-activity-governor/fake/fidl:test.sagcontrol_rust",
     "//src/sys/lib/cm_rust",
     "//third_party/rust_crates:anyhow",

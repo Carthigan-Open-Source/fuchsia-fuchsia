@@ -1951,7 +1951,7 @@ rustc_library(
 
             # 4. run_checks._is_missing_agg_disputable_finding matches child
             # subpackages and overflow summary findings.
-            with open(run_checks_sh, "r", encoding="utf-8") as rcf:
+            with open(run_checks_sh, encoding="utf-8") as rcf:
                 rc_src = rcf.read()
             m_fn = re.search(
                 r"(def _missing_agg_disputable_dirs.*?\n(?=def _format_script_blocking_summary))",

@@ -4,7 +4,10 @@
 
 use crate::errors::ParseError;
 use crate::parse::{PackageName, PackageVariant};
-use crate::{FuchsiaPkgAbsolutePackageUrl, RepositoryUrl, Resource, UrlParts};
+use crate::{
+    FuchsiaPkgAbsolutePackageUrl, FuchsiaPkgUnpinnedAbsolutePackageUrl, RepositoryUrl, Resource,
+    UrlParts,
+};
 use fuchsia_hash::Hash;
 
 /// A URL locating a Fuchsia component.
@@ -74,6 +77,54 @@ impl FuchsiaPkgAbsoluteComponentUrl {
         &self.package
     }
 
+    /// The URL without the optional package hash and the resource path.
+    pub fn as_unpinned(&self) -> &FuchsiaPkgUnpinnedAbsolutePackageUrl {
+        self.package.as_unpinned()
+    }
+
+    /// The Repository URL behind this URL (this URL without the package path, optional hash, or
+    /// resource path).
+    pub fn repository(&self) -> &RepositoryUrl {
+        self.package.repository()
+    }
+
+    /// The hostname of the repository.
+    pub fn host(&self) -> &str {
+        self.package.host()
+    }
+
+    /// The package name.
+    pub fn name(&self) -> &PackageName {
+        self.package.name()
+    }
+
+    /// The optional package variant.
+    pub fn variant(&self) -> Option<&PackageVariant> {
+        self.package.variant()
+    }
+
+    /// The path ("name[/variant]").
+    pub fn path(&self) -> String {
+        self.package.path()
+    }
+
+    /// The optional hash of the package.
+    pub fn hash(&self) -> Option<Hash> {
+        self.package.hash()
+    }
+
+    /// Change the repository to `repository`.
+    pub fn set_repository(&mut self, repository: RepositoryUrl) -> &mut Self {
+        self.package.set_repository(repository);
+        self
+    }
+
+    /// Clear the variant if there is one.
+    pub fn clear_variant(&mut self) -> &mut Self {
+        self.package.clear_variant();
+        self
+    }
+
     /// Split this component URL into a package URL and a resource.
     pub fn into_package_and_resource(self) -> (FuchsiaPkgAbsolutePackageUrl, Resource) {
         let Self { package, resource } = self;
@@ -100,24 +151,6 @@ impl Ord for FuchsiaPkgAbsoluteComponentUrl {
 impl PartialOrd for FuchsiaPkgAbsoluteComponentUrl {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-// FuchsiaPkgAbsoluteComponentUrl does not maintain any invariants on its `package` field in
-// addition to those already maintained by FuchsiaPkgAbsolutePackageUrl so this is safe.
-impl std::ops::Deref for FuchsiaPkgAbsoluteComponentUrl {
-    type Target = FuchsiaPkgAbsolutePackageUrl;
-
-    fn deref(&self) -> &Self::Target {
-        &self.package
-    }
-}
-
-// FuchsiaPkgAbsoluteComponentUrl does not maintain any invariants on its `package` field in
-// addition to those already maintained by FuchsiaPkgAbsolutePackageUrl so this is safe.
-impl std::ops::DerefMut for FuchsiaPkgAbsoluteComponentUrl {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.package
     }
 }
 

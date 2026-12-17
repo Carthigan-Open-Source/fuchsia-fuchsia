@@ -26,7 +26,6 @@ group("tests") {
   public_deps = [
     ":bazel_tests",
     "intl_services:tests",
-    "time_zone_info_service:tests",
     "tzdata_provider:tests",
   ]
 }

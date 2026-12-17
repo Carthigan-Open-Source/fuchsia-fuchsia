@@ -5,11 +5,22 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//src/lib/vulkan:vulkan_layer_group.bzl", "vulkan_layer_group")
 
 package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "VkLayer_image_pipe_swapchain.shard",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+    ],
+    shard = "VkLayer_image_pipe_swapchain.shard.cml",
+    visibility = ["//src/ui/lib/escher/escher_flatland:__pkg__"],
+)
 
 # LINT.IfChange(swapchain)
 

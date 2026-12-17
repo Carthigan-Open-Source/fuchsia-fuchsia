@@ -60,8 +60,7 @@ impl FuchsiaSystemModeFile {
 impl BytesFileOps for FuchsiaSystemModeFile {
     fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         let mode = parse_system_mode(&data)?;
-        let kernel = current_task.kernel();
-        kernel.scheduler.set_system_mode(kernel, mode)
+        current_task.kernel().scheduler.set_system_mode(mode)
     }
 
     fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {

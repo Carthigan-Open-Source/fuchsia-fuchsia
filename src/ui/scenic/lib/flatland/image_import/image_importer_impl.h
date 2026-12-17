@@ -39,6 +39,7 @@
 #include "src/lib/fxl/synchronization/thread_annotations.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/display/coordinator_proxy/coordinator_proxy.h"
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/flatland/image_import/engine_image_importer.h"
 #include "src/ui/scenic/lib/flatland/image_import/image_importer.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_collection.h"
@@ -252,6 +253,11 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
     async::Wait readable_wait;
   };
 
+  struct ValidationFailure {
+    ImportImageError error;
+    std::optional<ImageConstraintViolation> violation;
+  };
+
   void OnSysmemSyncCompleteOnMain(allocation::GlobalBufferCollectionId collection_id,
                                   zx_status_t sync_status);
 
@@ -282,10 +288,14 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
                                           bool coordinator_succeeded);
   void StartCollectionAllocationWaits(const std::shared_ptr<ImportedCollection>& collection);
   void MaybeFinishCollectionAllocation(const std::shared_ptr<ImportedCollection>& collection);
+
   // Checks `image`'s `vmo_index` and size against `collection`, which has
   // finished allocating. Reads only collection fields fixed before the
-  // collection leaves `kRegistered`, so it needs no lock.
-  static std::optional<ImportImageError> ValidateImageForCollection(
+  // collection leaves `kRegistered` and performs pure non-logging arithmetic,
+  // so it is safe to call while holding `collections_mutex_`. Returns
+  // `std::nullopt` if valid, or the `ImportImageError` (and any sysmem
+  // `ImageConstraintViolation` for the caller to log outside any mutex).
+  static std::optional<ValidationFailure> ValidateImageForCollection(
       const ImportedImage& image, const ImportedCollection& collection);
   // Marks `image` as allocated once its collection has finished allocating, and
   // moves its import states from `kNotStarted` to `kQueued`: GPU always, and

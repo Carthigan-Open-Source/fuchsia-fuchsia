@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_cc_test(
+    name = "firmware_zbi_test",
+    srcs = ["zbi.cc"],
+    deps = [
+        "//src/firmware/lib/zbi:in_tree",
+        "//src/lib/zbitl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/zxtest",
+    ],
+)

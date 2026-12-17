@@ -40,6 +40,8 @@ const ALLOWED_SERIAL_LOG_COMPONENTS: &[&str] = &[
 
 const DENIED_SERIAL_LOG_TAGS: &[&str] = &["NUD"];
 
+const DISABLE_FILTERING_FILE_NAME: &str = "DISABLE_FILTERING.txt";
+
 // A hardware watchdog reset or power-button reset during a storage stall bypasses normal crashlog
 // generation, losing the in-memory debuglog. Reserve 128 KiB of persistent RAM (matching the
 // debuglog tail size in a kernel crashlog) so recent logs survive across the reset.
@@ -174,7 +176,6 @@ impl<'a> DefineSubsystemConfiguration<DiagnosticsSubsystemConfig<'a>> for Diagno
         )?;
         builder.set_config_capability(
             "fuchsia.diagnostics.AllowSerialLogs",
-            // LINT.ThenChange(//src/diagnostics/archivist/meta/config_capabilities.shard.cml)
             Config::new(
                 ConfigValueType::Vector {
                     nested_type: ConfigNestedValueType::String { max_size: 50 },
@@ -183,6 +184,11 @@ impl<'a> DefineSubsystemConfiguration<DiagnosticsSubsystemConfig<'a>> for Diagno
                 allow_serial_logs.into(),
             ),
         )?;
+        builder.set_config_capability(
+            "fuchsia.diagnostics.AllowUnfilteredPipelines",
+            Config::new(ConfigValueType::Bool, (*context.build_type != BuildType::User).into()),
+        )?;
+        // LINT.ThenChange(//src/diagnostics/archivist/meta/config_capabilities.shard.cml)
         builder.set_config_capability(
             "fuchsia.diagnostics.DenySerialLogs",
             Config::new(
@@ -234,12 +240,24 @@ impl<'a> DefineSubsystemConfiguration<DiagnosticsSubsystemConfig<'a>> for Diagno
             // TODO(https://fxbug.dev/342194194): improve how we handle disabling pipelines. This
             // could probably be part of the structured configuration instead of a magic file.
             if files.is_empty() {
+                if *context.build_type == BuildType::User {
+                    return Err(anyhow!(
+                        "Archivist pipeline '{name}' cannot disable filtering (empty files) when build type is user"
+                    ));
+                }
                 insert_disabled(pipelines, name)?;
             } else {
                 for file in files {
                     let filename = file.file_name().ok_or_else(|| {
                         anyhow!("Failed to get filename for archivist pipeline: {}", file)
                     })?;
+                    if *context.build_type == BuildType::User
+                        && filename == DISABLE_FILTERING_FILE_NAME
+                    {
+                        return Err(anyhow!(
+                            "Archivist pipeline '{name}' cannot include '{file}' ({DISABLE_FILTERING_FILE_NAME}) when build type is user"
+                        ));
+                    }
                     pipelines.entry(FileEntry {
                         source: file.clone(),
                         destination: format!("{name}/{filename}"),
@@ -252,11 +270,23 @@ impl<'a> DefineSubsystemConfiguration<DiagnosticsSubsystemConfig<'a>> for Diagno
         // TODO(https://fxbug.dev/342194194): Feedback being empty on a non-user product means a
         // different thing than other pipelines. Other pieplines would be disabled, but feedback
         // isn't filtered. That configuration should be moved here instead of Archivist.
+        // On `user` builds, omitted `feedback`/`previous_boot` pipelines (e.g., recovery and OOT
+        // products that do not configure `archivist_pipelines`) must stay fail-closed without
+        // breaking assembly. Emit a placeholder file so the pipeline directory exists and Archivist
+        // serves an empty static-selector allowlist rather than triggering client reconnect loops.
         if !saw_feedback {
-            insert_disabled(pipelines, &PipelineType::Feedback)?;
+            if *context.build_type == BuildType::User {
+                insert_empty_allowlist(pipelines, &PipelineType::Feedback)?;
+            } else {
+                insert_disabled(pipelines, &PipelineType::Feedback)?;
+            }
         }
         if !saw_previous_boot {
-            insert_disabled(pipelines, &PipelineType::PreviousBoot)?;
+            if *context.build_type == BuildType::User {
+                insert_empty_allowlist(pipelines, &PipelineType::PreviousBoot)?;
+            } else {
+                insert_disabled(pipelines, &PipelineType::PreviousBoot)?;
+            }
         }
 
         let exception_handler_available = matches!(
@@ -528,12 +558,28 @@ fn insert_disabled<T>(pipelines: &mut T, name: &PipelineType) -> anyhow::Result<
 where
     T: DomainConfigDirectoryBuilder + ?Sized,
 {
-    let destination = format!("{name}/DISABLE_FILTERING.txt");
+    let destination = format!("{name}/{DISABLE_FILTERING_FILE_NAME}");
     pipelines.entry_from_contents(
         &destination,
         concat!(
             "The presence of this file in a pipeline config directory for the Archivist indicates ",
             "that the Archivist should disable filtering by static selectors for this pipeline.",
+        ),
+    )?;
+    Ok(())
+}
+
+fn insert_empty_allowlist<T>(pipelines: &mut T, name: &PipelineType) -> anyhow::Result<()>
+where
+    T: DomainConfigDirectoryBuilder + ?Sized,
+{
+    let destination = format!("{name}/EMPTY_ALLOWLIST.txt");
+    pipelines.entry_from_contents(
+        &destination,
+        concat!(
+            "This placeholder file ensures the pipeline directory exists so Archivist serves ",
+            "the pipeline with an empty static-selector allowlist (filtering enabled) on user ",
+            "builds when no pipeline selector files are configured.",
         ),
     )?;
     Ok(())
@@ -555,6 +601,7 @@ mod tests {
     use serde_json::{Number, Value, json};
     use std::fs::File;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     struct ResourceDir(TempDir);
 
@@ -692,6 +739,11 @@ mod tests {
         assert_eq!(
             config.configuration_capabilities["fuchsia.diagnostics.AllowSerialLogs"].value(),
             Value::Array(ALLOWED_SERIAL_LOG_COMPONENTS.iter().cloned().map(Into::into).collect())
+        );
+        assert_eq!(
+            config.configuration_capabilities["fuchsia.diagnostics.AllowUnfilteredPipelines"]
+                .value(),
+            Value::Bool(true)
         );
         assert_eq!(
             config.configuration_capabilities["fuchsia.diagnostics.DenySerialLogs"].value(),
@@ -1011,6 +1063,188 @@ mod tests {
                 "fuchsia.component.SamplerBinder".into(),
             ])
         );
+        // Guards the user-build fail-closed invariant: omitted `feedback`/`previous_boot`
+        // pipelines must disallow unfiltered access and emit empty-allowlist placeholders
+        // rather than `DISABLE_FILTERING.txt`.
+        assert_eq!(
+            config.configuration_capabilities["fuchsia.diagnostics.AllowUnfilteredPipelines"]
+                .value(),
+            Value::Bool(false)
+        );
+        let pipelines_dir = config
+            .domain_configs
+            .get(&PackageSetDestination::Boot(BootfsPackageDestination::ArchivistPipelines))
+            .unwrap()
+            .directories
+            .get("config")
+            .unwrap();
+        assert!(pipelines_dir.entries.contains_key("feedback/EMPTY_ALLOWLIST.txt"));
+        assert!(pipelines_dir.entries.contains_key("previous_boot/EMPTY_ALLOWLIST.txt"));
+        assert!(!pipelines_dir.entries.contains_key("feedback/DISABLE_FILTERING.txt"));
+        assert!(!pipelines_dir.entries.contains_key("previous_boot/DISABLE_FILTERING.txt"));
+    }
+
+    #[test_case(PipelineType::Feedback ; "feedback")]
+    #[test_case(PipelineType::PreviousBoot ; "previous_boot")]
+    #[test_case(PipelineType::Custom("lowpan".into()) ; "custom")]
+    fn test_archivist_pipelines_user_rejects_empty_files(pipeline_type: PipelineType) {
+        // Guards the user-build security invariant that explicitly disabling filtering with
+        // `files: []` fails at assembly time for every pipeline type.
+        let resource_dir = ResourceDir::new();
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::User,
+            resource_dir: resource_dir.path(),
+            ..ConfigurationContext::default_for_tests()
+        };
+        let diagnostics = DiagnosticsConfig {
+            archivist_pipelines: vec![ArchivistPipeline {
+                name: pipeline_type.clone(),
+                files: vec![],
+            }],
+            ..Default::default()
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+        let err = DiagnosticsSubsystem::define_configuration(
+            &context,
+            &DiagnosticsSubsystemConfig {
+                diagnostics: &diagnostics,
+                storage: &StorageConfig::default(),
+            },
+            &mut builder,
+        )
+        .expect_err(&format!("expected error for empty {pipeline_type} pipeline on user"));
+        assert!(
+            err.to_string().contains("cannot disable filtering"),
+            "unexpected error for {pipeline_type}: {err}"
+        );
+    }
+
+    #[test]
+    fn test_archivist_pipelines_user_rejects_disable_filtering_file() {
+        // Guards the user-build security invariant that explicit `DISABLE_FILTERING.txt` entries
+        // cannot disable static-selector filtering, even when appended after valid selectors
+        // (matching how userdebug/eng product configs append an override pipeline entry).
+        let resource_dir = ResourceDir::new();
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::User,
+            resource_dir: resource_dir.path(),
+            ..ConfigurationContext::default_for_tests()
+        };
+        let diagnostics = DiagnosticsConfig {
+            archivist_pipelines: vec![
+                ArchivistPipeline {
+                    name: PipelineType::Feedback,
+                    files: vec![Utf8PathBuf::from("path/to/static_selectors.cfg")],
+                },
+                ArchivistPipeline {
+                    name: PipelineType::Feedback,
+                    files: vec![Utf8PathBuf::from("path/to/DISABLE_FILTERING.txt")],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+        let err = DiagnosticsSubsystem::define_configuration(
+            &context,
+            &DiagnosticsSubsystemConfig {
+                diagnostics: &diagnostics,
+                storage: &StorageConfig::default(),
+            },
+            &mut builder,
+        )
+        .expect_err("expected error for DISABLE_FILTERING.txt on user");
+        assert!(
+            err.to_string().contains("path/to/DISABLE_FILTERING.txt"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_archivist_pipelines_userdebug_allows_omitted_pipelines() {
+        // Guards the userdebug invariant that omitting `archivist_pipelines` keeps filtering
+        // disabled so debugging workflows continue to receive unfiltered diagnostics.
+        let resource_dir = ResourceDir::new();
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::UserDebug,
+            resource_dir: resource_dir.path(),
+            ..ConfigurationContext::default_for_tests()
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+        DiagnosticsSubsystem::define_configuration(
+            &context,
+            &DiagnosticsSubsystemConfig {
+                diagnostics: &DiagnosticsConfig::default(),
+                storage: &StorageConfig::default(),
+            },
+            &mut builder,
+        )
+        .unwrap();
+        let config = builder.build();
+        assert_eq!(
+            config.configuration_capabilities["fuchsia.diagnostics.AllowUnfilteredPipelines"]
+                .value(),
+            Value::Bool(true)
+        );
+        let pipelines_dir = config
+            .domain_configs
+            .get(&PackageSetDestination::Boot(BootfsPackageDestination::ArchivistPipelines))
+            .unwrap()
+            .directories
+            .get("config")
+            .unwrap();
+        assert!(pipelines_dir.entries.contains_key("feedback/DISABLE_FILTERING.txt"));
+        assert!(pipelines_dir.entries.contains_key("previous_boot/DISABLE_FILTERING.txt"));
+    }
+
+    #[test]
+    fn test_archivist_pipelines_userdebug_allows_explicit_disable_filtering() {
+        // Guards the userdebug invariant that product configs can explicitly disable filtering
+        // via `DISABLE_FILTERING.txt` or empty `files: []` without failing assembly.
+        let resource_dir = ResourceDir::new();
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::UserDebug,
+            resource_dir: resource_dir.path(),
+            ..ConfigurationContext::default_for_tests()
+        };
+        let diagnostics = DiagnosticsConfig {
+            archivist_pipelines: vec![
+                ArchivistPipeline {
+                    name: PipelineType::Feedback,
+                    files: vec![Utf8PathBuf::from("path/to/DISABLE_FILTERING.txt")],
+                },
+                ArchivistPipeline { name: PipelineType::PreviousBoot, files: vec![] },
+            ],
+            ..Default::default()
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+        DiagnosticsSubsystem::define_configuration(
+            &context,
+            &DiagnosticsSubsystemConfig {
+                diagnostics: &diagnostics,
+                storage: &StorageConfig::default(),
+            },
+            &mut builder,
+        )
+        .unwrap();
+        let config = builder.build();
+        assert_eq!(
+            config.configuration_capabilities["fuchsia.diagnostics.AllowUnfilteredPipelines"]
+                .value(),
+            Value::Bool(true)
+        );
+        let pipelines_dir = config
+            .domain_configs
+            .get(&PackageSetDestination::Boot(BootfsPackageDestination::ArchivistPipelines))
+            .unwrap()
+            .directories
+            .get("config")
+            .unwrap();
+        assert!(pipelines_dir.entries.contains_key("feedback/DISABLE_FILTERING.txt"));
+        assert!(pipelines_dir.entries.contains_key("previous_boot/DISABLE_FILTERING.txt"));
     }
 
     #[test]

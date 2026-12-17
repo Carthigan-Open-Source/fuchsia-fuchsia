@@ -48,5 +48,7 @@
     "@spirv_tools//:spirv_tools": "//third_party/spirv-tools/src:spvtools",
     "@spirv_tools//:spirv_tools_opt": "//third_party/spirv-tools/src:spvtools_opt",
     "@zlib": "//third_party/zlib",
+    "@zlib//:minizip": "//third_party/zlib:minizip",
+    "@zlib//:zfstream": "//third_party/zlib:zfstream",
     "@zlib//:zlib": "//third_party/zlib"
 }

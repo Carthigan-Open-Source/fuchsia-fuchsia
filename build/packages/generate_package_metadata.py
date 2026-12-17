@@ -18,7 +18,7 @@ def main() -> int:
     args = parser.parse_args()
 
     manifests: list[str] = []
-    with open(args.input, "r") as f:
+    with open(args.input) as f:
         for line in f.readlines():
             manifests.append(line.strip())
 

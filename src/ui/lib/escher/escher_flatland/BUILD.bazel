@@ -3,8 +3,22 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 
 package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/escher_flatland.shard",
+    includes = [
+        "//sdk/lib/trace:use.shard",
+        "//src/lib/vulkan/swapchain:VkLayer_image_pipe_swapchain.shard",
+    ],
+    shard = "meta/escher_flatland.shard.cml",
+    visibility = [
+        "//src/ui/examples/escher-flatland:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
 
 fx_cc_library(
     name = "escher_flatland",

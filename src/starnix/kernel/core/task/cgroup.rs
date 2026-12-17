@@ -388,37 +388,42 @@ impl DerefMut for CgroupPidTable {
 }
 
 impl CgroupPidTable {
-    /// Add a newly created `ThreadGroup` to the same cgroup as its parent. Assumes that
-    /// `ThreadGroup` does not have any `Task` associated with it.
-    pub fn inherit_cgroup(&mut self, parent: &ThreadGroup, child: &ThreadGroup) {
-        assert!(child.read().tasks_count() == 0, "threadgroup must be newly created");
-        if let Some(weak_cgroup) = self.0.get(&parent.leader).cloned() {
-            let Some(cgroup) = weak_cgroup.upgrade() else {
-                log_warn!("ignored attempt to inherit a non-existant cgroup");
-                return;
-            };
-            assert!(
-                self.0.insert(child.leader.clone(), weak_cgroup).is_none(),
-                "child pid should not exist when inheriting"
-            );
-            // Skip freezer propagation because the `ThreadGroup` is newly created and has no tasks.
-            cgroup.state.lock().processes.insert(child.leader.clone());
+    /// Add a newly published child process to the same cgroup as its parent, enqueuing a
+    /// freeze signal onto its leader task if the cgroup is frozen.
+    pub fn inherit_cgroup(&mut self, root: &CgroupRoot, parent: &ThreadGroup, child: &Task) {
+        debug_assert!(child.is_leader());
+        let child_tg = child.thread_group();
+        let Some(weak_cgroup) = self.0.get(&parent.leader).cloned() else {
+            return;
+        };
+        if let Some(cgroup) = weak_cgroup.upgrade() {
+            let mut state = cgroup.state.lock();
+            match state.can_add_process() {
+                Ok(()) => {
+                    assert!(
+                        self.0.insert(child_tg.leader.clone(), weak_cgroup).is_none(),
+                        "child pid should not exist when inheriting"
+                    );
+                    state.processes.insert(child_tg.leader.clone());
+                    state.maybe_freeze_new_task(child);
+                    return;
+                }
+                Err(err) => log_warn!(err:?; "ignored attempt to inherit cgroup"),
+            }
+        } else {
+            log_warn!("ignored attempt to inherit a non-existant cgroup");
+        }
+        if root.tracks_cpuset() {
+            set_task_cpuset_path(child, "/");
         }
     }
 
-    /// Creates a new `KernelSignal` for a new `Task`, if that `Task` is added to a frozen cgroup.
-    pub fn maybe_create_freeze_signal(&self, pid: &Pid) -> Option<KernelSignal> {
-        let Some(weak_cgroup) = self.0.get(pid) else {
-            return None;
+    /// Enqueues a freeze signal onto a newly published thread if its process's cgroup is frozen.
+    pub fn maybe_freeze_new_task(&self, child: &Task) {
+        let Some(cgroup) = self.0.get(&child.pid).and_then(Weak::upgrade) else {
+            return;
         };
-        let Some(cgroup) = weak_cgroup.upgrade() else {
-            return None;
-        };
-        let state = cgroup.state.lock();
-        if state.get_effective_freezer_state() != FreezerState::Frozen {
-            return None;
-        }
-        Some(KernelSignal::Freeze(state.create_freeze_waiter()))
+        cgroup.state.lock().maybe_freeze_new_task(child);
     }
 
     /// Remove a `ThreadGroup` from the root cgroup pid table and from the cgroup it is in.
@@ -871,6 +876,22 @@ impl CgroupState {
         {
             send_freeze_signal(&task, self.create_freeze_waiter())
                 .expect("sending freeze signal should not fail");
+        }
+    }
+
+    fn maybe_freeze_new_task(&self, child: &Task) {
+        if self.get_effective_freezer_state() != FreezerState::Frozen {
+            return;
+        }
+        // Create the waiter before locking `child` so we don't nest `WaitQueueImplLock` inside
+        // `TaskMutableStateLock`.
+        let waiter = self.create_freeze_waiter();
+        let mut child_state = child.write();
+        // Check `has_pending_freeze()` too: for `clone_thread`, the child is already in the
+        // thread group, so a concurrent `freeze_thread_group` may have already enqueued one.
+        debug_assert!(child.is_running() && !child_state.is_frozen());
+        if !child.flags().contains(TaskFlags::EXITED) && !child_state.has_pending_freeze() {
+            child_state.enqueue_kernel_signal(KernelSignal::Freeze(waiter));
         }
     }
 
@@ -1634,6 +1655,101 @@ mod test {
             );
             parent.add_process(task.thread_group()).expect("add process to parent");
             root.update_subtree_control(&empty, &memory_set).expect("disable memory on root");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn cgroup_inherit_skips_deleted_and_domain_cgroups() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root = &kernel.cgroups.cgroup2;
+
+            // Case 1: Parent's cgroup is deleted after parent exits but before inherit_cgroup
+            // runs. The child must fall back to the root cgroup and root cpuset_path.
+            let deleted_cg = root.new_child("deleted".into()).expect("create deleted cgroup");
+            let parent_deleted = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            deleted_cg
+                .add_process(parent_deleted.thread_group())
+                .expect("add parent to deleted cgroup");
+            assert_eq!(parent_deleted.read().cpuset_path, "/deleted");
+
+            parent_deleted.thread_group().kill(ExitStatus::Exit(0), None);
+            root.remove_child("deleted".into()).expect("remove cgroup after parent exit");
+
+            let child_after_delete = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            set_task_cpuset_path(&child_after_delete, "/deleted");
+            root.pid_table.lock().inherit_cgroup(
+                root,
+                parent_deleted.thread_group(),
+                &child_after_delete,
+            );
+            assert!(root.get_cgroup(&child_after_delete.pid).is_none());
+            assert!(root.get_pids(kernel).contains(&child_after_delete.pid));
+            assert_eq!(child_after_delete.read().cpuset_path, "/");
+
+            drop(deleted_cg);
+            let child_after_drop = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            set_task_cpuset_path(&child_after_drop, "/deleted");
+            root.pid_table.lock().inherit_cgroup(
+                root,
+                parent_deleted.thread_group(),
+                &child_after_drop,
+            );
+            assert!(root.get_cgroup(&child_after_drop.pid).is_none());
+            assert!(root.get_pids(kernel).contains(&child_after_drop.pid));
+            assert_eq!(child_after_drop.read().cpuset_path, "/");
+
+            // Case 2: Parent's cgroup enables subtree_control after parent exits. The child
+            // must fall back to root rather than violating the no-internal-process rule.
+            let cpu_set = BTreeSet::from([ControllerType::Cpu]);
+            let empty = BTreeSet::new();
+            root.update_subtree_control(&cpu_set, &empty).expect("enable cpu on root");
+            let domain_cg = root.new_child("domain".into()).expect("create domain cgroup");
+            let parent_domain = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            domain_cg
+                .add_process(parent_domain.thread_group())
+                .expect("add parent to domain cgroup");
+            assert_eq!(parent_domain.read().cpuset_path, "/domain");
+
+            parent_domain.thread_group().kill(ExitStatus::Exit(0), None);
+            domain_cg
+                .update_subtree_control(&cpu_set, &empty)
+                .expect("enable cpu on domain cgroup after parent exit");
+
+            let child_after_domain = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            set_task_cpuset_path(&child_after_domain, "/domain");
+            root.pid_table.lock().inherit_cgroup(
+                root,
+                parent_domain.thread_group(),
+                &child_after_domain,
+            );
+            assert!(root.get_cgroup(&child_after_domain.pid).is_none());
+            assert!(!domain_cg.get_pids(kernel).contains(&child_after_domain.pid));
+            assert!(root.get_pids(kernel).contains(&child_after_domain.pid));
+            assert_eq!(child_after_domain.read().cpuset_path, "/");
+
+            // Case 3: With a cgroup v1 cpuset hierarchy mounted, falling back to the cgroup v2
+            // root must preserve the child's inherited v1 cpuset_path.
+            let v1_root = kernel
+                .cgroups
+                .get_or_create_cgroup1(&BTreeSet::from([ControllerType::Cpuset]), None)
+                .expect("create cgroup1 cpuset");
+            let v1_top_app = v1_root.new_child("top-app".into()).expect("create v1 top-app");
+            let deleted_v2 = root.new_child("deleted_v2".into()).expect("create deleted_v2 cgroup");
+            let parent_v1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            v1_top_app.add_process(parent_v1.thread_group()).expect("add parent to v1 top-app");
+            deleted_v2.add_process(parent_v1.thread_group()).expect("add parent to deleted_v2");
+            assert_eq!(parent_v1.read().cpuset_path, "/top-app");
+
+            parent_v1.thread_group().kill(ExitStatus::Exit(0), None);
+            root.remove_child("deleted_v2".into()).expect("remove deleted_v2 after parent exit");
+
+            let child_after_v1 = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            set_task_cpuset_path(&child_after_v1, "/top-app");
+            root.pid_table.lock().inherit_cgroup(root, parent_v1.thread_group(), &child_after_v1);
+            assert!(root.get_cgroup(&child_after_v1.pid).is_none());
+            assert_eq!(child_after_v1.read().cpuset_path, "/top-app");
         })
         .await;
     }

@@ -27,6 +27,7 @@
 #include <utility>
 
 #include "src/ui/scenic/lib/display/util.h"
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 
@@ -287,10 +288,11 @@ uint64_t ImageImporterImpl::SafeCollectionBufferBytes(const ImportedCollection* 
     return 0;
   }
   const ImportedCollection::State s = collection->state();
-  return (s == ImportedCollection::State::kDisplayCapable ||
-          s == ImportedCollection::State::kGpuOnly)
-             ? collection->per_buffer_bytes_
-             : 0;
+  if (s == ImportedCollection::State::kDisplayCapable || s == ImportedCollection::State::kGpuOnly) {
+    FX_DCHECK(collection->image_constraints_.has_value());
+    return collection->image_constraints_->raw_vmo_size();
+  }
+  return 0;
 }
 
 // LINT.IfChange
@@ -1145,27 +1147,16 @@ void ImageImporterImpl::StartCollectionAllocationWaits(
           }
           collection->allocation_reply_received_ = true;
           if (result.is_ok() && result->buffer_collection_info().has_value()) {
-            collection->allocation_succeeded_ = true;
-            const auto& info = result->buffer_collection_info().value();
-            if (info.buffers().has_value()) {
-              collection->buffer_count_ = static_cast<uint32_t>(info.buffers()->size());
-            }
-            if (info.settings().has_value()) {
-              const auto& settings = info.settings().value();
-              if (settings.buffer_settings().has_value() &&
-                  settings.buffer_settings()->size_bytes().has_value()) {
-                collection->per_buffer_bytes_ = ImportedCollection::VmoBytesPerBuffer(
-                    settings.buffer_settings()->size_bytes().value());
-              }
-              if (settings.image_format_constraints().has_value()) {
-                const auto& ic = settings.image_format_constraints().value();
-                if (ic.min_size().has_value()) {
-                  collection->min_size_ = ic.min_size().value();
-                }
-                if (ic.max_size().has_value()) {
-                  collection->max_size_ = ic.max_size().value();
-                }
-              }
+            // Extract plain-data constraints without retaining `BufferCollectionInfo`, so every
+            // `vmo` and `close_weak_asap` handle in the reply closes immediately when this
+            // callback returns (DESIGN.md#ownership).
+            if (auto constraints = ExtractValidatedSysmemImageConstraints(
+                    result->buffer_collection_info().value());
+                constraints.has_value()) {
+              collection->allocation_succeeded_ = true;
+              collection->image_constraints_ = *constraints;
+            } else {
+              collection->allocation_succeeded_ = false;
             }
           } else {
             collection->allocation_succeeded_ = false;
@@ -1215,16 +1206,23 @@ void ImageImporterImpl::StartCollectionAllocationWaits(
 }
 
 // static
-std::optional<ImportImageError> ImageImporterImpl::ValidateImageForCollection(
+std::optional<ImageImporterImpl::ValidationFailure> ImageImporterImpl::ValidateImageForCollection(
     const ImportedImage& image, const ImportedCollection& collection) {
+  FX_DCHECK(collection.image_constraints_.has_value());
   const auto& meta = image.metadata();
-  if (meta.vmo_index >= collection.buffer_count_) {
-    return ImportImageError::kInvalidVmoIndex;
+  // Check `vmo_index` first to preserve `kInvalidVmoIndex` precedence over `kZeroDimensions` and
+  // other sysmem constraint violations.
+  if (meta.vmo_index >= collection.image_constraints_->buffer_count()) {
+    return ValidationFailure{.error = ImportImageError::kInvalidVmoIndex};
   }
-  if (meta.width == 0 || meta.height == 0 || meta.width > INT32_MAX || meta.height > INT32_MAX ||
-      meta.width < collection.min_size_.width() || meta.height < collection.min_size_.height() ||
-      meta.width > collection.max_size_.width() || meta.height > collection.max_size_.height()) {
-    return ImportImageError::kImageTooLarge;
+  if (const auto violation =
+          ValidateImageMetadataAgainstConstraints(meta, *collection.image_constraints_);
+      violation.has_value()) {
+    return ValidationFailure{.error = ImportImageError::kImageTooLarge, .violation = *violation};
+  }
+  // `SendDisplayImport()` casts width and height to `int32_t` for `types::Extent2`.
+  if (meta.width > INT32_MAX || meta.height > INT32_MAX) {
+    return ValidationFailure{.error = ImportImageError::kImageTooLarge};
   }
   return std::nullopt;
 }
@@ -1380,8 +1378,12 @@ void ImageImporterImpl::MaybeFinishCollectionAllocation(
       continue;
     }
 
-    if (const auto error = ValidateImageForCollection(*img, *collection); error.has_value()) {
-      FailImage(*img, *error);
+    if (const auto failure = ValidateImageForCollection(*img, *collection); failure.has_value()) {
+      if (failure->violation.has_value()) {
+        LogImageConstraintViolation(*failure->violation, img->metadata(),
+                                    *collection->image_constraints_);
+      }
+      FailImage(*img, failure->error);
       continue;
     }
 
@@ -1441,6 +1443,7 @@ std::shared_ptr<ImportedImage> ImageImporterImpl::ImportImage(
   bool wake_worker = false;
   bool schedule_main = false;
   std::optional<ImportImageError> immediate_error;
+  std::optional<ImageConstraintViolation> validation_violation;
   FailureCallback failure_cb;
   std::shared_ptr<utils::DispatcherHolder> failure_disp;
 
@@ -1477,8 +1480,11 @@ std::shared_ptr<ImportedImage> ImageImporterImpl::ImportImage(
               // arrived before allocation finished: validate it, then mark it
               // allocated with its imports `kQueued`. It is pushed onto the
               // queues below, after `collections_mutex_` is released.
-              immediate_error = ValidateImageForCollection(*image, *coll);
-              if (!immediate_error.has_value()) {
+              if (const auto failure = ValidateImageForCollection(*image, *coll);
+                  failure.has_value()) {
+                immediate_error = failure->error;
+                validation_violation = failure->violation;
+              } else {
                 display_capable = (coll_state == ImportedCollection::State::kDisplayCapable);
                 // `image` is not yet visible to any other thread, so it cannot be released.
                 allocated = MarkImageAllocated(*image, display_capable);
@@ -1507,6 +1513,10 @@ std::shared_ptr<ImportedImage> ImageImporterImpl::ImportImage(
   }
 
   if (immediate_error.has_value()) {
+    if (validation_violation.has_value()) {
+      LogImageConstraintViolation(*validation_violation, assigned,
+                                  *image->collection_->image_constraints_);
+    }
     if (*immediate_error != ImportImageError::kStopped) {
       TRACE_FLOW_BEGIN("gfx", "flatland::ImportedImage", ImageFlowId(assigned.identifier));
       inspect_image_imports_rejected_.Add(1);

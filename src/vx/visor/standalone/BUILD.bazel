@@ -21,9 +21,7 @@ vx_rust_library(
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = [
         "//build/vx:__subpackages__",
-        "//examples/components/routing/vx:__subpackages__",
-        "//src/developer/build_info:__subpackages__",
-        "//src/vx:__subpackages__",
+        "//sdk/vx:clients",
     ],
     deps = [
         "//sdk/vx/curry:curry_abi",
@@ -42,8 +40,6 @@ alias(
     actual = ":visor_standalone",
     visibility = [
         "//build/vx:__subpackages__",
-        "//examples/components/routing/vx:__subpackages__",
-        "//src/developer/build_info:__subpackages__",
-        "//src/vx:__subpackages__",
+        "//sdk/vx:clients",
     ],
 )

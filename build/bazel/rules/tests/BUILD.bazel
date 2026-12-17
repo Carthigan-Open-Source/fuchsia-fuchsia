@@ -89,6 +89,7 @@ filegroup(
         ":quick_build_only_tests_in_host_configuration",
         "//build/bazel/bazel_idk/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/bazel_idk/tests:build_only_tests",
+        "//build/bazel/rules/aidl/tests:build_only_tests",
         "//build/bazel/rules/assembly/tests:build_only_tests",
         "//build/bazel/rules/bind/tests:build_only_tests",
         "//build/bazel/rules/devicetree/tests:build_only_tests",
@@ -190,6 +191,7 @@ filegroup(
         "//build/bazel/rules/cc/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
+        "//build/bazel/rules/host_tests/tests/host_test_data:analysis_tests",
         "//build/bazel/rules/host_tests/tests/timeout_allowlist:analysis_tests",
         "//build/bazel/rules/host_tests/tests/timeout_allowlist/disallowed:analysis_tests",
         "//build/bazel/rules/host_tests/tests/environments:analysis_tests",
@@ -323,6 +325,7 @@ test_suite(
     name = "analysis_tests",
     tests = [
         "//build/bazel/bazel_idk/tests:analysis_tests",
+        "//build/bazel/rules/aidl/tests:analysis_tests",
         "//build/bazel/rules/assembly/tests:analysis_tests",
         "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/cc/tests:analysis_tests",

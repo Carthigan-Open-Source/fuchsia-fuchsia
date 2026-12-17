@@ -14,11 +14,11 @@ from enum import Enum, StrEnum, auto, unique
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
 from honeydew.affordances.connectivity.netstack.errors import (
-    HoneydewNetstackError,
+    NetstackError,
 )
 from honeydew.affordances.connectivity.netstack.types import PortClass
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
@@ -479,7 +479,7 @@ class RebootTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     f_wlan_policy.ConnectionState.CONNECTED,
                     timeout=DUT_NETWORK_CONNECTION_TIMEOUT,
                 )
-            except HoneydewWlanError as e:
+            except WlanError as e:
                 if reboot_device == DeviceType.DUT and isinstance(
                     security, SecurityWpa3
                 ):
@@ -511,8 +511,8 @@ class RebootTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
         except (
             ConnectionError,
-            HoneydewNetstackError,
-            HoneydewWlanError,
+            NetstackError,
+            WlanError,
             signals.TestFailure,
         ) as err:
             self.log_and_continue(ssid, error=err)

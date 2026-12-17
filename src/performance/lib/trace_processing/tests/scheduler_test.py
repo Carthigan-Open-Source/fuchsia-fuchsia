@@ -66,6 +66,7 @@ def _feasibility_results(
             unit=metrics.Unit.percent,
             values=[aggregate],
             doc="Aggregate percentage of measured CPU-time where EDF schedule demand is feasible (Demand:Constant <= Rate)",
+            direction=metrics.Direction.biggerIsBetter,
         ),
         *(
             metrics.TestCaseResult(
@@ -73,6 +74,7 @@ def _feasibility_results(
                 unit=metrics.Unit.percent,
                 values=[percent],
                 doc=f"Percentage of time EDF schedule demand is feasible (Demand:Constant <= Rate) on CPU {cpu}",
+                direction=metrics.Direction.biggerIsBetter,
             )
             for cpu, percent in per_cpu.items()
         ),
@@ -409,6 +411,10 @@ class SchedulerMetricsTest(unittest.TestCase):
             results,
             _feasibility_results(80.0, {0: (20.0 / 30.0) * 100.0, 1: 100.0}),
         )
+        for result in results:
+            self.assertEqual(
+                result.to_json("suite")["unit"], "percent_biggerIsBetter"
+            )
 
     def test_schedule_feasibility_rate_changes(self) -> None:
         # Demand:Constant stays at 400 while the rate changes, so the CPU flips between

@@ -39,7 +39,7 @@ def walk_rmtree(directory: str) -> None:
 
 def read_fidl_packages(build_dir: str) -> list[str]:
     fidldoc = os.path.join(build_dir, "sdk_fidl_json.json")
-    with open(fidldoc, "r") as fdl_json:
+    with open(fidldoc) as fdl_json:
         fidl_pkgs = json.load(fdl_json)
     return [pkg["ir"] for pkg in fidl_pkgs]
 

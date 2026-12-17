@@ -1,0 +1,216 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest", "fx_test_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_unittest_package(
+    name = "image-pipe-swapchain-display-unittests",
+    unit_tests = [":test_image_pipe_swapchain_display"],
+)
+
+fx_cc_test_binary(
+    name = "test_image_pipe_swapchain_display",
+    srcs = ["test_display_surface.cc"],
+    gn_output_name = "image-pipe-swapchain-display-unittests",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
+        "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/vulkan:headers",
+        "//src/lib/vulkan/swapchain:display",
+        "//src/lib/vulkan/swapchain:layer_common",
+        "//src/lib/vulkan/swapchain:surface_header",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_unittest_package(
+    name = "flatland-view-unittests",
+    max_log_severity = "ERROR",
+    unit_tests = [":test_flatland_view"],
+)
+
+fx_cc_test_binary(
+    name = "test_flatland_view",
+    srcs = ["test_flatland_view.cc"],
+    gn_output_name = "flatland-view-unittests",
+    deps = [
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp_testing",
+        "//sdk/lib/fdio",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/testing/predicates",
+        "//src/lib/vulkan/flatland_view",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "test_image_pipe_swapchain",
+    srcs = [
+        "test_extensions.cc",
+        "test_surface.cc",
+    ],
+    build_flags = [
+        # GN already gets -fno-sanitize=function from //third_party/Vulkan-Loader's
+        # public config, so //src/lib/vulkan:no_sanitize_function is Bazel-only.
+        "//src/lib/vulkan:no_sanitize_function",  # @bazel2gn:skip
+    ],
+    gn_output_name = "image-pipe-swapchain-tests",
+    deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/debug:backtrace-request",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/testing/predicates",
+        "//src/lib/vulkan",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "test_image_pipe_swapchain_packaged",
+    testonly = True,
+    binary = ":test_image_pipe_swapchain",
+    binary_name = "image-pipe-swapchain-tests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "image-pipe-swapchain-tests-manifest",
+    testonly = True,
+    component_name = "image-pipe-swapchain-tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/image-pipe-swapchain-tests.cml",
+)
+
+fx_test_component(
+    name = "image-pipe-swapchain-tests-component",
+    compiled_manifest = ":image-pipe-swapchain-tests-manifest",
+    test_type = "system",
+    deps = [
+        ":test_image_pipe_swapchain_packaged",
+        "//src/lib/vulkan/swapchain:image_pipe_swapchain_fb_layer",
+        "//src/lib/vulkan/swapchain:image_pipe_swapchain_layer",
+        "//src/lib/vulkan/validation_layers",
+    ],
+)
+
+# GN copy is hand-written in BUILD.gn because `environments` uses
+# `vulkan_envs - [ aemu_env ]`, which is a select() expression that bazel2gn
+# cannot translate.
+# @bazel2gn:skip
+fx_package(
+    name = "image-pipe-swapchain-tests-package",
+    package_name = "image-pipe-swapchain-tests",
+    testonly = True,
+    test_components = [":image-pipe-swapchain-tests-component"],
+)
+
+fx_test(
+    name = "image-pipe-swapchain-tests",
+    # Mirrors `vulkan_envs - [ aemu_env ]` in //src/lib/vulkan/vulkan.gni.
+    # Disabled on AEMU because of flaky emulator failures.
+    environments = [
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:vim3_env",
+    ] + (select({
+        # TODO(https://fxbug.dev/578611325) - address perf issues causing
+        # flakiness of graphics tests with coverage enabled.
+        "//build/bazel/config/select/is_coverage:false": [
+            "//build/testing/environments:qemu_env",
+        ],
+        "//conditions:default": [],
+    }) if target_cpu == "x64" else []),
+    package = ":image-pipe-swapchain-tests-package",
+)
+
+fx_cc_library(
+    name = "test_swapchain_hermetic",
+    testonly = True,
+    srcs = ["test_swapchain.cc"],
+    hdrs = ["fake_flatland.h"],
+    build_flags = [
+        # GN already gets -fno-sanitize=function from //third_party/Vulkan-Loader's
+        # public config, so //src/lib/vulkan:no_sanitize_function is Bazel-only.
+        "//src/lib/vulkan:no_sanitize_function",  # @bazel2gn:skip
+    ],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fdio",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fsl",
+        "//src/lib/vulkan",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "test_swapchain_hermetic_display",
+    testonly = True,
+    srcs = ["test_swapchain.cc"],
+    build_flags = [
+        # GN already gets -fno-sanitize=function from //third_party/Vulkan-Loader's
+        # public config, so //src/lib/vulkan:no_sanitize_function is Bazel-only.
+        "//src/lib/vulkan:no_sanitize_function",  # @bazel2gn:skip
+    ],
+    defines = ["USE_IMAGEPIPE_DISPLAY=1"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fdio",
+        "//src/lib/vulkan",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "test_image_pipe_swapchain_hermetic",
+    srcs = ["test_hermetic_surface.cc"],
+    build_flags = [
+        # GN already gets -fno-sanitize=function from //third_party/Vulkan-Loader's
+        # public config, so //src/lib/vulkan:no_sanitize_function is Bazel-only.
+        "//src/lib/vulkan:no_sanitize_function",  # @bazel2gn:skip
+    ],
+    gn_output_name = "image-pipe-swapchain-hermetic-tests",
+    deps = [
+        ":test_swapchain_hermetic",
+        ":test_swapchain_hermetic_display",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/lib/debug:backtrace-request",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/vulkan",
+        "//zircon/system/ulib/zx",
+    ],
+)

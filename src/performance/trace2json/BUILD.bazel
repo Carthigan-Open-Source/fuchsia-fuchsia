@@ -25,8 +25,8 @@ fx_cc_library(
         "//src/performance/lib/trace_converters:chromium",
         "//third_party/rapidjson",
         "//third_party/re2",
-        "//third_party/zlib:zfstream",
         "//zircon/system/ulib/trace-reader",
+        "@zlib//:zfstream",
     ],
     alwayslink = True,
 )

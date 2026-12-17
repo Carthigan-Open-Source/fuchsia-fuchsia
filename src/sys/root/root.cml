@@ -22,6 +22,7 @@
         {
             config: [
                 "fuchsia.diagnostics.AllowSerialLogs",
+                "fuchsia.diagnostics.AllowUnfilteredPipelines",
                 "fuchsia.diagnostics.BindServices",
                 "fuchsia.diagnostics.ComponentInitialInterests",
                 "fuchsia.diagnostics.DenySerialLogs",
@@ -79,6 +80,7 @@
                 "fuchsia.device.BootItemInterfaceForNodeName",
                 "fuchsia.driver.index.StopOnIdleTimeoutMillis",
                 "fuchsia.network.PrimaryInterface",
+                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
                 "fuchsia.sysmem.ContiguousGuardPagesUnused",
                 "fuchsia.sysmem.EagerCommitNonCpuGfx",
                 "fuchsia.sysmem.FixedContiguousMemorySize",

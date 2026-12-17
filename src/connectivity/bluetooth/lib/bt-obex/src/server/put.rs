@@ -61,7 +61,11 @@ impl PutOperation {
         staged_data: &mut Option<Vec<u8>>,
         is_final: bool,
     ) -> Result<Result<(), OperationRequest>, Error> {
-        let body_data = request_headers.remove_body(is_final).ok();
+        let body_data = if is_final {
+            request_headers.remove_end_of_body()
+        } else {
+            request_headers.remove_body()
+        };
         let new_data_len = body_data.as_ref().map_or(0, |d| d.len());
 
         let has_oversized_length_header = match request_headers
@@ -125,7 +129,9 @@ impl ServerOperation for PutOperation {
                 // and reply with the negotiated SRM header.
                 let response_headers = match self.srm {
                     Some(SingleResponseMode::Enable) => return Ok(OperationRequest::None),
-                    Some(SingleResponseMode::Disable) => HeaderSet::new(),
+                    Some(SingleResponseMode::Disable | SingleResponseMode::Unsupported(_)) => {
+                        HeaderSet::new()
+                    }
                     None => {
                         self.srm = Self::check_headers_for_srm(self.srm_supported, &headers);
                         // If SRM was just negotiated then we need to include it in the response.

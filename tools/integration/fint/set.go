@@ -378,6 +378,9 @@ func genArgs(
 	if contextSpec.RustBindgenDir != "" {
 		vars["rust_bindgen_prefix"] = filepath.Join(contextSpec.RustBindgenDir)
 	}
+	if contextSpec.CrubitDir != "" {
+		vars["crubit_prefix"] = filepath.Join(contextSpec.CrubitDir)
+	}
 
 	// Only set these GN variables if they are != the default value
 	// (which is false).

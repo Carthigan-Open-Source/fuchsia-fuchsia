@@ -150,6 +150,8 @@ pub(crate) enum Action {
     SetPortType(PortType),
     /// Tear down VBUS sourcing on an over-current or over-voltage fault.
     VbusFault,
+    /// Stop sourcing VCONN on a VCONN over-current fault without dropping VBUS.
+    VconnFault,
     /// Tear down `Attached.SRC` when the VBUS source supply goes away.
     SourceSupplyLost,
     /// Retry a Source attach held after an earlier attach failure or supply loss.
@@ -327,7 +329,7 @@ impl TimerKind {
                     until.into_zx().into_nanos().saturating_sub(now.into_nanos()).max(0),
                 )
             }),
-            Self::ErrorRecovery => Some(config.error_recovery),
+            Self::ErrorRecovery => Some(state.error_recovery_duration(config)),
             Self::Vsafe0v => Some(config.vsafe0v_debounce),
             Self::DischargeTimeout(..) => (config.discharge_timeout != zx::BootDuration::INFINITE)
                 .then_some(config.discharge_timeout),
@@ -501,6 +503,7 @@ async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandRepl
                     reply,
                     actor.teardown_source_session(crate::source::SourceTeardown::VbusFault).await,
                 )],
+                Action::VconnFault => vec![(reply, actor.handle_vconn_fault().await)],
                 Action::SourceSupplyLost => vec![(
                     reply,
                     actor.teardown_source_session(crate::source::SourceTeardown::SupplyLost).await,

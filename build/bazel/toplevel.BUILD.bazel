@@ -319,3 +319,13 @@ fx_cc_library(
     includes = ["third_party/glm"],
     visibility = ["//:__subpackages__"],
 )
+
+# PersistableBundle.aidl implicitly included as an import search directory by
+# aidl rules. third_party/android/platform/frameworks/native has no BUILD.bazel
+# file, so this target gives //build/bazel/rules/aidl a root package label
+# without a slash.
+filegroup(
+    name = "android_persistable_bundle_aidl",
+    srcs = ["third_party/android/platform/frameworks/native/aidl/binder/android/os/PersistableBundle.aidl"],
+    visibility = ["//build/bazel/rules/aidl:__pkg__"],
+)

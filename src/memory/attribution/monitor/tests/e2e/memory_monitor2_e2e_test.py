@@ -34,7 +34,7 @@ class MemoryMonitor2EndToEndTest(fuchsia_base_test.FuchsiaBaseTest):
         """Writes the command output to a dedicated file for investigation."""
         with open(
             Path(self.test_case_path) / filename,
-            "wt",
+            "w",
         ) as out:
             out.write(cmd_output)
 

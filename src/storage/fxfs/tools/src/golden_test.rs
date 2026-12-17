@@ -309,7 +309,7 @@ async fn check_data_volume(
             .map_err(Status::err_from_raw)
             .context("get_attributes encryption_policy on fscrypt file")?;
         ensure!(
-            mut_attrs.encryption_policy.map(|p| p.key_identifier) == Some(WRAPPING_KEY_ID),
+            mut_attrs.encryption_policy.and_then(|p| p.key_identifier) == Some(WRAPPING_KEY_ID),
             "Expected encryption_policy for fscrypt file."
         );
         ensure!(imm_attrs.id.is_some(), "Expected ID for fscrypt file");

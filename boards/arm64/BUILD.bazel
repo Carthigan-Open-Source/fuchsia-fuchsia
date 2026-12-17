@@ -23,6 +23,7 @@ fuchsia_board_configuration(
         ":main_bundle",
         ":platform_drivers",
         "//boards/emulation/virtio",
+        "//boards/emulation/virtio:virtio_platform_drivers",
     ],
     board_name = "arm64",
     filesystems = {
@@ -80,6 +81,7 @@ fuchsia_board_input_bundle_set(
         ":main_bundle",
         ":platform_drivers",
         "//boards/emulation/virtio",
+        "//boards/emulation/virtio:virtio_platform_drivers",
     ],
     version = build_info_version,
     visibility = ["//vendor/google:__subpackages__"],

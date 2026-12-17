@@ -212,8 +212,6 @@ typedef struct zxio_verification_options {
   zxio_hash_algorithm_t hash_alg;
 } zxio_verification_options_t;
 
-#define ZXIO_WRAPPING_KEY_ID_LENGTH ((size_t)16u)
-
 #define ZXIO_SELINUX_CONTEXT_MAX_ATTR_LEN ((uint64_t)256u)
 
 typedef uint8_t zxio_selinux_context_state_t;
@@ -301,11 +299,6 @@ typedef struct zxio_node_attr {
   // The type of the zxio object if known. If the type is unknown or non
   // standard, the value will be ZXIO_OBJECT_TYPE_NONE.
   zxio_object_type_t object_type;
-  // fscrypt attribute.
-  struct zxio_fscrypt_policy_t {
-    uint8_t key_identifier[ZXIO_WRAPPING_KEY_ID_LENGTH];
-    uint8_t flags;
-  } encryption_policy;
 
   // Presence indicator for these fields.
   //
@@ -333,7 +326,6 @@ typedef struct zxio_node_attr {
     bool fsverity_enabled;
     bool object_type;
     bool casefold;
-    bool encryption_policy;
     bool selinux_context;
     bool pending_access_time_update;
   } has;

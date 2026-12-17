@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/allocation, //src/ui/scenic/lib/display, //src/ui/scenic/lib/flatland/buffers, //src/ui/scenic/lib/flatland/image_import, //src/ui/scenic/lib/utils, and //src/ui/scenic/lib/view_tree:view_tree_snapshot migrate.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/display:display, //src/ui/scenic/lib/flatland/buffers:buffers, //src/ui/scenic/lib/flatland/image_import:image_import migrate
 source_set("flatland") {
   sources = [
     "flatland.cc",
@@ -79,23 +79,6 @@ source_set("flatland") {
   assert_no_deps = [ "//src/graphics/display/lib/*" ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/allocation migrates.
-source_set("flatland_types") {
-  sources = [
-    "flatland_types.cc",
-    "flatland_types.h",
-  ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
-    "//sdk/lib/syslog/cpp",
-    "//src/ui/scenic/lib/allocation",
-    "//src/ui/scenic/lib/display:types",
-    "//src/ui/scenic/lib/scheduling:id",
-    "//src/ui/scenic/lib/types",
-    "//third_party/glm",
-  ]
-}
-
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until flatland test subpackages migrate.
 group("pixeltests") {
   testonly = true
@@ -158,4 +141,23 @@ source_set("image_formats") {
     "//src/ui/scenic/lib/utils:*",
   ]
   public_deps = [ "//src/lib/vulkan" ]
+}
+
+source_set("flatland_types") {
+  sources = [ "flatland_types.cc" ]
+  public = [ "flatland_types.h" ]
+  visibility = [
+    ":*",
+    "//src/ui/scenic/lib/flatland/renderer:*",
+    "//src/ui/scenic/lib/flatland/renderer/tests:*",
+  ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/ui/scenic/lib/allocation",
+    "//src/ui/scenic/lib/display:types",
+    "//src/ui/scenic/lib/scheduling:id",
+    "//src/ui/scenic/lib/types",
+    "//third_party/glm",
+  ]
 }

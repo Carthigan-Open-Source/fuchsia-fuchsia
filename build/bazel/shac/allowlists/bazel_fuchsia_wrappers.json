@@ -355,13 +355,6 @@
             ]
         },
         {
-            "path": "src/developer/ffx/lib/buildid/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "buildid"
-            ]
-        },
-        {
             "path": "src/devices/block/lib/sdio/BUILD.bazel",
             "bug": "https://fxbug.dev/590197976",
             "targets": [

@@ -2,13 +2,107 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["meta/sysmem.bootstrap_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "sysmem",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/sysmem.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "config_rust_lib",
+    cm_label = ":manifest",
+    crate_name = "sysmem_config",
+    visibility = ["//src/sysmem/server/rust:__pkg__"],
+)
+
+fx_packaged_binary(
+    name = "sysmem_bin_packaged",
+    binary = "//src/sysmem/server/rust:bin",
+    binary_name = "sysmem",
+)
+
+fx_component(
+    name = "sysmem_cmp",
+    compiled_manifest = ":manifest",
+    deps = [
+        # Cross-package fx_packaged_binary cannot be unwrapped automatically by bazel2gn.
+        ":sysmem_bin_packaged",  # @bazel2gn:path_overwrite://src/sysmem/server/rust:bin
+    ],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "sysmem",
+    components = [":sysmem_cmp"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# GN test_format_costs_file() reads $target_out_dir via get_label_info(),
+# which bazel2gn cannot express without an allowlisted raw_overwrite.
+# @bazel2gn:skip
+resource(
+    name = "test_format_costs_arm_mali",
+    src = "//src/sysmem/format_costs/arm_mali",
+    dest = "data/format_costs/arm_mali.format_costs_persistent_fidl",
+    visibility = ["//src/sysmem/server/rust:__pkg__"],
+)
+
+# GN test_format_costs_file() reads $target_out_dir via get_label_info(),
+# which bazel2gn cannot express without an allowlisted raw_overwrite.
+# @bazel2gn:skip
+resource(
+    name = "test_format_costs_intel",
+    src = "//src/sysmem/format_costs/intel",
+    dest = "data/format_costs/intel.format_costs_persistent_fidl",
+    visibility = ["//src/sysmem/server/rust:__pkg__"],
+)
+
+# GN test_format_costs_file() reads $target_out_dir via get_label_info(),
+# which bazel2gn cannot express without an allowlisted raw_overwrite.
+# @bazel2gn:skip
+resource(
+    name = "test_format_costs_powervr",
+    src = "//src/sysmem/format_costs/powervr",
+    dest = "data/format_costs/powervr.format_costs_persistent_fidl",
+    visibility = ["//src/sysmem/server/rust:__pkg__"],
+)
+
+# GN test_format_costs_file() reads $target_out_dir via get_label_info(),
+# which bazel2gn cannot express without an allowlisted raw_overwrite.
+# @bazel2gn:skip
+resource(
+    name = "test_format_costs_video_decoder_nv12",
+    src = "//src/sysmem/format_costs/video_decoder_nv12",
+    dest = "data/format_costs/video_decoder_nv12.format_costs_persistent_fidl",
+    visibility = ["//src/sysmem/server/rust:__pkg__"],
 )
 
 fidl_library(

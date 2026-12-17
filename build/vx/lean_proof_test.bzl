@@ -13,7 +13,7 @@ load(
     "LEAN_TOOLCHAIN_ATTR",
     "LeanInfo",
     "collect_lean_deps",
-    "lean_module_name",
+    "declare_lean_module_outputs",
     "package_relative_stem",
     "run_lean_compile",
     "run_lean_env_audit",
@@ -37,9 +37,8 @@ def _lean_proof_test_runner_impl(ctx):
 
     src = ctx.file.src
     stem = package_relative_stem(ctx.label, src)
-    mod_name = lean_module_name(src)
-    out_olean = ctx.actions.declare_file(stem + ".olean")
-    out_olean_root = ctx.bin_dir.path
+    mod_paths, out_olean, out_olean_root = declare_lean_module_outputs(ctx, stem)
+    mod_name = mod_paths.module_name
     deps = collect_lean_deps(ctx.attr.deps)
 
     run_lean_compile(
@@ -54,6 +53,7 @@ def _lean_proof_test_runner_impl(ctx):
         out_olean,
         out_olean_root,
         warnings_as_errors = ctx.attr.warnings_as_errors,
+        stage_rel = mod_paths.stage_rel,
     )
 
     audit_stamp = ctx.actions.declare_file(ctx.label.name + "_env_audit.ok")

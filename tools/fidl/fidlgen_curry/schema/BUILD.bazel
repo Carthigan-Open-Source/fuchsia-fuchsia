@@ -298,5 +298,8 @@ py_binary(
     srcs = ["verify_ir_literal.py"],
     main = "verify_ir_literal.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    visibility = [
+        "//build/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
 )

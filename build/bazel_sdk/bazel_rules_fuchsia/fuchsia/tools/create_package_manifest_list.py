@@ -40,7 +40,7 @@ def write_file(file_path: str, package_list: list[str]) -> None:
 
 def main() -> None:
     args = parse_args()
-    with open(args.images_config, "r") as f:
+    with open(args.images_config) as f:
         image_config_json = json.load(f)
 
     write_file(args.base_package_manifest_list, image_config_json["base"])

@@ -267,6 +267,14 @@ wlan_iris_ap_attenuator_env = {
     pool = "fuchsia.dev.tests.connectivity.openwrt.attenuator"
   }
 }
+
+thread_sherlock_ap_env = {
+  dimensions = {
+    access_points = "1"
+    device_type = device_types.sherlock
+    pool = "fuchsia.dev.tests.connectivity.thread"
+  }
+}
 ampere_altra_env = {
   dimensions = {
     device_type = device_types.qemu

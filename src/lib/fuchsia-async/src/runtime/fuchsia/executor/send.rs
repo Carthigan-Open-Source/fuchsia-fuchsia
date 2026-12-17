@@ -95,7 +95,7 @@ impl SendExecutor {
         assert!(self.root_scope.insert_task(task, false));
 
         // Start worker threads, handing off timers from the current thread.
-        self.inner.done.store(false, Ordering::SeqCst);
+        self.inner.clear_done();
         self.create_worker_threads();
 
         // Wait until the signal the future has completed.
@@ -241,8 +241,12 @@ mod tests {
     use super::SendExecutorBuilder;
     use crate::{Task, Timer};
 
+    use fuchsia_sync::Mutex;
     use futures::channel::oneshot;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::future::poll_fn;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::task::{Poll, Waker};
 
     #[test]
     fn test_stalled_triggers_wake_up() {
@@ -288,6 +292,43 @@ mod tests {
         // overflow its u8 field across `run` invocations.
         for _ in 0..300 {
             exec.run(async {});
+        }
+    }
+
+    #[test]
+    fn run_repeatedly_with_concurrent_wakeups() {
+        for num_threads in [1, 2] {
+            let mut exec = SendExecutorBuilder::new().num_threads(num_threads).build();
+            let stop = Arc::new(AtomicBool::new(false));
+            let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+            let waker_clone = waker.clone();
+            let stop_clone = stop.clone();
+
+            let notifier = std::thread::spawn(move || {
+                while !stop_clone.load(Ordering::Relaxed) {
+                    if let Some(w) = waker_clone.lock().take() {
+                        w.wake();
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            for _ in 0..300 {
+                let waker = waker.clone();
+                let mut yielded = false;
+                exec.run(poll_fn(move |cx| {
+                    if !yielded {
+                        yielded = true;
+                        *waker.lock() = Some(cx.waker().clone());
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                }));
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            notifier.join().unwrap();
         }
     }
 

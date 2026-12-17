@@ -1,0 +1,140 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.basicdriver.ctftest",
+    testonly = True,
+    srcs = ["basic_driver.test.fidl"],
+)
+
+dml_outputs(
+    name = "basic-driver-dml",
+    dml = "meta/basic-driver.dml",
+    driver_name = "basic-driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "basic.bindbc",
+    dml = ":basic-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "basic-driver",
+    testonly = True,
+    srcs = ["src/basic_driver.cc"],
+    output_name = "ctf_basic_driver",
+    deps = [
+        ":fuchsia.basicdriver.ctftest_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "basic-driver-component",
+    testonly = True,
+    component_name = "basic-driver",
+    dml = ":basic-driver-dml",
+    deps = [
+        ":basic-driver",
+        ":bind",
+    ],
+)
+
+fx_package(
+    name = "basic-driver-pkg",
+    testonly = True,
+    components = [":basic-driver-component"],
+)
+
+rustc_test(
+    name = "bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    # Set crate_name so bazel2gn does not reject the generic target name "bin".
+    crate_name = "basic_driver_test",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.basicdriver.ctftest_rust",
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_rust",
+        "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/rust/zx",
+        "//src/devices/testing/fidl:fuchsia.driver.testing_rust",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/testing/realm_client/rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "basic_driver_test",
+)
+
+fx_component_manifest(
+    name = "basic-driver-test-component_manifest",
+    testonly = True,
+    component_name = "test-suite",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+        "//src/testing/realm_client:meta/realm_client.shard.cml",
+    ],
+    manifest = "meta/test-suite.cml",
+)
+
+fx_component(
+    name = "basic-driver-test-component",
+    testonly = True,
+    compiled_manifest = ":basic-driver-test-component_manifest",
+    deps = [":bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "basic-driver-test",
+    testonly = True,
+    components = [
+        # Disabling the direct dependency, but this also works!
+        #":basic-driver-component",
+        ":basic-driver-test-component",
+    ],
+    # Subpackaged driver works!
+    subpackages = [":basic-driver-pkg"],
+)

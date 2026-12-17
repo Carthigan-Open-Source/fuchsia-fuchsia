@@ -12,7 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "src/virtualization/bin/vmm/arch/x64/i8250_registers.h"
-#include "src/virtualization/bin/vmm/guest.h"
+#include "src/virtualization/bin/vmm/guest_fake.h"
 
 namespace {
 
@@ -34,14 +34,14 @@ std::pair<zx_status_t, uint64_t> ReadInterruptId(I8250& uart) {
 }
 
 TEST(I8250Test, Write) {
-  Guest guest;
+  GuestFake guest;
   I8250 uart;
   zx::socket send, recv;
   ASSERT_EQ(ZX_OK, zx::socket::create(ZX_SOCKET_STREAM, &send, &recv));
 
   int interrupts = 0;
-  uart.Init(
-      &guest, &send, kI8250Base0, [&](int irq) { interrupts++; }, kI8250Irq0);
+  ASSERT_EQ(ZX_OK,
+            uart.Init(&guest, &send, kI8250Base0, [&](int irq) { interrupts++; }, kI8250Irq0));
 
   // Write without interrupts.
 

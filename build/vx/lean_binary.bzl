@@ -14,7 +14,7 @@ load(
     "LEAN_TOOLCHAIN_ATTR",
     "LeanInfo",
     "collect_lean_deps",
-    "lean_module_name",
+    "declare_lean_module_outputs",
     "package_relative_stem",
     "run_lean_compile",
     "run_lean_env_audit",
@@ -171,14 +171,13 @@ def _lean_binary_impl(ctx):
     if role == "test" and not ctx.attr.audit_env:
         fail("{}: `audit_env = False` is forbidden for `role = \"test\"` targets.".format(ctx.label))
 
-    mod_name = lean_module_name(src)
+    mod_paths, out_olean, out_olean_root = declare_lean_module_outputs(ctx, stem)
+    mod_name = mod_paths.module_name
     deps = collect_lean_deps(ctx.attr.deps)
     lean_dir = ctx.file._lean_toolchain
     cc_toolchain = find_cc_toolchain(ctx)
 
     build_prefix = ctx.label.name + "_leanc/" + stem
-    out_olean = ctx.actions.declare_file(stem + ".olean")
-    out_olean_root = ctx.bin_dir.path
     out_c = ctx.actions.declare_file(build_prefix + ".c")
     out_o = ctx.actions.declare_file(build_prefix + ".o")
     out_bin = ctx.actions.declare_file(ctx.label.name)
@@ -195,6 +194,7 @@ def _lean_binary_impl(ctx):
         out_olean,
         out_olean_root,
         warnings_as_errors = ctx.attr.warnings_as_errors,
+        stage_rel = mod_paths.stage_rel,
         out_c = out_c,
     )
 

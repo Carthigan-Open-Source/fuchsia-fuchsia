@@ -8,6 +8,9 @@ from unittest import mock
 
 from honeydew import errors
 from honeydew.auxiliary_devices.power_switch import (
+    errors as power_switch_errors,
+)
+from honeydew.auxiliary_devices.power_switch import (
     power_switch,
     power_switch_using_synaccess,
 )
@@ -79,7 +82,7 @@ class PowerSwitchUsingSynaccessTests(unittest.TestCase):
 
     def test_from_config_missing_outlet_raises_power_switch_error(self) -> None:
         """Test PowerSwitch.from_config() raises PowerSwitchError when outlet is missing."""
-        with self.assertRaises(power_switch.PowerSwitchError):
+        with self.assertRaises(power_switch_errors.PowerSwitchError):
             power_switch.PowerSwitch.from_config(
                 device_config={
                     "auxiliary_devices": {
@@ -98,18 +101,14 @@ class PowerSwitchUsingSynaccessTests(unittest.TestCase):
             )
 
     def test_invalid_port_and_error_response(self) -> None:
-        """Test case to ensure invalid ports and error responses raise PowerSwitchSynaccessError."""
-        with self.assertRaises(
-            power_switch_using_synaccess.PowerSwitchSynaccessError
-        ):
+        """Test case to ensure invalid ports and error responses raise PowerSwitchError."""
+        with self.assertRaises(power_switch_errors.PowerSwitchError):
             power_switch_using_synaccess.PowerSwitchUsingSynaccess(
                 host=_MOCK_PDU_HOST,
                 outlet=0,
             )
 
-        with self.assertRaises(
-            power_switch_using_synaccess.PowerSwitchSynaccessError
-        ):
+        with self.assertRaises(power_switch_errors.PowerSwitchError):
             power_switch_using_synaccess.PowerSwitchUsingSynaccess(
                 host=_MOCK_PDU_HOST,
                 outlet=3,
@@ -121,9 +120,7 @@ class PowerSwitchUsingSynaccessTests(unittest.TestCase):
             return_value="$AF",
             autospec=True,
         ):
-            with self.assertRaises(
-                power_switch_using_synaccess.PowerSwitchSynaccessError
-            ):
+            with self.assertRaises(power_switch_errors.PowerSwitchError):
                 self.pdu_obj.power_on()
 
         with mock.patch.object(
@@ -132,9 +129,7 @@ class PowerSwitchUsingSynaccessTests(unittest.TestCase):
             side_effect=errors.HttpRequestError("HTTP request failed"),
             autospec=True,
         ):
-            with self.assertRaises(
-                power_switch_using_synaccess.PowerSwitchSynaccessError
-            ):
+            with self.assertRaises(power_switch_errors.PowerSwitchError):
                 self.pdu_obj.power_off()
 
 

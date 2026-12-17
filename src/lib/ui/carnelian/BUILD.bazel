@@ -85,7 +85,6 @@ rustc_library(
         "//src/bringup/bin/virtcon:__pkg__",
         "//src/lib/ui:__subpackages__",
         "//src/recovery/lib/recovery-ui:__pkg__",
-        "//src/recovery/progress-ui:__pkg__",
         "//src/recovery/system:__subpackages__",
         "//src/ui/bin/devscreen:__pkg__",
         "//src/ui/bin/terminal:__pkg__",

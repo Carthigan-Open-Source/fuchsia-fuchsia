@@ -7,7 +7,6 @@ all_ffx_libraries = [
   "addr",
   "arg_parsing",
   "auth",
-  "buildid",
   "compat_info",
   "diagnostics",
   "discovery",
@@ -60,7 +59,6 @@ all_ffx_libraries = [
 tests_migrated_ffx_libraries = [
   # keep-sorted start
   "arg_parsing",
-  "buildid",
   "compat_info",
   "errors",
   "isolate",

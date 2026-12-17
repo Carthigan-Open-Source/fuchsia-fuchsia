@@ -364,4 +364,9 @@ test_platforms = [
     device_type = "Sorrel"
     pool = "fuchsia.dev.tests.connectivity.openwrt"
   },
+  {
+    access_points = "1"
+    device_type = "Sherlock"
+    pool = "fuchsia.dev.tests.connectivity.thread"
+  },
 ]

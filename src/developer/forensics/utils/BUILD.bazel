@@ -17,7 +17,7 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/lib/files",
         "//src/lib/fxl",
-        "//third_party/zlib:minizip",
+        "@zlib//:minizip",
     ],
     visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [

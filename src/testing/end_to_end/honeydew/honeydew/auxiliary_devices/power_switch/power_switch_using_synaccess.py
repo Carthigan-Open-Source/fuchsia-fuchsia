@@ -11,14 +11,20 @@ from dataclasses import dataclass
 from enum import IntEnum, StrEnum, unique
 from typing import Protocol
 
-from honeydew.auxiliary_devices.power_switch import power_switch
+from honeydew import errors
+from honeydew.auxiliary_devices.power_switch import (
+    errors as power_switch_errors,
+)
+from honeydew.auxiliary_devices.power_switch import (
+    power_switch,
+)
 from honeydew.utils import http_utils
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
-class PowerSwitchSynaccessError(power_switch.PowerSwitchError):
-    """Custom exception class for raising Synaccess PDU related errors."""
+class _ParsePDUResponseError(errors.HoneydewError):
+    """Internal error when the Synaccess PDU returns an unexpected response."""
 
 
 @unique
@@ -46,19 +52,19 @@ class PowerSwitchUsingSynaccess(power_switch.PowerSwitch):
         try:
             self._port = self.np02b.port(outlet)
         except Exception as err:
-            raise PowerSwitchSynaccessError(err) from err
+            raise power_switch_errors.PowerSwitchError(err) from err
 
     def power_on(self) -> None:
         try:
             self._port.set(PowerState.ON)
         except Exception as err:
-            raise PowerSwitchSynaccessError(err) from err
+            raise power_switch_errors.PowerSwitchError(err) from err
 
     def power_off(self) -> None:
         try:
             self._port.set(PowerState.OFF)
         except Exception as err:
-            raise PowerSwitchSynaccessError(err) from err
+            raise power_switch_errors.PowerSwitchError(err) from err
 
     def _status(self) -> dict[str, bool]:
         """Returns the status of the np02b outlets.
@@ -87,10 +93,6 @@ class NP02B:
 
     def __len__(self) -> int:
         return 2
-
-
-class ParsePDUResponseError(PowerSwitchSynaccessError):
-    """Error when the PDU returns an unexpected response."""
 
 
 class Client:
@@ -128,14 +130,14 @@ class Client:
         try:
             tokens = body.split(",", 1)
             if len(tokens) == 0:
-                raise ParsePDUResponseError(
+                raise _ParsePDUResponseError(
                     f'Expected a response, found "{body}"'
                 )
             code = tokens[0]
             status_code = StatusCode(code)
             power_status = PowerStatus(tokens[1]) if len(tokens) == 2 else None
         except Exception as e:
-            raise ParsePDUResponseError(
+            raise _ParsePDUResponseError(
                 f'Failed to parse response from "{body}"'
             ) from e
 
@@ -157,11 +159,11 @@ class Port:
     def status(self) -> PowerState:
         resp = self.client.request(StatusCommand())
         if resp.status != StatusCode.OK:
-            raise ParsePDUResponseError(
+            raise _ParsePDUResponseError(
                 f"Expected PDU response to be {StatusCode.OK}, got {resp.status}"
             )
         if not resp.power:
-            raise ParsePDUResponseError(
+            raise _ParsePDUResponseError(
                 "Expected PDU response to contain power, got None"
             )
         return resp.power.state(self.port)
@@ -174,14 +176,14 @@ class Port:
         """
         resp = self.client.request(SetCommand(self.port, state))
         if resp.status != StatusCode.OK:
-            raise ParsePDUResponseError(
+            raise _ParsePDUResponseError(
                 f"Expected PDU response to be {StatusCode.OK}, got {resp.status}"
             )
 
         # Verify the newly set power state.
         status = self.status()
         if status is not state:
-            raise ParsePDUResponseError(
+            raise _ParsePDUResponseError(
                 f"Expected PDU port {self.port} to be {state}, got {status}"
             )
 

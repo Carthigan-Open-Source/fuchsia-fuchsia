@@ -74,6 +74,8 @@ class MockLoaderService::MockServer : public fidl::WireServer<fuchsia_ldsvc::Loa
 
   MOCK_METHOD(zx::result<>, MockConfig, (std::string));
 
+  MOCK_METHOD(zx::result<>, MockClone, ());
+
  private:
   // In synchronous mode, just send the reply now.  Otherwise, queue it and
   // (re)start the timer so the whole batch is flushed async_delay_ after the
@@ -127,9 +129,12 @@ class MockLoaderService::MockServer : public fidl::WireServer<fuchsia_ldsvc::Loa
     Reply(completer, [result](auto& completer) { completer.Reply(result.status_value()); });
   }
 
-  // Clone is not used in ld tests.
   void Clone(CloneRequestView request, CloneCompleter::Sync& completer) override {
-    ADD_FAILURE() << "unexpected Clone call";
+    auto result = MockClone();
+    if (result.is_ok()) {
+      fidl::BindServer(backing_loop_->dispatcher(), std::move(request->loader), this);
+    }
+    Reply(completer, [result](auto& completer) { completer.Reply(result.status_value()); });
   }
 
   zx::duration async_delay_ = kSynchronous;
@@ -161,6 +166,8 @@ void MockLoaderService::Init() {
       // An unexpected Config just succeeds.
       .WillByDefault(Return(zx::ok()));
 
+  ON_CALL(*mock_server_, MockClone).WillByDefault(Return(zx::error{ZX_ERR_NOT_SUPPORTED}));
+
   // An unexpected LoadObject fails as if for a missing file.  This cannot
   // just use ::testing::Return() since that needs to copy its value.
   // Even though this error value could be copied, zx::result<zx::vmo> is a
@@ -183,6 +190,10 @@ void MockLoaderService::ExpectConfig(std::string_view name, zx::result<> expecte
   EXPECT_CALL(*mock_server_, MockConfig(std::string{name}))
       .InSequence(sequence_)
       .WillOnce(Return(expected_result));
+}
+
+void MockLoaderService::ExpectClone(zx::result<> expected_result) {
+  EXPECT_CALL(*mock_server_, MockClone()).InSequence(sequence_).WillOnce(Return(expected_result));
 }
 
 void MockLoaderServiceForTest::set_async_delay(zx::duration async_delay) {

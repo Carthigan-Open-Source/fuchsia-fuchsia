@@ -739,7 +739,12 @@ enum ConnectionIncomingSegmentDisposition {
 enum ListenerIncomingSegmentDisposition<S> {
     FoundSocket,
     Filtered,
-    ConflictingConnection,
+    ConflictingConnection {
+        /// Whether a conflicting connection can be found by retrying lookup on
+        /// the incoming device. Retrying unconditionally would miss a conflict
+        /// bound to another device and loop back to the same listener.
+        retry: bool,
+    },
     NoMatchingSocket,
     NewConnection(S),
 }
@@ -1079,22 +1084,26 @@ where
     match disposition {
         ListenerIncomingSegmentDisposition::FoundSocket => true,
         ListenerIncomingSegmentDisposition::Filtered => true,
-        ListenerIncomingSegmentDisposition::ConflictingConnection => {
-            // We're about to rewind the lookup. If we got a
-            // conflicting connection it means tw_reuse has been
-            // removed from the demux state and we need to destroy
-            // it.
+        ListenerIncomingSegmentDisposition::ConflictingConnection { retry } => {
+            // If we got a conflicting connection it means tw_reuse has been
+            // removed from the demux state and we need to destroy it.
             if let Some((tw_reuse, _)) = tw_reuse.take() {
                 WireI::destroy_socket_with_demux_id(core_ctx, bindings_ctx, tw_reuse);
             }
 
-            // Reset the address vector iterator and go again, a
-            // conflicting connection was found.
-            *addrs_to_search = AddrVecIter::<WireI, CC::WeakDeviceId, TcpPortSpec>::with_device(
-                conn_addr.into(),
-                incoming_device.downgrade(),
-            );
-            false
+            if retry {
+                // Reset the address vector iterator and go again, a
+                // conflicting connection was found.
+                *addrs_to_search = AddrVecIter::<WireI, CC::WeakDeviceId, TcpPortSpec>::with_device(
+                    conn_addr.into(),
+                    incoming_device.downgrade(),
+                );
+                false
+            } else {
+                // The conflicting connection is bound to another device, so
+                // retrying lookup on the incoming device will not find it.
+                true
+            }
         }
         ListenerIncomingSegmentDisposition::NoMatchingSocket => false,
         ListenerIncomingSegmentDisposition::NewConnection(primary) => {
@@ -1380,6 +1389,7 @@ where
             let ip_sock = ip_sock.clone();
             let bindings_ctx_moved = &mut *bindings_ctx;
             let sharing = socket_state.sharing;
+            let addr_ip = addr.ip;
             match socketmap.conns_mut().try_insert_with(addr, sharing, move |addr, sharing| {
                 let conn = make_connection(
                     Connection {
@@ -1414,31 +1424,48 @@ where
                     // Make sure the new socket is in the pending accept queue
                     // before we release the demux lock.
                     accept_queue.push_pending(id);
-                    Some(primary)
+                    Ok(primary)
                 }
-                Err(e) => {
-                    // The only error we accept here is if the entry exists
-                    // fully, any indirect conflicts are unexpected because we
-                    // know the listener is still alive and installed in the
-                    // demux.
-                    assert_matches!(e, InsertError::Exists);
-                    // If we fail to insert it means we lost a race and this
-                    // packet is destined to a connection that is already
-                    // established. In that case we should tell the demux code
-                    // to retry demuxing it all over again.
-                    None
-                }
+                Err(e) => match e {
+                    InsertError::Exists | InsertError::ShadowAddrExists => {
+                        // Either the exact address already exists or an unbound
+                        // connection exists on this 4-tuple, so retrying lookup
+                        // on the incoming device will match it (or no longer
+                        // match this listener if its bound device changed).
+                        Err(true)
+                    }
+                    InsertError::WouldShadowExisting => {
+                        // A device-bound connection already exists on this
+                        // 4-tuple. Only retry demuxing when it is bound to the
+                        // incoming device; otherwise retrying would miss the
+                        // conflict on another device and loop back to this
+                        // listener.
+                        let retry = socketmap
+                            .conns()
+                            .get_by_addr(&ConnAddr {
+                                ip: addr_ip,
+                                device: Some(incoming_device.downgrade()),
+                            })
+                            .is_some();
+                        Err(retry)
+                    }
+                    InsertError::IndirectConflict => {
+                        unreachable!(
+                            "inserting a TCP connection cannot produce an indirect conflict"
+                        );
+                    }
+                },
             }
         });
 
         match new_socket {
-            Some(new_socket) => ListenerIncomingSegmentDisposition::NewConnection(new_socket),
-            None => {
+            Ok(new_socket) => ListenerIncomingSegmentDisposition::NewConnection(new_socket),
+            Err(retry) => {
                 // We didn't create a new connection, short circuit early and
                 // don't send out the pending segment.
                 core_ctx
                     .increment_both(listener_id, |counters| &counters.failed_connection_attempts);
-                return ListenerIncomingSegmentDisposition::ConflictingConnection;
+                return ListenerIncomingSegmentDisposition::ConflictingConnection { retry };
             }
         }
     } else {

@@ -88,6 +88,9 @@ def resolve_rev(rev):
 
 findings = []
 
+GN_RENAMED_TEST_PKG_RE = re.compile(r'^\s*package_name\s*=\s*"[^"]+-gn"', re.M)
+DUAL_BUILT_TEST_PKG_RULES = ("fx_unittest_package", "fx_test", "fx_package")
+
 def add(category, line, message, remediation, severity="warning"):
     findings.append({
         "source": "commit_message_format",
@@ -1747,9 +1750,12 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             )
         }
         kept_pre_gn = {}
-        for grule, gname, _ in iter_gn_targets(pre_gtxt):
+        kept_pre_gn_renamed_test_pkgs = set()
+        for grule, gname, gbody in iter_gn_targets(pre_gtxt):
             if grule not in gn_meta_constructs and gname not in suite_names:
                 kept_pre_gn[gname] = grule
+                if GN_RENAMED_TEST_PKG_RE.search(gbody):
+                    kept_pre_gn_renamed_test_pkgs.add(gname)
         bz_names = set()
         new_bz_labels = []
         base_bz_names = set()
@@ -1767,6 +1773,10 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 tname in kept_pre_gn
                 and has_bazel2gn_skip(btxt, m.start())
                 and rule not in ("fx_test_component", "rustc_test", "go_test")
+                and not (
+                    rule in DUAL_BUILT_TEST_PKG_RULES
+                    and tname in kept_pre_gn_renamed_test_pkgs
+                )
             ):
                 continue
             bz_names.add(tname)
@@ -2259,7 +2269,40 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     )
 
     def _deleted_files():
-        return set(git_ws_lines("diff", "--name-only", "--diff-filter=D", base_rev))
+        return set(git_ws_lines("diff", "--name-only", "--diff-filter=D", base_rev, head))
+
+    def _added_files():
+        return set(git_ws_lines("diff", "--name-only", "--diff-filter=A", base_rev, head))
+
+    build_file_basenames = {
+        "BUILD.gn",
+        "BUILD.bazel",
+        "BUILD",
+        "MODULE.bazel",
+        ".bazel2gn.json",
+    }
+    build_file_suffixes = (
+        ".gni",
+        ".bzl",
+        ".bazelrc",
+        ".BUILD.bazel",
+        ".BUILD",
+        ".MODULE.bazel",
+    )
+    build_file_prefixes = ("WORKSPACE",)
+    # Package README.md label/test-name updates are routine and exempted by
+    # build_only_scope.sh; other non-build files (including OWNERS,
+    # README.fuchsia, and METADATA.textproto) are not routine and should be
+    # explained in the commit body.
+    non_build_mention_exempt_basenames = {"README.md"}
+
+    def _is_build_file(path):
+        base_name = os.path.basename(path)
+        return (
+            base_name in build_file_basenames
+            or base_name.endswith(build_file_suffixes)
+            or base_name.startswith(build_file_prefixes)
+        )
 
     def check_source_bitrot_explanation():
         deleted = _deleted_files()
@@ -2267,11 +2310,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             if not f.endswith(source_suffixes) or _is_ifttt_only_source_diff(f):
                 continue
             base_name = f.rsplit("/", 1)[-1]
-            rel_names = [f, base_name]
-            for d in dirs:
-                if f.startswith(d + "/"):
-                    rel_names.append(f[len(d) + 1:])
-            mentioned = any(n in body for n in rel_names)
+            mentioned = base_name in body
             reason_re = source_delete_reason_re if f in deleted else source_edit_reason_re
             has_reason = bool(reason_re.search(body))
             if not (mentioned and has_reason):
@@ -2290,11 +2329,50 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 )
                 add("commit_body_unmentioned_source_fix", 1, msg_text, rem_text)
 
+    # Require non-build edits outside source_suffixes (e.g. .cml manifests, .go,
+    # .py, .fidl, .json) to be named in the commit body so the rationale lives
+    # in git history rather than only in Gerrit review threads.
+    def check_non_build_file_explanation():
+        added = _added_files()
+        deleted = _deleted_files()
+        changed_set = set(changed)
+        for f in changed:
+            if f.endswith(source_suffixes) or _is_build_file(f):
+                continue
+            base_name = f.rsplit("/", 1)[-1]
+            if base_name in non_build_mention_exempt_basenames:
+                continue
+            # Newly added .cml test manifests replace GN's auto-generated
+            # fuchsia_unittest_package manifests and are routine in test migrations.
+            if f in added and f.endswith(".cml"):
+                continue
+            if _is_ifttt_only_source_diff(f):
+                continue
+            if pcl.is_includecode_repoint_edit(workdir, base_rev, f):
+                continue
+            if pcl.is_allowed_shac_bazel_lint_allowlist_removal(
+                workdir, base_rev, f, changed_set, dirs
+            ):
+                continue
+            if base_name not in body:
+                verb = "deletes" if f in deleted else ("adds" if f in added else "modifies")
+                msg_text = (
+                    f"The change {verb} non-build file `{f}`, but the commit body "
+                    "does not mention it."
+                )
+                rem_text = (
+                    f"Explain the `{f}` change in the commit body (naming `{base_name}` "
+                    "and stating why the migration required it) so the rationale is "
+                    "recorded in git history."
+                )
+                add("commit_body_unmentioned_non_build_edit", 1, msg_text, rem_text)
+
     check_redundant_body_title(lines)
     check_checkout_relative_paths(lines)
     check_subject_partial_directory(subject)
     check_unrolled_gn_template_explanation()
     check_source_bitrot_explanation()
+    check_non_build_file_explanation()
 
     # Check that planter's automatic [DO NOT SUBMIT/REVIEW] banner is never wrapped
     # across multiple lines, altered, or duplicated in the commit body.
@@ -2826,10 +2904,12 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             )
         }
         kept_gn_targets = {}
-        for grule, gname, _ in iter_gn_targets(pre_gtxt):
+        kept_gn_renamed_test_pkgs = set()
+        for grule, gname, gbody in iter_gn_targets(pre_gtxt):
             if grule not in gn_meta_constructs and gname not in cur_suite_names:
                 kept_gn_targets[gname] = grule
-        kept_gn_by_dir[d] = kept_gn_targets
+                if GN_RENAMED_TEST_PKG_RE.search(gbody):
+                    kept_gn_renamed_test_pkgs.add(gname)
         base_btxt = git_show(base_rev, f"{d}/BUILD.bazel")
         base_gtxt = git_show(base_rev, f"{d}/BUILD.gn")
         base_bazel_names = set()
@@ -2891,6 +2971,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         post_gn_names = collect_gn_migrated_names(post_gtxt)
         blocks = list(re.finditer(r"^([A-Za-z_]\w*)\((?:[^\n#]*\)|.*?^\))", btxt, re.M | re.S))
         explicit_names = set()
+        explicit_rules = {}
         test_wrapped_pkgs = set()
         pkg_test_comp_names = set()
         wrapped_bins = set()
@@ -2900,6 +2981,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             n = re.search(r'^\s*name\s*=\s*"([^"]+)"', blk, re.M)
             if n:
                 explicit_names.add(n.group(1))
+                explicit_rules[n.group(1)] = rule
             if rule == "fx_test":
                 p = re.search(r'^\s*package\s*=\s*":([^"]+)"', blk, re.M)
                 if p:
@@ -2929,6 +3011,14 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                         wrapped_test_bins.add(b)
                         if b not in base_gn_names:
                             wrapped_bins.add(b)
+        kept_gn_by_dir[d] = {
+            gname: grule
+            for gname, grule in kept_gn_targets.items()
+            if not (
+                gname in kept_gn_renamed_test_pkgs
+                and explicit_rules.get(gname) in DUAL_BUILT_TEST_PKG_RULES
+            )
+        }
         # Check whether a unit-test target tests an implicit `:<macro>_args` sub-crate
         # generated inside a newly migrated parent macro (such as `ffx_plugin`), rather
         # than an explicit standalone `BUILD.bazel` library target; such sub-crate unit
@@ -2967,6 +3057,10 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 tname in kept_gn_targets
                 and has_bazel2gn_skip(btxt, m.start())
                 and rule not in ("fx_test_component", "rustc_test", "go_test")
+                and not (
+                    rule in DUAL_BUILT_TEST_PKG_RULES
+                    and tname in kept_gn_renamed_test_pkgs
+                )
             ):
                 grule = kept_gn_targets[tname]
                 excluded_bmt[lbl] = (
@@ -4321,11 +4415,13 @@ elif head:
                     "bazel_fuchsia_package",
                 )
             }
-            kept_gn = {
-                gn
-                for gr, gn, _ in _wt_iter_gn_targets(pre_cur_gtxt)
-                if gr not in wt_gn_meta and gn not in cur_suites
-            }
+            kept_gn = set()
+            kept_gn_renamed_test_pkgs = set()
+            for gr, gn, gb in _wt_iter_gn_targets(pre_cur_gtxt):
+                if gr not in wt_gn_meta and gn not in cur_suites:
+                    kept_gn.add(gn)
+                    if GN_RENAMED_TEST_PKG_RE.search(gb):
+                        kept_gn_renamed_test_pkgs.add(gn)
             base_btxt = git_show(head, f"{d}/BUILD.bazel")
             base_gtxt = git_show(head, f"{d}/BUILD.gn") or git_show(
                 head, f"build/secondary/{d}/BUILD.gn"
@@ -4400,6 +4496,10 @@ elif head:
                     tname in kept_gn
                     and _wt_has_skip(btxt, m.start())
                     and rule not in ("fx_test_component", "rustc_test", "go_test")
+                    and not (
+                        rule in DUAL_BUILT_TEST_PKG_RULES
+                        and tname in kept_gn_renamed_test_pkgs
+                    )
                 ):
                     continue
                 is_testonly_helper = rule in ("genrule", "filegroup", "copy_file") and bool(

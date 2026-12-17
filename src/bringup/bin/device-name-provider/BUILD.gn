@@ -2,44 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
 import("//build/zbi/kernel_cmdline.gni")
 
 group("tests") {
   testonly = true
   deps = [ "tests" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/bringup/bin/netsvc:netifc-discover migrate
-executable("device-name-provider") {
-  sources = [ "device-name-provider.cc" ]
-  deps = [
-    ":args",
-    ":device_name_provider_config",
-    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
-    "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
-    "//sdk/lib/async-default",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/component/outgoing/cpp",
-    "//sdk/lib/fdio",
-    "//sdk/lib/zbi-format",
-    "//src/bringup/bin/netsvc:netifc-discover",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/bringup/bin/netsvc:netifc-discover migrate
-fuchsia_component("component") {
-  component_name = "device-name-provider"
-  manifest = "meta/device-name-provider.cml"
-  deps = [ ":device-name-provider" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/bringup/bin/netsvc:netifc-discover migrate
-fuchsia_package("package") {
-  package_name = "device-name-provider"
-  deps = [ ":component" ]
 }
 
 # command line package to be included for new-style nodename generation.
@@ -102,4 +69,42 @@ fuchsia_structured_config_cpp_elf_lib("device_name_provider_config") {
     ":*",
     "//src/bringup/bin/device-name-provider/tests:*",
   ]
+}
+
+executable("device-name-provider") {
+  sources = [
+    "device-name-provider.cc",
+    "name_tokens.h",
+  ]
+  visibility = [
+    ":*",
+    "//src/bringup/bin/device-name-provider/tests:*",
+    "//src/connectivity/network/mdns/service:*",
+    "//src/connectivity/network/tests/external_network:*",
+  ]
+  deps = [
+    ":args",
+    ":device_name_provider_config",
+    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+    "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+    "//sdk/lib/async-default",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/fdio",
+    "//sdk/lib/zbi-format",
+    "//src/bringup/bin/netsvc:netifc-discover",
+  ]
+}
+
+fuchsia_component("component") {
+  cm_label = ":manifest"
+  visibility = [
+    ":*",
+    "//src/bringup/bin/device-name-provider/tests:*",
+    "//src/bringup/bin/netsvc/*",
+    "//src/connectivity/network/tests/benchmarks/iperf-hermetic:*",
+  ]
+  deps = [ ":device-name-provider" ]
 }

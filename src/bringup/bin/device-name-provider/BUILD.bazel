@@ -2,11 +2,21 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
 load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -44,4 +54,55 @@ fuchsia_structured_config_cpp_elf_lib(
     name = "device_name_provider_config",
     cm_label = ":manifest",
     visibility = ["//src/bringup/bin/device-name-provider/tests:__pkg__"],
+)
+
+fx_cc_binary(
+    name = "device-name-provider",
+    srcs = [
+        "device-name-provider.cc",
+        "name_tokens.h",
+    ],
+    visibility = [
+        "//src/bringup/bin/device-name-provider/tests:__pkg__",
+        "//src/connectivity/network/mdns/service:__pkg__",
+        "//src/connectivity/network/tests/external_network:__pkg__",
+    ],
+    deps = [
+        ":args",
+        ":device_name_provider_config",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/zbi-format",
+        "//src/bringup/bin/netsvc:netifc-discover",
+    ],
+)
+
+fx_packaged_binary(
+    name = "device-name-provider-packaged-bin",
+    binary = ":device-name-provider",
+    binary_name = "device-name-provider",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    visibility = [
+        "//src/bringup/bin/device-name-provider/tests:__pkg__",
+        "//src/bringup/bin/netsvc:__subpackages__",
+        "//src/connectivity/network/tests/benchmarks/iperf-hermetic:__pkg__",
+    ],
+    deps = [":device-name-provider-packaged-bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "device-name-provider",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

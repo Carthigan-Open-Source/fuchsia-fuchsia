@@ -448,6 +448,38 @@ TEST_F(ClientReceiveEpitaphTest, PeerClosedNoEpitaph) {
   EXPECT_OK(sync_completion_wait(&unbound, ZX_TIME_INFINITE));
 }
 
+TEST_F(ClientReceiveEpitaphTest, TruncatedEpitaph) {
+  auto [local, remote] = std::move(endpoints());
+  sync_completion_t unbound;
+
+  class EventHandler : public fidl::WireAsyncEventHandler<TestProtocol> {
+   public:
+    explicit EventHandler(sync_completion_t& unbound) : unbound_(unbound) {}
+
+    void on_fidl_error(::fidl::UnbindInfo info) override {
+      EXPECT_EQ(0u, event_count());
+      EXPECT_FALSE(info.is_peer_closed());
+      EXPECT_FALSE(info.is_user_initiated());
+      EXPECT_EQ(fidl::Reason::kDecodeError, info.reason());
+      EXPECT_STATUS(ZX_ERR_INVALID_ARGS, info.status());
+      sync_completion_signal(&unbound_);
+    }
+
+   private:
+    sync_completion_t& unbound_;
+  };
+
+  WireSharedClient<TestProtocol> client(std::move(local), loop().dispatcher(),
+                                        std::make_unique<EventHandler>(unbound));
+
+  fidl_message_header_t hdr = {};
+  fidl::InitTxnHeader(&hdr, /* txid */ 0, /* ordinal */ kFidlOrdinalEpitaph,
+                      fidl::MessageDynamicFlags::kStrictMethod);
+  ASSERT_OK(remote.channel().write(0, &hdr, sizeof(hdr), nullptr, 0));
+  EXPECT_OK(sync_completion_wait(&unbound, ZX_TIME_INFINITE));
+  EXPECT_OK(remote.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), nullptr));
+}
+
 //
 // Client wrapper tests
 //

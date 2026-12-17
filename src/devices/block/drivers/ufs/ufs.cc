@@ -1315,7 +1315,8 @@ zx::result<DeviceManager::UicPowerModeResult> Ufs::InitDeviceInterface(
 
   // Read device and geometry descriptors before UniPro attribute initialization so wManufacturerID
   // is available for per-device UniPro timing quirks.
-  if (zx::result<> result = device_manager_->GetControllerDescriptor(); result.is_error()) {
+  if (zx::result<> result = device_manager_->GetControllerDescriptor(controller_node);
+      result.is_error()) {
     fdf::error("Failed to get controller descriptor: {}", result);
     return result.take_error();
   }

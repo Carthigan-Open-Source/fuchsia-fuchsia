@@ -12,6 +12,7 @@
 #include <lib/async/default.h>
 #include <lib/async/time.h>
 
+#include <string>
 #include <unordered_set>
 
 #include <gmock/gmock.h>
@@ -285,6 +286,100 @@ TEST_F(DisplayManagerMockTest, MultipleDisplayVsyncCallbacks) {
   EXPECT_EQ(callback2_calls, 2u);
 }
 
+TEST_F(DisplayManagerMockTest, HardwareVsyncEdgeCallbackOrderingAndLifecycle) {
+  const display::WireDisplayId kDisplayId = {.value = 1};
+  const uint32_t kDisplayWidth = 1024;
+  const uint32_t kDisplayHeight = 768;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  auto display =
+      std::make_shared<Display>(kDisplayId, kDisplayWidth, kDisplayHeight, kMaxDisplayLayersCount);
+  display_manager()->SetDefaultDisplayForTests(display);
+
+  MockDisplayCoordinator mock_display_coordinator(WireDisplayInfo{});
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  std::vector<std::string> call_order;
+  auto id1 = display->AddVsyncCallback([&](auto, auto, auto) { call_order.push_back("vsync_1"); });
+  auto id2 = display->AddVsyncCallback([&](auto, auto, auto) { call_order.push_back("vsync_2"); });
+
+  zx::time_monotonic observed_edge_timestamp(0);
+  zx::time observed_last_vsync(0);
+  zx::duration observed_interval(0);
+  size_t edge_calls = 0;
+
+  display->SetHardwareVsyncEdgeCallback([&](zx::time_monotonic timestamp) {
+    ++edge_calls;
+    observed_edge_timestamp = timestamp;
+    observed_last_vsync = display->vsync_timing()->last_vsync_time();
+    observed_interval = display->vsync_timing()->vsync_interval();
+    call_order.push_back("hardware_edge");
+  });
+  // Register an additional `AddVsyncCallback()` listener AFTER `SetHardwareVsyncEdgeCallback()` to
+  // verify ordering is independent of registration order.
+  auto id3 = display->AddVsyncCallback([&](auto, auto, auto) { call_order.push_back("vsync_3"); });
+
+  // Send four VSyncs spaced 10ms apart (3 deltas of 10ms shift the 5-sample median interval from
+  // the default 16.67ms to 10ms). On every tick, the hardware edge callback must run AFTER all
+  // `AddVsyncCallback()` listeners and observe the updated `vsync_timing()`.
+  constexpr zx::duration kInterval = zx::msec(10);
+  for (int i = 1; i <= 4; ++i) {
+    SCOPED_TRACE(i);
+    call_order.clear();
+    const zx::time_monotonic ts = zx::time_monotonic(0) + kInterval * i;
+    fidl::OneWayStatus result =
+        mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, ts, {1u}, {0});
+    ASSERT_TRUE(result.ok());
+    RunLoopUntilIdle();
+
+    EXPECT_EQ(edge_calls, static_cast<size_t>(i));
+    EXPECT_EQ(observed_edge_timestamp, ts);
+    EXPECT_EQ(observed_last_vsync, ts);
+    ASSERT_EQ(call_order.size(), 4u);
+    EXPECT_EQ(call_order.back(), "hardware_edge");
+  }
+  EXPECT_EQ(observed_interval, kInterval);
+
+  // Clearing with `nullptr` stops delivery and allows registering a new listener.
+  display->SetHardwareVsyncEdgeCallback(nullptr);
+  {
+    const zx::time_monotonic ts = zx::time_monotonic(0) + kInterval * 5;
+    fidl::OneWayStatus result =
+        mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, ts, {1u}, {0});
+    ASSERT_TRUE(result.ok());
+    RunLoopUntilIdle();
+    EXPECT_EQ(edge_calls, 4u);
+  }
+
+  size_t replacement_calls = 0;
+  display->SetHardwareVsyncEdgeCallback([&](zx::time_monotonic timestamp) {
+    ++replacement_calls;
+    observed_edge_timestamp = timestamp;
+  });
+  {
+    const zx::time_monotonic ts = zx::time_monotonic(0) + kInterval * 6;
+    fidl::OneWayStatus result =
+        mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, ts, {1u}, {0});
+    ASSERT_TRUE(result.ok());
+    RunLoopUntilIdle();
+    EXPECT_EQ(edge_calls, 4u);
+    EXPECT_EQ(replacement_calls, 1u);
+    EXPECT_EQ(observed_edge_timestamp, ts);
+  }
+
+  display->SetHardwareVsyncEdgeCallback(nullptr);
+  display->RemoveVsyncCallback(id1);
+  display->RemoveVsyncCallback(id2);
+  display->RemoveVsyncCallback(id3);
+}
+
 TEST_F(DisplayManagerMockTest, SelectPreferredMode) {
   static const display::WireDisplayId kDisplayId = {.value = 1};
   static const WireDisplayMode kPreferredMode = {
@@ -521,7 +616,7 @@ TEST_F(DisplayManagerMockTest, VrrDisplayTracksDriftViaBoundedMultiplesAndMedian
 
   // Sustained `delta / reference_period` gaps that round up from `16` to `k == 17` (`101ms` at
   // `6ms` reference -> residual `1ms`, normalized `5,941,176 ns` within +/-20%) are rejected by
-  // `kMaxVrrHarmonicMultiple`.
+  // `VrrVsyncEstimator::kMaxHarmonicMultiple`.
   AdvanceVrrVsync(t, zx::msec(101), /*count=*/3);
   EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
 
@@ -658,6 +753,140 @@ TEST_F(DisplayManagerMockTest, FixedRateDisplaySmoothsEmpiricalVsyncIntervals) {
   ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
   EXPECT_TRUE(RunLoopUntilIdle());
   EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kEmpiricalPeriod);
+}
+
+TEST_F(DisplayManagerMockTest, FixedRateDisplayTracksPeriodOutsideVrrNominalBounds) {
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kFixed60HzMode = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  std::vector<WireDisplayMode> modes = {kFixed60HzMode};
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  const Display* default_display = display_manager()->default_display();
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_FALSE(default_display->vrr_config().has_value());
+
+  // 25ms (+50% above 60Hz nominal) is outside VRR's +/-20% nominal band; fixed-rate displays
+  // (e.g. emulators or uncalibrated panels) must still track it via `FixedRateVsyncEstimator`.
+  zx::time_monotonic t(10'000'000);
+  ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  constexpr zx::duration kUncalibratedPeriod = zx::msec(25);
+  for (int i = 0; i < 3; ++i) {
+    t += kUncalibratedPeriod;
+    ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
+    EXPECT_TRUE(RunLoopUntilIdle());
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kUncalibratedPeriod);
+}
+
+TEST_F(DisplayManagerMockTest, FixedRateInitialInBandVsyncDoesNotInjectZeroBasedSample) {
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kFixed60HzMode = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  std::vector<WireDisplayMode> modes = {kFixed60HzMode};
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  const Display* default_display = display_manager()->default_display();
+  ASSERT_NE(default_display, nullptr);
+  constexpr zx::duration kNominal60Hz = zx::nsec(16'666'666);
+  EXPECT_EQ(default_display->vsync_timing()->last_vsync_time(), zx::time(0));
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominal60Hz);
+
+  // An early-boot initial timestamp of 20ms is in-band for `FixedRateVsyncEstimator`. With the
+  // `last_vsync_time() > 0` guard in `Display::OnVsync()`, the first VSync only sets the baseline,
+  // so two subsequent 20ms deltas leave the 5-slot median at nominal (whereas a missing guard
+  // would inject `20ms - 0` as a 3rd sample and flip the median to 20ms).
+  constexpr zx::duration kEmpiricalPeriod = zx::msec(20);
+  zx::time_monotonic t = zx::time_monotonic(0) + kEmpiricalPeriod;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
+    EXPECT_TRUE(RunLoopUntilIdle());
+    t += kEmpiricalPeriod;
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominal60Hz);
+
+  // The 3rd real delta flips the 5-slot median to 20ms.
+  ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kEmpiricalPeriod);
+}
+
+TEST_F(DisplayManagerMockTest, VrrInitialInBandVsyncDoesNotInjectZeroBasedSample) {
+  constexpr zx::duration kNominalTe = zx::msec(4);
+  const Display* default_display =
+      BindVrrDisplay(/*refresh_rate_millihertz=*/120'000, kNominalTe, zx::msec(8));
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_EQ(default_display->vsync_timing()->last_vsync_time(), zx::time(0));
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalTe);
+
+  // An early-boot initial timestamp of 4.4ms is within +/-20% of 4ms nominal. With the
+  // `last_vsync_time() > 0` guard, the first VSync plus two 4.4ms deltas yield only 2 samples and
+  // keep the 5-slot median at nominal.
+  constexpr zx::duration kDriftedTe = zx::usec(4'400);
+  zx::time_monotonic t = zx::time_monotonic(0) + kDriftedTe;
+  SendVrrVsync(t);
+  AdvanceVrrVsync(t, kDriftedTe, /*count=*/2);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalTe);
+
+  // The 3rd real delta flips the 5-slot median to 4.4ms.
+  AdvanceVrrVsync(t, kDriftedTe);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kDriftedTe);
 }
 
 TEST(DisplayManager, ICanHazDisplayMode) {

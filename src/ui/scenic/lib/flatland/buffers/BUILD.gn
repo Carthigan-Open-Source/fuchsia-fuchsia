@@ -36,9 +36,14 @@ source_set("buffers") {
     "buffer_collection.h",
     "util.h",
   ]
+  deps = [
+    "//zircon/system/ulib/image-format",
+    "//zircon/third_party/ulib/safemath",
+  ]
   visibility = [
     ":*",
     "//src/ui/scenic/lib/flatland/*",
+    "//src/ui/scenic/lib/screen_capture:*",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",

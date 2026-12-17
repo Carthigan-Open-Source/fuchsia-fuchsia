@@ -84,7 +84,6 @@ rustc_test("wake_lease_rust_integration_test") {
   edition = "2024"
   deps = [
     ":wake_lease_rust",
-    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",

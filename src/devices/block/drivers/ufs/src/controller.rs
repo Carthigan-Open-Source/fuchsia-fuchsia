@@ -1869,8 +1869,10 @@ mod tests {
     ) -> crate::power::PowerControl<FakeMmio, ()> {
         let bti = fake_bti::FakeBti::create().unwrap();
         let processor = Arc::new(
-            crate::transfer_request_processor::TransferRequestProcessor::new(&bti, controller)
-                .unwrap(),
+            crate::transfer_request_processor::TransferRequestProcessor::new(
+                &bti, controller, false,
+            )
+            .unwrap(),
         );
         crate::testing::test_power(&processor)
     }
@@ -3013,6 +3015,7 @@ mod tests {
             crate::transfer_request_processor::TransferRequestProcessor::new(
                 &bti,
                 Arc::clone(&controller),
+                false,
             )
             .unwrap(),
         );
@@ -3090,6 +3093,7 @@ mod tests {
             crate::transfer_request_processor::TransferRequestProcessor::new(
                 &bti,
                 Arc::clone(&controller),
+                false,
             )
             .unwrap(),
         );

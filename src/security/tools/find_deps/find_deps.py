@@ -150,7 +150,7 @@ def parse_cargo_lock(lock_path: Path) -> Dict[str, str]:
         print(f"Warning: Cargo.lock not found at {lock_path}", file=sys.stderr)
         return packages
 
-    with open(lock_path, "r") as f:
+    with open(lock_path) as f:
         in_package = False
         current_name = None
         current_version = None
@@ -213,7 +213,7 @@ def parse_go_mod(mod_path: Path) -> Dict[str, str]:
         print(f"Warning: go.mod not found at {mod_path}", file=sys.stderr)
         return modules
 
-    with open(mod_path, "r") as f:
+    with open(mod_path) as f:
         in_require = False
         for line in f:
             line = line.strip()
@@ -268,7 +268,7 @@ def parse_requirements_txt(req_path: Path) -> Dict[str, str]:
             file=sys.stderr,
         )
 
-    with open(req_path, "r") as f:
+    with open(req_path) as f:
         lines = f.readlines()
 
     # Pre-process lines to handle line continuations

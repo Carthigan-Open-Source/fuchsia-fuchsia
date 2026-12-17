@@ -163,7 +163,7 @@ def build_command_list(
 
 
 def build_depfile(depfile, tools_manifest):
-    with open(tools_manifest, "r") as manifest:
+    with open(tools_manifest) as manifest:
         data = json.load(manifest)
     with open(depfile, "w") as f:
         for tool in data:

@@ -18,9 +18,8 @@ from importlib.resources import as_file, files
 from types import MappingProxyType
 from typing import Any, NamedTuple, Self, TextIO
 
-from tp_shell import PerfettoTraceProcessor
 from trace_processing import data  # type: ignore[attr-defined]
-from trace_processing import trace_model, trace_time
+from trace_processing import trace_importing_fxt, trace_model, trace_time
 
 _LOGGER: logging.Logger = logging.getLogger("Performance")
 _JSONLINES_SUFFIX = ".systemTraceEvents.jsonlines"
@@ -275,26 +274,7 @@ def time_convert_trace_file_to_json(
     )
 
 
-# TODO(https://fxbug.dev/587470364): Remove once the remaining callers stop
-# needing uncompressed traces, e.g. by moving off trace2json.
-def decompress_trace_file(
-    trace_path: str | os.PathLike[str],
-    output_path: str | os.PathLike[str],
-) -> None:
-    """Decompresses a zstd-compressed trace file, e.g. a `.fxt.zst`.
-
-    Args:
-      trace_path: Path of the compressed trace file.
-      output_path: Path to write the decompressed trace to.
-
-    Raises:
-      subprocess.CalledProcessError: The zstd process returned an error.
-    """
-    with as_file(files(data).joinpath("zstd")) as zstd:
-        zstd.chmod(zstd.stat().st_mode | stat.S_IEXEC)
-        subprocess.check_call(
-            (zstd, "-d", "-q", "-f", trace_path, "-o", output_path)
-        )
+decompress_trace_file = trace_importing_fxt.decompress_trace_file
 
 
 def convert_trace_file_to_json_rusage(
@@ -385,55 +365,10 @@ def convert_trace_file_to_json_rusage(
     return (output_path, jsonlines_path, conversion_output)
 
 
-def create_model_from_trace_file_path(
-    trace_path: str | os.PathLike[Any],
-    patterns: Set[str] | None = None,
-    categories: Set[str] | None = None,
-) -> trace_model.Model:
-    """Creates a trace Model from the specified trace file.
-
-    Args:
-      trace_path: The path to the trace file to import.
-      patterns: Regexps to match against event names. Only events that match one or more of these
-                patterns will be included in the imported model.
-                Pass None to include all events.
-                Pass the empty set to discard all events.
-      categories: The names of categories to include. An event will be included if it either
-                  matches one of the elements of `patterns`, OR it is in one of the categories
-                  listed here.
-                  Pass None or the empty set to defer entirely to `patterns`.
-
-    Returns:
-        A Model object.
-    """
-    # Import lazily to avoid circular dependency between trace_importing and trace_importing_fxt.
-    from trace_processing import trace_importing_fxt
-
-    return trace_importing_fxt.create_model_from_fxt_path_directly(
-        str(trace_path), patterns, categories
-    )
-
-
-def create_model_using_tp_shell(
-    session: PerfettoTraceProcessor,
-    patterns: Set[str] | None = None,
-    categories: Set[str] | None = None,
-) -> trace_model.Model:
-    """Creates a trace model directly from an active PerfettoTraceProcessor session.
-
-    Args:
-        session: Active PerfettoTraceProcessor instance.
-        patterns: Optional regex patterns to filter events.
-        categories: Optional categories to filter events.
-
-    Returns:
-        A Model object.
-    """
-    from trace_processing import trace_importing_fxt
-
-    return trace_importing_fxt.create_model_from_tp_session(
-        session, patterns, categories
-    )
+create_model_from_trace_file_path = (
+    trace_importing_fxt.create_model_from_trace_file_path
+)
+create_model_using_tp_shell = trace_importing_fxt.create_model_using_tp_shell
 
 
 def create_model_from_file_path(
@@ -448,7 +383,7 @@ def create_model_from_file_path(
         A Model object.
     """
 
-    with open(path, "r") as file:
+    with open(path) as file:
         return create_model_from_file(file)
 
 
@@ -513,12 +448,12 @@ def create_model_from_file_paths(
     tid_to_name: dict[int, str] = {}
     tid_to_pid: dict[int, int] = {}
 
-    with open(trace_events_path, "r") as file:
+    with open(trace_events_path) as file:
         result_events = _consume_json_for_trace_events(
             json.load(file), pid_to_name, tid_to_name
         )
 
-    with open(systrace_events_path, "r") as jsonlines_file:
+    with open(systrace_events_path) as jsonlines_file:
         scheduling_records: dict[int, list[trace_model.SchedulingRecord]] = {}
         for line in jsonlines_file:
             system_trace_event = json.loads(line)
@@ -530,7 +465,7 @@ def create_model_from_file_paths(
                 scheduling_records,
             )
 
-    return construct_model(
+    return trace_importing_fxt._construct_model(
         pid_to_name, tid_to_name, tid_to_pid, result_events, scheduling_records
     )
 
@@ -979,7 +914,7 @@ def consume_json_to_create_model(
                 scheduling_records,
             )
 
-    return construct_model(
+    return trace_importing_fxt._construct_model(
         pid_to_name, tid_to_name, tid_to_pid, result_events, scheduling_records
     )
 
@@ -1018,61 +953,6 @@ def _ingest_system_record(
         _LOGGER.warning(
             f"Unknown phase {system_event_type} from {system_trace_event}"
         )
-
-
-def construct_model(
-    pid_to_name: dict[int, str],
-    tid_to_name: dict[int, str],
-    tid_to_pid: dict[int, int],
-    result_events: list[trace_model.Event],
-    scheduling_records: dict[int, list[trace_model.SchedulingRecord]],
-) -> trace_model.Model:
-    # Construct the map of Processes, including ones without trace events.
-
-    # Maps from PIDs to Process objects.
-    processes: dict[int, trace_model.Process] = {}
-    # Maps from Process objects to dicts that map from TIDs to Thread objects.
-    process_threads_map: dict[
-        trace_model.Process, dict[int, trace_model.Thread]
-    ] = {}
-
-    def get_process(pid: int) -> trace_model.Process:
-        if pid in processes:
-            return processes[pid]
-        process = trace_model.Process(pid=pid)
-        processes[pid] = process
-        return process
-
-    def get_thread(
-        process: trace_model.Process, tid: int
-    ) -> trace_model.Thread:
-        threads_map = process_threads_map.setdefault(process, {})
-        if tid in threads_map:
-            return threads_map[tid]
-        thread = trace_model.Thread(
-            tid=tid, name=tid_to_name.get(tid, "tid: %d" % tid)
-        )
-        threads_map[tid] = thread
-        process.threads.append(thread)
-        return thread
-
-    for event in result_events:
-        thread = get_thread(get_process(event.pid), event.tid)
-        thread.events.append(event)
-
-    for tid, pid in tid_to_pid.items():
-        # If we don't already have the thread from the result_events loop, add it now.
-        get_thread(get_process(pid), tid)
-
-    # Construct the final Model.
-    processes_sorted_by_pid = []
-    for pid, process in sorted(processes.items()):
-        process.threads.sort(key=lambda thread: thread.tid)
-        if process.pid in pid_to_name:
-            process.name = pid_to_name[process.pid]
-        processes_sorted_by_pid.append(process)
-
-    return trace_model.Model(processes_sorted_by_pid, scheduling_records)
 
 
 def _ingest_process_record(system_trace_event: dict[str, Any]) -> PidMapping:

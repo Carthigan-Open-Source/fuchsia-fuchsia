@@ -392,7 +392,7 @@ impl vfs::node::Node for FxFsVerityFile {
         let (dir, replace) = validate_link_into_args(destination_dir, options)?;
         let object_id = self.object_id();
         let wrapping_key_id =
-            fscrypt_policy(&self.handle).await?.map(|policy| policy.key_identifier);
+            fscrypt_policy(&self.handle).await?.and_then(|policy| policy.key_identifier);
         link_file_into(dir, name, replace, object_id, wrapping_key_id, move || {
             let state = self.open_count.load(Ordering::Relaxed);
             let is_unnamed_temporary = state & IS_UNNAMED_TEMPORARY == IS_UNNAMED_TEMPORARY;
@@ -801,8 +801,9 @@ mod tests {
             verity_file
                 .update_attributes(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: [1u8; 16],
-                        flags: fio::FscryptPolicyFlags::empty(),
+                        key_identifier: Some([1u8; 16]),
+                        flags: Some(fio::FscryptPolicyFlags::empty()),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 })

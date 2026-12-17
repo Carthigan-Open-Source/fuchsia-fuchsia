@@ -22,5 +22,5 @@ class HelloFuchsia(affordance.Affordance):
             greeting's message str
 
         Raises:
-            HelloFuchsiaAffordanceError: Failed to construct greeting's message.
+            HelloFuchsiaError: Failed to construct greeting's message.
         """

@@ -44,7 +44,7 @@ group_with_no_dir_target_deps("workbench_x64_stable_tests") {
   testonly = true
   public_deps = [
     "//scripts/lib/ffx_cmd:ffx_cmd_inspect_e2e_test($host_toolchain)",
-    "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test($host_toolchain)",
+    "//src/developer:ffx_log_e2e_tests",
     "//src/developer/fuchsia-controller/end_to_end_tests/mobly:fuchsia_controller_tests($host_toolchain)",
     "//src/memory/attribution/monitor/tests/e2e:memory_monitor2_e2e_test($host_toolchain)",
     "//src/performance/cpu_profiler:e2e_tests",
@@ -62,6 +62,7 @@ group_with_no_dir_target_deps("workbench_x64_unstable_tests") {
     "//src/memory/attribution/monitor/tests/e2e:memory_monitor2_traces_e2e_test($host_toolchain)",
     "//src/power/bench:tests",
     "//src/storage/blackout/host:blackout_emulator_unstable",
+    "//src/tests/end_to_end/reboot_reason:reboot_reason_test($host_toolchain)",
   ]
 }
 
@@ -97,6 +98,7 @@ group_with_no_dir_target_deps("workbench_vim3_unstable_tests") {
     "//src/memory/tools:components_sql_test($host_toolchain)",
     "//src/power/bench:tests",
     "//src/storage/blackout/host:blackout_workbench_vim3_unstable",
+    "//src/tests/end_to_end/reboot_reason:reboot_reason_test($host_toolchain)",
 
     # Do not run this test in CQ (stable_tests) until b/412361464 is fixed
     "//src/tests/end_to_end/rtc:rtc_conformance_test($host_toolchain)",

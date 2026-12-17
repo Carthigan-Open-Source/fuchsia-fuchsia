@@ -6,5 +6,5 @@
 from honeydew import errors
 
 
-class HelloFuchsiaAffordanceError(errors.AffordanceError):
+class HelloFuchsiaError(errors.AffordanceError):
     """Raised by HelloFuchsia affordance."""

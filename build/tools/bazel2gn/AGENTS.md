@@ -221,7 +221,8 @@ When adding support for a Bazel rule or attribute, check all five touchpoints:
     and `output_prefix_override` so the GN file name matches Bazel's
     `shared_lib_name` (default `lib<name>.so`). Like `fx_cc_library`, `deps`
     maps to `public_deps` and `implementation_deps` maps to `deps`, while
-    `user_link_flags` maps to `ldflags`.
+    `user_link_flags` maps to `ldflags` and `version_script` maps to `inputs`
+    and `ldflags`.
 -   **Same-package visibility (`":*"`)**: Bazel grants implicit same-package
     visibility, whereas GN does not. `ensureSamePackageVisibility` injects
     `":*"` into restricted GN visibility lists unless `"*"`, `"//*"`, `":*"`, or

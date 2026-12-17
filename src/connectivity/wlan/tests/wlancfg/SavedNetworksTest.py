@@ -8,8 +8,8 @@ import logging
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from legacy_access_point.access_point import setup_ap
 from legacy_access_point.ap_lib import hostapd_constants
@@ -156,7 +156,7 @@ class SavedNetworksTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 password,
             )
             asserts.fail("Unexpectedly succeeded to save network")
-        except HoneydewWlanError:
+        except WlanError:
             networks = await self.dut.wlan_policy.get_saved_networks()
             if test_network in networks:
                 asserts.fail("Got an unexpected saved network")
@@ -408,7 +408,7 @@ class SavedNetworksTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         )
         try:
             await self.dut.wlan_policy.wait_for_no_connections()
-        except HoneydewWlanError as e:
+        except WlanError as e:
             raise signals.TestFailure("Failed to remove network") from e
 
     async def test_auto_connect_open(self) -> None:
@@ -435,7 +435,7 @@ class SavedNetworksTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             await self.dut.wlan_policy.wait_for_network_state(
                 ssid, f_wlan_policy.ConnectionState.CONNECTED
             )
-        except HoneydewWlanError as e:
+        except WlanError as e:
             raise signals.TestFailure(
                 "network is not in connected state"
             ) from e
@@ -467,7 +467,7 @@ class SavedNetworksTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             await self.dut.wlan_policy.wait_for_network_state(
                 ssid, f_wlan_policy.ConnectionState.CONNECTED
             )
-        except HoneydewWlanError as e:
+        except WlanError as e:
             raise signals.TestFailure(
                 "network is not in connected state"
             ) from e

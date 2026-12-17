@@ -115,6 +115,9 @@ zx_status_t HLCPPIncomingMessage::Read(zx_handle_t channel, uint32_t flags) {
 
   // Ensure we received enough bytes for the FIDL header.
   if (actual_bytes < sizeof(fidl_message_header_t)) {
+    FidlHandleInfoCloseMany(handles().data(), actual_handles);
+    resize_bytes(0);
+    ClearHandlesUnsafe();
     return ZX_ERR_INVALID_ARGS;
   }
 
@@ -219,11 +222,21 @@ zx_status_t HLCPPOutgoingMessage::Call(zx_handle_t channel, uint32_t flags, zx_t
   zx_status_t status =
       zx_channel_call_etc(channel, flags, deadline, &args, &actual_bytes, &actual_handles);
   ClearHandlesUnsafe();
-  if (status == ZX_OK) {
-    response->resize_bytes(actual_bytes);
-    response->handles().set_actual(actual_handles);
+  if (status != ZX_OK) {
+    return status;
   }
-  return status;
+
+  // Ensure we received enough bytes for the FIDL header.
+  if (actual_bytes < sizeof(fidl_message_header_t)) {
+    FidlHandleInfoCloseMany(response->handles().data(), actual_handles);
+    response->resize_bytes(0);
+    response->ClearHandlesUnsafe();
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  response->resize_bytes(actual_bytes);
+  response->handles().set_actual(actual_handles);
+  return ZX_OK;
 }
 #endif
 

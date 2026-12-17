@@ -247,6 +247,7 @@ class RunnerServer : public fidl::clientsuite::Runner {
       case fidl::clientsuite::Test::RECEIVE_EPITAPH_CLOSES_IMMEDIATELY_IGNORING_TRAILING_MESSAGES:
       case fidl::clientsuite::Test::RECEIVE_EPITAPH_NON_ZERO_TXID:
       case fidl::clientsuite::Test::RECEIVE_EPITAPH_TOO_SHORT:
+      case fidl::clientsuite::Test::RECEIVE_EPITAPH_HEADER_ONLY:
       case fidl::clientsuite::Test::RECEIVE_EPITAPH_EXTRA_BYTES:
       case fidl::clientsuite::Test::RECEIVE_EPITAPH_WITH_HANDLE:
       case fidl::clientsuite::Test::RECEIVE_EPITAPH_NON_ZERO_PADDING:

@@ -162,7 +162,7 @@ def _invoke_identify_license_single_file(
     snippets = []
     if result.returncode == 0 and os.path.exists(output_json_path):
         try:
-            with open(output_json_path, "r") as f:
+            with open(output_json_path) as f:
                 json_output = json.load(f)
         except Exception:
             json_output = []
@@ -184,7 +184,7 @@ def _invoke_identify_license_single_file(
     if not snippets:
         num_lines = 1
         if os.path.exists(file_path):
-            with open(file_path, "r") as f:
+            with open(file_path) as f:
                 num_lines = len(f.readlines())
         snippets.append(
             IdentifiedSnippet(
@@ -335,7 +335,7 @@ def _verification_error_message(
         message.append(s)
 
     if preamble_file_path:
-        with open(preamble_file_path, "r") as preamble_file:
+        with open(preamble_file_path) as preamble_file:
             preamble_text = preamble_file.read()
             p("=====================")
             p(preamble_text)

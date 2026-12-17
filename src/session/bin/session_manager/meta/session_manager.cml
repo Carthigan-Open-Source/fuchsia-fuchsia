@@ -544,7 +544,6 @@
                 "dev-backlight",
                 "dev-battery",
                 "dev-gpu",
-                "dev-light",
                 "dev-power-sensor",
                 "dev-temperature",
                 "dev-thermal",

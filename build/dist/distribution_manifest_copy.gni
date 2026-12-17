@@ -74,10 +74,16 @@ template("distribution_manifest_copy") {
     ]
 
     assert(defined(invoker.expected_outputs),
-           "distribution_manifest_copy() rqeuires expected_outputs")
-    if (invoker.expected_outputs == true) {
+           "distribution_manifest_copy() requires expected_outputs")
+    if (type(invoker.expected_outputs) == "boolean") {
+      assert(
+          invoker.expected_outputs,
+          "distribution_manifest_copy() expected_outputs must be true or a list of paths")
       args += [ "--expect-any-output" ]
     } else {
+      assert(
+          type(invoker.expected_outputs) == "list",
+          "distribution_manifest_copy() expected_outputs must be true or a list of paths")
       foreach(file, invoker.expected_outputs) {
         args += [ "--expect-output=" +
                   rebase_path(file, root_build_dir, outputs[0]) ]

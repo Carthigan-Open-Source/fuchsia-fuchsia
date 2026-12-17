@@ -12,12 +12,7 @@ vx_rust_library(
     srcs = ["src/lib.rs"],
     crate_name = "vx_component",
     proc_macro_deps = ["//sdk/vx/curry"],
-    visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/developer/build_info/vx:__subpackages__",
-        "//src/vx:__subpackages__",
-    ],
+    visibility = ["//sdk/vx:clients"],
     deps = [
         "//sdk/vx/vx_async",
         "//sdk/vx/vx_component_client",

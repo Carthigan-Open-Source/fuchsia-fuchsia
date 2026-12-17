@@ -8,6 +8,7 @@ use objects::ObexObjectError as Error;
 use std::fmt;
 use std::str::FromStr;
 
+pub mod bmessage;
 pub mod event_report;
 pub mod messages_listing;
 

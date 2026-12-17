@@ -205,9 +205,7 @@ def resolve_generated_kernel_path(file_path):
         for cand in candidates:
             if os.path.isfile(cand):
                 try:
-                    with open(
-                        cand, "r", encoding="utf-8", errors="ignore"
-                    ) as f:
+                    with open(cand, encoding="utf-8", errors="ignore") as f:
                         content = f.read()
                     includes = re.findall(
                         r'include(?:_str|_bytes)?!\("([^"]+)"\);', content

@@ -199,8 +199,8 @@ build --per_file_copt=external/abseil-cpp.*/.*@-Wno-sign-compare,-Wno-missing-fi
 build --host_per_file_copt=external/abseil-cpp.*/.*@-Wno-sign-compare,-Wno-missing-field-initializers,-Wno-conversion,-Wno-unknown-warning-option,-Wno-implicit-int-float-conversion,-Wno-array-parameter,-Wno-deprecated-builtins
 
 # Suppress warnings when compiling zlib, matching config("zlib_warnings") in //third_party/zlib/BUILD.gn.
-build --per_file_copt=(external/zlib.*|third_party/zlib)/.*@-Wno-implicit-function-declaration,-Wno-conversion,-Wno-implicit-fallthrough,-Wno-strict-prototypes,-Wno-call-graph-section-no-prototype
-build --host_per_file_copt=(external/zlib.*|third_party/zlib)/.*@-Wno-implicit-function-declaration,-Wno-conversion,-Wno-implicit-fallthrough,-Wno-strict-prototypes,-Wno-call-graph-section-no-prototype
+build --per_file_copt=external/zlib.*/.*@-Wno-implicit-function-declaration,-Wno-conversion,-Wno-implicit-fallthrough,-Wno-strict-prototypes,-Wno-call-graph-section-no-prototype
+build --host_per_file_copt=external/zlib.*/.*@-Wno-implicit-function-declaration,-Wno-conversion,-Wno-implicit-fallthrough,-Wno-strict-prototypes,-Wno-call-graph-section-no-prototype
 
 # Suppress warnings when compiling openthread, matching //third_party/openthread/BUILD.gn.
 build --per_file_copt=third_party/openthread/.*@-Wno-conversion,-Wno-implicit-fallthrough

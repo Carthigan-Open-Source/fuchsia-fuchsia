@@ -267,6 +267,7 @@ class SchedulerMetricsProcessor(trace_metrics.MetricsProcessor):
                     unit=metrics.Unit.percent,
                     values=[cpu_state.feasible_percent],
                     doc=f"Percentage of time EDF schedule demand is feasible (Demand:Constant <= Rate) on CPU {cpu_idx}",
+                    direction=metrics.Direction.biggerIsBetter,
                 )
             )
             agg_feasible_ns += cpu_state.feasible_ns
@@ -286,6 +287,7 @@ class SchedulerMetricsProcessor(trace_metrics.MetricsProcessor):
                 unit=metrics.Unit.percent,
                 values=[100.0 * agg_feasible_ns / agg_total_ns],
                 doc="Aggregate percentage of measured CPU-time where EDF schedule demand is feasible (Demand:Constant <= Rate)",
+                direction=metrics.Direction.biggerIsBetter,
             ),
             *per_cpu_results,
         ]

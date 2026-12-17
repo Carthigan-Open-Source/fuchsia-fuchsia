@@ -54,7 +54,13 @@ fuchsia_structured_config_rust_lib(
 
 rustc_library(
     name = "lib",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/cache.rs",
+        "src/lib.rs",
+        "src/provider.rs",
+        "src/snapshot.rs",
+        "src/snapshot_writer.rs",
+    ],
     crate_name = "persistence",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
@@ -73,7 +79,6 @@ rustc_library(
         "//sdk/rust/zx",
         "//src/lib/diagnostics/inspect/runtime/rust",
         "//src/lib/diagnostics/inspect/rust",
-        "//src/lib/diagnostics/reader",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
@@ -98,7 +103,10 @@ rustc_test(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//third_party/rust_crates/vendor:tempfile"],
+    deps = [
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
 )
 
 fx_packaged_binary(

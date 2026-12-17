@@ -153,9 +153,8 @@ ffx_tool = macro(
     An unversioned binary is created to avoid build cache invalidations. This makes incremental
     builds much faster for users who don't need version information in ffx binaries.
 
-    A versioned binary is created for official builds, SDK distributions, and runtime compatibility
-    checks. The version metadata is required by ffx and the daemon to verify compatibility between
-    the subtools and the target device.
+    A versioned binary is created for official builds, SDK distributions, and runtime version
+    reporting (such as `ffx version`, `ffx doctor`, logging, and analytics).
     """,
     implementation = _ffx_tool_impl,
     inherit_attrs = rustc_binary_host_tool,

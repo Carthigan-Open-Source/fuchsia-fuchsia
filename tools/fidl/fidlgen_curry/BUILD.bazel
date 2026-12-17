@@ -9,19 +9,13 @@ load("//build/vx:lean_binary.bzl", "lean_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-exports_files(
-    ["fidl_curry_library.bzl"],
-    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
-)
-
 lean_binary(
     name = "fidlgen_curry",
     src = "Main.lean",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
-        "//examples:__subpackages__",
-        "//sdk:__subpackages__",
-        "//src:__subpackages__",
+        "//build/vx:__subpackages__",
+        "//sdk/vx:clients",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
     deps = [

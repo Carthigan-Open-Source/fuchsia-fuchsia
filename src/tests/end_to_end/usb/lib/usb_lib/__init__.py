@@ -4,6 +4,7 @@
 
 """Fuchsia USB End-to-End Test Common Library."""
 
+from . import cdc_ssh
 from .battery_metrics import (
     AndroidBatteryStatus,
     BatteryStatusSnapshot,
@@ -52,6 +53,8 @@ from .usb_cli_diag import (
     USB_CLI_END_TOKENS,
     find_diag_problems,
     find_dut_diag_problems,
+    find_dut_empty_diag_problems,
+    find_empty_diag_problems,
     find_stuck_endpoints,
     get_endpoint_bytes,
     get_endpoint_types,
@@ -112,6 +115,7 @@ __all__ = [
     "assert_no_dwc3_unhandled_irq_storm",
     "assert_no_irq_storm",
     "build_config_matrix",
+    "cdc_ssh",
     "check_adb_traffic",
     "check_cdc_traffic",
     "collect_battery_status_with_retry",
@@ -119,6 +123,8 @@ __all__ = [
     "expected_battery_transitions",
     "find_diag_problems",
     "find_dut_diag_problems",
+    "find_dut_empty_diag_problems",
+    "find_empty_diag_problems",
     "find_host_device",
     "find_stuck_endpoints",
     "find_usb_device_node",

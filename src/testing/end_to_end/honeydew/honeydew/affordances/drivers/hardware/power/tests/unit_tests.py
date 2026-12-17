@@ -9,9 +9,9 @@ from unittest import mock
 import fidl_fuchsia_hardware_power_source as f_power_source
 from fidl import GlobalHandleWaker
 from honeydew import affordances_capable, errors
-from honeydew.affordances.drivers.hardware.power import power
-from honeydew.affordances.drivers.hardware.power.utils import (
-    errors as power_errors,
+from honeydew.affordances.drivers.hardware.power import errors as power_errors
+from honeydew.affordances.drivers.hardware.power import (
+    power,
 )
 from honeydew.affordances.drivers.hardware.power.utils import (
     types as power_types,

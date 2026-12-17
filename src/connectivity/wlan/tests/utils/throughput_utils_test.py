@@ -198,13 +198,13 @@ class ThroughputUtilsTest(unittest.TestCase):
                 reporter.finalize_reports()
 
             # Verify JSON report
-            with open(reporter.json_file_path, "r", encoding="utf-8") as f:
+            with open(reporter.json_file_path, encoding="utf-8") as f:
                 json_data = json.load(f)
             self.assertEqual(len(json_data["test_cases"]), 1)
             self.assertEqual(json_data["test_cases"][0]["ap"], "ap0")
 
             # Verify HTML report contains 'ap' column and throughput/phy columns
-            with open(reporter.html_file_path, "r", encoding="utf-8") as f:
+            with open(reporter.html_file_path, encoding="utf-8") as f:
                 html_content = f.read()
             self.assertIn("<th>ap</th>", html_content)
             self.assertIn("ap0", html_content)
@@ -214,9 +214,7 @@ class ThroughputUtilsTest(unittest.TestCase):
             self.assertIn("<th>phy_possible_mbps</th>", html_content)
 
             # Verify fuchsiaperf report has un-prefixed labels
-            with open(
-                reporter.fuchsiaperf_file_path, "r", encoding="utf-8"
-            ) as f:
+            with open(reporter.fuchsiaperf_file_path, encoding="utf-8") as f:
                 perf_data = json.load(f)
 
             labels = [entry["label"] for entry in perf_data]
@@ -249,23 +247,21 @@ class ThroughputUtilsTest(unittest.TestCase):
                 reporter.finalize_reports()
 
             # Verify JSON report contains 'ap' field for both APs
-            with open(reporter.json_file_path, "r", encoding="utf-8") as f:
+            with open(reporter.json_file_path, encoding="utf-8") as f:
                 json_data = json.load(f)
             self.assertEqual(len(json_data["test_cases"]), 2)
             self.assertEqual(json_data["test_cases"][0]["ap"], "ap0")
             self.assertEqual(json_data["test_cases"][1]["ap"], "ap1")
 
             # Verify HTML report contains 'ap' column and rows for both APs
-            with open(reporter.html_file_path, "r", encoding="utf-8") as f:
+            with open(reporter.html_file_path, encoding="utf-8") as f:
                 html_content = f.read()
             self.assertIn("<th>ap</th>", html_content)
             self.assertIn("ap0", html_content)
             self.assertIn("ap1", html_content)
 
             # Verify fuchsiaperf report ONLY contains measurements for ap0!
-            with open(
-                reporter.fuchsiaperf_file_path, "r", encoding="utf-8"
-            ) as f:
+            with open(reporter.fuchsiaperf_file_path, encoding="utf-8") as f:
                 perf_data = json.load(f)
 
             # Only ap0's 4 metrics should be published
@@ -580,7 +576,7 @@ class ThroughputUtilsTest(unittest.TestCase):
             with mock.patch.object(perf_publish, "publish_fuchsiaperf"):
                 reporter.finalize_reports()
 
-            with open(reporter.html_file_path, "r", encoding="utf-8") as f:
+            with open(reporter.html_file_path, encoding="utf-8") as f:
                 html_content = f.read()
 
             expected_header_sequence = (

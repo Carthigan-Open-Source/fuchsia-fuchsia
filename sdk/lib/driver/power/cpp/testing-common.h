@@ -24,21 +24,11 @@ namespace power_lib_test {
 class SystemActivityGovernor
     : public fidl::testing::TestBase<fuchsia_power_system::ActivityGovernor> {
  public:
-  SystemActivityGovernor(zx::event wake_handling_assertive, async_dispatcher_t* dispatcher)
-      : suspend_blocker_(std::nullopt),
-        wake_handling_assertive_(std::move(wake_handling_assertive)),
-        dispatcher_(dispatcher) {}
+  explicit SystemActivityGovernor(async_dispatcher_t* dispatcher)
+      : suspend_blocker_(std::nullopt), dispatcher_(dispatcher) {}
 
   void GetPowerElements(GetPowerElementsCompleter::Sync& completer) override {
-    fuchsia_power_system::PowerElements elements;
-    zx::event aa_element;
-    wake_handling_assertive_.duplicate(ZX_RIGHT_SAME_RIGHTS, &aa_element);
-
-    fuchsia_power_system::ApplicationActivity application_activity = {
-        {.assertive_dependency_token = std::move(aa_element)}};
-
-    elements = {{.application_activity = std::move(application_activity)}};
-    completer.Reply({{std::move(elements)}});
+    completer.Reply({{fuchsia_power_system::PowerElements{}}});
   }
 
   void RegisterSuspendBlocker(RegisterSuspendBlockerRequest& request,
@@ -117,7 +107,6 @@ class SystemActivityGovernor
   std::optional<fidl::Client<fuchsia_power_system::SuspendBlocker>> suspend_blocker_;
   std::optional<zx::eventpair> server_lease_token_;
   std::optional<fuchsia_power_system::AcquireWakeLeaseError> acquire_wake_lease_error_;
-  zx::event wake_handling_assertive_;
   async_dispatcher_t* dispatcher_;
 };
 }  // namespace power_lib_test

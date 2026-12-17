@@ -14,7 +14,12 @@ import time
 from importlib import resources
 
 from honeydew import errors
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
+from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    usb_power_hub,
+)
 from honeydew.utils import common, host_shell
 from testusb import ioctl
 
@@ -70,7 +75,7 @@ class _LinuxVirtualUsbPowerHubBase(
     ) -> None:
         super().__init__()
         if platform.system() != "Linux":
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"{type(self).__name__} is only supported on Linux hosts."
             )
 
@@ -93,7 +98,7 @@ class _LinuxVirtualUsbPowerHubBase(
         # KeyError (a LookupError) is raised instead of OSError when the
         # resource is missing from a zip/wheel package.
         except (ImportError, OSError, LookupError) as err:
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"usb_lib data resource {_PID_LIST_FILE} not found; it is "
                 "only bundled when usb_lib is built with GN "
                 "(fx build / fx test)."
@@ -108,7 +113,7 @@ class _LinuxVirtualUsbPowerHubBase(
             try:
                 path = self._host_write_path()
             except (OSError, ValueError) as err:
-                raise usb_power_hub.UsbPowerHubError(
+                raise usb_power_hub_errors.UsbPowerHubError(
                     f"Failed to resolve the host file of USB device "
                     f"{self._usb_bus_id}: {err}"
                 ) from err
@@ -121,7 +126,7 @@ class _LinuxVirtualUsbPowerHubBase(
                     "first."
                 )
                 _LOGGER.error(msg)
-                raise usb_power_hub.UsbPowerHubError(msg)
+                raise usb_power_hub_errors.UsbPowerHubError(msg)
 
     @abc.abstractmethod
     def _host_write_path(self) -> str:
@@ -136,7 +141,7 @@ class _LinuxVirtualUsbPowerHubBase(
         `bus_id_lookup_timeout_sec` in case the DUT is still re-enumerating.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: If every lookup attempt fails.
+            usb_power_hub_errors.UsbPowerHubError: If every lookup attempt fails.
         """
         end_time = time.monotonic() + self._bus_id_lookup_timeout_sec
         for attempt in range(1, self._bus_id_lookup_attempts + 1):
@@ -148,7 +153,7 @@ class _LinuxVirtualUsbPowerHubBase(
                     attempt == self._bus_id_lookup_attempts
                     or time.monotonic() >= end_time
                 ):
-                    raise usb_power_hub.UsbPowerHubError(
+                    raise usb_power_hub_errors.UsbPowerHubError(
                         f"USB bus ID lookup failed after {attempt} attempt(s): "
                         f"{err}"
                     ) from err
@@ -178,8 +183,8 @@ class _LinuxVirtualUsbPowerHubBase(
                 continue
 
             try:
-                with open(vendor_file, "r", encoding="utf-8") as f_v, open(
-                    product_file, "r", encoding="utf-8"
+                with open(vendor_file, encoding="utf-8") as f_v, open(
+                    product_file, encoding="utf-8"
                 ) as f_p:
                     v_id = f_v.read().strip().lower()
                     p_id = f_p.read().strip().lower()
@@ -190,7 +195,7 @@ class _LinuxVirtualUsbPowerHubBase(
                 if serial:
                     if not os.path.exists(serial_file):
                         continue
-                    with open(serial_file, "r", encoding="utf-8") as f_s:
+                    with open(serial_file, encoding="utf-8") as f_s:
                         dev_serial = f_s.read().strip()
                     if dev_serial != serial:
                         continue
@@ -261,7 +266,7 @@ class LinuxVirtualUsbAuthorizePowerHub(_LinuxVirtualUsbPowerHubBase):
         try:
             host_shell.run(cmd=cmd)
         except errors.HostCmdError as err:
-            raise usb_power_hub.UsbPowerHubError(err) from err
+            raise usb_power_hub_errors.UsbPowerHubError(err) from err
 
 
 class LinuxVirtualUsbResetPowerHub(
@@ -292,7 +297,7 @@ class LinuxVirtualUsbResetPowerHub(
         reset, as the device number changes whenever the device re-enumerates.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: In case of failure.
+            usb_power_hub_errors.UsbPowerHubError: In case of failure.
         """
         self._refresh_usb_bus_id()
         try:
@@ -302,7 +307,7 @@ class LinuxVirtualUsbResetPowerHub(
             )
             reenumerated = ioctl.reset_usb_device(node)
         except (OSError, ValueError) as err:
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"Failed to reset USB device {self._usb_bus_id}: {err}"
             ) from err
         _LOGGER.info(
@@ -315,9 +320,9 @@ class LinuxVirtualUsbResetPowerHub(
         """Not supported, as a USB reset has no "off" phase.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: Always.
+            usb_power_hub_errors.UsbPowerHubError: Always.
         """
-        raise usb_power_hub.UsbPowerHubError(
+        raise usb_power_hub_errors.UsbPowerHubError(
             f"{type(self).__name__} cannot power off the USB link; use reset()."
         )
 
@@ -337,8 +342,8 @@ class LinuxVirtualUsbResetPowerHub(
             ValueError: If `busnum` or `devnum` is not an integer.
         """
         dev_dir = f"{_SYSFS_USB_DEVICES_DIR}/{self._usb_bus_id}"
-        with open(f"{dev_dir}/busnum", "r", encoding="utf-8") as f:
+        with open(f"{dev_dir}/busnum", encoding="utf-8") as f:
             busnum = int(f.read().strip())
-        with open(f"{dev_dir}/devnum", "r", encoding="utf-8") as f:
+        with open(f"{dev_dir}/devnum", encoding="utf-8") as f:
             devnum = int(f.read().strip())
         return f"/dev/bus/usb/{busnum:03d}/{devnum:03d}"

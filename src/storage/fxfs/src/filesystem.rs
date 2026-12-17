@@ -69,6 +69,16 @@ const TRIM_AFTER_BOOT_TIMER: Duration = Duration::from_secs(60 * 60);
 // After the initial trim, perform another trim every 24 hours.
 const TRIM_INTERVAL_TIMER: Duration = Duration::from_secs(60 * 60 * 24);
 
+// Batching bounds for periodic trim.  Each batch performs one allocator LSM-tree query, temporarily
+// reserves at most `TRIM_MAX_BATCH_BYTES` (and at most `TRIM_MAX_EXTENTS_PER_BATCH` extents), and
+// issues one device trim per extent of up to `TRIM_MAX_EXTENT_SIZE`.  `TRIM_MAX_EXTENT_SIZE` is
+// kept at 4 MiB as a conservative unsplit UNMAP/TRIM request size until downstream block layers or
+// drivers split trim requests by device limits; larger batches still cut LSM query overhead by up
+// to 32x on large free regions while checking pause state between individual trim calls.
+const TRIM_MAX_EXTENTS_PER_BATCH: usize = 128;
+const TRIM_MAX_EXTENT_SIZE: u64 = 4 * 1024 * 1024;
+const TRIM_MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How often to clean the transfer buffer.
 // TODO(https://fxbug.dev/489725256) Configure the task to run when fxfs is idle.
 const CLEAN_TRANSFER_BUFFER_INTERVAL: Duration = Duration::from_secs(60);
@@ -291,6 +301,12 @@ pub struct SyncOptions<'a> {
     /// and it will return before the journal flush completes.  In other words, some journal
     /// mutations may still be buffered in memory after this call returns.
     pub flush_device: bool,
+
+    /// When `flush_device` is false, allows deferring partial-block journal padding until the
+    /// flush task's cooldown expires so nearby commits pack into the same 4 KiB block instead of
+    /// padding immediately on each sync. When false, any incomplete journal block is padded
+    /// synchronously before `sync` returns.
+    pub defer_padding: bool,
 
     /// A precondition that is evaluated whilst a lock is held that determines whether or not the
     /// sync needs to proceed.
@@ -1126,6 +1142,7 @@ impl Filesystem for FxFilesystem {
     }
 }
 
+#[fxfs_trace::trace]
 impl FxFilesystem {
     fn maybe_start_flush_task(&self) {
         if self.journal.image_builder_mode().is_some() {
@@ -1226,9 +1243,8 @@ impl FxFilesystem {
     }
 
     // Returns the number of bytes trimmed.
-    async fn do_trim(&self, pauser: Option<&Pauser>) -> Result<usize, Error> {
-        const MAX_EXTENTS_PER_BATCH: usize = 8;
-        const MAX_EXTENT_SIZE: usize = 256 * 1024;
+    #[trace]
+    async fn do_trim(&self, pauser: Option<&Pauser>) -> Result<u64, Error> {
         let mut offset = 0;
         let mut bytes_trimmed = 0;
         loop {
@@ -1236,16 +1252,30 @@ impl FxFilesystem {
             if let Some(pauser) = pauser {
                 pauser.maybe_pause().await;
             }
-            let trimmable_extents =
-                allocator.take_for_trimming(offset, MAX_EXTENT_SIZE, MAX_EXTENTS_PER_BATCH).await?;
-            for device_range in trimmable_extents.extents() {
-                self.device.trim(device_range.clone()).await?;
-                bytes_trimmed += device_range.length()? as usize;
-            }
-            if let Some(device_range) = trimmable_extents.extents().last() {
-                offset = device_range.end;
-            } else {
+            let trimmable_extents = allocator
+                .take_for_trimming(
+                    offset,
+                    TRIM_MAX_EXTENT_SIZE,
+                    TRIM_MAX_EXTENTS_PER_BATCH,
+                    TRIM_MAX_BATCH_BYTES,
+                )
+                .await?;
+            if trimmable_extents.extents().is_empty() {
                 break;
+            }
+            for device_range in trimmable_extents.extents() {
+                if pauser.is_some_and(Pauser::is_paused) {
+                    // Drop `trimmable_extents` before pausing on the next iteration so paused
+                    // trim does not hold space reservations, and resume from `offset`.
+                    break;
+                }
+                let len = device_range.length()?;
+                self.device
+                    .trim(device_range.clone())
+                    .trace(trace_future_args!("FxFilesystem::device_trim", "len" => len))
+                    .await?;
+                bytes_trimmed += len;
+                offset = device_range.end;
             }
         }
         Ok(bytes_trimmed)
@@ -1457,6 +1487,10 @@ impl Pauser {
         }
     }
 
+    fn is_paused(&self) -> bool {
+        *self.pause.lock()
+    }
+
     fn set_pause(&self, v: bool) {
         let mut guard = self.pause.lock();
         if *guard == v {
@@ -1489,7 +1523,10 @@ impl<T: ?Sized + Unpin> NextLatest for T where T: Stream {}
 
 #[cfg(test)]
 mod tests {
-    use super::{FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, SyncOptions};
+    use super::{
+        FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, Pauser, SyncOptions,
+        TRIM_MAX_BATCH_BYTES, TRIM_MAX_EXTENT_SIZE,
+    };
     use crate::errors::FxfsError;
     use crate::fsck::{fsck, fsck_volume};
     use crate::hooks::Hooks;
@@ -1498,6 +1535,7 @@ mod tests {
     use crate::lsm_tree::persistent_layer::PersistentLayerWriter;
     use crate::lsm_tree::types::{Item, LayerWriter};
     use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, WriteObjectHandle};
+    use crate::object_store::allocator::Allocator;
     use crate::object_store::directory::{Directory, replace_child};
     use crate::object_store::journal::JournalOptions;
     use crate::object_store::journal::super_block::SuperBlockInstance;
@@ -1512,15 +1550,16 @@ mod tests {
     use crate::testing::AsyncPausePoint;
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
-    use futures::FutureExt;
     use futures::channel::oneshot;
     use futures::future::{Shared, join_all};
     use futures::stream::{FuturesUnordered, TryStreamExt};
+    use futures::{FutureExt, poll};
     use fxfs_insecure_crypto::new_insecure_crypt;
     use rustc_hash::FxHashMap as HashMap;
     use std::ops::Range;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
     use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
     use storage_device::fake_device::{self, FakeDevice};
@@ -3039,13 +3078,13 @@ mod tests {
             .await
             .expect("format failed");
 
-        let max_extent_size = fs.device().size() as usize;
+        let max_extent_size = fs.device().size();
         const EXTENTS_PER_BATCH: usize = usize::MAX;
 
         // Hold onto trimmable extents to simulate an in-flight trim operation.
         let allocator = fs.allocator();
         let _trimmable_extents = allocator
-            .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH)
+            .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH, u64::MAX)
             .await
             .expect("take_for_trimming failed");
 
@@ -3053,6 +3092,264 @@ mod tests {
         // should return FxfsError::AlreadyBound rather than panicking.
         let res = fs.do_trim(None).await;
         assert!(matches!(res, Err(e) if FxfsError::AlreadyBound.matches(&e)));
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_do_trim_batches_large_free_region() {
+        /// Wraps a small `FakeDevice` while reporting a larger virtual block count so tests can
+        /// exercise multi-batch, multi-MiB trims without allocating hundreds of MiB of RAM.
+        struct VirtualSizeTrimDevice {
+            inner: FakeDevice,
+            virtual_block_count: u64,
+            trimmed_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+            allocator: Arc<OnceLock<Arc<Allocator>>>,
+            peak_reserved_bytes: Arc<AtomicU64>,
+        }
+
+        #[async_trait::async_trait]
+        impl Device for VirtualSizeTrimDevice {
+            fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+                self.inner.allocate_buffer(size)
+            }
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.virtual_block_count
+            }
+            async fn read_with_opts(
+                &self,
+                offset: u64,
+                buffer: MutableBufferRef<'_>,
+                opts: ReadOptions,
+            ) -> Result<(), anyhow::Error> {
+                self.inner.read_with_opts(offset, buffer, opts).await
+            }
+            async fn write_with_opts(
+                &self,
+                offset: u64,
+                buffer: BufferRef<'_>,
+                opts: WriteOptions,
+            ) -> Result<(), anyhow::Error> {
+                self.inner.write_with_opts(offset, buffer, opts).await
+            }
+            async fn trim(&self, range: Range<u64>) -> Result<(), anyhow::Error> {
+                if let Some(allocator) = self.allocator.get() {
+                    let reserved = allocator.trim_reserved_bytes();
+                    assert!(
+                        reserved > 0 && reserved <= TRIM_MAX_BATCH_BYTES,
+                        "trim_reserved_bytes {reserved} out of expected (0, {TRIM_MAX_BATCH_BYTES}]"
+                    );
+                    self.peak_reserved_bytes.fetch_max(reserved, Ordering::SeqCst);
+                }
+                let inner_size = self.inner.size();
+                if range.start < inner_size {
+                    let backed_end = std::cmp::min(range.end, inner_size);
+                    self.inner.trim(range.start..backed_end).await?;
+                }
+                self.trimmed_ranges.lock().push(range);
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), anyhow::Error> {
+                self.inner.close().await
+            }
+            async fn flush(&self) -> Result<(), anyhow::Error> {
+                self.inner.flush().await
+            }
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+            fn supports_trim(&self) -> bool {
+                true
+            }
+        }
+
+        const BLOCK_SIZE: u32 = 4096;
+        // 8 MiB backed storage for superblocks/journal/metadata, 160 MiB virtual device size so
+        // `do_trim` spans multiple `TRIM_MAX_BATCH_BYTES` (64 MiB) batches and
+        // `TRIM_MAX_EXTENT_SIZE` (4 MiB) extents.
+        const BACKED_BLOCKS: u64 = (8 * 1024 * 1024) / BLOCK_SIZE as u64;
+        const VIRTUAL_BLOCKS: u64 = (160 * 1024 * 1024) / BLOCK_SIZE as u64;
+        let trimmed_ranges = Arc::new(Mutex::new(Vec::new()));
+        let allocator_slot = Arc::new(OnceLock::new());
+        let peak_reserved_bytes = Arc::new(AtomicU64::new(0));
+        let device = DeviceHolder::new(VirtualSizeTrimDevice {
+            inner: FakeDevice::new(BACKED_BLOCKS, BLOCK_SIZE),
+            virtual_block_count: VIRTUAL_BLOCKS,
+            trimmed_ranges: trimmed_ranges.clone(),
+            allocator: allocator_slot.clone(),
+            peak_reserved_bytes: peak_reserved_bytes.clone(),
+        });
+
+        let fs = FxFilesystemBuilder::new()
+            .trim_config(None)
+            .format(device)
+            .await
+            .expect("format failed");
+        let _ = allocator_slot.set(fs.allocator());
+
+        let bytes_trimmed = fs.do_trim(None).await.expect("do_trim failed");
+        let ranges = trimmed_ranges.lock().clone();
+        assert!(!ranges.is_empty());
+
+        let mut total = 0u64;
+        let mut prev_end = 0u64;
+        let mut max_seen_extent = 0u64;
+        for range in &ranges {
+            assert!(range.start >= prev_end, "non-monotonic trim range: {range:?} < {prev_end}");
+            let len = range.length().expect("invalid range");
+            assert!(len > 0 && len <= TRIM_MAX_EXTENT_SIZE);
+            assert!(fs.block_size().is_aligned(range.start));
+            assert!(fs.block_size().is_aligned(len));
+            max_seen_extent = max_seen_extent.max(len);
+            total += len;
+            prev_end = range.end;
+        }
+        assert_eq!(bytes_trimmed, total);
+        assert_eq!(max_seen_extent, TRIM_MAX_EXTENT_SIZE);
+        assert_eq!(peak_reserved_bytes.load(Ordering::SeqCst), TRIM_MAX_BATCH_BYTES);
+        assert_eq!(fs.allocator().trim_reserved_bytes(), 0);
+        // With 4 MiB extents on a ~158 MiB free tail, trimming must take far fewer RPCs than the
+        // old 256 KiB cap (~630 RPCs) and span multiple 64 MiB batches.
+        assert!(ranges.len() <= 48, "expected coalesced large trim extents, got {}", ranges.len());
+        assert!(bytes_trimmed > 2 * TRIM_MAX_BATCH_BYTES);
+
+        // Verify live filesystem metadata within the backed 8 MiB region was untouched.
+        fsck(fs.clone()).await.expect("fsck failed after trim");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_do_trim_pauses_mid_batch_and_releases_reservation() {
+        struct PauseOnFirstTrimDevice {
+            inner: FakeDevice,
+            pauser: Arc<Pauser>,
+            trimmed_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Device for PauseOnFirstTrimDevice {
+            fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+                self.inner.allocate_buffer(size)
+            }
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            async fn read_with_opts(
+                &self,
+                offset: u64,
+                buffer: MutableBufferRef<'_>,
+                opts: ReadOptions,
+            ) -> Result<(), anyhow::Error> {
+                self.inner.read_with_opts(offset, buffer, opts).await
+            }
+            async fn write_with_opts(
+                &self,
+                offset: u64,
+                buffer: BufferRef<'_>,
+                opts: WriteOptions,
+            ) -> Result<(), anyhow::Error> {
+                self.inner.write_with_opts(offset, buffer, opts).await
+            }
+            async fn trim(&self, range: Range<u64>) -> Result<(), anyhow::Error> {
+                self.inner.trim(range.clone()).await?;
+                let mut trimmed = self.trimmed_ranges.lock();
+                trimmed.push(range);
+                if trimmed.len() == 1 {
+                    self.pauser.set_pause(true);
+                }
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), anyhow::Error> {
+                self.inner.close().await
+            }
+            async fn flush(&self) -> Result<(), anyhow::Error> {
+                self.inner.flush().await
+            }
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+            fn supports_trim(&self) -> bool {
+                true
+            }
+        }
+
+        let pauser = Arc::new(Pauser::new(Duration::ZERO));
+        pauser.set_pause(false);
+        let trimmed_ranges = Arc::new(Mutex::new(Vec::new()));
+        let device = DeviceHolder::new(PauseOnFirstTrimDevice {
+            inner: FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE),
+            pauser: pauser.clone(),
+            trimmed_ranges: trimmed_ranges.clone(),
+        });
+        let fs = FxFilesystemBuilder::new()
+            .trim_config(None)
+            .format(device)
+            .await
+            .expect("format failed");
+
+        // Create multiple non-adjacent free extents so a single batch contains multiple extents.
+        let bs = fs.block_size().get();
+        let allocator = fs.allocator();
+        let allocated_range = {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let r = allocator
+                .allocate(&mut txn, fs.root_store().store_object_id(), 16 * bs)
+                .await
+                .expect("allocate failed");
+            txn.commit().await.expect("commit failed");
+            r
+        };
+        {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            for i in (0..16).step_by(2) {
+                let start = allocated_range.start + i * bs;
+                allocator
+                    .deallocate(&mut txn, fs.root_store().store_object_id(), start..start + bs)
+                    .await
+                    .expect("deallocate failed");
+            }
+            txn.commit().await.expect("commit failed");
+        }
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        let mut trim_fut = pin!(fs.do_trim(Some(&pauser)));
+        assert!(poll!(trim_fut.as_mut()).is_pending());
+
+        // Switching to battery during the first extent must stop before the second extent and drop
+        // `TrimmableExtents` so no space remains reserved while paused.
+        let first_range = {
+            let trimmed = trimmed_ranges.lock();
+            assert_eq!(trimmed.len(), 1);
+            trimmed[0].clone()
+        };
+        assert_eq!(allocator.trim_reserved_bytes(), 0);
+
+        // Resuming must continue from `first_range.end` without re-trimming `first_range`.
+        pauser.set_pause(false);
+        let bytes_trimmed = trim_fut.await.expect("do_trim failed");
+        let ranges = trimmed_ranges.lock().clone();
+        assert!(ranges.len() > 1);
+        assert_eq!(ranges[0], first_range);
+        assert!(ranges[1].start >= first_range.end);
+        let total: u64 = ranges.iter().map(|r| r.length().unwrap()).sum();
+        assert_eq!(bytes_trimmed, total);
+        assert_eq!(allocator.trim_reserved_bytes(), 0);
 
         fs.close().await.expect("close failed");
     }

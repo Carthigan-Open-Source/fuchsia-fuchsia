@@ -62,4 +62,7 @@ message Context {
 
   // Path to directory that contains an alternate version of rust-bindgen.
   string rust_bindgen_dir = 14;
+
+  // Path to directory that contains an alternate version of Crubit.
+  string crubit_dir = 15;
 }

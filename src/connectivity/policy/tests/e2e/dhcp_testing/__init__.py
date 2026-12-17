@@ -10,7 +10,7 @@ from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
 from honeydew.affordances.connectivity.netstack.errors import (
-    HoneydewNetstackError,
+    NetstackError,
 )
 from honeydew.affordances.connectivity.netstack.types import PortClass
 from honeydew.fuchsia_device import fuchsia_device
@@ -185,7 +185,7 @@ class DhcpHelper:
             )
             _LOGGER.info("DUT has an ipv4 address: %s", ip)
             return ip
-        except HoneydewNetstackError as e:
+        except NetstackError as e:
             raise ConnectionError("DUT failed to get an ipv4 address.") from e
 
     def get_dhcp_logs(self) -> str:

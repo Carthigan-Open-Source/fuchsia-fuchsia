@@ -3,9 +3,10 @@
 # found in the LICENSE file.
 """USB affordance implementation."""
 
+import contextlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from honeydew import affordances_capable, errors
 from honeydew.affordances import affordance
@@ -22,7 +23,9 @@ from honeydew.transports.serial import serial as serial_transport
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 _USB_CLI_STOP_TOKENS: tuple[str, ...] = (
+    # LINT.IfChange(usb_cli_done_token)
     "[usb-cli:DONE]",
+    # LINT.ThenChange(//src/devices/usb/bin/usb-cli/src/main.rs:usb_cli_done_token)
     "usb-cli error:",
     "not found",
 )
@@ -196,10 +199,7 @@ class USB(affordance.Affordance):
             self._reboot_affordance.wait_for_offline(timeout=remaining_timeout)
         except usb_errors.UsbError:
             raise
-        except (
-            usb_power_hub_interface.UsbPowerHubError,
-            errors.HoneydewError,
-        ) as err:
+        except errors.HoneydewError as err:
             raise usb_errors.UsbError(
                 f"Failed to disconnect USB from '{self._device_name}'"
             ) from err
@@ -233,10 +233,7 @@ class USB(affordance.Affordance):
             self.after_connect(timeout=remaining_timeout)
         except usb_errors.UsbError:
             raise
-        except (
-            usb_power_hub_interface.UsbPowerHubError,
-            errors.HoneydewError,
-        ) as err:
+        except errors.HoneydewError as err:
             raise usb_errors.UsbError(
                 f"Failed to connect USB to '{self._device_name}'"
             ) from err
@@ -269,13 +266,41 @@ class USB(affordance.Affordance):
             power_hub.set_usb_role(role)
         except errors.NotSupportedError:
             raise
-        except (
-            usb_power_hub_interface.UsbPowerHubError,
-            errors.HoneydewError,
-        ) as err:
+        except errors.HoneydewError as err:
             raise usb_errors.UsbError(
                 f"Failed to set USB role to '{role}' for '{self._device_name}'"
             ) from err
+
+    @contextlib.contextmanager
+    def disconnect_connect(
+        self,
+        disconnect_timeout: float | None = _DEFAULT_USB_DISCONNECT_TIMEOUT_SECS,
+        connect_timeout: float | None = _DEFAULT_USB_CONNECT_TIMEOUT_SECS,
+    ) -> Iterator[None]:
+        """Context manager that disconnects USB for the block duration and reconnects on exit.
+
+        Calls `disconnect()` on entry and guarantees `connect()` is called on
+        exit in a `finally` block.
+
+        Args:
+            disconnect_timeout: Maximum time in seconds to wait for the USB
+                disconnect operation. Defaults to 60.0 seconds. If None, waits
+                indefinitely.
+            connect_timeout: Maximum time in seconds to wait for the USB
+                connect operation. Defaults to 60.0 seconds. If None, waits
+                indefinitely.
+
+        Raises:
+            errors.NotSupportedError: If USB power hub is not configured.
+            usb_errors.UsbError: If disconnecting or reconnecting USB fails or
+                times out.
+        """
+        self._require_power_hub("disconnect USB for")
+        try:
+            self.disconnect(timeout=disconnect_timeout)
+            yield
+        finally:
+            self.connect(timeout=connect_timeout)
 
     def before_disconnect(self) -> None:
         """Notifies FFX of intentional disconnect and calls all functions registered via `register_for_before_disconnect()` in registration (FIFO) order."""

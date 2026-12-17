@@ -289,5 +289,5 @@ class BuildEventStream:
         """Construct a BuildEventStream from a BEP JSON file on disk."""
         if not path.exists():
             return cls()
-        with open(path, "rt", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return cls.from_lines(f)

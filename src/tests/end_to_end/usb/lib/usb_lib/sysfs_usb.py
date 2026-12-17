@@ -32,24 +32,68 @@ class HostDevice:
     dev_path: str
     # Sorted class/subclass/protocol of each interface, e.g. "ff/42/01".
     interfaces: list[str]
+    # Sorted host network interface names exposed under <iface>/net/.
+    net_interfaces: list[str] = dataclasses.field(default_factory=list)
+
+
+_CDC_ETHERNET_CLASS = "02"
+_CDC_ETHERNET_SUBCLASSES = frozenset({"06", "0d"})
 
 
 def _read_attr(directory: str, name: str) -> str:
     try:
-        with open(os.path.join(directory, name)) as f:
+        with open(
+            os.path.join(directory, name), encoding="utf-8", errors="replace"
+        ) as f:
             return f.read().strip()
     except OSError:
         return ""
 
 
-def find_host_device(serial: str) -> HostDevice | None:
-    """Returns the Google USB device with `serial` in host sysfs, if any."""
+def _iter_usb_interface_dirs(
+    sysfs_usb_root: str, dev_dir: str, dev_name: str
+) -> list[str]:
+    """Return sorted interface directories belonging to `dev_name`."""
+    prefix = f"{dev_name}:"
+    candidates: dict[str, str] = {}
+    for parent in (sysfs_usb_root, dev_dir):
+        try:
+            entries = os.listdir(parent)
+        except OSError:
+            continue
+        for child_name in entries:
+            if not child_name.startswith(prefix):
+                continue
+            child_path = os.path.join(parent, child_name)
+            if os.path.isdir(child_path):
+                candidates.setdefault(child_name, child_path)
+    return [candidates[name] for name in sorted(candidates)]
+
+
+def _read_net_ifaces(iface_dir: str) -> list[str]:
+    """Return sorted network interface names under `<iface_dir>/net`."""
+    net_dir = os.path.join(iface_dir, "net")
     try:
-        entries = sorted(os.listdir(SYSFS_USB_DEVICES_PATH))
+        if not os.path.isdir(net_dir):
+            return []
+        return sorted(os.listdir(net_dir))
+    except OSError:
+        return []
+
+
+def find_host_device(
+    serial: str,
+    *,
+    sysfs_usb_root: str | os.PathLike[str] = SYSFS_USB_DEVICES_PATH,
+) -> HostDevice | None:
+    """Returns the Google USB device with `serial` in host sysfs, if any."""
+    root = os.fspath(sysfs_usb_root)
+    try:
+        entries = sorted(os.listdir(root))
     except OSError:
         return None
     for entry in entries:
-        path = os.path.join(SYSFS_USB_DEVICES_PATH, entry)
+        path = os.path.join(root, entry)
         if _read_attr(path, "serial") != serial:
             continue
         try:
@@ -64,20 +108,103 @@ def find_host_device(serial: str) -> HostDevice | None:
         # Interfaces sit next to their device, as "<device>:<config>.<n>".
         # Sort them because usb-peripheral numbers interfaces in the order
         # the function drivers bind, which can vary from config order.
+        iface_dirs = _iter_usb_interface_dirs(root, path, entry)
         interfaces = sorted(
             "/".join(
-                _read_attr(os.path.join(SYSFS_USB_DEVICES_PATH, e), name)
+                _read_attr(iface_dir, name)
                 for name in (
                     "bInterfaceClass",
                     "bInterfaceSubClass",
                     "bInterfaceProtocol",
                 )
             )
-            for e in entries
-            if e.startswith(f"{entry}:")
+            for iface_dir in iface_dirs
         )
-        return HostDevice(pid, f"/dev/bus/usb/{bus:03d}/{dev:03d}", interfaces)
+        net_interfaces = sorted(
+            {
+                net_iface
+                for iface_dir in iface_dirs
+                for net_iface in _read_net_ifaces(iface_dir)
+            }
+        )
+        return HostDevice(
+            pid,
+            f"/dev/bus/usb/{bus:03d}/{dev:03d}",
+            interfaces,
+            net_interfaces,
+        )
     return None
+
+
+def find_host_cdc_interface(
+    serial: str,
+    *,
+    sysfs_usb_root: str | os.PathLike[str] = SYSFS_USB_DEVICES_PATH,
+) -> tuple[str | None, bool]:
+    """Find the host network interface for a DUT's USB CDC function.
+
+    Scans direct children of `sysfs_usb_root` for a USB device matching
+    `serial` (and `GOOGLE_USB_VID` when `idVendor` is present), then inspects
+    `<dev_name>:*` interface directories for a `net/` subdirectory.
+
+    Args:
+        serial: USB device serial string to match.
+        sysfs_usb_root: Root sysfs USB device directory.
+
+    Returns:
+        `(host_iface_name, usb_device_in_sysfs)` where `host_iface_name` prefers
+        CDC-ECM (`02/06`) or CDC-NCM (`02/0d`), and `usb_device_in_sysfs` is
+        True when a matching USB device entry exists in `sysfs_usb_root` even
+        if its `net/` directory has not bound yet.
+    """
+    if not serial:
+        return (None, False)
+    root = os.fspath(sysfs_usb_root)
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError:
+        return (None, False)
+
+    usb_device_in_sysfs = False
+    for entry in entries:
+        dev_dir = os.path.join(root, entry)
+        if not os.path.isdir(dev_dir):
+            continue
+        if _read_attr(dev_dir, "serial") != serial:
+            continue
+        vendor_path = os.path.join(dev_dir, "idVendor")
+        if os.path.exists(vendor_path):
+            try:
+                vid = int(_read_attr(dev_dir, "idVendor"), 16)
+            except ValueError:
+                continue
+            if vid != GOOGLE_USB_VID:
+                continue
+
+        usb_device_in_sysfs = True
+        fallback_ifaces: list[str] = []
+        for iface_dir in _iter_usb_interface_dirs(root, dev_dir, entry):
+            net_ifaces = _read_net_ifaces(iface_dir)
+            if not net_ifaces:
+                continue
+            iface_class = _read_attr(iface_dir, "bInterfaceClass").lower()
+            iface_subclass = _read_attr(iface_dir, "bInterfaceSubClass").lower()
+            if (
+                iface_class == _CDC_ETHERNET_CLASS
+                and iface_subclass in _CDC_ETHERNET_SUBCLASSES
+            ):
+                return (net_ifaces[0], True)
+            fallback_ifaces.extend(net_ifaces)
+
+        if fallback_ifaces:
+            _LOGGER.debug(
+                "No CDC-ECM/NCM (02/06 or 02/0d) interface found for USB "
+                "serial %s; falling back to %s",
+                serial,
+                fallback_ifaces[0],
+            )
+            return (fallback_ifaces[0], True)
+    return (None, usb_device_in_sysfs)
 
 
 def find_usb_device_node(

@@ -32,13 +32,13 @@ def merge_fuchsia_select(source_file: str, dest_file: str) -> bool:
     if not os.path.basename(source_file).endswith(".bazel"):
         return False
 
-    with open(source_file, "r", encoding="utf-8") as f:
+    with open(source_file, encoding="utf-8") as f:
         source = f.read()
         # If file does not contain fuchsia_select, then nothing to merge
         if "fuchsia_select" not in source:
             return False
 
-    with open(dest_file, "r", encoding="utf-8") as f:
+    with open(dest_file, encoding="utf-8") as f:
         dest = f.read()
 
     source_list = re.findall(PATTERN, source.replace("\n", ""))
@@ -126,7 +126,7 @@ def main():
                 relpath = os.path.relpath(source_file, directory)
                 dest_file = os.path.join(args.dest_dir, relpath)
                 if relpath == "meta/manifest.json":
-                    with open(source_file, "r") as manifest_file:
+                    with open(source_file) as manifest_file:
                         new_manifest = json.load(manifest_file)
                     manifest_json = merge_new_manifest(
                         manifest_json, new_manifest

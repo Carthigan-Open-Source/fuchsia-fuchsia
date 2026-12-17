@@ -4803,6 +4803,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "sapphire-async",
+ "sapphire-buffer",
  "sapphire-collections",
  "sapphire-emboss",
  "sapphire-rpc-macro",

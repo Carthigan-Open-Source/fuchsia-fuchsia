@@ -22,6 +22,10 @@ e.g. with `mobly.asserts`. Hooks are configured per group, e.g.:
 
     hooks: [
         { hook: "usb_lib.driver_restart_hooks:CdcLoad" },
+        {
+            hook: "usb_lib.driver_restart_hooks:UsbHealthChecks",
+            args: { every_n: 10 },
+        },
     ]
 
 These hooks need SSH over CDC networking.
@@ -41,9 +45,32 @@ import time
 from collections.abc import AsyncIterator
 from typing import IO, Any, Protocol
 
-from mobly import signals
+from honeydew.transports.ffx.types import MachineFormat
+from mobly import asserts, signals
+
+from .dwc3_irq_metrics import (
+    Dwc3IrqSnapshot,
+    assert_no_dwc3_unhandled_irq_storm,
+    collect_dwc3_irq_metrics,
+)
+from .irq_storm import (
+    IrqStormSnapshot,
+    assert_no_irq_storm,
+    take_irq_storm_snapshot,
+)
+from .kernel_memory import (
+    KernelMemorySnapshot,
+    take_kernel_memory_snapshot,
+    used_bytes_growth_per_cycle,
+)
+from .usb_cli_diag import find_dut_diag_problems
+from .usb_traffic import check_cdc_traffic
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+# Timeout of every SSH command, and of every query that waits for all driver
+# hosts. A stuck endpoint or driver host fails the restart rather than hangs.
+_COMMAND_TIMEOUT_SEC = 60.0
 
 
 class RestartContext(Protocol):
@@ -64,6 +91,75 @@ class RestartContext(Protocol):
     @property
     def num_iterations(self) -> int:
         ...
+
+
+def _check_int(name: str, value: object, minimum: int) -> int:
+    """Returns `value` if it's an integer of at least `minimum`, else raises.
+
+    Hook args come from JSON5, so this also rejects floats, and bools, which
+    would pass as 0 and 1.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(
+            f"{name} must be an integer of {minimum} or more, not {value!r}."
+        )
+    return value
+
+
+def _mib(num_bytes: float) -> str:
+    return f"{num_bytes / (1024 * 1024):.2f} MiB"
+
+
+def _is_periodic(ctx: RestartContext, every_n: int) -> bool:
+    """Whether a check that runs every `every_n` restarts runs in this one.
+
+    The first and last restarts always run it, so that a check that can't run
+    at all fails early, and the end state is checked.
+    """
+    return ctx.iteration in (1, ctx.num_iterations) or (
+        ctx.iteration % every_n == 0
+    )
+
+
+def _ssh(dut: Any, command: str) -> str:
+    """Runs `command` on the device over SSH, i.e. over CDC networking."""
+    return str(
+        dut.ffx.run(
+            ["target", "ssh", command],
+            timeout=_COMMAND_TIMEOUT_SEC,
+            log_output=False,
+            machine=MachineFormat.RAW,
+            disable_controlmaster=True,
+        )
+    )
+
+
+async def _take_irq_storm_snapshot(dut: Any, when: str) -> IrqStormSnapshot:
+    """Takes an IRQ storm snapshot, but gives up after a while.
+
+    GetDriverHostInfo asks each driver host in turn and waits for its answer,
+    so a driver host that never answers would hang the test.
+
+    Args:
+        dut: The device.
+        when: Which snapshot this is, for the failure message, e.g.
+            "before usb_phy restart #3".
+
+    Raises:
+        signals.TestFailure: The snapshot took too long.
+    """
+    timeout = asyncio.timeout(_COMMAND_TIMEOUT_SEC)
+    try:
+        async with timeout:
+            return await take_irq_storm_snapshot(dut)
+    except TimeoutError as err:
+        # Only this timeout, not one from inside the snapshot.
+        if not timeout.expired():
+            raise
+        raise signals.TestFailure(
+            f"IRQ storm snapshot {when} timed out after "
+            f"{_COMMAND_TIMEOUT_SEC:.0f}s."
+        ) from err
 
 
 @dataclasses.dataclass(frozen=True)
@@ -363,3 +459,200 @@ class CdcLoad:
                     "[%s] %s Starting it again.", ctx.phase, e.details
                 )
         raise AssertionError("unreachable")
+
+
+class UsbHealthChecks:
+    """Checks the USB data path, the function drivers, DWC3, and IRQ storms.
+
+    After every restart, if `check_irq_storm`, checks that no hardware IRQ
+    stormed and no driver dispatcher spun during the restart, system-wide
+    (see `irq_storm`). It compares the counts from just before the restart with
+    those from right after it, before the checks below add load. Then it
+    checks that a short command round-trips over CDC. In the first and last
+    restarts, and every `every_n` restarts, also:
+    - pulls `transfer_size_bytes` from the device over CDC,
+    - checks `usb-cli diag` for function health errors and stuck DWC3
+      endpoints, over serial if SSH fails,
+    - checks that DWC3 didn't storm unhandled IRQs, which reads Inspect
+      through `ffx inspect`. It compares DWC3's counters with those from just
+      before the restart, which start again from 0 if the restart replaced
+      DWC3. It comes last, so that it covers the transfer.
+
+    Args:
+        every_n: Run the slower checks every this many restarts.
+        transfer_size_bytes: How much the slower checks pull over CDC.
+        check_irq_storm: Whether to fail a restart during which any hardware
+            IRQ stormed or any driver's dispatcher spun.
+    """
+
+    def __init__(
+        self,
+        every_n: int = 10,
+        transfer_size_bytes: int = 5 * 1024 * 1024,
+        check_irq_storm: bool = True,
+    ) -> None:
+        self._every_n = _check_int("every_n", every_n, 1)
+        self._transfer_size_bytes = _check_int(
+            "transfer_size_bytes", transfer_size_bytes, 2
+        )
+        if not isinstance(check_irq_storm, bool):
+            raise ValueError(
+                "check_irq_storm must be true or false, not "
+                f"{check_irq_storm!r}."
+            )
+        self._check_irq_storm = check_irq_storm
+        # Taken before a restart that runs the slower checks, else None.
+        self._dwc3_before: dict[str, Dwc3IrqSnapshot] | None = None
+        # Taken before a restart that checks for IRQ storms or runs the slower
+        # checks, else None.
+        self._irq_before: IrqStormSnapshot | None = None
+
+    @contextlib.asynccontextmanager
+    async def around_restart(self, ctx: RestartContext) -> AsyncIterator[None]:
+        # The IRQ storm check compares the driver dispatcher and hardware IRQ
+        # counts with those from before the restart. The DWC3 check compares
+        # DWC3's counters, and uses the IRQ snapshots to tell whether DWC3 was
+        # loaded and restarted.
+        self._dwc3_before = None
+        self._irq_before = None
+        periodic = _is_periodic(ctx, self._every_n)
+        if periodic:
+            self._dwc3_before = await asyncio.to_thread(
+                collect_dwc3_irq_metrics,
+                ctx.dut,
+                timeout_sec=_COMMAND_TIMEOUT_SEC,
+            )
+        if periodic or self._check_irq_storm:
+            self._irq_before = await _take_irq_storm_snapshot(
+                ctx.dut, f"before {ctx.phase}"
+            )
+        yield
+
+    async def after_restart(self, ctx: RestartContext) -> None:
+        # Right after the restart, before the checks below add load. The DWC3
+        # check reuses it, so that a restart takes at most two snapshots.
+        irq_after: IrqStormSnapshot | None = None
+        if self._irq_before is not None:
+            irq_after = await _take_irq_storm_snapshot(
+                ctx.dut, f"after {ctx.phase}"
+            )
+            if self._check_irq_storm:
+                assert_no_irq_storm(
+                    self._irq_before, irq_after, phase=ctx.phase
+                )
+        token = f"driver_restart_{ctx.iteration}"
+        output = await asyncio.to_thread(_ssh, ctx.dut, f"echo {token}")
+        asserts.assert_in(
+            token,
+            output,
+            f"[{ctx.phase}] Unexpected SSH echo output: {output!r}",
+        )
+        if (
+            self._dwc3_before is None
+            or self._irq_before is None
+            or irq_after is None
+        ):
+            return
+        await asyncio.to_thread(
+            check_cdc_traffic,
+            ctx.dut,
+            size_bytes=self._transfer_size_bytes,
+            timeout_sec=_COMMAND_TIMEOUT_SEC,
+            phase=ctx.phase,
+        )
+        problems, _ = await asyncio.to_thread(
+            find_dut_diag_problems,
+            ctx.dut,
+            over_ffx=True,
+            timeout_sec=_COMMAND_TIMEOUT_SEC,
+        )
+        asserts.assert_false(
+            problems, f"[{ctx.phase}] usb-cli diag shows problems: {problems}"
+        )
+        dwc3_after = await asyncio.to_thread(
+            collect_dwc3_irq_metrics, ctx.dut, timeout_sec=_COMMAND_TIMEOUT_SEC
+        )
+        # The DWC3 check uses the IRQ snapshots to tell whether DWC3 was loaded
+        # and restarted. If DWC3 restarted during the transfer or `usb-cli
+        # diag`, only its counters going down show it. The window that the
+        # DWC3 check logs ends at the after snapshot.
+        assert_no_dwc3_unhandled_irq_storm(
+            self._dwc3_before,
+            dwc3_after,
+            before_irq_snapshot=self._irq_before,
+            after_irq_snapshot=irq_after,
+            phase=ctx.phase,
+        )
+
+
+class KernelMemoryGrowth:
+    """Fails a run whose used kernel memory grows too fast across restarts.
+
+    Restarting a driver host frees whatever the old driver host process held,
+    so a leak across restarts shows up as kernel memory that keeps growing,
+    e.g. kernel objects that outlive the process. Samples kernel memory before
+    the first restart, and in the first and last restarts and every `every_n`
+    restarts. At the end, fits used memory growth per restart with least
+    squares, logs it, and fails if it's over `max_growth_bytes_per_restart`.
+
+    Args:
+        every_n: Sample every this many restarts.
+        max_growth_bytes_per_restart: The most used memory may grow per
+            restart. None only reports the growth.
+    """
+
+    def __init__(
+        self,
+        every_n: int = 10,
+        max_growth_bytes_per_restart: float | None = None,
+    ) -> None:
+        self._every_n = _check_int("every_n", every_n, 1)
+        max_growth = max_growth_bytes_per_restart
+        if max_growth is not None and (
+            isinstance(max_growth, bool)
+            or not isinstance(max_growth, (int, float))
+            or not math.isfinite(max_growth)
+            or max_growth < 0
+        ):
+            raise ValueError(
+                "max_growth_bytes_per_restart must be a finite number of 0 or "
+                f"more, or None, not {max_growth!r}."
+            )
+        self._max_growth = float(max_growth) if max_growth is not None else None
+        # (restarts so far, snapshot), across all of the group's drivers.
+        self._samples: list[tuple[int, KernelMemorySnapshot]] = []
+        self._restarts = 0
+
+    async def setup_class(self, dut: Any) -> None:
+        self._samples.append((0, await take_kernel_memory_snapshot(dut)))
+
+    async def after_restart(self, ctx: RestartContext) -> None:
+        self._restarts += 1
+        if not _is_periodic(ctx, self._every_n):
+            return
+        snapshot = await take_kernel_memory_snapshot(ctx.dut)
+        self._samples.append((self._restarts, snapshot))
+        _LOGGER.info(
+            "[%s] Used kernel memory: %d bytes", ctx.phase, snapshot.used_bytes
+        )
+
+    async def teardown_class(self, dut: Any) -> None:
+        if len(self._samples) < 2:
+            return
+        growth = used_bytes_growth_per_cycle(self._samples)
+        (_, first), (restarts, last) = self._samples[0], self._samples[-1]
+        summary = (
+            f"{growth:.0f} bytes ({_mib(growth)}) per restart, from "
+            f"{_mib(first.used_bytes)} before the first restart to "
+            f"{_mib(last.used_bytes)} after {restarts} restarts"
+        )
+        _LOGGER.info(
+            "Used kernel memory grew %s. Samples (restarts, used bytes): %s",
+            summary,
+            [(n, s.used_bytes) for n, s in self._samples],
+        )
+        if self._max_growth is not None and growth > self._max_growth:
+            asserts.fail(
+                f"Used kernel memory grew {summary}, over the limit of "
+                f"{self._max_growth:.0f} bytes per restart."
+            )

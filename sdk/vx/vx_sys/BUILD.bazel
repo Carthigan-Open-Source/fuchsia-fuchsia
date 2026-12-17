@@ -13,8 +13,6 @@ zx_curry_sys_library(
     types_dep = "//sdk/vx/vx_types",
     visibility = [
         "//build/vx:__subpackages__",
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/vx:__subpackages__",
+        "//sdk/vx:clients",
     ],
 )

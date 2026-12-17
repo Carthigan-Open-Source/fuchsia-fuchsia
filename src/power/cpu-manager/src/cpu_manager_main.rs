@@ -56,6 +56,7 @@ use zx::sys;
 ///     - GetCpuOperatingPoints
 ///     - GetOperatingPoint
 ///     - SetCpuPerformanceInfo
+///     - SetMaximumOperatingPointLimit
 ///     - SetOperatingPoint
 ///     - SetMinimumOperatingPointLimit
 ///
@@ -202,8 +203,11 @@ struct CpuCluster {
 
     /// Handler that manages the corresponding CPU driver. Must respond to:
     ///  - GetOperatingPoint
-    ///  - SetOperatingPoint
+    ///  - SetOperatingPoint (fallback when SetMaximumOperatingPointLimit is Unsupported)
     ///  - GetCpuOperatingPoints
+    /// Optional:
+    ///  - SetMaximumOperatingPointLimit
+    ///  - SetMinimumOperatingPointLimit
     handler: Rc<dyn Node>,
 
     /// Logical CPU numbers of the CPUs in this cluster.
@@ -216,9 +220,16 @@ struct CpuCluster {
     /// primairly by frequency and secondarily by voltage.
     opps: Vec<OperatingPoint>,
 
-    /// Index of this cluster's current opp. If an update to the opp fails, we will assume
-    /// that it is between the previous and desired states (inclusive), so that pessimistic guesses
-    /// of the opp may be used accordingly.
+    /// Whether the underlying CPU driver supports `SetMaximumOperatingPointLimit`. Initialized to
+    /// `true` and latched to `false` on the first `CpuManagerError::Unsupported` response so
+    /// subsequent ceiling updates go directly to `SetOperatingPoint`.
+    supports_max_opp_limit: Cell<bool>,
+
+    /// Index of this cluster's current opp (on drivers that support
+    /// `SetMaximumOperatingPointLimit`, this tracks the applied maximum ceiling; the driver may
+    /// run lower, between any active floor and this ceiling). If an update to the opp fails, we
+    /// will assume that it is between the previous and desired states (inclusive), so that
+    /// pessimistic guesses of the opp may be used accordingly.
     // TODO(https://fxbug.dev/42165500): Look into richer specification of failure modes in the CPU
     // device protocols.
     current_opp: Cell<RangedValue<usize>>,
@@ -357,7 +368,8 @@ impl CpuCluster {
         self.performance_per_ghz.mul_scalar(num_cores * opp.frequency.0 / 1e9)
     }
 
-    // Updates the kernel's CPU performance info to match the provided opp.
+    // Updates the kernel's CPU performance info to match the provided opp (for drivers using
+    // `SetMaximumOperatingPointLimit`, this reflects the applied maximum ceiling as an upper bound).
     async fn update_kernel_performance_info(
         &self,
         syscall_handler: &Rc<dyn Node>,
@@ -380,6 +392,38 @@ impl CpuCluster {
         }
     }
 
+    // Applies a maximum operating point ceiling to the CPU driver, preferring
+    // `SetMaximumOperatingPointLimit` (which leaves any active minimum operating point floor
+    // intact) and falling back to `SetOperatingPoint` for legacy drivers that return `Unsupported`.
+    async fn set_opp_ceiling(&self, opp: u32) -> Result<(), CpuManagerError> {
+        if self.supports_max_opp_limit.get() {
+            match self.handler.handle_message(&Message::SetMaximumOperatingPointLimit(opp)).await {
+                Ok(MessageReturn::SetMaximumOperatingPointLimit) => return Ok(()),
+                Ok(r) => {
+                    // Programming error
+                    panic!("Wrong response type for SetMaximumOperatingPointLimit: {:?}", r);
+                }
+                Err(CpuManagerError::Unsupported) => {
+                    log::info!(
+                        "{}: SetMaximumOperatingPointLimit unsupported; falling back to SetOperatingPoint",
+                        self.name
+                    );
+                    self.supports_max_opp_limit.set(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        match self.handler.handle_message(&Message::SetOperatingPoint(opp)).await {
+            Ok(MessageReturn::SetOperatingPoint) => Ok(()),
+            Ok(r) => {
+                // Programming error
+                panic!("Wrong response type for SetOperatingPoint: {:?}", r);
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     // Carries out a opp change for this cluster.
     async fn update_opp(
         &self,
@@ -392,7 +436,8 @@ impl CpuCluster {
         // boost or floor leases) is clamped by the current operating point ceiling
         // (`[max(minimum_opp, maximum_opp), maximum_opp]` in `fuchsia.hardware.cpu.ctrl/Device`),
         // so a boost or floor lease cannot override the `max_frequency_limit_opp_index` or
-        // `powercap_max_frequency_limit_opp_index` ceiling set via `SetOperatingPoint`.
+        // `powercap_max_frequency_limit_opp_index` ceiling set via `SetMaximumOperatingPointLimit`
+        // (or `SetOperatingPoint` on legacy drivers).
         if let Some(ref opp_limit_index) = self.max_frequency_limit_opp_index {
             index = index.max(*opp_limit_index as usize);
         }
@@ -431,8 +476,8 @@ impl CpuCluster {
         };
 
         // If the current opp is unknown or not equal to the new one, attempt an update.
-        match self.handler.handle_message(&Message::SetOperatingPoint(index as u32)).await {
-            Ok(MessageReturn::SetOperatingPoint) => {
+        match self.set_opp_ceiling(index as u32).await {
+            Ok(()) => {
                 self.current_opp.set(RangedValue::Known(index));
 
                 if !kernel_updated {
@@ -440,27 +485,32 @@ impl CpuCluster {
                 }
                 Ok(())
             }
-            Ok(r) => {
-                // Programming error
-                panic!("Wrong response type for SetOperatingPoint: {:?}", r);
-            }
             Err(e) => {
-                log::error!("SetOperatingPoint failed: {:?}", e);
+                log::error!("Failed to set operating point ceiling: {:?}", e);
 
-                // If the update failed, query the value, so at least the current state is known. If
-                // that fails, too, record a range of possible values based on the previous and
-                // desired values. Regardless, propagate the error from SetOperatingPoint.
-                match self.handler.handle_message(&Message::GetOperatingPoint).await {
-                    Ok(MessageReturn::GetOperatingPoint(i)) => {
-                        self.current_opp.set(RangedValue::Known(i as usize));
-                    }
-                    result => {
-                        log::error!("Unexpected result from GetOperatingPoint: {:?}", result);
-                        let range = Range {
-                            lower: std::cmp::min(self.current_opp.get().lower(), index),
-                            upper: std::cmp::max(self.current_opp.get().upper(), index),
-                        };
-                        self.current_opp.set(RangedValue::InRange(range));
+                // If the update failed, record a pessimistic range of possible ceilings when using
+                // SetMaximumOperatingPointLimit (GetOperatingPoint returns the instantaneous OPP,
+                // not the ceiling, so querying it could falsely mark the ceiling as Known(index)).
+                // On legacy SetOperatingPoint drivers, query GetOperatingPoint first and fall back
+                // to InRange if that fails too. Regardless, propagate the error.
+                let record_in_range = || {
+                    let range = Range {
+                        lower: std::cmp::min(self.current_opp.get().lower(), index),
+                        upper: std::cmp::max(self.current_opp.get().upper(), index),
+                    };
+                    self.current_opp.set(RangedValue::InRange(range));
+                };
+                if self.supports_max_opp_limit.get() {
+                    record_in_range();
+                } else {
+                    match self.handler.handle_message(&Message::GetOperatingPoint).await {
+                        Ok(MessageReturn::GetOperatingPoint(i)) => {
+                            self.current_opp.set(RangedValue::Known(i as usize));
+                        }
+                        result => {
+                            log::error!("Unexpected result from GetOperatingPoint: {:?}", result);
+                            record_in_range();
+                        }
                     }
                 }
 
@@ -1933,6 +1983,7 @@ impl Node for CpuManagerMain {
                 logical_cpu_numbers: cluster_config.logical_cpu_numbers,
                 performance_per_ghz: NormPerfs(cluster_config.normperfs_per_ghz),
                 opps,
+                supports_max_opp_limit: Cell::new(true),
                 current_opp,
                 max_frequency_limit_opp_index: boot_max_opp,
                 powercap_max_frequency_limit_opp_index: None,
@@ -2317,22 +2368,28 @@ mod tests {
             ));
         }
 
-        // Updates the handlers with expectations for a big cluster opp change.
-        fn expect_big_opp(&self, opp_index: u32) {
-            self.big_cluster.add_msg_response_pair((
-                msg_eq!(SetOperatingPoint(opp_index)),
-                msg_ok_return!(SetOperatingPoint),
-            ));
+        // Updates the syscall handler with an expected big-cluster kernel performance scale for
+        // `opp_index`.
+        fn expect_big_performance_scale(&self, opp_index: u32) {
             let frequency = &BIG_OPPS[opp_index as usize].frequency;
             let float_scale = BIG_PERFORMANCE_PER_GHZ.0 * frequency.0 / 1e9;
             self.expect_performance_scale(&BIG_CPU_NUMBERS, float_scale);
         }
 
+        // Updates the handlers with expectations for a big cluster opp change.
+        fn expect_big_opp(&self, opp_index: u32) {
+            self.big_cluster.add_msg_response_pair((
+                msg_eq!(SetMaximumOperatingPointLimit(opp_index)),
+                msg_ok_return!(SetMaximumOperatingPointLimit),
+            ));
+            self.expect_big_performance_scale(opp_index);
+        }
+
         // Updates the handlers with expectations for a little cluster opp change.
         fn expect_little_opp(&self, opp_index: u32) {
             self.little_cluster.add_msg_response_pair((
-                msg_eq!(SetOperatingPoint(opp_index)),
-                msg_ok_return!(SetOperatingPoint),
+                msg_eq!(SetMaximumOperatingPointLimit(opp_index)),
+                msg_ok_return!(SetMaximumOperatingPointLimit),
             ));
             let frequency = &LITTLE_OPPS[opp_index as usize].frequency;
             let float_scale = LITTLE_PERFORMANCE_PER_GHZ.0 * frequency.0 / 1e9;
@@ -3990,7 +4047,7 @@ mod tests {
         }
 
         // Setting max frequency on big cluster to OPP 2 acquires a named lease at level 2 and
-        // drives SetOperatingPoint(2) via ElementRunner.
+        // drives SetMaximumOperatingPointLimit(2) via ElementRunner.
         handlers.expect_big_opp(2);
         node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, Some(2)))
             .await
@@ -4415,5 +4472,153 @@ mod tests {
         handlers.expect_big_opp(0);
         handlers.expect_little_opp(0);
         node.handle_message(&Message::UpdatePowercapDomainOpps(vec![0, 0])).await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_fallback_to_set_operating_point_when_max_limit_unsupported() {
+        let handlers = Handlers::new_base();
+
+        // Big cluster returns Unsupported for SetMaximumOperatingPointLimit on the initial ceiling
+        // update and falls back to SetOperatingPoint, while little cluster supports limits.
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(SetMaximumOperatingPointLimit(0)),
+            Err(CpuManagerError::Unsupported),
+        ));
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(SetOperatingPoint(0)),
+            msg_ok_return!(SetOperatingPoint),
+        ));
+        handlers.expect_big_performance_scale(0);
+
+        handlers.expect_little_opp(0);
+
+        handlers.expect_big_min_opp_result(
+            (BIG_OPPS.len() - 1) as u32,
+            Err(CpuManagerError::Unsupported),
+        );
+        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
+
+        let thermal_state_configs = vec![ThermalStateConfig {
+            cluster_opps: vec![0, 0],
+            min_performance_normperfs: 0.0,
+            static_power_w: 2.0,
+            dynamic_power_per_normperf_w: 1.0,
+        }];
+        let node = handlers
+            .builder(make_default_cluster_configs(), thermal_state_configs)
+            .build_and_init()
+            .await;
+
+        // Subsequent ceiling updates on big cluster go directly to SetOperatingPoint without
+        // re-probing SetMaximumOperatingPointLimit.
+        handlers.expect_big_performance_scale(2);
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(SetOperatingPoint(2)),
+            msg_ok_return!(SetOperatingPoint),
+        ));
+        node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, Some(2)))
+            .await
+            .unwrap();
+
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(SetOperatingPoint(0)),
+            msg_ok_return!(SetOperatingPoint),
+        ));
+        handlers.expect_big_performance_scale(0);
+        node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, None))
+            .await
+            .unwrap();
+
+        // Little cluster's per-cluster latch remains enabled and continues using
+        // SetMaximumOperatingPointLimit.
+        handlers.expect_little_opp(1);
+        node.handle_message(&Message::SetMaxFrequency(LITTLE_CLUSTER_INDEX as u64, Some(1)))
+            .await
+            .unwrap();
+
+        // On a legacy driver, a SetOperatingPoint failure queries GetOperatingPoint to recover
+        // `current_opp` and restore kernel performance info.
+        handlers.expect_big_performance_scale(2);
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(SetOperatingPoint(2)),
+            Err(CpuManagerError::GenericError(anyhow!("legacy failure"))),
+        ));
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(GetOperatingPoint),
+            msg_ok_return!(GetOperatingPoint(1)),
+        ));
+        handlers.expect_big_performance_scale(1);
+        assert_matches!(
+            node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, Some(2))).await,
+            Err(CpuManagerError::GenericError(err)) if format!("{err:#}").contains("legacy failure")
+        );
+
+        // Setting OPP 1 is now a no-op because GetOperatingPoint recovered Known(1).
+        node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, Some(1)))
+            .await
+            .unwrap();
+
+        // If GetOperatingPoint also fails, record InRange(1..=2) and keep the pessimistic kernel
+        // scale (OPP 2), so retrying OPP 2 invokes SetOperatingPoint(2) again.
+        handlers.expect_big_performance_scale(2);
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(SetOperatingPoint(2)),
+            Err(CpuManagerError::GenericError(anyhow!("legacy set error"))),
+        ));
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(GetOperatingPoint),
+            Err(CpuManagerError::GenericError(anyhow!("legacy get error"))),
+        ));
+        handlers.expect_big_performance_scale(2);
+        assert_matches!(
+            node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, Some(2))).await,
+            Err(CpuManagerError::GenericError(err)) if format!("{err:#}").contains("legacy set error")
+        );
+
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(SetOperatingPoint(2)),
+            msg_ok_return!(SetOperatingPoint),
+        ));
+        handlers.expect_big_performance_scale(2);
+        node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, Some(2)))
+            .await
+            .unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_max_opp_limit_transient_error_does_not_fallback() {
+        let handlers = Handlers::new();
+        let thermal_state_configs = vec![ThermalStateConfig {
+            cluster_opps: vec![0, 0],
+            min_performance_normperfs: 0.0,
+            static_power_w: 2.0,
+            dynamic_power_per_normperf_w: 1.0,
+        }];
+        let node = handlers
+            .builder(make_default_cluster_configs(), thermal_state_configs)
+            .build_and_init()
+            .await;
+
+        // A non-Unsupported error from SetMaximumOperatingPointLimit propagates without falling
+        // back to SetOperatingPoint or clearing supports_max_opp_limit, and records InRange(0..=2)
+        // instead of querying GetOperatingPoint (which reports instantaneous OPP, not ceiling).
+        handlers.expect_big_performance_scale(2);
+        handlers.big_cluster.add_msg_response_pair((
+            msg_eq!(SetMaximumOperatingPointLimit(2)),
+            Err(CpuManagerError::GenericError(anyhow!("transient failure"))),
+        ));
+        // Pessimistic kernel performance update uses the upper bound of InRange(0..=2) (OPP 2).
+        handlers.expect_big_performance_scale(2);
+        assert_matches!(
+            node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, Some(2))).await,
+            Err(CpuManagerError::GenericError(err)) if format!("{err:#}").contains("transient failure")
+        );
+
+        // Retrying the same ceiling (OPP 2) still invokes SetMaximumOperatingPointLimit rather than
+        // short-circuiting as Known(2).
+        handlers.expect_big_opp(2);
+        node.handle_message(&Message::SetMaxFrequency(BIG_CLUSTER_INDEX as u64, Some(2)))
+            .await
+            .unwrap();
     }
 }

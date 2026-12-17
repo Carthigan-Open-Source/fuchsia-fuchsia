@@ -34,6 +34,9 @@ drivers against adversarial `.lean` fixtures to verify that:
       `unsafe` declarations (including nullary `unsafeIO` pre-`main`
       initializers in `proof` modules), and `--allow-axiom=lcProof` are
       rejected across all roles.
+  12. Two-root merged `LEAN_PATH` builds succeed with symlinked dependency
+      `.olean`s, still reject `skipKernelTC` declarations via `leanchecker`,
+      and fail when two roots supply conflicting `.olean`s for the same module.
 """
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
@@ -515,6 +518,57 @@ EOF
 compile_mod "neg/ValidModCtorIdx.lean" "neg.ValidModCtorIdx" "proof" "1" "" \
   -DwarningAsError=true
 run_audit --module=neg.ValidModCtorIdx:proof
+
+# 12. Two-root merged `LEAN_PATH`: symlinked deps, `skipKernelTC`, and conflicts.
+mkdir -p "$work/out_a/neg" "$work/out_b/neg" "$work/out_c/neg"
+cat > "$work/src/neg/RootADep.lean" <<'EOF'
+def rootAVal : Nat := 1
+EOF
+"$compile_driver" "$lean_dir" "$work/src/neg/RootADep.lean" "neg/RootADep.lean" \
+  "neg.RootADep" "trusted" "0" "$work/out_a/neg/RootADep.olean" "$work/out_a" \
+  "" "" -DwarningAsError=true
+
+cat > "$work/src/neg/RootBGood.lean" <<'EOF'
+import neg.RootADep
+theorem rootBOk : rootAVal = 1 := rfl
+EOF
+"$compile_driver" "$lean_dir" "$work/src/neg/RootBGood.lean" "neg/RootBGood.lean" \
+  "neg.RootBGood" "proof" "0" "$work/out_b/neg/RootBGood.olean" "$work/out_b" \
+  "$work/out_a" "$work/out_a/neg/RootADep.olean" \
+  --vx-dep-olean "$work/out_a/neg/RootADep.olean" -DwarningAsError=true
+
+cat > "$work/src/neg/RootBForged.lean" <<'EOF'
+import neg.RootADep
+import Lean
+set_option debug.skipKernelTC true
+open Lean in
+run_meta do
+  addDecl (.thmDecl {
+    name := `forgedFalseMerged
+    levelParams := []
+    type := mkConst ``False
+    value := mkConst ``True.intro
+  })
+EOF
+expect_fail "skipKernelTC across merged roots" "declaration type mismatch" \
+  "$compile_driver" "$lean_dir" "$work/src/neg/RootBForged.lean" "neg/RootBForged.lean" \
+  "neg.RootBForged" "proof" "0" "$work/out_b/neg/RootBForged.olean" "$work/out_b" \
+  "$work/out_a" "$work/out_a/neg/RootADep.olean" \
+  --vx-dep-olean "$work/out_a/neg/RootADep.olean" -DwarningAsError=true
+
+cat > "$work/src/neg/RootADepConflict.lean" <<'EOF'
+def rootAVal : Nat := 2
+EOF
+"$compile_driver" "$lean_dir" "$work/src/neg/RootADepConflict.lean" "neg/RootADep.lean" \
+  "neg.RootADep" "trusted" "0" "$work/out_c/neg/RootADep.olean" "$work/out_c" \
+  "" "" -DwarningAsError=true
+
+expect_fail "conflicting artifact across merged roots" "conflicting Lean artifact" \
+  "$compile_driver" "$lean_dir" "$work/src/neg/RootBGood.lean" "neg/RootBGood.lean" \
+  "neg.RootBGood" "proof" "0" "$work/out_b/neg/RootBGood.olean" "$work/out_b" \
+  "$work/out_a:$work/out_c" "$work/out_a/neg/RootADep.olean:$work/out_c/neg/RootADep.olean" \
+  --vx-dep-olean "$work/out_a/neg/RootADep.olean" \
+  --vx-dep-olean "$work/out_c/neg/RootADep.olean" -DwarningAsError=true
 
 echo "ok" > "$stamp"
 """,

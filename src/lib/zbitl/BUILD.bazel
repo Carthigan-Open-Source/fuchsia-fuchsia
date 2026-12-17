@@ -127,7 +127,9 @@ fx_cc_library(
     # exist; Bazel visibility is narrowed to migrated callers.
     # Includes //src/sys/early_boot_instrumentation.
     # Includes //src/graphics/display/drivers/intel-display.
+    # Includes //src/firmware/lib/zbi/test.
     visibility = [
+        "//src/firmware/lib/zbi/test:__pkg__",
         "//src/graphics/display/drivers/intel-display:__pkg__",
         "//src/sys/early_boot_instrumentation:__pkg__",
         "//src/sys/early_boot_instrumentation/test:__pkg__",

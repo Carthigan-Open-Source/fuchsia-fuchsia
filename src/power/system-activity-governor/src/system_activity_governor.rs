@@ -675,7 +675,10 @@ impl LeaseManager {
         loop_detector: Option<std::rc::Rc<NoSuspendDetector>>,
     ) -> Result<fsystem::LeaseToken> {
         let (server_token, client_token) = fsystem::LeaseToken::create();
-        let lease_token = server_token.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
+        // Back the client's lease with a Power Broker lease that only SAG holds. If Power Broker
+        // watched the client's token itself, it could lower Application Activity before SAG had
+        // recorded that the client dropped its lease.
+        let (broker_lease, broker_lease_server) = fbroker::LeaseToken::create();
 
         log::debug!("Acquiring application activity lease for '{}'", name);
         let sag_event_logger = self.sag_event_logger.clone();
@@ -688,7 +691,7 @@ impl LeaseManager {
 
         self.topology
             .lease(fbroker::LeaseSchema {
-                lease_token: Some(lease_token),
+                lease_token: Some(broker_lease_server),
                 lease_name: Some(name.clone()),
                 dependencies: Some(vec![fbroker::LeaseDependency {
                     requires_token: Some(
@@ -783,6 +786,9 @@ impl LeaseManager {
             if let Some(detector) = loop_detector {
                 detector.on_lease_dropped();
             }
+
+            // Release the Power Broker lease only now that the drop is recorded.
+            drop(broker_lease);
         })
         .detach();
 
@@ -1856,17 +1862,10 @@ impl SystemActivityGovernor {
         &self,
         responder: fsystem::ActivityGovernorGetPowerElementsResponder,
     ) {
-        let result = responder.send(fsystem::PowerElements {
-            application_activity: Some(fsystem::ApplicationActivity {
-                assertive_dependency_token: Some(
-                    self.application_activity
-                        .assertive_dependency_token()
-                        .expect("token not registered"),
-                ),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        // No element is exposed through this method. In particular there is no token for
+        // Application Activity: it can only be raised with a lease taken from SAG, so that SAG
+        // can account for every holder.
+        let result = responder.send(fsystem::PowerElements::default());
 
         if let Err(error) = result {
             log::warn!(

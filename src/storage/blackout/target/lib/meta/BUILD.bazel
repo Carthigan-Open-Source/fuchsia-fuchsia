@@ -9,5 +9,8 @@ package(default_applicable_licenses = ["//:license"])
 cml_shard(
     name = "blackout.shard",
     shard = "blackout.shard.cml",
-    visibility = ["//src/storage/blackout/target/fvm-minfs-random-op:__pkg__"],
+    visibility = [
+        "//src/storage/blackout/target/blackout-integration:__pkg__",
+        "//src/storage/blackout/target/fvm-minfs-random-op:__pkg__",
+    ],
 )

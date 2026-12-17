@@ -4,6 +4,8 @@
 
 """Main entry point for Fuchsia SHAC checks."""
 
+load("@generic-checks//ifttt.star", "ifttt")
+
 # keep-sorted start
 load("./bazel.star", "register_bazel_checks")
 load("./bazel_migration.star", "register_bazel_migration_checks")
@@ -43,9 +45,13 @@ def register_all_checks():
     registered by the root shac.star file, not at the top level of any `load`ed
     file.
     """
-    shac.register_check(keep_sorted)
     shac.register_check(bug_urls)
     shac.register_check(confusing_characters)
+
+    # Vendored Bazel dependencies (e.g. rules_cc) contain upstream
+    # LINT.ThenChange(https://...) directives that are not valid repo paths.
+    shac.register_check(ifttt.with_args(glob = ["**", "!/third_party/bazel_vendor/**"]))
+    shac.register_check(keep_sorted)
 
     # keeps-sorted start
     register_bazel_checks()

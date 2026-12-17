@@ -10,6 +10,8 @@ and `ghoneydew` (`//vendor/google/testing/lacewing/ghoneydew`), including:
 * How single-implementation vs. multi-implementation modules are organized so
   IDE "Go to Definition" navigates directly to concrete implementations while
   preserving `abc.ABC` contract checks
+* Exception hierarchy, placement, and naming guidelines across all three
+  categories
 * Step-by-step instructions for creating a new affordance, transport, or
   auxiliary device
 
@@ -57,7 +59,7 @@ are summarized below:
 | **`verify_supported()`** | Required (called in `__init__()`) | Required (called in `__init__()`) | Not applicable (external lab hardware) |
 | **Runtime availability** | Not applicable | Inherited from [Transport](../honeydew/transports/transport.py) (`is_available`, `set_available()`); `Transport.__init_subclass__` automatically wraps every public sync/async instance method and property with `@transport.ensure_available` (raising `errors.NotEnabledError` when unavailable). Use `@transport.allow_when_unavailable` only for explicit opt-outs | Not applicable |
 | **How `FuchsiaDevice` exposes it** | `@properties.Affordance` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@properties.Transport` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@property def <name>` and `set_<name>()` on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) (or [USB](../honeydew/affordances/usb/usb.py) for `UsbPowerHub`), initialized automatically via `<Name>.from_config()` (`set_<name>()` is only needed for runtime overrides or dynamic fallback injection) |
-| **Multi-impl selection** | `honeydew_config` (`config["affordances"]["<name>"]["implementation"]`) on `FuchsiaDevice`, or overridden in [device_classes](../honeydew/device_classes/) | Selected on `FuchsiaDevice` or overridden in [device_classes](../honeydew/device_classes/) | Strictly config-driven via `<Name>.from_config(device_config)` reading `config["auxiliary_devices"]["<name>"]` (populated by [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) when `DMC_PATH` is set in infra, or forwarded from Mobly testbed `auxiliary_devices.<name>` by [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)) |
+| **Multi-impl selection** | `honeydew_config` (`config["affordances"]["<name>"]["implementation"]`) on `FuchsiaDevice`, or overridden in [device_classes](../honeydew/device_classes/) | Selected on `FuchsiaDevice` or overridden in [device_classes](../honeydew/device_classes/) | Config-driven via `<Name>.from_config(device_config)` reading `config["auxiliary_devices"]["<name>"]` (`implementation` + `hardware`, populated by [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) when `DMC_PATH` is set in infra, or forwarded from Mobly testbed `auxiliary_devices.<name>` by [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)); or selected via custom `honeydew_config["auxiliary_devices"]["<name>"]` options in `FuchsiaDevice` when the implementation requires live Honeydew transports (e.g., `use_cable_breaker` in `FuchsiaDevice.usb`) |
 | **1-impl examples** | [hello_world](../honeydew/affordances/hello_world/), [rtc](../honeydew/affordances/rtc/), [tracing](../honeydew/affordances/tracing/) | [serial](../honeydew/transports/serial/), [adb](../honeydew/transports/adb/) | Single-implementation lab hardware module `<name>.py` |
 | **Multi-impl / cross-repo examples** | [hello_fuchsia](../honeydew/affordances/hello_fuchsia/), [system_power_state_controller](../honeydew/affordances/power/system_power_state_controller/) | [ffx](../honeydew/transports/ffx/) (`FfxImpl`, `FFXWithMonitor`) | [power_switch](../honeydew/auxiliary_devices/power_switch/), [usb_power_hub](../honeydew/auxiliary_devices/usb_power_hub/) |
 
@@ -122,6 +124,18 @@ contracts via an ABC whenever multiple implementations exist:
        testbed YAML by
        [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)
        for local runs.
+     * **Exception for transport-backed auxiliary devices** (such as
+       [UsbPowerHubUsingCableBreaker](../honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_cable_breaker.py)):
+       if an implementation operates on-device via Honeydew transports (such as
+       `serial` or `ffx`) rather than static external hardware parameters,
+       `create_device_from_config()` cannot supply those transports via
+       `**hardware`. Instead, configure custom selector/option keys under
+       `config["auxiliary_devices"]["<name>"]` (for example,
+       `{"use_cable_breaker": true, "reconnect_duration_sec": 10}`, passed via
+       `honeydew_config` in `BUILD.gn` or `auxiliary_devices.<name>` in a Mobly
+       testbed YAML), construct the instance with its transports in
+       `FuchsiaDevice` when enabled, and fall back to `<Name>.from_config()`
+       otherwise (see `FuchsiaDevice.usb`).
 
 ### Transitioning Between Single and Multiple Implementations
 
@@ -160,6 +174,10 @@ contracts via an ABC whenever multiple implementations exist:
        `hardware`) in their Mobly testbed YAML (or
        `config["auxiliary_devices"]["<name>"]`), no changes to `FuchsiaDevice`,
        `from_config()`, `mobly_controller`, or `mobly_driver` are needed.
+       (However, if the new implementation depends on Honeydew transports such
+       as `serial` or `ffx` instead of static `hardware` kwargs, parse its
+       selector options from `self._config["auxiliary_devices"]["<name>"]` on
+       `FuchsiaDevice` before calling `<Name>.from_config()`.)
   5. **Cross-repo 2nd implementation (`1` in `honeydew` + `1` in `ghoneydew`)**:
      * In `honeydew`: define the ABC `class <Name>` in `<name>.py`, implement
        the `honeydew` concrete class in `<name>_using_<impl>.py`, and add
@@ -178,6 +196,100 @@ contracts via an ABC whenever multiple implementations exist:
      `<name>_using_<remaining_impl>.py`, and rename its unit test to
      `<name>_test.py` (and remove `<name>.<Name>` from `_CROSS_REPO_ABCS` if it
      was a cross-repo ABC).
+
+## Exception Guidelines
+
+All Honeydew and gHoneydew exceptions follow one consistent hierarchy and layout
+(enforced automatically for Honeydew by
+[architecture_test.py](../tests/unit_tests/architecture_test.py)):
+
+```python
+# honeydew/errors.py
+class HoneydewError(Exception): ...
+class HoneydewTimeoutError(HoneydewError): ...
+class TransportError(HoneydewError): ...
+class TransportConnectionError(TransportError): ...
+class AffordanceError(HoneydewError): ...
+class AuxiliaryDeviceError(HoneydewError): ...
+
+# honeydew/transports/<name>/errors.py (example: ffx)
+class FfxError(errors.TransportError): ...
+class FfxCommandError(FfxError): ...
+class FfxConnectionError(errors.TransportConnectionError, FfxError): ...
+class FfxMonitorNotRunningError(FfxConnectionError): ...
+class FfxTimeoutError(FfxError, errors.HoneydewTimeoutError): ...
+
+# honeydew/affordances/<name>/errors.py (example: tracing)
+class TracingError(errors.AffordanceError): ...
+class TracingStateError(TracingError): ...
+
+# honeydew/auxiliary_devices/<name>/errors.py (example: power_switch)
+class PowerSwitchError(errors.AuxiliaryDeviceError): ...
+```
+
+1. **Root exception (`HoneydewError`)**: `errors.HoneydewError(Exception)` in
+   [honeydew/errors.py](../honeydew/errors.py) is the root base class for all
+   public Honeydew and gHoneydew domain exceptions. Internal control-flow
+   markers (`control_flows.RetriableError` and
+   `control_flows.RetryAbortingError`) are the only exception.
+2. **Category and cross-cutting base errors**: Shared bases live in
+   [honeydew/errors.py](../honeydew/errors.py):
+   * `errors.TransportError(errors.HoneydewError)`: base for all transports.
+   * `errors.AffordanceError(errors.HoneydewError)`: base for all affordances.
+   * `errors.AuxiliaryDeviceError(errors.HoneydewError)`: base for all
+     auxiliary devices.
+   * `errors.TransportConnectionError(errors.TransportError)`: base for all
+     transport `check_connection()` failures.
+   * `errors.HoneydewTimeoutError(errors.HoneydewError)`: shared base for all
+     Honeydew timeout errors.
+3. **One base error per module**: Every transport, affordance, and auxiliary
+   device defines a single base error `<Name>Error` inheriting only from its
+   category base (`TransportError`, `AffordanceError`, or
+   `AuxiliaryDeviceError`).
+4. **Transport connection errors**: Any transport implementing
+   `check_connection()` defines
+   `<Transport>ConnectionError(errors.TransportConnectionError, <Transport>Error)`
+   and raises it (or a subclass such as `AdbUnauthorizedError` or
+   `FfxMonitorNotRunningError`) on `check_connection()` failures. Do not define
+   an unused `<Transport>ConnectionError` for transports without
+   `check_connection()`.
+5. **Timeout errors**: Any transport (outside `check_connection()`), affordance,
+   or auxiliary device with timeout paths defines
+   `<Name>TimeoutError(<Name>Error, errors.HoneydewTimeoutError)` once a timeout
+   path raises it.
+6. **All other domain errors**: Every other public exception defined by a
+   transport, affordance, or auxiliary device inherits from its `<Name>Error`
+   (or a more specific subclass of `<Name>Error`). Define subclasses in
+   `<name>/errors.py` only for distinct, actionable failure categories callers
+   handle differently (such as timeouts, connection errors, or specific
+   state/protocol errors); do not create per-implementation subclasses mirroring
+   `<Name>Using<Impl>` (for example, `PowerSwitchPduError`,
+   `PowerSwitchSynaccessError`, `PowerSwitchTimekeeperError`, or
+   `HelloFuchsiaFfxError`). Raise `<Name>Error` directly with backend details in
+   the error message. Intentional control-flow mixins such as
+   `control_flows.RetryAbortingError` remain allowed alongside `<Name>Error`.
+7. **Location, naming, and private internal exceptions**: Define public module
+   exceptions in `<category>/<name>/errors.py` (never inside
+   implementation/config files or nested `utils/errors.py`). Name the base class
+   `<Name>Error` without redundant `Honeydew` or `Affordance` affixes (for
+   example, `WlanError` and `HelloWorldError`, not `HoneydewWlanError` or
+   `HelloWorldAffordanceError`). Cross-repo gHoneydew implementations (such as
+   `PowerSwitchUsingTimekeeper` and `UsbPowerHubUsingTimekeeper`) raise
+   Honeydew's `<Name>Error` directly rather than defining per-implementation
+   subclasses. Implementation-only helper exceptions stay inside their
+   implementation module (never in `<name>/errors.py`), must be `_`-prefixed
+   (for example, `_ParsePDUResponseError` in `power_switch_using_synaccess.py`
+   or `_AbortingNotSupportedError` in `ui_navigation.py`), must inherit from
+   `errors.HoneydewError` (or `control_flows.RetriableError` /
+   `RetryAbortingError`, never `OSError` or `HostCmdError`), and must never
+   escape public methods (catch internally and re-raise as `<Name>Error` with
+   `raise ... from err`).
+8. **No `OSError` or `HostCmdError` inheritance**: Never inherit Honeydew
+   exceptions from Python's built-in `OSError` (including `TimeoutError` and
+   `ConnectionError`), so `except OSError:` blocks never swallow Honeydew
+   errors. Do not inherit from `errors.HostCmdError` either; reserve
+   `HostCmdError` for `host_shell.run()` and translate it into a domain error
+   with `raise ... from err`.
 
 ## Step-by-Step Creation Guide
 
@@ -209,13 +321,12 @@ examples):
 
 4. Create optional helper modules if needed:
    * `errors.py` (for example,
-     [hello_world/errors.py](../honeydew/affordances/hello_world/errors.py) or
-     [serial/errors.py](../honeydew/transports/serial/errors.py)) to define
-     domain-specific exceptions inheriting from `errors.HoneydewError`. A
-     transport defines one base error, `<Name>Error(errors.TransportError)`,
-     and every other error of that transport inherits it (connection errors
-     also inherit `errors.TransportConnectionError`, and timeout errors also
-     inherit `errors.HoneydewTimeoutError`); `architecture_test.py` checks this.
+     [hello_world/errors.py](../honeydew/affordances/hello_world/errors.py),
+     [serial/errors.py](../honeydew/transports/serial/errors.py), or
+     [power_switch/errors.py](../honeydew/auxiliary_devices/power_switch/errors.py))
+     following the [Exception Guidelines](#exception-guidelines) above (one
+     `<Name>Error` base inheriting `TransportError`, `AffordanceError`, or
+     `AuxiliaryDeviceError`, with all other domain exceptions inheriting it).
    * `types.py` (for example,
      [hello_fuchsia/types.py](../honeydew/affordances/hello_fuchsia/types.py) or
      [fastboot/types.py](../honeydew/transports/fastboot/types.py)) to define
@@ -288,6 +399,10 @@ examples):
      `honeydew_config = { affordances = { <name> = { implementation = "<impl>" } } }`
      (see
      [hello_fuchsia/tests/functional_tests/BUILD.gn](../honeydew/affordances/hello_fuchsia/tests/functional_tests/BUILD.gn)).
+     Similarly, transport-backed auxiliary device implementations can be enabled
+     per `python_mobly_test` target via
+     `honeydew_config = { auxiliary_devices = { <name> = { ... } } }` (see
+     [usb/tests/functional_tests/BUILD.gn](../honeydew/affordances/usb/tests/functional_tests/BUILD.gn)).
 
 8. Wire unit tests into Honeydew's root [BUILD.gn](../BUILD.gn) by adding
    `"honeydew/<category>/<name>/tests/unit_tests:tests"` to
@@ -337,18 +452,25 @@ examples):
       * If adding a **new implementation of an existing auxiliary device** (such
         as a new `PowerSwitch` or `UsbPowerHub` implementation), accept any
         per-device connection details (such as `outlet` or `port`) in
-        `__init__()` so operational methods remain zero-argument. No changes to
-        `FuchsiaDevice`, `<Name>.from_config()`, or `mobly_controller` are
-        needed because `<Name>.from_config(device_config)` delegates via
-        [config.py](../honeydew/auxiliary_devices/config.py) to resolve
-        `implementation["module"]` / `implementation["class"]` and `**hardware`
-        (optional, defaulting to `{}`) directly from
-        `config["auxiliary_devices"]["<name>"]` (forwarded from
-        `auxiliary_devices.<name>` in the Mobly testbed YAML by
-        [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py),
-        or populated by
-        [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) for
-        infra DMC implementations when `DMC_PATH` is set).
+        `__init__()` so operational methods remain zero-argument.
+        * For **external / static-hardware implementations**, no changes to
+          `FuchsiaDevice`, `<Name>.from_config()`, or `mobly_controller` are
+          needed because `<Name>.from_config(device_config)` delegates via
+          [config.py](../honeydew/auxiliary_devices/config.py) to resolve
+          `implementation["module"]` / `implementation["class"]` and
+          `**hardware` (optional, defaulting to `{}`) directly from
+          `config["auxiliary_devices"]["<name>"]` (forwarded from
+          `auxiliary_devices.<name>` in the Mobly testbed YAML by
+          [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py),
+          or populated by
+          [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py)
+          for infra DMC implementations when `DMC_PATH` is set).
+        * For **transport-backed implementations** that require Honeydew
+          transports (`serial`, `ffx`, etc.), read custom selector options from
+          `self._config["auxiliary_devices"]["<name>"]` in `FuchsiaDevice` and
+          instantiate the implementation with those transports when selected,
+          falling back to `<Name>.from_config()` otherwise (see
+          `FuchsiaDevice.usb`).
       * If creating a **new category of auxiliary device**, define
         `<Name>.from_config(device_config) -> <Name> | None` on `<name>.<Name>`
         delegating to `create_device_from_config()` in

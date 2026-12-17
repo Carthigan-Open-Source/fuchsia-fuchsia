@@ -17,8 +17,5 @@ group("nonhardware_tests") {
 
 group("integration") {
   testonly = true
-  deps = [
-    "conformance",
-    "integration",
-  ]
+  deps = [ "integration" ]
 }

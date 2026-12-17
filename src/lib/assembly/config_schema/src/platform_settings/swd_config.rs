@@ -6,6 +6,7 @@ use assembly_container::WalkPaths;
 use camino::Utf8PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU16;
 
 /// Default delivery blob type used by pkg-resolver and package publishing when unspecified.
 pub const DEFAULT_DELIVERY_BLOB_TYPE: u32 = 1;
@@ -64,6 +65,20 @@ pub struct SwdConfig {
     /// Defaults to 1.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_blob_type: Option<u32>,
+
+    /// The maximum number of blobs that `pkg-cache` can fetch concurrently
+    /// during package resolution and OTAs (`system-updater` is configured with
+    /// additional headroom above this limit to keep `pkg-cache`'s queue fed).
+    ///
+    /// Only supported on `Standard` and `Utility` feature set levels. If unset,
+    /// `pkg-cache` and `system-updater` choose their own defaults.
+    // `Option` is intentional here (rather than encoding a default in the
+    // schema): when unset, assembly routes `void` so the components own their
+    // defaults, and products that explicitly pin the current default value
+    // still serialize it into `product_configuration.json` rather than having
+    // `skip_serializing_if` strip it if the default later changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_fetch_concurrency_limit: Option<NonZeroU16>,
 }
 
 /// The trust store to use for SWD.

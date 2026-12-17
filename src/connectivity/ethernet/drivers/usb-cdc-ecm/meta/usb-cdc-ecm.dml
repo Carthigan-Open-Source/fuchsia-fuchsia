@@ -41,4 +41,7 @@
             ],
         },
     },
+    use: [
+        { service: "fuchsia.hardware.usb.UsbService" },
+    ],
 }

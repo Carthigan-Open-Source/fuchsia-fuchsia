@@ -210,7 +210,7 @@ def main():
     log_regex = re.compile(f"(?:\.\./)*([^:]*):\d*:\d*:.*({issue})")
 
     if fx_build_log:
-        with open(fx_build_log, "r") as f:
+        with open(fx_build_log) as f:
             build_out = f.readlines()
     else:
         # Harvest all compilation errors

@@ -162,7 +162,7 @@ async fn test_disable_failure_preserves_sink_session() {
     tcpc.assert_event_count(|e| matches!(e, CallbackEvent::PortEnabling { .. }), 0);
 }
 
-/// Verifies that when `FORCE_OPEN` fails during `Attached.SRC`, `cut_sourced_vbus` and
+/// Verifies that when `FORCE_OPEN` fails during `Attached.SRC`, `cut_sourced_power` and
 /// `on_partner_detached` stop VBUS and hold the partner in `AttachWait.SRC` without resampling,
 /// re-sourcing VBUS, or issuing `Look4Connection` against stale terminations.
 #[fuchsia::test(logging = false)]
@@ -353,7 +353,7 @@ async fn test_recover_from_reset_with_stuck_source_disables_port() {
             CallbackEvent::Detached { lease: false },
             CallbackEvent::PortReset { source: true, role_writes, lease: false },
             CallbackEvent::PortDisabled {
-                reason: DisableReason::VbusSourceStuck { detached_partner: true },
+                reason: DisableReason::SourceStuck { detached_partner: true },
                 role: Some(RoleControl::FORCE_OPEN),
                 lease: false,
             },
@@ -511,7 +511,7 @@ async fn test_recover_from_reset_retries_vbus_source_cut_and_surfaces_persistent
     tcpc.assert_has_event(|e| matches!(e, CallbackEvent::PortReset { source: true, .. }));
 
     // 2. Persistent `write_vbus_source(false)` failure while enabled forces the port into
-    // `Disabled(VbusSourceStuck)` with `FORCE_OPEN` so `Rp` is removed from CC.
+    // `Disabled(SourceStuck)` with `FORCE_OPEN` so `Rp` is removed from CC.
     settle_cc(&tcpc, SRC_CC1).await;
     tcpc.set_cc(OPEN);
     tcpc.set_vsafe0v(false);
@@ -523,7 +523,7 @@ async fn test_recover_from_reset_retries_vbus_source_cut_and_surfaces_persistent
     assert!(!tcpc.is_vbus_discharge_armed());
     assert!(!tcpc.discharge_writes().contains(&true));
     assert_eq!(tcpc.telemetry().reset_recovery_count, 1);
-    assert_eq!(tcpc.telemetry().vbus_source_stuck_count, 1);
+    assert_eq!(tcpc.telemetry().source_stuck_count, 1);
 
     // 3. Persistent `write_vbus_source(false)` failure on an already-disabled port with a stuck
     // VBUS source also returns `Err` and skips `reset_recovery_count`.
@@ -549,8 +549,9 @@ fn test_enable_holds_cc_open_for_error_recovery() {
     let one_ms = fasync::MonotonicDuration::from_millis(1);
     let error_recovery =
         fasync::MonotonicDuration::from_nanos(DEFAULT_T_ERROR_RECOVERY.into_nanos());
-    let tcpc = FakeTcpc::new_drp_with_port(
-        TypecPort::new(scope.to_handle())
+    let tcpc = FakeTcpc::new_drp_with_config(
+        &scope,
+        TypecConfig::new()
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE),
@@ -634,7 +635,7 @@ async fn test_disable_failure_when_vbus_source_stays_on() {
     tcpc.assert_event_count(|e| matches!(e, CallbackEvent::PortEnabling { .. }), 0);
     tcpc.assert_event_count(|e| matches!(e, CallbackEvent::PortDisabled { .. }), 1);
     let telemetry = tcpc.telemetry();
-    assert_eq!((telemetry.disconnect_count, telemetry.vbus_source_stuck_count), (1, 1));
+    assert_eq!((telemetry.disconnect_count, telemetry.source_stuck_count), (1, 1));
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert!(tcpc.is_vbus_source_enabled());
     assert!(tcpc.set_enabled(true, None).await.is_err());
@@ -778,7 +779,7 @@ async fn test_disabled_state_and_reenable() {
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
-        vbus_source_stuck_count: 0u64,
+        source_stuck_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,
         reset_recovery_count: 0u64,
@@ -970,8 +971,9 @@ fn test_disable_from_attached_source_discharges_residual_vbus() {
     assert_eq!(
         h.tcpc.hw_writes(),
         vec![
-            HwWrite::Role(RoleControl::FORCE_OPEN),
             HwWrite::Source(false),
+            HwWrite::ClearAttached,
+            HwWrite::Role(RoleControl::FORCE_OPEN),
             HwWrite::Discharge(true),
             HwWrite::Sink(false),
         ]
@@ -1214,7 +1216,7 @@ fn test_enable_failure_preserves_vsafe0v_timer_when_discharge_armed() {
 async fn test_default_write_role_control_rejects_disable() {
     let scope = fasync::Scope::new();
     let minimal = Arc::new(MinimalTcpc {
-        port: TypecPort::new(scope.to_handle()),
+        port: TypecPort::new(scope.to_handle(), TypecConfig::new()),
         cc: Mutex::new(OPEN),
         vsafe0v: AtomicBool::new(true),
     });

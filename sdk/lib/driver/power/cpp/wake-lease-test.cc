@@ -41,11 +41,7 @@ void PrepFakeSag(
     fbl::RefPtr<fs::Service>& sag,
     std::shared_ptr<fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor>>& bindings,
     async::Loop& loop, std::shared_ptr<SystemActivityGovernor>& sag_server) {
-  zx::event exec_opportunistic, wake_assertive;
-  zx::event::create(0, &exec_opportunistic);
-  zx::event::create(0, &wake_assertive);
-  sag_server =
-      std::make_shared<SystemActivityGovernor>(std::move(wake_assertive), loop.dispatcher());
+  sag_server = std::make_shared<SystemActivityGovernor>(loop.dispatcher());
 
   bindings = std::make_shared<fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor>>();
   sag = fbl::MakeRefCounted<fs::Service>(

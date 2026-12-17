@@ -89,7 +89,6 @@
 pub mod merge;
 pub mod strategy;
 
-use crate::drop_event::DropEvent;
 use crate::errors::FxfsError;
 use crate::filesystem::{
     ApplyContext, ApplyMode, FlushReason, ForceMajor, FxFilesystem, JournalingObject, SyncOptions,
@@ -118,7 +117,7 @@ use crate::serialized_types::{
 use anyhow::{Context, Error, anyhow, bail, ensure};
 use async_trait::async_trait;
 use either::Either::{Left, Right};
-use event_listener::EventListener;
+use event_listener::Event;
 use fprint::TypeFingerprint;
 use fuchsia_async as fasync;
 use fuchsia_inspect::HistogramProperty;
@@ -520,12 +519,6 @@ impl ByteTracking {
             + Saturating(self.uncommitted_allocated_bytes)
             + Saturating(self.committed_deallocated_bytes)
     }
-
-    // Like `unavailable_bytes`, but treats as available the bytes which have been deallocated and
-    // require a device flush to be reused.
-    fn unavailable_after_sync_bytes(&self) -> Saturating<u64> {
-        self.allocated_bytes + Saturating(self.uncommitted_allocated_bytes)
-    }
 }
 
 #[derive(Debug)]
@@ -607,10 +600,10 @@ struct Inner {
     /// allocation will block until the current batch of trimming is finished.
     trim_reserved_bytes: u64,
 
-    /// While a trim is being performed, this listener is set.  When the current batch of extents
-    /// being trimmed have been released (and trim_reserved_bytes is 0), this is signaled.
-    /// This should only be listened to while the allocation_mutex is held.
-    trim_listener: Option<EventListener>,
+    /// Notified (under `inner` lock) whenever a non-empty [`TrimmableExtents`] is dropped and
+    /// `trim_reserved_bytes` returns to 0.  Multiple allocation waiters may subscribe and cancel
+    /// independently without holding `allocation_mutex`.
+    trim_event: Event,
 
     /// This controls how we allocate our free space to manage fragmentation.
     strategy: strategy::BestFit,
@@ -682,24 +675,16 @@ impl Inner {
         total + Saturating(self.unattributed_reserved_bytes)
     }
 
-    // Like `unavailable_bytes`, but treats as available the bytes which have been deallocated and
-    // require a device flush to be reused.
-    fn unavailable_after_sync_bytes(&self) -> Saturating<u64> {
-        let mut total = Saturating(0);
-        for (_, bytes) in &self.owner_bytes {
-            total += bytes.unavailable_after_sync_bytes();
-        }
-        total
-    }
-
-    // Returns the number of bytes which are not tied up in allocations or the current batch of
-    // trimming (treating deallocated bytes pending a sync as available).
+    // Returns the number of bytes which are currently usable for allocation and not tied up in the
+    // current batch of trimming.
     fn bytes_available_not_being_trimmed(&self, device_size: u64) -> Result<u64, Error> {
         device_size
-            .checked_sub(
-                (self.unavailable_after_sync_bytes() + Saturating(self.trim_reserved_bytes)).0,
-            )
+            .checked_sub((self.unavailable_bytes() + Saturating(self.trim_reserved_bytes)).0)
             .ok_or_else(|| anyhow!(FxfsError::Inconsistent))
+    }
+
+    fn needs_sync(&self, device_size: u64) -> bool {
+        self.unavailable_bytes().0 >= device_size
     }
 
     fn add_reservation(&mut self, owner_object_id: Option<u64>, amount: u64) {
@@ -768,10 +753,6 @@ impl Inner {
 pub struct TrimmableExtents<'a> {
     allocator: &'a Allocator,
     extents: Vec<Range<u64>>,
-    // The allocator can subscribe to this event to wait until these extents are dropped.  This way,
-    // we don't fail an allocation attempt if blocks are tied up for trimming; rather, we just wait
-    // until the batch is finished with and then proceed.
-    _drop_event: DropEvent,
 }
 
 impl<'a> TrimmableExtents<'a> {
@@ -779,11 +760,8 @@ impl<'a> TrimmableExtents<'a> {
         &self.extents
     }
 
-    // Also returns an EventListener which is signaled when this is dropped.
-    fn new(allocator: &'a Allocator) -> (Self, EventListener) {
-        let drop_event = DropEvent::new();
-        let listener = drop_event.listen();
-        (Self { allocator, extents: vec![], _drop_event: drop_event }, listener)
+    fn new(allocator: &'a Allocator) -> Self {
+        Self { allocator, extents: Vec::new() }
     }
 
     fn add_extent(&mut self, extent: Range<u64>) {
@@ -793,6 +771,9 @@ impl<'a> TrimmableExtents<'a> {
 
 impl<'a> Drop for TrimmableExtents<'a> {
     fn drop(&mut self) {
+        if self.extents.is_empty() {
+            return;
+        }
         let mut inner = self.allocator.inner.lock();
         for device_range in std::mem::take(&mut self.extents) {
             inner.strategy.free(device_range.clone()).expect("drop trim extent");
@@ -801,6 +782,9 @@ impl<'a> Drop for TrimmableExtents<'a> {
                 .erase(&AllocatorKey { device_range: Extent(device_range) });
         }
         inner.trim_reserved_bytes = 0;
+        if inner.trim_event.total_listeners() > 0 {
+            inner.trim_event.notify(usize::MAX);
+        }
     }
 }
 
@@ -914,6 +898,7 @@ impl Drop for Preallocation {
     }
 }
 
+#[fxfs_trace::trace]
 impl Allocator {
     pub fn new(filesystem: Arc<FxFilesystem>, object_id: u64) -> Allocator {
         let block_size = filesystem.block_size();
@@ -942,7 +927,7 @@ impl Allocator {
                 unattributed_reserved_bytes: 0,
                 committed_deallocated: VecDeque::new(),
                 trim_reserved_bytes: 0,
-                trim_listener: None,
+                trim_event: Event::new(),
                 strategy,
                 allocation_size_histogram: [0; 64],
                 rebuild_strategy_trigger_histogram: [0; 64],
@@ -1163,106 +1148,141 @@ impl Allocator {
         Ok(changed)
     }
 
-    /// Collects up to `extents_per_batch` free extents of size up to `max_extent_size` from
-    /// `offset`.  The extents will be reserved.
-    /// Note that only one `FreeExtents` can exist for the allocator at any time.
+    /// Collects up to `extents_per_batch` free extents, each of size up to `max_extent_size` and
+    /// totaling at most `max_batch_bytes`, starting from `offset`.  `offset` is aligned up to the
+    /// allocator block size, while `max_extent_size` and `max_batch_bytes` are aligned down.  The
+    /// extents will be reserved until the returned [`TrimmableExtents`] is dropped.
+    ///
+    /// Note that only one non-empty [`TrimmableExtents`] can exist for the allocator at any time.
+    #[trace("offset" => offset)]
     pub async fn take_for_trimming(
         &self,
         offset: u64,
-        max_extent_size: usize,
+        max_extent_size: u64,
         extents_per_batch: usize,
+        max_batch_bytes: u64,
     ) -> Result<TrimmableExtents<'_>, Error> {
         let _guard = self.allocation_mutex.lock().await;
 
-        let (mut result, listener) = TrimmableExtents::new(self);
-        if offset >= self.device_size {
+        {
+            let mut inner = self.inner.lock();
+            ensure!(inner.trim_reserved_bytes == 0, FxfsError::AlreadyBound);
+            for device_range in inner.dropped_temporary_allocations.drain(..) {
+                self.temporary_allocations
+                    .erase(&AllocatorKey { device_range: Extent(device_range) });
+            }
+        }
+
+        let mut result = TrimmableExtents::new(self);
+        let Some(offset) = self.block_size.align_up(offset) else {
+            return Ok(result);
+        };
+        let max_extent_size = self.block_size.align_down(max_extent_size);
+        let max_batch_bytes = self.block_size.align_down(max_batch_bytes);
+        if offset >= self.device_size
+            || extents_per_batch == 0
+            || max_extent_size == 0
+            || max_batch_bytes == 0
+        {
             return Ok(result);
         }
-        let mut bytes = 0;
 
-        // We can't just use self.strategy here because it doesn't necessarily hold all
-        // free extent metadata in RAM.
-        let mut layer_set = self.tree.empty_layer_set();
-        layer_set.layers.push((self.temporary_allocations.clone() as Arc<dyn Layer<_, _>>).into());
-        self.tree.add_all_layers_to_layer_set(&mut layer_set);
-        let mut merger = layer_set.merger();
-        let mut iter = self
-            .filter(
-                merger
-                    .query(Query::FullRange(&AllocatorKey {
-                        device_range: Extent::search_key_from_offset(offset),
-                    }))
-                    .await?,
-                false,
-            )
-            .await?;
-        let mut last_offset = offset;
-        'outer: while last_offset < self.device_size {
-            let mut range = match iter.get() {
-                None => {
-                    assert!(last_offset <= self.device_size);
-                    let range = last_offset..self.device_size;
-                    last_offset = self.device_size;
-                    iter.advance().await?;
-                    range
-                }
-                Some(ItemRef { key: AllocatorKey { device_range, .. }, .. }) => {
-                    if device_range.end <= last_offset {
-                        iter.advance().await?;
-                        continue;
+        let mut pending_extents = Vec::new();
+        let mut bytes: u64 = 0;
+
+        {
+            // We can't just use self.strategy here because it doesn't necessarily hold all
+            // free extent metadata in RAM.
+            let mut layer_set = self.tree.empty_layer_set();
+            layer_set
+                .layers
+                .push((self.temporary_allocations.clone() as Arc<dyn Layer<_, _>>).into());
+            self.tree.add_all_layers_to_layer_set(&mut layer_set);
+            let mut merger = layer_set.merger();
+            let mut iter = self
+                .filter(
+                    merger
+                        .query(Query::FullRange(&AllocatorKey {
+                            device_range: Extent::search_key_from_offset(offset),
+                        }))
+                        .await?,
+                    false,
+                )
+                .await?;
+            let mut last_offset = offset;
+            'outer: while last_offset < self.device_size {
+                let mut range = match iter.get() {
+                    None => {
+                        assert!(last_offset <= self.device_size);
+                        let range = last_offset..self.device_size;
+                        last_offset = self.device_size;
+                        range
                     }
-                    if device_range.start <= last_offset {
-                        last_offset = device_range.end;
-                        iter.advance().await?;
-                        continue;
+                    Some(ItemRef { key: AllocatorKey { device_range, .. }, .. }) => {
+                        let (start, end) = (device_range.start, device_range.end);
+                        if end <= last_offset {
+                            iter.advance().await?;
+                            continue;
+                        }
+                        if start <= last_offset {
+                            last_offset = end;
+                            iter.advance().await?;
+                            continue;
+                        }
+                        let range = last_offset..start;
+                        last_offset = end;
+                        range
                     }
-                    let range = last_offset..device_range.start;
-                    last_offset = device_range.end;
-                    iter.advance().await?;
-                    range
+                };
+                debug_assert!(range.start >= offset);
+                while range.start < range.end {
+                    let remaining_batch_bytes = max_batch_bytes - bytes;
+                    let max_chunk_size = std::cmp::min(max_extent_size, remaining_batch_bytes);
+                    let prefix_end =
+                        std::cmp::min(range.start.saturating_add(max_chunk_size), range.end);
+                    let prefix = range.start..prefix_end;
+                    range = prefix.end..range.end;
+                    bytes += prefix.length()?;
+                    pending_extents.push(prefix);
+                    if pending_extents.len() >= extents_per_batch || bytes >= max_batch_bytes {
+                        break 'outer;
+                    }
                 }
-            };
-            if range.start < offset {
-                continue;
+                if last_offset < self.device_size {
+                    iter.advance().await?;
+                }
             }
+        }
 
-            // 'range' is based on the on-disk LSM tree. We need to check against any uncommitted
-            // allocations and remove temporarily allocate the range for ourselves.
+        if pending_extents.is_empty() {
+            return Ok(result);
+        }
+
+        result.extents.reserve_exact(pending_extents.len());
+        {
             let mut inner = self.inner.lock();
-
-            while range.start < range.end {
-                let prefix =
-                    range.start..std::cmp::min(range.start + max_extent_size as u64, range.end);
-                range = prefix.end..range.end;
-                bytes += prefix.length()?;
-                // We can assume the following are safe because we've checked both LSM tree and
-                // temporary_allocations while holding the lock.
-                inner.strategy.remove(prefix.clone());
+            ensure!(
+                (Saturating(bytes) + inner.unavailable_bytes()).0 <= self.device_size,
+                FxfsError::Inconsistent
+            );
+            for prefix in pending_extents {
+                // We can assume the following are safe because we've checked both the LSM tree and
+                // temporary_allocations while holding `allocation_mutex`.
                 self.temporary_allocations.insert(AllocatorItem {
                     key: AllocatorKey { device_range: Extent(prefix.clone()) },
                     value: AllocatorValue::Abs { owner_object_id: INVALID_OBJECT_ID, count: 1 },
                 })?;
+                inner.strategy.remove(prefix.clone());
                 result.add_extent(prefix);
-                if result.extents.len() == extents_per_batch {
-                    break 'outer;
-                }
             }
-            if result.extents.len() == extents_per_batch {
-                break 'outer;
-            }
-        }
-        {
-            let mut inner = self.inner.lock();
-
-            ensure!(inner.trim_reserved_bytes == 0, FxfsError::AlreadyBound);
-            inner.trim_listener = Some(listener);
             inner.trim_reserved_bytes = bytes;
-            debug_assert!(
-                (Saturating(inner.trim_reserved_bytes) + inner.unavailable_bytes()).0
-                    <= self.device_size
-            );
         }
         Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim_reserved_bytes(&self) -> u64 {
+        self.inner.lock().trim_reserved_bytes
     }
 
     /// Returns all objects that exist in the parent store that pertain to this allocator.
@@ -1296,8 +1316,7 @@ impl Allocator {
         // up with committed deallocated bytes, but we might want to trigger a sync if we're low
         // and there happens to be a lot of deallocated bytes as that might mean we can fully
         // satisfy allocation requests.
-        let inner = self.inner.lock();
-        inner.unavailable_bytes().0 >= self.device_size
+        self.inner.lock().needs_sync(self.device_size)
     }
 
     fn is_system_store(&self, owner_object_id: u64) -> bool {
@@ -1645,64 +1664,67 @@ impl Allocator {
             self.rebuild_strategy().await?;
         }
 
-        #[allow(clippy::never_loop)] // Loop used as a for {} else {}.
-        let guard = 'sync: loop {
-            // Cap number of sync attempts before giving up on finding free space.
-            for _ in 0..10 {
-                {
-                    let guard = self.allocation_mutex.lock().await;
+        let mut sync_attempts = 0;
+        let guard = loop {
+            let trim_listener = {
+                let guard = self.allocation_mutex.lock().await;
+                let mut inner = self.inner.lock();
 
-                    if !self.needs_sync() {
-                        break 'sync guard;
+                if inner.needs_sync(self.device_size) {
+                    None
+                } else {
+                    // If trimming would be the reason that this allocation gets cut short, drop
+                    // `allocation_mutex` and wait for the current trim batch to finish before
+                    // retrying so other allocator operations are not stalled.
+                    let avail = self
+                        .device_size
+                        .checked_sub(inner.unavailable_bytes().0)
+                        .ok_or(FxfsError::Inconsistent)?;
+                    let free_and_not_being_trimmed =
+                        inner.bytes_available_not_being_trimmed(self.device_size)?;
+                    if free_and_not_being_trimmed < std::cmp::min(len, avail) {
+                        debug_assert!(inner.trim_reserved_bytes > 0);
+                        Some(inner.trim_event.listen())
+                    } else {
+                        inner.allocation_size_histogram
+                            [std::cmp::min(63, len / self.block_size) as usize] += 1;
+                        break guard;
                     }
                 }
+            };
 
-                // All the free space is currently tied up with deallocations, so we need to sync
-                // and flush the device to free that up.
-                //
-                // We can't hold the allocation lock whilst we sync here because the allocation lock
-                // is also taken in apply_mutations, which is called when journal locks are held,
-                // and we call sync here which takes those same locks, so it would have the
-                // potential to result in a deadlock.  Sync holds its own lock to guard against
-                // multiple syncs occurring at the same time, and we can supply a precondition that
-                // is evaluated under that lock to ensure we don't sync twice if we don't need to.
-                self.filesystem
-                    .upgrade()
-                    .unwrap()
-                    .sync(SyncOptions {
-                        flush_device: true,
-                        precondition: Some(Box::new(|| self.needs_sync())),
-                        ..Default::default()
-                    })
-                    .await?;
+            if let Some(listener) = trim_listener {
+                listener.await;
+                continue;
             }
-            bail!(
-                anyhow!(FxfsError::NoSpace).context("Sync failed to yield sufficient free space.")
-            );
+
+            if sync_attempts >= 10 {
+                bail!(
+                    anyhow!(FxfsError::NoSpace)
+                        .context("Sync failed to yield sufficient free space.")
+                );
+            }
+            sync_attempts += 1;
+
+            // All the free space is currently tied up with deallocations, so we need to sync
+            // and flush the device to free that up.
+            //
+            // We can't hold the allocation lock whilst we sync here because the allocation lock
+            // is also taken in apply_mutations, which is called when journal locks are held,
+            // and we call sync here which takes those same locks, so it would have the
+            // potential to result in a deadlock.  Sync holds its own lock to guard against
+            // multiple syncs occurring at the same time, and we can supply a precondition that
+            // is evaluated under that lock to ensure we don't sync twice if we don't need to.
+            self.filesystem
+                .upgrade()
+                .unwrap()
+                .sync(SyncOptions {
+                    flush_device: true,
+                    precondition: Some(Box::new(|| self.needs_sync())),
+                    ..Default::default()
+                })
+                .await?;
         };
-
-        let mut trim_listener = None;
-        {
-            let mut inner = self.inner.lock();
-            inner.allocation_size_histogram[std::cmp::min(63, len / self.block_size) as usize] += 1;
-
-            // If trimming would be the reason that this allocation gets cut short, wait for
-            // trimming to complete before proceeding.
-            let avail = self
-                .device_size
-                .checked_sub(inner.unavailable_bytes().0)
-                .ok_or(FxfsError::Inconsistent)?;
-            let free_and_not_being_trimmed =
-                inner.bytes_available_not_being_trimmed(self.device_size)?;
-            if free_and_not_being_trimmed < std::cmp::min(len, avail) {
-                debug_assert!(inner.trim_reserved_bytes > 0);
-                trim_listener = std::mem::take(&mut inner.trim_listener);
-            }
-        }
-
-        if let Some(listener) = trim_listener {
-            listener.await;
-        }
 
         let Some(result) = self.allocate_from_strategy(&guard, len).await? else {
             error!("Cannot find additional free space. Corruption?");
@@ -3722,15 +3744,15 @@ mod tests {
         let allocator = fs.allocator();
 
         // These values were picked so that each of them would be the reason why
-        // collect_free_extents finished, and so we would return after partially processing one of
+        // take_for_trimming finished, and so we would return after partially processing one of
         // the free extents.
-        let max_extent_size = (fs.block_size() * 4) as usize;
+        let max_extent_size = fs.block_size() * 4;
         const EXTENTS_PER_BATCH: usize = 2;
         let mut free_ranges = vec![];
         let mut offset = allocated_range.start;
         while offset < allocated_range.end {
             let free = allocator
-                .take_for_trimming(offset, max_extent_size, EXTENTS_PER_BATCH)
+                .take_for_trimming(offset, max_extent_size, EXTENTS_PER_BATCH, u64::MAX)
                 .await
                 .expect("take_for_trimming failed");
             free_ranges.extend(
@@ -3747,6 +3769,336 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_take_for_trimming_respects_max_batch_bytes() {
+        const STORE_OBJECT_ID: u64 = 99;
+
+        let allocated_range;
+        let expected_free_ranges;
+        let device = {
+            let (fs, allocator) = test_fs().await;
+            let bs = fs.block_size();
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new failed");
+            allocated_range = allocator
+                .allocate(&mut transaction, STORE_OBJECT_ID, 32 * bs)
+                .await
+                .expect("allocate failed");
+            transaction.commit().await.expect("commit failed");
+
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new failed");
+            let base = allocated_range.start;
+            // Create a mix of small free gaps and a large contiguous free range (10 blocks)
+            // so `max_batch_bytes` splits both across gaps and mid-extent.
+            expected_free_ranges = vec![
+                base..(base + (bs * 2)),
+                (base + (bs * 4))..(base + (bs * 7)),
+                (base + (bs * 10))..(base + (bs * 20)),
+                (base + (bs * 24))..(base + (bs * 27)),
+            ];
+            for range in &expected_free_ranges {
+                allocator
+                    .deallocate(&mut transaction, STORE_OBJECT_ID, range.clone())
+                    .await
+                    .expect("deallocate failed");
+            }
+            transaction.commit().await.expect("commit failed");
+            allocator.flush().await.expect("flush failed");
+            fs.close().await.expect("close failed");
+            fs.take_device().await
+        };
+
+        device.reopen(false);
+        let fs = FxFilesystemBuilder::new().open(device).await.expect("open failed");
+        let allocator = fs.allocator();
+        let bs = fs.block_size();
+
+        // Pick `max_batch_bytes` (5 blocks) not a multiple of `max_extent_size` (4 blocks) and a
+        // generous `extents_per_batch` so `max_batch_bytes` is the binding limit.
+        let max_extent_size = bs * 4;
+        let max_batch_bytes = bs * 5;
+        const EXTENTS_PER_BATCH: usize = 64;
+
+        let mut free_ranges = Vec::new();
+        let mut offset = allocated_range.start;
+        let mut saw_mid_extent_split = false;
+        while offset < allocated_range.end {
+            let batch_bytes;
+            {
+                let free = allocator
+                    .take_for_trimming(offset, max_extent_size, EXTENTS_PER_BATCH, max_batch_bytes)
+                    .await
+                    .expect("take_for_trimming failed");
+                assert!(!free.extents().is_empty());
+                assert!(free.extents().len() <= EXTENTS_PER_BATCH);
+
+                let mut total = 0u64;
+                let mut prev_end = offset;
+                for range in free.extents() {
+                    assert!(range.start >= prev_end);
+                    let len = range.end - range.start;
+                    assert!(len > 0 && len <= max_extent_size);
+                    assert!(bs.is_aligned(range.start) && bs.is_aligned(len));
+                    total += len;
+                    prev_end = range.end;
+                }
+                assert!(total <= max_batch_bytes);
+                let last = free.extents().last().unwrap();
+                if total == max_batch_bytes
+                    && last.length().unwrap() < max_extent_size
+                    && expected_free_ranges
+                        .iter()
+                        .any(|r| last.start >= r.start && last.end < r.end)
+                {
+                    saw_mid_extent_split = true;
+                }
+                batch_bytes = total;
+
+                assert_eq!(allocator.inner.lock().trim_reserved_bytes, batch_bytes);
+                // A concurrent `take_for_trimming` must fail with `AlreadyBound` without clobbering
+                // the active batch's `trim_reserved_bytes`.
+                let concurrent = allocator
+                    .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH, max_batch_bytes)
+                    .await;
+                assert!(matches!(concurrent, Err(e) if FxfsError::AlreadyBound.matches(&e)));
+                assert_eq!(allocator.inner.lock().trim_reserved_bytes, batch_bytes);
+
+                free_ranges.extend(
+                    free.extents().iter().filter(|range| range.end <= allocated_range.end).cloned(),
+                );
+                offset = free.extents().last().unwrap().end;
+            }
+            // Dropping `TrimmableExtents` must release the reservation immediately.
+            assert_eq!(allocator.inner.lock().trim_reserved_bytes, 0);
+            assert!(batch_bytes > 0);
+        }
+
+        assert!(saw_mid_extent_split);
+        assert_eq!(coalesce_ranges(free_ranges), coalesce_ranges(expected_free_ranges));
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_take_for_trimming_edge_cases() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let bs = fs.block_size();
+        let device_size = fs.device().size();
+
+        // `offset >= device_size` returns empty without reserving anything.
+        let empty = allocator
+            .take_for_trimming(device_size, bs * 4, 8, bs * 8)
+            .await
+            .expect("take_for_trimming at EOF failed");
+        assert!(empty.extents().is_empty());
+        assert_eq!(allocator.inner.lock().trim_reserved_bytes, 0);
+
+        // Zero limits (or sizes smaller than one block after aligning down) return empty cleanly.
+        for (max_extent, max_count, max_bytes) in
+            [(bs * 4, 0, bs * 8), (bs.get() - 1, 8, bs * 8), (bs * 4, 8, bs.get() - 1)]
+        {
+            let empty = allocator
+                .take_for_trimming(0, max_extent, max_count, max_bytes)
+                .await
+                .expect("take_for_trimming with zero limit failed");
+            assert!(empty.extents().is_empty());
+            assert_eq!(allocator.inner.lock().trim_reserved_bytes, 0);
+        }
+
+        // Unaligned `offset` is aligned up to `block_size` (and overflow returns empty cleanly),
+        // while unaligned byte limits are aligned down to `block_size`.
+        let overflow_empty = allocator
+            .take_for_trimming(u64::MAX, bs * 4, 8, bs * 8)
+            .await
+            .expect("take_for_trimming with u64::MAX offset failed");
+        assert!(overflow_empty.extents().is_empty());
+        let free_start = {
+            let probe = allocator
+                .take_for_trimming(0, bs * 4, 16, bs * 16)
+                .await
+                .expect("probe take_for_trimming failed");
+            probe
+                .extents()
+                .iter()
+                .find(|r| r.length().unwrap() >= bs * 2)
+                .expect("expected a free extent of at least 2 blocks")
+                .start
+        };
+        {
+            let free = allocator
+                .take_for_trimming(free_start + 123, bs * 2 + 123, 8, bs * 3 + 321)
+                .await
+                .expect("take_for_trimming with unaligned limits failed");
+            assert!(!free.extents().is_empty());
+            assert_eq!(free.extents()[0].start, free_start + bs.get());
+            let mut total = 0u64;
+            for range in free.extents() {
+                let len = range.end - range.start;
+                assert!(bs.is_aligned(range.start) && bs.is_aligned(len));
+                assert!(len <= bs * 2);
+                total += len;
+            }
+            assert!(total <= bs * 3);
+            // Dropping an unrelated empty `TrimmableExtents` must not zero the active reservation.
+            drop(empty);
+            assert_eq!(allocator.inner.lock().trim_reserved_bytes, total);
+        }
+        assert_eq!(allocator.inner.lock().trim_reserved_bytes, 0);
+
+        // A dropped `Preallocation` queues deferred cleanup in `dropped_temporary_allocations`;
+        // `take_for_trimming` must drain it so the released range is immediately trimmable.
+        let held_range = {
+            let hold = allocator.preallocate(STORE_OBJECT_ID, 4 * bs.get()).await.expect("hold");
+            hold.range.clone()
+        };
+        let free = allocator
+            .take_for_trimming(held_range.start, held_range.length().unwrap(), 8, u64::MAX)
+            .await
+            .expect("take_for_trimming after dropped preallocation failed");
+        assert!(
+            free.extents().iter().any(|r| r.start <= held_range.start && r.end >= held_range.end),
+            "dropped preallocation range {held_range:?} not found in {:?}",
+            free.extents()
+        );
+        drop(free);
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_allocations_wait_for_trim_with_unflushed_deallocations() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let bs = fs.block_size().get();
+
+        // Allocate a range, commit, then deallocate it WITHOUT flushing so those bytes remain in
+        // `committed_deallocated` (unusable until a device flush).
+        let range = {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new failed");
+            let range = allocator
+                .allocate(&mut txn, STORE_OBJECT_ID, 4 * bs)
+                .await
+                .expect("allocate failed");
+            txn.commit().await.expect("commit failed");
+            range
+        };
+        {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new failed");
+            allocator
+                .deallocate(&mut txn, STORE_OBJECT_ID, range)
+                .await
+                .expect("deallocate failed");
+            txn.commit().await.expect("commit failed");
+        }
+
+        // Reserve all genuinely usable free space for trimming.  An allocation must wait for trim
+        // rather than treating unflushed committed deallocations as immediately allocatable and
+        // failing with `FxfsError::Inconsistent`.
+        let trimmable_extents = allocator
+            .take_for_trimming(0, u64::MAX, usize::MAX, u64::MAX)
+            .await
+            .expect("take_for_trimming failed");
+        assert!(!trimmable_extents.extents().is_empty());
+
+        let mut txn = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new failed");
+        {
+            let mut alloc_fut = pin!(allocator.allocate(&mut txn, STORE_OBJECT_ID, bs));
+            assert!(
+                poll!(alloc_fut.as_mut()).is_pending(),
+                "allocate should wait on trim when only unflushed deallocations remain outside trim"
+            );
+            drop(trimmable_extents);
+            let allocated = alloc_fut.await.expect("allocate should succeed after trim drops");
+            assert_eq!(allocated.length().unwrap(), bs);
+        }
+        drop(txn);
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_allocations_drop_mutex_and_survive_cancelled_trim_waiter() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let bs = fs.block_size().get();
+        let avail = fs.device().size() - allocator.inner.lock().unavailable_bytes().0;
+        assert!(avail >= 4 * bs);
+
+        // Hold all usable free space except 1 block for trimming.
+        let trimmable_extents = allocator
+            .take_for_trimming(0, bs * 4, usize::MAX, avail - bs)
+            .await
+            .expect("take_for_trimming failed");
+        assert_eq!(allocator.trim_reserved_bytes(), avail - bs);
+
+        // Waiter 1 needs 2 blocks, so it must wait on `trim_event` and release `allocation_mutex`.
+        let mut txn1 = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new txn1 failed");
+        {
+            let mut waiter1 = pin!(allocator.allocate(&mut txn1, STORE_OBJECT_ID, 2 * bs));
+            assert!(poll!(waiter1.as_mut()).is_pending());
+
+            // While Waiter 1 is waiting, a 1-block allocation that fits in the unreserved block
+            // must acquire `allocation_mutex` and complete immediately without blocking.
+            let mut txn_small = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new txn_small failed");
+            {
+                let mut small_fut = pin!(allocator.allocate(&mut txn_small, STORE_OBJECT_ID, bs));
+                let small_range = match poll!(small_fut.as_mut()) {
+                    std::task::Poll::Ready(res) => res.expect("small allocate failed"),
+                    std::task::Poll::Pending => {
+                        panic!("small allocation blocked behind waiting trim waiter")
+                    }
+                };
+                assert_eq!(small_range.length().unwrap(), bs);
+            }
+            drop(txn_small);
+            // Exiting this block cancels Waiter 1 while trim is still active; `trim_event` must
+            // remain usable for Waiter 2.
+        }
+        drop(txn1);
+
+        let mut txn2 = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new txn2 failed");
+        {
+            let mut waiter2 = pin!(allocator.allocate(&mut txn2, STORE_OBJECT_ID, 2 * bs));
+            assert!(poll!(waiter2.as_mut()).is_pending());
+
+            drop(trimmable_extents);
+            let range = waiter2.await.expect("waiter2 should succeed after trim drops");
+            assert_eq!(range.length().unwrap(), 2 * bs);
+        }
+        drop(txn2);
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
     async fn test_allocations_wait_for_free_extents() {
         const STORE_OBJECT_ID: u64 = 99;
         let (fs, allocator) = test_fs().await;
@@ -3759,7 +4111,7 @@ mod tests {
             .expect("new failed");
 
         // Tie up all of the free extents on the device, and make sure allocations block.
-        let max_extent_size = fs.device().size() as usize;
+        let max_extent_size = fs.device().size();
         const EXTENTS_PER_BATCH: usize = usize::MAX;
 
         // HACK: Treat `trimmable_extents` as being locked by `trim_done` (i.e. it should only be
@@ -3769,7 +4121,7 @@ mod tests {
         // into `alloc_task` which would require a `'static` lifetime.
         let trim_done = Arc::new(Mutex::new(false));
         let trimmable_extents = allocator
-            .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH)
+            .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH, u64::MAX)
             .await
             .expect("take_for_trimming failed");
 
@@ -3838,16 +4190,17 @@ mod tests {
     #[fuchsia::test]
     async fn test_concurrent_take_for_trimming_returns_error() {
         let (fs, allocator) = test_fs().await;
-        let max_extent_size = fs.device().size() as usize;
+        let max_extent_size = fs.device().size();
         const EXTENTS_PER_BATCH: usize = usize::MAX;
 
         {
             let _trimmable_extents = allocator
-                .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH)
+                .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH, u64::MAX)
                 .await
                 .expect("take_for_trimming failed");
 
-            let res = allocator.take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH).await;
+            let res =
+                allocator.take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH, u64::MAX).await;
             assert!(matches!(res, Err(e) if FxfsError::AlreadyBound.matches(&e)));
         }
 
@@ -3990,7 +4343,7 @@ mod tests {
         }
         {
             let trim = allocator
-                .take_for_trimming(0, fs.device().size() as usize, usize::MAX)
+                .take_for_trimming(0, fs.device().size(), usize::MAX, u64::MAX)
                 .await
                 .expect("take_for_trimming");
             for ext in trim.extents() {
@@ -4045,13 +4398,15 @@ mod tests {
         const STORE_OBJECT_ID: u64 = 99;
         let (fs, allocator) = test_fs().await;
         let bs = fs.block_size().get();
-        let max_extent_size = fs.device().size() as usize;
+        let max_extent_size = fs.device().size();
 
         // Tie up all free extents on the device in an in-flight trim batch; `preallocate` must
         // return an empty `Preallocation` immediately without waiting for `trimmable_extents` to be
         // dropped.
-        let trimmable_extents =
-            allocator.take_for_trimming(0, max_extent_size, usize::MAX).await.expect("trim");
+        let trimmable_extents = allocator
+            .take_for_trimming(0, max_extent_size, usize::MAX, u64::MAX)
+            .await
+            .expect("trim");
         let hold = allocator.preallocate(STORE_OBJECT_ID, 4 * bs).await.expect("preallocate");
         assert!(hold.is_empty());
         std::mem::drop(hold);

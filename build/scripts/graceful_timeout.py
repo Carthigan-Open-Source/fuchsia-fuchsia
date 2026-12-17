@@ -437,7 +437,7 @@ def parse_schedule_json(content: str) -> Schedule:
 def load_schedule_file(path: Path) -> Schedule:
     """Loads a Schedule from a JSON file using serialization."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return serialization.json_load(Schedule, f)
     except (TypeError, KeyError, ValueError, json.JSONDecodeError) as e:
         raise ValueError(f"Failed to load schedule from {path}: {e}") from e

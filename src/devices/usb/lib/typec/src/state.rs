@@ -8,7 +8,7 @@ mod sink;
 
 use self::sink::{SinkAttachSample, SinkStage};
 use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RoleControl, RpValue};
-use crate::port::{DebounceDirection, PortType, TypecState};
+use crate::port::{DebounceDirection, PortType, TypecConfig, TypecState};
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 
 /// Connection phase of [`Machine`]; projected onto [`TypecState`] by [`Machine::typec_state`].
@@ -22,9 +22,10 @@ enum Phase {
     /// `Attached.SNK` or `DebugAccessory.SNK`: `cc_status` fixes the attach-time CC pins
     /// (`orientation` and `accessory`), while `rp` tracks the committed Sink `Rp` advertisement.
     AttachedSnk { cc_status: CcStatus, rp: RpValue, stage: SinkStage },
-    /// `Attached.SRC`: `cc_status` fixes the attach-time CC pins (`orientation`), while
-    /// `disconnecting` tracks an active `tSRCDisconnect` debounce.
-    AttachedSrc { cc_status: CcStatus, disconnecting: bool },
+    /// `Attached.SRC`: `cc_status` fixes the attach-time CC pins (`orientation`), `vconn`
+    /// latches whether VCONN sourcing was acquired on entry until detach or VCONN fault teardown,
+    /// and `disconnecting` tracks an active `tSRCDisconnect` debounce.
+    AttachedSrc { cc_status: CcStatus, vconn: bool, disconnecting: bool },
     /// `ErrorRecovery`: CC open for `tErrorRecovery` before entering `Unattached`.
     ErrorRecovery,
     /// `Try.SNK` (R2.5 §4.5.2.2.12): a Sink-preferring DRP presents `Rd` on both pins to see
@@ -181,7 +182,7 @@ impl HoldReason {
 pub(crate) enum DisabledReasonLabel {
     Requested,
     EnableFailed,
-    VbusSourceStuck,
+    SourceStuck,
 }
 
 impl DisabledReasonLabel {
@@ -189,7 +190,7 @@ impl DisabledReasonLabel {
         match self {
             Self::Requested => "requested",
             Self::EnableFailed => "enable_failed",
-            Self::VbusSourceStuck => "vbus_source_stuck",
+            Self::SourceStuck => "source_stuck",
         }
     }
 }
@@ -206,6 +207,8 @@ pub(crate) struct Machine {
     phase: Phase,
     /// Whether an `Rp/Rp` Sink Debug Accessory (e.g. SuzyQ) may enter `Attached.SNK`.
     pub(crate) sink_debug_accessory_mode: bool,
+    /// Whether VCONN sourcing is enabled in `Attached.SRC` when `SRC.Ra` is present.
+    pub(crate) vconn_source: bool,
     /// Port type; a [`PortType::Sink`] port ignores partners it would have to source (`Rd`,
     /// `Ra/Ra`, `Rd/Rd`; R2.5 §4.5.1.4).
     pub(crate) port_type: PortType,
@@ -235,17 +238,23 @@ pub(crate) struct Machine {
 }
 
 impl Machine {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
+        Self::from_config(&TypecConfig::new())
+    }
+
+    pub(crate) const fn from_config(config: &TypecConfig) -> Self {
         Self {
             cc_status: CcStatus::new(CcPinState::Open, CcPinState::Open),
             disabled_reason: None,
             phase: Phase::Unattached(PowerRole::Sink),
-            sink_debug_accessory_mode: false,
-            port_type: PortType::Sink,
+            sink_debug_accessory_mode: config.sink_debug_accessory_mode,
+            vconn_source: config.vconn_source,
+            port_type: config.port_type,
             sink_attach_base: None,
             consecutive_discharge_timeouts: 0,
-            drp_try: crate::port::DEFAULT_T_DRP_TRY,
-            try_snk_cooldown: crate::port::DEFAULT_TRY_SNK_COOLDOWN,
+            drp_try: config.drp_try,
+            try_snk_cooldown: config.try_snk_cooldown,
             try_snk_state: TrySnkState::Ready,
             try_snk_sink_committed: false,
             telemetry: Telemetry::new(),
@@ -426,6 +435,32 @@ impl Machine {
         matches!(self.phase, Phase::AttachedSnk { .. } | Phase::AttachedSrc { .. })
     }
 
+    /// Returns the plug [`fconnector::Orientation`] with latched VCONN ownership in standard
+    /// `Attached.SRC`, or `None` when disabled or VCONN is inactive.
+    pub(crate) const fn vconn_orientation(&self) -> Option<fconnector::Orientation> {
+        if self.is_disabled() {
+            return None;
+        }
+        match self.phase {
+            Phase::AttachedSrc { cc_status, vconn: true, .. } => cc_status.orientation(),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the port should drive VCONN: enabled, in `Attached.SRC`, and VCONN
+    /// ownership is latched.
+    pub(crate) const fn should_source_vconn(&self) -> bool {
+        self.vconn_orientation().is_some()
+    }
+
+    /// Clears latched VCONN ownership after turning VCONN off for a fault while remaining in
+    /// `Attached.SRC`.
+    pub(crate) fn clear_attached_vconn(&mut self) {
+        if let Phase::AttachedSrc { cc_status, disconnecting, .. } = self.phase {
+            self.set_phase(Phase::AttachedSrc { cc_status, vconn: false, disconnecting });
+        }
+    }
+
     /// Returns `true` while a Sink partner is held in `AttachWait.SNK` until its terminations
     /// change.
     pub(crate) const fn is_held_sink(&self) -> bool {
@@ -467,6 +502,10 @@ impl Machine {
     }
 
     fn set_phase(&mut self, next_phase: Phase) {
+        debug_assert!(!matches!(
+            next_phase,
+            Phase::AttachedSrc { vconn: true, .. } if !self.vconn_source
+        ));
         self.phase = next_phase;
         self.try_snk_sink_committed = false;
         match next_phase {
@@ -648,7 +687,7 @@ impl Machine {
             self.telemetry.debounce_cancelled_count += 1;
         }
         let (was_disconnecting, committed_cc) = match self.phase {
-            Phase::AttachedSrc { cc_status, disconnecting } => (disconnecting, Some(cc_status)),
+            Phase::AttachedSrc { cc_status, disconnecting, .. } => (disconnecting, Some(cc_status)),
             _ => (false, None),
         };
         if let Some(cc) = committed_cc {
@@ -738,9 +777,9 @@ impl Machine {
             self.telemetry.debounce_cancelled_count += 1;
         }
         match self.phase {
-            Phase::AttachedSrc { cc_status, .. } => {
+            Phase::AttachedSrc { cc_status, vconn, .. } => {
                 self.cc_status = cc_status;
-                self.set_phase(Phase::AttachedSrc { cc_status, disconnecting: false });
+                self.set_phase(Phase::AttachedSrc { cc_status, vconn, disconnecting: false });
             }
             Phase::AttachedSnk {
                 cc_status,
@@ -823,8 +862,8 @@ impl Machine {
             Phase::AttachedSnk { cc_status: committed_cc, rp: committed_rp, stage } => {
                 self.sink_attached_transition(committed_cc, committed_rp, stage, event)
             }
-            Phase::AttachedSrc { cc_status: committed_cc, disconnecting } => {
-                self.source_attached_transition(committed_cc, disconnecting, event)
+            Phase::AttachedSrc { cc_status: committed_cc, vconn, disconnecting } => {
+                self.source_attached_transition(committed_cc, vconn, disconnecting, event)
             }
             // CC is open for `tErrorRecovery`; the runner leaves this state.
             Phase::ErrorRecovery => Step::Absorbed,
@@ -1256,6 +1295,7 @@ impl Machine {
     fn source_attached_transition(
         &mut self,
         committed_cc: CcStatus,
+        vconn: bool,
         disconnecting: bool,
         event: Event,
     ) -> Step {
@@ -1269,6 +1309,7 @@ impl Machine {
                     self.telemetry.debounce_cancelled_count += 1;
                     self.set_phase(Phase::AttachedSrc {
                         cc_status: committed_cc,
+                        vconn,
                         disconnecting: false,
                     });
                     Step::Advanced(None)
@@ -1281,7 +1322,11 @@ impl Machine {
             // Source partner `Rd` lost on the active CC pin: start `tSRCDisconnect` (R2.5
             // §4.5.2.2.9.2).
             Event::CcChanged(_) => {
-                self.set_phase(Phase::AttachedSrc { cc_status: committed_cc, disconnecting: true });
+                self.set_phase(Phase::AttachedSrc {
+                    cc_status: committed_cc,
+                    vconn,
+                    disconnecting: true,
+                });
                 Step::Advanced(None)
             }
             // `tSRCDisconnect` elapsed without `Rd` returning: commit detach.
@@ -1373,7 +1418,9 @@ impl Machine {
                 Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
             }
             PowerRole::Source => {
-                self.set_phase(Phase::AttachedSrc { cc_status: cc, disconnecting: false });
+                let vconn = self.vconn_source && cc.has_rd_and_ra();
+                debug_assert!(!vconn || cc.orientation().is_some());
+                self.set_phase(Phase::AttachedSrc { cc_status: cc, vconn, disconnecting: false });
                 Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source)))
             }
         }
@@ -1744,10 +1791,12 @@ pub(crate) struct Telemetry {
     /// `AttachWait.SRC` (unless held for `unsupported_accessory`, `vbus_fault`,
     /// `disable_failed`, or `discharge_timeout`), or while VBUS sourcing was on.
     pub(crate) vbus_fault_count: u64,
+    /// VCONN overcurrent faults handled while VCONN sourcing was active or stuck.
+    pub(crate) vconn_fault_count: u64,
     /// Source sessions ended because the supply VBUS is sourced from went away.
     pub(crate) source_supply_lost_count: u64,
-    /// Times VBUS sourcing could not be cut, so the port disabled itself.
-    pub(crate) vbus_source_stuck_count: u64,
+    /// Times VBUS or VCONN sourcing could not be cut, so the port disabled itself.
+    pub(crate) source_stuck_count: u64,
     /// Failed `ROLE_CONTROL` `FORCE_OPEN` writes while disabling, entering `ErrorRecovery`, or
     /// recovering from reset.
     pub(crate) disable_failure_count: u64,
@@ -1779,8 +1828,9 @@ impl Telemetry {
             sink_role_commit_failure_count: 0,
             source_attach_failure_count: 0,
             vbus_fault_count: 0,
+            vconn_fault_count: 0,
             source_supply_lost_count: 0,
-            vbus_source_stuck_count: 0,
+            source_stuck_count: 0,
             disable_failure_count: 0,
             enable_failure_count: 0,
             reset_recovery_count: 0,

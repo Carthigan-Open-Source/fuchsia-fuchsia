@@ -98,7 +98,7 @@ class TpShell:
             file_path = batch_arg[1:]
             if not os.path.exists(file_path):
                 raise FileNotFoundError(f"Batch file not found: {file_path}")
-            with open(file_path, "r", encoding="utf-8") as f:
+            with open(file_path, encoding="utf-8") as f:
                 content = f.read()
         else:
             content = batch_arg

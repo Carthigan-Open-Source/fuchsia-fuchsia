@@ -39,6 +39,20 @@ struct ClockVoteState {
   void Drain();
 
   fdf_resource_vote::BoolVoteSet votes;
+  // Set when `ClockImpl.Disable` fails while the aggregate vote remains on, because hardware may
+  // already have been gated despite the error (for example, a lost reply or timeout). The next
+  // `Enable` sends `ClockImpl.Enable` again even though the aggregate is already on, letting the
+  // clock impl apply the hardware enable again.
+  bool hardware_state_unknown = false;
+  // Extra `ClockImpl.Enable` claims issued while the aggregate was already on to recover from
+  // `hardware_state_unknown`. Drained on the next `on -> off` transition before the base disable
+  // so refcounted clock impls return to refcount 0.
+  //
+  // Recovery requires two rules from the clock impl:
+  // 1. A failed `Disable` leaves the clock impl's enable count unchanged.
+  // 2. An `Enable` for a clock that the clock impl already counts as enabled applies the hardware
+  //    enable again.
+  uint32_t extra_enable_claims = 0;
   bool transition_in_flight = false;
   bool draining = false;
   bool shutting_down = false;
@@ -47,7 +61,8 @@ struct ClockVoteState {
 
 // Fronts one clock for one consumer node. Every connection gets its own server object owning a
 // vote in the clock's `BoolVoteSet` (shared by all `ClockDevice`s with the same clock id), and
-// `ClockImpl.Enable`/`Disable` are only forwarded when the aggregate of all votes changes.
+// `ClockImpl.Enable`/`Disable` are only forwarded when the aggregate of all votes changes (or to
+// recover from an unknown hardware state after a failed disable).
 class ClockDevice {
  public:
   using ClockServer = fidl::WireServer<fuchsia_hardware_clock::Clock>;
@@ -82,9 +97,11 @@ class ClockDevice {
             fdf_resource_vote::CloseBehavior close_behavior);
   void OnConnectionClosed(Connection* connection);
 
-  // Turns the clock on or off in the clock impl. Called only on aggregate edges while holding
-  // the per-clock transition slot in `vote_state_`.
+  // Sends `ClockImpl.Enable` or `ClockImpl.Disable` to the clock impl while holding the per-clock
+  // transition slot in `vote_state_`. Called on aggregate edges and when sending `Enable` again to
+  // recover from an unknown hardware state.
   void SetHardwareEnabled(bool enabled, fit::callback<void(zx_status_t)> callback);
+  void DrainExtraClaimsAndDisable(fit::callback<void(zx_status_t)> finish);
 
   // fuchsia.hardware.clock/Clock protocol implementation, on behalf of a connection.
   void Enable(const fdf_resource_vote::Vote& vote, ClockServer::EnableCompleter::Sync& completer);

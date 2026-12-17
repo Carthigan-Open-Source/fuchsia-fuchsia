@@ -282,19 +282,19 @@ class BatteryManagerTests(unittest.IsolatedAsyncioTestCase):
         proxy.get_state.return_value = spower.GovernorDebugGetStateResult(
             response=spower.ChargeControlState()
         )
-        with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+        with self.assertRaises(bm_errors.BatteryManagerError):
             await self.bm_obj.get_state()
 
         proxy.get_state.return_value = spower.GovernorDebugGetStateResult(
             framework_err=fidl.FrameworkError.UNKNOWN_METHOD
         )
-        with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+        with self.assertRaises(bm_errors.BatteryManagerError):
             await self.bm_obj.get_state()
 
         proxy.get_state.side_effect = fcp.ZxStatus(
             fcp.ZxStatus.ZX_ERR_PEER_CLOSED
         )
-        with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+        with self.assertRaises(bm_errors.BatteryManagerError):
             await self.bm_obj.get_state()
         self.assertIsNone(self.bm_obj._proxy)
         self.assertFalse(self.bm_obj._ready)
@@ -343,18 +343,18 @@ class BatteryManagerTests(unittest.IsolatedAsyncioTestCase):
         gov_proxy.pause.assert_awaited_once_with()
         gov_proxy.resume.assert_awaited_once_with()
 
-        # Generated framework_err union triggers HoneydewBatteryManagerError on Pause.
+        # Generated framework_err union triggers BatteryManagerError on Pause.
         gov_proxy.pause.return_value = spower.GovernorPauseResult(
             framework_err=fidl.FrameworkError.UNKNOWN_METHOD
         )
-        with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+        with self.assertRaises(bm_errors.BatteryManagerError):
             await self.bm_obj.pause(_GOVERNOR)
 
         # Transport error on a cached governor call evicts the cached handle.
         gov_proxy.pause.side_effect = fcp.ZxStatus(
             fcp.ZxStatus.ZX_ERR_PEER_CLOSED
         )
-        with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+        with self.assertRaises(bm_errors.BatteryManagerError):
             await self.bm_obj.pause(_GOVERNOR)
         self.assertNotIn(_GOVERNOR, self.bm_obj._governors)
 
@@ -363,7 +363,7 @@ class BatteryManagerTests(unittest.IsolatedAsyncioTestCase):
             response=spower.GovernorState()
         )
         self.bm_obj._governors[_GOVERNOR] = gov_proxy
-        with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+        with self.assertRaises(bm_errors.BatteryManagerError):
             await self.bm_obj.get_governor_state(_GOVERNOR)
 
         transport_err = fcp.ZxStatus(fcp.ZxStatus.ZX_ERR_IO)
@@ -391,7 +391,7 @@ class BatteryManagerTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(method=method_name):
                 self.bm_obj._governors[_GOVERNOR] = gov_proxy
-                with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+                with self.assertRaises(bm_errors.BatteryManagerError):
                     await call()
                 self.assertNotIn(_GOVERNOR, self.bm_obj._governors)
 
@@ -414,8 +414,7 @@ class BatteryManagerTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaisesRegex(bm_errors.GovernorNotFoundError, "missing"):
             await self.bm_obj.get_governor_state("missing")
-        # Also catchable as LookupError for ergonomic callers.
-        with self.assertRaises(LookupError):
+        with self.assertRaisesRegex(bm_errors.GovernorNotFoundError, "missing"):
             await self.bm_obj.pause("missing")
 
         debug_proxy.open_governor.return_value = (
@@ -432,13 +431,13 @@ class BatteryManagerTests(unittest.IsolatedAsyncioTestCase):
                 framework_err=fidl.FrameworkError.UNKNOWN_METHOD
             )
         )
-        with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+        with self.assertRaises(bm_errors.BatteryManagerError):
             await self.bm_obj.get_governor_state("broken")
 
         debug_proxy.open_governor.side_effect = fcp.FcTransportStatus(
             fcp.FcTransportStatus.FC_ERR_INVALID_ARGS
         )
-        with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+        with self.assertRaises(bm_errors.BatteryManagerError):
             await self.bm_obj.resume("broken")
         self.assertIsNone(self.bm_obj._proxy)
         self.assertFalse(self.bm_obj._ready)
@@ -523,7 +522,7 @@ class BatteryManagerTests(unittest.IsolatedAsyncioTestCase):
                 debug_proxy.clear_control.side_effect = fcp.ZxStatus(
                     fcp.ZxStatus.ZX_ERR_IO
                 )
-                with self.assertRaises(bm_errors.HoneydewBatteryManagerError):
+                with self.assertRaises(bm_errors.BatteryManagerError):
                     await call()
                 self.assertIsNone(self.bm_obj._proxy)
                 self.assertFalse(self.bm_obj._ready)

@@ -9,12 +9,18 @@
 #define SRC_UI_SCENIC_LIB_FLATLAND_IMAGE_IMPORT_TESTING_IMAGE_IMPORT_TEST_PEER_H_
 
 #include <fidl/fuchsia.hardware.display.types/cpp/wire.h>
+#include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <fidl/fuchsia.math/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
+#include <zircon/assert.h>
 
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_collection.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
 
@@ -100,13 +106,41 @@ class ImageImportTestPeer {
            sizeof(image.gpu_omission_logged_);
   }
 
+  // Sets `collection`'s state for unit tests. Allocated states (`kDisplayCapable` and `kGpuOnly`)
+  // populate `image_constraints_` with minimal 1x1, 1-buffer placeholder constraints solely so
+  // `per_buffer_bytes()` is valid; this helper is not intended for `ValidateImageForCollection()`.
   static void SetCollectionState(
       ImportedCollection& collection, ImportedCollection::State state,
       uint32_t tiling_type = fuchsia_hardware_display_types::wire::kImageTilingTypeLinear,
-      uint64_t per_buffer_bytes = 0, uint32_t buffer_count = 1) {
+      uint64_t per_buffer_bytes = 4096) {
     collection.tiling_type_ = tiling_type;
-    collection.per_buffer_bytes_ = per_buffer_bytes;
-    collection.buffer_count_ = buffer_count;
+    if (state == ImportedCollection::State::kDisplayCapable ||
+        state == ImportedCollection::State::kGpuOnly) {
+      ZX_ASSERT(per_buffer_bytes > 0);
+      fuchsia_sysmem2::BufferCollectionInfo info;
+      info.buffers() = std::vector<fuchsia_sysmem2::VmoBuffer>(1);
+      fuchsia_sysmem2::BufferMemorySettings buffer_settings;
+      buffer_settings.size_bytes() = per_buffer_bytes;
+      buffer_settings.raw_vmo_size() = per_buffer_bytes;
+      fuchsia_sysmem2::ImageFormatConstraints image_constraints;
+      image_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+      image_constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+      image_constraints.min_size() = fuchsia_math::SizeU(1, 1);
+      image_constraints.max_size() = fuchsia_math::SizeU(1, 1);
+      image_constraints.size_alignment() = fuchsia_math::SizeU(1, 1);
+      image_constraints.max_width_times_height() = 1;
+      image_constraints.min_bytes_per_row() = 0;
+      image_constraints.max_bytes_per_row() = 4;
+      image_constraints.bytes_per_row_divisor() = 1;
+      fuchsia_sysmem2::SingleBufferSettings settings;
+      settings.buffer_settings() = std::move(buffer_settings);
+      settings.image_format_constraints() = std::move(image_constraints);
+      info.settings() = std::move(settings);
+      collection.image_constraints_ = ExtractValidatedSysmemImageConstraints(info);
+      ZX_ASSERT(collection.image_constraints_.has_value());
+    } else {
+      collection.image_constraints_.reset();
+    }
     collection.state_.store(state, std::memory_order_release);
   }
 

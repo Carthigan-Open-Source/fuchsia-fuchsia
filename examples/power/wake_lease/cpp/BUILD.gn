@@ -24,8 +24,6 @@ executable("wake_lease_cpp_integration_test") {
   sources = [ "wake_lease_integration_test.cc" ]
   deps = [
     ":wake_lease_cpp",
-    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
-    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/lib/async",

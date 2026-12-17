@@ -490,7 +490,7 @@ class BuildFileMatcher:
             A mapping from test names to FoundTest targets with that name.
         """
         name_to_target = defaultdict(list)
-        with open(build_file, "r") as f:
+        with open(build_file) as f:
             build_rule_prefix = "//" + os.path.relpath(
                 os.path.dirname(build_file), source_directory
             )
@@ -685,7 +685,7 @@ class TestsFileMatcher:
 
     def __init__(self, tests_json_file: str, is_remote: bool) -> None:
         self.is_remote = is_remote
-        with open(tests_json_file, "r") as f:
+        with open(tests_json_file) as f:
             contents = json.load(f)
             self.names: dict[str, list[str]] = dict()
             TOOLCHAIN_REGEX = re.compile(
@@ -795,7 +795,7 @@ def create_search_locations(
     elif not os.path.isdir(fuchsia_directory):
         raise Exception(f"Path {fuchsia_directory} should be a directory")
 
-    with open(os.path.join(fuchsia_directory, ".fx-build-dir"), "r") as f:
+    with open(os.path.join(fuchsia_directory, ".fx-build-dir")) as f:
         build_dir = os.path.join(fuchsia_directory, f.read().strip())
 
     tests_json_file = os.path.join(build_dir, "tests.json")

@@ -2,19 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# TODO(https://fxbug.dev/570694755): Remove once //examples/components/lifecycle
-# migrates to Bazel and `fx set --with //examples/components/lifecycle/rust`
-# (`//examples/components/lifecycle/README.md`) no longer needs the GN package.
-fuchsia_package_with_single_component("rust") {
-  # Since `//examples/components/lifecycle/README.md` includes instructions to
-  # use `ffx component run` to launch one of two versions of `lifecycle`, the
-  # two versions need unique package names (`lifecycle_rust` in this case).
-  component_name = "default"
+# Bridged in GN because `//examples/components/lifecycle` still consumes this
+# package via `subpackages`, and `bazel2gn` ignores non-test `fx_package()`.
+bazel_fuchsia_package("rust") {
+  bazel_config = "fuchsia_platform"
   package_name = "lifecycle_rust"
-  manifest = "meta/lifecycle.cml"
-  deps = [ ":lifecycle_example" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

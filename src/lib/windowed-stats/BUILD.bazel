@@ -37,7 +37,7 @@ rustc_library(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
-        "//src/connectivity/bluetooth/profiles/bt-rfcomm:__pkg__",
+        "//src/connectivity/bluetooth/lib/bt-rfcomm:__pkg__",
         "//src/connectivity/network/netstack3:__pkg__",
         "//src/connectivity/policy/netcfg:__pkg__",
         "//src/connectivity/policy/reachability/core:__pkg__",

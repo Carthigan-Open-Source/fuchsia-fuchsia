@@ -48,11 +48,28 @@ class Dwc3IrqSnapshot:
     unhandled_irq_count: int
 
 
-def collect_dwc3_irq_metrics(dut: Any) -> dict[str, Dwc3IrqSnapshot]:
-    """Reads `root/dwc3` Inspect metrics (`irq_count`, `unhandled_irq_count`)."""
+def collect_dwc3_irq_metrics(
+    dut: Any, *, timeout_sec: float | None = None
+) -> dict[str, Dwc3IrqSnapshot]:
+    """Reads `root/dwc3` Inspect metrics (`irq_count`, `unhandled_irq_count`).
+
+    Args:
+        dut: Honeydew FuchsiaDevice.
+        timeout_sec: How long reading Inspect may take, or None for no limit.
+
+    Returns:
+        The counters of each DWC3 driver, by Inspect moniker. Empty if no
+        driver has a `root/dwc3` node.
+
+    Raises:
+        RuntimeError: A DWC3 node lacks `irq_count` or `unhandled_irq_count`.
+        honeydew.errors.InspectError: Reading Inspect failed.
+        honeydew.transports.ffx.errors.FfxTimeoutError: Reading Inspect took
+            longer than `timeout_sec`.
+    """
     metrics: dict[str, Dwc3IrqSnapshot] = {}
     inspect_collection = dut.get_inspect_data(
-        selectors=[_DWC3_INSPECT_SELECTOR]
+        selectors=[_DWC3_INSPECT_SELECTOR], timeout=timeout_sec
     )
     for data in inspect_collection.data:
         payload = data.payload or {}
@@ -76,12 +93,18 @@ def collect_dwc3_irq_metrics(dut: Any) -> dict[str, Dwc3IrqSnapshot]:
     return metrics
 
 
+def _dwc3_dispatcher_keys(snapshot: IrqStormSnapshot) -> set[tuple[int, int]]:
+    """Returns `(process_koid, dispatcher_ptr)` of every DWC3 dispatcher."""
+    return {
+        key
+        for key, disp in snapshot.dispatchers.items()
+        if disp.driver_url.endswith(_DWC3_DRIVER_URL_SUFFIX)
+    }
+
+
 def _is_dwc3_driver_loaded(snapshot: IrqStormSnapshot) -> bool:
     """Returns whether any Driver Runtime dispatcher belongs to a DWC3 driver."""
-    return any(
-        disp.driver_url.endswith(_DWC3_DRIVER_URL_SUFFIX)
-        for disp in snapshot.dispatchers.values()
-    )
+    return bool(_dwc3_dispatcher_keys(snapshot))
 
 
 def assert_no_dwc3_unhandled_irq_storm(
@@ -125,11 +148,18 @@ def assert_no_dwc3_unhandled_irq_storm(
                 f"collected in the {label} snapshot"
             )
 
+    before_dwc3_keys = _dwc3_dispatcher_keys(before_irq_snapshot)
+    after_dwc3_keys = _dwc3_dispatcher_keys(after_irq_snapshot)
+    dwc3_restarted = bool(before_dwc3_keys) and before_dwc3_keys.isdisjoint(
+        after_dwc3_keys
+    )
+
     dwc3_summaries: list[str] = []
     for moniker, after_dwc3 in after.items():
         before_dwc3 = before.get(moniker)
         if (
-            before_dwc3 is None
+            dwc3_restarted
+            or before_dwc3 is None
             or after_dwc3.irq_count < before_dwc3.irq_count
             or after_dwc3.unhandled_irq_count < before_dwc3.unhandled_irq_count
         ):

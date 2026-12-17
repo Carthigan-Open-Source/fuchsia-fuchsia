@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 sapphire-async = { path = "../sapphire-async" }
+sapphire-buffer = { path = "../sapphire-buffer" }
 sapphire-sync = { path = "../sapphire-sync" }
 sapphire-collections = { path = "../sapphire-collections" }
 sapphire-rpc-macro = { path = "../sapphire-rpc-macro" }

@@ -1,3 +1,4 @@
+#!/usr/bin/env fuchsia-vendored-python
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
@@ -8,6 +9,7 @@ import contextlib
 import gc
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
 import types
@@ -44,13 +46,10 @@ class QueriesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._exit_stack = contextlib.ExitStack()
-        fxt_path = (
-            pathlib.Path(__file__).resolve().parent.parent.parent
-            / "runtime_deps"
-            / "model.fxt"
-        )
         cls.session = cls._exit_stack.enter_context(
-            PerfettoTraceProcessor(trace_path=str(fxt_path))
+            PerfettoTraceProcessor(
+                trace_path=test_utils.runtime_dep_path("model.fxt")
+            )
         )
         cls.importer = trace_importing_fxt._FxtImporter(cls.session)
 
@@ -82,12 +81,6 @@ class QueriesTest(unittest.TestCase):
                     TestRow, "SELECT 123 AS wrong_col, 'sample' AS label"
                 )
             )
-
-    def test_legacy_query_method_removed(self) -> None:
-        self.assertFalse(
-            hasattr(trace_importing_fxt._FxtImporter, "_query"),
-            "_query must be deleted in favor of typed _query_as",
-        )
 
     def test_get_slices_with_filtering(self) -> None:
         # 1. Filter by pattern uses full-match semantics: "Read" matches "Read"
@@ -1215,9 +1208,7 @@ class QueriesTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".fxt") as tmp:
             builder.write_to_file(tmp.name)
             with PerfettoTraceProcessor(trace_path=tmp.name) as session:
-                model = trace_importing_fxt.create_model_from_tp_session(
-                    session
-                )
+                model = trace_importing_fxt.create_model_using_tp_shell(session)
 
         exp_group = self._make_duration(
             "test_group", start_us=100.0, duration_us=100.0, category="perftest"
@@ -1256,19 +1247,16 @@ class QueriesTest(unittest.TestCase):
         )
 
     def test_tp_session_query_and_create_model(self) -> None:
-        fxt_path = (
-            pathlib.Path(__file__).resolve().parent.parent.parent
-            / "runtime_deps"
-            / "model.fxt"
-        )
-        with PerfettoTraceProcessor(trace_path=str(fxt_path)) as session:
+        with PerfettoTraceProcessor(
+            trace_path=test_utils.runtime_dep_path("model.fxt")
+        ) as session:
             # Query directly against the trace session without building a model
             res = session.run_query("SELECT count(*) as cnt FROM slice")
             self.assertEqual(len(res), 1)
             self.assertGreater(res[0]["cnt"], 0)
 
             # Build model from existing session without closing the session
-            model = trace_importing_fxt.create_model_from_tp_session(session)
+            model = trace_importing_fxt.create_model_using_tp_shell(session)
             self.assertGreater(len(list(model.all_events())), 0)
 
             # Verify session is still active after building model
@@ -1288,9 +1276,13 @@ class QueriesTest(unittest.TestCase):
                 ):
                     gc_enabled_during_import: list[bool] = []
 
-                    def spy(*args: Any) -> mock.Mock:
-                        gc_enabled_during_import.append(gc.isenabled())
-                        if fails:
+                    def spy(
+                        *args: Any,
+                        record: list[bool] = gc_enabled_during_import,
+                        should_fail: bool = fails,
+                    ) -> mock.Mock:
+                        record.append(gc.isenabled())
+                        if should_fail:
                             raise RuntimeError("boom")
                         return mock.Mock()
 
@@ -1301,7 +1293,7 @@ class QueriesTest(unittest.TestCase):
                     with (
                         mock.patch.object(
                             trace_importing_fxt,
-                            "construct_model",
+                            "_construct_model",
                             side_effect=spy,
                         ),
                         (
@@ -1310,7 +1302,7 @@ class QueriesTest(unittest.TestCase):
                             else contextlib.nullcontext()
                         ),
                     ):
-                        trace_importing_fxt.create_model_from_tp_session(
+                        trace_importing_fxt.create_model_using_tp_shell(
                             self.session
                         )
                     self.assertEqual(gc_enabled_during_import, [False])
@@ -1344,3 +1336,50 @@ class ParseCounterTrackTest(unittest.TestCase):
                     trace_importing_fxt._parse_counter_track(track_name),
                     expected,
                 )
+
+
+class TraceImportingTest(unittest.TestCase):
+    """End-to-end trace_importing file and decompression tests."""
+
+    def test_create_model_from_trace_file_path(self) -> None:
+        """Tests loading a model directly from an FXT file."""
+        expected = test_utils.get_test_model(is_fxt=True)
+        actual = trace_importing_fxt.create_model_from_trace_file_path(
+            test_utils.runtime_dep_path("model.fxt")
+        )
+        test_utils.assertModelsEqual(self, expected, actual)
+
+    def test_decompress_trace_file(self) -> None:
+        """Tests decompressing a zstd-compressed trace."""
+        trace_file = pathlib.Path(test_utils.runtime_dep_path("model.fxt"))
+        temp_dir = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+        zst_path = temp_dir / "trace.fxt.zst"
+        subprocess.run(
+            (
+                test_utils.runtime_dep_path("zstd"),
+                "-q",
+                "-o",
+                zst_path,
+                trace_file,
+            ),
+            check=True,
+        )
+        fxt_path = temp_dir / "trace.fxt"
+
+        trace_importing_fxt.decompress_trace_file(zst_path, fxt_path)
+
+        self.assertEqual(fxt_path.read_bytes(), trace_file.read_bytes())
+
+    def test_decompress_uncompressed_trace_file(self) -> None:
+        """Tests decompressing a trace that isn't zstd-compressed raises."""
+        trace_file = pathlib.Path(test_utils.runtime_dep_path("model.fxt"))
+        temp_dir = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            trace_importing_fxt.decompress_trace_file(
+                trace_file, temp_dir / "trace.fxt"
+            )

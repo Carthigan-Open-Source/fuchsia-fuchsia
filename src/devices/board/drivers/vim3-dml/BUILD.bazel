@@ -213,7 +213,6 @@ fx_package(
     package_name = "vim3-dml",
     components = [":component"],
     visibility = [
-        "//boards/emac:__pkg__",
         "//boards/vim3:__pkg__",
     ],
 )

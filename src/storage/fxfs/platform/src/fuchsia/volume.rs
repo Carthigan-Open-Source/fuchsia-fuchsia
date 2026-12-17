@@ -2989,8 +2989,9 @@ mod tests {
                 crypt_dir
                     .update_attributes(&fio::MutableNodeAttributes {
                         encryption_policy: Some(fio::FscryptPolicy {
-                            key_identifier: WRAPPING_KEY_ID,
-                            flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                            key_identifier: Some(WRAPPING_KEY_ID),
+                            flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                            ..Default::default()
                         }),
                         ..Default::default()
                     })

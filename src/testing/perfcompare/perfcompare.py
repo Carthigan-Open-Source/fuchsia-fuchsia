@@ -189,7 +189,7 @@ def StatsFormatConfidenceInterval(stats: Stats | None) -> str:
 
 
 def ReadJsonFile(filename: str) -> Any:
-    with open(filename, "r") as fh:
+    with open(filename) as fh:
         return json.load(fh)
 
 

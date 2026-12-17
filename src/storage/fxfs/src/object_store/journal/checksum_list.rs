@@ -8,8 +8,9 @@ use crate::object_handle::INVALID_OBJECT_ID;
 use crate::range::RangeExt;
 use anyhow::{Error, anyhow, ensure};
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use storage_device::Device;
+use storage_units::BlockSize;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ChecksumState {
@@ -37,26 +38,38 @@ struct ChecksumEntry {
     checksums: Vec<(ChecksumState, /* end_journal_offset */ u64)>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ChecksumList {
     // The offset that is known to have been flushed to the device.  Any entries in the journal that
     // are prior to this point are ignored since there is no need to verify those checksums.
     flushed_offset: u64,
+
+    // The filesystem block size; every checksum covers exactly one block.
+    block_size: BlockSize,
+
+    // The size of the underlying device in bytes.
+    device_size: u64,
 
     // This is a list of checksums that we might need to verify, in journal order.
     checksum_entries: Vec<ChecksumEntry>,
 
     // Records a mapping from the *ending* offset of the device range, to the entry index.
     device_offset_to_checksum_entry: BTreeMap<u64, usize>,
-
-    // The maximum chunk size within checksum_entries which determines the size of the buffer we
-    // need to allocate during verification.
-    max_chunk_size: u64,
 }
 
 impl ChecksumList {
-    pub fn new(flushed_offset: u64) -> Self {
-        ChecksumList { flushed_offset, ..Default::default() }
+    /// Creates a new `ChecksumList` covering `block_size`-byte chunks on a device of `device_size`
+    /// bytes.  To satisfy [`Self::verify`], `block_size` must fit within the target `Device`'s
+    /// maximum single transfer buffer allocation and be a multiple of its block size, and
+    /// `device_size` must not exceed `device.size()`.
+    pub fn new(flushed_offset: u64, block_size: BlockSize, device_size: u64) -> Self {
+        ChecksumList {
+            flushed_offset,
+            block_size,
+            device_size,
+            checksum_entries: Vec::new(),
+            device_offset_to_checksum_entry: BTreeMap::new(),
+        }
     }
 
     /// Adds an extent that might need its checksum verifying.  Extents must be pushed in
@@ -69,13 +82,27 @@ impl ChecksumList {
         mut checksums: &[u64],
         first_write: bool,
     ) -> Result<(), Error> {
+        let len = device_range
+            .length()
+            .ok()
+            .filter(|&len| {
+                len > 0
+                    && self.block_size.is_aligned(&device_range)
+                    && device_range.end <= self.device_size
+            })
+            .ok_or_else(|| {
+                anyhow!(FxfsError::Inconsistent)
+                    .context("Invalid device range for journal checksums")
+            })?;
+        let block_size = self.block_size.get();
+        ensure!(
+            (checksums.len() as u64).checked_mul(block_size) == Some(len),
+            anyhow!(FxfsError::Inconsistent).context("Wrong number of checksums for device range"),
+        );
+
         if journal_offset < self.flushed_offset {
             // Ignore anything that was prior to being flushed.
             return Ok(());
-        }
-        let chunk_size = device_range.length().unwrap() / checksums.len() as u64;
-        if chunk_size > self.max_chunk_size {
-            self.max_chunk_size = chunk_size;
         }
 
         // Copy on write extents will always write to new device ranges. However, overwrite extents
@@ -91,7 +118,12 @@ impl ChecksumList {
         // Fxfs currently doesn't support cloning, but if and when it does, this code may need to
         // be revisited.
         let mut gap_entries = Vec::new();
-        let mut r = self.device_offset_to_checksum_entry.range(device_range.start + 1..);
+        // This won't panic on `device_range.start == u64::MAX`: `Bound::Excluded` avoids
+        // `device_range.start + 1` overflow, and the range check above already guarantees
+        // `device_range.start < device_range.end <= self.device_size`.
+        let mut r = self
+            .device_offset_to_checksum_entry
+            .range((Bound::Excluded(device_range.start), Bound::Unbounded));
         while let Some((_, index)) = r.next() {
             let entry = &mut self.checksum_entries[*index];
             if entry.device_range.start >= device_range.end {
@@ -103,19 +135,15 @@ impl ChecksumList {
             let gap_checksums = if gap.is_empty() {
                 &[]
             } else {
+                // This won't panic because validation above enforces block alignment and one
+                // checksum per block, and `gap.end < device_range.end` so the split index is
+                // strictly within `checksums`.
                 let (head, tail) =
-                    checksums.split_at(((gap.end - gap.start) / chunk_size) as usize);
+                    checksums.split_at(((gap.end - gap.start) / block_size) as usize);
                 checksums = tail;
                 head
             };
 
-            // Check that the checksums match.
-            ensure!(
-                (entry.device_range.end - entry.device_range.start) / entry.checksums.len() as u64
-                    == chunk_size,
-                anyhow!(FxfsError::Inconsistent)
-                    .context("Wrong number of checksums for device range"),
-            );
             if entry.owner_object_id == INVALID_OBJECT_ID {
                 entry.owner_object_id = owner_object_id;
             } else {
@@ -127,9 +155,12 @@ impl ChecksumList {
 
             let overlap = std::cmp::max(device_range.start, entry.device_range.start)
                 ..std::cmp::min(device_range.end, entry.device_range.end);
+            // These slices/splits won't panic because both `entry.device_range` and `device_range`
+            // are validated to be block-aligned with one checksum per block, and `overlap` is a
+            // subrange of both.
             let entry_checksums = &mut entry.checksums[((overlap.start - entry.device_range.start)
-                / chunk_size) as usize
-                ..((overlap.end - entry.device_range.start) / chunk_size) as usize];
+                / block_size) as usize
+                ..((overlap.end - entry.device_range.start) / block_size) as usize];
 
             let (head, tail) = checksums.split_at(entry_checksums.len());
             checksums = tail;
@@ -181,28 +212,41 @@ impl ChecksumList {
 
     /// Marks an extent as deallocated.  If this journal-offset ends up being replayed, it means
     /// that we can skip a previously queued checksum.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `device_range` is non-empty and not aligned to `self.block_size`.
+    /// Callers replaying untrusted journal entries must validate alignment first (e.g., via
+    /// `Journal::validate_mutation`).
     pub fn mark_deallocated(&mut self, journal_offset: u64, mut device_range: Range<u64>) {
-        if journal_offset < self.flushed_offset {
-            // Ignore anything that was prior to being flushed.
+        if journal_offset < self.flushed_offset || device_range.is_empty() {
+            // Ignore anything that was prior to being flushed or empty.
             return;
         }
-        let mut r = self.device_offset_to_checksum_entry.range(device_range.start + 1..);
+        // Safe for journal replay because `Journal::validate_mutation` rejects unaligned
+        // `AllocatorMutation::Deallocate` ranges before calling `update_checksum_list`.
+        debug_assert!(self.block_size.is_aligned(&device_range));
+        let block_size = self.block_size.get();
+        let mut r = self
+            .device_offset_to_checksum_entry
+            .range((Bound::Excluded(device_range.start), Bound::Unbounded));
         while let Some((_, index)) = r.next() {
             let entry = &mut self.checksum_entries[*index];
             if entry.device_range.start >= device_range.end {
                 break;
             }
-            let chunk_size =
-                (entry.device_range.length().unwrap() / entry.checksums.len() as u64) as usize;
+            // Both `entry.device_range` (validated in `push`) and `device_range` (required by the
+            // precondition above) are block-aligned with one checksum per block, so division by
+            // `block_size` is exact and the `entry.checksums[..]` slices below cannot panic.
             let checksum_index_start = if device_range.start < entry.device_range.start {
                 0
             } else {
-                (device_range.start - entry.device_range.start) as usize / chunk_size
+                ((device_range.start - entry.device_range.start) / block_size) as usize
             };
             // Figure out the overlap.
             if entry.device_range.end >= device_range.end {
                 let checksum_index_end =
-                    (device_range.end - entry.device_range.start) as usize / chunk_size;
+                    ((device_range.end - entry.device_range.start) / block_size) as usize;
                 // This entry covers the remainder.
                 entry.checksums[checksum_index_start..checksum_index_end]
                     .iter_mut()
@@ -219,6 +263,10 @@ impl ChecksumList {
     /// Marks all extents belonging to `owner_object_id` as deallocated at `journal_offset`.
     /// If this journal-offset ends up being replayed, it means that we can skip previously queued
     /// checksums for this owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `owner_object_id == INVALID_OBJECT_ID`.
     pub fn mark_for_deletion(&mut self, journal_offset: u64, owner_object_id: u64) {
         assert_ne!(owner_object_id, INVALID_OBJECT_ID);
         if journal_offset < self.flushed_offset {
@@ -237,19 +285,31 @@ impl ChecksumList {
     /// offset read and verify will return the journal offset that it is safe to replay up to.
     /// `flushed_offset` indicates the offset that we know to have been flushed and so we don't need
     /// to perform verification.
+    ///
+    /// # Panics
+    ///
+    /// When the list is non-empty, panics if `self.block_size` (passed to [`Self::new`]) exceeds
+    /// `device`'s maximum single transfer buffer allocation size or is not a multiple of
+    /// `device.block_size()`, or if `device.size() < self.device_size`.
     pub async fn verify(
         &mut self,
         device: &dyn Device,
         mut journal_offset: u64,
     ) -> Result<u64, Error> {
-        let mut buf = device.allocate_buffer(self.max_chunk_size as usize).await;
+        if self.checksum_entries.is_empty() {
+            return Ok(journal_offset);
+        }
+        let block_size = self.block_size.get() as usize;
+        // This won't panic on corrupt journal entries: `push` enforces one checksum per
+        // `self.block_size`, so we always allocate a single filesystem block (passed to `new`,
+        // required to fit within `device`'s transfer buffer limit) instead of an untrusted size
+        // derived from a journal record.
+        let mut buf = device.allocate_buffer(block_size).await;
         'try_again: loop {
             for e in &mut self.checksum_entries {
                 if e.start_journal_offset >= journal_offset {
                     break;
                 }
-                let chunk_size =
-                    (e.device_range.length().unwrap() / e.checksums.len() as u64) as usize;
                 let mut offset = e.device_range.start;
                 for (checksum_state, dependency) in e.checksums.iter_mut() {
                     // We only need to verify the checksum if we know the dependency isn't going to
@@ -257,9 +317,12 @@ impl ChecksumList {
                     // previous iteration of the loop.
                     if *dependency >= journal_offset {
                         if let Some(checksums) = checksum_state.checksum() {
-                            device.read(offset, buf.subslice_mut(0..chunk_size)).await?;
+                            // This won't panic or read out of bounds because `push` validates that
+                            // `e.device_range` is aligned to `self.block_size` and ends at or
+                            // before `self.device_size` (<= `device.size()`).
+                            device.read(offset, buf.subslice_mut(0..block_size)).await?;
                             let found_checksum =
-                                fletcher64_ptr(buf.subslice(0..chunk_size).as_ptr_slice(), 0);
+                                fletcher64_ptr(buf.subslice(0..block_size).as_ptr_slice(), 0);
                             if checksums
                                 .iter()
                                 .find(|&&checksum| checksum == found_checksum)
@@ -277,7 +340,7 @@ impl ChecksumList {
                             continue 'try_again;
                         }
                     }
-                    offset += chunk_size as u64;
+                    offset += self.block_size.get();
                 }
             }
             return Ok(journal_offset);
@@ -289,14 +352,20 @@ impl ChecksumList {
 mod tests {
     use super::{ChecksumList, INVALID_OBJECT_ID};
     use crate::checksum::fletcher64;
+    use crate::errors::FxfsError;
     use storage_device::Device;
     use storage_device::fake_device::FakeDevice;
+    use storage_units::BlockSize;
+
+    fn make_list(flushed_offset: u64, device: &dyn Device) -> ChecksumList {
+        ChecksumList::new(flushed_offset, BlockSize::SIZE_512B, device.size())
+    }
 
     #[fuchsia::test]
     async fn test_verify() {
         let device = FakeDevice::new(2048, 512);
         let mut buffer = device.allocate_buffer(2048).await;
-        let mut list = ChecksumList::new(0);
+        let mut list = make_list(0, &device);
 
         buffer.as_mut().subslice_mut(0..512).copy_from_slice(&[1; 512]);
         buffer.as_mut().subslice_mut(512..1024).copy_from_slice(&[2; 512]);
@@ -353,7 +422,7 @@ mod tests {
     async fn test_verify_entry_prior_to_flushed_offset_is_ignored() {
         let device = FakeDevice::new(2048, 512);
         let mut buffer = device.allocate_buffer(2048).await;
-        let mut list = ChecksumList::new(2);
+        let mut list = make_list(2, &device);
 
         buffer.as_mut().subslice_mut(0..512).copy_from_slice(&[1; 512]);
         buffer.as_mut().subslice_mut(512..1024).copy_from_slice(&[2; 512]);
@@ -372,7 +441,7 @@ mod tests {
     async fn test_deallocate_overlap() {
         let device = FakeDevice::new(2048, 512);
         let mut buffer = device.allocate_buffer(512).await;
-        let mut list = ChecksumList::new(1);
+        let mut list = make_list(1, &device);
 
         buffer.copy_from_slice(&[2; 512]);
         device.write(2560, buffer.as_ref()).await.expect("write failed");
@@ -389,7 +458,7 @@ mod tests {
     async fn test_different_chunk_size() {
         let device = FakeDevice::new(2048, 512);
         let mut buffer = device.allocate_buffer(1024).await;
-        let mut list = ChecksumList::new(1);
+        let mut list = make_list(1, &device);
 
         buffer.copy_from_slice(&[2; 1024]);
         device.write(1024, buffer.as_ref()).await.expect("write failed");
@@ -412,7 +481,7 @@ mod tests {
 
         // An entry pushed with INVALID_OBJECT_ID (migrated from V59) can be overlapped by a V59
         // or V60 entry, which adopts the new owner_object_id.
-        let mut list = ChecksumList::new(1);
+        let mut list = make_list(1, &device);
         list.push(1, INVALID_OBJECT_ID, 1024..2048, &[c2, c2], true).unwrap();
         list.push(2, INVALID_OBJECT_ID, 1024..2048, &[c2, c2], false).unwrap();
         list.push(3, 1, 1024..2048, &[c2, c2], false).unwrap();
@@ -424,7 +493,7 @@ mod tests {
     async fn test_drop_unneeded_checksums_after_first_write() {
         let device = FakeDevice::new(2048, 512);
         let mut buffer = device.allocate_buffer(1024).await;
-        let mut list = ChecksumList::new(1);
+        let mut list = make_list(1, &device);
 
         buffer.copy_from_slice(&[2; 1024]);
         device.write(1024, buffer.as_ref()).await.expect("write failed");
@@ -441,7 +510,7 @@ mod tests {
     async fn test_overlapping_checksums() {
         let device = FakeDevice::new(2048, 512);
         let mut buffer = device.allocate_buffer(1024).await;
-        let mut list = ChecksumList::new(1);
+        let mut list = make_list(1, &device);
 
         buffer.copy_from_slice(&[2; 1024]);
         device.write(1024, buffer.as_ref()).await.expect("write failed");
@@ -464,7 +533,7 @@ mod tests {
     async fn test_mark_for_deletion() {
         let device = FakeDevice::new(2048, 512);
         let mut buffer = device.allocate_buffer(1024).await;
-        let mut list = ChecksumList::new(1);
+        let mut list = make_list(1, &device);
 
         buffer.copy_from_slice(&[1; 1024]);
         device.write(512, buffer.as_ref()).await.expect("write failed");
@@ -489,5 +558,37 @@ mod tests {
         buffer.as_mut().subslice_mut(512..1024).copy_from_slice(&[9; 512]);
         device.write(512, buffer.as_ref()).await.expect("write failed");
         assert_eq!(list.verify(&device, 10).await.expect("verify failed"), 2);
+    }
+
+    #[fuchsia::test]
+    async fn test_push_invalid_inputs() {
+        let device = FakeDevice::new(2048, 512);
+        let device_size = device.size();
+        let mut list = make_list(1, &device);
+
+        #[allow(clippy::reversed_empty_ranges)]
+        let bad_cases: &[(std::ops::Range<u64>, &[u64])] = &[
+            (u64::MAX..u64::MAX, &[0]),
+            (512..512, &[0]),
+            (512..512, &[]),
+            (1024..512, &[0]),
+            (1..513, &[0]),
+            (512..1000, &[0]),
+            (device_size..device_size + 512, &[0]),
+            (0..device_size + 512, &[0]),
+            (0..0x1000_0000_0000, &[0]),
+            (512..1024, &[]),
+            (512..1536, &[0]),
+            (512..1024, &[0, 0]),
+        ];
+        for (range, checksums) in bad_cases {
+            let err = list.push(2, 1, range.clone(), checksums, true).err().unwrap_or_else(|| {
+                panic!("expected error for range={range:?} checksums={checksums:?}")
+            });
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+        }
+
+        // Empty list verifies without allocating.
+        assert_eq!(list.verify(&device, 10).await.expect("verify failed"), 10);
     }
 }

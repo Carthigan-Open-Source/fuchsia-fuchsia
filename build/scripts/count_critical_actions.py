@@ -77,7 +77,7 @@ def main() -> int:
     parser.set_defaults(skip_if_not_found=False)
     args = parser.parse_args()
 
-    with open(args.build_ids, "r") as f:
+    with open(args.build_ids) as f:
         bids = [bid.strip() for bid in f.readlines()]
 
     if not bids:

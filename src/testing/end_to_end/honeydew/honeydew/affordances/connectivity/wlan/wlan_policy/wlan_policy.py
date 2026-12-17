@@ -20,7 +20,7 @@ from honeydew.affordances.affordance import (
     AsyncLazyReady,
     ensure_ready,
 )
-from honeydew.affordances.connectivity.wlan.utils import errors as wlan_errors
+from honeydew.affordances.connectivity.wlan import errors as wlan_errors
 from honeydew.affordances.connectivity.wlan.utils.types import (
     CountryCode,
     credential_from_password,
@@ -77,7 +77,7 @@ async def collect_network_config_iterator(
         All elements collected from iterator.
 
     Raises:
-        HoneydewWlanError: Error from WLAN stack.
+        WlanError: Error from WLAN stack.
     """
     elements = []
     while True:
@@ -99,7 +99,7 @@ async def collect_network_config_iterator(
             if is_fdomain_close:
                 # The server closed the channel, signifying the end of elements.
                 break
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"{type(iterator).__name__}.GetNext() transport error"
             ) from status
 
@@ -125,7 +125,7 @@ async def collect_scan_result_iterator(
         All elements collected from iterator.
 
     Raises:
-        HoneydewWlanError: Error from WLAN stack.
+        WlanError: Error from WLAN stack.
     """
     elements = []
     while True:
@@ -147,7 +147,7 @@ async def collect_scan_result_iterator(
             if is_fdomain_close:
                 # The server closed the channel, signifying the end of elements.
                 break
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"{type(iterator).__name__}.GetNext() transport error"
             ) from status
 
@@ -155,11 +155,11 @@ async def collect_scan_result_iterator(
             response = result.unwrap()
         except (AssertionError, ZxStatus, FcTransportStatus) as e:
             if result.err is not None:
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     f"{type(iterator).__name__}.GetNext() error: {f_wlan_policy.ScanErrorCode(result.err).name}"
                 ) from e
             else:
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     f"{type(iterator).__name__}.GetNext() framework error"
                 ) from e
         elements.append(response)
@@ -234,7 +234,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
         See fuchsia.wlan.policy/ClientProvider.GetController().
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
         """
         self._client_provider_proxy = f_wlan_policy.ClientProviderClient(
             self._fc_transport.connect_device_proxy(_CLIENT_PROVIDER_PROXY)
@@ -275,7 +275,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 updates=updates_client.take(),
             )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientProvider.GetController() error {status}"
             ) from status
 
@@ -359,7 +359,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                         CountryCode(bytes(res.unwrap().resp.alpha2))
                     )
                 except (AssertionError, ZxStatus, FcTransportStatus) as e:
-                    raise wlan_errors.HoneydewWlanError(
+                    raise wlan_errors.WlanError(
                         f"DeviceMonitor.GetCountry(phy_id={phy_id}) error"
                     ) from e
 
@@ -392,7 +392,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             timeout: timeout value.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack, or if connect() FIDL call
+            WlanError: Error from WLAN stack, or if connect() FIDL call
                 returns anything except RequestStatus.Acknowledged, or if connection
                 failure.
             TypeError: Return value not a string.
@@ -419,7 +419,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             )
             status = f_wlan_policy.RequestStatus(resp.status)
             if status != f_wlan_policy.RequestStatus.ACKNOWLEDGED:
-                raise wlan_errors.HoneydewWlanRequestRejectedError(
+                raise wlan_errors.WlanRequestRejectedError(
                     "ClientController.Connect()", status
                 )
 
@@ -429,7 +429,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 timeout=timeout,
             )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientController.Connect() error {status}"
             ) from status
 
@@ -445,7 +445,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             A list of NetworkConfigs.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             TypeError: Return values not correct types.
             RuntimeError: Client controller has not been initialized.
         """
@@ -463,7 +463,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 iterator=server.take(),
             )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientController.GetSavedNetworks() error {status}"
             ) from status
 
@@ -494,7 +494,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             ClientStateSummary struct given for updates.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             TimeoutError: Reached timeout without any updates.
         """
         client_listener_proxy = f_wlan_policy.ClientListenerClient(
@@ -519,7 +519,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             )
         except FcTransportStatus as status:
             task.cancel()
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientListener.GetListener() FcTransportStatus error {status}"
             ) from status
 
@@ -558,7 +558,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             ClientStateSummary struct given for updates.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             TimeoutError: Reached timeout without any updates.
         """
         assert self._client_controller is not None
@@ -583,7 +583,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             The ClientStateSummary that matched the condition.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
         """
         assert self._client_controller is not None
 
@@ -601,7 +601,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                     timeout is not None
                 ), "TimeoutError raised when no timeout specified."
 
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     f"Timeout out waiting for next update. Waited: {timeout.total_seconds()}s."
                     f"Updates received:\n\n"
                     f"{pprint.pformat(client_state_summaries, indent=4)}"
@@ -636,7 +636,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                         )
                         return False
                     else:
-                        raise wlan_errors.HoneydewWlanError(
+                        raise wlan_errors.WlanError(
                             f'Expected network "{ssid}" to be in state {expected_state.name}, '
                             f"got {state.name}"
                         )
@@ -650,9 +650,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             if bytes(net.id_.ssid).decode("utf-8") == ssid:
                 return f_wlan_policy.ConnectionState(net.state)
 
-        raise wlan_errors.HoneydewWlanError(
-            f"Timed out trying to find ssid: {ssid}"
-        )
+        raise wlan_errors.WlanError(f"Timed out trying to find ssid: {ssid}")
 
     @ensure_ready
     async def wait_for_client_state(
@@ -680,7 +678,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             timeout: timeout value.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             RuntimeError: A client controller has not been initialized.
             TimeoutError: Operation takes longer than DEFAULT_WLAN_POLICY_OPERATION_TIMEOUT.
             per network.
@@ -711,7 +709,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             timeout: timeout value.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             RuntimeError: A client controller has not been initialized.
             TimeoutError: Operation takes longer than DEFAULT_WLAN_POLICY_OPERATION_TIMEOUT.
         """
@@ -734,13 +732,13 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 None if timeout is None else timeout.total_seconds(),
             )
             if res.err:
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     f"ClientController.ForgetNetwork() error {res.err}"
                 )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientController.ForgetNetwork() FcTransportStatus error {status}"
-            )
+            ) from status
 
     @ensure_ready
     async def save_network(
@@ -761,7 +759,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             timeout: timeout value.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             RuntimeError: A client controller has not been initialized.
         """
         assert self._client_controller is not None
@@ -788,12 +786,12 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 None if timeout is None else timeout.total_seconds(),
             )
             if res.err:
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     "ClientController.SaveNetworks() NetworkConfigChangeError "
                     f"{res.err}"
                 )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientController.SaveNetwork() error {status}"
             ) from status
 
@@ -809,7 +807,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             A list of network SSIDs that can be connected to.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             TypeError: Return value not a list.
             RuntimeError: Client controller has not been initialized.
         """
@@ -827,7 +825,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 iterator=server.take(),
             )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientController.ScanForNetworks() error {status}"
             ) from status
 
@@ -854,7 +852,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
         tests.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             RuntimeError: Client controller has not been initialized.
         """
         assert self._client_controller is not None
@@ -902,7 +900,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 updates=updates_client.take(),
             )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientListener.GetListener() error {status}"
             ) from status
 
@@ -923,7 +921,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
         See fuchsia.wlan.policy/ClientController.StartClientConnections().
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             RuntimeError: A client controller has not been created yet.
             TimeoutError: timeout.
         """
@@ -940,14 +938,14 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             )
             status = f_wlan_policy.RequestStatus(resp.status)
             if status != f_wlan_policy.RequestStatus.ACKNOWLEDGED:
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     "ClientController.StartClientConnections() returned "
                     f"request status {status.name}"
                 )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientController.StartClientConnections() FcTransportStatus error {status}"
-            )
+            ) from status
 
     @ensure_ready
     async def stop_client_connections(
@@ -969,7 +967,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             timeout: Operation takes longer than expected.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             RuntimeError: A client controller has not been created yet.
         """
         assert self._client_controller is not None
@@ -1004,7 +1002,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
             )
             status = f_wlan_policy.RequestStatus(resp.status)
             if status != f_wlan_policy.RequestStatus.ACKNOWLEDGED:
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     f"ClientController.StopClientConnections() returned request status {status.name}"
                 )
 
@@ -1014,7 +1012,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                     timeout=timeout,
                 )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"ClientController.StopClientConnections() error {status}"
             ) from status
 
@@ -1036,10 +1034,8 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 ),
                 timeout=timeout,
             )
-        except wlan_errors.HoneydewWlanError as e:
-            raise wlan_errors.HoneydewWlanError(
-                "Networks still connected."
-            ) from e
+        except wlan_errors.WlanError as e:
+            raise wlan_errors.WlanError("Networks still connected.") from e
 
     @ensure_ready
     async def ensure_clean_state(self) -> None:
@@ -1068,7 +1064,7 @@ class WlanPolicy(Affordance, AsyncLazyReady):
                 await self.start_client_connections()
                 logging.info("WLAN policy configured successfully")
                 return
-            except wlan_errors.HoneydewWlanError as e:
+            except wlan_errors.WlanError as e:
                 logging.warning(
                     "Attempt %d/%d to configure WLAN policy failed: %s",
                     attempt + 1,

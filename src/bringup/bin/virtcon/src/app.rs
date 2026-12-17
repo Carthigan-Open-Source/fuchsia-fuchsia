@@ -201,6 +201,7 @@ impl AppAssistant for VirtualConsoleAppAssistant {
 
     fn filter_config(&mut self, config: &mut Config) {
         config.view_mode = carnelian::app::ViewMode::Direct;
+        config.primary_display_only = true;
         config.client_priority = Some(VIRTCON_CLIENT_PRIORITY_VALUE);
         config.keyboard_autorepeat = self.args.keyrepeat;
         config.display_rotation = self.args.display_rotation;

@@ -11,6 +11,7 @@ use crate::fuchsia::pager::{
     MarkDirtyRange, PageInRange, Pager, PagerBacked, PagerPacketReceiverRegistration,
     create_child_vmo, default_page_in,
 };
+use crate::fuchsia::verity_file::{register_verity_handle, unregister_verity_from_driver_pager};
 use crate::fuchsia::volume::READ_AHEAD_SIZE;
 use anyhow::Error;
 use fidl_fuchsia_io as fio;
@@ -18,8 +19,10 @@ use fuchsia_sync::Mutex;
 use futures::future::poll_fn;
 use fxfs::filesystem::MAX_FILE_SIZE;
 use fxfs::log::warn;
-use fxfs::object_handle::{ObjectHandle as _, ReadObjectHandle as _};
-use fxfs::object_store::{DataObjectHandle, KeyManager, ObjectDescriptor, ObjectStore};
+use fxfs::object_handle::ReadObjectHandle as _;
+use fxfs::object_store::{
+    DataObjectHandle, KeyManager, ObjectDescriptor, ObjectStore, StoreObjectHandle,
+};
 use fxfs_macros::ToWeakNode;
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry as HashEntry;
@@ -29,6 +32,14 @@ use std::sync::{Arc, Weak};
 use std::task::{Poll, Waker};
 use storage_device::buffer;
 
+// `RemoteVmo` is already heap-allocated inside `Arc`, and the common case is `Paged`; boxing
+// `PagedObjectHandle` would add an extra allocation to every regular file.
+#[allow(clippy::large_enum_variant)]
+enum RemoteVmoBacking {
+    Paged(PagedObjectHandle<FxRemoteVolume>),
+    Verity { handle: StoreObjectHandle<FxRemoteVolume>, vmo: zx::Vmo, mapper_key: u64, size: u64 },
+}
+
 /// A cached pager-backed VMO for a regular file's primary data attribute (`AttributeId::DATA`) on a
 /// remote volume.
 ///
@@ -36,7 +47,7 @@ use storage_device::buffer;
 /// `VMO_ZERO_CHILDREN` once clean.
 #[derive(ToWeakNode)]
 pub(super) struct RemoteVmo {
-    pub(super) handle: PagedObjectHandle<FxRemoteVolume>,
+    backing: RemoteVmoBacking,
     open_count: AtomicU64,
     pager_packet_receiver_registration: PagerPacketReceiverRegistration<Self>,
     background_flush_running: AtomicBool,
@@ -59,7 +70,7 @@ impl RemoteVmo {
                 .unwrap();
             vmo.set_name(&zx::Name::new("fxfs-remote-file").unwrap()).unwrap();
             Self {
-                handle: PagedObjectHandle::new(handle, vmo),
+                backing: RemoteVmoBacking::Paged(PagedObjectHandle::new(handle, vmo)),
                 open_count: AtomicU64::new(1),
                 pager_packet_receiver_registration,
                 background_flush_running: AtomicBool::new(false),
@@ -67,14 +78,68 @@ impl RemoteVmo {
         }))
     }
 
+    /// Creates a driver-paged `RemoteVmo` for an fsverity-enabled file with initial
+    /// `open_count == 1`.
+    pub(super) async fn open_verity(
+        handle: DataObjectHandle<FxRemoteVolume>,
+    ) -> Result<OpenedNode<Self>, Error> {
+        let (mapper_key, vmo, size) = register_verity_handle(&handle).await?;
+        Ok(OpenedNode(Arc::new_cyclic(|weak| {
+            let pager_packet_receiver_registration =
+                handle.owner().pager().register_external_vmo(weak.clone());
+            Self {
+                backing: RemoteVmoBacking::Verity {
+                    handle: handle.into_store_object_handle(),
+                    vmo,
+                    mapper_key,
+                    size,
+                },
+                open_count: AtomicU64::new(1),
+                pager_packet_receiver_registration,
+                background_flush_running: AtomicBool::new(false),
+            }
+        })))
+    }
+
+    pub(super) fn store_handle(&self) -> &StoreObjectHandle<FxRemoteVolume> {
+        match &self.backing {
+            RemoteVmoBacking::Paged(handle) => handle.store_handle(),
+            RemoteVmoBacking::Verity { handle, .. } => handle,
+        }
+    }
+
+    fn owner(&self) -> &Arc<FxRemoteVolume> {
+        self.store_handle().owner()
+    }
+
+    pub(super) fn paged_handle(&self) -> Option<&PagedObjectHandle<FxRemoteVolume>> {
+        match &self.backing {
+            RemoteVmoBacking::Paged(handle) => Some(handle),
+            RemoteVmoBacking::Verity { .. } => None,
+        }
+    }
+
+    pub(super) fn is_verity(&self) -> bool {
+        matches!(self.backing, RemoteVmoBacking::Verity { .. })
+    }
+
     pub(super) fn open_count(&self) -> u64 {
         self.open_count.load(Ordering::Acquire)
     }
 
     fn is_read_only(&self) -> bool {
-        self.handle.uncached_handle().is_verified_file()
-            || self.handle.is_read_only()
-            || self.handle.store().filesystem().options().read_only
+        match &self.backing {
+            RemoteVmoBacking::Paged(handle) => {
+                handle.uncached_handle().is_verified_file()
+                    || handle.is_read_only()
+                    || handle.store().filesystem().options().read_only
+            }
+            RemoteVmoBacking::Verity { .. } => true,
+        }
+    }
+
+    fn needs_flush(&self) -> bool {
+        self.paged_handle().is_some_and(|handle| handle.needs_flush())
     }
 
     pub(super) fn get_child_vmo(&self, flags: fio::VmoFlags) -> Result<zx::Vmo, zx::Status> {
@@ -84,14 +149,17 @@ impl RemoteVmo {
 
 impl Drop for RemoteVmo {
     fn drop(&mut self) {
-        self.handle.owner().node_cache.remove(self);
+        self.owner().node_cache.remove(self);
+        if let RemoteVmoBacking::Verity { handle, mapper_key, .. } = &self.backing {
+            unregister_verity_from_driver_pager(handle.store().filesystem().as_ref(), *mapper_key);
+        }
     }
 }
 
 // Required by `PagerBacked` (along with `OpenedNode`).
 impl FxNode for RemoteVmo {
     fn object_id(&self) -> u64 {
-        self.handle.object_id()
+        self.store_handle().object_id()
     }
 
     fn parent(&self) -> Option<Arc<FxDirectory>> {
@@ -111,7 +179,7 @@ impl FxNode for RemoteVmo {
         let prev = self.open_count.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0);
         if prev == 1 {
-            let owner = self.handle.owner().clone();
+            let owner = self.owner().clone();
             owner.node_cache.on_open_count_zero(self);
         }
     }
@@ -147,7 +215,7 @@ impl PagerBacked for RemoteVmo {
     }
 
     fn pager(&self) -> &Pager {
-        self.handle.owner().pager()
+        self.owner().pager()
     }
 
     fn pager_packet_receiver_registration(&self) -> &PagerPacketReceiverRegistration<Self> {
@@ -155,15 +223,24 @@ impl PagerBacked for RemoteVmo {
     }
 
     fn vmo(&self) -> &zx::Vmo {
-        self.handle.vmo()
+        match &self.backing {
+            RemoteVmoBacking::Paged(handle) => handle.vmo(),
+            RemoteVmoBacking::Verity { vmo, .. } => vmo,
+        }
     }
 
     fn page_in(self: Arc<Self>, range: PageInRange<Self>) {
+        if self.is_verity() {
+            unreachable!("driver-paged verity VMO does not receive Fxfs pager read packets");
+        }
         default_page_in(self, range, READ_AHEAD_SIZE);
     }
 
     #[trace]
     fn mark_dirty(self: Arc<Self>, range: MarkDirtyRange<Self>) {
+        let Some(_) = self.paged_handle() else {
+            unreachable!("driver-paged verity VMO is read-only");
+        };
         let (valid_pages, invalid_pages) = range.split(MAX_FILE_SIZE);
         if let Some(invalid_pages) = invalid_pages {
             invalid_pages.report_failure(zx::Status::FILE_BIG);
@@ -173,8 +250,9 @@ impl PagerBacked for RemoteVmo {
         };
 
         let byte_count = range.len();
-        self.handle.owner().clone().report_pager_dirty(byte_count, move || {
-            match self.handle.mark_dirty(range) {
+        self.owner().clone().report_pager_dirty(byte_count, move || {
+            let handle = self.paged_handle().unwrap();
+            match handle.mark_dirty(range) {
                 Ok(dirty_bytes) => {
                     if dirty_bytes > BACKGROUND_FLUSH_THRESHOLD
                         && !self.background_flush_running.swap(true, Ordering::AcqRel)
@@ -182,14 +260,15 @@ impl PagerBacked for RemoteVmo {
                         let opened = scopeguard::guard(OpenedNode::new(self.clone()), |opened| {
                             opened.background_flush_running.store(false, Ordering::Release);
                         });
-                        let owner = self.handle.owner().clone();
+                        let owner = self.owner().clone();
                         owner.spawn(async move {
-                            let _ = opened.handle.flush(FlushType::Background).await;
+                            let _ =
+                                opened.paged_handle().unwrap().flush(FlushType::Background).await;
                         });
                     }
                 }
                 Err(_) => {
-                    self.handle.owner().report_pager_clean(byte_count);
+                    self.owner().report_pager_clean(byte_count);
                 }
             }
         });
@@ -200,16 +279,26 @@ impl PagerBacked for RemoteVmo {
     }
 
     fn byte_size(&self) -> u64 {
-        self.handle.uncached_size()
+        match &self.backing {
+            RemoteVmoBacking::Paged(handle) => handle.uncached_size(),
+            RemoteVmoBacking::Verity { size, .. } => *size,
+        }
     }
 
     #[trace("len" => (range.end - range.start))]
     async fn aligned_read(&self, range: Range<u64>) -> Result<buffer::Buffer<'_>, Error> {
-        self.handle.read_uncached(range).await
+        match &self.backing {
+            RemoteVmoBacking::Paged(handle) => handle.read_uncached(range).await,
+            RemoteVmoBacking::Verity { .. } => {
+                unreachable!("driver-paged verity VMO does not use Fxfs pager reads")
+            }
+        }
     }
 
     fn on_page_in(&self, read_range: Range<u64>, fault_range: Range<u64>) {
-        self.handle.record_page_fault_metric(&read_range, &fault_range);
+        if let RemoteVmoBacking::Paged(handle) = &self.backing {
+            handle.record_page_fault_metric(&read_range, &fault_range);
+        }
     }
 }
 
@@ -364,7 +453,7 @@ impl RemoteNodeCache {
                 {
                     // Checking `needs_flush()` under `inner.lock()` prevents an ABA race with
                     // concurrent reopen/dirty/close.
-                    if vmo.handle.needs_flush() {
+                    if vmo.needs_flush() {
                         dirty.get_or_insert_with(|| vmo.clone());
                     } else {
                         drop_dirty = dirty.take();
@@ -398,12 +487,14 @@ impl RemoteNodeCache {
                 None
             }
         };
-        if vmo.handle.needs_flush() {
+        if let Some(handle) = vmo.paged_handle()
+            && handle.needs_flush()
+        {
             warn!(
                 oid = vmo.object_id();
                 "Remote VMO was forcibly marked clean; data may be lost",
             );
-            vmo.handle.forget_dirty_pages();
+            handle.forget_dirty_pages();
         }
         drop(drop_dirty);
     }
@@ -437,7 +528,9 @@ impl RemoteNodeCache {
     pub(super) async fn flush_all(&self, flush_type: FlushType) {
         let nodes = self.open_cached_vmos();
         for node in nodes {
-            if let Err(e) = node.handle.flush(flush_type).await {
+            if let Some(handle) = node.paged_handle()
+                && let Err(e) = handle.flush(flush_type).await
+            {
                 warn!(
                     store_id = self.store.store_object_id(),
                     oid = node.object_id(),
@@ -456,7 +549,9 @@ impl RemoteNodeCache {
     #[trace]
     pub(super) async fn minimize_memory(&self) {
         for node in self.open_cached_vmos() {
-            if let Err(e) = node.handle.minimize_memory().await {
+            if let Some(handle) = node.paged_handle()
+                && let Err(e) = handle.minimize_memory().await
+            {
                 warn!(
                     store_id = self.store.store_object_id(),
                     oid = node.object_id(),

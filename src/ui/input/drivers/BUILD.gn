@@ -4,7 +4,6 @@
 
 group("drivers") {
   deps = [
-    "adc-buttons:bazel_package",
     "buttons",
     "focaltech:component-cpp",
     "focaltech:component-rust",

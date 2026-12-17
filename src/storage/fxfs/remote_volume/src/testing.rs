@@ -6,6 +6,7 @@
 //! thread, while tests call `SyncIo` methods from a thread with no executor.
 
 use crate::Volume;
+use block_server_testing::DeviceMapper;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
@@ -23,7 +24,7 @@ use fxfs::object_store::{
     SetExtendedAttributeMode, StoreObjectHandle, StoreOptions,
 };
 use fxfs_crypto::Crypt;
-use fxfs_platform_testing::fuchsia::driver_pager::TestVmoDriverPager;
+use fxfs_platform_testing::fuchsia::driver_pager::DriverPagerImpl;
 use fxfs_platform_testing::fuchsia::volume::MemoryPressureConfig;
 use fxfs_platform_testing::fuchsia::volumes_directory::VolumesDirectory;
 use refaults_vmo::PageFaultCounter;
@@ -552,9 +553,17 @@ impl MountedVolume {
             .name("remote-volume-test-executor".to_string())
             .spawn(move || {
                 fasync::LocalExecutor::default().run_singlethreaded(async move {
+                    let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+                    let mapper =
+                        DeviceMapper::new((*device).clone()).expect("DeviceMapper::new failed");
+                    let driver_pager = Arc::new(
+                        DriverPagerImpl::new(mapper.proxy())
+                            .await
+                            .expect("DriverPagerImpl::new failed"),
+                    );
                     let filesystem = FxFilesystemBuilder::new()
-                        .driver_pager(Some(TestVmoDriverPager::new()))
-                        .format(DeviceHolder::new(FakeDevice::new(16384, 512)))
+                        .driver_pager(Some(driver_pager))
+                        .format(device)
                         .await
                         .expect("format filesystem failed");
                     let root_volume =
@@ -604,6 +613,7 @@ impl MountedVolume {
                     volumes_directory.terminate().await;
                     drop(volumes_directory);
                     filesystem.close().await.expect("close filesystem failed");
+                    mapper.close().await;
                 })
             })
             .expect("Failed to spawn executor thread");

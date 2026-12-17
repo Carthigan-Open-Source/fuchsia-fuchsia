@@ -89,7 +89,7 @@ with `fx -t <device> test --e2e`:
 `//src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/functional_tests:usb_test`,
 `//src/testing/end_to_end/honeydew/honeydew/transports/fastboot/tests/functional_tests:fastboot_test`,
 or
-`//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:test_usb_power_hub_using_dmc`.
+`//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test`.
 
 ## Verify host-mode changes
 

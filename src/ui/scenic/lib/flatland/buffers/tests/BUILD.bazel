@@ -8,7 +8,10 @@ package(default_applicable_licenses = ["//:license"])
 
 fx_cc_test_binary(
     name = "unittests",
-    srcs = ["buffer_collection_unittest.cc"],
+    srcs = [
+        "buffer_collection_unittest.cc",
+        "util_unittest.cc",
+    ],
     gn_output_name = "flatland_buffers_unittests",
     visibility = [
         "//src/ui/scenic:__pkg__",

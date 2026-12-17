@@ -103,10 +103,8 @@ group("unit_tests") {
       "honeydew/affordances/android_package/tests/unit_tests:tests",
       "honeydew/affordances/android_settings/tests/unit_tests:tests",
       "honeydew/affordances/connectivity/bluetooth/bluetooth_common/tests/unit_tests:tests",
-      "honeydew/affordances/connectivity/bluetooth/le/tests/unit_tests:tests",
       "honeydew/affordances/connectivity/bluetooth/utils/tests/unit_tests:tests",
       "honeydew/affordances/connectivity/netstack/tests:unit_tests($host_toolchain)",
-      "honeydew/affordances/connectivity/thread/tests/unit_tests:tests",
       "honeydew/affordances/cpu_load/tests/unit_tests:tests",
       "honeydew/affordances/drivers/battery/tests/unit_tests:tests",
       "honeydew/affordances/drivers/charger/tests/unit_tests:tests",
@@ -120,7 +118,6 @@ group("unit_tests") {
       "honeydew/affordances/power/system_power_state_controller/tests/unit_tests:tests",
       "honeydew/affordances/starnix/tests/unit_tests:tests",
       "honeydew/affordances/tracing/tests/unit_tests:tests",
-      "honeydew/affordances/ui/screenshot/tests/unit_tests:tests",
       "honeydew/auxiliary_devices/power_switch/tests/unit_tests:tests",
       "honeydew/auxiliary_devices/tests/unit_tests:tests",
       "honeydew/auxiliary_devices/usb_power_hub/tests/unit_tests:tests",
@@ -140,7 +137,6 @@ group("functional_tests") {
   if (host_os != "mac") {
     public_deps += [
       ":bazel_functional_tests",
-      "honeydew/affordances/android_diagnostics/tests/functional_tests:tests",
       "honeydew/affordances/android_idle/tests/functional_tests:tests",
       "honeydew/affordances/android_session/tests/functional_tests:tests",
       "honeydew/affordances/android_settings/tests/functional_tests:tests",
@@ -151,7 +147,6 @@ group("functional_tests") {
       "honeydew/affordances/drivers/charger/tests/functional_tests:tests",
       "honeydew/affordances/hello_fuchsia/tests/functional_tests:tests",
       "honeydew/affordances/hello_world/tests/functional_tests:tests",
-      "honeydew/affordances/input/tests/functional_tests:tests",
       "honeydew/affordances/location/tests:functional_tests($host_toolchain)",
       "honeydew/affordances/media/tests/functional_tests:tests",
       "honeydew/affordances/power/battery_manager/tests/functional_tests:tests",
@@ -177,11 +172,26 @@ group("functional_tests") {
   }
 }
 
+# Honeydew Mobly E2E tests migrated to Bazel. They're excluded from
+# //src/testing:bazel_tests so they only run where :functional_tests is
+# included.
 bazel_test_suite("bazel_functional_tests") {
   tests = [
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
   ]
+}
+
+# Individual wrappers so product_bundle_test_group() targets can stage or
+# promote these Bazel-migrated functional tests independently.
+bazel_test_suite("usb_power_hub_test") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test" ]
+}
+
+bazel_test_suite("usb_power_hub_test_using_cable_breaker") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test_using_cable_breaker" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -244,12 +254,12 @@ python_library("honeydew_no_testonly") {
     "honeydew/affordances/connectivity/bluetooth/__init__.py",
     "honeydew/affordances/connectivity/bluetooth/bluetooth_common/__init__.py",
     "honeydew/affordances/connectivity/bluetooth/bluetooth_common/bluetooth_common.py",
+    "honeydew/affordances/connectivity/bluetooth/errors.py",
     "honeydew/affordances/connectivity/bluetooth/gap/__init__.py",
     "honeydew/affordances/connectivity/bluetooth/gap/gap.py",
     "honeydew/affordances/connectivity/bluetooth/le/__init__.py",
     "honeydew/affordances/connectivity/bluetooth/le/le.py",
     "honeydew/affordances/connectivity/bluetooth/utils/__init__.py",
-    "honeydew/affordances/connectivity/bluetooth/utils/errors.py",
     "honeydew/affordances/connectivity/bluetooth/utils/fidl_servers/__init__.py",
     "honeydew/affordances/connectivity/bluetooth/utils/fidl_servers/bt_fidl_servers.py",
     "honeydew/affordances/connectivity/bluetooth/utils/types.py",
@@ -266,8 +276,8 @@ python_library("honeydew_no_testonly") {
     "honeydew/affordances/connectivity/wlan/__init__.py",
     "honeydew/affordances/connectivity/wlan/core/__init__.py",
     "honeydew/affordances/connectivity/wlan/core/wlan_core.py",
+    "honeydew/affordances/connectivity/wlan/errors.py",
     "honeydew/affordances/connectivity/wlan/utils/__init__.py",
-    "honeydew/affordances/connectivity/wlan/utils/errors.py",
     "honeydew/affordances/connectivity/wlan/utils/types.py",
     "honeydew/affordances/connectivity/wlan/wlan_policy/__init__.py",
     "honeydew/affordances/connectivity/wlan/wlan_policy/wlan_policy.py",
@@ -290,9 +300,9 @@ python_library("honeydew_no_testonly") {
     "honeydew/affordances/drivers/fake_battery/fake_battery.py",
     "honeydew/affordances/drivers/hardware/__init__.py",
     "honeydew/affordances/drivers/hardware/power/__init__.py",
+    "honeydew/affordances/drivers/hardware/power/errors.py",
     "honeydew/affordances/drivers/hardware/power/power.py",
     "honeydew/affordances/drivers/hardware/power/utils/__init__.py",
-    "honeydew/affordances/drivers/hardware/power/utils/errors.py",
     "honeydew/affordances/drivers/hardware/power/utils/types.py",
     "honeydew/affordances/hello_fuchsia/__init__.py",
     "honeydew/affordances/hello_fuchsia/errors.py",
@@ -318,6 +328,7 @@ python_library("honeydew_no_testonly") {
     "honeydew/affordances/power/battery_manager/errors.py",
     "honeydew/affordances/power/battery_manager/types.py",
     "honeydew/affordances/power/system_power_state_controller/__init__.py",
+    "honeydew/affordances/power/system_power_state_controller/errors.py",
     "honeydew/affordances/power/system_power_state_controller/system_power_state_controller.py",
     "honeydew/affordances/power/system_power_state_controller/system_power_state_controller_common.py",
     "honeydew/affordances/power/system_power_state_controller/system_power_state_controller_using_starnix.py",
@@ -360,12 +371,15 @@ python_library("honeydew_no_testonly") {
     "honeydew/auxiliary_devices/__init__.py",
     "honeydew/auxiliary_devices/config.py",
     "honeydew/auxiliary_devices/power_switch/__init__.py",
+    "honeydew/auxiliary_devices/power_switch/errors.py",
     "honeydew/auxiliary_devices/power_switch/power_switch.py",
     "honeydew/auxiliary_devices/power_switch/power_switch_using_dmc.py",
     "honeydew/auxiliary_devices/power_switch/power_switch_using_pdu.py",
     "honeydew/auxiliary_devices/power_switch/power_switch_using_synaccess.py",
     "honeydew/auxiliary_devices/usb_power_hub/__init__.py",
+    "honeydew/auxiliary_devices/usb_power_hub/errors.py",
     "honeydew/auxiliary_devices/usb_power_hub/usb_power_hub.py",
+    "honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_cable_breaker.py",
     "honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_dmc.py",
     "honeydew/device_classes/__init__.py",
     "honeydew/device_classes/android_device.py",

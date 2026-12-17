@@ -199,7 +199,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 `Charger` proxy fails.
             charger_errors.ChargerRequestError: If the charger driver returns a
                 FIDL error.
-            charger_errors.HoneydewChargerError: If a Fuchsia Controller
+            charger_errors.ChargerError: If a Fuchsia Controller
                 transport error occurs.
         """
         assert self._proxy is not None
@@ -214,7 +214,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 spec_response.response.spec
             )
         except (fcp.FcTransportStatus, fcp.ZxStatus) as err:
-            raise charger_errors.HoneydewChargerError(
+            raise charger_errors.ChargerError(
                 "Transport error during get_spec"
             ) from err
 
@@ -231,7 +231,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 `Charger` proxy fails.
             charger_errors.ChargerRequestError: If the charger driver returns a
                 FIDL error.
-            charger_errors.HoneydewChargerError: If a Fuchsia Controller
+            charger_errors.ChargerError: If a Fuchsia Controller
                 transport error occurs.
         """
         assert self._proxy is not None
@@ -246,7 +246,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 status_response.response.status
             )
         except (fcp.FcTransportStatus, fcp.ZxStatus) as err:
-            raise charger_errors.HoneydewChargerError(
+            raise charger_errors.ChargerError(
                 "Transport error during get_status"
             ) from err
 
@@ -281,7 +281,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 `Charger` proxy fails.
             charger_errors.ChargerRequestError: If the charger driver returns a
                 FIDL error (for example, `NOT_SUPPORTED` or `INVALID_ARGS`).
-            charger_errors.HoneydewChargerError: If a Fuchsia Controller
+            charger_errors.ChargerError: If a Fuchsia Controller
                 transport error occurs.
         """
         assert self._proxy is not None
@@ -304,7 +304,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 options_response.response.effective_options
             )
         except (fcp.FcTransportStatus, fcp.ZxStatus) as err:
-            raise charger_errors.HoneydewChargerError(
+            raise charger_errors.ChargerError(
                 "Transport error during configure_watch"
             ) from err
 
@@ -333,7 +333,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 `Charger` proxy fails.
             charger_errors.ChargerRequestError: If the charger driver returns a
                 FIDL error.
-            charger_errors.HoneydewChargerError: If a Fuchsia Controller
+            charger_errors.ChargerError: If a Fuchsia Controller
                 transport error occurs.
         """
         assert self._proxy is not None
@@ -350,7 +350,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 watch_response.response.status
             )
         except (fcp.FcTransportStatus, fcp.ZxStatus) as err:
-            raise charger_errors.HoneydewChargerError(
+            raise charger_errors.ChargerError(
                 "Transport error during watch"
             ) from err
 
@@ -370,7 +370,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 `_CHARGER_DEBUG_CAPABILITY` fails.
             charger_errors.ChargerRequestError: If the driver rejects the
                 override (for example, `INVALID_ARGS` or `NOT_SUPPORTED`).
-            charger_errors.HoneydewChargerError: If a Fuchsia Controller
+            charger_errors.ChargerError: If a Fuchsia Controller
                 transport error occurs.
         """
         debug_proxy = self._get_debug_proxy()
@@ -383,7 +383,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                     "set_override", override_response.err
                 )
         except (fcp.FcTransportStatus, fcp.ZxStatus) as err:
-            raise charger_errors.HoneydewChargerError(
+            raise charger_errors.ChargerError(
                 "Transport error during set_override"
             ) from err
 
@@ -406,7 +406,7 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                 `_CHARGER_DEBUG_CAPABILITY` fails.
             charger_errors.ChargerRequestError: If the driver returns a FIDL
                 error while clearing overrides.
-            charger_errors.HoneydewChargerError: If a Fuchsia Controller
+            charger_errors.ChargerError: If a Fuchsia Controller
                 transport error occurs.
         """
         debug_proxy = self._get_debug_proxy()
@@ -422,6 +422,6 @@ class Charger(affordance.Affordance, affordance.AsyncLazyReady):
                     "clear_overrides", clear_response.err
                 )
         except (fcp.FcTransportStatus, fcp.ZxStatus) as err:
-            raise charger_errors.HoneydewChargerError(
+            raise charger_errors.ChargerError(
                 "Transport error during clear_overrides"
             ) from err

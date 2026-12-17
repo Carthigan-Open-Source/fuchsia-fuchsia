@@ -9,6 +9,9 @@ import platform
 
 from honeydew import errors
 from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub,
     usb_power_hub_using_dmc,
 )
@@ -34,7 +37,7 @@ class _DmcVirtualUsbPowerHubBase(
             the device nodename known to DMS.
 
     Raises:
-        usb_power_hub.UsbPowerHubError: If `DMC_PATH` is not set.
+        usb_power_hub_errors.UsbPowerHubError: If `DMC_PATH` is not set.
     """
 
     def __init__(self, device_name: str) -> None:
@@ -46,7 +49,7 @@ class _DmcVirtualUsbPowerHubBase(
                 usb_power_hub_using_dmc.DMC_PATH_KEY
             ]
         except KeyError as err:
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"{usb_power_hub_using_dmc.DMC_PATH_KEY} environment variable "
                 f"is not set on {platform.node()}"
             ) from err
@@ -59,7 +62,7 @@ class _DmcVirtualUsbPowerHubBase(
             *args: Extra arguments after `-nodename <device_name>`.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: If the command fails, e.g. the DMS
+            usb_power_hub_errors.UsbPowerHubError: If the command fails, e.g. the DMS
                 on the host does not support it yet.
         """
         cmd: list[str] = [
@@ -72,7 +75,7 @@ class _DmcVirtualUsbPowerHubBase(
         try:
             host_shell.run(cmd=cmd)
         except errors.HostCmdError as err:
-            raise usb_power_hub.UsbPowerHubError(err) from err
+            raise usb_power_hub_errors.UsbPowerHubError(err) from err
 
 
 class DmcVirtualUsbPowerHub(_DmcVirtualUsbPowerHubBase):
@@ -89,14 +92,14 @@ class DmcVirtualUsbPowerHub(_DmcVirtualUsbPowerHubBase):
         device_name: See `_DmcVirtualUsbPowerHubBase`.
 
     Raises:
-        usb_power_hub.UsbPowerHubError: If `DMC_PATH` is not set.
+        usb_power_hub_errors.UsbPowerHubError: If `DMC_PATH` is not set.
     """
 
     def power_off(self) -> None:
         """Deauthorizes (virtually unplugs) the USB device.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: In case of failure.
+            usb_power_hub_errors.UsbPowerHubError: In case of failure.
         """
         _LOGGER.info("Virtually unplugging USB device of %s...", self._name)
         self._set_usb_authorized("off")
@@ -108,7 +111,7 @@ class DmcVirtualUsbPowerHub(_DmcVirtualUsbPowerHubBase):
         """Authorizes (virtually plugs in) the USB device.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: In case of failure.
+            usb_power_hub_errors.UsbPowerHubError: In case of failure.
         """
         _LOGGER.info("Virtually plugging in USB device of %s...", self._name)
         self._set_usb_authorized("on")
@@ -123,7 +126,7 @@ class DmcVirtualUsbPowerHub(_DmcVirtualUsbPowerHubBase):
             state: "on" or "off".
 
         Raises:
-            usb_power_hub.UsbPowerHubError: If the command fails.
+            usb_power_hub_errors.UsbPowerHubError: If the command fails.
         """
         self._run_dmc("set-usb-authorized", "-state", state)
 
@@ -145,14 +148,14 @@ class DmcVirtualUsbResetPowerHub(
         device_name: See `_DmcVirtualUsbPowerHubBase`.
 
     Raises:
-        usb_power_hub.UsbPowerHubError: If `DMC_PATH` is not set.
+        usb_power_hub_errors.UsbPowerHubError: If `DMC_PATH` is not set.
     """
 
     def reset(self) -> None:
         """Resets the USB link of the device.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: In case of failure.
+            usb_power_hub_errors.UsbPowerHubError: In case of failure.
         """
         _LOGGER.info("Resetting USB device of %s...", self._name)
         self._run_dmc("reset-usb-device")
@@ -162,9 +165,9 @@ class DmcVirtualUsbResetPowerHub(
         """Not supported, as a USB reset has no "off" phase.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: Always.
+            usb_power_hub_errors.UsbPowerHubError: Always.
         """
-        raise usb_power_hub.UsbPowerHubError(
+        raise usb_power_hub_errors.UsbPowerHubError(
             f"{type(self).__name__} cannot power off the USB link; use reset()."
         )
 

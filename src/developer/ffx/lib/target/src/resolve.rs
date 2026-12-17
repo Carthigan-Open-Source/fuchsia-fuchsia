@@ -375,12 +375,9 @@ fn lookup_registered_targets(
     target_spec: &TargetInfoQuery,
     env_context: &EnvironmentContext,
 ) -> Option<Vec<Resolution>> {
-    match crate::registry::targets_file_path(env_context)
-        .and_then(|path| crate::registry::load_registered_targets(&path))
-    {
-        Ok(targets) => Some(match_target_infos_to_resolutions(targets, target_spec)),
-        Err(crate::registry::RegistryError::SharedData(_)) => None,
-        Err(crate::registry::RegistryError::Store(err)) if err.is_not_found() => None,
+    match crate::registry::registered_targets(env_context) {
+        Ok(Some((_path, targets))) => Some(match_target_infos_to_resolutions(targets, target_spec)),
+        Ok(None) => None,
         Err(e) => {
             log::warn!("Loading registered targets failed: {e:?}");
             Some(Vec::new())
@@ -977,19 +974,16 @@ impl ResolutionTarget {
     }
 
     fn from_target_info(info: &TargetInfo) -> Option<ResolutionTarget> {
-        match info.target_state {
-            // If the target is a product, use the "best" network address from the target.
-            info::TargetState::Product => Self::from_addrs(&info.nodename, &info.addresses),
-            // Resolutions are only supported for devices in Product mode
-            _ => {
-                log::debug!(
-                    "Skipping target {:?} in unsupported state {:?}",
-                    info.nodename,
-                    info.target_state
-                );
-                None
-            }
-        }
+        // Resolutions are only supported for devices in Product mode.
+        let Some(handle) = info.clone().into_product_target_handle() else {
+            log::debug!(
+                "Skipping target {:?} in unsupported state {:?}",
+                info.nodename,
+                info.target_state
+            );
+            return None;
+        };
+        Self::from_target_handle(&handle)
     }
 
     fn to_spec(&self) -> String {

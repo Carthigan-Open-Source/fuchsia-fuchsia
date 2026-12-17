@@ -76,7 +76,7 @@ def main() -> int:
         def log(msg: str) -> None:
             pass
 
-    with open(args.package_manifest, "rt") as f:
+    with open(args.package_manifest) as f:
         package_manifest = json.load(f)
 
     debug_manifest = []
@@ -156,7 +156,7 @@ def main() -> int:
         write_file_if_changed(args.output_debug_manifest, manifest_content)
 
     if args.depfile:
-        with open(args.depfile, "wt") as df:
+        with open(args.depfile, "w") as df:
             df.write(f"{args.output_debug_manifest}: ")
             for input_file in sorted(implicit_inputs):
                 df.write(f"  {input_file}")

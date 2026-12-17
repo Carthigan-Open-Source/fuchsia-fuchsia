@@ -2055,7 +2055,7 @@ class _PrebuiltPackageExpander(object):
         if pkg_manifest_path.exists():
             self._extra_input_files.add(pkg_manifest_path)
             self.parser.extra_input_files.add(pkg_manifest_path)
-            with open(pkg_manifest_path, "rt") as pf:
+            with open(pkg_manifest_path) as pf:
                 pkg_manifest = json.load(pf)
             sources_relative = pkg_manifest.get("blob_sources_relative")
             if not sources_relative:
@@ -2153,7 +2153,7 @@ class _PrebuiltPackageExpander(object):
             if not pkg_file.exists() or not pkg_file.is_file():
                 return
             try:
-                with open(pkg_file, "rt") as pf:
+                with open(pkg_file) as pf:
                     pkg_manifest = json.load(pf)
             except Exception:
                 return
@@ -2212,7 +2212,7 @@ class _PrebuiltPackageExpander(object):
             self._extra_input_files.add(prod_config_file)
             self.parser.extra_input_files.add(prod_config_file)
             try:
-                with open(prod_config_file, "rt") as f:
+                with open(prod_config_file) as f:
                     prod_config = json.load(f)
                 pkgs_section = prod_config.get("packages", {})
                 for pkg_list in (
@@ -2248,7 +2248,7 @@ class _PrebuiltPackageExpander(object):
             self._extra_input_files.add(image_assembly_file)
             self.parser.extra_input_files.add(image_assembly_file)
             try:
-                with open(image_assembly_file, "rt") as f:
+                with open(image_assembly_file) as f:
                     image_assembly = json.load(f)
                 for pkg_list in (
                     image_assembly.get("base", []),
@@ -2360,7 +2360,7 @@ def merge_debug_symbol_manifests(
         input_manifest_path = os.path.join(bazel_execroot, manifest_path)
         if not os.path.isfile(input_manifest_path):
             continue
-        with open(input_manifest_path, "rt") as f:
+        with open(input_manifest_path) as f:
             input_manifest = json.load(f)
 
         target_src_debugs: list[str] = []

@@ -4,9 +4,8 @@
 
 use core::num::NonZeroU8;
 
-use sapphire_async::pool::ObjectGuard;
 use sapphire_async::rpc::Server;
-use sapphire_collections::vec::StackVec;
+use sapphire_buffer::BufferMut;
 use sapphire_emboss::OkState;
 use sapphire_emboss::hci_common::CommandPacket;
 use sapphire_rpc_macro::rpc;
@@ -17,12 +16,12 @@ use crate::transport::TransportError;
 /// Maximum size of an HCI command packet.
 pub use sapphire_emboss::hci_common::command_packet::MAX_SIZE_IN_BYTES as MAX_COMMAND_SIZE;
 
-/// Pool-allocated storage for one HCI command packet.
-pub type CommandBuffer<'buf, PCfg> = ObjectGuard<'buf, StackVec<u8, MAX_COMMAND_SIZE>, PCfg>;
+/// Mutable buffer for one HCI command packet.
+pub type CommandBuffer<'buf> = BufferMut<'buf>;
 
 /// An HCI command packet with a validated header, sent through a
 /// [`CommandClient`](crate::hci::CommandClient).
-pub type OutgoingCommandPacket<'buf, PCfg> = CommandPacket<CommandBuffer<'buf, PCfg>, OkState>;
+pub type OutgoingCommandPacket<'buf> = CommandPacket<CommandBuffer<'buf>, OkState>;
 
 /// Reasons a single command failed. None of them are fatal to
 /// [`HciRunner::run`](crate::hci::HciRunner::run).
@@ -63,8 +62,8 @@ impl<'r, 'buf, H: HciCfg<'buf>> CommandChannel<'r, 'buf, H> {
     /// Command_Status.
     pub async fn send_command(
         &mut self,
-        _command: OutgoingCommandPacket<'buf, H::CommandPoolCfg>,
-    ) -> Result<HciEvent<'buf, H>, CommandError> {
+        _command: OutgoingCommandPacket<'buf>,
+    ) -> Result<HciEvent<'buf>, CommandError> {
         // TODO(https://fxbug.dev/535983448): Send `command` and wait for its Command_Complete.
         todo!()
     }
@@ -78,7 +77,7 @@ impl<'r, 'buf, H: HciCfg<'buf>> CommandChannel<'r, 'buf, H> {
     /// [`CommandError::UnexpectedResponse`] if it answers with Command_Complete.
     pub async fn start_command(
         &mut self,
-        _command: OutgoingCommandPacket<'buf, H::CommandPoolCfg>,
+        _command: OutgoingCommandPacket<'buf>,
     ) -> Result<(), CommandError> {
         // TODO(https://fxbug.dev/535983448): Send `command` and wait for its Command_Status.
         todo!()
@@ -86,8 +85,8 @@ impl<'r, 'buf, H: HciCfg<'buf>> CommandChannel<'r, 'buf, H> {
 }
 
 impl<'r, 'buf, H: HciCfg<'buf>> CommandChannel<'r, 'buf, H> {
-    /// Creates a command channel for a freshly reset controller (which accepts one command),
-    /// sending on `tx` and subscribing to command events on `router`.
+    /// Creates a command channel for a freshly reset controller that accepts one command, sending
+    /// on `tx` and subscribing to command events on `router`.
     pub(crate) fn new(tx: H::HciTx, router: &'r HciEventRouter<'buf, H>) -> Self {
         Self { tx, router }
     }

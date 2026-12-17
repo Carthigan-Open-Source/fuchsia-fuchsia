@@ -45,13 +45,18 @@ def _populate_dmc_auxiliary_devices(
                     "implementation": dict(_POWER_SWITCH_DMC_IMPL),
                 },
             )
-            aux_devices.setdefault(
-                "usb_power_hub",
-                {
+            usb_hub_cfg = aux_devices.get("usb_power_hub")
+            # Fall back to DMC in infra when cable-breaker is explicitly
+            # disabled and no alternate implementation is configured.
+            if usb_hub_cfg is None or (
+                isinstance(usb_hub_cfg, dict)
+                and usb_hub_cfg.get("use_cable_breaker") is False
+                and "implementation" not in usb_hub_cfg
+            ):
+                aux_devices["usb_power_hub"] = {
                     "hardware": {"device_name": device_name},
                     "implementation": dict(_USB_POWER_HUB_DMC_IMPL),
-                },
-            )
+                }
         for ap in controllers.get(api_infra.ACCESS_POINT, []):
             nodename = ap.get("nodename")
             if not nodename:
@@ -191,7 +196,7 @@ class InfraDriver(base.BaseDriver):
         )
         header_printed = False
         try:
-            with open(results_path, "r") as f:
+            with open(results_path) as f:
                 # Write test result YAML file to stdout so that Mobly output
                 # integrates with with `testparser`.
                 print(api_infra.TESTPARSER_RESULT_HEADER)

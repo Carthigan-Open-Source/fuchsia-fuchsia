@@ -552,6 +552,7 @@ pub struct DeviceInspect {
     _max_transfer_bytes: inspect::UintProperty,
     pub logical_unit_count: inspect::UintProperty,
     pub reference_clock: inspect::StringProperty,
+    pub barrier_supported: inspect::BoolProperty,
     pub power_condition: inspect::UintProperty,
     pub link_state: inspect::UintProperty,
     pub b_current_power_mode: inspect::UintProperty,
@@ -628,6 +629,7 @@ impl DeviceInspect {
                 .create_uint("max_transfer_bytes", MAX_TRANSFER_BYTES),
             logical_unit_count: controller_node.create_uint("logical_unit_count", 0),
             reference_clock: controller_node.create_string("reference_clock", ""),
+            barrier_supported: controller_node.create_bool("barrier_supported", false),
             power_condition: controller_node
                 .create_uint("PowerCondition", StartStopPowerCondition::Active as u64),
             link_state: controller_node.create_uint("LinkState", LinkState::Active as u64),
@@ -675,6 +677,7 @@ impl DeviceManager {
         self.set_inspect(DeviceInspect::new(ufs_node, self.flags()));
         self.inspect().link_idle_disabled.set(self.link_idle_disabled());
         self.inspect().runtime_sleep_disabled.set(self.runtime_sleep_disabled());
+        self.inspect().barrier_supported.set(self.is_barrier_supported());
     }
 
     /// Records the number of bound logical units in `controller/logical_unit_count`.
@@ -927,6 +930,7 @@ mod tests {
                     max_transfer_bytes: MAX_TRANSFER_BYTES,
                     logical_unit_count: 3u64,
                     reference_clock: "",
+                    barrier_supported: false,
                     PowerCondition: 1u64,
                     LinkState: 1u64,
                     attributes: {

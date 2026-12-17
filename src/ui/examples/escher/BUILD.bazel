@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+resource(
+    name = "flat_main.vert",
+    src = "//src/ui/lib/escher/shaders:flatland/flat_main.vert",
+    dest = "data/shaders/flatland/flat_main.vert",
+)
+
+resource(
+    name = "flat_main.frag",
+    src = "//src/ui/lib/escher/shaders:flatland/flat_main.frag",
+    dest = "data/shaders/flatland/flat_main.frag",
+)
+
+resource(
+    name = "flat_color_correction.vert",
+    src = "//src/ui/lib/escher/shaders:flatland/flat_color_correction.vert",
+    dest = "data/shaders/flatland/flat_color_correction.vert",
+)
+
+resource(
+    name = "flat_color_correction.frag",
+    src = "//src/ui/lib/escher/shaders:flatland/flat_color_correction.frag",
+    dest = "data/shaders/flatland/flat_color_correction.frag",
+)
+
+fx_packaged_binary(
+    name = "rainfall_bin_on_fb",
+    binary = "//src/ui/examples/escher/rainfall:rainfall_on_fb",
+    binary_name = "escher_examples",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_component_manifest(
+    name = "escher_rainfall_on_fb_manifest",
+    component_name = "escher_rainfall_on_fb",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+    ],
+    manifest = "meta/escher_examples_on_fb.cml",
+)
+
+fx_component(
+    name = "escher_rainfall_on_fb_component",
+    compiled_manifest = ":escher_rainfall_on_fb_manifest",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":flat_color_correction.frag",
+        ":flat_color_correction.vert",
+        ":flat_main.frag",
+        ":flat_main.vert",
+        ":rainfall_bin_on_fb",
+        "//src/lib/vulkan:vulkan_validation_layers",
+        "//src/lib/vulkan/swapchain:image_pipe_swapchain_fb_layer",
+    ],
+)
+
+fx_package(
+    name = "escher_rainfall_on_fb",
+    components = [":escher_rainfall_on_fb_component"],
+)
+
+fx_packaged_binary(
+    name = "rainfall_bin_on_scenic",
+    binary = "//src/ui/examples/escher/rainfall:rainfall_on_scenic",
+    binary_name = "escher_examples",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_component_manifest(
+    name = "escher_rainfall_on_scenic_manifest",
+    component_name = "escher_rainfall_on_scenic",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+    ],
+    manifest = "meta/escher_examples_on_scenic.cml",
+)
+
+fx_component(
+    name = "escher_rainfall_on_scenic_component",
+    compiled_manifest = ":escher_rainfall_on_scenic_manifest",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":flat_color_correction.frag",
+        ":flat_color_correction.vert",
+        ":flat_main.frag",
+        ":flat_main.vert",
+        ":rainfall_bin_on_scenic",
+        "//src/lib/vulkan:vulkan_validation_layers",
+        "//src/lib/vulkan/swapchain:image_pipe_swapchain_layer",
+    ],
+)
+
+fx_package(
+    name = "escher_rainfall_on_scenic",
+    components = [":escher_rainfall_on_scenic_component"],
+)

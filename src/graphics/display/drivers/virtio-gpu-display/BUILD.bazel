@@ -9,7 +9,10 @@ load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -97,7 +100,6 @@ fx_cc_test_binary(
         "cpp/virtio-abi-test.cc",
         "cpp/virtio-pci-device-test.cc",
     ],
-    gn_output_name = "virtio-gpu-display-test",
     deps = [
         ":common_srcs",
         "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp_testing",
@@ -176,12 +178,7 @@ rust_driver(
 
 driver_component(
     name = "component-cpp",
-    component_name = "virtio-gpu-display",
     dml = ":virtio-gpu-display-cpp-dml",
-    visibility = [
-        "//bundles/drivers/pci:__pkg__",
-        "//src/graphics/display:__pkg__",
-    ],
     deps = [
         ":driver-cpp",
         ":virtio-gpu-display-bind",
@@ -190,16 +187,21 @@ driver_component(
 
 driver_component(
     name = "component-rust",
-    component_name = "virtio-gpu-display",
     dml = ":virtio-gpu-display-rust-dml",
-    visibility = [
-        "//bundles/drivers/pci:__pkg__",
-        "//src/graphics/display:__pkg__",
-    ],
     deps = [
         ":driver-rust",
         ":virtio-gpu-display-bind",
     ],
+)
+
+# TODO(https://fxbug.dev/504722357): Remove `:component-cpp` after the Rust port
+# is completed; switch `components` to `[":component-cpp"]` to test the C++
+# fallback locally.
+fx_package(
+    name = "package",
+    package_name = "virtio-gpu-display",
+    components = [":component-rust"],
+    visibility = ["//boards/emulation/virtio:__pkg__"],
 )
 
 rustc_test(
@@ -211,11 +213,28 @@ rustc_test(
     deps = ["//src/lib/fuchsia"],
 )
 
-fx_unittest_package(
-    name = "driver-test-package",
+fx_unittest_component(
+    name = "driver-test-component",
+    binary = ":driver_test",
+    component_name = "virtio-gpu-display-test",
+    tags = ["manual"],
+)
+
+# Includes `:component-cpp` so the C++ fallback driver (`cpp/gpu-device-driver.*`,
+# `meta/virtio-gpu-display-cpp.dml`) stays compiled and packaged in presubmit via
+# `//src/graphics:bazel_tests` while the Rust driver is active in `:package`.
+fx_package(
+    name = "driver-test-package.package",
     package_name = "virtio-gpu-display-test",
+    components = [":component-cpp"],
+    tags = ["manual"],
+    test_components = [":driver-test-component"],
+)
+
+fx_test(
+    name = "driver-test-package",
     max_log_severity = "ERROR",
-    unit_tests = [":driver_test"],
+    package = ":driver-test-package.package",
 )
 
 fx_unittest_package(

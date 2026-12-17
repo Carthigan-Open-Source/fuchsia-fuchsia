@@ -175,7 +175,6 @@ mod tests {
     use crate::testing::{spawn_kernel_and_run, spawn_kernel_and_run_with_pkgfs};
     use crate::vfs::pipe::new_pipe;
     use crate::vfs::{FdFlags, FdNumber, LookupContext, WhatToMount};
-    use starnix_syscalls::SyscallArg;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
@@ -306,16 +305,9 @@ mod tests {
             };
 
             {
-                let _scope = begin_unconfirmed_fs_trace_for_testing("lseek");
-                crate::vfs::syscalls::sys_lseek(current_task, tmp_fd, 0, starnix_uapi::SEEK_CUR)
-                    .expect("lseek tmpfs fd");
-                assert!(!is_active_fs_trace_confirmed());
-            }
-
-            {
-                let _scope = begin_unconfirmed_fs_trace_for_testing("ioctl");
-                let _ =
-                    crate::vfs::syscalls::sys_ioctl(current_task, tmp_fd, 0, SyscallArg::default());
+                let _scope = begin_unconfirmed_fs_trace_for_testing("pread64");
+                crate::vfs::syscalls::do_pread(current_task, tmp_fd, UserAddress::NULL, 0, 0)
+                    .expect("pread tmpfs fd");
                 assert!(!is_active_fs_trace_confirmed());
             }
 
@@ -369,13 +361,9 @@ mod tests {
             let (read_pipe, _write_pipe) = new_pipe(current_task).expect("new_pipe");
             let pipe_fd = current_task.add_file(read_pipe, FdFlags::empty()).expect("add pipe fd");
             {
-                let _scope = begin_unconfirmed_fs_trace_for_testing("lseek");
-                let _ = crate::vfs::syscalls::sys_lseek(
-                    current_task,
-                    pipe_fd,
-                    0,
-                    starnix_uapi::SEEK_CUR,
-                );
+                let _scope = begin_unconfirmed_fs_trace_for_testing("pread64");
+                let _ =
+                    crate::vfs::syscalls::do_pread(current_task, pipe_fd, UserAddress::NULL, 0, 0);
                 assert!(!is_active_fs_trace_confirmed());
             }
         })
@@ -407,15 +395,9 @@ mod tests {
 
             // Operating on a storage-backed fd confirms `starnix:syscalls:fs`.
             {
-                let _scope = begin_unconfirmed_fs_trace_for_testing("lseek");
-                crate::vfs::syscalls::sys_lseek(current_task, pkg_fd, 0, starnix_uapi::SEEK_CUR)
-                    .expect("lseek pkgfs fd");
-                assert!(is_active_fs_trace_confirmed());
-            }
-            {
-                let _scope = begin_unconfirmed_fs_trace_for_testing("ioctl");
-                let _ =
-                    crate::vfs::syscalls::sys_ioctl(current_task, pkg_fd, 0, SyscallArg::default());
+                let _scope = begin_unconfirmed_fs_trace_for_testing("read");
+                crate::vfs::syscalls::do_read(current_task, pkg_fd, UserAddress::NULL, 0)
+                    .expect("read pkgfs fd");
                 assert!(is_active_fs_trace_confirmed());
             }
             {
@@ -435,13 +417,10 @@ mod tests {
             {
                 // `FIOCLEX` only updates `FdTable` flags and should not confirm.
                 let _scope = begin_unconfirmed_fs_trace_for_testing("ioctl");
-                crate::vfs::syscalls::sys_ioctl(
-                    current_task,
-                    pkg_fd,
-                    starnix_uapi::FIOCLEX,
-                    SyscallArg::default(),
-                )
-                .expect("FIOCLEX");
+                current_task
+                    .files()
+                    .ioctl_fd_flags(current_task, pkg_fd, starnix_uapi::FIOCLEX)
+                    .expect("FIOCLEX");
                 assert!(!is_active_fs_trace_confirmed());
             }
 

@@ -13,6 +13,7 @@ use crate::fuchsia::pager::{
 use crate::fuchsia::volume::{FxVolume, READ_AHEAD_SIZE};
 use anyhow::Error;
 use fidl_fuchsia_io as fio;
+use fuchsia_sync::Mutex;
 use fxfs::filesystem::{MAX_FILE_SIZE, SyncOptions};
 use fxfs::future_with_guard::FutureWithGuard;
 use fxfs::log::*;
@@ -27,9 +28,10 @@ use fxfs_crypto::WrappingKeyId;
 use fxfs_macros::ToWeakNode;
 use fxfs_trace::{TraceFutureExt, trace_future_args};
 use std::fmt::{Debug, Formatter};
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use storage_device::buffer;
 use storage_units::BlockSize;
 use vfs::directory::entry::{EntryInfo, GetEntryInfo};
@@ -40,75 +42,47 @@ use vfs::name::Name;
 use vfs::{ObjectRequestRef, ProtocolsExt, attributes};
 use zx::Status;
 
-/// In many operating systems, it is possible to delete a file with open handles. In this case the
-/// file will continue to use space on disk but will not openable and the storage it uses will be
-/// freed when the last handle to the file is closed.
-/// To provide this behaviour, we use this constant to denote files that are marked for deletion.
-///
-/// When the top bit of the open count is set, it means the file has been deleted and when the count
-/// drops to zero, it will be tombstoned.  Once it has dropped to zero, it cannot be opened again
-/// (assertions will fire).
-const TO_BE_PURGED: u64 = 1 << (u64::BITS - 1);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lifecycle {
+    /// A regular permanent file.
+    Permanent,
+    /// An unnamed temporary file living in the graveyard until linked permanently via
+    /// `mark_as_permanent`. Will be tombstoned when the last handle closes unless made permanent.
+    UnnamedTemporary,
+    /// Unlinked while open; will be tombstoned when the last handle closes.
+    ToBePurged,
+}
 
-/// This is the second most significant bit of `open_count`. It set, it indicates that the file is
-/// an unnamed temporary file (i.e. it lives in the graveyard *temporarily* and can be moved out if
-/// it was linked into the filesystem permanently). An unnamed temporary file can be linked into a
-/// directory, which gives it a name and makes it permanent. Internally, linking a regular file and
-/// an unnamed temporary file is handled slightly differently because the latter resides in the
-/// graveyard. We need to be able to identify if a file is an unnamed temporary file whenever there
-/// is an attempt to link it into a directory. Once it has been linked into the filesystem, it is no
-/// longer temporary (it does not reside in the graveyard anymore) and this bit will be set to 0.
-const IS_TEMPORARILY_IN_GRAVEYARD: u64 = 1 << (u64::BITS - 2);
-
-/// The file is dirty and needs to be flushed.  When this bit is set, we hold a strong count to
-/// ensure the file cannot be dropped.
-const IS_DIRTY: u64 = 1 << (u64::BITS - 3);
-
-/// An unnamed temporary file lives in the graveyard and has to marked to be purged to make sure
-/// that the storage this file uses will be freed when the last handle to it closes.
-const IS_UNNAMED_TEMPORARY: u64 = IS_TEMPORARILY_IN_GRAVEYARD | TO_BE_PURGED;
-
-/// The maximum value of open counts. The two most significant bits are used to indicate other
-/// information regarding the state of the file. See the consts defined above.
-const MAX_OPEN_COUNTS: u64 = IS_DIRTY - 1;
-
-#[derive(Clone, Copy)]
-struct State(u64);
+enum State {
+    /// No open handles, clean, and not marked for purge.
+    Clean,
+    /// No open handles and unflushed data remains.
+    ///
+    /// This intentionally creates a strong self-reference cycle so the file remains pinned in
+    /// `NodeCache` (which only holds `Weak` references) until its dirty data is dealt with.
+    /// Because of this cycle, `FxFile` is not drop-safe on its own if an `FxVolume` is dropped
+    /// without explicit teardown. The cycle is broken on reopen (`increment_open_count`), clean
+    /// close after flush (`open_count_sub_one`), unlink (`mark_to_be_purged`), or volume
+    /// shutdown (`FxVolume::terminate` -> `flush_all_files(FlushType::LastChance)` ->
+    /// `force_clean`).
+    Dirty(#[expect(dead_code)] Arc<FxFile>),
+    /// One or more open handles.
+    Open { count: NonZeroU32, lifecycle: Lifecycle },
+    /// Marked for purge with zero open handles and queued for tombstoning. Terminal state: the
+    /// file can never be opened again.
+    Tombstoned,
+}
 
 impl Debug for State {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
-        f.debug_struct("State")
-            .field("open_count", &self.open_count())
-            .field("to_be_purged", &self.to_be_purged())
-            .field("is_temporarily_in_graveyard", &self.is_temporarily_in_graveyard())
-            .field("is_dirty", &self.is_dirty())
-            .finish()
-    }
-}
-
-impl State {
-    fn open_count(&self) -> u64 {
-        self.0 & MAX_OPEN_COUNTS
-    }
-
-    fn to_be_purged(&self) -> bool {
-        self.0 & TO_BE_PURGED != 0
-    }
-
-    fn is_temporarily_in_graveyard(&self) -> bool {
-        self.0 & IS_TEMPORARILY_IN_GRAVEYARD != 0
-    }
-
-    fn is_unnamed_temporary(&self) -> bool {
-        self.0 & IS_UNNAMED_TEMPORARY == IS_UNNAMED_TEMPORARY
-    }
-
-    fn will_be_tombstoned(&self) -> bool {
-        self.to_be_purged() && self.open_count() == 0
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.0 & IS_DIRTY != 0
+        match self {
+            Self::Clean => f.write_str("Clean"),
+            Self::Dirty(_) => f.write_str("Dirty"),
+            Self::Open { count, lifecycle } => {
+                f.debug_struct("Open").field("count", count).field("lifecycle", lifecycle).finish()
+            }
+            Self::Tombstoned => f.write_str("Tombstoned"),
+        }
     }
 }
 
@@ -133,7 +107,7 @@ pub enum FlushType {
 #[derive(ToWeakNode)]
 pub struct FxFile {
     handle: PagedObjectHandle,
-    state: AtomicU64,
+    state: Mutex<State>,
     pager_packet_receiver_registration: PagerPacketReceiverRegistration<Self>,
     background_flush_running: AtomicBool,
 }
@@ -156,7 +130,7 @@ impl FxFile {
             vmo.set_name(&zx::Name::new("fxfs-file").unwrap()).unwrap();
             Self {
                 handle: PagedObjectHandle::new(handle, vmo),
-                state: AtomicU64::new(0),
+                state: Mutex::new(State::Clean),
                 pager_packet_receiver_registration,
                 background_flush_running: AtomicBool::new(false),
             }
@@ -223,16 +197,24 @@ impl FxFile {
     /// Open the file as a temporary.  The file must have just been created with no other open
     /// counts.
     pub fn open_as_temporary(self: Arc<Self>) -> OpenedNode<dyn FxNode> {
-        assert_eq!(self.state.swap(1 | IS_UNNAMED_TEMPORARY, Ordering::Relaxed), 0);
+        {
+            let mut state = self.state.lock();
+            assert!(matches!(*state, State::Clean), "unexpected state: {:?}", *state);
+            *state = State::Open { count: NonZeroU32::MIN, lifecycle: Lifecycle::UnnamedTemporary };
+        }
         OpenedNode(self)
     }
 
     /// Mark the state as permanent (to be used when the file is currently marked as temporary).
     pub fn mark_as_permanent(&self) {
-        assert!(
-            State(self.state.fetch_and(!IS_UNNAMED_TEMPORARY, Ordering::Relaxed))
-                .is_unnamed_temporary()
-        );
+        let mut state = self.state.lock();
+        match &mut *state {
+            State::Open { lifecycle, .. } => {
+                assert_eq!(*lifecycle, Lifecycle::UnnamedTemporary);
+                *lifecycle = Lifecycle::Permanent;
+            }
+            _ => panic!("unexpected state in mark_as_permanent: {:?}", *state),
+        }
     }
 
     pub fn is_verified_file(&self) -> bool {
@@ -321,7 +303,7 @@ impl FxFile {
     }
 
     async fn fscrypt_wrapping_key_id(&self) -> Result<Option<WrappingKeyId>, zx::Status> {
-        Ok(self.fscrypt_policy().await?.map(|p| p.key_identifier))
+        Ok(self.fscrypt_policy().await?.and_then(|p| p.key_identifier))
     }
 
     async fn fscrypt_policy(&self) -> Result<Option<fio::FscryptPolicy>, zx::Status> {
@@ -330,94 +312,68 @@ impl FxFile {
 
     /// Forcibly marks the file as clean.
     pub fn force_clean(&self) {
-        let old = State(self.state.fetch_and(!IS_DIRTY, Ordering::Relaxed));
-        if old.is_dirty() {
-            if self.handle.needs_flush() {
-                warn!("File {} was forcibly marked clean; data may be lost", self.object_id(),);
-                self.handle.forget_dirty_pages();
+        // Drop any replaced `State::Dirty` Arc after releasing `self.state`, because `FxFile::drop`
+        // locks `NodeCache`.
+        let _old_state = {
+            let mut state = self.state.lock();
+            if matches!(*state, State::Dirty(_)) {
+                let old_state = std::mem::replace(&mut *state, State::Clean);
+                // Discard dirty pages while holding `self.state` so a concurrent reopen cannot
+                // race in and add new dirty pages before `forget_dirty_pages()` runs.
+                if self.handle.needs_flush() {
+                    warn!("File {} was forcibly marked clean; data may be lost", self.object_id());
+                    self.handle.forget_dirty_pages();
+                }
+                Some(old_state)
+            } else {
+                None
             }
-            // SAFETY: The IS_DIRTY bit means we took a reference.
-            unsafe {
-                let _ = Arc::from_raw(self);
-            }
-        }
+        };
     }
 
     // Increments the open count by 1. Returns true if successful.
     #[must_use]
     fn increment_open_count(&self) -> bool {
-        let mut old = self.load_state();
-        loop {
-            if old.will_be_tombstoned() {
-                return false;
-            }
-
-            assert!(old.open_count() < MAX_OPEN_COUNTS);
-
-            match self.state.compare_exchange_weak(
-                old.0,
-                old.0 + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(new_value) => old.0 = new_value,
-            }
-        }
-    }
-
-    fn load_state(&self) -> State {
-        State(self.state.load(Ordering::Relaxed))
-    }
-
-    /// Updates the state.  Calls `callback` to map the current state into the desired new state.
-    /// This handles any bookkeeping and actions that are required by the change of state.
-    fn update_state(self: &Arc<Self>, callback: impl Fn(State) -> State) {
-        let mut old = self.load_state();
-        loop {
-            let mut new = callback(old);
-            if new.will_be_tombstoned() {
-                // There is no point flushing if the file is to be tombstoned, so we can clear the
-                // IS_DIRTY bit.
-                new.0 &= !IS_DIRTY;
-            }
-            match self.state.compare_exchange_weak(
-                old.0,
-                new.0,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    if !old.is_dirty() && new.is_dirty() {
-                        // The `IS_DIRTY` bit being set means we hold an extra `Arc` reference so
-                        // that the node isn't removed from the node cache whilst it still needs
-                        // flushing.  A background task will periodically try and flush the file.
-                        // When it flushes the file, it takes an open count, and then when it drops
-                        // the open count, if the file was successfully flushed, the `IS_DIRTY` bit
-                        // is cleared and the extra reference is dropped (see below).
-                        let _ = Arc::into_raw(self.clone());
-                    } else if old.is_dirty() && !new.is_dirty() {
-                        // SAFETY: The IS_DIRTY bit means we took a reference just above.
-                        unsafe {
-                            let _ = Arc::from_raw(Arc::as_ptr(&self));
-                        }
-                    }
-                    if new.will_be_tombstoned() {
-                        // This node is marked `TO_BE_PURGED` and there are no more references to
-                        // it. This file will be tombstoned. Actual purging is queued to be done
-                        // asynchronously. We don't need to do any flushing in this case - if the
-                        // file is going to be deleted anyway, there is no point.
-                        self.handle.forget_dirty_pages();
-                        let store = self.handle.store();
-                        store
-                            .filesystem()
-                            .queue_tombstone_object(store.store_object_id(), self.object_id());
-                    }
-                    return;
+        // Drop any replaced `State::Dirty` Arc after releasing `self.state`.
+        let _old_state = {
+            let mut state = self.state.lock();
+            match &mut *state {
+                State::Clean | State::Dirty(_) => Some(std::mem::replace(
+                    &mut *state,
+                    State::Open { count: NonZeroU32::MIN, lifecycle: Lifecycle::Permanent },
+                )),
+                State::Open { count, .. } => {
+                    *count = count.checked_add(1).expect("FxFile open count overflow");
+                    None
                 }
-                Err(v) => old.0 = v,
+                State::Tombstoned => return false,
             }
+        };
+        true
+    }
+
+    fn is_to_be_purged(&self) -> bool {
+        matches!(
+            *self.state.lock(),
+            State::Open { lifecycle: Lifecycle::UnnamedTemporary | Lifecycle::ToBePurged, .. }
+                | State::Tombstoned
+        )
+    }
+
+    #[cfg(test)]
+    fn open_count(&self) -> u32 {
+        match *self.state.lock() {
+            State::Open { count, .. } => count.get(),
+            _ => 0,
         }
+    }
+
+    fn tombstone(&self) {
+        // Actual purging is queued to be done asynchronously. We don't need to do any flushing in
+        // this case - if the file is going to be deleted anyway, there is no point.
+        self.handle.forget_dirty_pages();
+        let store = self.handle.store();
+        store.filesystem().queue_tombstone_object(store.store_object_id(), self.object_id());
     }
 }
 
@@ -452,21 +408,38 @@ impl FxNode for FxFile {
     }
 
     fn open_count_sub_one(self: Arc<Self>) {
-        self.update_state(|old| {
-            let mut new = State(old.0 - 1);
-
-            // If the file is dirty, we need to hold a strong reference to make sure the file
-            // doesn't go away until it has been flushed.
-            if new.open_count() == 0 && !new.to_be_purged() {
-                if self.handle.needs_flush() {
-                    new.0 |= IS_DIRTY;
-                } else {
-                    new.0 &= !IS_DIRTY;
+        let tombstone = {
+            let mut state = self.state.lock();
+            match &mut *state {
+                State::Open { count, lifecycle } => {
+                    if let Some(new_count) = NonZeroU32::new(count.get() - 1) {
+                        *count = new_count;
+                        false
+                    } else {
+                        match lifecycle {
+                            Lifecycle::Permanent => {
+                                // If the file is dirty, hold a strong reference so the node stays
+                                // in the cache until it has been flushed.
+                                *state = if self.handle.needs_flush() {
+                                    State::Dirty(self.clone())
+                                } else {
+                                    State::Clean
+                                };
+                                false
+                            }
+                            Lifecycle::UnnamedTemporary | Lifecycle::ToBePurged => {
+                                *state = State::Tombstoned;
+                                true
+                            }
+                        }
+                    }
                 }
+                _ => panic!("unexpected state in open_count_sub_one: {:?}", *state),
             }
-
-            new
-        });
+        };
+        if tombstone {
+            self.tombstone();
+        }
     }
 
     fn object_descriptor(&self) -> ObjectDescriptor {
@@ -478,7 +451,23 @@ impl FxNode for FxFile {
     }
 
     fn mark_to_be_purged(self: Arc<Self>) {
-        self.update_state(|old| State(old.0 | TO_BE_PURGED));
+        // Drop any replaced `State::Dirty` Arc after releasing `self.state`.
+        let old_state = {
+            let mut state = self.state.lock();
+            match &mut *state {
+                State::Clean | State::Dirty(_) => {
+                    Some(std::mem::replace(&mut *state, State::Tombstoned))
+                }
+                State::Open { lifecycle, .. } => {
+                    *lifecycle = Lifecycle::ToBePurged;
+                    None
+                }
+                State::Tombstoned => None,
+            }
+        };
+        if old_state.is_some() {
+            self.tombstone();
+        }
     }
 
     fn backing_vmo(&self) -> Option<&zx::Vmo> {
@@ -519,22 +508,29 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
             match key {
                 EncryptionKey::Fxfs(fxfs_key) | EncryptionKey::FxfsSingleKey(fxfs_key) => {
                     return Ok(Some(fio::FscryptPolicy {
-                        key_identifier: fxfs_key.wrapping_key_id,
-                        flags: fio::FscryptPolicyFlags::PAD_16,
+                        key_identifier: Some(fxfs_key.wrapping_key_id),
+                        flags: Some(fio::FscryptPolicyFlags::PAD_16),
+                        ..Default::default()
                     }));
                 }
                 EncryptionKey::FscryptInoLblk32File { key_identifier } => {
                     return Ok(Some(fio::FscryptPolicy {
-                        key_identifier: *key_identifier,
-                        flags: fio::FscryptPolicyFlags::PAD_16
-                            | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                        key_identifier: Some(*key_identifier),
+                        flags: Some(
+                            fio::FscryptPolicyFlags::PAD_16
+                                | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                        ),
+                        ..Default::default()
                     }));
                 }
                 EncryptionKey::FscryptInoLblk64File { key_identifier } => {
                     return Ok(Some(fio::FscryptPolicy {
-                        key_identifier: *key_identifier,
-                        flags: fio::FscryptPolicyFlags::PAD_16
-                            | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+                        key_identifier: Some(*key_identifier),
+                        flags: Some(
+                            fio::FscryptPolicyFlags::PAD_16
+                                | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+                        ),
+                        ..Default::default()
                     }));
                 }
                 EncryptionKey::FscryptInoLblk32Dir { .. }
@@ -653,8 +649,8 @@ impl vfs::node::Node for FxFile {
         // two cases where this is not the case - for unnamed temporary files and unlink files with
         // no more open references to it. For these two cases, the link count should be zero (the
         // object reference count is one as they live in the graveyard). In both cases,
-        // `TO_BE_PURGED` will be set and `refs` is one.
-        let to_be_purged = self.load_state().to_be_purged();
+        // `is_to_be_purged()` will be true and `refs` is one.
+        let to_be_purged = self.is_to_be_purged();
         let link_count =
             props.as_ref().map(|p| if to_be_purged && p.refs == 1 { 0 } else { p.refs });
 
@@ -734,8 +730,10 @@ impl vfs::node::Node for FxFile {
 
         // Fail fast before flushing if this non-temporary file is already doomed, while keeping
         // the check inside the transaction locks below to guard against concurrent unlinks.
-        let state = self.load_state();
-        if !state.is_unnamed_temporary() && state.to_be_purged() {
+        if matches!(
+            *self.state.lock(),
+            State::Open { lifecycle: Lifecycle::ToBePurged, .. } | State::Tombstoned
+        ) {
             return Err(zx::Status::NOT_FOUND);
         }
 
@@ -745,11 +743,13 @@ impl vfs::node::Node for FxFile {
         self.handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
 
         link_file_into(dir, name, replace, object_id, wrapping_key_id, move || {
-            let state = self.load_state();
-            let is_unnamed_temporary = state.is_unnamed_temporary();
-            if !is_unnamed_temporary && state.to_be_purged() {
-                return Err(zx::Status::NOT_FOUND);
-            }
+            let is_unnamed_temporary = match *self.state.lock() {
+                State::Open { lifecycle: Lifecycle::UnnamedTemporary, .. } => true,
+                State::Open { lifecycle: Lifecycle::ToBePurged, .. } | State::Tombstoned => {
+                    return Err(zx::Status::NOT_FOUND);
+                }
+                _ => false,
+            };
             Ok((is_unnamed_temporary, move || {
                 if is_unnamed_temporary {
                     self.mark_as_permanent();
@@ -845,7 +845,7 @@ impl File for FxFile {
     }
 
     async fn sync(&self, mode: SyncMode) -> Result<(), Status> {
-        if mode == SyncMode::PreClose && self.load_state().to_be_purged() {
+        if mode == SyncMode::PreClose && self.is_to_be_purged() {
             return Ok(());
         }
 
@@ -857,7 +857,7 @@ impl File for FxFile {
             self.handle
                 .store()
                 .filesystem()
-                .sync(SyncOptions::default())
+                .sync(SyncOptions { defer_padding: true, ..Default::default() })
                 .await
                 .map_err(map_to_status)?;
         }
@@ -869,24 +869,15 @@ impl File for FxFile {
 #[fxfs_trace::trace]
 impl PagerBacked for FxFile {
     fn try_keep_open(self: Arc<Self>) -> Result<OpenedNode<Self>, Arc<Self>> {
-        let mut old = self.load_state();
-        loop {
-            if old.open_count() == 0 {
+        {
+            let mut state = self.state.lock();
+            let State::Open { count, .. } = &mut *state else {
+                drop(state);
                 return Err(self);
-            }
-
-            assert!(old.open_count() < MAX_OPEN_COUNTS);
-
-            match self.state.compare_exchange_weak(
-                old.0,
-                old.0 + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(OpenedNode(self)),
-                Err(new_value) => old.0 = new_value,
-            }
+            };
+            *count = count.checked_add(1).expect("FxFile open count overflow");
         }
+        Ok(OpenedNode(self))
     }
 
     fn pager(&self) -> &crate::pager::Pager {
@@ -985,15 +976,15 @@ impl GetVmo for FxFile {
 
 #[cfg(test)]
 mod tests {
-    use super::FxFile;
+    use super::{FlushType, FxFile};
     use crate::fuchsia::directory::FxDirectory;
     use crate::fuchsia::node::{FxNode, OpenedNode};
     use crate::fuchsia::paged_object_handle::{BACKGROUND_FLUSH_THRESHOLD, FLUSH_BATCH_SIZE};
     use crate::fuchsia::pager::{PageInRange, PagerBacked};
     use crate::fuchsia::symlink::FxSymlink;
     use crate::fuchsia::testing::{
-        TestFixture, TestFixtureOptions, close_dir_checked, close_file_checked, open_dir_checked,
-        open_file, open_file_checked,
+        TestFixture, TestFixtureOptions, WriteGate, close_dir_checked, close_file_checked,
+        open_dir_checked, open_file, open_file_checked,
     };
     use crate::fuchsia::volume::READ_AHEAD_SIZE;
     use anyhow::format_err;
@@ -1002,7 +993,9 @@ mod tests {
     use fuchsia_async::epoch::Epoch;
     use fuchsia_async::{self as fasync, unblock};
     use fuchsia_fs::file;
+    use futures::future::join_all;
     use futures::{FutureExt, join};
+    use fxfs::errors::FxfsError;
     use fxfs::filesystem::SyncOptions;
     use fxfs::fsck::fsck;
     use fxfs::hooks::Hooks;
@@ -3046,8 +3039,9 @@ mod tests {
         encrypted_dir
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3798,7 +3792,7 @@ mod tests {
 
         let node_for_hook = file_node.clone();
         set_purge_post_commit_hook(&mut hooks, &hook_ran, &fixture, file_id, "foo", move || {
-            node_for_hook.load_state().to_be_purged()
+            node_for_hook.is_to_be_purged()
         });
 
         drop(txn);
@@ -3881,7 +3875,7 @@ mod tests {
             &fixture,
             replaced_id,
             "foo",
-            move || node_for_hook.load_state().to_be_purged(),
+            move || node_for_hook.is_to_be_purged(),
         );
 
         drop(txn);
@@ -3952,7 +3946,7 @@ mod tests {
             &fixture,
             replaced_id,
             "target",
-            move || node_for_hook.load_state().to_be_purged(),
+            move || node_for_hook.is_to_be_purged(),
         );
 
         drop(txn);
@@ -4117,7 +4111,7 @@ mod tests {
         link_res.expect("link_into failed");
         replace_res.expect("replace link_into failed");
 
-        assert!(!replaced_node.load_state().to_be_purged());
+        assert!(!replaced_node.is_to_be_purged());
         let (_, immutable) = query_attributes!(replaced_file, fio::NodeAttributesQuery::LINK_COUNT);
         assert_eq!(immutable.link_count, Some(1));
         assert_eq!(
@@ -4261,8 +4255,9 @@ mod tests {
         encrypted_directory
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -4289,7 +4284,7 @@ mod tests {
             .map_err(zx::Status::err_from_raw)
             .expect("get_attributes failed");
         assert_eq!(
-            mutable_attributes.encryption_policy.map(|p| p.key_identifier),
+            mutable_attributes.encryption_policy.and_then(|p| p.key_identifier),
             Some(WRAPPING_KEY_ID)
         );
 
@@ -4362,8 +4357,9 @@ mod tests {
         encrypted_directory
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -4906,7 +4902,7 @@ mod tests {
             .expect("get_attributes failed");
 
         assert_eq!(
-            mutable_attributes.encryption_policy.map(|p| p.key_identifier),
+            mutable_attributes.encryption_policy.and_then(|p| p.key_identifier),
             Some(WRAPPING_KEY_ID)
         );
 
@@ -4968,7 +4964,7 @@ mod tests {
         file.resize(page_size * 2).await.unwrap().expect("resize failed");
 
         // Close the client-side file connection and drop object reference so only the
-        // volume's IS_DIRTY raw Arc keeps the file alive.
+        // `State::Dirty` Arc keeps the file alive.
         drop(file);
 
         // Closing the fixture terminates the volume, which attempts a LastChance flush on all files.
@@ -5310,16 +5306,16 @@ mod tests {
         reopened.close().await;
     }
 
-    async fn wait_for_open_count(file: &FxFile, expected: u64) {
+    async fn wait_for_open_count(file: &FxFile, expected: u32) {
         const MAX_WAIT: Duration = Duration::from_secs(10);
         let wait_increment = Duration::from_millis(10);
         let mut total_waited = Duration::ZERO;
-        while file.load_state().open_count() != expected {
+        while file.open_count() != expected {
             total_waited += wait_increment;
             assert!(
                 total_waited < MAX_WAIT,
                 "Timed out waiting for open_count == {expected} (current: {})",
-                file.load_state().open_count()
+                file.open_count()
             );
             fasync::Timer::new(wait_increment).await;
         }
@@ -5459,7 +5455,7 @@ mod tests {
 
             // Closing 1 of 2 connections on an unnamed temporary skips PreClose flush while
             // still unnamed; linking via the second connection flushes the existing dirty data
-            // and clears TO_BE_PURGED so subsequent writes flush on PreClose.
+            // and marks the file permanent so subsequent writes flush on PreClose.
             let tmp1 = open_file_checked(
                 &root,
                 ".",
@@ -5518,7 +5514,7 @@ mod tests {
             .expect("link_into failed");
 
             // Write additional data after link_into so tmp2.close() exercises PreClose flush
-            // once TO_BE_PURGED has been cleared.
+            // once the file is marked permanent.
             file::write(&tmp2, &post_link_data).await.expect("post-link write failed");
             let writes_before_close = write_count.load(atomic::Ordering::Relaxed);
             tmp2.close()
@@ -5617,7 +5613,7 @@ mod tests {
                 .expect("FIDL call failed")
                 .map_err(Status::err_from_raw)
                 .expect("close failed");
-            assert_eq!(file_obj.load_state().open_count(), 1);
+            assert_eq!(file_obj.open_count(), 1);
 
             drop(truncate_guard);
             const MAX_WAIT: Duration = Duration::from_secs(10);
@@ -5629,7 +5625,7 @@ mod tests {
                 fasync::Timer::new(wait_increment).await;
             }
 
-            assert_eq!(file_obj.load_state().open_count(), 0);
+            assert_eq!(file_obj.open_count(), 0);
             fixture.fs().graveyard().flush().await;
             assert_eq!(allocator.owner_allocation_info(store_id).0, 0);
             drop(file_obj);
@@ -6484,8 +6480,9 @@ mod tests {
             encrypted_dir
                 .update_attributes(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 })
@@ -6596,5 +6593,283 @@ mod tests {
         close_file_checked(file).await;
         close_dir_checked(encrypted_dir).await;
         fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_file_sync_coalesces_journal_padding() {
+        const SYNC_COUNT: u64 = 8;
+        let page = page_size().get();
+        let page_len = usize::try_from(page).unwrap();
+        let gate = WriteGate::barriers_only();
+        let mut fake_device = FakeDevice::new(16384, 4096);
+        fake_device.set_observer(gate.observer());
+
+        let fixture = TestFixture::open(
+            DeviceHolder::new(fake_device),
+            TestFixtureOptions { encrypted: false, barriers_enabled: true, ..Default::default() },
+        )
+        .await;
+        let file = open_file_checked(
+            fixture.root(),
+            "coalesced_sync_file",
+            fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::PROTOCOL_FILE | fio::PERM_WRITABLE,
+            &fio::Options::default(),
+        )
+        .await;
+
+        let warmup = vec![0xaa; usize::try_from(SYNC_COUNT).unwrap() * page_len];
+        file::write(&file, &warmup).await.expect("initial write failed");
+        file.sync().await.unwrap().expect("sync failed");
+        fixture.fs().sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+
+        let journal_before =
+            journal::BLOCK_SIZE.align_up(fixture.fs().object_manager().last_end_offset()).unwrap();
+        {
+            let _hold = gate.hold();
+            for i in 0..SYNC_COUNT {
+                let payload = vec![u8::try_from(i + 1).unwrap(); page_len];
+                assert_eq!(file.write_at(&payload, i * page).await.unwrap().unwrap(), page);
+                file.sync().await.unwrap().expect("sync failed");
+            }
+        }
+        fixture.fs().sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+
+        let journal_after =
+            journal::BLOCK_SIZE.align_up(fixture.fs().object_manager().last_end_offset()).unwrap();
+        let journal_delta = journal_after - journal_before;
+        assert!(
+            journal_delta <= 2 * journal::BLOCK_SIZE.get(),
+            "expected defer_padding to pack {SYNC_COUNT} syncs into <= 2 blocks, got \
+             {journal_delta}B"
+        );
+        close_file_checked(file).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_dirty_close_races_with_unlink_and_flush() {
+        const NUM_WORKERS: usize = 4;
+        const FILES_PER_WORKER: usize = 32;
+        const MAX_WAIT: Duration = Duration::from_secs(10);
+        const WAIT_INCREMENT: Duration = Duration::from_millis(10);
+
+        let fixture = Arc::new(TestFixture::new().await);
+        let store_id = fixture.volume().volume().store().store_object_id();
+        let done = Arc::new(AtomicBool::new(false));
+
+        let flusher_fixture = fixture.clone();
+        let flusher_done = done.clone();
+        let flusher = fasync::Task::spawn(async move {
+            while !flusher_done.load(Ordering::Acquire) {
+                flusher_fixture.volume().volume().flush_all_files(FlushType::Sync).await;
+                fasync::yield_now().await;
+            }
+        });
+
+        let data = vec![0xab; page_size().get() as usize];
+        let workers = (0..NUM_WORKERS).map(|worker| {
+            let worker_fixture = fixture.clone();
+            let data = data.clone();
+            fasync::Task::spawn(async move {
+                let root = worker_fixture.root();
+                for i in 0..FILES_PER_WORKER {
+                    let name = format!("dirty_race_{worker}_{i}");
+                    let file = open_file_checked(
+                        &root,
+                        &name,
+                        fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::PROTOCOL_FILE,
+                        &Default::default(),
+                    )
+                    .await;
+                    file::write(&file, &data).await.expect("write failed");
+
+                    // Issue unlink and drop the proxy without PreClose so server-side close
+                    // (entering `State::Dirty` and holding an extra `Arc`) races with
+                    // `mark_to_be_purged` (transitioning to `State::Tombstoned`, dropping the
+                    // extra `Arc`, and tombstoning) and the concurrent `flush_all_files` task.
+                    let unlink_fut = root.unlink(&name, &fio::UnlinkOptions::default());
+                    drop(file);
+                    unlink_fut
+                        .await
+                        .expect("FIDL call failed")
+                        .map_err(Status::err_from_raw)
+                        .expect("unlink failed");
+                }
+            })
+        });
+        join_all(workers).await;
+
+        done.store(true, Ordering::Release);
+        flusher.await;
+
+        let mut total_waited = Duration::ZERO;
+        while fixture.volume().volume().cache().files().next().is_some() {
+            total_waited += WAIT_INCREMENT;
+            assert!(total_waited < MAX_WAIT, "Timed out waiting for cached files to drop");
+            fasync::Timer::new(WAIT_INCREMENT).await;
+        }
+
+        fixture.fs().graveyard().flush().await;
+        assert_eq!(fixture.fs().allocator().owner_allocation_info(store_id).0, 0);
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
+        Arc::try_unwrap(fixture).unwrap_or_else(|_| panic!("extra fixture ref")).close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_dirty_close_races_with_force_clean() {
+        const NUM_FILES: usize = 16;
+
+        let fail = Arc::new(AtomicBool::new(false));
+        let fail_clone = fail.clone();
+        let (mut hooks, fs_hooks) = Hooks::new();
+        hooks.set_pre_commit(move |_| {
+            if fail_clone.load(Ordering::Acquire) {
+                Err(FxfsError::Unavailable.into())
+            } else {
+                Ok(())
+            }
+        });
+        let fixture = Arc::new(
+            TestFixture::open(
+                DeviceHolder::new(FakeDevice::new(16384, 512)),
+                TestFixtureOptions {
+                    encrypted: false,
+                    hooks: Some(fs_hooks),
+                    ..Default::default()
+                },
+            )
+            .await,
+        );
+
+        let page_size = page_size().get();
+        let mut files = Vec::with_capacity(NUM_FILES);
+        {
+            let root = fixture.root();
+            for i in 0..NUM_FILES {
+                let name = format!("force_clean_race_{i}");
+                let file = open_file_checked(
+                    &root,
+                    &name,
+                    fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::PERM_READABLE
+                        | fio::PERM_WRITABLE,
+                    &fio::Options::default(),
+                )
+                .await;
+                file.resize(page_size * 4).await.unwrap().expect("resize failed");
+                file.sync().await.unwrap().expect("sync failed");
+                files.push(file);
+            }
+
+            // Cause commits to fail so pending writes and shrinks remain dirty across LastChance
+            // flush, exercising `force_clean()`.
+            fail.store(true, Ordering::Release);
+
+            for file in &files {
+                let stream = file.describe().await.unwrap().stream.unwrap();
+                unblock(move || {
+                    for i in 0..2 {
+                        stream
+                            .write_at(zx::StreamWriteOptions::empty(), i * page_size, &[1u8])
+                            .expect("write_at failed");
+                    }
+                })
+                .await;
+                file.resize(page_size * 2).await.unwrap().expect("resize failed");
+            }
+        }
+
+        let drop_task = fasync::Task::spawn(async move {
+            for file in files {
+                drop(file);
+                fasync::yield_now().await;
+            }
+        });
+        let flush_fixture = fixture.clone();
+        let flush_task = fasync::Task::spawn(async move {
+            flush_fixture.volume().volume().flush_all_files(FlushType::LastChance).await;
+        });
+        join!(drop_task, flush_task);
+
+        Arc::try_unwrap(fixture).unwrap_or_else(|_| panic!("extra fixture ref")).close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_clean_close_races_with_reopen_and_dirty_write() {
+        const NUM_WORKERS: usize = 4;
+        const FILES_PER_WORKER: usize = 16;
+
+        let reused_device = {
+            let fixture = Arc::new(TestFixture::new().await);
+            let workers = (0..NUM_WORKERS).map(|worker| {
+                let worker_fixture = fixture.clone();
+                fasync::Task::spawn(async move {
+                    let root = worker_fixture.root();
+                    for i in 0..FILES_PER_WORKER {
+                        let name = format!("aba_race_{worker}_{i}");
+                        let clean_file = open_file_checked(
+                            &root,
+                            &name,
+                            fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::PROTOCOL_FILE,
+                            &Default::default(),
+                        )
+                        .await;
+                        file::write(&clean_file, b"initial").await.expect("initial write failed");
+                        clean_file.sync().await.unwrap().expect("sync failed");
+
+                        let reopen_fixture = worker_fixture.clone();
+                        let reopen_name = name.clone();
+                        let reopen_task = fasync::Task::spawn(async move {
+                            let reopen_root = reopen_fixture.root();
+                            let file = open_file_checked(
+                                &reopen_root,
+                                &reopen_name,
+                                fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                                &Default::default(),
+                            )
+                            .await;
+                            file::write(&file, b"updated").await.expect("dirty write failed");
+                        });
+
+                        // Drop the clean handle without PreClose so its `open_count_sub_one`
+                        // (`needs_flush() == false`) races with `reopen_task` reopening,
+                        // dirtying, and closing the file.
+                        drop(clean_file);
+                        reopen_task.await;
+                    }
+                })
+            });
+            join_all(workers).await;
+
+            Arc::try_unwrap(fixture).unwrap_or_else(|_| panic!("extra fixture ref")).close().await
+        };
+
+        let reopened = TestFixture::open(
+            reused_device,
+            TestFixtureOptions { format: false, ..Default::default() },
+        )
+        .await;
+        for worker in 0..NUM_WORKERS {
+            for i in 0..FILES_PER_WORKER {
+                let name = format!("aba_race_{worker}_{i}");
+                let file = open_file_checked(
+                    reopened.root(),
+                    &name,
+                    fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                    &Default::default(),
+                )
+                .await;
+                assert_eq!(file::read(&file).await.expect("read failed"), b"updated");
+                close_file_checked(file).await;
+            }
+        }
+        reopened.close().await;
     }
 }

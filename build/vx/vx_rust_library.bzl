@@ -8,10 +8,11 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 visibility([
     "//build/vx/...",
-    "//examples/components/routing/vx/...",
-    "//sdk/vx/...",
-    "//src/vx/...",
+    "//examples/...",
+    "//sdk/...",
+    "//src/...",
     "//tools/fidl/fidlgen_curry/...",
+    "//vendor/...",
 ])
 
 def _vx_rust_library_impl(name, visibility, **kwargs):

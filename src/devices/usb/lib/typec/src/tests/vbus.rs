@@ -368,7 +368,7 @@ fn test_attach_debounce_recovery_stops_after_one_retry() {
     exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
     let scope = fasync::Scope::new();
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
-    let tcpc = FakeTcpc::new_drp_with_port(TypecPort::new(scope.to_handle()), snk_cc1);
+    let tcpc = FakeTcpc::new_drp_with_config(&scope, TypecConfig::new(), snk_cc1);
     let cc_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_CC_DEBOUNCE.into_nanos());
 
     let mut start_fut = pin!(tcpc.handle_cc_status(None));

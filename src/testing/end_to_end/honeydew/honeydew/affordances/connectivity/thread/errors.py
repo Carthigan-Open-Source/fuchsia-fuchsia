@@ -8,15 +8,15 @@ from __future__ import annotations
 from honeydew import errors
 
 
-class HoneydewThreadError(errors.HoneydewError):
+class ThreadError(errors.AffordanceError):
     """Base error raised by Thread affordance."""
 
 
-class ThreadDeviceNotFoundError(HoneydewThreadError):
+class ThreadDeviceNotFoundError(ThreadError):
     """Raised when the LoWPAN/Thread service or interface cannot be found."""
 
 
-class ThreadCommandError(HoneydewThreadError):
+class ThreadCommandError(ThreadError):
     """Raised when an OpenThread CLI command returns an Error response."""
 
     def __init__(self, command: str, error_line: str) -> None:

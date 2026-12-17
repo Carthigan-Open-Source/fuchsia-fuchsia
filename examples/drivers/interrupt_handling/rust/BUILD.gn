@@ -2,11 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/drivers.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_driver_package("package") {
+# Bridged in GN because `//examples/drivers:drivers` still consumes this
+# package, and `bazel2gn` ignores non-test `fx_package()`.
+bazel_fuchsia_package("package") {
+  bazel_config = "fuchsia_platform"
   package_name = "interrupt_handling_driver_rust"
-  driver_components = [ ":component" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

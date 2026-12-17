@@ -10,10 +10,7 @@ fuchsia_package("sampler") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":sampler-tests",
-    "tests",
-  ]
+  deps = [ ":sampler-tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

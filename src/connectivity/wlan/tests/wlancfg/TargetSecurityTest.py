@@ -6,8 +6,8 @@
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
@@ -140,7 +140,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA2, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA2
             )
@@ -150,7 +150,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA3, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA3
             )
@@ -168,7 +168,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA2, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA2
             )
@@ -178,7 +178,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA3, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA3
             )
@@ -196,7 +196,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA2, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA2
             )
@@ -206,7 +206,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA3, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA3
             )
@@ -233,7 +233,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA3, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA3
             )
@@ -262,7 +262,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA3, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA3
             )
@@ -277,7 +277,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA
             )
@@ -306,7 +306,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.NONE
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.NONE
             )
@@ -322,7 +322,7 @@ class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.save_network(
             ssid, f_wlan_policy.SecurityType.WPA, password
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 ssid, f_wlan_policy.SecurityType.WPA
             )

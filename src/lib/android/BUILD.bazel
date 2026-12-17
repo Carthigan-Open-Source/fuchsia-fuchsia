@@ -79,6 +79,7 @@ build_flags(
     ],
     subflags = [":android_rust_config"],
     visibility = [
+        "//build/bazel/rules/aidl:__pkg__",
         "//src/lib/android:__subpackages__",
         "//src/microfuchsia:__subpackages__",
         "//vendor/google:__subpackages__",

@@ -7,6 +7,16 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 package(default_applicable_licenses = ["//:license"])
 
 host_py_test(
+    name = "usb_power_hub_using_cable_breaker_test",
+    srcs = ["usb_power_hub_using_cable_breaker_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/parameterized",
+    ],
+)
+
+host_py_test(
     name = "usb_power_hub_using_dmc_test",
     srcs = ["usb_power_hub_using_dmc_test.py"],
     test_args = ["-v"],

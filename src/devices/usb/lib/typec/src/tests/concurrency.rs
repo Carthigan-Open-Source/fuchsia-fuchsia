@@ -504,7 +504,7 @@ async fn test_randomized_state_machine_invariants() {
     };
 
     for cfg_idx in 0..RANDOM_CONFIG_COMBINATIONS {
-        let port = TypecPort::new(scope.to_handle())
+        let config = TypecConfig::new()
             .with_port_type(if cfg_idx & 2 != 0 {
                 PortType::Drp(TryRole::Sink)
             } else {
@@ -525,7 +525,7 @@ async fn test_randomized_state_machine_invariants() {
             } else {
                 zx::BootDuration::INFINITE
             });
-        let tcpc = FakeTcpc::new_with_port_type(port, CcStatus::LOOKING4CONNECTION);
+        let tcpc = FakeTcpc::new_with_config(&scope, config, CcStatus::LOOKING4CONNECTION);
         tcpc.hw().yield_in_callbacks = true;
 
         for step in 0..RANDOM_STEPS_PER_CONFIG {

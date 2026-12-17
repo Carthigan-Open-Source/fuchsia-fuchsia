@@ -206,7 +206,7 @@ def _parse_arguments() -> argparse.Namespace:
 def _load_json_file(path: Path) -> Any:
     """Loads a JSON file from path."""
     try:
-        with open(path, "r") as f:
+        with open(path) as f:
             return json.load(f)
     except ValueError as e:
         raise ValueError(f"{path}: {e}") from e

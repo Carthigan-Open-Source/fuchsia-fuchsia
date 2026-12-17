@@ -84,6 +84,7 @@ import sys
 
 sys.path.insert(0, sys.argv[4])
 import planter_check_lib as pcl
+import readme_scope
 from scope_allowlists import (
     ALLOWED_BAZEL_RULES_ALLOWLIST_FILES,
     ALLOWED_GLOBAL_FILES,
@@ -2503,6 +2504,11 @@ def is_allowed_scope(path: str) -> bool:
         return False
     # Allow //docs/ includecode repoints that follow a BUILD.gn region moved to BUILD.bazel.
     if pcl.is_includecode_repoint_edit(workdir, change_base, norm):
+        return True
+    # Allow existing README.md target-label updates tied to changed/migrated build packages.
+    if readme_scope.is_package_readme_label_update(
+        workdir, change_base, norm, changed, target_dirs
+    ):
         return True
     # Allow strictly removal-only cleanup of stale in-scope shac bazel_lint allowlist entries.
     if pcl.is_allowed_shac_bazel_lint_allowlist_removal(

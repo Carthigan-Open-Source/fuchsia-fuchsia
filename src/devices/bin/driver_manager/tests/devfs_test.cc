@@ -9,11 +9,15 @@
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/ddk/driver.h>
 
+#include <algorithm>
+#include <cstring>
 #include <functional>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
+#include "src/storage/lib/vfs/cpp/vfs_types.h"
 
 namespace {
 
@@ -285,6 +289,112 @@ TEST(Devfs, DeviceTopologyUseAfterFree) {
   // Check if the channel was closed.
   ASSERT_OK(
       topo_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+}
+
+TEST(Devfs, RemoveServiceInstanceOnUnpublish) {
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  std::optional<Devnode> root_slot;
+  Devfs devfs(root_slot, loop.dispatcher());
+  if (!root_slot.has_value()) {
+    FAIL("root_slot should have a value");
+  }
+  Devnode& root_node = *root_slot;
+
+  Devnode::PassThrough passthrough(
+      [](zx::channel server) { return ZX_OK; },
+      [](fidl::ServerEnd<fuchsia_device::Controller> server_end) { return ZX_OK; });
+
+  auto [outgoing_client, outgoing_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  ASSERT_OK(devfs.outgoing().Serve(std::move(outgoing_server)));
+
+  DevfsDevice child;
+  ASSERT_OK(root_node.add_child("test-device", "devfs_service_test", passthrough, child));
+
+  auto test_class_dir = devfs.get_class_entry("devfs_service_test");
+  ASSERT_NE(test_class_dir, nullptr);
+  ASSERT_EQ(1u, test_class_dir->unpublished.size());
+  std::string instance_name(test_class_dir->unpublished.begin()->first);
+  ASSERT_FALSE(instance_name.empty());
+
+  child.publish();
+
+  auto [svc_client_end, svc_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  ASSERT_OK(
+      fidl::WireCall(outgoing_client)
+          ->Open(fidl::StringView("svc/fuchsia.services.test.Device"),
+                 fuchsia_io::wire::kPermReadable | fuchsia_io::wire::Flags::kProtocolDirectory, {},
+                 svc_server.TakeChannel())
+          .status());
+  loop.RunUntilIdle();
+
+  fidl::WireClient<fuchsia_io::Directory> svc_client(std::move(svc_client_end), loop.dispatcher());
+
+  auto list_entries = [&] {
+    std::vector<std::string> names;
+    bool rewind_done = false;
+    svc_client->Rewind().Then([&](fidl::WireUnownedResult<fuchsia_io::Directory::Rewind>& res) {
+      EXPECT_OK(res.status());
+      if (res.ok()) {
+        EXPECT_OK(res->s);
+      }
+      rewind_done = true;
+    });
+    loop.RunUntilIdle();
+    EXPECT_TRUE(rewind_done);
+
+    while (true) {
+      bool read_done = false;
+      bool empty = false;
+      svc_client->ReadDirents(fuchsia_io::wire::kMaxBuf)
+          .Then([&](fidl::WireUnownedResult<fuchsia_io::Directory::ReadDirents>& res) {
+            read_done = true;
+            EXPECT_OK(res.status());
+            if (!res.ok()) {
+              empty = true;
+              return;
+            }
+            EXPECT_OK(res->s);
+            if (res->dirents.empty()) {
+              empty = true;
+              return;
+            }
+            const uint8_t* ptr = res->dirents.data();
+            const uint8_t* end = ptr + res->dirents.size();
+            while (ptr < end) {
+              const size_t remaining = static_cast<size_t>(end - ptr);
+              EXPECT_GE(remaining, sizeof(fs::DirectoryEntry));
+              if (remaining < sizeof(fs::DirectoryEntry)) {
+                break;
+              }
+              fs::DirectoryEntry entry;
+              std::memcpy(&entry, ptr, sizeof(entry));
+              const size_t entry_size = sizeof(entry) + entry.name_length;
+              EXPECT_GE(remaining, entry_size);
+              if (remaining < entry_size) {
+                break;
+              }
+              names.emplace_back(reinterpret_cast<const char*>(ptr + sizeof(entry)),
+                                 entry.name_length);
+              ptr += entry_size;
+            }
+          });
+      loop.RunUntilIdle();
+      EXPECT_TRUE(read_done);
+      if (empty || !read_done) {
+        break;
+      }
+    }
+    return names;
+  };
+
+  std::vector<std::string> entries_before = list_entries();
+  EXPECT_NE(std::ranges::find(entries_before, instance_name), entries_before.end());
+
+  child.unpublish();
+  loop.RunUntilIdle();
+
+  std::vector<std::string> entries_after = list_entries();
+  EXPECT_EQ(std::ranges::find(entries_after, instance_name), entries_after.end());
 }
 
 }  // namespace

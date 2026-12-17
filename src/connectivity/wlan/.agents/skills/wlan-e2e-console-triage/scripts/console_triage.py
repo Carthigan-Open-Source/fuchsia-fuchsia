@@ -606,7 +606,7 @@ def resolve_failure_metadata(args: argparse.Namespace) -> dict[str, str]:
         raise RuntimeError(
             f"Scan cache {LAST_SCAN_CACHE_PATH} not found. Run `scan` first."
         )
-    with open(LAST_SCAN_CACHE_PATH, "r", encoding="utf-8") as f:
+    with open(LAST_SCAN_CACHE_PATH, encoding="utf-8") as f:
         unassoc = json.load(f).get("unassociated_groups", [])
 
     idxs = _dedup(int(m) for m in re.findall(r"\d+", args.group))

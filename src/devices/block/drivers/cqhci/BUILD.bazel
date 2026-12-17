@@ -1,0 +1,123 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "cqhci-dml",
+    dml = "meta/cqhci.dml",
+    driver_name = "cqhci",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "cqhci.bindbc",
+    dml = ":cqhci-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "cqhci_config",
+    cm_label = ":cqhci-dml_manifest",
+)
+
+rust_driver(
+    name = "driver",
+    srcs = [
+        "src/command_queue.rs",
+        "src/lib.rs",
+        "src/partition.rs",
+        "src/tests.rs",
+        "src/tests/fake_cqhci.rs",
+        "src/transfer_manager.rs",
+    ],
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    output_name = "cqhci",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
+    deps = [
+        ":cqhci_config",
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+        "//sdk/fidl/fuchsia.hardware.cqhci:fuchsia.hardware.cqhci_rust_next",
+        "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_rust",
+        "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_rust_next",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_rust_next",
+        "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_rust_next",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/driver/power/rust",
+        "//sdk/lib/driver/runtime/rust/fidl",
+        "//sdk/lib/scheduler/rust",
+        "//sdk/rust/zx",
+        "//src/devices/block/drivers/cqhci/spec",
+        "//src/devices/lib/dma-buffer/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/trace/rust:trace",
+        "//src/storage/lib/block_server",
+        "//src/storage/lib/mapping",
+        "//src/storage/lib/storage_device",
+        "//src/storage/lib/units",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:scopeguard",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+driver_component(
+    name = "cqhci",
+    dml = ":cqhci-dml",
+    visibility = ["//src/devices/block:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+rustc_test(
+    name = "driver_test",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate = ":driver_cdylib",
+    # Preserves GN test output_name (`cqhci_test`) for component manifest parity.
+    crate_name = "cqhci_test",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust_next",
+        "//sdk/lib/driver/fake-bti/rust",
+        "//sdk/lib/driver/runtime/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component/config",
+        "//src/storage/lib/block_client/rust:block-client",
+        "//third_party/rust_crates/vendor:event-listener",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_unittest_package(
+    name = "cqhci-test",
+    unit_tests = [":driver_test"],
+)

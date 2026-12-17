@@ -39,6 +39,8 @@ class Guest {
   using VcpuArray = std::array<std::optional<Vcpu>, kMaxVcpus>;
   using IoMappingList = std::forward_list<IoMapping>;
 
+  virtual ~Guest() = default;
+
   zx_status_t Init(uint64_t guest_memory, uint64_t pluggable_region_size,
                    uint64_t pluggable_region_alignment);
 
@@ -46,13 +48,20 @@ class Guest {
   const zx::guest& object() { return guest_; }
 
   // Setup a trap to delegate accesses to an IO region to |handler|.
+  // Requires |Init()| to have succeeded.
   zx_status_t CreateMapping(TrapType type, uint64_t addr, size_t size, uint64_t offset,
-                            IoHandler* handler, async_dispatcher_t* dispatcher = nullptr);
+                            IoHandler* handler) {
+    return CreateMapping(type, addr, size, offset, handler, nullptr);
+  }
+  virtual zx_status_t CreateMapping(TrapType type, uint64_t addr, size_t size, uint64_t offset,
+                                    IoHandler* handler, async_dispatcher_t* dispatcher);
 
   // Creates a VMAR for a specific region of guest memory.
+  // Requires |Init()| to have succeeded.
   zx_status_t CreateSubVmar(uint64_t addr, size_t size, zx::vmar* vmar);
 
   // Starts a VCPU. The first VCPU must have an |id| of 0.
+  // Requires |Init()| to have succeeded.
   zx_status_t StartVcpu(uint64_t id, zx_gpaddr_t entry, zx_gpaddr_t boot_ptr);
 
   // Signals an interrupt to the VCPUs indicated by |mask|.

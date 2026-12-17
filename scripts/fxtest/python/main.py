@@ -3188,7 +3188,7 @@ class AsyncMain:
             if runtime_deps is not None:
                 runtime_deps_path = os.path.join(exec_env.out_dir, runtime_deps)
                 try:
-                    with open(runtime_deps_path, "r") as deps_file:
+                    with open(runtime_deps_path) as deps_file:
                         deps: object = json.load(deps_file)
                 except (OSError, json.JSONDecodeError, ValueError) as e:
                     raise ValueError(

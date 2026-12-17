@@ -154,7 +154,7 @@ def parse_annotation_overwrites(
         # a no-op lambda so the script doesn't crash on standard Bazel load statements.
         "load": lambda *args, **kwargs: None,
     }
-    with open(path, "r") as f:
+    with open(path) as f:
         exec(f.read(), local_env)
     return typing.cast(
         dict[str, list[BazelCrateAnnotation]],

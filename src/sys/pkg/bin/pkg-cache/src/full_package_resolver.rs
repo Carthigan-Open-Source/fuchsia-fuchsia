@@ -274,7 +274,7 @@ fn lookup_cache_fallback(
             &no_variant
         }
     };
-    match (cache_index.url_to_hash(url), url.hash()) {
+    match (cache_index.url_to_hash(url.as_unpinned()), url.hash()) {
         (None, _) => None,
         (Some(index_hash), None) => Some(*index_hash),
         (Some(index_hash), Some(url_hash)) if *index_hash == url_hash => Some(*index_hash),

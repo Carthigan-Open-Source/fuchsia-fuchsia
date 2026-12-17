@@ -16,9 +16,8 @@ vx_rust_library(
     crate_name = "curry_abi",
     crate_root = "src/abi.rs",
     visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/vx:__subpackages__",
+        "//build/vx:__subpackages__",
+        "//sdk/vx:clients",
         "//tools/fidl/fidlgen_curry:__subpackages__",
         "//zircon/tools/zither:__pkg__",
     ],
@@ -39,9 +38,8 @@ vx_rust_proc_macro(
     crate_name = "curry",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/vx:__subpackages__",
+        "//build/vx:__subpackages__",
+        "//sdk/vx:clients",
         "//tools/fidl/fidlgen_curry:__subpackages__",
         "//zircon/tools/zither:__pkg__",
     ],

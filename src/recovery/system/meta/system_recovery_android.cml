@@ -138,6 +138,15 @@
             from: "parent",
             to: "#pkg-recovery",
         },
+        {
+            config: [
+                "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
+                "fuchsia.system-updater.ConcurrentBlobFetches",
+            ],
+            from: "parent",
+            to: "#pkg-recovery",
+            availability: "optional",
+        },
     ],
     expose: [
         {

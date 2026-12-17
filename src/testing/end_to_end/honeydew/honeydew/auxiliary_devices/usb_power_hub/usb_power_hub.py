@@ -4,14 +4,17 @@
 """Abstract base class for controlling usb power hub hardware."""
 
 import abc
+import contextlib
 import enum
-import logging
-from collections.abc import Mapping
+import math
+import time
+from collections.abc import Iterator, Mapping
 
 from honeydew import errors
 from honeydew.auxiliary_devices import config as aux_config
-
-_LOGGER: logging.Logger = logging.getLogger(__name__)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
 
 
 @enum.unique
@@ -28,21 +31,6 @@ class UsbRole(enum.StrEnum):
     SINK = "sink"
     # USB Sink role presentation with VBUS disconnected (CC-only attach).
     VBUSLESS_SINK = "vbusless-sink"
-
-
-class UsbPowerHubError(Exception):
-    """Exception class for UsbPowerHub relates error."""
-
-    def __init__(self, msg: str | Exception) -> None:
-        """Inits UsbPowerHubError with 'msg' (an error message string).
-
-        Args:
-            msg: an error message string or an Exception instance.
-
-        Note: Additionally, logs 'msg' to debug log level file.
-        """
-        super().__init__(msg)
-        _LOGGER.debug(repr(self), exc_info=True)
 
 
 class UsbPowerHub(abc.ABC):
@@ -75,7 +63,7 @@ class UsbPowerHub(abc.ABC):
             device_config=device_config,
             device_key="usb_power_hub",
             expected_type=cls,
-            error_cls=UsbPowerHubError,
+            error_cls=usb_power_hub_errors.UsbPowerHubError,
         )
 
     # List all the public methods
@@ -109,4 +97,55 @@ class UsbPowerHub(abc.ABC):
         raise errors.NotSupportedError(
             f"{type(self).__name__} does not support setting USB role "
             f"(requested: {role})"
+        )
+
+    def power_off_for(self, duration: float) -> None:
+        """Turns off USB power for `duration` seconds and then turns it on.
+
+        Args:
+            duration: Positive duration in seconds to keep USB power off.
+
+        Raises:
+            UsbPowerHubError: If `duration` is invalid, or if powering off/on
+                fails.
+        """
+        validate_power_off_duration(duration)
+        with self.power_off_on():
+            time.sleep(duration)
+
+    @contextlib.contextmanager
+    def power_off_on(self) -> Iterator[None]:
+        """Context manager that turns off USB power on entry and back on at exit.
+
+        Calls `power_off()` on entry and guarantees `power_on()` is called on
+        exit in a `finally` block.
+
+        Raises:
+            UsbPowerHubError: If powering off or powering on fails.
+        """
+        try:
+            self.power_off()
+            yield
+        finally:
+            self.power_on()
+
+
+def validate_power_off_duration(duration: float) -> None:
+    """Validates a `power_off_for()` duration in seconds.
+
+    Args:
+        duration: Duration in seconds. Must be a positive finite number.
+
+    Raises:
+        UsbPowerHubError: If `duration` is invalid.
+    """
+    if (
+        isinstance(duration, bool)
+        or not isinstance(duration, (int, float))
+        or not math.isfinite(duration)
+        or duration <= 0
+    ):
+        raise usb_power_hub_errors.UsbPowerHubError(
+            f"Invalid power-off duration '{duration}': expected a positive "
+            "finite number of seconds."
         )

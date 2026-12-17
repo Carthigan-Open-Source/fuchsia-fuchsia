@@ -19,8 +19,10 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdarg>
 #include <iterator>
+#include <mutex>
 #include <optional>
 
 namespace flog = ::fuchsia_logging;
@@ -28,7 +30,55 @@ namespace flog = ::fuchsia_logging;
 namespace fdf {
 
 namespace {
-std::atomic<Logger*> g_instance = nullptr;
+
+// Synchronization state for `Logger::GlobalInstance()` / `fdf_internal::GlobalLoggerRef`.
+//
+// `SetGlobalInstance()` publishes the new logger into the inactive alternating slot and advances
+// `active_epoch`, then drains only the previous slot's refcount. New readers immediately use the
+// new slot and cannot starve a writer draining the previous slot.
+struct GlobalLoggerState {
+  static constexpr uint32_t kWaitingBit = 1u << 31u;
+  static constexpr size_t kCacheLineSize = 64;
+
+  struct alignas(kCacheLineSize) Slot {
+    std::atomic<Logger*> logger{nullptr};
+    // Active reader count in bits [0..30]; `kWaitingBit` is set while a writer is waiting for
+    // this slot's reader count to reach zero.
+    std::atomic<uint32_t> refs{0};
+  };
+
+  // Serializes `SetGlobalInstance()` calls so at most one writer advances `active_epoch` and
+  // drains the previous slot at a time.
+  std::mutex writer_lock;
+
+  // Protects `wait_cv` when a writer blocks waiting for an old slot to drain. Never acquired on
+  // the uncontended reader fast path.
+  std::mutex wait_lock;
+  std::condition_variable wait_cv;
+
+  // Monotonically increasing epoch; the current logger lives in `slots[active_epoch & 1]`.
+  alignas(kCacheLineSize) std::atomic<uint64_t> active_epoch{0};
+  Slot slots[2];
+};
+
+GlobalLoggerState& GetGlobalLoggerState() {
+  // Never destroyed, so logging or teardown during static destruction still works safely.
+  static GlobalLoggerState* state = new GlobalLoggerState();
+  return *state;
+}
+
+void ReleaseSlot(GlobalLoggerState& state, uint32_t slot) {
+  uint32_t prev = state.slots[slot].refs.fetch_sub(1, std::memory_order_acq_rel);
+  ZX_DEBUG_ASSERT((prev & ~GlobalLoggerState::kWaitingBit) > 0);
+  if (prev == (GlobalLoggerState::kWaitingBit | 1u)) {
+    {
+      // Synchronize with `SetGlobalInstance()` holding `wait_lock` so `notify_all()` cannot
+      // miss the wait.
+      std::scoped_lock lock(state.wait_lock);
+    }
+    state.wait_cv.notify_all();
+  }
+}
 
 #if !HOST_LOGGING
 zx_koid_t GetKoid(zx_handle_t handle) {
@@ -140,15 +190,95 @@ zx::result<std::unique_ptr<Logger>> Logger::MaybeCreate(
 std::unique_ptr<Logger> Logger::NoOp() { return std::make_unique<Logger>(); }
 
 Logger* Logger::GlobalInstance() {
-  ZX_DEBUG_ASSERT(HasGlobalInstance());
-  return g_instance.load();
+  GlobalLoggerState& state = GetGlobalLoggerState();
+  const uint32_t slot =
+      static_cast<uint32_t>(state.active_epoch.load(std::memory_order_acquire) & uint64_t{1});
+  Logger* logger = state.slots[slot].logger.load(std::memory_order_acquire);
+  ZX_DEBUG_ASSERT(logger != nullptr);
+  return logger;
 }
 
-void Logger::SetGlobalInstance(Logger* logger) { g_instance = logger; }
+void Logger::SetGlobalInstance(Logger* logger) {
+  GlobalLoggerState& state = GetGlobalLoggerState();
+  std::scoped_lock writer_guard(state.writer_lock);
 
-bool Logger::HasGlobalInstance() { return g_instance != nullptr; }
+  const uint64_t old_epoch = state.active_epoch.load(std::memory_order_relaxed);
+  const uint32_t old_slot = static_cast<uint32_t>(old_epoch & uint64_t{1});
+  const uint32_t new_slot = old_slot ^ 1u;
+
+  state.slots[new_slot].logger.store(logger, std::memory_order_release);
+  state.active_epoch.store(old_epoch + 1, std::memory_order_seq_cst);
+
+  if ((state.slots[old_slot].refs.load(std::memory_order_seq_cst) &
+       ~GlobalLoggerState::kWaitingBit) != 0) {
+    std::unique_lock wait_guard(state.wait_lock);
+    uint32_t prev = state.slots[old_slot].refs.fetch_or(GlobalLoggerState::kWaitingBit,
+                                                        std::memory_order_acq_rel);
+    if ((prev & ~GlobalLoggerState::kWaitingBit) != 0) {
+      state.wait_cv.wait(wait_guard, [&] {
+        return (state.slots[old_slot].refs.load(std::memory_order_acquire) &
+                ~GlobalLoggerState::kWaitingBit) == 0;
+      });
+    }
+    state.slots[old_slot].refs.fetch_and(~GlobalLoggerState::kWaitingBit,
+                                         std::memory_order_relaxed);
+  }
+}
+
+bool Logger::HasGlobalInstance() {
+  GlobalLoggerState& state = GetGlobalLoggerState();
+  const uint32_t slot =
+      static_cast<uint32_t>(state.active_epoch.load(std::memory_order_acquire) & uint64_t{1});
+  return state.slots[slot].logger.load(std::memory_order_acquire) != nullptr;
+}
 
 Logger::~Logger() = default;
+
+}  // namespace fdf
+
+namespace fdf_internal {
+
+GlobalLoggerRef::GlobalLoggerRef() {
+  fdf::GlobalLoggerState& state = fdf::GetGlobalLoggerState();
+  for (;;) {
+    const uint64_t epoch = state.active_epoch.load(std::memory_order_relaxed);
+    const uint32_t slot = static_cast<uint32_t>(epoch & uint64_t{1});
+    state.slots[slot].refs.fetch_add(1, std::memory_order_seq_cst);
+    if (state.active_epoch.load(std::memory_order_seq_cst) == epoch) {
+      slot_ = slot;
+      // The `seq_cst` load of `active_epoch` above synchronizes-with `SetGlobalInstance()`'s
+      // `seq_cst` store of `active_epoch`, which follows its store of `slots[slot].logger`.
+      logger_ = state.slots[slot].logger.load(std::memory_order_relaxed);
+      ZX_DEBUG_ASSERT(logger_ != nullptr);
+      return;
+    }
+    fdf::ReleaseSlot(state, slot);
+  }
+}
+
+GlobalLoggerRef::~GlobalLoggerRef() { fdf::ReleaseSlot(fdf::GetGlobalLoggerState(), slot_); }
+
+// NOLINTNEXTLINE(modernize-avoid-variadic-functions)
+void GlobalLogf(FuchsiaLogSeverity severity, const char* tag, const char* file, int line,
+                const char* msg, ...) {
+  GlobalLoggerRef logger;
+  va_list args;
+  va_start(args, msg);
+  logger->logvf(severity, tag, file, line, msg, args);
+  va_end(args);
+}
+
+#if __cplusplus >= 202002L
+void GlobalVlog(FuchsiaLogSeverity severity, const char* tag, const char* file, int line,
+                std::string_view fmt, std::format_args args) {
+  GlobalLoggerRef logger;
+  logger->vlog(severity, tag, file, line, fmt, args);
+}
+#endif
+
+}  // namespace fdf_internal
+
+namespace fdf {
 
 uint32_t Logger::GetAndResetDropped() {
   return dropped_logs_.exchange(0, std::memory_order_relaxed);

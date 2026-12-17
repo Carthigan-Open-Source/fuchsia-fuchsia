@@ -7,6 +7,5 @@ group("tests") {
   deps = [
     "hwstress:tests",
     "kcounter:tests",
-    "role_manager:tests",
   ]
 }

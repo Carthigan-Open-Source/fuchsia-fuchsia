@@ -184,6 +184,21 @@ CLIENT_TEST(77, ReceiveEpitaphTooShort) {
   EXPECT_EQ(reporter_event.fidl_error().value(), fidl_clientsuite::FidlErrorKind::kDecodingError);
 }
 
+// A header-only epitaph (16 bytes, missing the error body) is malformed and must be rejected.
+CLIENT_TEST(157, ReceiveEpitaphHeaderOnly) {
+  Bytes bad_epitaph = Header{.txid = kOneWayTxid, .ordinal = kOrdinalEpitaph};
+  ASSERT_EQ(bad_epitaph.size(), 16u);
+  auto reporter = ReceiveClosedEvents();
+  ASSERT_NE(reporter, nullptr);
+  ASSERT_OK(server_end().write(bad_epitaph));
+  WAIT_UNTIL([reporter]() { return reporter->NumReceivedEvents(); });
+  ASSERT_EQ(reporter->NumReceivedEvents(), 1u);
+  auto reporter_event = reporter->TakeNextEvent();
+  ASSERT_FALSE(reporter_event.epitaph().has_value());
+  ASSERT_TRUE(reporter_event.fidl_error().has_value());
+  EXPECT_EQ(reporter_event.fidl_error().value(), fidl_clientsuite::FidlErrorKind::kDecodingError);
+}
+
 // An epitaph longer than 24 bytes (e.g. 32 bytes) is malformed and must be rejected.
 CLIENT_TEST(78, ReceiveEpitaphExtraBytes) {
   Bytes bad_epitaph = {

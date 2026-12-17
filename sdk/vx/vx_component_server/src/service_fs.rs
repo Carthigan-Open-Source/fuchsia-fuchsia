@@ -39,6 +39,24 @@ const fn assert_valid_msg_buf_cap<const MSG_BUF_CAP: usize>() {
     }
 }
 
+/// Wrap a zero-sized stateless handler `F` into the stateful `FnMut(&mut (), ...)`
+/// signature expected by `local_service_receiver_*_stateless`, without capturing `F`.
+#[inline(always)]
+fn stateless_adapter<P, F>(
+    _handler: F,
+) -> impl FnMut(&mut (), P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status> + Copy + 'static
+where
+    P: FidlProtocol,
+    F: Fn(P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status> + Copy + 'static,
+{
+    assert_zst::<F>();
+    move |_state: &mut (), req: P::Request<'_>, control: P::ControlHandle<'_>| {
+        // SAFETY: `_handler: F` witnesses that `F` is inhabited, and `assert_zst` verified it is a ZST.
+        let f: F = unsafe { instantiate_zst::<F>() };
+        f(req, control)
+    }
+}
+
 /// Scoped registration handle passed to the `setup` callback of
 /// [`ServiceFs::serve_with`], allowing safe registration of any number of
 /// pre-opened server [`Channel`]s sharing `&mut S` (or borrowing external
@@ -210,8 +228,10 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, const DIR_BUF_CAP: usize
 
     /// Publish FIDL protocol `P` under `"svc/<P::PROTOCOL_NAME>"` requiring
     /// [`DEFAULT_SERVICE_RIGHTS`].
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` is exceeded.
     #[inline(always)]
-    pub fn add_fidl_service<P, F>(&mut self, marker: P, handler: F) -> bool
+    pub fn add_fidl_service<P, F>(&mut self, marker: P, handler: F) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: Fn(P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status> + Copy + 'static,
@@ -220,19 +240,20 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, const DIR_BUF_CAP: usize
     }
 
     /// Publish FIDL protocol `P` under `"svc/<path>"` requiring [`DEFAULT_SERVICE_RIGHTS`].
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` is exceeded.
     #[inline(always)]
-    pub fn add_fidl_service_at<P, F>(&mut self, path: &'static str, _marker: P, _handler: F) -> bool
+    pub fn add_fidl_service_at<P, F>(
+        &mut self,
+        path: &'static str,
+        _marker: P,
+        handler: F,
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: Fn(P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status> + Copy + 'static,
     {
-        assert_zst::<F>();
-        let adapter = move |_state: &mut (), req: P::Request<'_>, control: P::ControlHandle<'_>| {
-            // SAFETY: `_handler: F` witnesses that `F` is inhabited, and `assert_zst` verified it is a ZST.
-            let f: F = unsafe { instantiate_zst::<F>() };
-            f(req, control)
-        };
-        self.register_stateless_adapter::<P, _>(path, adapter)
+        self.register_stateless_adapter::<P, _>(path, stateless_adapter::<P, F>(handler))
     }
 
     /// Publish FIDL protocol `P` under `"svc/<P::PROTOCOL_NAME>"` with explicit `MSG_BUF_CAP`.
@@ -241,12 +262,14 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, const DIR_BUF_CAP: usize
     /// channel immediately, while ajar/open protocols attempt a cold drain up to
     /// `vx_fidl::server::UNKNOWN_DRAIN_BYTES` / `UNKNOWN_DRAIN_HANDLES` to handle
     /// RFC-0138 unknown flexible interactions before closing the channel.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` is exceeded.
     #[inline(always)]
     pub fn add_fidl_service_with_buf<const MSG_BUF_CAP: usize, P, F>(
         &mut self,
         marker: P,
         handler: F,
-    ) -> bool
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: Fn(P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status> + Copy + 'static,
@@ -257,38 +280,38 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, const DIR_BUF_CAP: usize
     /// Publish FIDL protocol `P` under `"svc/<path>"` with explicit `MSG_BUF_CAP`.
     ///
     /// See [`Self::add_fidl_service_with_buf`] for oversized-message behavior.
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` is exceeded.
     #[inline(always)]
     pub fn add_fidl_service_at_with_buf<const MSG_BUF_CAP: usize, P, F>(
         &mut self,
         path: &'static str,
         _marker: P,
-        _handler: F,
-    ) -> bool
+        handler: F,
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: Fn(P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status> + Copy + 'static,
     {
-        assert_zst::<F>();
         assert_valid_msg_buf_cap::<MSG_BUF_CAP>();
-        let adapter = move |_state: &mut (), req: P::Request<'_>, control: P::ControlHandle<'_>| {
-            // SAFETY: `_handler: F` witnesses that `F` is inhabited, and `assert_zst` verified it is a ZST.
-            let f: F = unsafe { instantiate_zst::<F>() };
-            f(req, control)
-        };
-        self.register_stateless_bounded_adapter::<MSG_BUF_CAP, P, _>(path, adapter)
+        self.register_stateless_bounded_adapter::<MSG_BUF_CAP, P, _>(
+            path,
+            stateless_adapter::<P, F>(handler),
+        )
     }
 
     #[inline(always)]
-    fn register_stateless_adapter<P, A>(&mut self, path: &'static str, _adapter: A) -> bool
+    fn register_stateless_adapter<P, A>(
+        &mut self,
+        path: &'static str,
+        _adapter: A,
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         A: FnMut(&mut (), P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
             + Copy
             + 'static,
     {
-        push_uninit_service_raw(
-            &mut self.meta,
-            &mut self.entries,
+        self.push_raw(
             path,
             DEFAULT_SERVICE_RIGHTS,
             local_service_receiver_stateless::<P, A>,
@@ -301,16 +324,14 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, const DIR_BUF_CAP: usize
         &mut self,
         path: &'static str,
         _adapter: A,
-    ) -> bool
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         A: FnMut(&mut (), P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
             + Copy
             + 'static,
     {
-        push_uninit_service_raw(
-            &mut self.meta,
-            &mut self.entries,
+        self.push_raw(
             path,
             DEFAULT_SERVICE_RIGHTS,
             local_service_receiver_bounded_stateless::<P, A, MSG_BUF_CAP>,
@@ -339,8 +360,11 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
     }
 
     /// Publish FIDL protocol `P` under `"svc/<P::PROTOCOL_NAME>"`, passing `&mut S`.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` or
+    /// [`crate::MAX_STATEFUL_SERVICES`] is exceeded.
     #[inline(always)]
-    pub fn add_fidl_service_with_state<P, F>(&mut self, marker: P, handler: F) -> bool
+    pub fn add_fidl_service_with_state<P, F>(&mut self, marker: P, handler: F) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
@@ -351,13 +375,16 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
     }
 
     /// Publish FIDL protocol `P` under `"svc/<path>"`, passing `&mut S`.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` or
+    /// [`crate::MAX_STATEFUL_SERVICES`] is exceeded.
     #[inline(always)]
     pub fn add_fidl_service_at_with_state<P, F>(
         &mut self,
         path: &'static str,
         _marker: P,
         _handler: F,
-    ) -> bool
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
@@ -365,13 +392,7 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
             + 'static,
     {
         assert_zst::<F>();
-        push_uninit_service_stateful(
-            &mut self.meta,
-            &mut self.entries,
-            path,
-            DEFAULT_SERVICE_RIGHTS,
-            local_service_receiver::<P, S, F>,
-        )
+        self.push_stateful(path, local_service_receiver::<P, S, F>)
     }
 
     /// Publish FIDL protocol `P` under `"svc/<P::PROTOCOL_NAME>"` with `MSG_BUF_CAP` and `&mut S`.
@@ -380,12 +401,15 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
     /// channel immediately, while ajar/open protocols attempt a cold drain up to
     /// `vx_fidl::server::UNKNOWN_DRAIN_BYTES` / `UNKNOWN_DRAIN_HANDLES` to handle
     /// RFC-0138 unknown flexible interactions before closing the channel.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` or
+    /// [`crate::MAX_STATEFUL_SERVICES`] is exceeded.
     #[inline(always)]
     pub fn add_fidl_service_with_state_and_buf<const MSG_BUF_CAP: usize, P, F>(
         &mut self,
         marker: P,
         handler: F,
-    ) -> bool
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
@@ -402,13 +426,15 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
     /// Publish FIDL protocol `P` under `"svc/<path>"` with `MSG_BUF_CAP` and `&mut S`.
     ///
     /// See [`Self::add_fidl_service_with_state_and_buf`] for oversized-message behavior.
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` or
+    /// [`crate::MAX_STATEFUL_SERVICES`] is exceeded.
     #[inline(always)]
     pub fn add_fidl_service_at_with_state_and_buf<const MSG_BUF_CAP: usize, P, F>(
         &mut self,
         path: &'static str,
         _marker: P,
         _handler: F,
-    ) -> bool
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
@@ -417,13 +443,7 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
     {
         assert_zst::<F>();
         assert_valid_msg_buf_cap::<MSG_BUF_CAP>();
-        push_uninit_service_stateful(
-            &mut self.meta,
-            &mut self.entries,
-            path,
-            DEFAULT_SERVICE_RIGHTS,
-            local_service_receiver_bounded::<P, S, F, MSG_BUF_CAP>,
-        )
+        self.push_stateful(path, local_service_receiver_bounded::<P, S, F, MSG_BUF_CAP>)
     }
 
     /// Borrow the owned server state.
@@ -440,6 +460,8 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
 
     /// Register a low-level [`PacketReceiverFn`] service under `"svc/<proto>"`.
     ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` is exceeded.
+    ///
     /// # Safety
     ///
     /// `ctx` must satisfy `receiver`'s pointer, alignment, and aliasing
@@ -451,7 +473,32 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
         required_rights: Rights,
         receiver: PacketReceiverFn,
         ctx: *mut u8,
-    ) -> bool {
+    ) -> Result<(), Status> {
+        self.push_raw(proto, required_rights, receiver, ctx)
+    }
+
+    /// Register a pre-built [`ServiceEntry`] descriptor.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` is exceeded.
+    ///
+    /// # Safety
+    ///
+    /// `entry.ctx` must satisfy `entry.receiver`'s pointer, alignment, and
+    /// aliasing preconditions whenever `entry.receiver` runs while this
+    /// [`ServiceFs`] serves.
+    #[inline(always)]
+    pub unsafe fn add_entry(&mut self, entry: ServiceEntry) -> Result<(), Status> {
+        push_uninit_service_entry(&mut self.meta, &mut self.entries, &entry, false)
+    }
+
+    #[inline(always)]
+    fn push_raw(
+        &mut self,
+        proto: &'static str,
+        required_rights: Rights,
+        receiver: PacketReceiverFn,
+        ctx: *mut u8,
+    ) -> Result<(), Status> {
         push_uninit_service_raw(
             &mut self.meta,
             &mut self.entries,
@@ -462,16 +509,19 @@ impl<const MAX_SERVICES: usize, const MAX_SLOTS: usize, S, const DIR_BUF_CAP: us
         )
     }
 
-    /// Register a pre-built [`ServiceEntry`] descriptor.
-    ///
-    /// # Safety
-    ///
-    /// `entry.ctx` must satisfy `entry.receiver`'s pointer, alignment, and
-    /// aliasing preconditions whenever `entry.receiver` runs while this
-    /// [`ServiceFs`] serves.
     #[inline(always)]
-    pub unsafe fn add_entry(&mut self, entry: ServiceEntry) -> bool {
-        push_uninit_service_entry(&mut self.meta, &mut self.entries, &entry, false)
+    fn push_stateful(
+        &mut self,
+        path: &'static str,
+        receiver: PacketReceiverFn,
+    ) -> Result<(), Status> {
+        push_uninit_service_stateful(
+            &mut self.meta,
+            &mut self.entries,
+            path,
+            DEFAULT_SERVICE_RIGHTS,
+            receiver,
+        )
     }
 
     /// Number of registered services.
@@ -597,8 +647,15 @@ impl<
     }
 
     /// Publish FIDL protocol `P` under `"svc/<P::PROTOCOL_NAME>"` with per-connection `&mut S`.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` or
+    /// [`crate::MAX_STATEFUL_SERVICES`] is exceeded.
     #[inline(always)]
-    pub fn add_fidl_service_per_connection<P, F>(&mut self, marker: P, handler: F) -> bool
+    pub fn add_fidl_service_per_connection<P, F>(
+        &mut self,
+        marker: P,
+        handler: F,
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
@@ -609,13 +666,16 @@ impl<
     }
 
     /// Publish FIDL protocol `P` under `"svc/<path>"` with per-connection `&mut S`.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` or
+    /// [`crate::MAX_STATEFUL_SERVICES`] is exceeded.
     #[inline(always)]
     pub fn add_fidl_service_per_connection_at<P, F>(
         &mut self,
         path: &'static str,
         _marker: P,
         _handler: F,
-    ) -> bool
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
@@ -623,13 +683,7 @@ impl<
             + 'static,
     {
         assert_zst::<F>();
-        push_uninit_service_stateful(
-            &mut self.meta,
-            &mut self.entries,
-            path,
-            DEFAULT_SERVICE_RIGHTS,
-            local_service_receiver_per_connection::<P, S, F, MAX_SLOTS>,
-        )
+        self.push_stateful(path, local_service_receiver_per_connection::<P, S, F, MAX_SLOTS>)
     }
 
     /// Publish FIDL protocol `P` under `"svc/<P::PROTOCOL_NAME>"` with `MSG_BUF_CAP` and per-connection `&mut S`.
@@ -638,12 +692,15 @@ impl<
     /// channel immediately, while ajar/open protocols attempt a cold drain up to
     /// `vx_fidl::server::UNKNOWN_DRAIN_BYTES` / `UNKNOWN_DRAIN_HANDLES` to handle
     /// RFC-0138 unknown flexible interactions before closing the channel.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` or
+    /// [`crate::MAX_STATEFUL_SERVICES`] is exceeded.
     #[inline(always)]
     pub fn add_fidl_service_per_connection_bounded<const MSG_BUF_CAP: usize, P, F>(
         &mut self,
         marker: P,
         handler: F,
-    ) -> bool
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
@@ -660,13 +717,15 @@ impl<
     /// Publish FIDL protocol `P` under `"svc/<path>"` with `MSG_BUF_CAP` and per-connection `&mut S`.
     ///
     /// See [`Self::add_fidl_service_per_connection_bounded`] for oversized-message behavior.
+    /// Returns `Err(Status::NO_RESOURCES)` if `MAX_SERVICES` or
+    /// [`crate::MAX_STATEFUL_SERVICES`] is exceeded.
     #[inline(always)]
     pub fn add_fidl_service_per_connection_at_bounded<const MSG_BUF_CAP: usize, P, F>(
         &mut self,
         path: &'static str,
         _marker: P,
         _handler: F,
-    ) -> bool
+    ) -> Result<(), Status>
     where
         P: FidlProtocol,
         F: FnMut(&mut S, P::Request<'_>, P::ControlHandle<'_>) -> Result<(), Status>
@@ -675,11 +734,8 @@ impl<
     {
         assert_zst::<F>();
         assert_valid_msg_buf_cap::<MSG_BUF_CAP>();
-        push_uninit_service_stateful(
-            &mut self.meta,
-            &mut self.entries,
+        self.push_stateful(
             path,
-            DEFAULT_SERVICE_RIGHTS,
             local_service_receiver_per_connection_bounded::<P, S, F, MAX_SLOTS, MSG_BUF_CAP>,
         )
     }

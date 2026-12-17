@@ -10,8 +10,8 @@ from datetime import timedelta
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from legacy_access_point.access_point import setup_ap
 from legacy_access_point.ap_lib import hostapd_constants
@@ -182,7 +182,7 @@ class HiddenNetworksTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 f_wlan_policy.ConnectionState.CONNECTED,
                 timeout=TIME_WAIT_FOR_CONNECT,
             )
-        except HoneydewWlanError as e:
+        except WlanError as e:
             raise signals.TestFailure(
                 "Failed to auto connect to hidden network on startup"
             ) from e
@@ -209,7 +209,7 @@ class HiddenNetworksTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 f_wlan_policy.ConnectionState.CONNECTED,
                 timeout=TIME_WAIT_FOR_CONNECT,
             )
-        except HoneydewWlanError as e:
+        except WlanError as e:
             raise signals.TestFailure(
                 "Failed to auto connect to hidden network on save"
             ) from e

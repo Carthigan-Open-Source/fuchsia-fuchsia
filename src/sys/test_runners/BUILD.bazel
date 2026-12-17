@@ -43,6 +43,7 @@ exports_files(
         "//examples/components/storage:__pkg__",
         "//examples/tests/rust:__pkg__",
         "//src/connectivity/bluetooth/core/bt-gap:__pkg__",
+        "//src/developer/remote-control:__pkg__",
         "//src/developer/zxsh:__pkg__",
         "//src/diagnostics/archivist:__pkg__",
         "//src/diagnostics/lib/sampler-config:__pkg__",

@@ -94,9 +94,14 @@ Hence, to define a Fuchsia-compatible host test in Bazel:
   through one of the mechanisms:
 
   - As `test_data` dependencies to a `host_test_data_files()` or
-    `host_test_data_map()` target (see `//build/bazel/rules/host_tests:host_test_data.bzl`).
-    These make the files available at runtime at fixed locations, relative to the
-    test's execution directory, similar to the GN `host_test_data()` template.
+    `host_test_data_map()` target (see
+    `//build/bazel/rules/host_tests:host_test_data.bzl`). These make the files
+    available at runtime at fixed locations, relative to the test's execution
+    directory, similar to the GN `host_test_data()` template. By default,
+    `host_test_data_files()` flattens files by basename into `dest_dir`; set
+    `preserve_package_relative_paths = True`, `strip_prefix`, or
+    `preserve_repo_relative_paths = True` to preserve directory layouts, or
+    use `deps` to forward transitive host test data targets.
 
   - As `data` attribute on a `host_xxx_test()` target.
     In this case, the files will be added to the test's runfiles, and can be

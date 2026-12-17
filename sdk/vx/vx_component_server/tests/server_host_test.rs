@@ -692,13 +692,17 @@ fn service_fs_core_layout_registration_bind_state_and_drop() {
         assert_eq!(empty.len(), 0);
         assert!(empty.is_empty());
         assert_eq!(empty.capacity(), 0);
-        let dummy = ServiceEntry::new(
+        let entry = ServiceEntry::new(
             "fuchsia.test.None",
             DEFAULT_SERVICE_RIGHTS,
             dummy_service_rx,
             core::ptr::null_mut(),
         );
-        assert!(!unsafe { empty.add_entry(&dummy, false) });
+        assert_eq!(
+            // SAFETY: `dummy_service_rx` ignores its null context pointer.
+            unsafe { empty.add_entry(&entry, false) }.unwrap_err().into_raw(),
+            Status::NO_RESOURCES.into_raw(),
+        );
         empty.init_empty();
         empty.init_empty();
         drop(empty);
@@ -735,25 +739,34 @@ fn service_fs_core_layout_registration_bind_state_and_drop() {
 
         let mut raw_sentinel: usize = 0xDEAD;
         let raw_ctx = (&mut raw_sentinel as *mut usize).cast::<u8>();
-        assert!(unsafe {
-            core.add_raw_service(
-                "fuchsia.test.Raw",
-                DEFAULT_SERVICE_RIGHTS,
-                dummy_service_rx,
-                raw_ctx,
-            )
-        });
+        assert!(
+            // SAFETY: `dummy_service_rx` does not dereference `raw_ctx`.
+            unsafe {
+                core.add_raw_service(
+                    "fuchsia.test.Raw",
+                    DEFAULT_SERVICE_RIGHTS,
+                    dummy_service_rx,
+                    raw_ctx,
+                )
+            }
+            .is_ok()
+        );
         let stateful_entry = ServiceEntry::new(
             "fuchsia.test.Stateful",
             DEFAULT_SERVICE_RIGHTS,
             dummy_service_rx,
             core::ptr::null_mut(),
         );
-        assert!(unsafe { core.add_entry(&stateful_entry, true) });
+        // SAFETY: `dummy_service_rx` accepts any bound state pointer.
+        assert!(unsafe { core.add_entry(&stateful_entry, true) }.is_ok());
         assert_eq!(core.len(), 2);
         assert!(!core.is_empty());
         // Full capacity -> rejected cleanly.
-        assert!(!unsafe { core.add_entry(&stateful_entry, false) });
+        assert_eq!(
+            // SAFETY: `dummy_service_rx` ignores its null context pointer.
+            unsafe { core.add_entry(&stateful_entry, false) }.unwrap_err().into_raw(),
+            Status::NO_RESOURCES.into_raw(),
+        );
         assert_eq!(core.len(), 2);
 
         // Bind state -> updates only entry 1 (`uses_state == true`), leaves entry 0 untouched.
@@ -786,16 +799,25 @@ fn service_fs_core_layout_registration_bind_state_and_drop() {
         assert_eq!(*fs.state(), 7);
         *fs.state_mut() = 9;
         assert_eq!(*fs.state(), 9);
-        assert!(unsafe {
-            fs.add_raw_service(
-                "fuchsia.test.WrapperRaw",
-                DEFAULT_SERVICE_RIGHTS,
-                dummy_service_rx,
-                raw_ctx,
-            )
-        });
-        assert!(unsafe { fs.add_entry(stateful_entry) });
-        assert!(!unsafe { fs.add_entry(stateful_entry) });
+        assert!(
+            // SAFETY: `dummy_service_rx` does not dereference `raw_ctx`.
+            unsafe {
+                fs.add_raw_service(
+                    "fuchsia.test.WrapperRaw",
+                    DEFAULT_SERVICE_RIGHTS,
+                    dummy_service_rx,
+                    raw_ctx,
+                )
+            }
+            .is_ok()
+        );
+        // SAFETY: `dummy_service_rx` ignores its null context pointer.
+        assert!(unsafe { fs.add_entry(stateful_entry) }.is_ok());
+        assert_eq!(
+            // SAFETY: `dummy_service_rx` ignores its null context pointer.
+            unsafe { fs.add_entry(stateful_entry) }.unwrap_err().into_raw(),
+            Status::NO_RESOURCES.into_raw(),
+        );
         assert_eq!(fs.len(), 2);
         assert!(!fs.is_empty());
         let inv2 = OutgoingDir::from_channel(Channel::from_handle(NullableHandle::invalid()));
@@ -1048,7 +1070,8 @@ fn service_fs_core_end_to_end_directory_open_and_stateful_dispatch() {
             stateful_counter_rx,
             core::ptr::null_mut(),
         );
-        assert!(unsafe { core.add_entry(&entry, true) });
+        // SAFETY: `core.serve` binds `&mut state` (`*mut u64`) for `stateful_counter_rx`.
+        assert!(unsafe { core.add_entry(&entry, true) }.is_ok());
         let res = unsafe {
             core.serve(OutgoingDir::from_channel(dir_server), (&mut state as *mut u64).cast::<u8>())
         };
@@ -1130,12 +1153,18 @@ fn service_fs_core_rejects_stateful_entry_at_max_stateful_services() {
         core::ptr::null_mut(),
     );
     for _ in 0..MAX_STATEFUL_SERVICES {
-        assert!(unsafe { core.add_entry(&entry, true) });
+        // SAFETY: `dummy_service_rx` ignores its bound state pointer.
+        assert!(unsafe { core.add_entry(&entry, true) }.is_ok());
     }
     assert_eq!(core.len(), MAX_STATEFUL_SERVICES);
-    assert!(!unsafe { core.add_entry(&entry, true) });
+    assert_eq!(
+        // SAFETY: `dummy_service_rx` ignores its bound state pointer.
+        unsafe { core.add_entry(&entry, true) }.unwrap_err().into_raw(),
+        Status::NO_RESOURCES.into_raw(),
+    );
     assert_eq!(core.len(), MAX_STATEFUL_SERVICES);
-    assert!(unsafe { core.add_entry(&entry, false) });
+    // SAFETY: `dummy_service_rx` ignores its null context pointer.
+    assert!(unsafe { core.add_entry(&entry, false) }.is_ok());
     assert_eq!(core.len(), MAX_STATEFUL_SERVICES + 1);
 }
 
@@ -1505,4 +1534,73 @@ fn service_reactor_state_mut_and_borrowed_env_channels() {
         drop((dc, pc, sc, c0_client, c1_client, c2_client, fs));
     }
     with_kernel(|k| k.assert_clean());
+}
+
+#[test]
+fn test_add_fidl_service_capacity_results() {
+    struct DummyMarker;
+    impl vx_fidl::FidlProtocol for DummyMarker {
+        const PROTOCOL_NAME: &'static str = "test.Dummy";
+        const MAX_MSG_BYTES: usize = 16;
+        const MAX_HANDLES: usize = 0;
+        type MsgBuf = [u64; 2];
+        type HandleBuf = [vx_zx::HandleInfo; 0];
+        type Request<'a> = ();
+        type ControlHandle<'a> = ();
+        fn init_handle_buf() -> Self::HandleBuf {
+            []
+        }
+        fn handle_buf_slice(buf: &mut Self::HandleBuf) -> &mut [vx_zx::HandleInfo] {
+            buf
+        }
+        fn decode<'a>(
+            _chan: vx_zx::HandleRef<'a>,
+            _msg: &'a [u8],
+            _handles: &'a mut [vx_zx::HandleInfo],
+        ) -> Option<()> {
+            None
+        }
+        fn control_handle<'a>(_chan: vx_zx::HandleRef<'a>) {}
+    }
+
+    let mut stateless = ServiceFs::<1, 1>::new();
+    assert!(stateless.add_fidl_service(DummyMarker, |(), ()| Ok(())).is_ok());
+    assert!(matches!(
+        stateless.add_fidl_service(DummyMarker, |(), ()| Ok(())),
+        Err(st) if st == Status::NO_RESOURCES
+    ));
+    assert!(matches!(
+        stateless.add_fidl_service_with_buf::<16, _, _>(DummyMarker, |(), ()| Ok(())),
+        Err(st) if st == Status::NO_RESOURCES
+    ));
+
+    let mut stateful = ServiceFs::<1, 1, u32>::with_state(0);
+    assert!(stateful.add_fidl_service_with_state(DummyMarker, |_, (), ()| Ok(())).is_ok());
+    assert!(matches!(
+        stateful.add_fidl_service_with_state(DummyMarker, |_, (), ()| Ok(())),
+        Err(st) if st == Status::NO_RESOURCES
+    ));
+    assert!(matches!(
+        stateful.add_fidl_service_with_state_and_buf::<16, _, _>(DummyMarker, |_, (), ()| Ok(())),
+        Err(st) if st == Status::NO_RESOURCES
+    ));
+
+    struct DummySession;
+    impl PerConnectionSession for DummySession {
+        fn reset(&mut self) {}
+    }
+    let mut per_conn =
+        ServiceFs::<1, 1, SessionPool<DummySession, 1>>::with_sessions(SessionPool::new([
+            DummySession,
+        ]));
+    assert!(per_conn.add_fidl_service_per_connection(DummyMarker, |_, (), ()| Ok(())).is_ok());
+    assert!(matches!(
+        per_conn.add_fidl_service_per_connection(DummyMarker, |_, (), ()| Ok(())),
+        Err(st) if st == Status::NO_RESOURCES
+    ));
+    assert!(matches!(
+        per_conn
+            .add_fidl_service_per_connection_bounded::<16, _, _>(DummyMarker, |_, (), ()| Ok(())),
+        Err(st) if st == Status::NO_RESOURCES
+    ));
 }

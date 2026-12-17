@@ -4,6 +4,7 @@
 
 import("//build/components.gni")
 import("//build/rust/rustc_test.gni")
+import("//sdk/lib/c/experimental.gni")
 
 group("session_manager") {
   testonly = true
@@ -72,6 +73,7 @@ fuchsia_component("use-configuration") {
 }
 
 fuchsia_test_package("package") {
+  forward_variables_from(experimental_libc_package_args, "*")
   package_name = "session-manager-integration-tests"
   test_components = [ ":component" ]
   subpackages = [

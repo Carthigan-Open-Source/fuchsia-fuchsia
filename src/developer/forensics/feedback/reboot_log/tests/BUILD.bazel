@@ -1,0 +1,113 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+fx_cc_test_binary(
+    name = "final_shutdown_info_unittest_exe",
+    srcs = ["final_shutdown_info_unittest.cc"],
+    aspect_hints = [
+        "//src/sys/test_runners:tmp_storage",
+        "//src/sys/test_runners/gtest:death_test",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/feedback/reboot_log",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "graceful_shutdown_info_unittest_exe",
+    srcs = ["graceful_shutdown_info_unittest.cc"],
+    aspect_hints = [
+        "//src/sys/test_runners:tmp_storage",
+        "//src/sys/test_runners/gtest:death_test",
+    ],
+    deps = [
+        "//src/developer/forensics/feedback/reboot_log",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/lib/files",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "reboot_log_unittest_exe",
+    srcs = ["reboot_log_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback/reboot_log",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/files",
+        "//src/lib/fxl",
+        "//src/lib/timekeeper:testing",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_unittest_component(
+    name = "final_shutdown_info_unittest",
+    binary = ":final_shutdown_info_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "graceful_shutdown_info_unittest",
+    binary = ":graceful_shutdown_info_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "reboot_log_unittest",
+    binary = ":reboot_log_unittest_exe",
+    tags = ["manual"],
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+fx_package(
+    name = "reboot-log-tests.package",
+    package_name = "reboot-log-tests",
+    testonly = True,
+    tags = ["manual"],
+    test_components = [
+        ":final_shutdown_info_unittest",
+        ":graceful_shutdown_info_unittest",
+        ":reboot_log_unittest",
+    ],
+)
+
+fx_test(
+    name = "reboot-log-tests",
+    max_log_severity = "FATAL",
+    package = ":reboot-log-tests.package",
+)

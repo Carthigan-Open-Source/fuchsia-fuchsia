@@ -64,7 +64,7 @@ def all_blobs(images: Iterable[Image]) -> Iterator[Blob]:
 
 def parse(path: Path) -> List[Image]:
     """Parses `images.json`."""
-    with open(path, "rt") as f:
+    with open(path) as f:
         return [
             # `from_dict` is added by `@dataclass_json` at runtime.
             Image.from_dict(image_data)  # pyrefly: ignore[missing-attribute]

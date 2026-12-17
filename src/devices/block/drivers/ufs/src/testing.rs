@@ -106,7 +106,7 @@ fn create_test_processor_raw(
         None => FakeMmio::new(&vmo, MMIO_SIZE),
     };
     let controller = Arc::new(UfsController::new(mmio));
-    let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
+    let processor = Arc::new(TransferRequestProcessor::new(&bti, controller, false).unwrap());
     if init {
         processor.init().unwrap();
     }

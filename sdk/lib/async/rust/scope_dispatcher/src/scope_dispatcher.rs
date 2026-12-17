@@ -321,9 +321,12 @@ impl ScopeDispatcher {
             irq.run(self.clone(), null(), Err(Status::CANCELED));
         }
         self.service_queue.lock().ready_events.clear();
-        while let Some(next_task) =
-            self.service_queue.lock().tasks.next_task(MonotonicInstant::INFINITE)
-        {
+        loop {
+            let Some(next_task) =
+                self.service_queue.lock().tasks.next_task(MonotonicInstant::INFINITE)
+            else {
+                break;
+            };
             next_task.run(self.clone(), Err(Status::CANCELED));
         }
         self.shutdown_guard.store(true, atomic::Ordering::Release);
@@ -436,7 +439,7 @@ mod tests {
         async_state_t, async_task_t, async_unbind_irq, async_wait_t,
     };
     use std::sync::Barrier;
-    use zx::sys::{ZX_ERR_CANCELED, ZX_OK, zx_status_t};
+    use zx::sys::{ZX_ERR_BAD_STATE, ZX_ERR_CANCELED, ZX_OK, zx_status_t};
     use zx::{BootInstant, Signals, VirtualInterrupt};
 
     #[fuchsia::test(threads = 2)]
@@ -1110,5 +1113,55 @@ mod tests {
         assert_ne!(recorded[2], recorded[4]);
 
         dispatcher.shutdown().await;
+    }
+
+    #[fuchsia::test]
+    async fn shutdown_cancel_task_can_call_post_task() {
+        let dispatcher = ScopeDispatcher::new();
+
+        #[repr(C)]
+        struct RepostTask {
+            task: async_task_t,
+            followup: async_task_t,
+            repost_status: AtomicUsize,
+        }
+
+        unsafe extern "C" fn on_task(
+            dispatcher: *mut async_dispatcher_t,
+            task: *mut async_task_t,
+            status: zx_status_t,
+        ) {
+            assert_eq!(status, ZX_ERR_CANCELED);
+            // SAFETY: `task` is the first field of `#[repr(C)]` `RepostTask`, boxed below and
+            // kept alive until after `shutdown().await`.
+            let ctx = unsafe { &mut *task.cast::<RepostTask>() };
+            // Posting from a canceled task callback must not re-enter `service_queue`'s mutex.
+            // SAFETY: `dispatcher` is valid and `ctx.followup` is a valid `async_task_t`.
+            let res = unsafe { async_post_task(dispatcher, &mut ctx.followup) };
+            ctx.repost_status.store(res as usize, Ordering::Release);
+        }
+
+        let mut task = Box::new(RepostTask {
+            task: async_task_t {
+                state: async_state_t::default(),
+                handler: Some(on_task),
+                deadline: MonotonicInstant::INFINITE.into_nanos(),
+            },
+            followup: async_task_t {
+                state: async_state_t::default(),
+                handler: Some(on_task),
+                deadline: MonotonicInstant::INFINITE_PAST.into_nanos(),
+            },
+            repost_status: AtomicUsize::new(0),
+        });
+
+        // SAFETY: `task` stays pinned in a heap box until after `shutdown().await`.
+        assert_eq!(
+            unsafe { async_post_task(dispatcher.as_ptr().cast_mut(), &mut task.task) },
+            ZX_OK
+        );
+
+        dispatcher.shutdown().await;
+        assert_eq!(task.repost_status.load(Ordering::Acquire), ZX_ERR_BAD_STATE as usize);
     }
 }

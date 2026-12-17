@@ -27,7 +27,7 @@ use futures::{StreamExt, TryStreamExt};
 use starnix_core::mm::{init_usercopy, zxio_maybe_faultable_copy_impl};
 use starnix_core::task::OomWatermarksMb;
 use starnix_kernel_runner::{
-    Container, ContainerServiceConfig, create_component_from_stream, serve_component_runner,
+    Container, ContainerServiceConfig, create_component_from_start_request, serve_component_runner,
     serve_container_controller, serve_input_device_registry,
     serve_memory_attribution_provider_elfkernel,
 };
@@ -307,11 +307,19 @@ pub async fn run_with_modules(module_registry: Arc<ModuleRegistry>) -> Result<()
                 let kernel_extra_features = kernel_extra_features.clone();
                 let module_registry = module_registry.clone();
                 fuchsia_async::Task::local(async move {
+                    // Wait for a Start request before initializing the container so a runner
+                    // channel closed without sending Start (e.g. from a cancelled start action)
+                    // does not fail initialization or log a spurious error.
+                    let Some((start_info, controller)) = next_container_start_request(stream).await
+                    else {
+                        return;
+                    };
                     let mut config: Option<ContainerServiceConfig> = None;
                     let container = container
                         .get_or_try_init(|| async {
-                            create_component_from_stream(
-                                stream,
+                            create_component_from_start_request(
+                                start_info,
+                                controller,
                                 kernel_extra_features,
                                 oom_watermarks_mb,
                                 module_registry,
@@ -379,12 +387,65 @@ pub async fn run_with_modules(module_registry: Arc<ModuleRegistry>) -> Result<()
     Ok(())
 }
 
+async fn next_container_start_request(
+    mut request_stream: frunner::ComponentRunnerRequestStream,
+) -> Option<(
+    frunner::ComponentStartInfo,
+    fidl::endpoints::ServerEnd<frunner::ComponentControllerMarker>,
+)> {
+    loop {
+        match request_stream.try_next().await {
+            Ok(Some(frunner::ComponentRunnerRequest::Start { start_info, controller, .. })) => {
+                return Some((start_info, controller));
+            }
+            Ok(Some(frunner::ComponentRunnerRequest::_UnknownMethod { ordinal, .. })) => {
+                log_warn!("Unknown ComponentRunner request: {ordinal}");
+            }
+            Ok(None) => return None,
+            Err(error) => {
+                log_warn!(error:?; "ContainerRunner stream failed before receiving Start");
+                return None;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ensure_zxio_fault_catcher_linked;
+    use super::{ensure_zxio_fault_catcher_linked, next_container_start_request};
+    use fidl_fuchsia_component_runner as frunner;
 
     #[fuchsia::test]
     fn zxio_fault_catching_is_enabled() {
         ensure_zxio_fault_catcher_linked();
+    }
+
+    #[fuchsia::test]
+    async fn next_container_start_request_returns_none_on_closed_stream() {
+        let (proxy, stream) =
+            fidl::endpoints::create_proxy_and_stream::<frunner::ComponentRunnerMarker>();
+        drop(proxy);
+        assert!(next_container_start_request(stream).await.is_none());
+    }
+
+    #[fuchsia::test]
+    async fn next_container_start_request_returns_start_info() {
+        let (proxy, stream) =
+            fidl::endpoints::create_proxy_and_stream::<frunner::ComponentRunnerMarker>();
+        let (_controller_client, controller_server) =
+            fidl::endpoints::create_endpoints::<frunner::ComponentControllerMarker>();
+        proxy
+            .start(
+                frunner::ComponentStartInfo {
+                    resolved_url: Some("test://container".to_string()),
+                    ..Default::default()
+                },
+                controller_server,
+            )
+            .expect("send start request");
+
+        let (start_info, _controller) =
+            next_container_start_request(stream).await.expect("expected Start request");
+        assert_eq!(start_info.resolved_url.as_deref(), Some("test://container"));
     }
 }

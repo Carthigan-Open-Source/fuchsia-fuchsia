@@ -39,7 +39,10 @@ rustc_test(
     name = "metadata_test",
     crate = ":metadata",
     edition = "2024",
-    deps = ["//third_party/rust_crates/vendor:assert_matches"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
 )
 
 # @bazel2gn:skip

@@ -13,6 +13,8 @@ use std::mem::offset_of;
 use zerocopy::byteorder::big_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use crate::constants::EXTENDED_FEATURE_BARRIER;
+
 /// Device Descriptor `bWriteBoosterBufferType` values (UFS 3.1/4.0 section 14.1.4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -119,6 +121,14 @@ pub struct DeviceDescriptor {
     pub write_booster_buffer_preserve_user_space_en: u8,
     pub write_booster_buffer_type: u8,
     pub num_shared_write_booster_buffer_alloc_units: U32,
+}
+
+impl DeviceDescriptor {
+    /// Returns whether `dExtendedUFSFeaturesSupport` bit 14 (`Barrier`) is set
+    /// (UFS 4.0 section 14.1.4.2, Table 14.4; UFS 4.1 section 14.1.5.2, Table 14.4).
+    pub fn supports_barrier(&self) -> bool {
+        self.extended_ufs_features_support.get() & EXTENDED_FEATURE_BARRIER != 0
+    }
 }
 
 impl Descriptor for DeviceDescriptor {

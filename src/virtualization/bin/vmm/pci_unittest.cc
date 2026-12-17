@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include "src/virtualization/bin/vmm/bits.h"
+#include "src/virtualization/bin/vmm/guest_fake.h"
 
 namespace fpci = fuchsia_hardware_pci;
 
@@ -52,9 +53,9 @@ constexpr uint64_t pci_type1_addr(uint8_t bus, uint8_t device, uint8_t function,
 
 // Test we can read multiple fields in 1 32-bit word.
 TEST(PciDeviceTest, ReadConfigRegister) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
   PciDevice* device = bus.root_complex();
 
   // Access Vendor/Device ID as a single 32bit read.
@@ -66,9 +67,9 @@ TEST(PciDeviceTest, ReadConfigRegister) {
 
 // Verify we can read portions of a 32 bit word, one byte at a time.
 TEST(PciDeviceTest, ReadConfigRegisterBytewise) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
   PciDevice* device = bus.root_complex();
 
   uint32_t expected_device_vendor = PCI_VENDOR_ID_INTEL | (PCI_DEVICE_ID_INTEL_Q35 << 16);
@@ -83,9 +84,9 @@ TEST(PciDeviceTest, ReadConfigRegisterBytewise) {
 
 // Test unaligned reads are reported as errors.
 TEST(PciDeviceTest, ReadConfigRegisterUnaligned) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
   PciDevice* device = bus.root_complex();
 
   // Attempt to read 16-bits with an offset of 1.
@@ -104,14 +105,14 @@ TEST(PciDeviceTest, ReadConfigRegisterUnaligned) {
 // This tests that we properly mask the lowest bits so software can compute the
 // BAR size.
 TEST(PciDeviceTest, ReadBarSize) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
 
   // Add a PCI device with a single BAR.
   TestPciDevice test_device{};
   test_device.AddBar(/*size=*/0x10, TrapType::MMIO_SYNC);
-  bus.Connect(&test_device, async_get_default_dispatcher());
+  ASSERT_EQ(bus.Connect(&test_device, async_get_default_dispatcher()), ZX_OK);
 
   // Set all bits in the BAR register. The device will ignore writes to the
   // LSBs which we can read out to determine the size.
@@ -165,9 +166,9 @@ TEST(PciDeviceTest, ReadBarSize) {
 
 // The 8-bit interrupt line register should be read/write.
 TEST(PciDeviceTest, ReadWriteInterruptLine) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
   PciDevice* device = bus.root_complex();
 
   // Write/read the 8-bit value directly.
@@ -203,11 +204,11 @@ TEST(PciDeviceTest, ReadWriteInterruptLine) {
 // Verify stats & cap registers correctly show present capabilities and that
 // capability data is readable.
 TEST(PciDeviceTest, ReadCapability) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
   TestPciDevice test_device{};
-  bus.Connect(&test_device, async_get_default_dispatcher());
+  ASSERT_EQ(bus.Connect(&test_device, async_get_default_dispatcher()), ZX_OK);
 
   // PCI Local Bus Spec 3.0 Table 6-2: Status Register Bits
   //
@@ -252,11 +253,11 @@ TEST(PciDeviceTest, ReadCapability) {
 // fields). Verify the next pointers are correctly wired up to traverse
 // the linked list.
 TEST(PciDeviceTest, ReadChainedCapability) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
   TestPciDevice test_device{};
-  bus.Connect(&test_device, async_get_default_dispatcher());
+  ASSERT_EQ(bus.Connect(&test_device, async_get_default_dispatcher()), ZX_OK);
 
   // Build list of caps.
   const int kNumCaps = 5;
@@ -300,9 +301,9 @@ TEST(PciDeviceTest, ReadChainedCapability) {
 // |   3   | 1                           |
 //  -------------------------------------
 TEST(PciBusTest, WriteConfigAddressPort) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
 
   // 32 bit write.
   IoValue value;
@@ -328,9 +329,9 @@ TEST(PciBusTest, WriteConfigAddressPort) {
 //
 // See pci_bus_write_config_addr_port for more details.
 TEST(PciBusTest, ReadConfigAddressPort) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
   bus.set_config_addr(0x12345678);
 
   // 32 bit read (bits 31..0).
@@ -359,9 +360,9 @@ TEST(PciBusTest, ReadConfigAddressPort) {
 // the data port range 0xcfc-0xcff is added to the address to access partial
 // words.
 TEST(PciBusTest, ReadConfigDataPort) {
-  Guest guest;
+  GuestFake guest;
   PciBus bus(&guest, nullptr);
-  bus.Init(async_get_default_dispatcher());
+  ASSERT_EQ(bus.Init(async_get_default_dispatcher()), ZX_OK);
   IoValue value = {};
 
   // 16-bit read.

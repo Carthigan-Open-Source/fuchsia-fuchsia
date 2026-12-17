@@ -2,8 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-min_shac_version: "0.1.63"
+min_shac_version: "0.1.71"
 allow_network: False
+requirements: {
+  direct: [
+    {
+      url: "fuchsia.googlesource.com/shac-project/generic-checks"
+      alias: "generic-checks"
+      local_path: "third_party/shac-project/generic-checks/src"
+    }
+  ]
+}
 # Some files under //third_party are actually first-party code (most notably
 # BUILD.gn files) so //third_party cannot be ignored in its entirety.
 ignore: "/third_party/golibs"

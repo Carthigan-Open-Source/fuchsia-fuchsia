@@ -28,6 +28,7 @@ group("tests") {
     "end_to_end/reboot_hang:tests",
     "end_to_end/usb/functional:host_tests",
     "end_to_end/usb/lib:tests",
+    "end_to_end/usb/stress:unit_tests",
     "kernel_cprng:tests",
     "microbenchmarks:tests",
   ]

@@ -891,6 +891,8 @@ void App::InitializeHeartbeat(display::Display& display) {
             flatland_manager_->GetPrimaryFlatlandDisplayForRendering().get(),
             std::move(frame_presented_callback));
       },
+      display.vrr_config().has_value() ? scheduling::SchedulingMode::kVrr
+                                       : scheduling::SchedulingMode::kFixedRate,
       /*notify_expected_present*/
       [this](zx::time expected_present_time, zx::duration frame_interval) {
         TRACE_DURATION("gfx", "App notify_expected_present");
@@ -907,6 +909,9 @@ void App::InitializeHeartbeat(display::Display& display) {
         coordinator_proxy->NotifyExpectedPresent(default_display->display_id(),
                                                  expected_present_time, frame_interval);
       });
+
+  display.SetHardwareVsyncEdgeCallback(
+      [this](zx::time_monotonic timestamp) { frame_scheduler_.OnHardwareVsyncEdge(timestamp); });
 }
 
 void PrefetchBinary(zx_handle_t pkg_dir, const char* binary_path) {

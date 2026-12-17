@@ -28,9 +28,6 @@
     ],
     use: [
         {
-            protocol: [ "fuchsia.power.broker.Topology" ],
-        },
-        {
             protocol: [
                 "fuchsia.power.system.ActivityGovernor",
                 "fuchsia.power.system.BootControl",

@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(aidl_gen)
+fx_cc_library(
+    name = "aidl_gen_generated_headers",
+    hdrs = [
+        "generated-files/aidl_language_y.h",
+        "generated-files/location.hh",
+        "generated-files/position.hh",
+    ],
+    includes = ["generated-files"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_cc_binary(
+    name = "aidl_gen",
+    srcs = [
+        "generated-files/aidl_language_l.cpp",
+        "generated-files/aidl_language_y.cpp",
+        "//third_party/android/platform/system:android_aidl_srcs",
+    ],
+    build_flags = [
+        # TODO(https://fxbug.dev/468021875): The code is not yet compatible with C++23.
+        "//build/config:c++20",
+        "//src/lib/android:android_config",
+    ],
+    # options.cpp uses a C++ VLA; GN receives //build/config:Wno-vla-cxx-extension
+    # via libbase_config in public_configs.
+    copts = ["-Wno-vla-cxx-extension"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/aidl:__pkg__"],
+    deps = [
+        ":aidl_gen_generated_headers",
+        "//src/lib/android/libbase",
+        "//src/lib/android/logging",
+        "//third_party/android/platform/system:android_aidl_headers",
+        "@com_google_googletest//:gtest",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:aidl_gen)
+
+# LINT.IfChange(aidl_wrapper)
+rustc_binary(
+    name = "aidl_wrapper",
+    srcs = ["aidl_wrapper/main.rs"],
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/aidl:__pkg__"],
+    deps = [
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:pathdiff",
+        "//third_party/rust_crates/vendor:walkdir",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:aidl_wrapper)
+
+# LINT.IfChange(aidl_rust_glue)
+py_binary(
+    name = "aidl_rust_glue",
+    srcs = ["//third_party/android/platform/system:aidl_rust_glue_py"],
+    # TODO(https://fxbug.dev/367413842): Upstream third-party aidl_rust_glue.py
+    # lacks type annotations (matches `enable_mypy = false` in BUILD.gn).
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/aidl:__pkg__"],
+)
+# LINT.ThenChange(BUILD.gn:aidl_rust_glue)

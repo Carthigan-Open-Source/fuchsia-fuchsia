@@ -42,7 +42,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     try:
-        with open(args.config_file, "r") as f:
+        with open(args.config_file) as f:
             config = json.load(f)
     except:
         config = {}

@@ -6479,6 +6479,9 @@ fail:
                       fuchsia_wlan_ieee80211_wire::StatusCode::kRefusedReasonUnspecified);
 }
 
+static zx_status_t brcmf_bss_connect_done(brcmf_if* ifp, brcmf_connect_status_t connect_status,
+                                          fuchsia_wlan_ieee80211_wire::StatusCode assoc_result);
+
 zx_status_t brcmf_if_sae_handshake_resp(
     net_device* ndev,
     const fuchsia_wlan_fullmac_wire::WlanFullmacImplSaeHandshakeRespRequest* resp) {
@@ -6502,6 +6505,18 @@ zx_status_t brcmf_if_sae_handshake_resp(
     brcmf_return_assoc_result(ndev,
                               fuchsia_wlan_ieee80211_wire::StatusCode::kRefusedExternalReason);
     return ZX_ERR_INVALID_ARGS;
+  }
+
+  // SME failed the SAE handshake, so end the attempt here. Resuming firmware would let it
+  // associate with a peer that was never authenticated.
+  if (resp->status_code() != fuchsia_wlan_ieee80211_wire::StatusCode::kSuccess) {
+    brcmf_clear_bit(brcmf_vif_status_bit_t::SAE_AUTHENTICATING, &ifp->vif->sme_state);
+    if (brcmf_test_bit(brcmf_vif_status_bit_t::ROAMING, &ifp->vif->sme_state)) {
+      return brcmf_bss_roam_done(ifp, brcmf_connect_status_t::AUTHENTICATION_FAILED,
+                                 resp->status_code());
+    }
+    return brcmf_bss_connect_done(ifp, brcmf_connect_status_t::AUTHENTICATION_FAILED,
+                                  resp->status_code());
   }
 
   if (memcmp(resp->peer_sta_address().data(), ifp->connect_req.selected_bss()->bssid().data(),

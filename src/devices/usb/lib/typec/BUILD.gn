@@ -73,6 +73,11 @@ not_needed([ "_LIB_DEPS" ])
 rustc_library("typec") {
   sources = _LIB_SRCS
   edition = "2024"
+  visibility = [
+    ":*",
+    "//src/devices/usb/*",
+    "//vendor/google/*",
+  ]
   deps = _LIB_DEPS
 }
 if (is_fuchsia) {
@@ -98,6 +103,7 @@ if (is_fuchsia) {
                 "src/tests/try_snk.rs",
                 "src/tests/vbus.rs",
                 "src/tests/vbus_discharge.rs",
+                "src/tests/vconn.rs",
               ]
     edition = "2024"
     deps = _LIB_DEPS + [

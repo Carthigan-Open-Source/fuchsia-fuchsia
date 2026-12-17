@@ -612,6 +612,14 @@ mod tests {
         // A response with no SRM header should be treated like a disable request.
         operation.check_response_for_srm(&HeaderSet::new());
         assert_eq!(operation.srm, SingleResponseMode::Disable);
+
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
+        // An unsupported SRM header value should be ignored and disable SRM.
+        let headers = HeaderSet::from_header(SingleResponseMode::Unsupported(0x02).into());
+        operation.check_response_for_srm(&headers);
+        assert_eq!(operation.srm, SingleResponseMode::Disable);
     }
 
     #[fuchsia::test]

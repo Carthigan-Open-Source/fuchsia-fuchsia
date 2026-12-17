@@ -8,7 +8,8 @@
 //! | :-- | :-- |
 //! | Implements | [`PortController`]: port controller hardware operations |
 //! | Implements | [`Typec`]: partner callbacks |
-//! | Embeds | [`TypecPort`]: port configuration and synchronized state |
+//! | Configures | [`TypecConfig`]: timing, retry backoff, initial [`PortType`], and feature flags |
+//! | Embeds | [`TypecPort`]: synchronized port state and actor scope |
 //! | Calls | [`TypecExt`]: events, queries, and Inspect diagnostics |
 //! | Reports | [`CcStatus`] and [`RoleControl`]: CC line state and presented terminations |
 
@@ -24,7 +25,9 @@ mod typec;
 
 pub use cc::{Accessory, CcPinState, CcStatus, CcTermination, PowerRole, RoleControl, RpValue};
 pub use fidl_next_fuchsia_hardware_usb_connector::Orientation;
-pub use port::{DebounceDirection, PortType, RecoveryConfig, TryRole, TypecPort, TypecState};
+pub use port::{
+    DebounceDirection, PortType, RecoveryConfig, TryRole, TypecConfig, TypecPort, TypecState,
+};
 pub use typec::{DisableReason, PortController, Typec, TypecExt};
 
 /// Test-only helpers for synchronizing with a [`TypecPort`] actor.

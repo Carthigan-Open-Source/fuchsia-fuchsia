@@ -302,7 +302,44 @@ def _lean_roles_test_impl(ctx):
         asserts.equals(env, None, err, "unexpected module path error: {}".format(err))
         asserts.equals(env, exp_mod, res.module_name)
         asserts.equals(env, exp_stage, res.stage_rel)
+        asserts.equals(env, stem, res.olean_rel)
         asserts.equals(env, exp_root, res.olean_root_rel)
+
+    dotted_res, dotted_err = resolve_lean_module_paths(
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia_buildinfo_schema",
+        "sdk/fidl/fuchsia.buildinfo",
+        "fuchsia_buildinfo_out/Schema",
+        "",
+        target_name = "fuchsia_buildinfo_schema",
+    )
+    asserts.equals(env, None, dotted_err)
+    asserts.equals(
+        env,
+        "sdk.fidl.fuchsia.buildinfo.fuchsia_buildinfo_out.Schema",
+        dotted_res.module_name,
+    )
+    asserts.equals(
+        env,
+        "sdk/fidl/fuchsia/buildinfo/fuchsia_buildinfo_out/Schema.lean",
+        dotted_res.stage_rel,
+    )
+    asserts.equals(
+        env,
+        "fuchsia_buildinfo_schema_olean_root/sdk/fidl/fuchsia/buildinfo/fuchsia_buildinfo_out/Schema",
+        dotted_res.olean_rel,
+    )
+    asserts.equals(
+        env,
+        "sdk/fidl/fuchsia.buildinfo/fuchsia_buildinfo_schema_olean_root",
+        dotted_res.olean_root_rel,
+    )
+    _, dotted_no_name_err = resolve_lean_module_paths(
+        "//sdk/fidl/fuchsia.buildinfo:t",
+        "sdk/fidl/fuchsia.buildinfo",
+        "Schema",
+        "",
+    )
+    asserts.true(env, dotted_no_name_err != None, "expected dotted path without target_name to fail")
 
     for bad_prefix in ("/src", "src/", "src//sub", "../src", "src/../other", "other"):
         _, err = resolve_lean_module_paths(

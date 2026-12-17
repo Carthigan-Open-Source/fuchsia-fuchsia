@@ -200,7 +200,7 @@ def check_if_need_to_copy_file(args: tuple[Path, Path]) -> bool:
 
 def write_file_if_changed(dst_path: FilePath, content: str) -> bool:
     if os.path.exists(dst_path):
-        with open(dst_path, "rt") as f:
+        with open(dst_path) as f:
             current_content = f.read()
         if current_content == content:
             return False
@@ -212,6 +212,6 @@ def write_file_if_changed(dst_path: FilePath, content: str) -> bool:
     dst_dirname = os.path.dirname(dst_path)
     if dst_dirname:
         os.makedirs(dst_dirname, exist_ok=True)
-    with open(dst_path, "wt") as f:
+    with open(dst_path, "w") as f:
         f.write(content)
     return True

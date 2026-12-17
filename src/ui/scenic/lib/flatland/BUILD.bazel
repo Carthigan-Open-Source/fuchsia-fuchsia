@@ -17,3 +17,23 @@ fx_cc_library(
     deps = ["//src/lib/vulkan"],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "flatland_types",
+    srcs = ["flatland_types.cc"],
+    hdrs = ["flatland_types.h"],
+    visibility = [
+        "//src/ui/scenic/lib/flatland/renderer:__pkg__",
+        "//src/ui/scenic/lib/flatland/renderer/tests:__pkg__",
+    ],
+    deps = [
+        "//:glm",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/scenic/lib/allocation",
+        "//src/ui/scenic/lib/display:types",
+        "//src/ui/scenic/lib/scheduling:id",
+        "//src/ui/scenic/lib/types",
+    ],
+    alwayslink = True,
+)

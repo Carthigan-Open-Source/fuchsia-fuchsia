@@ -72,6 +72,7 @@ const PRE_RECOVERY_BINDER_PATH: &str = "/svc/fuchsia.component.Binder.pre_recove
 // hung `#pre_recovery` does not permanently wedge recovery UI.
 const PRE_RECOVERY_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(10);
 const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: u8 = 7;
+const WIPE_ERROR_REBOOT_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 
 #[derive(Clone, Copy)]
 enum PowerKeyRebootState {
@@ -367,6 +368,30 @@ impl RecoveryViewAssistant {
         self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
     }
 
+    fn schedule_shutdown(
+        &mut self,
+        action: ShutdownAction,
+        delay: Option<zx::MonotonicDuration>,
+        screen: Screen,
+    ) {
+        self.disable_power_key_reboot();
+        self.set_screen(screen);
+        let view_sender = self.view_sender.clone();
+        self.spawn_task(async move {
+            if let Some(delay) = delay {
+                fasync::Timer::new(delay).await;
+            }
+            if let Err(e) = power::shutdown(action).await {
+                view_sender.queue_message(RecoveryMessages::Log(format!(
+                    "Failed to send shutdown message: {e:#}"
+                )));
+                Some(RecoveryMessages::TaskDone)
+            } else {
+                None
+            }
+        });
+    }
+
     fn on_menu_select(&mut self) {
         let Screen::Menu(menu) = &self.screen else {
             return;
@@ -421,8 +446,9 @@ impl RecoveryViewAssistant {
                 self.restore_main_menu();
             }
             menu::MenuItem::WipeDataConfirm => {
+                let reboot_on_error = self.main_menu.items() == menu::PROMPT_WIPE_DATA_MENU;
                 self.set_screen(Screen::Logs);
-                self.view_sender.queue_message(RecoveryMessages::WipeData);
+                self.view_sender.queue_message(RecoveryMessages::WipeData { reboot_on_error });
             }
         }
     }
@@ -514,21 +540,9 @@ impl RecoveryViewAssistant {
                 });
             }
             RecoveryMessages::Shutdown { action } => {
-                self.disable_power_key_reboot();
-                self.set_screen(Screen::Logs);
-                let view_sender = self.view_sender.clone();
-                self.spawn_task(async move {
-                    if let Err(e) = power::shutdown(action).await {
-                        view_sender.queue_message(RecoveryMessages::Log(format!(
-                            "Failed to send shutdown message: {e:#}"
-                        )));
-                        Some(RecoveryMessages::TaskDone)
-                    } else {
-                        None
-                    }
-                });
+                self.schedule_shutdown(action, None, Screen::Logs);
             }
-            RecoveryMessages::WipeData => {
+            RecoveryMessages::WipeData { reboot_on_error } => {
                 self.log("Wiping data...");
                 let view_sender = self.view_sender.clone();
                 self.spawn_task(async move {
@@ -536,11 +550,22 @@ impl RecoveryViewAssistant {
                         view_sender.queue_message(RecoveryMessages::Log(format!(
                             "Failed to factory data reset: {e:#}"
                         )));
-                        Some(RecoveryMessages::TaskDone)
+                        Some(if reboot_on_error {
+                            RecoveryMessages::WipeFailedReboot
+                        } else {
+                            RecoveryMessages::TaskDone
+                        })
                     } else {
                         None
                     }
                 });
+            }
+            RecoveryMessages::WipeFailedReboot => {
+                self.schedule_shutdown(
+                    ShutdownAction::Reboot,
+                    Some(WIPE_ERROR_REBOOT_DELAY),
+                    Screen::Message("Error!"),
+                );
             }
         }
     }
@@ -1151,7 +1176,7 @@ impl RecoveryActionHandler for RecoveryViewAssistant {
         // We immediately start the wipe data flow in this case without user intervention.
         log::info!("Starting factory data reset...");
         self.set_screen(Screen::Message("Erasing"));
-        self.handle_recovery_message(RecoveryMessages::WipeData);
+        self.handle_recovery_message(RecoveryMessages::WipeData { reboot_on_error: true });
     }
 
     fn sideload(&mut self, auto_reboot: bool) {
@@ -1198,7 +1223,8 @@ enum RecoveryMessages {
     SideloadDone { update_succeeded: Option<bool> },
     Shutdown { action: ShutdownAction },
     Sideload { auto_reboot: bool },
-    WipeData,
+    WipeData { reboot_on_error: bool },
+    WipeFailedReboot,
 }
 
 fn log_error(view_sender: &ViewSender, error: Error) {

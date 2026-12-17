@@ -261,10 +261,10 @@ template("rustc_binary") {
   _generate_unit_tests = false
   if (defined(invoker.with_unit_tests)) {
     _with_unit_tests_value = invoker.with_unit_tests
-    if (_with_unit_tests_value == true) {
-      # Legacy boolean: define the test target in all toolchains.
-      _with_unit_tests = true
-      _generate_unit_tests = true
+    if (type(_with_unit_tests_value) == "boolean") {
+      # Legacy boolean: when true, define the test target in all toolchains.
+      _with_unit_tests = _with_unit_tests_value
+      _generate_unit_tests = _with_unit_tests_value
     } else if (_with_unit_tests_value == "both") {
       _with_unit_tests = true
       _generate_unit_tests = is_host || is_fuchsia
@@ -275,7 +275,7 @@ template("rustc_binary") {
       _with_unit_tests = true
       _generate_unit_tests = is_fuchsia
     } else {
-      assert(_with_unit_tests_value == false,
+      assert(false,
              "with_unit_tests must be a boolean or one of \"host\", " +
                  "\"fuchsia\", \"both\", got: ${_with_unit_tests_value}")
     }

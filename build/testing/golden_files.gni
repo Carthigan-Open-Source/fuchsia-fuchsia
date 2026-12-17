@@ -108,11 +108,9 @@ template("golden_files") {
 
   verify_deps = []
 
-  # `x == "$x"` is a cheesy way in GN to check whether a given variable is of
-  # string type. In this case, it indicates that `comparisons` is the path to
-  # a JSON file of golden file comparisons instead of being a literal GN list
-  # of them.
-  if (invoker.comparisons == "${invoker.comparisons}") {
+  # A string `comparisons` value is the path to a JSON file of golden file
+  # comparisons rather than a literal GN list of them.
+  if (type(invoker.comparisons) == "string") {
     assert(
         !defined(invoker.formatter),
         "$assert_context: `formatter` may not be passed when `comparisons` points to a file")

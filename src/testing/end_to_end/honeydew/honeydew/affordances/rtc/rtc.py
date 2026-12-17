@@ -9,7 +9,7 @@ import fidl_fuchsia_hardware_rtc as frtc
 from fuchsia_controller_py import FcTransportStatus, ZxStatus
 from honeydew import affordances_capable
 from honeydew.affordances import affordance
-from honeydew.affordances.rtc.errors import HoneydewRtcError
+from honeydew.affordances.rtc.errors import RtcError
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fuchsia_controller_lib,
 )
@@ -59,7 +59,7 @@ class Rtc(affordance.Affordance):
                 self._controller.connect_device_proxy(ep)
             )
         except RuntimeError:
-            raise HoneydewRtcError(
+            raise RtcError(
                 f"Failed to connect to moniker {Rtc.MONIKER}"
             ) from None
 
@@ -70,13 +70,13 @@ class Rtc(affordance.Affordance):
             A datetime.datetime instance corresponding to the read time.
 
         Raises:
-            HoneydewRtcError: Upon FIDL transaction failure.
+            RtcError: Upon FIDL transaction failure.
         """
         try:
             response = (await self._proxy.get()).unwrap()
         except (AssertionError, FcTransportStatus, ZxStatus) as e:
             msg = f"Device.Get() error {e}"
-            raise HoneydewRtcError(msg) from e
+            raise RtcError(msg) from e
 
         time = response.rtc
         return datetime.datetime(
@@ -95,7 +95,7 @@ class Rtc(affordance.Affordance):
             time: The time to set in the RTC. Sub-seconds will be ignored.
 
         Raises:
-            HoneydewRtcError: Upon FIDL transaction failure.
+            RtcError: Upon FIDL transaction failure.
         """
         ftime = frtc.Time(
             time.second, time.minute, time.hour, time.day, time.month, time.year
@@ -104,4 +104,4 @@ class Rtc(affordance.Affordance):
             (await self._proxy.set2(rtc=ftime)).unwrap()
         except (AssertionError, ZxStatus, FcTransportStatus) as e:
             msg = f"Device.Set2() error {e}"
-            raise HoneydewRtcError(msg) from e
+            raise RtcError(msg) from e

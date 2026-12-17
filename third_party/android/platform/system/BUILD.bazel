@@ -35,6 +35,15 @@ license(
     license_text = "libbase/NOTICE",
 )
 
+license(
+    name = "aidl_license",
+    package_name = "android_aidl",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "tools/aidl/NOTICE",
+)
+
 # Keep BUILD.gn manual: sdk_source_set("sparse_format") uses
 # category = "firmware_sdk" (https://fxbug.dev/331991540), which bazel2gn does
 # not generate.
@@ -184,3 +193,104 @@ filegroup(
     package_metadata = [":libbase_license"],
     visibility = ["//src/lib/android/libbase:__pkg__"],
 )
+
+# AIDL Rust glue script and aidl_gen sources used by //src/lib/android/aidl.
+# third_party/android/platform/system/tools/aidl is an external repository with
+# no BUILD.bazel file, so they are exposed here.
+filegroup(
+    name = "aidl_rust_glue_py",
+    srcs = ["tools/aidl/build/aidl_rust_glue.py"],
+    package_metadata = [":aidl_license"],
+    visibility = ["//src/lib/android/aidl:__pkg__"],
+)
+
+# LINT.IfChange(aidl_gen_sources)
+fx_cc_library(
+    name = "android_aidl_headers",
+    hdrs = [
+        "tools/aidl/aidl.h",
+        "tools/aidl/aidl_checkapi.h",
+        "tools/aidl/aidl_dumpapi.h",
+        "tools/aidl/aidl_language.h",
+        "tools/aidl/aidl_to_common.h",
+        "tools/aidl/aidl_to_cpp.h",
+        "tools/aidl/aidl_to_cpp_common.h",
+        "tools/aidl/aidl_to_java.h",
+        "tools/aidl/aidl_to_ndk.h",
+        "tools/aidl/aidl_to_rust.h",
+        "tools/aidl/aidl_typenames.h",
+        "tools/aidl/ast_java.h",
+        "tools/aidl/check_valid.h",
+        "tools/aidl/code_writer.h",
+        "tools/aidl/comments.h",
+        "tools/aidl/diagnostics.h",
+        "tools/aidl/generate_aidl_mappings.h",
+        "tools/aidl/generate_cpp.h",
+        "tools/aidl/generate_cpp_analyzer.h",
+        "tools/aidl/generate_java.h",
+        "tools/aidl/generate_ndk.h",
+        "tools/aidl/generate_rust.h",
+        "tools/aidl/import_resolver.h",
+        "tools/aidl/include/aidl/transaction_ids.h",
+        "tools/aidl/io_delegate.h",
+        "tools/aidl/location.h",
+        "tools/aidl/logging.h",
+        "tools/aidl/options.h",
+        "tools/aidl/os.h",
+        "tools/aidl/parser.h",
+        "tools/aidl/permission.h",
+        "tools/aidl/preprocess.h",
+    ],
+    includes = [
+        "tools/aidl",
+        "tools/aidl/include",
+    ],
+    package_metadata = [":aidl_license"],
+    textual_hdrs = [
+        "tools/aidl/diagnostics.inc",
+        "tools/aidl/hiddenapi-greylist",
+    ],
+    visibility = ["//src/lib/android/aidl:__pkg__"],
+)
+
+filegroup(
+    name = "android_aidl_srcs",
+    srcs = [
+        "tools/aidl/aidl.cpp",
+        "tools/aidl/aidl_checkapi.cpp",
+        "tools/aidl/aidl_const_expressions.cpp",
+        "tools/aidl/aidl_dumpapi.cpp",
+        "tools/aidl/aidl_language.cpp",
+        "tools/aidl/aidl_to_common.cpp",
+        "tools/aidl/aidl_to_cpp.cpp",
+        "tools/aidl/aidl_to_cpp_common.cpp",
+        "tools/aidl/aidl_to_java.cpp",
+        "tools/aidl/aidl_to_ndk.cpp",
+        "tools/aidl/aidl_to_rust.cpp",
+        "tools/aidl/aidl_typenames.cpp",
+        "tools/aidl/ast_java.cpp",
+        "tools/aidl/check_valid.cpp",
+        "tools/aidl/code_writer.cpp",
+        "tools/aidl/comments.cpp",
+        "tools/aidl/diagnostics.cpp",
+        "tools/aidl/generate_aidl_mappings.cpp",
+        "tools/aidl/generate_cpp.cpp",
+        "tools/aidl/generate_cpp_analyzer.cpp",
+        "tools/aidl/generate_java.cpp",
+        "tools/aidl/generate_java_binder.cpp",
+        "tools/aidl/generate_ndk.cpp",
+        "tools/aidl/generate_rust.cpp",
+        "tools/aidl/import_resolver.cpp",
+        "tools/aidl/io_delegate.cpp",
+        "tools/aidl/location.cpp",
+        "tools/aidl/logging.cpp",
+        "tools/aidl/main.cpp",
+        "tools/aidl/options.cpp",
+        "tools/aidl/parser.cpp",
+        "tools/aidl/permission.cpp",
+        "tools/aidl/preprocess.cpp",
+    ],
+    package_metadata = [":aidl_license"],
+    visibility = ["//src/lib/android/aidl:__pkg__"],
+)
+# LINT.ThenChange(//src/lib/android/aidl/BUILD.gn:aidl_gen)

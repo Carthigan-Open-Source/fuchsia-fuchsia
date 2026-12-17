@@ -704,7 +704,7 @@ configs: {
             "src/connectivity/wlan/tests/core/ConnectToApTest.py",
             "src/testing/end_to_end/driver_stress_test/BUILD.gn",
             "src/testing/end_to_end/honeydew/honeydew/affordances/"
-            "connectivity/wlan/utils/errors.py",
+            "connectivity/wlan/errors.py",
             "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
             "openwrt_access_point.py",
             "src/tests/end_to_end/battery/battery_test.py",
@@ -720,7 +720,7 @@ configs: {
             "src/connectivity/wlan/tests/core/ConnectToApTest.py",
             "src/testing/end_to_end/driver_stress_test/BUILD.gn",
             "src/testing/end_to_end/honeydew/honeydew/affordances/"
-            "connectivity/wlan/utils/errors.py",
+            "connectivity/wlan/errors.py",
             "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
             "openwrt_access_point.py",
             "src/tests/end_to_end/battery/battery_test.py",
@@ -1158,6 +1158,67 @@ configs: {
                 "tests/end_to_end/usb/usb_test.py",
             ),
         )
+
+        fidl_style_skill = "tools/fidl/skills/fidl-style-review/SKILL.md"
+        fidl_files = [
+            "docs/development/languages/fidl/guides/style.md",
+            "examples/fidl/fuchsia.examples/echo.test.fidl",
+            "sdk/banjo/fuchsia.hardware.ethernet/ethernet.fidl",
+            "sdk/fidl/fuchsia.settings/BUILD.gn",
+            "sdk/fidl/fuchsia.settings/light.fidl",
+            "sdk/fidl/zbi/zbi.fidl",
+            "src/devices/tools/fidlgen_banjo/tests/fidl/alias.test.fidl",
+            "src/lib/fidl_codec/testdata/types.test.fidl",
+            "src/sys/component_manager/src/main.rs",
+            "src/sys/lib/routing/fidl/route_validator.fidl",
+            "src/tests/benchmarks/fidl/benchmark_suite/"
+            "bool_array.gen.test.fidl",
+            "src/tests/fidl/conformance_suite/bits_flexible.test.fidl",
+            "src/tests/fidl/dynsuite/client_suite/fidl/clientsuite.test.fidl",
+            "tools/fidl/fidlc/testdata/bits.test.fidl",
+            "tools/fidl/fidlc/tests/fidl/bad/fi-0001.noformat.test.fidl",
+            "tools/fidl/fidlgen_python/tests/fidl/test.python.reserved/"
+            "reserved.test.fidl",
+            "tools/fidl/fidlgen_rust_next/benchmark/benchmark.test.fidl",
+            "tools/fidl/fidlgen_rust_next/examples/calculator/calculator.fidl",
+            "tools/fidl/measure-tape/testdata/measuretape.test.fidl",
+            "zircon/tools/zither/testdata/bits/bits.test.fidl",
+            "zircon/vdso/vmo.fidl",
+        ]
+        fidl_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, fidl_files, root, project="fuchsia"
+            )
+        }
+        self.assertEqual(
+            fidl_resolved.get(fidl_style_skill),
+            [
+                "examples/fidl/fuchsia.examples/echo.test.fidl",
+                "sdk/fidl/fuchsia.settings/light.fidl",
+                "src/sys/lib/routing/fidl/route_validator.fidl",
+                "tools/fidl/fidlgen_rust_next/examples/calculator/"
+                "calculator.fidl",
+            ],
+        )
+        self.assertFalse(
+            os.path.islink(os.path.join(root, fidl_style_skill)),
+            msg=f"CRACS skill path must not be a symlink: {fidl_style_skill}",
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(root, fidl_style_skill)),
+            msg=f"missing resolved skill: {fidl_style_skill}",
+        )
+        vendor_fidl_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text,
+                ["sdk/fidl/fuchsia.vendor.example/example.fidl"],
+                root,
+                project="vendor/google",
+            )
+        }
+        self.assertNotIn(fidl_style_skill, vendor_fidl_resolved)
 
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(

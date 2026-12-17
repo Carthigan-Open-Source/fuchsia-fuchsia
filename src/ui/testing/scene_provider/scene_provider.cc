@@ -45,13 +45,7 @@ void SceneProvider::PresentClientView(PresentClientViewRequest& request,
   FX_CHECK(request.viewport_creation_token().has_value()) << "Missing viewport creation token";
 
   auto result = scene_manager_->PresentRootView({std::move(*request.viewport_creation_token())});
-  if (result.is_error()) {
-    FX_LOGS(ERROR) << "fuchsia.session.scene.Manager/PresentRootView error: "
-                   << result.error_value();
-    // Count the view even on error: `PresentClientView()` is one-way, so the
-    // caller learns of the failure only from this log.
-    // TODO(https://fxbug.dev/594834045): Decide whether to fail instead.
-  }
+  FX_CHECK(result.is_ok()) << "Failed to present root view: " << result.error_value();
 
   FX_LOGS(INFO) << "Requested to present client view";
 

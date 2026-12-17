@@ -78,12 +78,9 @@ When a test is cancelled (for example, via `SIGTERM` from the runner or
 
 ### 4. Custom exceptions
 
-- **Honeydew APIs**: Define core shared exceptions in
-  `//src/testing/end_to_end/honeydew/honeydew/errors.py` inheriting from
-  `HoneydewError`. Define transport- and affordance-specific exceptions in the
-  transport or affordance's own `errors.py` (or `utils/errors.py`) module
-  inheriting from `errors.HoneydewError` (or a more specific base such as
-  `errors.TransportError` or `errors.AffordanceError`).
+- **Honeydew APIs**: Follow the exception hierarchy, placement, and naming rules
+  in `src/testing/end_to_end/honeydew/markdowns/contributing.md` and
+  `lacewing-framework-guidelines` (enforced by `architecture_test.py`).
 - **Test cases**: Prefer `mobly.asserts` helpers or explicit Mobly signals (such
   as `mobly.signals.TestFailure` and `mobly.signals.TestError`), following any
   suite-specific rules on abort and skip signals.

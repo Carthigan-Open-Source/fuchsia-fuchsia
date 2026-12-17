@@ -7,7 +7,9 @@ use std::fs::File;
 use crate::subsystems::prelude::*;
 use anyhow::Context;
 use assembly_config_capabilities::{Config, ConfigValueType};
-use assembly_config_schema::platform_settings::recovery_config::{RecoveryConfig, SystemRecovery};
+use assembly_config_schema::platform_settings::recovery_config::{
+    AndroidRecoveryConfig, LocalizedTextImages, RecoveryConfig, SystemRecovery,
+};
 use assembly_constants::{BoardFeature, FileEntry, PackageDestination, PackageSetDestination};
 
 pub(crate) struct RecoverySubsystem;
@@ -60,7 +62,7 @@ impl DefineSubsystemConfiguration<RecoveryConfig> for RecoverySubsystem {
                     context
                         .ensure_feature_set_level(&[FeatureSetLevel::Utility], "System Recovery")?;
                     builder.platform_bundle("recovery_fdr")?;
-                    configure_platform_system_recovery(context, config, builder)?;
+                    configure_platform_system_recovery(context, config, None, builder)?;
                 }
                 SystemRecovery::Android(android_recovery_config) => {
                     context.ensure_feature_set_level(
@@ -72,7 +74,12 @@ impl DefineSubsystemConfiguration<RecoveryConfig> for RecoverySubsystem {
                         builder.platform_bundle("usb_adb_function")?;
                         builder.platform_bundle("fastbootd_usb_support")?;
                     }
-                    configure_platform_system_recovery(context, config, builder)?;
+                    configure_platform_system_recovery(
+                        context,
+                        config,
+                        Some(android_recovery_config),
+                        builder,
+                    )?;
                     builder.set_config_capability(
                         "fuchsia.adb.IsRecovery",
                         Config::new(ConfigValueType::Bool, true.into()),
@@ -130,6 +137,7 @@ impl DefineSubsystemConfiguration<RecoveryConfig> for RecoverySubsystem {
 fn configure_platform_system_recovery(
     context: &ConfigurationContext<'_>,
     config: &RecoveryConfig,
+    android_recovery_config: Option<&AndroidRecoveryConfig>,
     builder: &mut dyn ConfigurationBuilder,
 ) -> anyhow::Result<()> {
     // Create the recovery domain configuration package
@@ -161,6 +169,34 @@ fn configure_platform_system_recovery(
             .context("Adding check_fdr_restriction.json to system-recovery_config")?;
     }
 
+    if let Some(android_config) = android_recovery_config {
+        let LocalizedTextImages {
+            erasing,
+            error,
+            wipe_data_menu_header,
+            try_again,
+            factory_data_reset,
+            wipe_data_confirmation,
+            cancel_wipe_data,
+        } = &android_config.localized_text_images;
+        for (name, source) in [
+            ("erasing", erasing),
+            ("error", error),
+            ("wipe_data_menu_header", wipe_data_menu_header),
+            ("try_again", try_again),
+            ("factory_data_reset", factory_data_reset),
+            ("wipe_data_confirmation", wipe_data_confirmation),
+            ("cancel_wipe_data", cancel_wipe_data),
+        ] {
+            if let Some(source) = source {
+                let destination = format!("images/{name}_text.png");
+                directory
+                    .entry(FileEntry { source: source.clone(), destination: destination.clone() })
+                    .with_context(|| format!("Adding {destination} to system-recovery-config"))?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -169,7 +205,6 @@ mod tests {
     use super::*;
     use crate::subsystems::ConfigurationBuilderImpl;
     use assembly_config_schema::board_config::BoardConfig;
-    use assembly_config_schema::platform_settings::recovery_config::AndroidRecoveryConfig;
     use camino::Utf8Path;
     use tempfile::tempdir;
 

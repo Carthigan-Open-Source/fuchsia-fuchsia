@@ -94,7 +94,7 @@ def _write_file_contents(path: Path, contents: str) -> None:
 
 
 def _read_file_contents(path: Path) -> str:
-    with open(path, "r") as f:
+    with open(path) as f:
         return f.read()
 
 

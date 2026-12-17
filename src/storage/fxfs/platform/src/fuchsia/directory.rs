@@ -2141,8 +2141,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2274,8 +2275,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2411,8 +2413,9 @@ mod tests {
         let _ = parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2461,8 +2464,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2582,8 +2586,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2681,8 +2686,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2815,8 +2821,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2827,8 +2834,9 @@ mod tests {
         parent_2
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2950,8 +2958,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2962,8 +2971,9 @@ mod tests {
         parent_2
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3103,8 +3113,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3115,8 +3126,9 @@ mod tests {
         parent_2
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID_2,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID_2),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3189,8 +3201,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3263,8 +3276,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3369,7 +3383,7 @@ mod tests {
             .map_err(zx::Status::err_from_raw)
             .expect("get_attributes failed");
         assert_eq!(
-            mutable_attributes.encryption_policy.map(|p| p.key_identifier),
+            mutable_attributes.encryption_policy.and_then(|p| p.key_identifier),
             Some(WRAPPING_KEY_ID)
         );
         assert_eq!(
@@ -3409,8 +3423,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3496,8 +3511,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3593,8 +3609,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3695,8 +3712,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3805,8 +3823,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3888,8 +3907,9 @@ mod tests {
         .await;
         dir.update_attributes(&fio::MutableNodeAttributes {
             encryption_policy: Some(fio::FscryptPolicy {
-                key_identifier: key_id,
-                flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                key_identifier: Some(key_id),
+                flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                ..Default::default()
             }),
             ..Default::default()
         })
@@ -4202,8 +4222,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -4310,8 +4331,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -4362,8 +4384,9 @@ mod tests {
             .add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into())
             .expect("Failed to add wrapping key");
         let expected_policy = fio::FscryptPolicy {
-            key_identifier: WRAPPING_KEY_ID,
-            flags: fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+            key_identifier: Some(WRAPPING_KEY_ID),
+            flags: Some(fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64),
+            ..Default::default()
         };
         parent
             .update_attributes(&fio::MutableNodeAttributes {
@@ -4427,6 +4450,76 @@ mod tests {
         close_dir_checked(locked_child).await;
         close_dir_checked(locked_parent).await;
         new_fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_update_encryption_policy_missing_key_and_default_flags() {
+        let fixture = TestFixture::new().await;
+        let crypt: Arc<CryptBase> = fixture.crypt().unwrap();
+        crypt
+            .add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into())
+            .expect("Failed to add wrapping key");
+        let root = fixture.root();
+        let dir = open_dir_checked(
+            &root,
+            "foo",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            Default::default(),
+        )
+        .await;
+
+        assert_eq!(
+            dir.update_attributes(&fio::MutableNodeAttributes {
+                encryption_policy: Some(fio::FscryptPolicy {
+                    flags: Some(fio::FscryptPolicyFlags::PAD_16),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call failed")
+            .expect_err("update_attributes without key_identifier should fail"),
+            zx::Status::INVALID_ARGS.into_raw(),
+        );
+        let (mutable_attrs, _) = dir
+            .get_attributes(fio::NodeAttributesQuery::ENCRYPTION_POLICY)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(mutable_attrs.encryption_policy, None);
+
+        dir.update_attributes(&fio::MutableNodeAttributes {
+            encryption_policy: Some(fio::FscryptPolicy {
+                key_identifier: Some(WRAPPING_KEY_ID),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("FIDL call failed")
+        .map_err(zx::ok)
+        .expect("update_attributes with omitted flags failed");
+        let (mutable_attrs, _) = dir
+            .get_attributes(fio::NodeAttributesQuery::ENCRYPTION_POLICY)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(
+            mutable_attrs.encryption_policy,
+            Some(fio::FscryptPolicy {
+                key_identifier: Some(WRAPPING_KEY_ID),
+                flags: Some(fio::FscryptPolicyFlags::empty()),
+                ..Default::default()
+            })
+        );
+
+        close_dir_checked(dir).await;
+        fixture.close().await;
     }
 
     #[fuchsia::test]
@@ -6741,8 +6834,9 @@ mod tests {
         fscrypt_dir
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -6920,8 +7014,9 @@ mod tests {
             }
             dir.update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -7126,8 +7221,9 @@ mod tests {
         };
         let encryption_attrs = fio::MutableNodeAttributes {
             encryption_policy: Some(fio::FscryptPolicy {
-                key_identifier: WRAPPING_KEY_ID,
-                flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                key_identifier: Some(WRAPPING_KEY_ID),
+                flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -7464,8 +7560,9 @@ mod tests {
         assert_eq!(
             dir.update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: [1; 16],
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some([1; 16]),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })

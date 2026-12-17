@@ -58,7 +58,7 @@ def main() -> None:
         if args.size_budgets:
             for size_budget in args.size_budgets.split(","):
                 inputs_read.append(size_budget)
-                with open(size_budget, "r") as f:
+                with open(size_budget) as f:
                     budgets = json.load(f)
                     size_budget_table["package_set_budgets"].extend(
                         budgets.get("package_set_budgets", [])
@@ -74,7 +74,7 @@ def main() -> None:
         if args.verbose_outputs:
             for verbose_output in args.verbose_outputs.split(","):
                 inputs_read.append(verbose_output)
-                with open(verbose_output, "r") as f:
+                with open(verbose_output) as f:
                     verbose_output_table.update(json.load(f))
         out_dir = os.path.dirname(args.merged_verbose_outputs)
         if out_dir:
@@ -87,16 +87,16 @@ def main() -> None:
         if args.size_reports:
             for size_report in args.size_reports.split(","):
                 inputs_read.append(size_report)
-                with open(size_report, "r") as f:
+                with open(size_report) as f:
                     size_report_table.update(json.load(f))
 
         if args.input_manifest:
             inputs_read.append(args.input_manifest)
-            with open(args.input_manifest, "r") as f:
+            with open(args.input_manifest) as f:
                 manifest_reports = json.load(f)
             for size_report in manifest_reports:
                 inputs_read.append(size_report)
-                with open(size_report, "r") as f:
+                with open(size_report) as f:
                     size_report_table.update(json.load(f))
 
         out_dir = os.path.dirname(args.merged_size_reports)

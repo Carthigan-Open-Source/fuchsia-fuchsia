@@ -2,11 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use starnix_logging::CATEGORY_STARNIX;
-use starnix_types::ownership::Releasable;
 use starnix_uapi::signals::{SIGKILL, SIGTRAP};
 use starnix_uapi::{CLONE_PTRACE, CLONE_UNTRACED, CLONE_VFORK, SIGCHLD, clone_args};
 
@@ -210,24 +208,7 @@ impl<'a> CurrentTaskPtrace<'a> {
             thread_group.write().zombie_ptracees.get_waitable_entry(pids, selector, options);
         if let Some((wait_result, notification)) = waitable_entry {
             if let Some(notification) = notification {
-                if let Some(tg) = notification.recipient.upgrade() {
-                    if !Arc::ptr_eq(&tg, thread_group) {
-                        tg.do_zombie_notifications(notification.zombie, pids);
-                    } else {
-                        let z = notification.zombie;
-                        {
-                            let mut state = tg.write();
-                            state.children.remove(&z.task.pid);
-                            state
-                                .deferred_zombie_ptracers
-                                .retain(|dzp| dzp.tracee_pid != z.task.pid);
-                        }
-
-                        z.release(pids);
-                    }
-                } else {
-                    notification.discard(pids);
-                }
+                notification.deliver(pids);
             }
             return Some(wait_result);
         }

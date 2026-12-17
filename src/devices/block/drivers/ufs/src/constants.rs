@@ -429,6 +429,9 @@ pub const GEOMETRY_SIZE_UNIT: u32 = 512;
 pub const SEGMENT_SIZE_UNIT: u64 = 512;
 /// `dExtendedUFSFeaturesSupport` bit for WriteBooster (UFS 3.1/4.0 section 14.1.4.2).
 pub const EXTENDED_FEATURE_WRITE_BOOSTER: u32 = 1 << 8;
+/// `dExtendedUFSFeaturesSupport` bit for the `BARRIER` command (UFS 4.0 section 14.1.4.2,
+/// Table 14.4; UFS 4.1 section 14.1.5.2, Table 14.4; command in sections 11.3.29 and 13.4.19).
+pub const EXTENDED_FEATURE_BARRIER: u32 = 1 << 14;
 /// `bWBBufferLifeTimeEst` value meaning the buffer has exceeded its lifetime and must not be
 /// used (UFS 3.1/4.0 section 14.3).
 pub const WRITE_BOOSTER_LIFETIME_EXCEEDED: u32 = 0x0B;

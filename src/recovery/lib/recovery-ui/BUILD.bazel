@@ -38,7 +38,6 @@ rustc_library(
     ],
     visibility = [
         "//src/recovery/lib:__pkg__",
-        "//src/recovery/progress-ui:__pkg__",
         "//src/recovery/system:__subpackages__",
     ],
     deps = [

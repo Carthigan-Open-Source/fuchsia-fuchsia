@@ -1284,7 +1284,7 @@ impl Mount {
     }
 
     /// Whether this [`Mount`] has been unmounted from the mount table.
-    pub(super) fn is_detached(&self, _mounts_guard: &MountsWriteToken) -> bool {
+    pub fn is_detached(&self, _mounts_guard: &MountsWriteToken) -> bool {
         // Distinguishes an unmounted submount (`MountpointState::Detached`) from a `Namespace`'s
         // `root_mount` (`MountpointState::Root`). Because
         // `MountRelations::detach_submounts_recursive` transitions all submounts beneath a lazily

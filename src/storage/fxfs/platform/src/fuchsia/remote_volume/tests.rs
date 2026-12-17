@@ -4,10 +4,11 @@
 
 use super::node_cache::CacheSlot;
 use super::*;
-use crate::fuchsia::driver_pager::TestVmoDriverPager;
+use crate::fuchsia::driver_pager::{DriverPagerImpl, TestVmoDriverPager};
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::pager::{PageInRange, PagerBacked as _};
 use crate::fuchsia::volume::READ_AHEAD_SIZE;
+use block_server_testing::DeviceMapper;
 use fidl::endpoints::create_proxy;
 use fxfs::filesystem::{FlushReason, ForceMajor, FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck;
@@ -33,6 +34,7 @@ use fxfs_insecure_crypto::new_insecure_crypt;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::ops::Bound;
+use std::time::Duration;
 use storage_device::DeviceHolder;
 use storage_device::fake_device::{FakeDevice, Op};
 use storage_units::BlockSize;
@@ -46,6 +48,16 @@ const TEST_ID_BATCH_SIZE: u32 = 32;
 
 fn new_test_fs_builder() -> FxFilesystemBuilder {
     FxFilesystemBuilder::new().driver_pager(Some(TestVmoDriverPager::new()))
+}
+
+async fn format_test_fs_with_driver_pager(blocks: u64) -> (OpenFxFilesystem, DeviceMapper) {
+    let device = DeviceHolder::new(FakeDevice::new(blocks, 512));
+    let mapper = DeviceMapper::new((*device).clone()).expect("DeviceMapper::new");
+    let driver_pager =
+        Arc::new(DriverPagerImpl::new(mapper.proxy()).await.expect("DriverPagerImpl::new"));
+    let fs =
+        FxFilesystemBuilder::new().driver_pager(Some(driver_pager)).format(device).await.unwrap();
+    (fs, mapper)
 }
 
 #[fuchsia::test]
@@ -178,8 +190,9 @@ async fn test_terminate_storage_cancellation_and_concurrency() {
         // pinned in `node_cache` until `terminate_storage` flushes them.
         {
             let vmo = remote_vol.get_or_load_vmo_locked(file_id).await.unwrap();
-            vmo.handle.truncate(4096).await.unwrap();
-            vmo.handle.flush(FlushType::Sync).await.unwrap();
+            let handle = vmo.paged_handle().unwrap();
+            handle.truncate(4096).await.unwrap();
+            handle.flush(FlushType::Sync).await.unwrap();
             let child = vmo.get_child_vmo(fio::VmoFlags::READ | fio::VmoFlags::WRITE).unwrap();
             fasync::unblock(move || {
                 child.write(b"survives cancellation", 0).unwrap();
@@ -364,8 +377,9 @@ async fn test_dirty_pinning_flush_and_remount() {
         let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
         {
             let vmo = remote_vol.get_or_load_vmo_locked(file_id).await.unwrap();
-            vmo.handle.truncate(4096).await.unwrap();
-            vmo.handle.flush(FlushType::Sync).await.unwrap();
+            let handle = vmo.paged_handle().unwrap();
+            handle.truncate(4096).await.unwrap();
+            handle.flush(FlushType::Sync).await.unwrap();
             let child = vmo.get_child_vmo(fio::VmoFlags::READ | fio::VmoFlags::WRITE).unwrap();
             fasync::unblock(move || {
                 child.write(b"dirty-pinned", 0).unwrap();
@@ -449,8 +463,9 @@ async fn test_failed_last_chance_flush_force_clean() {
     let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
     {
         let vmo = remote_vol.get_or_load_vmo_locked(file_id).await.unwrap();
-        vmo.handle.truncate(4096).await.unwrap();
-        vmo.handle.flush(FlushType::Sync).await.unwrap();
+        let handle = vmo.paged_handle().unwrap();
+        handle.truncate(4096).await.unwrap();
+        handle.flush(FlushType::Sync).await.unwrap();
         let child = vmo.get_child_vmo(fio::VmoFlags::READ | fio::VmoFlags::WRITE).unwrap();
         fasync::unblock(move || {
             child.write(b"lost-on-error", 0).unwrap();
@@ -588,7 +603,7 @@ async fn test_node_cache_evicts_key_unless_superseded() {
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
     let vmo0 = RemoteVmo::new(handle0);
     p0.commit(&vmo0);
-    let _ = vmo0.handle.uncached_handle().get_key(None).await.unwrap();
+    let _ = vmo0.paged_handle().unwrap().uncached_handle().get_key(None).await.unwrap();
     assert!(store.key_manager().get(file_id).await.unwrap().is_some());
     drop(vmo0);
     assert!(!remote_vol.node_cache.inner.lock().map.contains_key(&file_id));
@@ -620,7 +635,7 @@ async fn test_node_cache_evicts_key_unless_superseded() {
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
     let live_vmo = RemoteVmo::new(live_handle);
     p1.commit(&live_vmo);
-    let _ = live_vmo.handle.uncached_handle().get_key(None).await.unwrap();
+    let _ = live_vmo.paged_handle().unwrap().uncached_handle().get_key(None).await.unwrap();
     assert!(store.key_manager().get(file_id).await.unwrap().is_some());
 
     drop(stale_vmo);
@@ -645,7 +660,7 @@ async fn test_node_cache_evicts_key_unless_superseded() {
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
     let after_lock_vmo = RemoteVmo::new(after_lock_handle);
     p2.commit(&after_lock_vmo);
-    let _ = after_lock_vmo.handle.uncached_handle().get_key(None).await.unwrap();
+    let _ = after_lock_vmo.paged_handle().unwrap().uncached_handle().get_key(None).await.unwrap();
     let after_lock_arc = (*after_lock_vmo).clone();
     drop(after_lock_vmo);
 
@@ -1058,6 +1073,7 @@ async fn attach_remote_volume_with_unmount(
 
 struct TestEnv {
     fs: OpenFxFilesystem,
+    mapper: Option<DeviceMapper>,
     store: Arc<ObjectStore>,
     root_dir: Directory<ObjectStore>,
     remote_vol: Arc<FxRemoteVolume>,
@@ -1069,6 +1085,23 @@ struct TestEnv {
 impl TestEnv {
     async fn new() -> Self {
         Self::with_mode(TestVolumeMode::Unencrypted).await
+    }
+
+    async fn new_with_driver_pager() -> Self {
+        let (fs, mapper) = format_test_fs_with_driver_pager(32768).await;
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store =
+            root_vol.new_volume("remote_test_vol", NewChildStoreOptions::default()).await.unwrap();
+        let mut env = Self::from_store_with_config(
+            fs,
+            store,
+            None,
+            Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+            true,
+        )
+        .await;
+        env.mapper = Some(mapper);
+        env
     }
 
     async fn new_encrypted() -> Self {
@@ -1140,7 +1173,7 @@ impl TestEnv {
         )
         .await;
         let proxy = client.proxy.clone();
-        Self { fs, store, root_dir, remote_vol, proxy, client, crypt }
+        Self { fs, mapper: None, store, root_dir, remote_vol, proxy, client, crypt }
     }
 
     async fn root_txn(&self) -> fxfs::object_store::transaction::Transaction<'_> {
@@ -1315,6 +1348,9 @@ impl TestEnv {
         let _ = self.client.proxy.close().await;
         self.remote_vol.wait().await;
         let _ = self.fs.close().await;
+        if let Some(mapper) = self.mapper {
+            mapper.close().await;
+        }
     }
 
     async fn close_and_fsck(self) {
@@ -1331,15 +1367,21 @@ impl TestEnv {
         .await
         .expect("fsck_volume failed");
         self.fs.close().await.unwrap();
+        if let Some(mapper) = self.mapper {
+            mapper.close().await;
+        }
     }
 
     async fn close_and_take_device(self) -> (DeviceHolder, u64, Option<Arc<dyn Crypt>>) {
         let store_id = self.store.store_object_id();
         self.proxy.close().await.unwrap().unwrap();
         self.remote_vol.wait().await;
-        let Self { fs, store, root_dir, remote_vol, proxy, client, crypt } = self;
+        let Self { fs, mapper, store, root_dir, remote_vol, proxy, client, crypt } = self;
         drop((client, proxy, remote_vol, root_dir, store));
         fs.close().await.unwrap();
+        if let Some(mapper) = mapper {
+            mapper.close().await;
+        }
         (fs.take_device().await, store_id, crypt.map(|c| c as Arc<dyn Crypt>))
     }
 }
@@ -1991,7 +2033,7 @@ async fn test_stateless_truncate_allocate_sync_and_dirty_vmo_retention() {
 
 #[fuchsia::test(threads = 4)]
 async fn test_fsverity_verified_file_is_read_only_across_stateless_rpcs() {
-    let env = TestEnv::new().await;
+    let env = TestEnv::new_with_driver_pager().await;
     let file_id = env.create_file("verity_file").await;
 
     let expected_data = vec![0x5a_u8; 4096];
@@ -2778,6 +2820,181 @@ async fn test_allocate_object_ids_fidl() {
     assert_eq!(extra.len(), 1);
     drop(extra);
     low32_env.close_and_fsck().await;
+}
+#[fuchsia::test(threads = 4)]
+async fn test_remote_volume_open_verity_file() {
+    let (fs, mapper) = format_test_fs_with_driver_pager(16384).await;
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.new_volume("test_remote_verity_vol", Default::default()).await.unwrap();
+
+    let mut transaction =
+        store.new_transaction(LockKeys::default(), Options::default()).await.unwrap();
+    let handle =
+        ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+            .await
+            .unwrap();
+    let object_id = handle.object_id();
+    transaction.commit().await.unwrap();
+
+    let payload = b"remote volume verified file payload";
+    {
+        let mut buf = handle.allocate_buffer(payload.len()).await;
+        buf.as_mut_ptr_slice().copy_from_slice(payload);
+        handle.write_or_append(Some(0), buf.as_ref()).await.unwrap();
+    }
+    handle
+        .enable_verity(fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![9, 8, 7, 6]),
+            ..Default::default()
+        })
+        .await
+        .expect("enable_verity");
+    drop(handle);
+
+    let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
+    let (proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+    remote_vol.serve(server_end.into_stream());
+
+    // Mutating RPCs on an uncached verified file must fail without caching/registering a VMO.
+    assert_eq!(
+        proxy.truncate(object_id, 0).await.unwrap().map_err(zx::Status::err_from_raw),
+        Err(zx::Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        proxy
+            .allocate(object_id, 0, 4096, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        proxy
+            .enable_verity(
+                object_id,
+                &fio::VerificationOptions {
+                    hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                    salt: Some(vec![9, 8, 7, 6]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::ALREADY_EXISTS)
+    );
+    assert_eq!(
+        proxy
+            .get_backing_memory(object_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        proxy
+            .get_backing_memory(object_id, fio::VmoFlags::EXECUTE)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        proxy
+            .get_backing_memory(
+                object_id,
+                fio::VmoFlags::PRIVATE_CLONE | fio::VmoFlags::SHARED_BUFFER,
+            )
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::INVALID_ARGS)
+    );
+    assert!(!remote_vol.node_cache.inner.lock().map.contains_key(&object_id));
+
+    let child_vmo = proxy
+        .get_backing_memory(object_id, fio::VmoFlags::READ)
+        .await
+        .unwrap()
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_backing_memory failed");
+
+    {
+        let inner = remote_vol.node_cache.inner.lock();
+        let Some(CacheSlot::Entry { weak, .. }) = inner.map.get(&object_id) else {
+            panic!("expected verity VMO to be cached");
+        };
+        let vmo = weak.upgrade().expect("cached verity VMO dropped");
+        assert!(vmo.is_verity());
+    }
+
+    // Requesting WRITE on a verity file must fail with ACCESS_DENIED.
+    assert_eq!(
+        proxy
+            .get_backing_memory(object_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::ACCESS_DENIED)
+    );
+
+    let (child_vmo, vmo_bytes) = fasync::unblock(move || {
+        let mut out = vec![0u8; payload.len()];
+        child_vmo.read(&mut out, 0).expect("child VMO read failed");
+        (child_vmo, out)
+    })
+    .await;
+    assert_eq!(&vmo_bytes, payload);
+
+    // Mutating RPCs on a cached verity file fail appropriately, while `Sync` succeeds.
+    assert_eq!(
+        proxy.truncate(object_id, 0).await.unwrap().map_err(zx::Status::err_from_raw),
+        Err(zx::Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        proxy
+            .allocate(object_id, 0, 4096, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        proxy
+            .enable_verity(
+                object_id,
+                &fio::VerificationOptions {
+                    hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                    salt: Some(vec![9, 8, 7, 6]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::ALREADY_EXISTS)
+    );
+    proxy
+        .sync(object_id)
+        .await
+        .unwrap()
+        .map_err(zx::Status::err_from_raw)
+        .expect("sync on verity file failed");
+
+    // While `child_vmo` is alive the verity VMO stays cached; dropping it triggers
+    // `VMO_ZERO_CHILDREN` and evicts the cache entry.
+    assert!(remote_vol.node_cache.inner.lock().map.contains_key(&object_id));
+
+    drop(child_vmo);
+    while remote_vol.node_cache.inner.lock().map.contains_key(&object_id) {
+        fasync::Timer::new(Duration::from_millis(5)).await;
+    }
+
+    proxy.close().await.unwrap().unwrap();
+    remote_vol.wait().await;
+    fs.close().await.expect("close failed");
+    mapper.close().await;
 }
 
 #[fuchsia::test(threads = 4)]

@@ -252,10 +252,10 @@ var decodeErrorPatternMap = map[ir.ErrorCode]string{
 	ir.ExceededMaxOutOfLineDepth:          `"TODO: ExceededMaxOutOfLineDepth"`,
 	ir.IncorrectHandleType:                "DecodeError::ExpectedDriverHandle", // probably wrong
 	ir.InvalidBoolean:                     "DecodeError::InvalidBool(_)",
-	ir.InvalidNonZero:                     `"TODO: InvalidNonZero"`,
+	ir.InvalidNonZero:                     "DecodeError::InvalidNonZeroInteger",
 	ir.InvalidEmptyStruct:                 "DecodeError::InvalidUnit(_)",
 	ir.InvalidHandlePresenceIndicator:     "DecodeError::InvalidHandlePresence(_)",
-	ir.InvalidInlineBitInEnvelope:         `"TODO: InvalidInlineBitInEnvelope"`,
+	ir.InvalidInlineBitInEnvelope:         "DecodeError::ExpectedInline(_) | DecodeError::InlineValueTooBig(_)",
 	ir.InvalidInlineMarkerInEnvelope:      `DecodeError::InvalidEnvelopeFlags(_)`,
 	ir.InvalidNumBytesInEnvelope:          "DecodeError::InvalidEnvelopeSize(_)",
 	ir.InvalidNumHandlesInEnvelope:        "DecodeError::IncorrectNumberOfHandlesConsumed{ .. }",

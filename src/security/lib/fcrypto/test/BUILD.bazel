@@ -1,0 +1,55 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/fuzzing:cc_fuzzer.bzl", "cc_fuzzer")
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "fcrypto-test",
+    srcs = [
+        "aead.cc",
+        "bytes.cc",
+        "cipher.cc",
+        "hkdf.cc",
+        "hmac.cc",
+        "secret.cc",
+        "utils.cc",
+        "utils.h",
+    ],
+    deps = [
+        "//src/security/lib/fcrypto",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "fcrypto-test-pkg",
+    package_name = "fcrypto-test",
+    unit_tests = [":fcrypto-test"],
+)
+
+cc_fuzzer(
+    name = "hmac-fuzzer",
+    srcs = ["hmac-fuzzer.cc"],
+    deps = ["//src/security/lib/fcrypto"],
+)
+
+fuzzer_component(
+    name = "hmac-fuzzer-component",
+    manifest = "meta/hmac-fuzzer.cml",
+    deps = [":hmac-fuzzer"],
+)
+
+fuzzer_package(
+    name = "fcrypto-fuzzers",
+    cpp_fuzzer_components = [":hmac-fuzzer-component"],
+)

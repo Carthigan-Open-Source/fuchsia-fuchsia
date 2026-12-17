@@ -58,6 +58,14 @@ impl FakeTcpc {
         self.hw().writes.clear_source_writes();
     }
 
+    pub(in crate::tests) fn vconn_writes(&self) -> Vec<Option<fconnector::Orientation>> {
+        self.hw().writes.vconn_writes()
+    }
+
+    pub(in crate::tests) fn clear_vconn_writes(&self) {
+        self.hw().writes.clear_vconn_writes();
+    }
+
     pub(in crate::tests) fn clear_sink_writes(&self) {
         self.hw().writes.clear_sink_writes();
     }
@@ -119,6 +127,14 @@ impl FakeTcpc {
         self.port.state.lock().runner.hw.vbus_sink
     }
 
+    pub(in crate::tests) fn needs_clear_attached(&self) -> bool {
+        self.port.state.lock().runner.hw.needs_clear_attached
+    }
+
+    pub(in crate::tests) fn set_needs_clear_attached(&self, configured: bool) {
+        self.port.state.lock().runner.hw.needs_clear_attached = configured;
+    }
+
     pub(in crate::tests) fn cached_discharge(&self) -> PowerPathState {
         self.port.state.lock().runner.hw.vbus_discharge
     }
@@ -165,6 +181,18 @@ impl FakeTcpc {
         self.hooks().write_vbus_source = Some(Box::new(hook));
     }
 
+    /// Installs an override for `write_vconn`. Runs with `hooks` and `state` locked (calling
+    /// `FakeTcpc` methods inside the hook deadlocks); returning `Some(res)` short-circuits
+    /// `hw_vconn` updates and `WriteLog` recording.
+    pub(in crate::tests) fn on_write_vconn(
+        &self,
+        hook: impl FnMut(Option<fconnector::Orientation>, &mut HwState) -> Option<Result<()>>
+        + Send
+        + 'static,
+    ) {
+        self.hooks().write_vconn = Some(Box::new(hook));
+    }
+
     pub(in crate::tests) fn clear_hooks(&self) {
         self.hooks().clear();
     }
@@ -203,19 +231,46 @@ impl FakeTcpc {
         self.hw().reset_hw(role);
     }
 
+    /// Zero-debounce [`TypecConfig`] defaults used across unit tests.
+    pub(in crate::tests) const fn default_config() -> TypecConfig {
+        TypecConfig::new()
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_error_recovery(zx::BootDuration::ZERO)
+            .with_role_control_settle(zx::BootDuration::ZERO)
+            .with_rp_value_change(zx::BootDuration::ZERO)
+            .with_vsafe0v_debounce(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE)
+            .with_detection_retry(RecoveryConfig::DISABLED)
+            .with_sink_debug_accessory_mode(true)
+    }
+
     pub(in crate::tests) fn new(scope: &fasync::Scope, initial_cc: CcStatus) -> Arc<Self> {
-        Self::new_drp_with_port(default_test_port(scope), initial_cc)
+        Self::new_drp_with_config(scope, Self::default_config(), initial_cc)
     }
 
-    /// Creates a [`FakeTcpc`] on `port` as a [`PortType::Drp`] port, so it accepts Sink and Source
-    /// partners.
-    pub(in crate::tests) fn new_drp_with_port(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
-        Self::new_with_port_type(port.with_port_type(PortType::Drp(TryRole::None)), initial_cc)
+    /// Creates a [`FakeTcpc`] with `config` forced to [`PortType::Drp`], so it accepts Sink and
+    /// Source partners.
+    pub(in crate::tests) fn new_drp_with_config(
+        scope: &fasync::Scope,
+        config: TypecConfig,
+        initial_cc: CcStatus,
+    ) -> Arc<Self> {
+        Self::new_with_config(
+            scope,
+            config.with_port_type(PortType::Drp(TryRole::None)),
+            initial_cc,
+        )
     }
 
-    /// Creates a [`FakeTcpc`] on `port`, keeping its configured [`PortType`].
-    pub(in crate::tests) fn new_with_port_type(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
-        let initial_role = port.state.lock().machine.port_type.role_control();
+    /// Creates a [`FakeTcpc`] from `config`, keeping its configured [`PortType`].
+    pub(in crate::tests) fn new_with_config(
+        scope: &fasync::Scope,
+        config: TypecConfig,
+        initial_cc: CcStatus,
+    ) -> Arc<Self> {
+        let initial_role = config.port_type.role_control();
+        let port = TypecPort::new(scope.to_handle(), config);
         Arc::new(Self { port, shared: Arc::new(FakeTcpcHw::new(initial_cc, initial_role)) })
     }
 
@@ -282,6 +337,9 @@ impl FakeTcpc {
             } else {
                 assert_ne!(hw_sink, Some(true));
             }
+        }
+        if self.is_vconn_enabled() {
+            assert!(matches!(state, TypecState::AttachedSrc | TypecState::Disabled), "{state:?}");
         }
         match state {
             TypecState::AttachedSrc => {
@@ -393,6 +451,15 @@ impl PortController for FakeTcpc {
     async fn write_role_control(&self, role: RoleControl) -> Result<()> {
         let mut hooks = self.hooks();
         let mut hw = self.hw();
+        assert!(
+            !hw.hw_attached_configured
+                || (role == RoleControl::FORCE_OPEN
+                    && (hw.vbus.local_sourced
+                        || hw.hw_vconn == Some(true)
+                        || hw.vbus_cut_failed
+                        || hw.vconn_cut_failed)),
+            "must clear attached state before writing ROLE_CONTROL {role:?}"
+        );
         if role.drp {
             assert!(
                 role.cc1 == role.cc2 && matches!(role.cc1, CcTermination::Rp | CcTermination::Rd),
@@ -429,6 +496,10 @@ impl PortController for FakeTcpc {
 
     async fn look_for_connection(&self) -> Result<()> {
         let mut hw = self.hw();
+        assert!(
+            !hw.hw_attached_configured,
+            "must clear attached state before calling look_for_connection"
+        );
         let role = hw.presented_role;
         assert_ne!(
             role,
@@ -465,16 +536,57 @@ impl PortController for FakeTcpc {
         }
         if enable {
             hw.faults.source_enable.check("simulated VBUS source enable failure")?;
-        } else {
-            hw.faults.source_disable.check("simulated VBUS source disable failure")?;
+        } else if let Err(e) =
+            hw.faults.source_disable.check("simulated VBUS source disable failure")
+        {
+            hw.vbus_cut_failed = true;
+            return Err(e);
         }
         if let Some(hook) = hooks.write_vbus_source.as_mut()
             && let Some(res) = hook(enable, &mut hw)
         {
             return res;
         }
+        if !enable {
+            hw.vbus_cut_failed = false;
+        }
         hw.vbus.local_sourced = enable;
         hw.writes.push(HwWrite::Source(enable));
+        Ok(())
+    }
+
+    async fn write_vconn(&self, orientation: Option<fconnector::Orientation>) -> Result<()> {
+        let mut hooks = self.hooks();
+        let mut hw = self.hw();
+        if let Some(orientation) = orientation {
+            assert!(
+                hw.hw_role.is_some_and(|rc| !rc.drp && rc.is_static_rp())
+                    && !hw.presented_role.drp
+                    && hw.presented_role.is_static_rp(),
+                "cannot source VCONN without static Rp/Rp ROLE_CONTROL (hw={:?}, presented={:?})",
+                hw.hw_role,
+                hw.presented_role
+            );
+            assert_eq!(
+                hw.raw_cc.orientation(),
+                Some(orientation),
+                "VCONN orientation {orientation:?} must match committed CC orientation"
+            );
+            hw.faults.vconn_enable.check("simulated VCONN enable failure")?;
+        } else if let Err(e) = hw.faults.vconn_disable.check("simulated VCONN disable failure") {
+            hw.vconn_cut_failed = true;
+            return Err(e);
+        }
+        if let Some(hook) = hooks.write_vconn.as_mut()
+            && let Some(res) = hook(orientation, &mut hw)
+        {
+            return res;
+        }
+        if orientation.is_none() {
+            hw.vconn_cut_failed = false;
+        }
+        hw.hw_vconn = Some(orientation.is_some());
+        hw.writes.push(HwWrite::Vconn(orientation));
         Ok(())
     }
 
@@ -491,6 +603,41 @@ impl PortController for FakeTcpc {
         hw.hw_sink = Some(open);
         hw.writes.push(HwWrite::Sink(enable));
         Ok(open)
+    }
+
+    async fn configure_attached(
+        &self,
+        role: PowerRole,
+        orientation: fconnector::Orientation,
+    ) -> Result<()> {
+        let mut hw = self.hw();
+        let presented = hw.presented_role;
+        assert!(
+            !presented.drp && presented != RoleControl::FORCE_OPEN,
+            "must not configure attached state while ROLE_CONTROL is {presented:?}"
+        );
+        assert!(
+            !hw.hw_attached_configured,
+            "must clear previous attached controller state before configure_attached"
+        );
+        assert!(
+            !hw.vbus.local_sourced && hw.hw_vconn != Some(true),
+            "must call configure_attached before enabling VBUS or VCONN sourcing"
+        );
+        hw.configure_attached_attempts += 1;
+        hw.faults.configure_attached.check("simulated configure_attached failure")?;
+        hw.hw_attached_configured = true;
+        hw.writes.push(HwWrite::ConfigureAttached(role, orientation));
+        Ok(())
+    }
+
+    async fn clear_attached(&self) -> Result<()> {
+        let mut hw = self.hw();
+        hw.clear_attached_attempts += 1;
+        hw.faults.clear_attached.check("simulated clear_attached failure")?;
+        hw.hw_attached_configured = false;
+        hw.writes.push(HwWrite::ClearAttached);
+        Ok(())
     }
 }
 
@@ -560,7 +707,11 @@ impl Typec for FakeTcpc {
             fasync::yield_now().await;
         }
         let source_enabled = self.is_vbus_source_enabled();
+        let vconn_enabled = self.is_vconn_enabled();
         let mut hw = self.hw();
+        if vconn_enabled {
+            assert_eq!(hw.hw_vconn, Some(true));
+        }
         hw.source_enabled_at_attach = Some(source_enabled);
         hw.faults.attach.check("simulated attach failure")?;
         hw.events.push(CallbackEvent::Attached { role, lease: wake_lease.is_some() });
@@ -612,7 +763,11 @@ impl Typec for FakeTcpc {
         hw.faults.clear_until_reset();
         hw.toggling = false;
         hw.hw_discharge = None;
+        hw.hw_vconn = None;
         hw.hw_discharge_bleeding = false;
+        hw.hw_attached_configured = false;
+        hw.vbus_cut_failed = false;
+        hw.vconn_cut_failed = false;
         hw.hw_sink = None;
         hw.hw_role = None;
         hw.presented_role = presented;

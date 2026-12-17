@@ -251,7 +251,7 @@ def generate_honeydew_config() -> dict[str, Any]:
 
     honeydew_config: dict[str, Any] = {}
     if args.honeydew_config_json_path:
-        with open(args.honeydew_config_json_path, "r") as honeydew_config_file:
+        with open(args.honeydew_config_json_path) as honeydew_config_file:
             config = json.load(honeydew_config_file)
         honeydew_config.update(config)
     if "transports" not in honeydew_config:

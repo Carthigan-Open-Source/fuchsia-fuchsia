@@ -99,7 +99,6 @@ fuchsia_partitions_configuration(
         ":fxfs",
     ],
     visibility = [
-        "//boards/emac:__pkg__",
         "//boards/vim3:__pkg__",
         "//build/bazel/assembly/partitions_configurations:__pkg__",
         "//vendor/google:__subpackages__",

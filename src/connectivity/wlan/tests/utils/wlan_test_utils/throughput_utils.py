@@ -1219,7 +1219,7 @@ class ThroughputReporter:
         """Renders throughput.json test cases into a clean, human-readable HTML table."""
         test_cases = self.test_cases
         if not test_cases and os.path.exists(self.json_file_path):
-            with open(self.json_file_path, "r", encoding="utf-8") as f:
+            with open(self.json_file_path, encoding="utf-8") as f:
                 data = json.load(f)
                 test_cases = data.get("test_cases", [])
 
@@ -1425,7 +1425,7 @@ class ThroughputReporter:
         """
         test_cases = self.test_cases
         if not test_cases and os.path.exists(self.json_file_path):
-            with open(self.json_file_path, "r", encoding="utf-8") as f:
+            with open(self.json_file_path, encoding="utf-8") as f:
                 data = json.load(f)
                 test_cases = data.get("test_cases", [])
 

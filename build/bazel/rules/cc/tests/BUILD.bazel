@@ -77,6 +77,25 @@ fx_cc_shared_library_no_import(
     user_link_flags = ["-Wl,-z,defs"],
 )
 
+write_file(
+    name = "test_no_import_version_script_ld",
+    testonly = True,
+    out = "test_no_import_version_script.ld",
+    content = [
+        "{",
+        "  global: *;",
+        "};",
+        "",
+    ],
+)
+
+fx_cc_shared_library_no_import(
+    name = "test_no_import_version_script_shared_library",
+    testonly = True,
+    shared_lib_name = "libtest_no_import_version_script_shlib.so",
+    version_script = ":test_no_import_version_script.ld",
+)
+
 fx_cc_shared_library_only(
     name = "test_transitive_features_shared_library",
     shared_lib_name = "libtest_transitive_features_shared.so",
@@ -344,6 +363,23 @@ fx_cc_shared_library_link_actions_test(
     target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib",
 )
 
+fx_cc_shared_library_link_actions_test(
+    name = "fx_shlib_version_script_link_actions_test",
+    expected_link_flag_substrings = ["-Wl,--version-script="],
+    expected_link_flags = ["-Wl,-z,defs"],
+    expected_linker_input_basenames = ["fx_shlib.ld"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib_version_script",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "no_import_version_script_link_actions_test",
+    expected_link_flag_substrings = ["-Wl,--version-script="],
+    expected_linker_input_basenames = ["test_no_import_version_script.ld"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_no_import_version_script_shared_library",
+)
+
 shared_library_gn_outputs_novariant_test(
     name = "fx_shlib_gn_outputs_novariant_test",
     expected_dir = "fx_shlib.gn_outputs.novariant",
@@ -405,9 +441,11 @@ test_suite(
         ":fx_shlib_gn_outputs_novariant_test",
         ":fx_shlib_info_test",
         ":fx_shlib_link_actions_test",
+        ":fx_shlib_version_script_link_actions_test",
         ":headers_overlap_propagation_test",
         ":no_import_shlib_info_test",
         ":no_import_shlib_link_actions_test",
+        ":no_import_version_script_link_actions_test",
         ":platform_overlap_propagation_test",
         ":raw_cc_import_dep_shlib_info_test",
         ":subdir_fx_shlib_info_test",
@@ -601,6 +639,7 @@ filegroup(
         ":test_empty_fx_cc_shared_library",
         ":test_empty_shared_library",
         ":test_no_import_shared_library",
+        ":test_no_import_version_script_shared_library",
         ":test_shlib_with_as_needed_stub",
         ":test_shlib_with_as_needed_stub_dt_needed",
         ":test_shlib_with_dynamic_dep_on_as_needed_shlib",
@@ -616,6 +655,7 @@ filegroup(
         "//build/bazel/rules/cc/tests/src/fx_shlib",
         "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs",
         "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs.novariant",
+        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib_version_script",
         "//build/bazel/rules/cc/tests/src/fx_shlib_consumer",
         "//build/bazel/rules/cc/tests/src/shlib_consumer",
         "//build/bazel/rules/cc/tests/src/top_shlib",

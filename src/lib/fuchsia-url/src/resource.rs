@@ -11,6 +11,11 @@ pub const MAX_RESOURCE_PATH_SEGMENT_BYTES: usize = 255;
 pub struct Resource(String);
 
 impl Resource {
+    /// The resource path as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// Percent encode the path for inclusion in URLs as a `#<fragment>`. Escapes control
     /// characters, ' ', '"', '#', '%', '<', '>', '`', and non-ASCII characters: the WHATWG
     /// fragment percent-encode set plus '%' and '#'.
@@ -29,7 +34,7 @@ impl Resource {
     /// non-ASCII characters, ' ', '"', '#', '%', '<', '>', and '`') are enforced by URL parsing,
     /// not by this function, so a decoded `Resource` may contain those characters (except NUL and
     /// newline).
-    pub fn validate_str(input: &str) -> Result<(), ResourcePathError> {
+    pub fn validate(input: &str) -> Result<(), ResourcePathError> {
         if input.is_empty() {
             return Err(ResourcePathError::PathIsEmpty);
         }
@@ -68,7 +73,7 @@ impl Resource {
 impl TryFrom<String> for Resource {
     type Error = ResourcePathError;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        let () = Self::validate_str(&value)?;
+        let () = Self::validate(&value)?;
         Ok(Self(value))
     }
 }
@@ -76,7 +81,7 @@ impl TryFrom<String> for Resource {
 impl std::str::FromStr for Resource {
     type Err = ResourcePathError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let () = Self::validate_str(s)?;
+        let () = Self::validate(s)?;
         Ok(Self(s.to_owned()))
     }
 }
@@ -90,13 +95,6 @@ impl std::fmt::Display for Resource {
 impl AsRef<str> for Resource {
     fn as_ref(&self) -> &str {
         &self.0
-    }
-}
-
-impl std::ops::Deref for Resource {
-    type Target = str;
-    fn deref(&self) -> &Self::Target {
-        self.0.as_str()
     }
 }
 
@@ -136,7 +134,7 @@ pub enum ResourcePathError {
     /// [`NameContainsNewline`](Self::NameContainsNewline)), non-ASCII character, `' '`, `'"'`,
     /// `'#'`, `'<'`, `'>'`, or `` '`' ``, or a `'%'` that does not begin a valid `%HH` escape, all
     /// of which must be percent-encoded. `character` is the first such character. Never returned
-    /// by [`Resource::validate_str`].
+    /// by [`Resource::validate`].
     #[error("URL fragments cannot contain unencoded {character:?}; it must be percent-encoded")]
     UrlCannotContainUnencodedCharacter { character: char },
 }
@@ -150,7 +148,7 @@ mod test {
     // Tests for invalid paths
     #[test]
     fn test_empty_string() {
-        assert_eq!(Resource::validate_str(""), Err(ResourcePathError::PathIsEmpty));
+        assert_eq!(Resource::validate(""), Err(ResourcePathError::PathIsEmpty));
     }
 
     #[test]
@@ -176,7 +174,7 @@ mod test {
         fn test_reject_empty_object_name(
             ref s in random_resource_path_with_regex_segment_str(5, "")) {
             prop_assume!(!s.starts_with('/') && !s.ends_with('/'));
-            prop_assert_eq!(Resource::validate_str(s), Err(ResourcePathError::NameEmpty));
+            prop_assert_eq!(Resource::validate(s), Err(ResourcePathError::NameEmpty));
         }
 
         #[test]
@@ -185,7 +183,7 @@ mod test {
                 5,
                 r"[[[:ascii:]]--\.--/--\x00]{256}"
             )) {
-            prop_assert_eq!(Resource::validate_str(s), Err(ResourcePathError::NameTooLong));
+            prop_assert_eq!(Resource::validate(s), Err(ResourcePathError::NameTooLong));
         }
 
         #[test]
@@ -194,19 +192,19 @@ mod test {
                 5, format!(r"{}{{0,3}}\x00{}{{0,3}}",
                            ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE,
                            ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE))) {
-            prop_assert_eq!(Resource::validate_str(s), Err(ResourcePathError::NameContainsNull));
+            prop_assert_eq!(Resource::validate(s), Err(ResourcePathError::NameContainsNull));
         }
 
         #[test]
         fn test_reject_name_is_dot(
             ref s in random_resource_path_with_regex_segment_str(5, r"\.")) {
-            prop_assert_eq!(Resource::validate_str(s), Err(ResourcePathError::NameIsDot));
+            prop_assert_eq!(Resource::validate(s), Err(ResourcePathError::NameIsDot));
         }
 
         #[test]
         fn test_reject_name_is_dot_dot(
             ref s in random_resource_path_with_regex_segment_str(5, r"\.\.")) {
-            prop_assert_eq!(Resource::validate_str(s), Err(ResourcePathError::NameIsDotDot));
+            prop_assert_eq!(Resource::validate(s), Err(ResourcePathError::NameIsDotDot));
         }
 
         #[test]
@@ -214,7 +212,7 @@ mod test {
             ref s in format!(
                 "/{}{{1,5}}",
                 ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE).as_str()) {
-            prop_assert_eq!(Resource::validate_str(s), Err(ResourcePathError::PathStartsWithSlash));
+            prop_assert_eq!(Resource::validate(s), Err(ResourcePathError::PathStartsWithSlash));
         }
 
         #[test]
@@ -222,7 +220,7 @@ mod test {
             ref s in format!(
                 "{}{{1,5}}/",
                 ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE).as_str()) {
-            prop_assert_eq!(Resource::validate_str(s), Err(ResourcePathError::PathEndsWithSlash));
+            prop_assert_eq!(Resource::validate(s), Err(ResourcePathError::PathEndsWithSlash));
         }
 
         #[test]
@@ -231,7 +229,7 @@ mod test {
                 5, format!(r"{}{{0,3}}\x0a{}{{0,3}}",
                            ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE,
                            ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE))) {
-            prop_assert_eq!(Resource::validate_str(s), Err(ResourcePathError::NameContainsNewline));
+            prop_assert_eq!(Resource::validate(s), Err(ResourcePathError::NameContainsNewline));
         }
     }
 
@@ -249,7 +247,7 @@ mod test {
                            ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE,
                            ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE)))
         {
-            prop_assert_eq!(Resource::validate_str(s), Ok(()));
+            prop_assert_eq!(Resource::validate(s), Ok(()));
         }
 
         #[test]
@@ -259,12 +257,12 @@ mod test {
                            ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE,
                            ANY_UNICODE_EXCEPT_SLASH_NULL_DOT_OR_NEWLINE)))
         {
-            prop_assert_eq!(Resource::validate_str(s), Ok(()));
+            prop_assert_eq!(Resource::validate(s), Ok(()));
         }
 
         #[test]
         fn test_single_segment(ref s in always_valid_resource_path_chars(1, 4)) {
-            prop_assert_eq!(Resource::validate_str(s), Ok(()));
+            prop_assert_eq!(Resource::validate(s), Ok(()));
         }
 
         #[test]
@@ -272,7 +270,7 @@ mod test {
             ref s in prop::collection::vec(always_valid_resource_path_chars(1, 4), 1..5))
         {
             let path = s.join("/");
-            prop_assert_eq!(Resource::validate_str(&path), Ok(()));
+            prop_assert_eq!(Resource::validate(&path), Ok(()));
         }
 
         #[test]
@@ -282,7 +280,7 @@ mod test {
             ref s in random_resource_path_with_regex_segment_str(
                 5, "[[[:ascii:]]--\0--/--\n]{255}"))
         {
-            prop_assert_eq!(Resource::validate_str(s), Ok(()));
+            prop_assert_eq!(Resource::validate(s), Ok(()));
         }
     }
 }

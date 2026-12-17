@@ -17,6 +17,7 @@ fuchsia_board_configuration(
         "//boards/arm64:main_bundle",
         "//boards/arm64:platform_drivers",
         "//boards/emulation/virtio",
+        "//boards/emulation/virtio:virtio_platform_drivers",
     ],
     board_name = "qemu-arm64",
     filesystems = {

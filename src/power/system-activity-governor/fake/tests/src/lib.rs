@@ -3,8 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::Result;
-use fidl::endpoints::{DiscoverableProtocolMarker, create_endpoints};
-use fidl_fuchsia_power_broker as fbroker;
+use fidl::endpoints::DiscoverableProtocolMarker;
 use fidl_fuchsia_power_system::{self as fsystem, ApplicationActivityLevel, ExecutionStateLevel};
 use fidl_test_sagcontrol as fctrl;
 use fuchsia_async as fasync;
@@ -12,7 +11,6 @@ use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, RealmInstan
 use futures::StreamExt;
 use futures::channel::mpsc;
 use log::*;
-use power_broker_client::PowerElementContext;
 
 struct TestEnv {
     realm_instance: RealmInstance,
@@ -46,17 +44,6 @@ async fn create_test_env() -> TestEnv {
         .add_child("fake-shutdown-shim", "#meta/fake-shutdown-shim.cm", ChildOptions::new())
         .await
         .expect("Failed to add child: fake-shutdown-shim");
-
-    // Expose capabilities from power-broker.
-    builder
-        .add_route(
-            Route::new()
-                .capability(Capability::protocol_by_name("fuchsia.power.broker.Topology"))
-                .from(&power_broker_ref)
-                .to(Ref::parent()),
-        )
-        .await
-        .unwrap();
 
     // Expose config capabilities to system-activity-governor.
     builder
@@ -189,12 +176,11 @@ async fn create_test_env() -> TestEnv {
 }
 
 #[fuchsia::test]
-async fn test_fsystem_activity_governor_suspend_blocker_and_get_power_element() -> Result<()> {
+async fn test_fsystem_activity_governor_suspend_blocker() -> Result<()> {
     let env = create_test_env().await;
 
     let activity_governor = env.connect_to_protocol::<fsystem::ActivityGovernorMarker>();
     let sag_ctrl_state = env.connect_to_protocol::<fctrl::StateMarker>();
-    let topology = env.connect_to_protocol::<fbroker::TopologyMarker>();
 
     // Check initial booting state [2, 0].
     assert_eq!(
@@ -205,58 +191,6 @@ async fn test_fsystem_activity_governor_suspend_blocker_and_get_power_element() 
             ..Default::default()
         }
     );
-
-    let power_elements = activity_governor.get_power_elements().await?;
-    let application_activity_token =
-        power_elements.application_activity.unwrap().assertive_dependency_token.unwrap();
-    let (td_runner_client, td_runner) = create_endpoints::<fbroker::ElementRunnerMarker>();
-    let mut td_runner_stream = td_runner.into_stream();
-
-    let test_driver =
-        PowerElementContext::builder(&topology, "test_driver", &[0, 1], td_runner_client)
-            .dependencies(vec![fbroker::LevelDependency {
-                dependent_level: Some(1),
-                requires_token: Some(application_activity_token),
-                requires_level_by_preference: Some(vec![1]),
-                ..Default::default()
-            }])
-            .build()
-            .await?;
-    let (required_level, responder) = td_runner_stream
-        .next()
-        .await
-        .unwrap()
-        .expect("ElementRunnerRequestStream next failed")
-        .into_set_level()
-        .unwrap();
-    assert_eq!(0, required_level);
-    assert!(responder.send().is_ok());
-
-    let (tdc_runner_client, tdc_runner) = create_endpoints::<fbroker::ElementRunnerMarker>();
-    let mut tdc_runner_stream = tdc_runner.into_stream();
-    let test_driver_controller = PowerElementContext::builder(
-        &topology,
-        "test_driver_controller",
-        &[0, 1],
-        tdc_runner_client,
-    )
-    .dependencies(vec![fbroker::LevelDependency {
-        dependent_level: Some(1),
-        requires_token: Some(test_driver.assertive_dependency_token().unwrap()),
-        requires_level_by_preference: Some(vec![1]),
-        ..Default::default()
-    }])
-    .build()
-    .await?;
-    let (required_level, responder) = tdc_runner_stream
-        .next()
-        .await
-        .unwrap()
-        .expect("ElementRunnerRequestStream next failed")
-        .into_set_level()
-        .unwrap();
-    assert_eq!(0, required_level);
-    assert!(responder.send().is_ok());
 
     let (blocker_client_end, mut blocker_stream) = fidl::endpoints::create_request_stream();
     let registration_lease = activity_governor
@@ -331,29 +265,6 @@ async fn test_fsystem_activity_governor_suspend_blocker_and_get_power_element() 
     on_suspend_rx.next().await.unwrap();
     on_resume_rx.next().await.unwrap();
 
-    let (lease_client, lease_server) = fbroker::LeaseToken::create();
-    topology
-        .lease(fbroker::LeaseSchema {
-            lease_token: Some(lease_server),
-            lease_name: Some("test_driver_controller".into()),
-            dependencies: Some(vec![fbroker::LeaseDependency {
-                requires_token: Some(test_driver_controller.assertive_dependency_token().unwrap()),
-                requires_level: Some(1),
-                ..Default::default()
-            }]),
-            should_return_pending_lease: Some(true),
-            ..Default::default()
-        })
-        .await?
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-
-    // Lease remains pending until both test_driver and test_driver_controller complete SetLevel(1).
-    let satisfied_signal = zx::Signals::from_bits_truncate(fbroker::LEASE_SIGNAL_SATISFIED);
-    assert_eq!(
-        lease_client.wait_one(satisfied_signal, zx::MonotonicInstant::INFINITE_PAST).to_result(),
-        Err(zx::Status::TIMED_OUT)
-    );
-
     let _ = sag_ctrl_state
         .set(&fctrl::SystemActivityGovernorState {
             execution_state_level: Some(ExecutionStateLevel::Active),
@@ -365,34 +276,7 @@ async fn test_fsystem_activity_governor_suspend_blocker_and_get_power_element() 
         .unwrap();
     current_state.application_activity_level.replace(ApplicationActivityLevel::Active);
     current_state.execution_state_level.replace(ExecutionStateLevel::Active);
-
-    let (required_level, responder) = td_runner_stream
-        .next()
-        .await
-        .unwrap()
-        .expect("ElementRunnerRequestStream next failed")
-        .into_set_level()
-        .unwrap();
-    assert_eq!(1, required_level);
-    assert_eq!(
-        lease_client.wait_one(satisfied_signal, zx::MonotonicInstant::INFINITE_PAST).to_result(),
-        Err(zx::Status::TIMED_OUT)
-    );
-    assert!(responder.send().is_ok());
-    assert_eq!(
-        lease_client.wait_one(satisfied_signal, zx::MonotonicInstant::INFINITE_PAST).to_result(),
-        Err(zx::Status::TIMED_OUT)
-    );
-    let (required_level, responder) = tdc_runner_stream
-        .next()
-        .await
-        .unwrap()
-        .expect("ElementRunnerRequestStream next failed")
-        .into_set_level()
-        .unwrap();
-    assert_eq!(1, required_level);
-    assert!(responder.send().is_ok());
-    fasync::OnSignals::new(&lease_client, satisfied_signal).await.unwrap();
+    assert_eq!(sag_ctrl_state.watch().await.unwrap(), current_state);
 
     // TODO(didis): Add test for setting ExecutionStateLevel to Inactive after
     // fxr/1014552 lands.

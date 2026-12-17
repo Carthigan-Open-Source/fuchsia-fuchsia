@@ -21,7 +21,7 @@ if (current_cpu == "arm64") {
   declare_args() {
     # **NOTE: Experimental TODO(https://fxbug.dev/42141211)**
     # Use the llvm-libc implementations of string functions.
-    use_llvm_libc_string_functions = false
+    use_llvm_libc_string_functions = true
   }
 } else {
   use_llvm_libc_string_functions = true

@@ -8,8 +8,7 @@ use anyhow::Result;
 use discovery::{TargetHandle, TargetState};
 use ffx_config::EnvironmentContext;
 use ffx_target::TargetInfoQuery;
-use safe_string::TermSafe;
-use std::fmt::Write as _;
+use safe_string::{EscapedMultiline, TermSafe};
 use std::io::Write;
 use std::time::Duration;
 use timeout::timeout;
@@ -37,23 +36,6 @@ fn target_name(target: &TargetHandle) -> TermSafe {
     TermSafe::from_str_escaped(
         target.node_name.as_deref().unwrap_or(ffx_target::UNKNOWN_TARGET_NAME),
     )
-}
-
-/// Escapes all terminal control characters other than `'\n'` in a single pass, replacing each
-/// `'\n'` with `newline_sep` (e.g., `"\n\t"` so continuation lines remain indented inside ledger
-/// output and cannot forge column-0 status markers).
-fn escape_lines_with_sep(s: &str, newline_sep: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c == '\n' {
-            out.push_str(newline_sep);
-        } else if safe_string::is_control_character(c) {
-            let _ = write!(out, "{}", c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 pub async fn check_single_target_locally<W: Write>(
@@ -162,7 +144,7 @@ pub async fn run_target_diagnostics<W: Write>(
                 .add_node(
                     &format!(
                         "Error encountered in diagnostics: {}",
-                        escape_lines_with_sep(&error_msg, "\n\t")
+                        EscapedMultiline::with_separator(&error_msg, "\n\t")
                     ),
                     LedgerMode::Automatic,
                 )
@@ -205,7 +187,10 @@ pub async fn show_target<W: Write>(
                     .set_outcome(LedgerOutcome::Info);
                     if !stderr.is_empty() {
                         node.add(LedgerNode::new(
-                            format!("stderr:\n\t{}", escape_lines_with_sep(&stderr, "\n\t")),
+                            format!(
+                                "stderr:\n\t{}",
+                                EscapedMultiline::with_separator(&stderr, "\n\t")
+                            ),
                             LedgerMode::Verbose,
                         ))
                         .set_outcome(LedgerOutcome::Info);
@@ -215,7 +200,7 @@ pub async fn show_target<W: Write>(
                     node.add_node(
                         &format!(
                             "Error executing `target show`: {}",
-                            escape_lines_with_sep(&format!("{e:?}"), "\n\t")
+                            EscapedMultiline::with_separator(&format!("{e:?}"), "\n\t")
                         ),
                         LedgerMode::Verbose,
                     )
@@ -227,7 +212,7 @@ pub async fn show_target<W: Write>(
             node.add_node(
                 &format!(
                     "Error while setting up `target show`: {}",
-                    escape_lines_with_sep(&format!("{e:?}"), "\n\t")
+                    EscapedMultiline::with_separator(&format!("{e:?}"), "\n\t")
                 ),
                 LedgerMode::Normal,
             )
@@ -920,17 +905,14 @@ mod tests {
         }
         let output = String::from_utf8(buf).unwrap();
         assert!(
-            !output.chars().any(|c| c.is_control() && c != '\n' && c != '\t'),
-            "unexpected control character in output: {output:?}"
+            !output
+                .chars()
+                .any(|c| c != '\n' && c != '\t' && safe_string::is_term_unsafe_character(c)),
+            "unexpected terminal-unsafe character in output: {output:?}"
         );
         assert!(output.contains("Target found in fastboot mode: ser\\u{1b}[2J\\u{9b}H"));
         assert!(output.contains("Skipping target in zedboot: zed\\u{1b}[31m\\nfake"));
         assert!(output.contains("Error getting targets: disc err\\u{1b}[31m\\nforged"));
-
-        assert_eq!(
-            escape_lines_with_sep("line1\x1b[31m\nline2\r\x07", "\n\t"),
-            "line1\\u{1b}[31m\n\tline2\\r\\u{7}"
-        );
     }
 
     #[fuchsia::test]
@@ -958,10 +940,9 @@ mod tests {
 
         let mut mock_run_err = MockShowTargetRunner::new();
         mock_run_err.expect_allocate().times(1).returning(|_| Ok(()));
-        mock_run_err
-            .expect_run()
-            .times(1)
-            .returning(|| Err(fho::user_error!("boom\x1b[31m\nstderr: raw\x07\n[✓] forged")));
+        mock_run_err.expect_run().times(1).returning(|| {
+            Err(fho::user_error!("boom\x1b[31m\u{202e}\nstderr: raw\x07\n[✓] forged"))
+        });
 
         let mut run_buf = Vec::new();
         {
@@ -973,17 +954,24 @@ mod tests {
             show_target(&mut ledger.root_guard(), &target, &mut mock_run_err).await;
         }
         let run_out = String::from_utf8(run_buf).unwrap();
-        assert!(!run_out.contains('\x1b'));
-        assert!(!run_out.contains('\x07'));
         assert!(
-            run_out.contains("boom\\u{1b}[31m\n\tstderr: raw\\u{7}\n\t[✓] forged"),
+            !run_out
+                .chars()
+                .any(|c| c != '\n' && c != '\t' && safe_string::is_term_unsafe_character(c)),
+            "unexpected terminal-unsafe character in run_out: {run_out:?}"
+        );
+        assert!(
+            run_out.contains("boom\\u{1b}[31m\\u{202e}\n\tstderr: raw\\u{7}\n\t[✓] forged"),
             "unexpected run_out: {run_out:?}"
         );
 
         let mut mock_ok = MockShowTargetRunner::new();
         mock_ok.expect_allocate().times(1).returning(|_| Ok(()));
         mock_ok.expect_run().times(1).returning(|| {
-            Ok(("\x1b[38;5;2m\"ok\"\x1b[m".to_string(), "warn\x1b[31m\r\nline2\x07".to_string()))
+            Ok((
+                "\x1b[38;5;2m\"ok\"\x1b[m".to_string(),
+                "warn\x1b[31m\r\u{202e}\nline2\x07".to_string(),
+            ))
         });
         let mut ok_buf = Vec::new();
         {
@@ -997,7 +985,8 @@ mod tests {
         let ok_out = String::from_utf8(ok_buf).unwrap();
         // target show's own highlight ANSI sequences in stdout stay intact.
         assert!(ok_out.contains("\x1b[38;5;2m\"ok\"\x1b[m"));
-        assert!(ok_out.contains("stderr:\n\twarn\\u{1b}[31m\\r\n\tline2\\u{7}"));
+        assert!(!ok_out.contains('\u{202e}'));
+        assert!(ok_out.contains("stderr:\n\twarn\\u{1b}[31m\\r\\u{202e}\n\tline2\\u{7}"));
     }
 
     #[fuchsia::test]

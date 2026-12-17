@@ -410,7 +410,6 @@ rustc_library("carnelian") {
     "//src/bringup/bin/virtcon:*",
     "//src/lib/ui/*",
     "//src/recovery/lib/recovery-ui:*",
-    "//src/recovery/progress-ui:*",
     "//src/recovery/system/*",
     "//src/ui/bin/devscreen:*",
     "//src/ui/bin/terminal:*",

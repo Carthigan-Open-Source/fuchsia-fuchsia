@@ -54,7 +54,7 @@ def main():
     # 1. Read and adapt lib.rs template
     lib_tmpl_path = os.path.join(template_dir, "src/lib.rs.tmpl-rust")
     if os.path.exists(lib_tmpl_path):
-        with open(lib_tmpl_path, "r") as f:
+        with open(lib_tmpl_path) as f:
             lib_content = f.read()
 
         lib_content = lib_content.replace(
@@ -153,7 +153,7 @@ impl Driver for %s {
     # 3. Read and adapt BUILD.gn template
     build_tmpl_path = os.path.join(template_dir, "BUILD.gn.tmpl-rust")
     if os.path.exists(build_tmpl_path):
-        with open(build_tmpl_path, "r") as f:
+        with open(build_tmpl_path) as f:
             build_tmpl = f.read()
 
         start_idx = build_tmpl.find("fuchsia_rust_driver")
@@ -282,7 +282,7 @@ fuchsia_driver_package("%s-rust") {
 
     build_gn = os.path.join(driver_dir, "BUILD.gn")
 
-    with open(build_gn, "r") as f:
+    with open(build_gn) as f:
         build_gn_content = f.read()
 
     if f'fuchsia_rust_driver("{args.name}-rust-lib")' not in build_gn_content:
@@ -293,7 +293,7 @@ fuchsia_driver_package("%s-rust") {
         print(f"Rust targets already exist in {build_gn}")
 
     # 4. Update tests group
-    with open(build_gn, "r") as f:
+    with open(build_gn) as f:
         content = f.read()
 
     label = f":{args.name}-rust-test-pkg"
@@ -345,7 +345,7 @@ group("tests") {
         print(f"Created tests group in {build_gn}")
 
     # 4.5 Update local drivers group
-    with open(build_gn, "r") as f:
+    with open(build_gn) as f:
         content = f.read()
 
     pkg_label = f":{args.name}-rust"
@@ -415,7 +415,7 @@ group("drivers") {
     parent_dir = os.path.dirname(driver_dir)
     parent_build_gn = os.path.join(parent_dir, "BUILD.gn")
     if os.path.exists(parent_build_gn):
-        with open(parent_build_gn, "r") as f:
+        with open(parent_build_gn) as f:
             parent_content = f.read()
 
         if 'group("tests")' in parent_content:
@@ -468,7 +468,7 @@ group("drivers") {
 
     # 5.5 Update parent drivers group
     if os.path.exists(parent_build_gn):
-        with open(parent_build_gn, "r") as f:
+        with open(parent_build_gn) as f:
             parent_content = f.read()
 
         if 'group("drivers")' in parent_content:

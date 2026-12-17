@@ -1,0 +1,460 @@
+{
+    "cc_binary_host_tool": {
+        "loads": [
+            "//build/bazel/rules/host:defs.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "gn_output_name",
+            "public_configs"
+        ]
+    },
+    "cc_driver": {
+        "loads": [
+            "//build/bazel/rules/drivers:cc_driver.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend"
+        ]
+    },
+    "cc_fuzzer": {
+        "loads": [
+            "//build/bazel/rules/fuzzing:cc_fuzzer.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "public_configs"
+        ]
+    },
+    "compiled_action": {
+        "loads": [
+            "//build/bazel/rules:compiled_action.bzl"
+        ],
+        "attrs": [
+            "depfile",
+            "tool_output_name"
+        ]
+    },
+    "deprecated_do_not_use_legacy_dfv1_cc_driver": {
+        "loads": [
+            "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend"
+        ]
+    },
+    "devicetree": {
+        "loads": [
+            "//build/bazel/rules/devicetree:devicetree.bzl"
+        ],
+        "attrs": [
+            "gn_release_output"
+        ]
+    },
+    "devicetree_visitor": {
+        "loads": [
+            "//build/bazel/rules/devicetree:devicetree_visitor.bzl"
+        ],
+        "attrs": [
+            "category",
+            "configs",
+            "enable_sdk_source_set",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "dml_parser_cc_library": {
+        "loads": [
+            "//build/bazel/rules/drivers:dml_parser_cc_library.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "dml_parser_rust_library": {
+        "loads": [
+            "//build/bazel/rules/drivers:dml_parser_rust_library.bzl"
+        ],
+        "attrs": [
+            "output_name"
+        ]
+    },
+    "fidl_golden_library": {
+        "loads": [
+            "//tools/fidl/fidlc/testdata:fidl_golden_library.bzl"
+        ],
+        "attrs": [
+            "additional_cpp_configs",
+            "non_fidl_deps"
+        ]
+    },
+    "fidl_library": {
+        "loads": [
+            "//build/bazel/rules/fidl:fidl_library.bzl"
+        ],
+        "attrs": [
+            "additional_cpp_configs",
+            "non_fidl_deps"
+        ]
+    },
+    "fuchsia_cc_dso": {
+        "loads": [
+            "//src/lib/dso:fuchsia_dso.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "fuchsia_package_resource": {
+        "loads": [
+            "//build/bazel/rules/packages:resources.bzl"
+        ],
+        "attrs": [
+            "deps"
+        ]
+    },
+    "fuchsia_package_resource_group": {
+        "loads": [
+            "//build/bazel/rules/packages:resources.bzl"
+        ],
+        "attrs": [
+            "deps"
+        ]
+    },
+    "fx_cc_binary": {
+        "loads": [
+            "//build/bazel/rules/cc:fx_cc_binary.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "gn_output_name",
+            "public_configs"
+        ]
+    },
+    "fx_cc_library": {
+        "loads": [
+            "//build/bazel/rules/cc:fx_cc_library.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "fx_cc_shared_library": {
+        "loads": [
+            "//build/bazel/rules/cc:fx_cc_shared_library.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "fx_cc_shared_library_zx": {
+        "loads": [
+            "//build/bazel/rules/cc:fx_cc_shared_library_zx.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "fx_cc_source_library_zx": {
+        "loads": [
+            "//build/bazel/rules/cc:fx_cc_source_library_zx.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "fx_cc_static_library_zx": {
+        "loads": [
+            "//build/bazel/rules/cc:fx_cc_static_library_zx.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "fx_cc_test_binary": {
+        "loads": [
+            "//build/bazel/rules/cc:fx_cc_test_binary.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "gn_output_name",
+            "public_configs"
+        ]
+    },
+    "host_cc_test": {
+        "loads": [
+            "//build/bazel/rules/host_tests:host_cc_test.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "gn_output_name",
+            "public_configs"
+        ]
+    },
+    "icu_executable": {
+        "loads": [
+            "//build/bazel/rules/icu:icu_executable.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "public_configs"
+        ]
+    },
+    "icu_renamed_binary": {
+        "loads": [
+            "//build/bazel/rules/icu:icu_renamed_binary.bzl"
+        ],
+        "attrs": [
+            "gn_source"
+        ]
+    },
+    "icu_resource": {
+        "loads": [
+            "//build/bazel/rules/icu:icu_resource.bzl"
+        ],
+        "attrs": [
+            "deps"
+        ]
+    },
+    "icu_rustc_library": {
+        "loads": [
+            "//build/bazel/rules/icu:icu_rustc_library.bzl"
+        ],
+        "attrs": [
+            "output_name"
+        ]
+    },
+    "icu_rustc_staticlib": {
+        "loads": [
+            "//build/bazel/rules/icu:icu_rustc_staticlib.bzl"
+        ],
+        "attrs": [
+            "gn_disable_rustdoc",
+            "gn_quiet_clippy",
+            "output_name"
+        ]
+    },
+    "icu_source_set": {
+        "loads": [
+            "//build/bazel/rules/icu:icu_source_set.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "idk_cc_binary_host_tool": {
+        "loads": [
+            "//build/bazel/rules/idk:idk_host_tool.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "gn_output_name",
+            "public_configs"
+        ]
+    },
+    "idk_cc_shared_library": {
+        "loads": [
+            "//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "inputs",
+            "ldflags",
+            "public_configs"
+        ]
+    },
+    "idk_cc_shared_library_zx": {
+        "loads": [
+            "//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "inputs",
+            "ldflags",
+            "public_configs"
+        ]
+    },
+    "idk_cc_source_library": {
+        "loads": [
+            "//build/bazel/rules/idk:idk_cc_source_library.bzl"
+        ],
+        "attrs": [
+            "build_as_static",
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "idk_cc_source_library_zx": {
+        "loads": [
+            "//build/bazel/rules/idk:idk_cc_source_library.bzl"
+        ],
+        "attrs": [
+            "build_as_static",
+            "configs",
+            "friend",
+            "public_configs"
+        ]
+    },
+    "idk_cc_static_library": {
+        "loads": [
+            "//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "inputs",
+            "ldflags",
+            "public_configs"
+        ]
+    },
+    "idk_cc_static_library_zx": {
+        "loads": [
+            "//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl"
+        ],
+        "attrs": [
+            "configs",
+            "friend",
+            "inputs",
+            "ldflags",
+            "public_configs"
+        ]
+    },
+    "legacy_host_cc_test": {
+        "loads": [
+            "//build/bazel/rules/host_tests:host_cc_test.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "gn_output_name",
+            "public_configs"
+        ]
+    },
+    "resource": {
+        "loads": [
+            "//build/bazel/rules/packages:resources.bzl"
+        ],
+        "attrs": [
+            "deps"
+        ]
+    },
+    "resource_group": {
+        "loads": [
+            "//build/bazel/rules/packages:resources.bzl"
+        ],
+        "attrs": [
+            "deps"
+        ]
+    },
+    "resource_tree": {
+        "loads": [
+            "//build/bazel/rules/packages:resources.bzl"
+        ],
+        "attrs": [
+            "deps"
+        ]
+    },
+    "rustc_dylib": {
+        "loads": [
+            "//build/bazel/rules/rust:defs.bzl",
+            "//build/bazel/rules/rust:rustc_dylib.bzl"
+        ],
+        "attrs": [
+            "output_name"
+        ]
+    },
+    "rustc_embed_files": {
+        "loads": [
+            "//build/bazel/rules/rust:defs.bzl",
+            "//build/bazel/rules/rust:rustc_embed_files.bzl"
+        ],
+        "attrs": [
+            "output_name"
+        ]
+    },
+    "rustc_fuzzer": {
+        "loads": [
+            "//build/bazel/rules/fuzzing:rustc_fuzzer.bzl"
+        ],
+        "attrs": [
+            "gn_disable_rustdoc",
+            "gn_quiet_clippy"
+        ]
+    },
+    "rustc_library": {
+        "loads": [
+            "//build/bazel/rules/rust:defs.bzl",
+            "//build/bazel/rules/rust:rustc_library.bzl"
+        ],
+        "attrs": [
+            "output_name"
+        ]
+    },
+    "rustc_staticlib": {
+        "loads": [
+            "//build/bazel/rules/rust:defs.bzl",
+            "//build/bazel/rules/rust:rustc_staticlib.bzl"
+        ],
+        "attrs": [
+            "gn_disable_rustdoc",
+            "gn_quiet_clippy",
+            "output_name"
+        ]
+    },
+    "third_party_icu_headers": {
+        "loads": [
+            "//build/bazel/rules/icu:third_party_icu_headers.bzl"
+        ],
+        "attrs": [
+            "icu_assembly"
+        ]
+    },
+    "vulkan_executable": {
+        "loads": [
+            "//src/lib/vulkan/build:vulkan_targets.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "gn_output_name",
+            "public_configs"
+        ]
+    },
+    "vulkan_test": {
+        "loads": [
+            "//src/lib/vulkan/build:vulkan_targets.bzl"
+        ],
+        "attrs": [
+            "disable_syslog_backend",
+            "gn_output_name",
+            "public_configs"
+        ]
+    },
+    "vx_rust_library": {
+        "loads": [
+            "//build/vx:vx_rust_library.bzl"
+        ],
+        "attrs": [
+            "output_name"
+        ]
+    }
+}

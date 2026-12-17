@@ -555,6 +555,16 @@ void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
           zx_pmt_unpin(pmt);
           continue;
         }
+      } else {
+        // Clean and invalidate newly allocated pages after pinning so dirty cache lines from
+        // kernel page zeroing cannot evict over incoming non-coherent DMA writes.
+        status = vmo.op_range(ZX_VMO_OP_CACHE_CLEAN_INVALIDATE, 0, pin_size, nullptr, 0);
+        if (status != ZX_OK) {
+          fdf::error("vmo.op_range(ZX_VMO_OP_CACHE_CLEAN_INVALIDATE): {}",
+                     zx_status_get_string(status));
+          zx_pmt_unpin(pmt);
+          continue;
+        }
       }
 
       zx_vaddr_t virt_addr = 0;

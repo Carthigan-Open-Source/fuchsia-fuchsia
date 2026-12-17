@@ -1,6 +1,6 @@
 {
-  "pkg/driver_logging_cpp/include/lib/driver/logging/cpp/internal/logger_internal.h": "0ee14213de822cedcedd07bb78169b20",
+  "pkg/driver_logging_cpp/include/lib/driver/logging/cpp/internal/logger_internal.h": "723f935b665c98d9abbdc71374274b46",
   "pkg/driver_logging_cpp/include/lib/driver/logging/cpp/internal/panic.h": "6eaa00831f10e266177980f9eab62589",
-  "pkg/driver_logging_cpp/include/lib/driver/logging/cpp/logger.h": "c4ab33e2af04d81d4872c473f787d027",
-  "pkg/driver_logging_cpp/include/lib/driver/logging/cpp/structured_logger.h": "ddd5f1417dec14adf3ac40dd777e6b64"
+  "pkg/driver_logging_cpp/include/lib/driver/logging/cpp/logger.h": "da3478b5928b222c9df2c08b7e029191",
+  "pkg/driver_logging_cpp/include/lib/driver/logging/cpp/structured_logger.h": "b66e307e84e40fcc71063e16bce94fe0"
 }

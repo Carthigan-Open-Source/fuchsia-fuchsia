@@ -2,12 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -94,12 +105,29 @@ fx_cc_binary(
     deps = ["//src/lib/fxl/test:gtest_main"],
 )
 
+# Preserve GN's `../../` __FILE__ prefix expected by golden events
+# (sample_tests_golden_events.rsf) and integration tests shared with gunit.
+# LINT.IfChange(legacy_file_prefix)
+# @bazel2gn:skip
+build_flags(
+    name = "legacy_file_prefix",
+    testonly = True,
+    cflags = [
+        "-fmacro-prefix-map=src/sys/test_runners/gtest/test_data/=../../src/sys/test_runners/gtest/test_data/",
+    ],
+)
+
+# LINT.ThenChange(BUILD.gn:legacy_file_prefix)
+
 # Unrolled from executable_gtest_gunit("runner_sample_tests").
 fx_cc_binary(
     name = "gtest_runner_sample_tests",
     testonly = True,
     srcs = ["sample_tests.cc"],
-    build_flags = ["//build/config/lto:no-fat-lto-objects-linking"],
+    build_flags = [
+        ":legacy_file_prefix",
+        "//build/config/lto:no-fat-lto-objects-linking",
+    ],
     deps = [
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
@@ -325,4 +353,267 @@ filegroup(
         ":gunit_runner_test_with_environ_packaged_bin",
     ],
     visibility = ["//src/sys/test_runners/gunit:__pkg__"],
+)
+
+fx_packaged_binary(
+    name = "concurrency_test_driver_gtest_packaged_bin",
+    testonly = True,
+    binary = ":concurrency_test_driver_gtest",
+    binary_name = "concurrency_test_driver_gtest",
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "echo_gtest_client_component_manifest",
+    testonly = True,
+    component_name = "echo_gtest_client",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/echo_gtest_client.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "echo_gtest_client_component",
+    testonly = True,
+    compiled_manifest = ":echo_gtest_client_component_manifest",
+    deps = [":echo_gtest_client_packaged_bin"],
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "death_gtest_component_manifest",
+    testonly = True,
+    component_name = "death_gtest",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:death_test.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/death_gtest.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "death_gtest_component",
+    testonly = True,
+    compiled_manifest = ":death_gtest_component_manifest",
+    deps = [":death_gtest_packaged_bin"],
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "empty_test_component_manifest",
+    testonly = True,
+    component_name = "empty_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/empty_test.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "empty_test_component",
+    testonly = True,
+    compiled_manifest = ":empty_test_component_manifest",
+    deps = [":gtest_runner_no_tests_packaged_bin"],
+)
+
+fx_unittest_component(
+    name = "gtest_setup_failure_component",
+    binary = ":gtest_setup_failure",
+    component_name = "gtest_setup_failure",
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "gtest_runner_sample_tests_component_manifest",
+    testonly = True,
+    component_name = "sample_tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/sample_tests.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "gtest_runner_sample_tests_component",
+    testonly = True,
+    compiled_manifest = ":gtest_runner_sample_tests_component_manifest",
+    deps = [":gtest_runner_sample_tests_packaged_bin"],
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "gtest_runner_test_with_custom_args_component_manifest",
+    testonly = True,
+    component_name = "test_with_custom_args",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/test_with_custom_args.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "gtest_runner_test_with_custom_args_component",
+    testonly = True,
+    compiled_manifest = ":gtest_runner_test_with_custom_args_component_manifest",
+    deps = [":gtest_runner_test_with_custom_args_packaged_bin"],
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "gtest_runner_test_with_environ_component_manifest",
+    testonly = True,
+    component_name = "test_with_environ",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/test_with_environ.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "gtest_runner_test_with_environ_component",
+    testonly = True,
+    compiled_manifest = ":gtest_runner_test_with_environ_component_manifest",
+    deps = [":gtest_runner_test_with_environ_packaged_bin"],
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "huge_gtest_component_manifest",
+    testonly = True,
+    component_name = "huge_gtest",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/huge_gtest.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "huge_gtest_component",
+    testonly = True,
+    compiled_manifest = ":huge_gtest_component_manifest",
+    deps = [":gtest_huge_runner_example_packaged_bin"],
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "concurrency_test_driver_component_manifest",
+    testonly = True,
+    component_name = "concurrency-test-driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/concurrency-test-driver.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "concurrency_test_driver_component",
+    testonly = True,
+    compiled_manifest = ":concurrency_test_driver_component_manifest",
+    deps = [":concurrency_test_driver_gtest_packaged_bin"],
+)
+
+fx_unittest_component(
+    name = "zxtest_success_component",
+    binary = ":zxtest_success",
+    component_name = "zxtest_success",
+)
+
+fx_unittest_component(
+    name = "zxtest_failure_component",
+    binary = ":zxtest_failure",
+    component_name = "zxtest_failure",
+)
+
+fx_unittest_component(
+    name = "zxtest_setup_failure_component",
+    binary = ":zxtest_setup_failure",
+    component_name = "zxtest_setup_failure",
+)
+
+fx_unittest_component(
+    name = "zxtest_env_setup_failure_component",
+    binary = ":zxtest_env_setup_failure",
+    component_name = "zxtest_env_setup_failure",
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "echo_test_realm_manifest",
+    testonly = True,
+    component_name = "echo_test_realm",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+    ],
+    manifest = "meta/echo_test_realm.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "echo_test_realm",
+    testonly = True,
+    compiled_manifest = ":echo_test_realm_manifest",
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "concurrency_test_component_manifest",
+    testonly = True,
+    component_name = "concurrency-test",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+    ],
+    manifest = "meta/concurrency-test.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "concurrency_test_component",
+    testonly = True,
+    compiled_manifest = ":concurrency_test_component_manifest",
+)
+
+# @bazel2gn:skip
+fx_package(
+    name = "gtest-runner-example-tests",
+    testonly = True,
+    components = [
+        ":concurrency_test_component",
+        ":concurrency_test_driver_component",
+        ":death_gtest_component",
+        ":echo_gtest_client_component",
+        ":echo_test_realm",
+        ":empty_test_component",
+        ":gtest_runner_sample_tests_component",
+        ":gtest_runner_test_with_custom_args_component",
+        ":gtest_runner_test_with_environ_component",
+        ":huge_gtest_component",
+        "//src/sys/component_manager/testing/echo_server",
+        "//src/sys/test_runners:echo_server_for_concurrency_test",
+    ],
+    test_components = [
+        ":gtest_setup_failure_component",
+        ":zxtest_env_setup_failure_component",
+        ":zxtest_failure_component",
+        ":zxtest_setup_failure_component",
+        ":zxtest_success_component",
+    ],
 )

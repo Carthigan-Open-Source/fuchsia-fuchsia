@@ -57,8 +57,8 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl:fxl_cli",
         "//src/performance/lib/trace_converters:chromium",
-        "//third_party/zlib:zfstream",
         "//zircon/system/ulib/trace-reader",
+        "@zlib//:zfstream",
     ],
     alwayslink = True,
 )

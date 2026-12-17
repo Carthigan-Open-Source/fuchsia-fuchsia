@@ -338,6 +338,7 @@ fx_component_manifest(
 exports_files(
     ["meta/client.shard.cml"],
     visibility = [
+        "//sdk/ctf/tests/fidl/fuchsia.hwinfo:__pkg__",
         "//sdk/lib/fdio/tests:__pkg__",
         "//zircon/system/ulib/sysconfig-client/test:__pkg__",
     ],
@@ -367,5 +368,8 @@ alias(
     name = "static",
     testonly = True,
     actual = ":client_includes",
-    visibility = ["//src/devices/tests/nonbindable:__pkg__"],
+    visibility = [
+        "//sdk/ctf/tests/fidl/fuchsia.hwinfo:__pkg__",
+        "//src/devices/tests/nonbindable:__pkg__",
+    ],
 )

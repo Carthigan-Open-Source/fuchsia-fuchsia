@@ -100,6 +100,7 @@ intl_strings("l10n") {
   source_locale = "en"
   visibility = [
     ":*",
+    "//src/ui/a11y/bin/a11y_manager:*",
     "//src/ui/a11y/bin/a11y_manager/tests:*",
   ]
 }

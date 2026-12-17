@@ -39,7 +39,10 @@ driver_component(
     name = "component",
     testonly = True,
     dml = ":crasher-dml",
-    visibility = ["//src/devices/tests/v2/restart-on-crash:__pkg__"],
+    visibility = [
+        "//src/devices/tests/v2:__pkg__",
+        "//src/devices/tests/v2/restart-on-crash:__pkg__",
+    ],
     deps = [
         ":bind",
         ":driver",

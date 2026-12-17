@@ -775,6 +775,130 @@ fx_cc_test_binary(
             ]
             self.assertEqual(hits_live, [], findings_live)
 
+    def test_undeclared_cc_header_caller_blocked_with_missing_gn_dep_edge(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                    "src/BUILD.gn": HEADER + 'group("src") {}\n',
+                    "src/direct.cc": '#include "src/hdr_top/top.h"\n',
+                    "src/hdr_top/BUILD.gn": HEADER
+                    + 'source_set("hdr_top") {\n  public = [ "top.h" ]\n}\n',
+                    "src/hdr_top/top.h": "#pragma once\n",
+                    "src/hdr_root/BUILD.gn": HEADER
+                    + 'source_set("hdr_root") {\n  public = [ "hdr.h" ]\n}\n',
+                    "src/hdr_root/hdr.h": "#pragma once\n",
+                    "src/consumer_a/BUILD.gn": HEADER
+                    + 'source_set("consumer_a") {\n  sources = [ "a.cc" ]\n}\n',
+                    "src/consumer_a/a.cc": '#include "src/hdr_root/hdr.h"\n',
+                    "src/area/hdr_rel/BUILD.gn": HEADER
+                    + 'source_set("hdr_rel") {\n  public = [ "rel.h" ]\n}\n',
+                    "src/area/hdr_rel/rel.h": "#pragma once\n",
+                    "src/area/consumer_b/BUILD.gn": HEADER
+                    + 'source_set("consumer_b") {\n  sources = [ "b.cc" ]\n}\n',
+                    "src/area/consumer_b/b.cc": '#include "../hdr_rel/rel.h"\n',
+                    "src/hdr_unused/BUILD.gn": HEADER
+                    + 'source_set("hdr_unused") {\n  public = [ "unused.h" ]\n}\n',
+                    "src/hdr_unused/unused.h": "#pragma once\n",
+                    "src/orphaned/unbuilt/scratch.cc": '#include "src/hdr_unused/unused.h"\n',
+                    "src/consumer_untracked/BUILD.gn": HEADER
+                    + 'source_set("consumer_untracked") {}\n',
+                },
+            )
+            # Untracked local file must not count as a live caller.
+            _write_file(
+                tmpdir,
+                "src/consumer_untracked/scratch.cc",
+                '#include "src/hdr_unused/unused.h"\n',
+            )
+
+            # 1. Repo-root #include caller blocks pre-migration with missing GN dep edge.
+            pre_root = _run_migration_sanity(tmpdir, base, "src/hdr_root", [])
+            self.assertEqual(len(pre_root), 1, pre_root)
+            self.assertEqual(
+                pre_root[0]["category"], "target_blocked_by_unmigrated_deps"
+            )
+            self.assertEqual(pre_root[0]["severity"], "INFO")
+            self.assertIn("missing GN dependency edge", pre_root[0]["message"])
+            self.assertIn("src/consumer_a/a.cc", pre_root[0]["message"])
+
+            # Creating BUILD.bazel anyway triggers missing_gn_dependency_edge error.
+            _write_file(
+                tmpdir,
+                "src/hdr_root/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "hdr_root",\n    hdrs = ["hdr.h"],\n)\n',
+            )
+            post_root = _run_migration_sanity(
+                tmpdir, base, "src/hdr_root", ["src/hdr_root/BUILD.bazel"]
+            )
+            err_root = [
+                f
+                for f in post_root
+                if f["category"] == "missing_gn_dependency_edge"
+                and f["severity"] == "error"
+            ]
+            self.assertEqual(len(err_root), 1, post_root)
+            self.assertIn("src/consumer_a/a.cc", err_root[0]["message"])
+            self.assertNotIn(
+                "disconnected_zero_rdep_package_migrated",
+                {f["category"] for f in post_root},
+            )
+
+            # 2. Relative #include caller blocks similarly.
+            pre_rel = _run_migration_sanity(
+                tmpdir, base, "src/area/hdr_rel", []
+            )
+            self.assertEqual(len(pre_rel), 1, pre_rel)
+            self.assertEqual(
+                pre_rel[0]["category"], "target_blocked_by_unmigrated_deps"
+            )
+            self.assertIn("missing GN dependency edge", pre_rel[0]["message"])
+            self.assertIn("src/area/consumer_b/b.cc", pre_rel[0]["message"])
+
+            # 3. File directly inside top-level src/ with src/BUILD.gn counts as caller.
+            pre_top = _run_migration_sanity(tmpdir, base, "src/hdr_top", [])
+            self.assertEqual(len(pre_top), 1, pre_top)
+            self.assertEqual(
+                pre_top[0]["category"], "target_blocked_by_unmigrated_deps"
+            )
+            self.assertIn("missing GN dependency edge", pre_top[0]["message"])
+            self.assertIn("src/direct.cc", pre_top[0]["message"])
+
+            # 4. Orphaned file under top-level src/ without intermediate BUILD file and
+            #    untracked file are ignored, so unused header pkg remains dead code.
+            pre_unused = _run_migration_sanity(
+                tmpdir, base, "src/hdr_unused", []
+            )
+            self.assertEqual(len(pre_unused), 1, pre_unused)
+            self.assertEqual(
+                pre_unused[0]["category"], "target_blocked_by_unmigrated_deps"
+            )
+            self.assertIn(
+                "disconnected from the GN/Bazel build graph",
+                pre_unused[0]["message"],
+            )
+            _write_file(
+                tmpdir,
+                "src/hdr_unused/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "hdr_unused",\n    hdrs = ["unused.h"],\n)\n',
+            )
+            post_unused = _run_migration_sanity(
+                tmpdir, base, "src/hdr_unused", ["src/hdr_unused/BUILD.bazel"]
+            )
+            self.assertIn(
+                "disconnected_zero_rdep_package_migrated",
+                {f["category"] for f in post_unused},
+                post_unused,
+            )
+
     def test_ancillary_preexisting_targets_exempted(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             base = _init_repo(
@@ -2180,6 +2304,60 @@ class MigrationSanityDisconnectedPkgTest(unittest.TestCase):
             self.assertIn(
                 "disconnected_zero_rdep_package_migrated", cats, findings
             )
+
+    def test_nested_repo_undeclared_cc_header_caller_missing_gn_dep_edge(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    ".gitignore": "/subrepos/\n",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                },
+            )
+            sub_repo = os.path.join(tmpdir, "subrepos", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "hdr/BUILD.gn": HEADER
+                    + 'source_set("hdr") {\n  public = [ "h.h" ]\n}\n',
+                    "hdr/h.h": "#pragma once\n",
+                    "consumer/BUILD.gn": HEADER
+                    + 'source_set("consumer") {\n  sources = [ "c.cc" ]\n}\n',
+                    "consumer/c.cc": '#include "subrepos/acme/hdr/h.h"\n',
+                },
+            )
+            pre = self._run_nested_migration_sanity(
+                tmpdir, sub_repo, sub_base, "subrepos/acme/hdr"
+            )
+            self.assertEqual(len(pre), 1, pre)
+            self.assertEqual(
+                pre[0]["category"], "target_blocked_by_unmigrated_deps"
+            )
+            self.assertIn("missing GN dependency edge", pre[0]["message"])
+            self.assertIn("subrepos/acme/consumer/c.cc", pre[0]["message"])
+
+            _write_file(
+                sub_repo,
+                "hdr/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "hdr",\n    hdrs = ["h.h"],\n)\n',
+            )
+            post = self._run_nested_migration_sanity(
+                tmpdir, sub_repo, sub_base, "subrepos/acme/hdr"
+            )
+            err_hits = [
+                f
+                for f in post
+                if f["category"] == "missing_gn_dependency_edge"
+                and f["severity"] == "error"
+            ]
+            self.assertEqual(len(err_hits), 1, post)
+            self.assertIn("subrepos/acme/consumer/c.cc", err_hits[0]["message"])
 
 
 if __name__ == "__main__":

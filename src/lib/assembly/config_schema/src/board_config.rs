@@ -377,6 +377,14 @@ pub struct BoardKernelConfig {
     #[serde(skip_serializing_if = "crate::common::is_true")]
     pub arm64_event_stream_enable: bool,
 
+    /// Let the kernel use the Arm Activity Monitors Unit counters
+    /// (`kernel.arm64.enable-amu`). Only enable this on a board whose firmware
+    /// lets the kernel read the AMU registers: where it traps them, the first
+    /// read can hang the CPU during boot. This has no effect in user builds,
+    /// where the kernel argument is not allowed.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
+    pub arm64_enable_amu: bool,
+
     /// This controls what serial port is used.  If provided, it overrides the
     /// serial port described by the system's bootdata.  The kernel debug serial
     /// port is a reserved resource and may not be used outside of the kernel.
@@ -410,6 +418,7 @@ impl Default for BoardKernelConfig {
             serial_mode: SerialMode::default(),
             quiet_early_boot: false,
             arm64_event_stream_enable: true,
+            arm64_enable_amu: false,
             serial: None,
             scheduler_prefer_little_cpus: false,
             halt_on_panic: false,
@@ -675,6 +684,7 @@ mod test {
                 scheduler_prefer_little_cpus: true,
                 halt_on_panic: false,
                 arm64_event_stream_enable: false,
+                arm64_enable_amu: false,
                 fair_starvation_detection: None,
             },
             platform: PlatformSettings {

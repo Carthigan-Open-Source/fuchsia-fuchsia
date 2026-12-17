@@ -174,7 +174,7 @@ def merge_text_policies(
     # Accumulate lines of input from all `input_file_paths` and sort them.
     unsorted_input_lines = set()
     for input_path in input_file_paths:
-        with open(input_path, mode="rt") as input_file:
+        with open(input_path) as input_file:
             unsorted_input_lines.update(extract_statements(input_file.read()))
     input_lines = sorted(unsorted_input_lines)
 
@@ -183,7 +183,7 @@ def merge_text_policies(
         raise ValueError("Policy attempts to define new initial SIDS")
 
     # Fetch the initial SIDs defined by the Reference Policy.
-    with open(initial_sids_path, mode="rt") as initial_sids_file:
+    with open(initial_sids_path) as initial_sids_file:
         initial_sids_lines = initial_sids_file.read().splitlines()
 
     # Accumulate input lines grouped according to which statement pattern
@@ -228,7 +228,7 @@ def merge_text_policies(
             f"Expected policy with {expected_num_lines} from {input_file_paths}, but filtered policy contains {actual_num_lines} lines"
         )
 
-    with open(output_file_path, mode="wt") as output_file:
+    with open(output_file_path, mode="w") as output_file:
         # All policies must begin with a `# handle_unknown ...` clause. Tests
         # usually implement "default deny" and allow what is necessary.
         output_file.write(f"# handle_unknown {handle_unknown}\n")
@@ -274,7 +274,7 @@ def main(argv: Sequence[str]) -> int:
 
     fragments = list(args.inputs)
     if args.fragments_manifest is not None:
-        with open(args.fragments_manifest, mode="rt", encoding="utf-8") as f:
+        with open(args.fragments_manifest, encoding="utf-8") as f:
             for line in f:
                 path = line.strip()
                 if path:
@@ -293,7 +293,7 @@ def main(argv: Sequence[str]) -> int:
             os.path.dirname(os.path.abspath(args.depfile)), exist_ok=True
         )
         all_deps = [args.initial_sids] + sorted(set(fragments))
-        with open(args.depfile, mode="wt", encoding="utf-8") as f:
+        with open(args.depfile, mode="w", encoding="utf-8") as f:
             f.write(f"{args.output}: {' '.join(all_deps)}\n")
 
     return 0

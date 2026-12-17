@@ -8,7 +8,6 @@
 #include "src/ui/scenic/lib/flatland/image_import/imported_collection.h"
 
 #include <lib/syslog/cpp/macros.h>
-#include <zircon/syscalls.h>
 
 namespace flatland {
 
@@ -30,13 +29,8 @@ uint32_t ImportedCollection::tiling_type() const {
 uint64_t ImportedCollection::per_buffer_bytes() const {
   const State s = state();
   FX_CHECK(s == State::kDisplayCapable || s == State::kGpuOnly);
-  return per_buffer_bytes_;
-}
-
-// static
-uint64_t ImportedCollection::VmoBytesPerBuffer(uint64_t sysmem_size_bytes) {
-  const uint64_t page_size = zx_system_get_page_size();
-  return (sysmem_size_bytes + page_size - 1) / page_size * page_size;
+  FX_DCHECK(image_constraints_.has_value());
+  return image_constraints_->raw_vmo_size();
 }
 
 }  // namespace flatland

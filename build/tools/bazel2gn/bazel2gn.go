@@ -499,6 +499,7 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 	var name string
 	var nameExpr syntax.Expr
 	var sharedLibName syntax.Expr
+	var versionScriptArg *syntax.BinaryExpr
 	var remainingArgs []*syntax.BinaryExpr
 	var wrappingConditions []string
 	var hasWithUnitTests bool
@@ -582,6 +583,11 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		if (bazelRule == "fx_cc_shared_library" || bazelRule == "fx_cc_shared_library_zx") && ident.Name == "shared_lib_name" {
 			// Converted to `output_name` by `fxCcSharedLibraryOutputNameToGN()`.
 			sharedLibName = binaryExpr.Y
+			continue
+		}
+		if (bazelRule == "fx_cc_shared_library" || bazelRule == "fx_cc_shared_library_zx") && ident.Name == "version_script" {
+			// Converted to `inputs` and `ldflags` by `fxCcSharedLibraryVersionScriptToGN()`.
+			versionScriptArg = binaryExpr
 			continue
 		}
 		if unsupportedAttrs[ident.Name] {
@@ -750,8 +756,34 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		}
 	}
 
+	var versionScriptLines []string
+	initLdflags := false
+	if versionScriptArg != nil {
+		hasUserLinkFlags := false
+		unconditionallyInitLdflags := false
+		for _, arg := range remainingArgs {
+			if arg.X.(*syntax.Ident).Name == "user_link_flags" {
+				hasUserLinkFlags = true
+				if attrUnconditionallyInitializesGNVarWithConfig(arg, bazelRule, cfg) {
+					unconditionallyInitLdflags = true
+				}
+			}
+		}
+		var err error
+		versionScriptLines, err = fxCcSharedLibraryVersionScriptToGN(bazelRule, versionScriptArg, hasUserLinkFlags, rawAttrs)
+		if err != nil {
+			return nil, err
+		}
+		if len(versionScriptLines) > 0 && hasUserLinkFlags && !unconditionallyInitLdflags {
+			initLdflags = true
+		}
+	}
+
 	if initDeps && !rawAttrsAssign(defaultExprsBefore, "deps") {
 		ret = append(ret, indent([]string{"deps = []"}, 1)...)
+	}
+	if initLdflags {
+		ret = append(ret, indent([]string{"ldflags = []"}, 1)...)
 	}
 	if len(defaultExprsBefore) > 0 {
 		ret = append(ret, indent(defaultExprsBefore, 1)...)
@@ -764,6 +796,10 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 			return nil, fmt.Errorf("converting Bazel attribute to GN: %v", err)
 		}
 		ret = append(ret, indent(lines, 1)...)
+	}
+
+	if len(versionScriptLines) > 0 {
+		ret = append(ret, indent(versionScriptLines, 1)...)
 	}
 
 	if len(extraExprs) > 0 {
@@ -1335,7 +1371,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		switch attrName {
 		case "visibility":
 			transformers = append(transformers, bazelVisibilityToGN)
-		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs", "expect_includes_deps":
+		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "extra_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs", "expect_includes_deps":
 			transformers = append(transformers, bazelDepToGN)
 		case "files":
 			if bazelRule == "resource_group" || bazelRule == "fuchsia_package_resource_group" {

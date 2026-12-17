@@ -480,6 +480,9 @@ type Test = flexible enum : uint32 {
     SERVER_RECEIVES_EPITAPH_FLEXIBLE_OPEN_PROTOCOL = 155;
     SERVER_RECEIVES_EPITAPH_FLEXIBLE_AJAR_PROTOCOL = 156;
     SERVER_RECEIVES_EPITAPH_FLEXIBLE_TWO_WAY_OPEN_PROTOCOL = 157;
+    SERVER_RECEIVES_TRUNCATED_EPITAPH = 193;
+    SERVER_RECEIVES_OVERSIZED_EPITAPH = 194;
+    SERVER_RECEIVES_EPITAPH_WITH_HANDLE = 195;
 
     // ////////////////////////////////////////////////////////////////////////
     // limit_tests.cc
@@ -571,5 +574,5 @@ type Test = flexible enum : uint32 {
     DROP_COMPLETER_WITHOUT_REPLYING = 187;
     PROTOCOL_PIPELINING = 188;
 
-    // Next available: 193
+    // Next available: 196
 };

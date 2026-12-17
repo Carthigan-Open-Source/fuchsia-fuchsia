@@ -18,7 +18,7 @@ def _compute_policy_hash(
     handle_unknown: str,
 ) -> tuple[str, str]:
     """Reads source text and returns (source_text, sha256_hash)."""
-    with open(source_path, mode="rt", encoding="utf-8") as f:
+    with open(source_path, encoding="utf-8") as f:
         source_content = f.read()
 
     hasher = hashlib.sha256()
@@ -81,7 +81,7 @@ def _write_depfile(
     if os.path.exists(source):
         deps.append(source)
     os.makedirs(os.path.dirname(os.path.abspath(depfile)), exist_ok=True)
-    with open(depfile, mode="wt", encoding="utf-8") as f:
+    with open(depfile, mode="w", encoding="utf-8") as f:
         f.write(f"{target}: {' '.join(deps)}\n")
 
 
@@ -170,7 +170,7 @@ def _verify_prebuilt(
 
 def _read_stored_hash(hash_file: str) -> str | None:
     if os.path.exists(hash_file):
-        with open(hash_file, mode="rt", encoding="utf-8") as f:
+        with open(hash_file, encoding="utf-8") as f:
             return f.read().strip()
     return None
 
@@ -303,7 +303,7 @@ def main(argv: Sequence[str]) -> int:
     )
 
     # Write candidate hash file in out-dir for manual copy workflows
-    with open(args.output + ".hash", mode="wt", encoding="utf-8") as f:
+    with open(args.output + ".hash", mode="w", encoding="utf-8") as f:
         f.write(f"{current_hash}\n")
 
     # 5. Bless or verify

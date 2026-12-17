@@ -387,23 +387,23 @@ TEST(TypesTest, PowerElementFromWireMissingLevels) {
 // with type "sag" into a ParentElement value.
 TEST(TypesTest, ParentElementFromNaturalWithSag) {
   fuchsia_hardware_power::ParentElement fidl = fuchsia_hardware_power::ParentElement::WithSag(
-      fuchsia_hardware_power::SagElement::kApplicationActivity);
+      fuchsia_hardware_power::SagElement::kExecutionState);
   zx::result parent_element = ParentElement::FromFidl(fidl);
   ASSERT_TRUE(parent_element.is_ok()) << parent_element.status_string();
   ASSERT_EQ(parent_element->type(), ParentElement::Type::kSag);
-  ASSERT_EQ(parent_element->GetSag(), std::optional<SagElement>{SagElement::kApplicationActivity});
+  ASSERT_EQ(parent_element->GetSag(), std::optional<SagElement>{SagElement::kExecutionState});
 }
 
 // Verify that `ParentElement::FromFidl()` can convert a fuchsia_hardware_power::wire::ParentElement
 // value with type "sag" into a ParentElement value.
 TEST(TypesTest, ParentElementFromWireWithSag) {
   auto fidl = fuchsia_hardware_power::wire::ParentElement::WithSag(
-      fuchsia_hardware_power::wire::SagElement::kApplicationActivity);
+      fuchsia_hardware_power::wire::SagElement::kExecutionState);
 
   zx::result parent_element = ParentElement::FromFidl(fidl);
   ASSERT_TRUE(parent_element.is_ok()) << parent_element.status_string();
   ASSERT_EQ(parent_element->type(), ParentElement::Type::kSag);
-  ASSERT_EQ(parent_element->GetSag(), std::optional<SagElement>{SagElement::kApplicationActivity});
+  ASSERT_EQ(parent_element->GetSag(), std::optional<SagElement>{SagElement::kExecutionState});
 }
 
 // Verify that `ParentElement::FromFidl()` can convert a fuchsia_hardware_power::ParentElement value

@@ -16,8 +16,8 @@ from typing import Sequence
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
 from honeydew.affordances.connectivity.wlan.core import wlan_core
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
@@ -102,7 +102,7 @@ class ChannelSwitchTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.access_point.stop_all_aps()
         try:
             await self.dut.wlan_policy_ap.stop_all()
-        except HoneydewWlanError as e:
+        except WlanError as e:
             # This is expected for devices without soft-AP support.
             self.log.info("Failed to stop soft APs: %s", e)
         await super().teardown_test()

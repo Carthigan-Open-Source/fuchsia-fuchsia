@@ -9,8 +9,5 @@ group("validator") {
 
 group("tests") {
   testonly = true
-  deps = [
-    "inspect:tests",
-    "logs:tests",
-  ]
+  deps = [ "inspect:tests" ]
 }

@@ -402,8 +402,9 @@ template("bazel_action") {
     _all_outputs = []
 
     foreach(entry, _copy_outputs) {
-      assert("$entry" != entry,
-             "`copy_outputs` items must be scopes, string found: \"$entry\"")
+      assert(type(entry) == "scope",
+             "`copy_outputs` items must be scopes, " + type(entry) +
+                 " found: $entry")
       assert(defined(entry.bazel),
              "`copy_outputs` scope requires bazel key: $entry")
       assert(defined(entry.ninja),
@@ -456,9 +457,9 @@ template("bazel_action") {
     }
 
     foreach(entry, _directory_outputs) {
-      assert(
-          "$entry" != entry,
-          "`directory_outputs` items must be scopes, string found: \"$entry\"")
+      assert(type(entry) == "scope",
+             "`directory_outputs` items must be scopes, " + type(entry) +
+                 " found: $entry")
       assert(defined(entry.bazel_dir),
              "`directory_outputs` scope requires bazel_dir key: $entry")
       assert(defined(entry.ninja_dir),
@@ -518,8 +519,9 @@ template("bazel_action") {
     }
 
     foreach(entry, _package_outputs) {
-      assert("$entry" != entry,
-             "`package_outputs` items must be scopes, string found: \"$entry\"")
+      assert(type(entry) == "scope",
+             "`package_outputs` items must be scopes, " + type(entry) +
+                 " found: $entry")
       assert(defined(entry.package_label),
              "`package_outputs` scope requires package_label key: $entry")
       assert(defined(entry.archive),
@@ -541,9 +543,9 @@ template("bazel_action") {
     }
 
     foreach(entry, _final_symlink_outputs) {
-      assert(
-          "$entry" != entry,
-          "`final_symlink_outputs` items must be scopes, string found: \"$entry\"")
+      assert(type(entry) == "scope",
+             "`final_symlink_outputs` items must be scopes, " + type(entry) +
+                 " found: $entry")
       assert(defined(entry.bazel),
              "`final_symlink_outputs` scope requires bazel key: $entry")
       assert(defined(entry.ninja),

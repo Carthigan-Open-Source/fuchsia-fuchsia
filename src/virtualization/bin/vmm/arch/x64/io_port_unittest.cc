@@ -9,14 +9,14 @@
 #include <gtest/gtest.h>
 
 #include "src/virtualization/bin/vmm/bits.h"
-#include "src/virtualization/bin/vmm/guest.h"
+#include "src/virtualization/bin/vmm/guest_fake.h"
 
 namespace {
 
 TEST(CmosHandler, WriteReadBootByte) {
-  Guest guest;
+  GuestFake guest;
   CmosHandler cmos_handler;
-  cmos_handler.Init(&guest);
+  ASSERT_EQ(cmos_handler.Init(&guest), ZX_OK);
 
   // Set the BootByte address as the current index, and set bit 0x80 which is the NMI disable bit.
   // The NMI disable bit should be ignored when determining the CMOS index.
@@ -44,9 +44,9 @@ TEST(CmosHandler, WriteReadBootByte) {
 }
 
 TEST(I8042Handler, SettingByteShutsdownVcpu) {
-  Guest guest;
+  GuestFake guest;
   I8042Handler handler;
-  handler.Init(&guest);
+  ASSERT_EQ(handler.Init(&guest), ZX_OK);
 
   // Writing to the data port just returns ZX_OK.
   ASSERT_EQ(handler.Write(0x0, IoValue::FromU8(0xfe)), ZX_OK);

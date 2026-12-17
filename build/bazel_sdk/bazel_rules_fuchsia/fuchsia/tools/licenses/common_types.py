@@ -29,7 +29,7 @@ class DictReader:
         self._location = location
 
     def create_from_file(file_path):
-        with open(file_path, "r") as input_file:
+        with open(file_path) as input_file:
             return DictReader(json.load(input_file), f"{file_path}")
 
     def _key_location(self, key):

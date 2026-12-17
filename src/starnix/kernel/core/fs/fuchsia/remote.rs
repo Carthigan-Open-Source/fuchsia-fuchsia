@@ -51,7 +51,7 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     __kernel_fsid_t, SYNC_IOC_MERGE, XATTR_NAME_SELINUX, errno, error, from_status_like_fdio,
-    fsverity_descriptor, mode, off_t, statfs,
+    fsverity_descriptor, gid_t, mode, off_t, statfs, uid_t,
 };
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
@@ -63,6 +63,73 @@ use syncio::zxio::{
 };
 use syncio::{AllocateMode, XattrSetMode, Zxio, zxio_fsverity_descriptor_t, zxio_node_attr_has_t};
 use zx::Counter;
+
+/// Optional mount-time overrides for reported node ownership and permission bits (`uid=`, `gid=`,
+/// `fmode=`, `dmode=`), permitted only on read-only mounts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NodeAttrOverrides {
+    uid: Option<uid_t>,
+    gid: Option<gid_t>,
+    fmode: Option<FileMode>,
+    dmode: Option<FileMode>,
+}
+
+impl NodeAttrOverrides {
+    fn is_empty(&self) -> bool {
+        self.uid.is_none() && self.gid.is_none() && self.fmode.is_none() && self.dmode.is_none()
+    }
+
+    fn apply(&self, info: &mut FsNodeInfo) {
+        if let Some(uid) = self.uid {
+            info.uid = uid;
+        }
+        if let Some(gid) = self.gid {
+            info.gid = gid;
+        }
+        let mode_override = if info.mode.is_dir() {
+            self.dmode
+        } else if info.mode.is_lnk() {
+            None
+        } else {
+            self.fmode
+        };
+        if let Some(perms) = mode_override {
+            info.mode = perms.with_type(info.mode.fmt());
+        }
+    }
+}
+
+fn parse_mode_option(options: &FileSystemOptions, name: &[u8]) -> Result<Option<FileMode>, Errno> {
+    let Some(raw) = options.params.get(name) else {
+        return Ok(None);
+    };
+    let mode = FileMode::from_string(raw.as_ref())?;
+    if mode.intersects(!FileMode::PERMISSIONS) {
+        return error!(EINVAL);
+    }
+    Ok(Some(mode))
+}
+
+/// Rejects any `uid`, `gid`, `fmode`, or `dmode` mount attribute override options with `EINVAL`.
+pub fn reject_attr_overrides(options: &FileSystemOptions) -> Result<(), Errno> {
+    parse_attr_overrides(options, true).map(|_| ())
+}
+
+fn parse_attr_overrides(
+    options: &FileSystemOptions,
+    writable: bool,
+) -> Result<NodeAttrOverrides, Errno> {
+    let overrides = NodeAttrOverrides {
+        uid: options.params.get_as::<uid_t>(b"uid")?,
+        gid: options.params.get_as::<gid_t>(b"gid")?,
+        fmode: parse_mode_option(options, b"fmode")?,
+        dmode: parse_mode_option(options, b"dmode")?,
+    };
+    if !overrides.is_empty() && writable {
+        return error!(EINVAL);
+    }
+    Ok(overrides)
+}
 
 pub(super) fn parse_casefold_option(options: &FileSystemOptions) -> Result<bool, Errno> {
     match options.params.get(FsStr::new(b"casefold")) {
@@ -77,12 +144,13 @@ pub fn new_remote_fs(
     options: FileSystemOptions,
 ) -> Result<FileSystemHandle, Errno> {
     parse_casefold_option(&options)?;
+    let read_only = options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY);
+    parse_attr_overrides(&options, !read_only)?;
     let kernel = current_task.kernel();
     let requested_path = std::str::from_utf8(&options.source)
         .map_err(|_| errno!(EINVAL, "source path is not utf8"))?;
     let mut open_rights = fio::PERM_READABLE;
     let mut create_flags = fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY;
-    let read_only = options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY);
     if !read_only {
         open_rights |= fio::PERM_WRITABLE;
         create_flags |= fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE;
@@ -130,11 +198,12 @@ fn new_remotefs_in_root_with_lease(
         rights,
     )
     .map_err(|e| errno!(EIO, format!("Failed to open root: {e}")))?;
-    RemoteFs::new_fs_with_lease(
+    RemoteFs::new_fs_with_name_and_lease(
         kernel,
         root.into_channel(),
         options,
         rights,
+        "remotefs",
         ns_lease,
         cache_negative_dentries,
     )
@@ -162,6 +231,9 @@ pub struct RemoteFs<I> {
     /// Whether the underlying remote filesystem supports POSIX.1e ACLs (only Fxfs as of 2026-12-14).
     supports_posix_acl: bool,
 
+    /// Mount-time overrides for reported node `uid`, `gid`, `fmode`, and `dmode`.
+    attr_overrides: NodeAttrOverrides,
+
     name: &'static str,
 
     _ns_lease: Option<NsMountLease>,
@@ -185,6 +257,11 @@ impl<I: 'static> RemoteFs<I> {
 
     fn has_remote_ids(fs: &FileSystem) -> bool {
         Self::try_from_fs(fs).is_some_and(|fs_ops| fs_ops.use_remote_ids)
+    }
+
+    fn attr_overrides(fs: &FileSystem) -> NodeAttrOverrides {
+        Self::try_from_fs(fs)
+            .map_or_else(NodeAttrOverrides::default, |fs_ops| fs_ops.attr_overrides)
     }
 }
 
@@ -440,13 +517,9 @@ impl<'a> LookupFactory<'a> {
             }
 
             let ops = create_ops(io, mode);
-            let child = FsNode::new_uncached(
-                node_id,
-                ops,
-                fs,
-                FsNodeInfo { rdev, ..FsNodeInfo::new(mode, owner) },
-                FsNodeFlags::empty(),
-            );
+            let mut info = FsNodeInfo { rdev, ..FsNodeInfo::new(mode, owner) };
+            RemoteFs::<I>::attr_overrides(fs).apply(&mut info);
+            let child = FsNode::new_uncached(node_id, ops, fs, info, FsNodeFlags::empty());
             if fsverity_enabled {
                 *child.fsverity.lock() = FsVerityState::FsVerity;
             }
@@ -559,7 +632,36 @@ impl<I: SyncIo> RemoteFs<I> {
         options: &FileSystemOptions,
         name: &'static str,
     ) -> Result<(RemoteFs<I>, Box<dyn FsNodeOps>, FsNodeInfo, u64), Errno> {
+        Self::new_with_io_internal(
+            root_io,
+            root_rights,
+            options,
+            name,
+            /* allow_attr_overrides= */ false,
+        )
+    }
+
+    fn new_with_io_internal(
+        root_io: I,
+        root_rights: fio::Flags,
+        options: &FileSystemOptions,
+        name: &'static str,
+        allow_attr_overrides: bool,
+    ) -> Result<(RemoteFs<I>, Box<dyn FsNodeOps>, FsNodeInfo, u64), Errno> {
+        const WRITABLE_RIGHTS: fio::Flags = fio::Flags::PERM_WRITE_BYTES
+            .union(fio::Flags::PERM_MODIFY_DIRECTORY)
+            .union(fio::Flags::PERM_UPDATE_ATTRIBUTES)
+            .union(fio::Flags::PERM_INHERIT_WRITE);
         let casefold = parse_casefold_option(options)?;
+        // Only plain `remotefs` mounts (`new_fs_with_name_and_lease`) accept `uid=`/`gid=`/
+        // `fmode=`/`dmode=`; reject them on wrapper filesystems (`remotevol`, `erofs`) and on any
+        // mount holding write or inherit-write rights.
+        let attr_overrides = if allow_attr_overrides {
+            parse_attr_overrides(options, root_rights.intersects(WRITABLE_RIGHTS))?
+        } else {
+            reject_attr_overrides(options)?;
+            NodeAttrOverrides::default()
+        };
         let vfs_type = root_io
             .query_filesystem()
             .ok()
@@ -569,6 +671,8 @@ impl<I: SyncIo> RemoteFs<I> {
             Some(fidl_fuchsia_fs::VfsType::Erofs) => (true, false, false),
             _ => (false, false, false),
         };
+        let supports_posix_acl =
+            supports_posix_acl && attr_overrides.fmode.is_none() && attr_overrides.dmode.is_none();
         if casefold && !supports_casefold {
             return error!(EINVAL);
         }
@@ -601,6 +705,7 @@ impl<I: SyncIo> RemoteFs<I> {
         if node_info.casefold && !casefold {
             return error!(EUCLEAN);
         }
+        attr_overrides.apply(&mut node_info);
 
         Ok((
             RemoteFs {
@@ -610,6 +715,7 @@ impl<I: SyncIo> RemoteFs<I> {
                 casefold,
                 cache_negative_dentries: false,
                 supports_posix_acl,
+                attr_overrides,
                 name,
                 _ns_lease: None,
             },
@@ -649,19 +755,40 @@ impl RemoteFs<RemoteIo> {
         options: FileSystemOptions,
         rights: fio::Flags,
     ) -> Result<FileSystemHandle, Errno> {
-        Self::new_fs_with_lease(kernel, root, options, rights, None, false)
+        Self::new_fs_with_name(kernel, root, options, rights, "remotefs")
     }
 
-    fn new_fs_with_lease(
+    /// Creates a `RemoteFs` registered under a custom filesystem `name`.
+    ///
+    /// Custom names do not inherit the `"remotefs"` SELinux labeling fallback. Attribute override
+    /// mount options (`uid`, `gid`, `fmode`, `dmode`) require read-only rights (`rights` must not
+    /// grant any writable access).
+    pub fn new_fs_with_name(
         kernel: &Kernel,
         root: zx::Channel,
         options: FileSystemOptions,
         rights: fio::Flags,
+        name: &'static str,
+    ) -> Result<FileSystemHandle, Errno> {
+        Self::new_fs_with_name_and_lease(kernel, root, options, rights, name, None, false)
+    }
+
+    fn new_fs_with_name_and_lease(
+        kernel: &Kernel,
+        root: zx::Channel,
+        options: FileSystemOptions,
+        rights: fio::Flags,
+        name: &'static str,
         ns_lease: Option<NsMountLease>,
         cache_negative_dentries: bool,
     ) -> Result<FileSystemHandle, Errno> {
-        let (mut remotefs, root_node, info, node_id) =
-            RemoteFs::new(root, rights, &options, "remotefs")?;
+        let (mut remotefs, root_node, info, node_id) = Self::new_with_io_internal(
+            RemoteIo::new(fio::NodeSynchronousProxy::new(root)),
+            rights,
+            &options,
+            name,
+            /* allow_attr_overrides= */ true,
+        )?;
         remotefs.cache_negative_dentries = cache_negative_dentries;
         remotefs._ns_lease = ns_lease;
 
@@ -780,8 +907,9 @@ impl<I: SyncIo> BaseNode<I> {
             casefold: has.contains(FsNodeAttrFlags::CASEFOLD).then_some(info.casefold),
             encryption_policy: if has.contains(FsNodeAttrFlags::ENCRYPTION_POLICY) {
                 info.encryption_policy.map(|p| fio::FscryptPolicy {
-                    key_identifier: p.key_identifier,
-                    flags: fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits()),
+                    key_identifier: Some(p.key_identifier),
+                    flags: Some(fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits())),
+                    ..Default::default()
                 })
             } else {
                 None
@@ -1411,10 +1539,14 @@ fn update_info_from_fidl(
     if let Some(casefold) = mutable.casefold {
         info.casefold = casefold;
     }
-    if let Some(policy) = mutable.encryption_policy {
+    if let Some(policy) = &mutable.encryption_policy
+        && let Some(key_identifier) = policy.key_identifier
+    {
         info.encryption_policy = Some(crate::vfs::FscryptNodePolicy {
-            key_identifier: policy.key_identifier,
-            flags: crate::vfs::FscryptPolicyFlags::from_bits_retain(policy.flags.bits()),
+            key_identifier,
+            flags: crate::vfs::FscryptPolicyFlags::from_bits_retain(
+                policy.flags.unwrap_or_default().bits(),
+            ),
         });
     }
 }
@@ -2116,18 +2248,11 @@ impl<D: SyncIoDirectory> FileOps for RemoteDirectoryObject<D> {
         file: &FileObject,
         current_task: &CurrentTask,
     ) -> Result<Option<zx::NullableHandle>, Errno> {
-        // If expose a handle to a directory to a Fuchsia component, we trust that it will not
-        // modify the directory in a way that will confuse Starnix.
-        match self.0.clone_proxy().map_err(map_sync_io_client_error)? {
-            Some(proxy) => Ok(Some(proxy.into_channel().into())),
-            None => serve_file_tagged(
-                current_task,
-                file,
-                current_task.current_creds().clone(),
-                "remote_files",
-            )
-            .map(|c| Some(c.0.into_channel().into())),
-        }
+        // Proxy remote directories via the Starnix file server (matching `RemoteFileObject` and
+        // `FileOps::to_handle`) so both FIDL-backed and in-process `SyncIo` backends enforce
+        // Starnix credentials and never export writable directory rights.
+        serve_file_tagged(current_task, file, current_task.current_creds().clone(), "remote_files")
+            .map(|c| Some(c.0.into_channel().into()))
     }
 }
 
@@ -3076,17 +3201,19 @@ mod test {
     use super::*;
     use crate::fs::tmpfs::TmpFs;
     use crate::mm::{DesiredAddress, MappingOptions, MemoryAccessorExt, PAGE_SIZE};
+    use crate::security::PermissionFlags;
     use crate::task::KernelFeatures;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use crate::vfs::socket::{SocketFile, SocketMessageFlags};
     use crate::vfs::{
-        DirectoryMode, EpollFileObject, FdFlags, LookupContext, Namespace, SymlinkMode,
-        TimeUpdateType, UnlinkKind, WhatToMount,
+        CheckAccessReason, DirectoryMode, EpollFileObject, FdFlags, LookupContext, Namespace,
+        NamespaceNode, PosixAclEntry, PosixAclTag, SymlinkMode, TimeUpdateType, UnlinkKind,
+        WhatToMount,
     };
     use assert_matches::assert_matches;
-    use fidl::endpoints::{ServerEnd, create_request_stream};
+    use fidl::endpoints::{ClientEnd, ServerEnd, create_proxy, create_request_stream};
     use fidl_fuchsia_io as fio;
     use flyweights::FlyByteStr;
     use fuchsia_async as fasync;
@@ -3096,7 +3223,7 @@ mod test {
     use starnix_sync::{FsNodeInfoLevel, Mutex};
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, Credentials};
     use starnix_uapi::errors::EINVAL;
-    use starnix_uapi::file_mode::mode;
+    use starnix_uapi::file_mode::{Access, mode};
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::vfs::{EpollEvent, FdEvents};
@@ -6111,11 +6238,12 @@ mod test {
                 let ro = fio::PERM_READABLE | fio::PERM_EXECUTABLE;
 
                 // Enabled RemoteFs caches ENOENT and skips pre-lookup on create.
-                let fs = RemoteFs::new_fs_with_lease(
+                let fs = RemoteFs::new_fs_with_name_and_lease(
                     current_task.kernel(),
                     leased_client.into_channel(),
                     opts(),
                     rw,
+                    "remotefs",
                     None,
                     true,
                 )
@@ -7351,6 +7479,113 @@ mod test {
         }
     }
 
+    async fn assert_dir_open_readable(dir_proxy: &fio::DirectoryProxy, path: &str) {
+        let (child_ro, child_ro_server) = fidl::endpoints::create_proxy::<fio::FileMarker>();
+        dir_proxy
+            .open(
+                path,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                &fio::Options::default(),
+                child_ro_server.into_channel(),
+            )
+            .expect("open readable child fidl");
+        assert!(
+            child_ro
+                .get_attributes(fio::NodeAttributesQuery::MODE)
+                .await
+                .expect("child get_attributes fidl")
+                .is_ok()
+        );
+        let _ = child_ro.close().await;
+    }
+
+    async fn assert_dir_open_denied(
+        dir_proxy: &fio::DirectoryProxy,
+        path: &str,
+        flags: fio::Flags,
+    ) {
+        let (node_proxy, node_server) = fidl::endpoints::create_proxy::<fio::NodeMarker>();
+        dir_proxy
+            .open(
+                path,
+                flags | fio::Flags::FLAG_SEND_REPRESENTATION,
+                &fio::Options::default(),
+                node_server.into_channel(),
+            )
+            .expect("open disallowed child fidl");
+        let mut events = node_proxy.take_event_stream();
+        let err = events.next().await.expect("event").expect_err("expected epitaph");
+        assert!(
+            matches!(
+                err,
+                fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(Err(zx::Status::ACCESS_DENIED)),
+                    ..
+                }
+            ),
+            "expected ACCESS_DENIED for open({path:?}, {flags:?}), got {err:?}"
+        );
+    }
+
+    async fn assert_dir_to_handle_is_read_only(
+        current_task: &CurrentTask,
+        dir_file: &FileObject,
+        expected_child: Option<&str>,
+    ) {
+        let unlink_name = expected_child.unwrap_or("nonexistent");
+        let handle = dir_file.to_handle(current_task).expect("to_handle failed").expect("handle");
+        let dir_proxy = ClientEnd::<fio::DirectoryMarker>::new(handle.into()).into_proxy();
+        assert!(
+            dir_proxy
+                .get_attributes(fio::NodeAttributesQuery::MODE)
+                .await
+                .expect("get_attributes fidl")
+                .is_ok()
+        );
+        if let Some(child_name) = expected_child {
+            assert!(
+                fuchsia_fs::directory::dir_contains(&dir_proxy, child_name)
+                    .await
+                    .expect("dir_contains")
+            );
+            assert_dir_open_readable(&dir_proxy, child_name).await;
+
+            for disallowed_flags in [
+                fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+            ] {
+                assert_dir_open_denied(&dir_proxy, child_name, disallowed_flags).await;
+            }
+        }
+        assert_dir_open_denied(
+            &dir_proxy,
+            "new_child",
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MUST_CREATE,
+        )
+        .await;
+        assert_eq!(
+            dir_proxy
+                .update_attributes(&fio::MutableNodeAttributes {
+                    mode: Some(0o700),
+                    ..Default::default()
+                })
+                .await
+                .expect("update_attributes fidl")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::BAD_HANDLE)
+        );
+        assert_eq!(
+            dir_proxy
+                .unlink(unlink_name, &fio::UnlinkOptions::default())
+                .await
+                .expect("unlink fidl")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+        let _ = dir_proxy.close().await;
+        drop(dir_proxy);
+    }
+
     #[::fuchsia::test]
     async fn test_remote_fs_new_with_mock_sync_io() {
         spawn_kernel_and_run(async |current_task| {
@@ -7383,11 +7618,117 @@ mod test {
             assert_eq!(stat.f_bsize as u64, 4096);
             assert_eq!(stat.f_blocks, 256); // 1024 * 1024 / 4096
 
-            // Check to_handle falls back when clone_proxy returns None
-            let handle = file.to_handle(&current_task).expect("to_handle failed");
-            assert!(handle.is_some());
+            // Check to_handle serves the directory read-only.
+            assert_dir_to_handle_is_read_only(&current_task, &file, None).await;
         })
         .await;
+    }
+
+    /// Runs `TestFixture` on a dedicated `LocalExecutor` thread so `file_server` handlers (which
+    /// run on `kernel.kthreads.ehandle()`, the test's `LocalExecutor`) cannot deadlock against
+    /// in-process Fxfs.
+    async fn start_remote_fixture(create_child: bool) -> (zx::Channel, impl FnOnce()) {
+        let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = futures::channel::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let mut executor = fasync::LocalExecutor::default();
+            executor.run_singlethreaded(async move {
+                let fixture = TestFixture::new().await;
+                if create_child {
+                    let child_proxy = fuchsia_fs::directory::open_file(
+                        fixture.root(),
+                        "child",
+                        fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MUST_CREATE,
+                    )
+                    .await
+                    .expect("create child");
+                    child_proxy.close().await.expect("close fidl").expect("close");
+                    drop(child_proxy);
+                }
+                let (server, client) = zx::Channel::create();
+                fixture.root().clone(server.into()).expect("clone failed");
+                ready_tx.send(client).expect("send root client");
+                let _ = shutdown_rx.await;
+                fixture.close().await;
+            });
+        });
+        let root_client = ready_rx.await.expect("fixture ready");
+        let close = move || {
+            let _ = shutdown_tx.send(());
+            thread.join().expect("fixture thread join");
+        };
+        (root_client, close)
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_directory_to_handle_is_read_only() {
+        let (client, close_fixture) = start_remote_fixture(false).await;
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let fs = RemoteFs::new_fs(
+                &kernel,
+                client,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("new_fs failed");
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+            root.create_node(
+                &current_task,
+                "child".into(),
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                DeviceId::NONE,
+            )
+            .expect("create_node child failed");
+            root.create_node(
+                &current_task,
+                "restricted".into(),
+                FileMode::IFREG | FileMode::from_bits(0o600),
+                DeviceId::NONE,
+            )
+            .expect("create_node restricted failed");
+
+            let dir_file =
+                root.open(&current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            assert_dir_to_handle_is_read_only(&current_task, &dir_file, Some("child")).await;
+
+            // Verify `to_handle` enforces the caller's Starnix credentials rather than root:
+            // under an unprivileged UID, opening the `0o644` child succeeds while opening the
+            // root-owned `0o600` child fails with `ACCESS_DENIED`.
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            let handle =
+                dir_file.to_handle(&current_task).expect("unprivileged to_handle").expect("handle");
+            let unpriv_proxy = ClientEnd::<fio::DirectoryMarker>::new(handle.into()).into_proxy();
+            assert_dir_open_readable(&unpriv_proxy, "child").await;
+            assert_dir_open_denied(
+                &unpriv_proxy,
+                "restricted",
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            )
+            .await;
+            let _ = unpriv_proxy.close().await;
+            drop(unpriv_proxy);
+        })
+        .await;
+
+        close_fixture();
+    }
+
+    #[::fuchsia::test]
+    async fn test_new_remote_file_rdwr_directory_to_handle_is_read_only() {
+        let (client, close_fixture) = start_remote_fixture(true).await;
+
+        spawn_kernel_and_run(async move |current_task| {
+            let dir_file = new_remote_file(&current_task, client.into(), OpenFlags::RDWR)
+                .expect("new_remote_file failed");
+            assert!(dir_file.flags().can_write());
+            assert_dir_to_handle_is_read_only(&current_task, &dir_file, Some("child")).await;
+        })
+        .await;
+
+        close_fixture();
     }
 
     #[::fuchsia::test]
@@ -8790,5 +9131,368 @@ mod test {
             }
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_fs_attr_overrides() {
+        let fixture = TestFixture::new().await;
+        // Create a file directly via fuchsia.io without POSIX mode/uid/gid attributes (matching a
+        // Fuchsia writer component).
+        let (fuchsia_file, fuchsia_file_server) = create_proxy::<fio::FileMarker>();
+        fixture
+            .root()
+            .open(
+                "fuchsia_file",
+                fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::Flags::PROTOCOL_FILE,
+                &fio::Options::default(),
+                fuchsia_file_server.into_channel(),
+            )
+            .expect("open fuchsia_file");
+        fuchsia_file.close().await.expect("close fidl").expect("close fuchsia_file");
+
+        let clone_root = || {
+            let (server, client) = zx::Channel::create();
+            fixture.root().clone(server.into()).expect("clone failed");
+            client
+        };
+        let rw_client = clone_root();
+        let ro_client = clone_root();
+        let partial_client = clone_root();
+        let fmode_only_client = clone_root();
+        let dmode_only_client = clone_root();
+
+        let acl = PosixAcl::new(vec![
+            PosixAclEntry { tag: PosixAclTag::UserObj, perm: Access::READ.union(Access::WRITE) },
+            PosixAclEntry { tag: PosixAclTag::User(100010), perm: Access::READ },
+            PosixAclEntry { tag: PosixAclTag::GroupObj, perm: Access::EXIST },
+            PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ },
+            PosixAclEntry { tag: PosixAclTag::Other, perm: Access::EXIST },
+        ])
+        .expect("valid ACL");
+
+        spawn_kernel_and_run(async move |current_task| {
+            fn check_uid_read(
+                current_task: &CurrentTask,
+                node: &NamespaceNode,
+                uid: u32,
+                expected: Result<(), Errno>,
+            ) {
+                let prev = Credentials::clone(&current_task.current_creds());
+                current_task.set_creds(Credentials::with_ids(uid, uid));
+                let res = node.entry.node.check_access(
+                    current_task,
+                    &node.mount,
+                    PermissionFlags::READ,
+                    CheckAccessReason::Access,
+                    node.entry.as_ref(),
+                );
+                current_task.set_creds(prev);
+                assert_eq!(res, expected);
+            }
+            fn lookup_no_follow(
+                current_task: &CurrentTask,
+                root: &NamespaceNode,
+                name: &str,
+            ) -> NamespaceNode {
+                root.lookup_child(
+                    current_task,
+                    &mut LookupContext::new(SymlinkMode::NoFollow),
+                    name.into(),
+                )
+                .expect("lookup child")
+            }
+
+            let kernel = current_task.kernel();
+            let rw_fs = RemoteFs::new_fs(
+                &kernel,
+                rw_client,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("rw new_fs failed");
+            let rw_ns = Namespace::new(rw_fs);
+            let rw_root = rw_ns.root();
+
+            let file = rw_root
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                .expect("create file");
+            file.entry.node.chown(current_task, &file.mount, Some(1), Some(2)).expect("chown");
+
+            let acl_file = rw_root
+                .create_node(current_task, "acl_file".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                .expect("create acl_file");
+            acl_file
+                .entry
+                .node
+                .chown(current_task, &acl_file.mount, Some(1), Some(2))
+                .expect("chown acl_file");
+            acl_file
+                .entry
+                .node
+                .set_xattr(
+                    current_task,
+                    &acl_file.mount,
+                    PosixAclKind::Access.xattr_name(),
+                    &acl.to_xattr(),
+                    XattrOp::Set,
+                )
+                .expect("set POSIX ACL");
+
+            let dir = rw_root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o700), DeviceId::NONE)
+                .expect("create dir");
+            dir.entry.node.chown(current_task, &dir.mount, Some(3), Some(4)).expect("chown");
+
+            let fifo = rw_root
+                .create_node(current_task, "fifo".into(), mode!(IFIFO, 0o600), DeviceId::NONE)
+                .expect("create fifo");
+            fifo.entry.node.chown(current_task, &fifo.mount, Some(5), Some(6)).expect("chown fifo");
+
+            rw_root.create_symlink(current_task, "link".into(), "file".into()).expect("symlink");
+
+            // Full override on a read-only mount with a custom filesystem name.
+            let ro_fs = RemoteFs::new_fs_with_name(
+                &kernel,
+                ro_client,
+                FileSystemOptions {
+                    source: FlyByteStr::new(b"/"),
+                    params: MountParams::parse(b"uid=1036,gid=1007,dmode=0750,fmode=0640".into())
+                        .expect("parse params"),
+                    ..Default::default()
+                },
+                fio::PERM_READABLE,
+                "custom_remotefs",
+            )
+            .expect("ro new_fs_with_name failed");
+            assert_eq!(ro_fs.name(), "custom_remotefs");
+            assert!(!ro_fs.supports_posix_acl());
+            let ro_ns = Namespace::new(ro_fs);
+            let ro_root = ro_ns.root();
+
+            {
+                let info = ro_root.entry.node.info();
+                assert_eq!(info.uid, 1036);
+                assert_eq!(info.gid, 1007);
+                assert_eq!(info.mode, mode!(IFDIR, 0o750));
+            }
+            for (name, expected_mode) in [
+                ("file", mode!(IFREG, 0o640)),
+                ("fuchsia_file", mode!(IFREG, 0o640)),
+                ("dir", mode!(IFDIR, 0o750)),
+                ("fifo", mode!(IFIFO, 0o640)),
+                ("link", mode!(IFLNK, 0o777)),
+            ] {
+                let child = lookup_no_follow(current_task, &ro_root, name);
+                let info = child.entry.node.info();
+                assert_eq!(info.uid, 1036, "uid mismatch for {name}");
+                assert_eq!(info.gid, 1007, "gid mismatch for {name}");
+                assert_eq!(info.mode, expected_mode, "mode mismatch for {name}");
+            }
+
+            // Ownership-only override preserves backing modes and keeps POSIX ACL support active.
+            let partial_fs = RemoteFs::new_fs(
+                &kernel,
+                partial_client,
+                FileSystemOptions {
+                    source: FlyByteStr::new(b"/"),
+                    params: MountParams::parse(b"uid=42".into()).expect("parse params"),
+                    ..Default::default()
+                },
+                fio::PERM_READABLE,
+            )
+            .expect("partial new_fs failed");
+            assert!(partial_fs.supports_posix_acl());
+            let partial_ns = Namespace::new(partial_fs);
+            let partial_file = lookup_no_follow(current_task, &partial_ns.root(), "file");
+            {
+                let info = partial_file.entry.node.info();
+                assert_eq!(info.uid, 42);
+                assert_eq!(info.gid, 2);
+                assert_eq!(info.mode, mode!(IFREG, 0o600));
+            }
+            let partial_acl_file = lookup_no_follow(current_task, &partial_ns.root(), "acl_file");
+            assert_eq!(
+                partial_acl_file
+                    .entry
+                    .node
+                    .get_posix_acl(current_task, PosixAclKind::Access)
+                    .expect("get ACL")
+                    .as_deref(),
+                Some(&acl)
+            );
+            check_uid_read(current_task, &partial_acl_file, 100010, Ok(()));
+
+            // Setting only `fmode=` or only `dmode=` disables POSIX ACL support and hides/ignores
+            // existing backing ACLs, while overriding only the matching node kinds.
+            for (client, raw_param, expected_file_mode, expected_dir_mode, expected_fifo_mode) in [
+                (
+                    fmode_only_client,
+                    b"fmode=0640".as_slice(),
+                    mode!(IFREG, 0o640),
+                    mode!(IFDIR, 0o700),
+                    mode!(IFIFO, 0o640),
+                ),
+                (
+                    dmode_only_client,
+                    b"dmode=0750".as_slice(),
+                    mode!(IFREG, 0o600),
+                    mode!(IFDIR, 0o750),
+                    mode!(IFIFO, 0o600),
+                ),
+            ] {
+                let mode_fs = RemoteFs::new_fs(
+                    &kernel,
+                    client,
+                    FileSystemOptions {
+                        source: FlyByteStr::new(b"/"),
+                        params: MountParams::parse(raw_param.into()).expect("parse params"),
+                        ..Default::default()
+                    },
+                    fio::PERM_READABLE,
+                )
+                .expect("mode-only new_fs failed");
+                assert!(!mode_fs.supports_posix_acl(), "ACL enabled for {raw_param:?}");
+                let mode_ns = Namespace::new(mode_fs);
+                let mode_root = mode_ns.root();
+                assert_eq!(
+                    lookup_no_follow(current_task, &mode_root, "file").entry.node.info().mode,
+                    expected_file_mode
+                );
+                assert_eq!(
+                    lookup_no_follow(current_task, &mode_root, "dir").entry.node.info().mode,
+                    expected_dir_mode
+                );
+                assert_eq!(
+                    lookup_no_follow(current_task, &mode_root, "fifo").entry.node.info().mode,
+                    expected_fifo_mode
+                );
+                let mode_acl_file = lookup_no_follow(current_task, &mode_root, "acl_file");
+                assert_eq!(
+                    mode_acl_file
+                        .entry
+                        .node
+                        .get_posix_acl(current_task, PosixAclKind::Access)
+                        .expect("get ACL"),
+                    None,
+                    "backing ACL must be hidden for {raw_param:?}",
+                );
+                check_uid_read(current_task, &mode_acl_file, 100010, error!(EACCES));
+            }
+
+            // `new_remote_fs` rejects writable mounts and invalid/valueless override options
+            // upfront before opening any namespace directory.
+            for (flags, raw) in [
+                (FileSystemFlags::empty(), b"uid=1036".as_slice()),
+                (FileSystemFlags::empty(), b"fmode=0640"),
+                (FileSystemFlags::RDONLY, b"uid"),
+                (FileSystemFlags::RDONLY, b"fmode=640"),
+            ] {
+                let options = FileSystemOptions {
+                    source: FlyByteStr::new(b"/nonexistent"),
+                    flags: flags.into(),
+                    params: MountParams::parse(raw.into()).expect("parse params"),
+                    ..Default::default()
+                };
+                assert_eq!(new_remote_fs(current_task, options).unwrap_err(), errno!(EINVAL));
+            }
+        })
+        .await;
+
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_fs_attr_overrides_validation() {
+        let make_opts = |raw: &[u8]| FileSystemOptions {
+            params: MountParams::parse(raw.into()).expect("parse params"),
+            ..Default::default()
+        };
+
+        // Public `RemoteFs::new_with_io` (used by wrapper filesystems such as `remotevol` and
+        // `erofs`) rejects all attribute override options even on read-only mounts.
+        for raw in
+            [b"uid=1036".as_slice(), b"gid=1007", b"fmode=0640", b"dmode=0750", b"uid", b"fmode"]
+        {
+            assert_eq!(
+                RemoteFs::new_with_io(
+                    MockSyncIo { id: 1 },
+                    fio::PERM_READABLE,
+                    &make_opts(raw),
+                    "remotefs",
+                )
+                .err(),
+                Some(errno!(EINVAL)),
+                "expected EINVAL from wrapper new_with_io for {raw:?}",
+            );
+        }
+
+        // Attribute overrides are rejected on mounts with any write or inherit-write right
+        // (including individual subsets of `PERM_WRITABLE`).
+        for write_flag in [
+            fio::PERM_WRITABLE,
+            fio::Flags::PERM_WRITE_BYTES,
+            fio::Flags::PERM_MODIFY_DIRECTORY,
+            fio::Flags::PERM_UPDATE_ATTRIBUTES,
+            fio::Flags::PERM_INHERIT_WRITE,
+        ] {
+            for raw in [b"uid=1036".as_slice(), b"gid=1007", b"fmode=0640", b"dmode=0750"] {
+                assert_eq!(
+                    RemoteFs::new_with_io_internal(
+                        MockSyncIo { id: 1 },
+                        fio::PERM_READABLE | write_flag,
+                        &make_opts(raw),
+                        "remotefs",
+                        /* allow_attr_overrides= */ true,
+                    )
+                    .err(),
+                    Some(errno!(EINVAL)),
+                    "expected EINVAL for {write_flag:?} with option {raw:?}",
+                );
+            }
+        }
+
+        // Valueless flags, malformed values, non-`0`-prefixed octal modes, and file-type bits are
+        // rejected even on read-only plain `remotefs` mounts.
+        for raw in [
+            b"uid".as_slice(),
+            b"gid",
+            b"fmode",
+            b"dmode",
+            b"uid=abc",
+            b"gid=-1",
+            b"fmode=640",
+            b"fmode=0999",
+            b"fmode=0100640",
+            b"dmode=040750",
+        ] {
+            assert_eq!(
+                RemoteFs::new_with_io_internal(
+                    MockSyncIo { id: 1 },
+                    fio::PERM_READABLE,
+                    &make_opts(raw),
+                    "remotefs",
+                    /* allow_attr_overrides= */ true,
+                )
+                .err(),
+                Some(errno!(EINVAL)),
+                "expected EINVAL for invalid mount option {raw:?}",
+            );
+        }
+
+        // Valid read-only override on plain `remotefs` succeeds and updates root node info.
+        let (_, _, info, _) = RemoteFs::new_with_io_internal(
+            MockSyncIo { id: 1 },
+            fio::PERM_READABLE,
+            &make_opts(b"uid=1036,gid=1007,dmode=0750"),
+            "remotefs",
+            /* allow_attr_overrides= */ true,
+        )
+        .expect("valid read-only attr override");
+        assert_eq!(info.uid, 1036);
+        assert_eq!(info.gid, 1007);
+        assert_eq!(info.mode, mode!(IFDIR, 0o750));
     }
 }

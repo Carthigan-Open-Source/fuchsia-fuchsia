@@ -684,37 +684,37 @@ generated_file("gn_build_variables_for_bazel") {
   _asan_default_options = asan_default_options
   if (_asan_default_options == "") {
     _asan_default_options = []
-  } else if (_asan_default_options == "$_asan_default_options") {
+  } else if (type(_asan_default_options) == "string") {
     _asan_default_options = [ _asan_default_options ]
   }
   _hwasan_default_options = hwasan_default_options
   if (_hwasan_default_options == "") {
     _hwasan_default_options = []
-  } else if (_hwasan_default_options == "$_hwasan_default_options") {
+  } else if (type(_hwasan_default_options) == "string") {
     _hwasan_default_options = [ _hwasan_default_options ]
   }
   _lsan_default_options = lsan_default_options
   if (_lsan_default_options == "") {
     _lsan_default_options = []
-  } else if (_lsan_default_options == "$_lsan_default_options") {
+  } else if (type(_lsan_default_options) == "string") {
     _lsan_default_options = [ _lsan_default_options ]
   }
   _scudo_default_options = scudo_default_options
   if (_scudo_default_options == "") {
     _scudo_default_options = []
-  } else if (_scudo_default_options == "$_scudo_default_options") {
+  } else if (type(_scudo_default_options) == "string") {
     _scudo_default_options = [ _scudo_default_options ]
   }
   _tsan_default_options = tsan_default_options
   if (_tsan_default_options == "") {
     _tsan_default_options = []
-  } else if (_tsan_default_options == "$_tsan_default_options") {
+  } else if (type(_tsan_default_options) == "string") {
     _tsan_default_options = [ _tsan_default_options ]
   }
   _ubsan_default_options = ubsan_default_options
   if (_ubsan_default_options == "") {
     _ubsan_default_options = []
-  } else if (_ubsan_default_options == "$_ubsan_default_options") {
+  } else if (type(_ubsan_default_options) == "string") {
     _ubsan_default_options = [ _ubsan_default_options ]
   }
 

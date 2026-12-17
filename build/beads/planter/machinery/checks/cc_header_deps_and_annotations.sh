@@ -1017,13 +1017,245 @@ def _norm_bz_cc_dep(lab, cur_pkg):
     return ""
 
 
+# Extract macro defines from a C/C++ Bazel rule block (`defines`, and optionally
+# `local_defines` / `-D` in `copts`) as `{macro: bool}` (`False` when `=0`).
+def _extract_cc_target_defines(block, transitive_only=False):
+    defs = {}
+    attrs = ("defines",) if transitive_only else ("defines", "local_defines")
+    for attr in attrs:
+        for item in list_attr(block, attr):
+            name, sep, val = item.partition("=")
+            name = name.strip()
+            if name:
+                defs[name] = False if (sep and val.strip() == "0") else True
+    if not transitive_only:
+        for opt in list_attr(block, "copts"):
+            m_d = re.match(
+                r"^-D([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$", opt.strip()
+            )
+            if m_d:
+                val = m_d.group(2)
+                defs[m_d.group(1)] = (
+                    False if (val is not None and val.strip() == "0") else True
+                )
+    return defs
+
+
+_PP_TOKEN_RE = re.compile(
+    r"defined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"
+    r"|defined\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"|&&|\|\||[()!]"
+    r"|([A-Za-z_][A-Za-z0-9_]*)"
+    r"|([0-9]+)"
+    r"|(\S+)"
+)
+_PREDEFINED_OR_BUILD_MODE_MACROS = {"NDEBUG", "DEBUG"}
+
+
+def _is_unknown_pp_macro(sym):
+    return sym.startswith("_") or sym in _PREDEFINED_OR_BUILD_MODE_MACROS
+
+
+# Evaluate a simple C preprocessor `#if` expression under `known_defines`.
+# Returns `True`, `False`, or `None` when the expression depends on unknown
+# macros or unsupported operators (conservatively treated as potentially active).
+def _eval_pp_expr(expr, known_defines):
+    cleaned = re.sub(r"/\*.*?\*/", " ", expr)
+    cleaned = re.sub(r"//.*", "", cleaned).strip()
+    if not cleaned:
+        return None
+    tokens = []
+    pos = 0
+    for m in _PP_TOKEN_RE.finditer(cleaned):
+        if m.group(5):
+            return None
+        if m.group(1) or m.group(2):
+            sym = m.group(1) or m.group(2)
+            val = (
+                None
+                if _is_unknown_pp_macro(sym)
+                else (sym in known_defines)
+            )
+            tokens.append(("VAL", val))
+        elif m.group(3):
+            sym = m.group(3)
+            if sym == "defined":
+                return None
+            val = (
+                None
+                if _is_unknown_pp_macro(sym)
+                else known_defines.get(sym, False)
+            )
+            tokens.append(("VAL", val))
+        elif m.group(4):
+            tokens.append(("VAL", int(m.group(4)) != 0))
+        else:
+            tokens.append((m.group(0), m.group(0)))
+        pos = m.end()
+    if not tokens or cleaned[pos:].strip():
+        return None
+
+    idx = [0]
+
+    def _peek():
+        return tokens[idx[0]] if idx[0] < len(tokens) else (None, None)
+
+    def _parse_or():
+        val = _parse_and()
+        while _peek()[0] == "||":
+            idx[0] += 1
+            rhs = _parse_and()
+            if val is True or rhs is True:
+                val = True
+            elif val is False and rhs is False:
+                val = False
+            else:
+                val = None
+        return val
+
+    def _parse_and():
+        val = _parse_unary()
+        while _peek()[0] == "&&":
+            idx[0] += 1
+            rhs = _parse_unary()
+            if val is False or rhs is False:
+                val = False
+            elif val is True and rhs is True:
+                val = True
+            else:
+                val = None
+        return val
+
+    def _parse_unary():
+        tok, _ = _peek()
+        if tok == "!":
+            idx[0] += 1
+            sub = _parse_unary()
+            return None if sub is None else (not sub)
+        if tok == "(":
+            idx[0] += 1
+            sub = _parse_or()
+            if _peek()[0] != ")":
+                raise ValueError("unclosed paren")
+            idx[0] += 1
+            return sub
+        if tok == "VAL":
+            _, v = tokens[idx[0]]
+            idx[0] += 1
+            return v
+        raise ValueError("unexpected token")
+
+    try:
+        res = _parse_or()
+        return res if idx[0] == len(tokens) else None
+    except ValueError:
+        return None
+
+
+# Collect `#include` paths from `src_text`, skipping includes guarded inside an
+# inactive preprocessor branch when annotated with `nogncheck` (or `#if 0`).
+def _active_cc_includes(src_text, target_defines):
+    logical_lines = []
+    buf = ""
+    for raw_ln in src_text.splitlines():
+        if raw_ln.endswith("\\"):
+            buf += raw_ln[:-1] + " "
+        else:
+            logical_lines.append(buf + raw_ln)
+            buf = ""
+    if buf:
+        logical_lines.append(buf)
+
+    local_defines = dict(target_defines)
+    pp_stack = []
+    includes = []
+    inc_line_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]')
+    dir_re = re.compile(r"^\s*#\s*([a-z]+)\b(.*)$")
+    def_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$")
+
+    for line in logical_lines:
+        dm = dir_re.match(line)
+        if not dm:
+            continue
+        kw, rest = dm.group(1), dm.group(2)
+        if kw == "include":
+            im = inc_line_re.match(line)
+            if not im:
+                continue
+            is_active = all(frame[1] for frame in pp_stack)
+            if is_active:
+                includes.append(im.group(1))
+            else:
+                has_nogncheck = bool(
+                    re.search(r"(?://|/\*)\s*nogncheck\b", line)
+                )
+                is_literal_zero = any(frame[2] for frame in pp_stack)
+                if not has_nogncheck and not is_literal_zero:
+                    includes.append(im.group(1))
+        elif kw == "ifdef":
+            sym_m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)", rest)
+            val = (
+                None
+                if (not sym_m or _is_unknown_pp_macro(sym_m.group(1)))
+                else (sym_m.group(1) in local_defines)
+            )
+            parent_ok = all(frame[1] for frame in pp_stack)
+            pp_stack.append([val is True, parent_ok and (val is not False), False])
+        elif kw == "ifndef":
+            sym_m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)", rest)
+            dval = (
+                None
+                if (not sym_m or _is_unknown_pp_macro(sym_m.group(1)))
+                else (sym_m.group(1) in local_defines)
+            )
+            val = None if dval is None else (not dval)
+            parent_ok = all(frame[1] for frame in pp_stack)
+            pp_stack.append([val is True, parent_ok and (val is not False), False])
+        elif kw == "if":
+            val = _eval_pp_expr(rest, local_defines)
+            parent_ok = all(frame[1] for frame in pp_stack)
+            lit_zero = re.sub(r"//.*|/\*.*?\*/", "", rest).strip() == "0"
+            pp_stack.append(
+                [val is True, parent_ok and (val is not False), lit_zero]
+            )
+        elif kw == "elif" and pp_stack:
+            ever_true = pp_stack[-1][0]
+            parent_ok = all(frame[1] for frame in pp_stack[:-1])
+            if ever_true:
+                pp_stack[-1][1] = False
+                pp_stack[-1][2] = False
+            else:
+                val = _eval_pp_expr(rest, local_defines)
+                lit_zero = re.sub(r"//.*|/\*.*?\*/", "", rest).strip() == "0"
+                pp_stack[-1][0] = val is True
+                pp_stack[-1][1] = parent_ok and (val is not False)
+                pp_stack[-1][2] = lit_zero
+        elif kw == "else" and pp_stack:
+            ever_true = pp_stack[-1][0]
+            parent_ok = all(frame[1] for frame in pp_stack[:-1])
+            pp_stack[-1][1] = parent_ok and (not ever_true)
+            pp_stack[-1][2] = False
+        elif kw == "endif" and pp_stack:
+            pp_stack.pop()
+        elif kw == "define" and all(frame[1] for frame in pp_stack):
+            m_def = def_re.match(rest)
+            if m_def:
+                dval = (m_def.group(2) or "").split("//", 1)[0].strip()
+                local_defines[m_def.group(1)] = False if dval == "0" else True
+        elif kw == "undef" and all(frame[1] for frame in pp_stack):
+            sym_m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)", rest)
+            if sym_m:
+                local_defines.pop(sym_m.group(1), None)
+
+    return includes
+
+
 # Check C/C++ #include paths owned by an in-tree BUILD.bazel C/C++ library target
 # whose target is missing from `deps` or marked `# @bazel2gn:skip` on a dual-built target.
 def check_missing_or_skipped_cc_header_deps(d, rel, text):
     cc_call_re = re.compile(
         r"^((?:fx_cc_|cc_|idk_cc_)[a-z0-9_]*)\(\s*$", re.M
     )
-    inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
     pkg_info_cache = {}
     reported = set()
 
@@ -1043,6 +1275,7 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
         hdr_owners = {}
         target_deps = {}
         target_unskipped_deps = {}
+        target_defines = {}
         if bz_txt and "glob(" not in bz_txt:
             private_cc_targets = set()
             for cm in cc_call_re.finditer(bz_txt):
@@ -1067,6 +1300,9 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                     for dep in list_attr(cblock, "deps")
                 } - {""}
                 target_deps[cnorm] = cdeps
+                target_defines[cnorm] = _extract_cc_target_defines(
+                    cblock, transitive_only=True
+                )
                 skipped_in_block = set()
                 for ln in cblock.splitlines():
                     if "@bazel2gn:skip" in ln:
@@ -1104,11 +1340,18 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                                 owners.insert(0, (aname, alias_skipped))
                             else:
                                 owners.append((aname, alias_skipped))
-        info = (bz_txt, gn_txt, hdr_owners, target_deps, target_unskipped_deps)
+        info = (
+            bz_txt,
+            gn_txt,
+            hdr_owners,
+            target_deps,
+            target_unskipped_deps,
+            target_defines,
+        )
         pkg_info_cache[pkg] = info
         return info
 
-    _, cur_gn_txt, _, _, _ = _get_pkg_cc_info(d)
+    _, cur_gn_txt, _, _, _, _ = _get_pkg_cc_info(d)
     cur_has_sentinel = "BAZEL2GN SENTINEL" in cur_gn_txt
 
     for m in cc_call_re.finditer(text):
@@ -1139,7 +1382,7 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
             next_bz = []
             for dn in frontier_bz:
                 dpkg = dn[2:].split(":", 1)[0]
-                _, _, _, t_deps, _ = _get_pkg_cc_info(dpkg)
+                _, _, _, t_deps, _, _ = _get_pkg_cc_info(dpkg)
                 for nxt in t_deps.get(dn, set()):
                     if nxt not in reached_bz:
                         reached_bz.add(nxt)
@@ -1152,12 +1395,19 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
             next_gn = []
             for dn in frontier_gn:
                 dpkg = dn[2:].split(":", 1)[0]
-                _, _, _, _, t_unskipped = _get_pkg_cc_info(dpkg)
+                _, _, _, _, t_unskipped, _ = _get_pkg_cc_info(dpkg)
                 for nxt in t_unskipped.get(dn, set()):
                     if nxt not in reached_gn:
                         reached_gn.add(nxt)
                         next_gn.append(nxt)
             frontier_gn = next_gn
+
+        target_defines = _extract_cc_target_defines(block, transitive_only=False)
+        for dn in reached_bz:
+            dpkg = dn[2:].split(":", 1)[0]
+            _, _, _, _, _, t_defs = _get_pkg_cc_info(dpkg)
+            for k_def, v_def in t_defs.get(dn, {}).items():
+                target_defines.setdefault(k_def, v_def)
 
         own_files = set(
             list_attr(block, "srcs")
@@ -1171,7 +1421,7 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
             if not os.path.isfile(fpath):
                 continue
             with open(fpath, encoding="utf-8", errors="replace") as sf:
-                incs = inc_re.findall(sf.read())
+                incs = _active_cc_includes(sf.read(), target_defines)
             for inc in sorted(set(incs)):
                 if "/" not in inc or not os.path.isfile(os.path.join(workdir, inc)):
                     continue
@@ -1185,7 +1435,7 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                 ).replace(os.sep, "/")
                 if inc_pkg == d and rel_hdr in own_files:
                     continue
-                up_bz, up_gn, hdr_owners, _, _ = _get_pkg_cc_info(inc_pkg)
+                up_bz, up_gn, hdr_owners, _, _, _ = _get_pkg_cc_info(inc_pkg)
                 if not up_bz or "glob(" in up_bz:
                     continue
                 owners = hdr_owners.get(rel_hdr, [])

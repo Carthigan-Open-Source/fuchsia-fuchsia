@@ -225,12 +225,14 @@ type FscryptPolicyFlags = flexible bits : uint8 {
 
 /// Fscrypt encryption policy associated with an encrypted directory or file.
 @available(added=HEAD)
-type FscryptPolicy = struct {
+type FscryptPolicy = table {
     /// The 16-byte main key identifier (corresponding to
     /// `fscrypt_policy_v2.master_key_identifier`).
-    key_identifier array<uint8, 16>;
+    /// Required when setting an encryption policy.
+    1: key_identifier array<uint8, 16>;
     /// The policy flags (corresponding to `fscrypt_policy_v2.flags`).
-    flags FscryptPolicyFlags;
+    /// If omitted when setting a policy, defaults to empty flags.
+    2: flags FscryptPolicyFlags;
 };
 
 type NodeAttributes2 = struct {

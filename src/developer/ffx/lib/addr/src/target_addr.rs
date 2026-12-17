@@ -2,10 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fidl_fuchsia_developer_ffx_common::{
-    TargetAddrInfo, TargetIp, TargetIpAddrInfo, TargetIpPort, TargetVSockCtx, TargetVSockNamespace,
-};
-use fidl_fuchsia_net_common::{IpAddress, Ipv4Address, Ipv6Address};
 use netext::{IsLocalAddr, scope_id_to_name};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -157,76 +153,6 @@ impl From<&TargetIpAddr> for SocketAddr {
     }
 }
 
-impl Into<TargetIpAddrInfo> for &TargetIpAddr {
-    fn into(self) -> TargetIpAddrInfo {
-        let scope_id = self.scope_id();
-        let ip = match self.0.ip() {
-            IpAddr::V6(i) => IpAddress::Ipv6(Ipv6Address { addr: i.octets().into() }),
-            IpAddr::V4(i) => IpAddress::Ipv4(Ipv4Address { addr: i.octets().into() }),
-        };
-        if self.0.port() == 0 {
-            TargetIpAddrInfo::Ip(TargetIp { ip, scope_id })
-        } else {
-            TargetIpAddrInfo::IpPort(TargetIpPort { ip, scope_id, port: self.0.port() })
-        }
-    }
-}
-
-impl Into<TargetIpAddrInfo> for TargetIpAddr {
-    fn into(self) -> TargetIpAddrInfo {
-        (&self).into()
-    }
-}
-
-impl Into<TargetAddrInfo> for &TargetIpAddr {
-    fn into(self) -> TargetAddrInfo {
-        let s: TargetIpAddrInfo = self.into();
-        match s {
-            TargetIpAddrInfo::IpPort(i) => TargetAddrInfo::IpPort(i),
-            TargetIpAddrInfo::Ip(i) => TargetAddrInfo::Ip(i),
-        }
-    }
-}
-
-impl Into<TargetAddrInfo> for TargetIpAddr {
-    fn into(self) -> TargetAddrInfo {
-        (&self).into()
-    }
-}
-
-impl From<TargetIpAddrInfo> for TargetIpAddr {
-    fn from(t: TargetIpAddrInfo) -> Self {
-        (&t).into()
-    }
-}
-
-impl From<TargetIp> for TargetIpAddr {
-    fn from(t: TargetIp) -> Self {
-        let (addr, scope): (IpAddr, u32) = match t.ip {
-            IpAddress::Ipv6(Ipv6Address { addr }) => (addr.into(), t.scope_id),
-            IpAddress::Ipv4(Ipv4Address { addr }) => (addr.into(), t.scope_id),
-        };
-        TargetIpAddr::new(addr, scope, 0)
-    }
-}
-
-impl From<&TargetIpAddrInfo> for TargetIpAddr {
-    fn from(t: &TargetIpAddrInfo) -> Self {
-        let (addr, scope, port): (IpAddr, u32, u16) = match t {
-            TargetIpAddrInfo::Ip(ip) => match ip.ip {
-                IpAddress::Ipv6(Ipv6Address { addr }) => (addr.into(), ip.scope_id, 0),
-                IpAddress::Ipv4(Ipv4Address { addr }) => (addr.into(), ip.scope_id, 0),
-            },
-            TargetIpAddrInfo::IpPort(ip) => match ip.ip {
-                IpAddress::Ipv6(Ipv6Address { addr }) => (addr.into(), ip.scope_id, ip.port),
-                IpAddress::Ipv4(Ipv4Address { addr }) => (addr.into(), ip.scope_id, ip.port),
-            },
-        };
-
-        TargetIpAddr::new(addr, scope, port)
-    }
-}
-
 impl TryFrom<&TargetAddr> for TargetIpAddr {
     type Error = NotANetworkAddress;
 
@@ -245,22 +171,6 @@ impl TryFrom<TargetAddr> for TargetIpAddr {
 
     fn try_from(value: TargetAddr) -> std::result::Result<Self, Self::Error> {
         Self::try_from(&value)
-    }
-}
-
-impl TryFrom<&TargetAddrInfo> for TargetIpAddr {
-    type Error = NotANetworkAddress;
-
-    fn try_from(value: &TargetAddrInfo) -> std::result::Result<Self, Self::Error> {
-        Self::try_from(TargetAddr::from(value))
-    }
-}
-
-impl TryFrom<TargetAddrInfo> for TargetIpAddr {
-    type Error = NotANetworkAddress;
-
-    fn try_from(value: TargetAddrInfo) -> std::result::Result<Self, Self::Error> {
-        Self::try_from(TargetAddr::from(value))
     }
 }
 
@@ -375,43 +285,6 @@ impl PartialOrd for TargetAddr {
     }
 }
 
-impl Into<TargetAddrInfo> for &TargetAddr {
-    fn into(self) -> TargetAddrInfo {
-        match self {
-            TargetAddr::Net(addr) => TargetIpAddr::from(*addr).into(),
-            TargetAddr::VSockCtx(cid) => TargetAddrInfo::Vsock(TargetVSockCtx {
-                cid: *cid,
-                namespace: TargetVSockNamespace::Vsock,
-            }),
-            TargetAddr::UsbCtx(cid) => TargetAddrInfo::Vsock(TargetVSockCtx {
-                cid: *cid,
-                namespace: TargetVSockNamespace::Usb,
-            }),
-            TargetAddr::Uart(endpoint) => TargetAddrInfo::Uart(endpoint.clone()),
-        }
-    }
-}
-
-impl Into<TargetAddrInfo> for TargetAddr {
-    fn into(self) -> TargetAddrInfo {
-        (&self).into()
-    }
-}
-
-impl TryInto<TargetIpAddrInfo> for TargetAddr {
-    type Error = NotANetworkAddress;
-
-    fn try_into(self) -> std::result::Result<TargetIpAddrInfo, Self::Error> {
-        Ok(TargetIpAddr::try_from(self)?.into())
-    }
-}
-
-impl From<TargetAddrInfo> for TargetAddr {
-    fn from(t: TargetAddrInfo) -> Self {
-        (&t).into()
-    }
-}
-
 impl From<TargetIpAddr> for TargetAddr {
     fn from(t: TargetIpAddr) -> Self {
         TargetAddr::Net(t.0)
@@ -421,41 +294,6 @@ impl From<TargetIpAddr> for TargetAddr {
 impl From<&TargetIpAddr> for TargetAddr {
     fn from(t: &TargetIpAddr) -> Self {
         Self::from(t.clone())
-    }
-}
-
-impl From<TargetIp> for TargetAddr {
-    fn from(t: TargetIp) -> Self {
-        let (addr, scope): (IpAddr, u32) = match t.ip {
-            IpAddress::Ipv6(Ipv6Address { addr }) => (addr.into(), t.scope_id),
-            IpAddress::Ipv4(Ipv4Address { addr }) => (addr.into(), t.scope_id),
-        };
-        TargetAddr::new(addr, scope, 0)
-    }
-}
-
-impl From<&TargetAddrInfo> for TargetAddr {
-    fn from(t: &TargetAddrInfo) -> Self {
-        let (addr, scope, port): (IpAddr, u32, u16) = match t {
-            TargetAddrInfo::Ip(ip) => match ip.ip {
-                IpAddress::Ipv6(Ipv6Address { addr }) => (addr.into(), ip.scope_id, 0),
-                IpAddress::Ipv4(Ipv4Address { addr }) => (addr.into(), ip.scope_id, 0),
-            },
-            TargetAddrInfo::IpPort(ip) => match ip.ip {
-                IpAddress::Ipv6(Ipv6Address { addr }) => (addr.into(), ip.scope_id, ip.port),
-                IpAddress::Ipv4(Ipv4Address { addr }) => (addr.into(), ip.scope_id, ip.port),
-            },
-            TargetAddrInfo::Vsock(TargetVSockCtx {
-                cid,
-                namespace: TargetVSockNamespace::Vsock,
-            }) => return TargetAddr::VSockCtx(*cid),
-            TargetAddrInfo::Vsock(TargetVSockCtx { cid, namespace: TargetVSockNamespace::Usb }) => {
-                return TargetAddr::UsbCtx(*cid);
-            } // TODO(https://fxbug.dev/42130068): Add serial numbers.,
-            TargetAddrInfo::Uart(endpoint) => return TargetAddr::Uart(endpoint.clone()),
-        };
-
-        TargetAddr::new(addr, scope, port)
     }
 }
 
@@ -740,11 +578,6 @@ mod test {
 
         // Empty path rejected
         assert!("uart:".parse::<TargetAddr>().is_err());
-
-        // Conversion to/from FIDL TargetAddrInfo
-        let info: TargetAddrInfo = (&parsed).into();
-        let from_info: TargetAddr = (&info).into();
-        assert_eq!(parsed, from_info);
 
         // Ordering: VSockCtx < UsbCtx < Net < Uart
         let vsock = TargetAddr::VSockCtx(42);

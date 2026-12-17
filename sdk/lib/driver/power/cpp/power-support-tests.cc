@@ -55,7 +55,6 @@
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
 #include "src/storage/lib/vfs/cpp/service.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
-#include "testing-common.h"
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
 
@@ -1376,82 +1375,34 @@ class CpuElementManager : public fidl::testing::TestBase<fuchsia_power_system::C
   zx::event cpu_dep_token_;
 };
 
-/// Test getting dependency tokens for an element that depends on SAG's power
-/// elements.
-TEST_F(PowerLibTest, TestSagElements) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  loop.StartThread();
-
-  zx::event wake_assertive;
-  zx::event::create(0, &wake_assertive);
-  zx::event wake_assertive_dupe;
-  wake_assertive.duplicate(ZX_RIGHT_SAME_RIGHTS, &wake_assertive_dupe);
-
-  SystemActivityGovernor sag_server(std::move(wake_assertive_dupe), loop.dispatcher());
-
-  fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor> bindings;
-  fbl::RefPtr<fs::Service> sag = fbl::MakeRefCounted<fs::Service>(
-      [&](fidl::ServerEnd<fuchsia_power_system::ActivityGovernor> chan) {
-        bindings.AddBinding(loop.dispatcher(), std::move(chan), &sag_server,
-                            fidl::kIgnoreBindingClosure);
-        return ZX_OK;
-      });
-
-  fbl::RefPtr<fs::PseudoDir> svcs_dir = fbl::MakeRefCounted<fs::PseudoDir>();
-  svcs_dir->AddEntry("fuchsia.power.system.ActivityGovernor", sag);
-  fs::SynchronousVfs vfs(loop.dispatcher());
-
-  fidl::Endpoints<fuchsia_io::Directory> dir_endpoints =
-      fidl::Endpoints<fuchsia_io::Directory>::Create();
-  vfs.ServeDirectory(std::move(svcs_dir), std::move(dir_endpoints.server));
-  std::vector<fuchsia_component_runner::ComponentNamespaceEntry> namespace_entries;
-  namespace_entries.emplace_back(fuchsia_component_runner::ComponentNamespaceEntry{
-      {.path = "/svc", .directory = std::move(dir_endpoints.client)}});
-  fdf::Namespace ns = fdf::Namespace::Create(namespace_entries).value();
-
-  fdf_power::ParentElement parent =
-      fdf_power::ParentElement::WithSag(fdf_power::SagElement::kApplicationActivity);
-  fdf_power::PowerLevel one{.level = 0, .name = "one", .transitions{}};
-  fdf_power::PowerLevel two{.level = 1, .name = "two", .transitions{}};
-  fdf_power::PowerLevel three{.level = 2, .name = "three", .transitions{}};
-
+// SAG does not hand out dependency tokens for its elements, so naming one as a parent is an error.
+TEST_F(PowerLibTest, TestSagElementsRejected) {
+  fdf_power::PowerLevel zero{.level = 0, .name = "zero", .transitions{}};
+  fdf_power::PowerLevel one{.level = 1, .name = "one", .transitions{}};
   fdf_power::PowerElement pe{
       .name = "the_element",
-      .levels = {one, two, three},
+      .levels = {zero, one},
   };
-
   fdf_power::LevelTuple one_to_one{
       .child_level = 1,
       .parent_level = 1,
   };
-  fdf_power::LevelTuple three_to_two{
-      .child_level = 3,
-      .parent_level = 2,
-  };
-
   fdf_power::PowerDependency power_dep{
       .child = "n/a",
-      .parent = parent,
-      .level_deps = {one_to_one, three_to_two},
+      .parent = fdf_power::ParentElement::WithSag(fdf_power::SagElement::kExecutionState),
+      .level_deps = {one_to_one},
   };
-
   fdf_power::PowerElementConfiguration df_config{.element = pe, .dependencies = {power_dep}};
 
+  // The configuration is rejected before any service is used, so none are served.
+  fidl::Endpoints<fuchsia_io::Directory> dir_endpoints =
+      fidl::Endpoints<fuchsia_io::Directory>::Create();
+
   fit::result<fdf_power::Error, fdf_power::TokenMap> call_result =
-      fdf_power::GetDependencyTokens(ns, df_config);
+      fdf_power::GetDependencyTokens(df_config, std::move(dir_endpoints.client));
 
-  EXPECT_TRUE(call_result.is_ok());
-  loop.Shutdown();
-  loop.JoinThreads();
-
-  fdf_power::TokenMap map = std::move(call_result.value());
-  EXPECT_EQ(size_t(1), map.size());
-  zx_info_handle_basic_t info1, info2;
-  wake_assertive.get_info(ZX_INFO_HANDLE_BASIC, &info1, sizeof(zx_info_handle_basic_t), nullptr,
-                          nullptr);
-  map.at(parent).get_info(ZX_INFO_HANDLE_BASIC, &info2, sizeof(zx_info_handle_basic_t), nullptr,
-                          nullptr);
-  EXPECT_EQ(info1.koid, info2.koid);
+  ASSERT_TRUE(call_result.is_error());
+  EXPECT_EQ(call_result.error_value(), fdf_power::Error::INVALID_ARGS);
 }
 
 TEST_F(PowerLibTest, TestCpuElementParent) {
@@ -1678,8 +1629,8 @@ TEST_F(PowerLibTest, TestCpuElementParentNotAvailable) {
   ASSERT_EQ(token_result.error_value(), fdf_power::Error::CPU_ELEMENT_MANAGER_UNAVAILABLE);
 }
 
-// Test that we can get tokens from all three types of dependencies if we
-// configure them
+// Covers every kind of parent that can supply a dependency token. SAG elements are not among
+// them; see `TestSagElementsRejected`.
 TEST_F(PowerLibTest, TestAllParentElementTypes) {
   // Configure out power dependency
   fdf_power::PowerLevel zero({.level = 0, .name = "zero", .transitions{}});
@@ -1693,8 +1644,6 @@ TEST_F(PowerLibTest, TestAllParentElementTypes) {
 
   fdf_power::ParentElement cpu_parent =
       fdf_power::ParentElement::WithCpu(fdf_power::CpuElement::kCpu);
-  fdf_power::ParentElement sag_parent =
-      fdf_power::ParentElement::WithSag(fdf_power::SagElement::kApplicationActivity);
   std::string driver_parent_name = "driver_parent";
   fdf_power::ParentElement driver_parent =
       fdf_power::ParentElement::WithInstanceName(driver_parent_name);
@@ -1716,17 +1665,6 @@ TEST_F(PowerLibTest, TestAllParentElementTypes) {
       .level_deps = {one_on_cpu_three, two_on_cpu_four},
   };
 
-  fdf_power::LevelTuple on_application_activity_active{
-      .child_level = 1,
-      .parent_level = 1,
-  };
-
-  fdf_power::PowerDependency sag_dep{
-      .child = "little_one",
-      .parent = sag_parent,
-      .level_deps = {on_application_activity_active},
-  };
-
   fdf_power::LevelTuple two_on_parent{
       .child_level = 2,
       .parent_level = 1,
@@ -1739,7 +1677,7 @@ TEST_F(PowerLibTest, TestAllParentElementTypes) {
   };
 
   fdf_power::PowerElementConfiguration pe_config{.element = child_element,
-                                                 .dependencies = {cpu_dep, sag_dep, driver_dep}};
+                                                 .dependencies = {cpu_dep, driver_dep}};
 
   async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
   loop.StartThread();
@@ -1761,21 +1699,6 @@ TEST_F(PowerLibTest, TestAllParentElementTypes) {
         return ZX_OK;
       });
 
-  // Set up the fake SAG server
-  zx::event wake_assertive;
-  zx::event::create(0, &wake_assertive);
-  zx::event wake_assertive_dupe;
-  wake_assertive.duplicate(ZX_RIGHT_SAME_RIGHTS, &wake_assertive_dupe);
-  SystemActivityGovernor sag(std::move(wake_assertive_dupe), loop.dispatcher());
-
-  fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor> sag_bindings;
-  fbl::RefPtr<fs::Service> sag_server = fbl::MakeRefCounted<fs::Service>(
-      [&](fidl::ServerEnd<fuchsia_power_system::ActivityGovernor> chan) {
-        sag_bindings.AddBinding(loop.dispatcher(), std::move(chan), &sag,
-                                fidl::kIgnoreBindingClosure);
-        return ZX_OK;
-      });
-
   // Set up the fake parent token provider
   fidl::ServerBindingGroup<fuchsia_hardware_power::PowerTokenProvider> token_service_bindings;
   // Service dir which contains the service instances
@@ -1787,7 +1710,6 @@ TEST_F(PowerLibTest, TestAllParentElementTypes) {
   // Add entry for the service to a directory and serve the directory
   fbl::RefPtr<fs::PseudoDir> svcs_dir = fbl::MakeRefCounted<fs::PseudoDir>();
   svcs_dir->AddEntry("fuchsia.power.system.CpuElementManager", cpu_element_mgr_server);
-  svcs_dir->AddEntry("fuchsia.power.system.ActivityGovernor", sag_server);
   svcs_dir->AddEntry(fuchsia_hardware_power::PowerTokenService::Name, power_token_service);
 
   fidl::Endpoints<fuchsia_io::Directory> svcs_dir_channel =
@@ -1813,8 +1735,8 @@ TEST_F(PowerLibTest, TestAllParentElementTypes) {
 
   fdf_power::TokenMap tokens = std::move(token_result.value());
 
-  // Check that we have just one token in the map
-  EXPECT_EQ(tokens.size(), size_t(3));
+  // Check that we have one token per parent in the map
+  EXPECT_EQ(tokens.size(), size_t(2));
   const zx::event& retrieved_token = tokens.at(cpu_parent);
 
   // Check that the cpu token we got matches what we expect
@@ -1825,127 +1747,12 @@ TEST_F(PowerLibTest, TestAllParentElementTypes) {
                      nullptr);
   EXPECT_EQ(retreived_info.koid, original_info.koid);
 
-  // Check that the SAG otken matches what we expect
-  const zx::event& retrieved_token_sag = tokens.at(sag_parent);
-  retrieved_token_sag.get_info(ZX_INFO_HANDLE_BASIC, &retreived_info,
-                               sizeof(zx_info_handle_basic_t), nullptr, nullptr);
-  wake_assertive.get_info(ZX_INFO_HANDLE_BASIC, &original_info, sizeof(zx_info_handle_basic_t),
-                          nullptr, nullptr);
-  EXPECT_EQ(retreived_info.koid, original_info.koid);
-
   const zx::event& retrieved_token_driver_parent = tokens.at(driver_parent);
   retrieved_token_driver_parent.get_info(ZX_INFO_HANDLE_BASIC, &retreived_info,
                                          sizeof(zx_info_handle_basic_t), nullptr, nullptr);
   driver_parent_instance_data.token->get_info(ZX_INFO_HANDLE_BASIC, &original_info,
                                               sizeof(zx_info_handle_basic_t), nullptr, nullptr);
   EXPECT_EQ(retreived_info.koid, original_info.koid);
-}
-
-/// Test GetTokens when a power element has dependencies on driver/named power
-/// elements and SAG power elements.
-TEST_F(PowerLibTest, TestDriverAndSagElements) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  loop.StartThread();
-
-  zx::event wake_assertive;
-  zx::event::create(0, &wake_assertive);
-  zx::event wake_assertive_dupe;
-  wake_assertive.duplicate(ZX_RIGHT_SAME_RIGHTS, &wake_assertive_dupe);
-
-  SystemActivityGovernor sag_server(std::move(wake_assertive_dupe), loop.dispatcher());
-
-  fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor> bindings;
-  fbl::RefPtr<fs::Service> sag = fbl::MakeRefCounted<fs::Service>(
-      [&](fidl::ServerEnd<fuchsia_power_system::ActivityGovernor> chan) {
-        bindings.AddBinding(loop.dispatcher(), std::move(chan), &sag_server,
-                            fidl::kIgnoreBindingClosure);
-        return ZX_OK;
-      });
-
-  fbl::RefPtr<fs::PseudoDir> svcs_dir = fbl::MakeRefCounted<fs::PseudoDir>();
-  svcs_dir->AddEntry("fuchsia.power.system.ActivityGovernor", sag);
-  fs::SynchronousVfs vfs(loop.dispatcher());
-
-  // Now let's add dependencies on non-SAG elements
-  std::string driver_parent_name = "driver_parent";
-  fdf_power::ParentElement driver_parent =
-      fdf_power::ParentElement::WithInstanceName(driver_parent_name);
-
-  fidl::ServerBindingGroup<fuchsia_hardware_power::PowerTokenProvider> token_service_bindings;
-  // Service dir which contains the service instances
-  fbl::RefPtr<fs::PseudoDir> power_token_service = fbl::MakeRefCounted<fs::PseudoDir>();
-  AddInstanceResult instance_data = AddServiceInstance(loop.dispatcher(), &token_service_bindings);
-  ASSERT_EQ(ZX_OK,
-            power_token_service->AddEntry(driver_parent_name, instance_data.service_instance));
-  svcs_dir->AddEntry(fuchsia_hardware_power::PowerTokenService::Name, power_token_service);
-
-  fidl::Endpoints<fuchsia_io::Directory> dir_endpoints =
-      fidl::Endpoints<fuchsia_io::Directory>::Create();
-
-  vfs.ServeDirectory(std::move(svcs_dir), std::move(dir_endpoints.server));
-
-  fdf_power::ParentElement parent =
-      fdf_power::ParentElement::WithSag(fdf_power::SagElement::kApplicationActivity);
-  fdf_power::PowerLevel one{.level = 0, .name = "one", .transitions{}};
-  fdf_power::PowerLevel two{.level = 1, .name = "two", .transitions{}};
-  fdf_power::PowerLevel three{.level = 2, .name = "three", .transitions{}};
-
-  fdf_power::PowerElement pe = {
-      .name = "the_element",
-      .levels = {one, two, three},
-  };
-
-  fdf_power::LevelTuple one_to_one{
-      .child_level = 1,
-      .parent_level = 1,
-  };
-  fdf_power::LevelTuple three_to_two{
-      .child_level = 3,
-      .parent_level = 1,
-  };
-
-  fdf_power::PowerDependency power_dep{
-      .child = "n/a",
-      .parent = parent,
-      .level_deps = {one_to_one, three_to_two},
-  };
-
-  fdf_power::LevelTuple two_to_two{
-      .child_level = 2,
-      .parent_level = 1,
-  };
-
-  fdf_power::PowerDependency driver_power_dep{
-      .child = "n/a",
-      .parent = driver_parent,
-      .level_deps = {two_to_two},
-  };
-
-  fdf_power::PowerElementConfiguration df_config{.element = pe,
-                                                 .dependencies = {power_dep, driver_power_dep}};
-
-  fit::result<fdf_power::Error, fdf_power::TokenMap> call_result =
-      fdf_power::GetDependencyTokens(df_config, std::move(dir_endpoints.client));
-
-  EXPECT_TRUE(call_result.is_ok());
-
-  loop.Shutdown();
-  loop.JoinThreads();
-
-  fdf_power::TokenMap map = std::move(call_result.value());
-  EXPECT_EQ(size_t(2), map.size());
-  zx_info_handle_basic_t info1, info2;
-  wake_assertive.get_info(ZX_INFO_HANDLE_BASIC, &info1, sizeof(zx_info_handle_basic_t), nullptr,
-                          nullptr);
-  map.at(parent).get_info(ZX_INFO_HANDLE_BASIC, &info2, sizeof(zx_info_handle_basic_t), nullptr,
-                          nullptr);
-  EXPECT_EQ(info1.koid, info2.koid);
-
-  instance_data.token->get_info(ZX_INFO_HANDLE_BASIC, &info1, sizeof(zx_info_handle_basic_t),
-                                nullptr, nullptr);
-  map.at(driver_parent)
-      .get_info(ZX_INFO_HANDLE_BASIC, &info2, sizeof(zx_info_handle_basic_t), nullptr, nullptr);
-  EXPECT_EQ(info1.koid, info2.koid);
 }
 
 /// Add an element which uses the instance name to get the dependency token.

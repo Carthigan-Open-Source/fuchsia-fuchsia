@@ -899,9 +899,14 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         error!(EOPNOTSUPP)
     }
 
-    /// Return a handle that allows access to this file descritor through the zxio protocols.
+    /// Return a handle that allows access to this file descriptor through the zxio protocols.
     ///
-    /// If None is returned, the file will act as if it was a fd to `/dev/null`.
+    /// If `None` is returned, the file will act as if it were an fd to `/dev/null`.
+    ///
+    /// The default implementation serves the file via [`serve_file`] with rights derived directly
+    /// from `file.flags()`. Exported directory file descriptors never receive write rights:
+    /// readable directories receive read-only (`R_STAR_DIR`) rights, while non-readable
+    /// directories (`O_PATH`, `O_WRONLY`, `O_ACCMODE`) receive neither read nor write rights.
     fn to_handle(
         &self,
         file: &FileObject,

@@ -229,7 +229,7 @@ def _find_usb_device_path(target_serial: str | None = None) -> str | None:
                 serial_file = os.path.join(dev_path, "serial")
                 if not os.path.exists(serial_file):
                     continue
-                with open(serial_file, "r", encoding="utf-8") as f:
+                with open(serial_file, encoding="utf-8") as f:
                     ser = f.read().strip()
                 if ser == target_serial:
                     return dev_path
@@ -237,7 +237,7 @@ def _find_usb_device_path(target_serial: str | None = None) -> str | None:
                 vendor_file = os.path.join(dev_path, "idVendor")
                 if not os.path.exists(vendor_file):
                     continue
-                with open(vendor_file, "r", encoding="utf-8") as f:
+                with open(vendor_file, encoding="utf-8") as f:
                     vid = f.read().strip()
                 if vid == "18d1":
                     return dev_path
@@ -252,18 +252,16 @@ def _has_adb_interface(dev_path: str) -> bool:
         intf_dir = os.path.dirname(intf_path)
         try:
             with open(
-                os.path.join(intf_dir, "bInterfaceClass"), "r", encoding="utf-8"
+                os.path.join(intf_dir, "bInterfaceClass"), encoding="utf-8"
             ) as f:
                 cls = f.read().strip()
             with open(
                 os.path.join(intf_dir, "bInterfaceSubClass"),
-                "r",
                 encoding="utf-8",
             ) as f:
                 subcls = f.read().strip()
             with open(
                 os.path.join(intf_dir, "bInterfaceProtocol"),
-                "r",
                 encoding="utf-8",
             ) as f:
                 proto = f.read().strip()

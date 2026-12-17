@@ -186,63 +186,6 @@ fit::result<Error> GetTokensFromCpuElementManager(
   return fit::success();
 }
 
-fit::result<Error> GetTokensFromSag(ElementDependencyMap& dependencies, TokenMap& tokens,
-                                    const fidl::ClientEnd<fuchsia_io::Directory>& svcs_dir) {
-  zx::result<fidl::ClientEnd<fuchsia_power_system::ActivityGovernor>> governor_connect =
-      component::ConnectAt<fuchsia_power_system::ActivityGovernor>(svcs_dir);
-  if (governor_connect.is_error()) {
-    return fit::error(Error::ACTIVITY_GOVERNOR_UNAVAILABLE);
-  }
-
-  fidl::WireSyncClient<fuchsia_power_system::ActivityGovernor> governor;
-  governor.Bind(std::move(governor_connect.value()));
-  fidl::WireResult<fuchsia_power_system::ActivityGovernor::GetPowerElements> elements =
-      governor->GetPowerElements();
-  if (!elements.ok()) {
-    if (elements.is_peer_closed()) {
-      return fit::error(Error::ACTIVITY_GOVERNOR_UNAVAILABLE);
-    }
-    return fit::error(Error::ACTIVITY_GOVERNOR_REQUEST);
-  }
-
-  // Track the parents we find so we can remove them from dependencies after
-  // we finish iterating over the list of them
-  std::vector<ParentElement> found_parents = {};
-
-  for (const auto& [parent, deps] : dependencies) {
-    if (parent.type() != ParentElement::Type::kSag) {
-      continue;
-    }
-
-    switch (parent.GetSag().value()) {
-      case SagElement::kExecutionState:
-        return fit::error(Error::INVALID_ARGS);
-      case SagElement::kApplicationActivity:
-        if (elements->has_application_activity() &&
-            elements->application_activity().has_assertive_dependency_token()) {
-          zx::event copy;
-          elements->application_activity().assertive_dependency_token().duplicate(
-              ZX_RIGHT_SAME_RIGHTS, &copy);
-          tokens.emplace(std::make_pair(parent, std::move(copy)));
-        } else {
-          return fit::error(Error::DEPENDENCY_NOT_FOUND);
-        }
-        break;
-      default:
-        return fit::error(Error::INVALID_ARGS);
-    }
-
-    // Record that we found this parent
-    found_parents.push_back(parent);
-  }
-
-  // Remove the parents we found
-  for (const ParentElement& found : found_parents) {
-    dependencies.erase(found);
-  }
-  return zx::ok();
-}
-
 }  // namespace
 
 zx::error<zx_status_t> ErrorToZxError(Error e) {
@@ -260,10 +203,8 @@ zx::error<zx_status_t> ErrorToZxError(Error e) {
       return zx::error(ZX_ERR_NOT_FOUND);
     case Error::TOKEN_SERVICE_CAPABILITY_NOT_FOUND:
     case Error::NO_TOKEN_SERVICE_INSTANCES:
-    case Error::ACTIVITY_GOVERNOR_UNAVAILABLE:
       return zx::error(ZX_ERR_ACCESS_DENIED);
     case Error::READ_INSTANCES:
-    case Error::ACTIVITY_GOVERNOR_REQUEST:
       return zx::error(ZX_ERR_IO_REFUSED);
     case Error::INTERNAL:
       return zx::error(ZX_ERR_INTERNAL);
@@ -289,10 +230,6 @@ const char* ErrorToString(Error e) {
       return "NO_TOKEN_SERVICE_INSTANCES";
     case Error::TOKEN_REQUEST:
       return "TOKEN_REQUEST";
-    case Error::ACTIVITY_GOVERNOR_UNAVAILABLE:
-      return "ACTIVITY_GOVERNOR_UNAVAILABLE";
-    case Error::ACTIVITY_GOVERNOR_REQUEST:
-      return "ACTIVITY_GOVERNOR_REQUEST";
     case Error::TOPOLOGY_UNAVAILABLE:
       return "TOPOLOGY_UNAVAILABLE";
     case Error::CONFIGURATION_UNAVAILABLE:
@@ -435,13 +372,15 @@ fit::result<Error, TokenMap> GetDependencyTokens(const PowerElementConfiguration
 
   // Check which kind of dependencies we have
   bool have_driver_dep = false;
-  bool have_sag_dep = false;
   bool have_cpu_dep = false;
   for (const auto& [parent, deps] : dependencies) {
     switch (parent.type()) {
       case ParentElement::Type::kSag:
-        have_sag_dep = true;
-        break;
+        // SAG does not hand out a dependency token for any of its elements, so an element cannot
+        // name one as its parent. In particular Application Activity can only be claimed with a
+        // lease taken from SAG (`ActivityGovernor.TakeApplicationActivityLease`), which lets SAG
+        // account for every holder.
+        return fit::error(Error::INVALID_ARGS);
       case ParentElement::Type::kInstanceName:
         have_driver_dep = true;
         break;
@@ -451,23 +390,12 @@ fit::result<Error, TokenMap> GetDependencyTokens(const PowerElementConfiguration
       default:
         return fit::error(Error::INVALID_ARGS);
     }
-    if (have_driver_dep && have_sag_dep && have_cpu_dep) {
-      break;
-    }
   }
 
   if (have_driver_dep) {
     std::optional parent_tokens_error = GetTokensFromParents(dependencies, tokens, svcs_dir);
     if (parent_tokens_error.has_value()) {
       return fit::error(parent_tokens_error.value());
-    }
-  }
-
-  // Deal with any system activity governor tokens we might need
-  if (have_sag_dep) {
-    fit::result<Error> sag_token_result = GetTokensFromSag(dependencies, tokens, svcs_dir);
-    if (sag_token_result.is_error()) {
-      return zx::error(sag_token_result.take_error());
     }
   }
 

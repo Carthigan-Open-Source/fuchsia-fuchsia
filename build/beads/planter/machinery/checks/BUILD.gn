@@ -26,6 +26,8 @@ if (is_host) {
       "planter_check_lib_test.py",
       "planter_version_test.py",
       "rdeps_lib.py",
+      "readme_scope.py",
+      "readme_scope_test.py",
       "scope_allowlists.py",
       "shared_config_reuse_test.py",
       "verify_tests_json_parity.py",

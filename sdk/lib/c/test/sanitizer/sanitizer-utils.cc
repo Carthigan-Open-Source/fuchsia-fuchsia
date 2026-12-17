@@ -17,11 +17,16 @@
 #include <zircon/types.h>
 
 #include <array>
+#include <bit>
 
 #include <fbl/algorithm.h>
 
 #if __has_feature(address_sanitizer)
 #include <sanitizer/asan_interface.h>
+
+extern "C" uintptr_t __asan_shadow_memory_dynamic_address;
+#elif __has_feature(hwaddress_sanitizer)
+extern "C" uintptr_t __hwasan_shadow_memory_dynamic_address;
 #endif
 
 #include "exit-hook-test-helper.h"
@@ -343,6 +348,28 @@ TEST(SanitizerUtilsTest, FillShadowPartialPages) {
   }
 }
 
+#endif
+
+#if __has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer)
+TEST(SanitizerUtilsTest, ShadowBounds) {
+  zx_info_vmar_t info;
+  ASSERT_OK(zx::vmar::root_self()->get_info(ZX_INFO_VMAR, &info, sizeof(info), nullptr, nullptr));
+
+  const uintptr_t expected_memory_limit = std::bit_ceil(info.base + info.len);
+  const sanitizer_shadow_bounds_t bounds = __sanitizer_shadow_bounds();
+  EXPECT_EQ(bounds.memory_limit, expected_memory_limit);
+
+#if __has_feature(address_sanitizer)
+  constexpr size_t kShadowScale = 3;
+  const uintptr_t shadow_offset = __asan_shadow_memory_dynamic_address;
+#elif __has_feature(hwaddress_sanitizer)
+  constexpr size_t kShadowScale = 4;
+  const uintptr_t shadow_offset = __hwasan_shadow_memory_dynamic_address;
+#endif
+  const uintptr_t expected_shadow_limit = shadow_offset + (expected_memory_limit >> kShadowScale);
+  EXPECT_EQ(bounds.shadow_limit, expected_shadow_limit);
+  EXPECT_EQ(bounds.shadow_base, shadow_offset + (expected_shadow_limit >> kShadowScale));
+}
 #endif
 
 TEST(SanitizerUtilsTest, ProcessExitHook) {

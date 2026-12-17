@@ -830,6 +830,218 @@ Change-Id: I1234567890
                 res_opaque_in_footer,
             )
 
+    def test_dual_built_renamed_unittest_package_bmt(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/BUILD.gn": (
+                        'fuchsia_unittest_package("foo-tests") {\n'
+                        '  deps = [ ":foo_test" ]\n'
+                        "}\n"
+                        "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                        'source_set("existing") {\n'
+                        '  sources = [ "existing.cc" ]\n'
+                        "}\n"
+                    ),
+                    "src/foo/BUILD.bazel": (
+                        'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                        'fx_cc_library(name = "existing", srcs = ["existing.cc"])\n'
+                    ),
+                },
+                "base",
+            )
+
+            # Dual-build: GN twin above sentinel is renamed with -gn while Bazel
+            # fx_unittest_package carries # @bazel2gn:skip.
+            with open(os.path.join(tmpdir, "src/foo/BUILD.gn"), "w") as fh:
+                fh.write(
+                    'fuchsia_unittest_package("foo-tests") {\n'
+                    '  package_name = "foo-tests-gn"\n'
+                    '  deps = [ ":foo_test" ]\n'
+                    "}\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'source_set("existing") {\n'
+                    '  sources = [ "existing.cc" ]\n'
+                    "}\n"
+                )
+            with open(os.path.join(tmpdir, "src/foo/BUILD.bazel"), "w") as fh:
+                fh.write(
+                    'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                    'load("//build/bazel/rules/fuchsia:fx_unittest_package.bzl", "fx_unittest_package")\n'
+                    'fx_cc_library(name = "existing", srcs = ["existing.cc"])\n'
+                    "# @bazel2gn:skip\n"
+                    "fx_unittest_package(\n"
+                    '    name = "foo-tests",\n'
+                    '    unit_tests = [":foo_test"],\n'
+                    ")\n"
+                )
+            _git(tmpdir, "add", "src/foo/BUILD.gn", "src/foo/BUILD.bazel")
+            good_msg = (
+                "[bazel_migration] //src/foo:foo-tests\n\n"
+                "Migrate :foo-tests to Bazel and rename the GN copy to foo-tests-gn.\n\n"
+                "Bazel-Migration-Target: //src/foo:foo-tests\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(tmpdir, "commit", "-q", "-m", good_msg)
+
+            res_ok = _run_commit_message_format(
+                tmpdir,
+                base,
+                ["src/foo/BUILD.gn", "src/foo/BUILD.bazel"],
+                target_dir="src/foo",
+            )
+            bad_cats = [
+                f
+                for f in res_ok
+                if f["category"]
+                in (
+                    "bazel_migration_target_not_migrated",
+                    "missing_bazel_migration_target_footer",
+                    "commit_body_claims_unmigrated_target",
+                    "commit_subject_already_migrated_directory",
+                )
+            ]
+            self.assertEqual(bad_cats, [], bad_cats)
+
+            # Dropping the Bazel-Migration-Target footer must fail specifically
+            # for //src/foo:foo-tests (even though BUILD.bazel already existed).
+            missing_msg = (
+                "[bazel_migration] //src/foo:foo-tests\n\n"
+                "Migrate :foo-tests to Bazel.\n\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(tmpdir, "commit", "-q", "--amend", "-m", missing_msg)
+            res_missing = _run_commit_message_format(
+                tmpdir,
+                base,
+                ["src/foo/BUILD.gn", "src/foo/BUILD.bazel"],
+                target_dir="src/foo",
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "missing_bazel_migration_target_footer"
+                    for f in res_missing
+                ),
+                res_missing,
+            )
+
+            # Without a -gn package_name rename in BUILD.gn, a skipped
+            # fx_unittest_package is still excluded as an unmigrated copy.
+            with open(os.path.join(tmpdir, "src/foo/BUILD.gn"), "w") as fh:
+                fh.write(
+                    'fuchsia_unittest_package("foo-tests") {\n'
+                    '  deps = [ ":foo_test" ]\n'
+                    "}\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'source_set("existing") {\n'
+                    '  sources = [ "existing.cc" ]\n'
+                    "}\n"
+                )
+            _git(tmpdir, "add", "src/foo/BUILD.gn")
+            _git(tmpdir, "commit", "-q", "--amend", "-m", good_msg)
+            res_unrenamed = _run_commit_message_format(
+                tmpdir,
+                base,
+                ["src/foo/BUILD.gn", "src/foo/BUILD.bazel"],
+                target_dir="src/foo",
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "bazel_migration_target_not_migrated"
+                    for f in res_unrenamed
+                ),
+                res_unrenamed,
+            )
+
+    def test_non_build_file_edit_requires_body_mention(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/BUILD.gn": "",
+                    "src/foo/meta/foo-test.cml": "{ program: {} }\n",
+                    "src/foo/meta/ifttt-only.cml": "{ program: {} }\n",
+                    "src/foo/OWNERS": "alice@example.com\n",
+                },
+                "base",
+            )
+
+            with open(
+                os.path.join(tmpdir, "src/foo/meta/foo-test.cml"), "w"
+            ) as fh:
+                fh.write('{ program: { binary: "bin/foo_test" } }\n')
+            with open(
+                os.path.join(tmpdir, "src/foo/meta/ifttt-only.cml"), "w"
+            ) as fh:
+                fh.write(
+                    "// LINT.IfChange\n"
+                    "{ program: {} }\n"
+                    "// LINT.ThenChange(BUILD.bazel)\n"
+                )
+            with open(os.path.join(tmpdir, "src/foo/OWNERS"), "w") as fh:
+                fh.write("alice@example.com\nbob@example.com\n")
+            with open(
+                os.path.join(tmpdir, "src/foo/meta/new-test.cml"), "w"
+            ) as fh:
+                fh.write('{ program: { binary: "bin/new_test" } }\n')
+            changed_files = [
+                "src/foo/meta/foo-test.cml",
+                "src/foo/meta/ifttt-only.cml",
+                "src/foo/OWNERS",
+                "src/foo/meta/new-test.cml",
+            ]
+            _git(tmpdir, "add", *changed_files)
+
+            # Unmentioned edits to existing .cml and OWNERS must be flagged;
+            # newly added .cml and IFTTT-only .cml must not be flagged.
+            unmentioned_msg = (
+                "[bazel_migration] //src/foo\n\n"
+                "Migrate //src/foo to Bazel.\n\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(tmpdir, "commit", "-q", "-m", unmentioned_msg)
+            res_bad = _run_commit_message_format(
+                tmpdir,
+                base,
+                changed_files,
+                target_dir="src/foo",
+            )
+            non_build_findings = [
+                f
+                for f in res_bad
+                if f["category"] == "commit_body_unmentioned_non_build_edit"
+            ]
+            self.assertEqual(len(non_build_findings), 2, non_build_findings)
+            msgs = "\n".join(f["message"] for f in non_build_findings)
+            self.assertIn("foo-test.cml", msgs)
+            self.assertIn("OWNERS", msgs)
+
+            # Mentioning foo-test.cml and OWNERS in the commit body clears them.
+            mentioned_msg = (
+                "[bazel_migration] //src/foo\n\n"
+                "Migrate //src/foo to Bazel, update meta/foo-test.cml binary path, "
+                "and update OWNERS.\n\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(tmpdir, "commit", "-q", "--amend", "-m", mentioned_msg)
+            res_ok = _run_commit_message_format(
+                tmpdir,
+                base,
+                changed_files,
+                target_dir="src/foo",
+            )
+            non_build_findings_ok = [
+                f
+                for f in res_ok
+                if f["category"] == "commit_body_unmentioned_non_build_edit"
+            ]
+            self.assertEqual(non_build_findings_ok, [], non_build_findings_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

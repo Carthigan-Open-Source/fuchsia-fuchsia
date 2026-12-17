@@ -13,7 +13,7 @@ use vx_component_client::IncomingSvc;
 use vx_fidl_async_client::{AlignedBuf, AsyncProxy};
 use vx_syslog_encoding::{Interest, Severity};
 use vx_zx::sys::ZxTime;
-use vx_zx::{Iob, Status, clock_get_boot};
+use vx_zx::{Channel, Iob, Status, clock_get_boot};
 
 use crate::logger::{
     BasicLogRecord, Logger, ZxLogger, encode_basic_log_record, finish_emit_basic_log_record,
@@ -24,9 +24,14 @@ use crate::transport::IobTransport;
 /// Compact stack buffer size (`256` bytes) used by [`SyslogClient::log_now`].
 const COMPACT_STACK_RECORD_BYTES: usize = 256;
 
-/// Owned component structured logging client retaining both the live
-/// [`LogSinkAsyncProxy`] (so Archivist keeps tracking the active connection)
-/// and the [`ZxLogger`] (`IobTransport` -> `zx_iob_writev`).
+/// Owned component structured logging client holding the [`ZxLogger`]
+/// (`IobTransport` -> `zx_iob_writev`) and, on the blocking connection path,
+/// the live [`LogSinkAsyncProxy`] so Archivist keeps tracking the active
+/// connection.
+///
+/// On the non-blocking path ([`Self::start_connect_at`] +
+/// [`Self::handle_log_sink_event`]), the caller's reactor owns the `LogSink`
+/// channel instead (this struct keeps only the `Iob`-backed [`ZxLogger`]).
 ///
 /// `#[curry::opaque]` wraps both `#[owned]` fields and wires [`Drop`] directly
 /// to a non-inlined teardown path.
@@ -54,6 +59,10 @@ impl Default for SyslogClient {
 }
 
 impl SyslogClient {
+    /// Number of reactor channel slots needed for the `LogSink` channel
+    /// returned by [`Self::start_connect_at`].
+    pub const SLOTS: usize = 1;
+
     /// Construct an empty disconnected [`SyslogClient`] (both `LogSink` channel
     /// and `Iob` handles set to `ZX_HANDLE_INVALID`; dropping is a no-op).
     #[curry::verified]
@@ -71,11 +80,12 @@ impl SyslogClient {
         *self = Self::empty();
     }
 
-    /// Return `true` iff this [`SyslogClient`] holds a connected `LogSink`
-    /// channel and `Iob` transport.
+    /// Return `true` iff this [`SyslogClient`] holds a live `Iob` transport
+    /// (installed by either [`Self::connect_in_place`] or
+    /// [`Self::handle_log_sink_event`]).
     #[curry::verified]
     pub fn is_connected(&self) -> bool {
-        !self._sink.as_channel().is_invalid() && !self.logger.transport.iob().is_invalid()
+        !self.logger.transport.iob().is_invalid()
     }
 
     /// Clear an `Option<SyslogClient>` slot to `None` (closing any prior
@@ -94,26 +104,70 @@ impl SyslogClient {
         }
     }
 
+    #[curry::verified]
+    fn install_connection(
+        &mut self,
+        sink: LogSinkAsyncProxy,
+        iob: Option<Iob>,
+        interest: Interest,
+    ) -> Result<(), Status> {
+        let iob = iob.ok_or(Status::NOT_FOUND)?;
+        let old_sink = core::mem::replace(&mut *self._sink, sink);
+        drop(old_sink);
+        let old_logger = core::mem::replace(
+            &mut *self.logger,
+            Logger::with_interest(IobTransport::from_iob(iob), interest, 0, 0),
+        );
+        drop(old_logger);
+        Ok(())
+    }
+
+    /// Open `PA_LOG_SINK` or `/svc/fuchsia.logger.LogSink` on borrowed `svc`
+    /// without blocking for `LogSink.OnInit`, clearing any previous connection
+    /// only when the open succeeds.
+    ///
+    /// Register the returned [`Channel`] on a `ServiceReactor` (reserving
+    /// [`Self::SLOTS`] slot) and forward readable events to
+    /// [`Self::handle_log_sink_event`]. Keep the channel open while running so
+    /// Archivist continues tracking the connection.
+    #[curry::verified]
+    pub fn start_connect_at(&mut self, svc: &IncomingSvc) -> Result<Channel, Status> {
+        let chan = logsink::connect_log_sink_at(svc)?;
+        self.init_empty();
+        Ok(chan)
+    }
+
+    /// Process one readable notification on a `LogSink` channel returned by
+    /// [`Self::start_connect_at`].
+    ///
+    /// Returns `Ok(true)` when `LogSink.OnInit` was decoded and installed,
+    /// `Ok(false)` when no message is queued yet (`Status::SHOULD_WAIT`), or
+    /// `Err(status)` on channel error, protocol error, missing `buffer` handle,
+    /// or an unexpected event after the `Iob` transport is already installed.
+    #[curry::verified]
+    pub fn handle_log_sink_event(&mut self, chan: &Channel) -> Result<bool, Status> {
+        if self.is_connected() {
+            return Err(Status::BAD_STATE);
+        }
+        let mut iob = None;
+        let mut interest = Interest::EMPTY;
+        if !logsink::try_read_on_init_into(chan, &mut iob, &mut interest)? {
+            return Ok(false);
+        }
+        self.install_connection(LogSinkAsyncProxy::default(), iob, interest)?;
+        Ok(true)
+    }
+
     /// Connect to `PA_LOG_SINK` or `/svc/fuchsia.logger.LogSink` on borrowed
     /// `svc`, wait up to `deadline` for `LogSink.OnInit`, and store the
     /// connected handles in `self` (closing any previous connection).
     #[curry::verified]
     pub fn connect_in_place(&mut self, svc: &IncomingSvc, deadline: ZxTime) -> Result<(), Status> {
-        let chan = logsink::connect_log_sink_at(svc)?;
-        let proxy = LogSinkAsyncProxy::from_channel(chan);
-        let mut iob_opt: Option<Iob> = None;
+        let proxy = LogSinkAsyncProxy::from_channel(logsink::connect_log_sink_at(svc)?);
+        let mut iob = None;
         let mut interest = Interest::EMPTY;
-        logsink::wait_on_init_into(&proxy, deadline, &mut iob_opt, &mut interest)?;
-        let Some(iob) = iob_opt else {
-            return Err(Status::NOT_FOUND);
-        };
-        let transport = IobTransport::from_iob(iob);
-        let old_sink = core::mem::replace(&mut *self._sink, proxy);
-        drop(old_sink);
-        let old_logger =
-            core::mem::replace(&mut *self.logger, Logger::with_interest(transport, interest, 0, 0));
-        drop(old_logger);
-        Ok(())
+        logsink::wait_on_init_into(&proxy, deadline, &mut iob, &mut interest)?;
+        self.install_connection(proxy, iob, interest)
     }
 
     /// Connect to `PA_LOG_SINK` or `/svc/fuchsia.logger.LogSink` on borrowed
@@ -183,7 +237,7 @@ impl SyslogClient {
         tag: &str,
         msg: &str,
     ) -> Result<bool, Status> {
-        if self.logger.transport.iob().is_invalid() || !self.logger.enabled(severity) {
+        if !self.is_connected() || !self.logger.enabled(severity) {
             return Ok(false);
         }
         let ts = clock_get_boot();

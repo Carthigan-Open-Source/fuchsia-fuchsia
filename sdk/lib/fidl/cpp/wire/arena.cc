@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #include <lib/fidl/cpp/wire/arena.h>
+#include <zircon/assert.h>
+#include <zircon/compiler.h>
 
 namespace fidl {
 
@@ -28,21 +30,37 @@ void ArenaBase::Clean() {
 uint8_t* ArenaBase::Allocate(size_t size, size_t count,
                              void (*destructor_function)(uint8_t*, size_t)) {
   // Total size needed for the allocation (the header used for the deallocation and the data).
-  size_t block_size = FIDL_ALIGN(size * count);
-  // Checks that the multiplication didn't overflow.
-  ZX_DEBUG_ASSERT((count == 0) || (block_size >= size));
+  size_t block_size = 0;
+  constexpr size_t kAlignMask = FIDL_ALIGNMENT - 1;
+  static_assert(FIDL_ALIGNMENT > 0 && (FIDL_ALIGNMENT & kAlignMask) == 0,
+                "FIDL_ALIGNMENT must be a power of two");
+  if (unlikely(mul_overflow(size, count, &block_size) ||
+               add_overflow(block_size, kAlignMask, &block_size))) {
+    ZX_PANIC("Arena allocation size overflow: size=%zu, count=%zu", size, count);
+  }
+  block_size &= ~kAlignMask;
+
+  constexpr size_t kDestructorSize = static_cast<size_t>(FIDL_ALIGN(sizeof(Destructor)));
   if (destructor_function != nullptr) {
-    block_size += FIDL_ALIGN(sizeof(Destructor));
+    if (unlikely(add_overflow(block_size, kDestructorSize, &block_size))) {
+      ZX_PANIC("Arena allocation size overflow with destructor: size=%zu, count=%zu", size, count);
+    }
   }
   if (available_size_ < block_size) {
     // The data doesn't fit within the current block => allocate a new block.
     // Note: the data available at the end of the current block is lost forever (until the
     // deallocation of the arena).
-    available_size_ =
+    const size_t new_available_size =
         (block_size > ExtraBlock::kDefaultExtraSize) ? block_size : ExtraBlock::kDefaultExtraSize;
-    size_t extra_block_size = available_size_ + FIDL_ALIGN(ExtraBlock::kExtraBlockHeaderSize);
+    constexpr size_t kExtraBlockHeaderSize =
+        static_cast<size_t>(FIDL_ALIGN(ExtraBlock::kExtraBlockHeaderSize));
+    size_t extra_block_size = 0;
+    if (unlikely(add_overflow(new_available_size, kExtraBlockHeaderSize, &extra_block_size))) {
+      ZX_PANIC("Arena extra block size overflow: size=%zu, count=%zu", size, count);
+    }
     last_extra_block_ =
-        new (new uint8_t[extra_block_size]) ExtraBlock(last_extra_block_, available_size_);
+        new (new uint8_t[extra_block_size]) ExtraBlock(last_extra_block_, new_available_size);
+    available_size_ = new_available_size;
     next_data_available_ = last_extra_block_->data();
   }
   // At this point we have enough space within the current block (either because there was enough
@@ -53,7 +71,7 @@ uint8_t* ArenaBase::Allocate(size_t size, size_t count,
   if (destructor_function != nullptr) {
     // Creates the data used to deallocate this allocation.
     last_destructor_ = new (data) Destructor(last_destructor_, count, destructor_function);
-    return data + FIDL_ALIGN(sizeof(Destructor));
+    return data + kDestructorSize;
   }
   return data;
 }

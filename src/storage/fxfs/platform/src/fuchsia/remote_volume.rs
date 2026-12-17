@@ -519,7 +519,7 @@ impl FxRemoteVolume {
             .open_cached_vmos()
             .into_iter()
             .filter_map(|node| {
-                let dirty = node.handle.dirty_bytes();
+                let dirty = node.paged_handle()?.dirty_bytes();
                 (dirty > 0).then_some((dirty, node))
             })
             .collect();
@@ -529,7 +529,9 @@ impl FxRemoteVolume {
             if parent.pager_dirty_bytes() <= drain_target {
                 break;
             }
-            if let Err(e) = node.handle.minimize_memory().await {
+            if let Some(handle) = node.paged_handle()
+                && let Err(e) = handle.minimize_memory().await
+            {
                 warn!(
                     store_id = self.store.store_object_id(),
                     oid = node.object_id(),
@@ -1145,14 +1147,33 @@ impl FxRemoteVolume {
         Ok(())
     }
 
-    /// Looks up or loads `object_id`'s `AttributeId::DATA` VMO into `self.node_cache`, returning an
-    /// `OpenedNode<RemoteVmo>` (with `open_count >= 1`).
+    #[cfg(test)]
     async fn get_or_load_vmo_locked(
         self: &Arc<Self>,
         object_id: u64,
     ) -> Result<OpenedNode<RemoteVmo>, zx::Status> {
+        self.get_or_load_vmo_locked_inner(object_id, None).await
+    }
+
+    /// Looks up or loads `object_id`'s `AttributeId::DATA` VMO into `self.node_cache`, returning an
+    /// `OpenedNode<RemoteVmo>` (with `open_count >= 1`).
+    ///
+    /// When `reject_verity` is `Some(status)`, verified files fail with `status` without calling
+    /// `RemoteVmo::open_verity` or inserting a cache entry.
+    async fn get_or_load_vmo_locked_inner(
+        self: &Arc<Self>,
+        object_id: u64,
+        reject_verity: Option<zx::Status>,
+    ) -> Result<OpenedNode<RemoteVmo>, zx::Status> {
         match self.node_cache.get_or_reserve(object_id).await? {
-            NodeGetResult::Vmo(opened) => Ok(opened),
+            NodeGetResult::Vmo(opened) => {
+                if let Some(status) = reject_verity
+                    && opened.is_verity()
+                {
+                    return Err(status);
+                }
+                Ok(opened)
+            }
             NodeGetResult::Placeholder(placeholder) => {
                 let Some(ObjectValue::Object { kind, .. }) = self
                     .store
@@ -1169,7 +1190,14 @@ impl FxRemoteVolume {
                 let handle = ObjectStore::open_object(self, object_id, HandleOptions::default())
                     .await
                     .map_err(map_to_status)?;
-                let vmo = RemoteVmo::new(handle);
+                let vmo = if handle.is_verified_file() {
+                    if let Some(status) = reject_verity {
+                        return Err(status);
+                    }
+                    RemoteVmo::open_verity(handle).await.map_err(map_to_status)?
+                } else {
+                    RemoteVmo::new(handle)
+                };
                 placeholder.commit(&vmo);
                 Ok(vmo)
             }
@@ -1180,6 +1208,9 @@ impl FxRemoteVolume {
     /// `EnableVerity`), returning an `ActiveGuard` on `self.pager_scope` that the caller must hold
     /// across the mutation and `OpenedNode<RemoteVmo>` drop.
     ///
+    /// Rejects already-verified files with `verity_error` without registering them with the driver
+    /// pager.
+    ///
     /// Stateless RPCs run on `self.request_scope`, whereas `terminate_storage` (e.g. via
     /// `unmount`) shuts down and awaits `self.pager_scope` before performing the `LastChance`
     /// flush, locking encrypted stores, and syncing. Holding `ActiveGuard` ensures mutations fail
@@ -1189,6 +1220,7 @@ impl FxRemoteVolume {
     async fn open_data_vmo_for_mutation(
         self: &Arc<Self>,
         object_id: u64,
+        verity_error: zx::Status,
     ) -> Result<(ActiveGuard, OpenedNode<RemoteVmo>), zx::Status> {
         if self.store.filesystem().options().read_only {
             return Err(zx::Status::ACCESS_DENIED);
@@ -1196,7 +1228,7 @@ impl FxRemoteVolume {
         self.validate_remote_object_id(object_id)?;
         self.drain_all_pending().await?;
         let scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
-        let vmo = self.get_or_load_vmo_locked(object_id).await?;
+        let vmo = self.get_or_load_vmo_locked_inner(object_id, Some(verity_error)).await?;
         Ok((scope_guard, vmo))
     }
 
@@ -1279,11 +1311,22 @@ impl FxRemoteVolume {
         let Some(_scope_guard) = self.pager_scope.try_active_guard() else {
             return Err(zx::Status::BAD_STATE);
         };
-        let vmo = self.get_or_load_vmo_locked(object_id).await?;
+        let reject_verity = if flags.contains(fio::VmoFlags::EXECUTE) {
+            Some(zx::Status::NOT_SUPPORTED)
+        } else if flags.contains(fio::VmoFlags::PRIVATE_CLONE | fio::VmoFlags::SHARED_BUFFER) {
+            Some(zx::Status::INVALID_ARGS)
+        } else if flags.contains(fio::VmoFlags::WRITE)
+            && !flags.contains(fio::VmoFlags::PRIVATE_CLONE)
+        {
+            Some(zx::Status::ACCESS_DENIED)
+        } else {
+            None
+        };
+        let vmo = self.get_or_load_vmo_locked_inner(object_id, reject_verity).await?;
         let child_vmo = vmo.get_child_vmo(flags)?;
 
         if flags.intersects(fio::VmoFlags::READ | fio::VmoFlags::WRITE) {
-            if let Some(fut) = vmo.handle.pre_fetch_keys() {
+            if let Some(fut) = vmo.paged_handle().and_then(|h| h.pre_fetch_keys()) {
                 let opened = OpenedNode::new((*vmo).clone());
                 self.pager_scope.spawn(
                     FutureWithGuard::new(opened, fut)
@@ -1353,8 +1396,7 @@ impl FxRemoteVolume {
         let attr_id = if is_file {
             match self.node_cache.get_or_reserve(object_id).await? {
                 NodeGetResult::Vmo(vmo) => {
-                    vmo.handle
-                        .uncached_handle()
+                    vmo.store_handle()
                         .create_graveyarded_extended_attribute(&mut transaction, value, |_| true)
                         .await
                 }
@@ -1506,7 +1548,7 @@ impl FxRemoteVolume {
             Ok(buf.into_vec())
         } else {
             let buf = match self.node_cache.get_or_reserve(object_id).await? {
-                NodeGetResult::Vmo(vmo) => vmo.handle.uncached_handle().read_attr(attr_id).await,
+                NodeGetResult::Vmo(vmo) => vmo.store_handle().read_attr(attr_id).await,
                 NodeGetResult::Placeholder(_placeholder) => {
                     self.store_handle(object_id).read_attr(attr_id).await
                 }
@@ -1529,8 +1571,12 @@ impl FxRemoteVolume {
         if length > MAX_FILE_SIZE {
             return Err(zx::Status::INVALID_ARGS);
         }
-        let (scope_guard, vmo) = self.open_data_vmo_for_mutation(object_id).await?;
-        let res = vmo.handle.truncate(length).await.map_err(map_to_status);
+        let (scope_guard, vmo) =
+            self.open_data_vmo_for_mutation(object_id, zx::Status::ACCESS_DENIED).await?;
+        let res = match vmo.paged_handle() {
+            Some(handle) => handle.truncate(length).await.map_err(map_to_status),
+            None => Err(zx::Status::ACCESS_DENIED),
+        };
         drop(vmo);
         drop(scope_guard);
         if res.is_ok() {
@@ -1557,8 +1603,12 @@ impl FxRemoteVolume {
         if end > MAX_FILE_SIZE {
             return Err(zx::Status::FILE_BIG);
         }
-        let (_scope_guard, vmo) = self.open_data_vmo_for_mutation(object_id).await?;
-        let res = vmo.handle.allocate(offset..end).await.map_err(map_to_status);
+        let (_scope_guard, vmo) =
+            self.open_data_vmo_for_mutation(object_id, zx::Status::ACCESS_DENIED).await?;
+        let res = match vmo.paged_handle() {
+            Some(handle) => handle.allocate(offset..end).await.map_err(map_to_status),
+            None => Err(zx::Status::ACCESS_DENIED),
+        };
         drop(vmo);
         res
     }
@@ -1594,8 +1644,10 @@ impl FxRemoteVolume {
         if read_only {
             return Ok(());
         }
-        if let Some(vmo) = cached_vmo {
-            vmo.handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
+        if let Some(vmo) = cached_vmo
+            && let Some(handle) = vmo.paged_handle()
+        {
+            handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
         }
         self.store.filesystem().sync(SyncOptions::default()).await.map_err(map_to_status)?;
         drop(_scope_guard);
@@ -1609,8 +1661,12 @@ impl FxRemoteVolume {
         object_id: u64,
         options: fio::VerificationOptions,
     ) -> Result<(), zx::Status> {
-        let (_scope_guard, vmo) = self.open_data_vmo_for_mutation(object_id).await?;
-        let res = vmo.handle.enable_verity(options).await.map_err(map_to_status);
+        let (_scope_guard, vmo) =
+            self.open_data_vmo_for_mutation(object_id, zx::Status::ALREADY_EXISTS).await?;
+        let res = match vmo.paged_handle() {
+            Some(handle) => handle.enable_verity(options).await.map_err(map_to_status),
+            None => Err(zx::Status::ALREADY_EXISTS),
+        };
         drop(vmo);
         res
     }

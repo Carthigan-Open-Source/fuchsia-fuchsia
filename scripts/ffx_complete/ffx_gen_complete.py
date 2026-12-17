@@ -212,7 +212,7 @@ def load_help_json_from_golden(golden_dir_root: pathlib.Path) -> JSONObject:
         sub_command_list = find_sub_command_list(
             command_jsons, golden_file.parent.relative_to(golden_dir_root).parts
         )
-        json_data = json.load(open(golden_file, "r"))
+        json_data = json.load(open(golden_file))
         if golden_file.stem != json_data["name"].lower():
             raise ValueError(
                 f"file stem is {golden_file.stem} and command name is {json_data['name'].lower()}"

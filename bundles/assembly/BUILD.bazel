@@ -201,10 +201,10 @@ assembly_input_bundle(
 # standalone, regardless of build-type.
 
 _BOOTSTRAP_AIB_BOOTSTRAP_PKGS = [
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/device-name-provider:package",
+    "//src/bringup/bin/device-name-provider:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
-    "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
+    "//src/sysmem/server:pkg",
 ]
 
 _BOOTSTRAP_AIB_BOOTSTRAP_SHARDS = [
@@ -343,7 +343,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/registers/drivers/registers:package",
+            "package_target": "//src/devices/registers/drivers/registers:package",
             "driver_components": ["meta/registers.cm"],
         },
     ],
@@ -940,7 +940,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/interconnect/drivers/interconnect:package",
+            "package_target": "//src/devices/interconnect/drivers/interconnect:package",
             "driver_components": ["meta/interconnect.cm"],
         },
     ],

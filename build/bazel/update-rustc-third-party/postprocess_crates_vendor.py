@@ -597,7 +597,7 @@ def process_one(
     aliases whose targets don't exist, and restricts the visibility of aliases
     for restricted crates. See the module docstring for details.
     """
-    with open(build_file, "r") as f:
+    with open(build_file) as f:
         orig_content = f.read()
 
     # This logic is similar to the one in replacement_func, but it operates on

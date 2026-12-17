@@ -282,7 +282,9 @@ impl ServerOperation for GetOperation {
                         headers.try_append(request_headers)?;
                         return Ok(OperationRequest::None);
                     }
-                    SrmState::Negotiated { srm: SingleResponseMode::Disable }
+                    SrmState::Negotiated {
+                        srm: SingleResponseMode::Disable | SingleResponseMode::Unsupported(_),
+                    }
                     | SrmState::Negotiating { .. } => {}
                     SrmState::NotNegotiated { srm_supported } => {
                         // SRM hasn't been negotiated. Check if the peer is requesting it.
@@ -383,7 +385,10 @@ impl ServerOperation for GetOperation {
                         packets.append(&mut staged_data.all_responses(response_headers)?);
                         packets
                     }
-                    (SingleResponseMode::Disable, Some(packet)) => {
+                    (
+                        SingleResponseMode::Disable | SingleResponseMode::Unsupported(_),
+                        Some(packet),
+                    ) => {
                         // If SRM was just disabled, then the first packet will only be the SRM
                         // response. The peer will make subsequent requests to get the data.
                         vec![packet]
@@ -392,7 +397,7 @@ impl ServerOperation for GetOperation {
                         // SRM is enabled so all packets will be returned.
                         staged_data.all_responses(response_headers)?
                     }
-                    (SingleResponseMode::Disable, None) => {
+                    (SingleResponseMode::Disable | SingleResponseMode::Unsupported(_), None) => {
                         // SRM is disabled, so only the next packet will be returned.
                         vec![staged_data.next_response(response_headers)?]
                     }

@@ -3750,7 +3750,7 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
 
             # Verify contents of written JSON
             self.assertTrue(output_json_path.exists())
-            with open(output_json_path, "r") as f:
+            with open(output_json_path) as f:
                 data = json.load(f)
 
             self.assertEqual(
@@ -3945,7 +3945,7 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
                 return_value=log_dir,
             ):
                 invocation.write_metadata_json(output_json_path)
-                with open(output_json_path, "r") as f:
+                with open(output_json_path) as f:
                     data = json.load(f)
                 self.assertNotIn("build_profile", data)
 
@@ -3986,7 +3986,7 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
                 return_value=log_dir,
             ):
                 invocation.write_metadata_json(output_json_path)
-                with open(output_json_path, "r") as f:
+                with open(output_json_path) as f:
                     data = json.load(f)
                 self.assertNotIn("build_profile", data)
 
@@ -4030,7 +4030,7 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
                 system_profile = build_profile_dir / "system_profile.json"
                 main_build.write_text(system_profile, "{}")
                 invocation.write_metadata_json(output_json_path)
-                with open(output_json_path, "r") as f:
+                with open(output_json_path) as f:
                     data = json.load(f)
                 self.assertIn("build_profile", data)
                 self.assertIn("system_profile", data["build_profile"])
@@ -4040,7 +4040,7 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
                 hardware_profile = build_profile_dir / "hardware_profile.json"
                 main_build.write_text(hardware_profile, "{}")
                 invocation.write_metadata_json(output_json_path)
-                with open(output_json_path, "r") as f:
+                with open(output_json_path) as f:
                     data = json.load(f)
                 self.assertIn("build_profile", data)
                 self.assertIn("system_profile", data["build_profile"])
@@ -4084,7 +4084,7 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
                 return_value=log_dir,
             ):
                 invocation.write_metadata_json(output_json_path)
-                with open(output_json_path, "r") as f:
+                with open(output_json_path) as f:
                     data = json.load(f)
                 self.assertIn("bazel", data)
                 self.assertEqual(

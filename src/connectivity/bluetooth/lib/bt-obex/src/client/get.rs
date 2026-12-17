@@ -6,8 +6,8 @@ use futures::SinkExt;
 use log::trace;
 
 use crate::client::SrmOperation;
-use crate::error::Error;
-use crate::header::{HeaderSet, SingleResponseMode};
+use crate::error::{Error, PacketError};
+use crate::header::{Header, HeaderIdentifier, HeaderSet, SingleResponseMode};
 use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket};
 use crate::transport::ObexTransport;
 
@@ -24,8 +24,9 @@ use crate::transport::ObexTransport;
 /// let additional_headers: HeaderSet = ...;
 /// let additional_received_headers = get_operation.get_information(additional_headers).await?;
 /// // Make the "final" request to get data.
-/// let body = get_operation.get_data(HeaderSet::new()).await?;
-/// // Process `body` - `get_operation` is consumed and the operation is assumed to be complete.
+/// let (body, response_headers) = get_operation.get_data(HeaderSet::new()).await?;
+/// // Process `body` and `response_headers` - `get_operation` is consumed and the operation is
+/// // assumed to be complete.
 /// ```
 #[must_use]
 #[derive(Debug)]
@@ -81,18 +82,53 @@ impl<'a> GetOperation<'a> {
     fn handle_get_final_response(
         response: ResponsePacket,
     ) -> Result<(bool, HeaderSet, Vec<u8>), Error> {
-        // If the response code is OK then this is the final body packet of the GET request.
+        // If the response code is OK then this is the final packet of the GET request.
         if *response.code() == ResponseCode::Ok {
-            // The EndOfBody Header contains the user data.
             let mut headers = HeaderSet::from(response);
-            return headers.remove_body(true).map(|eob| (true, headers, eob));
+            // OK responses may omit EndOfBody, but must not contain a Body header.
+            if headers.contains_header(&HeaderIdentifier::Body) {
+                return Err(
+                    PacketError::data("unexpected body header in final GET response").into()
+                );
+            }
+            let body = headers.remove_end_of_body().unwrap_or_default();
+            return Ok((true, headers, body));
         }
 
-        // Otherwise, a Continue means there are more body packets left.
+        // Otherwise, a Continue means there are more packets left.
         let mut headers =
             response.expect_code(OpCode::GetFinal, ResponseCode::Continue).map(HeaderSet::from)?;
-        // The Body Header contains the user data.
-        headers.remove_body(false).map(|b| (false, headers, b))
+        // Continue responses may omit Body, but must not contain an EndOfBody header.
+        if headers.contains_header(&HeaderIdentifier::EndOfBody) {
+            return Err(PacketError::data(
+                "unexpected end of body header in non-final GET response",
+            )
+            .into());
+        }
+        let body = headers.remove_body().unwrap_or_default();
+        Ok((false, headers, body))
+    }
+
+    /// Merges informational headers from a response packet into `dst`.
+    fn merge_response_headers(dst: &mut HeaderSet, mut src: HeaderSet) -> Result<(), Error> {
+        // Strip per-packet SRM control headers; they are not informational and may vary across
+        // packets.
+        let _ = src.remove(&HeaderIdentifier::SingleResponseMode);
+        let _ = src.remove(&HeaderIdentifier::SingleResponseModeParameters);
+        // Concatenate ApplicationParameters TLVs split across multi-packet responses.
+        if let Some(Header::ApplicationParameters(src_params)) =
+            src.remove(&HeaderIdentifier::ApplicationParameters)
+        {
+            let merged = match dst.remove(&HeaderIdentifier::ApplicationParameters) {
+                Some(Header::ApplicationParameters(mut dst_params)) => {
+                    dst_params.append(src_params);
+                    dst_params
+                }
+                _ => src_params,
+            };
+            dst.add(Header::ApplicationParameters(merged))?;
+        }
+        dst.try_append(src)
     }
 
     /// Request information about the payload.
@@ -132,16 +168,17 @@ impl<'a> GetOperation<'a> {
     }
 
     /// Request the user data payload from the remote OBEX server.
-    /// Returns the byte payload on success, Error otherwise.
+    /// Returns the byte payload and any informational response headers on success, Error otherwise.
     ///
     /// The GET operation is considered complete after this.
-    pub async fn get_data(mut self, mut headers: HeaderSet) -> Result<Vec<u8>, Error> {
+    pub async fn get_data(mut self, mut headers: HeaderSet) -> Result<(Vec<u8>, HeaderSet), Error> {
         // Potentially add initial headers if this is the first request in the operation.
         self.update_headers_before_start(&mut headers)?;
 
         let mut request = RequestPacket::new_get_final(headers);
         let mut first_request = true;
         let mut body = vec![];
+        let mut all_headers = HeaderSet::new();
         loop {
             // We always make an initial `GetFinal` request. Subsequent requests are only made if
             // SRM is disabled.
@@ -156,7 +193,6 @@ impl<'a> GetOperation<'a> {
             let response = self.transport.receive_response(OpCode::GetFinal).await?;
             let (final_packet, response_headers, mut response_body) =
                 Self::handle_get_final_response(response)?;
-            body.append(&mut response_body);
 
             // Check to see if peer wants SRM for this single-packet request.
             if !self.is_started {
@@ -164,12 +200,15 @@ impl<'a> GetOperation<'a> {
                 self.set_started();
             }
 
+            Self::merge_response_headers(&mut all_headers, response_headers)?;
+            body.append(&mut response_body);
+
             if final_packet {
                 trace!("Found terminal GET final packet");
                 break;
             }
         }
-        Ok(body)
+        Ok((body, all_headers))
     }
 
     /// Request to terminate a multi-packet GET request early.
@@ -215,8 +254,6 @@ mod tests {
     use fuchsia_async as fasync;
     use std::pin::pin;
 
-    use crate::error::PacketError;
-    use crate::header::{Header, HeaderIdentifier};
     use crate::transport::test_utils::{
         expect_code, expect_request, expect_request_and_reply, new_transport, reply,
     };
@@ -290,11 +327,12 @@ mod tests {
         let response2 = ResponsePacket::new_no_data(ResponseCode::Ok, response_headers2);
         expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::GetFinal), response2);
         // All user data packets are received and the concatenated data object is returned.
-        let user_data = exec
+        let (user_data, response_headers) = exec
             .run_until_stalled(&mut data_fut)
             .expect("received all responses")
             .expect("valid user data");
         assert_eq!(user_data, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(response_headers, HeaderSet::new());
     }
 
     #[fuchsia::test]
@@ -395,11 +433,12 @@ mod tests {
         expect_stream_pending(&mut exec, &mut remote);
         reply(&mut exec, &mut remote, response3);
         // All user data packets are received and the concatenated data object is returned.
-        let user_data = exec
+        let (user_data, response_headers) = exec
             .run_until_stalled(&mut data_fut)
             .expect("received all responses")
             .expect("valid user data");
         assert_eq!(user_data, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(response_headers, HeaderSet::new());
     }
 
     #[fuchsia::test]
@@ -467,11 +506,12 @@ mod tests {
             assert!(headers.contains_header(&HeaderIdentifier::Name));
         };
         expect_request_and_reply(&mut exec, &mut remote, expectation, response);
-        let user_data = exec
+        let (user_data, response_headers) = exec
             .run_until_stalled(&mut get_data_fut)
             .expect("received all responses")
             .expect("valid user data");
         assert_eq!(user_data, vec![1, 2, 3]);
+        assert_eq!(response_headers, HeaderSet::new());
     }
 
     #[fuchsia::test]
@@ -512,11 +552,12 @@ mod tests {
         expect_stream_pending(&mut exec, &mut remote);
         reply(&mut exec, &mut remote, response3);
         // All user data packets are received and the concatenated data object is returned.
-        let user_data = exec
+        let (user_data, response_headers) = exec
             .run_until_stalled(&mut get_data_fut)
             .expect("received all responses")
             .expect("valid user data");
         assert_eq!(user_data, vec![1, 1, 2, 2, 3, 3]);
+        assert_eq!(response_headers, HeaderSet::new());
     }
 
     #[fuchsia::test]
@@ -587,6 +628,24 @@ mod tests {
         let response2 = ResponsePacket::new_no_data(ResponseCode::Continue, headers);
         let result2 = GetOperation::handle_get_final_response(response2).expect("valid response");
         assert_eq!(result2, (false, HeaderSet::new(), vec![1, 3, 5]));
+
+        // Final Ok without EndOfBody is valid (e.g. MaxListCount = 0) and preserves headers.
+        let app_params = Header::ApplicationParameters(vec![(0x12, vec![0x00, 0x05])].into());
+        let response3 = ResponsePacket::new_no_data(
+            ResponseCode::Ok,
+            HeaderSet::from_header(app_params.clone()),
+        );
+        let result3 = GetOperation::handle_get_final_response(response3).expect("valid response");
+        assert_eq!(result3, (true, HeaderSet::from_header(app_params.clone()), vec![]));
+
+        // Non-final Continue without Body is valid (e.g. headers-only intermediate response) and
+        // preserves headers.
+        let response4 = ResponsePacket::new_no_data(
+            ResponseCode::Continue,
+            HeaderSet::from_header(app_params.clone()),
+        );
+        let result4 = GetOperation::handle_get_final_response(response4).expect("valid response");
+        assert_eq!(result4, (false, HeaderSet::from_header(app_params), vec![]));
     }
 
     #[fuchsia::test]
@@ -599,18 +658,190 @@ mod tests {
             Err(Error::PeerRejected { .. })
         );
 
-        // A final packet with no EndOfBody payload is an Error.
-        let response2 = ResponsePacket::new_no_data(ResponseCode::Ok, HeaderSet::new());
+        // Final Ok with Body instead of EndOfBody is an Error.
+        let headers2 = HeaderSet::from_header(Header::Body(vec![1, 2]));
+        let response2 = ResponsePacket::new_no_data(ResponseCode::Ok, headers2);
         assert_matches!(
             GetOperation::handle_get_final_response(response2),
             Err(Error::Packet(PacketError::Data(_)))
         );
 
-        // A non-final packet with no Body payload is an Error.
-        let response3 = ResponsePacket::new_no_data(ResponseCode::Continue, HeaderSet::new());
+        // Non-final Continue with EndOfBody instead of Body is an Error.
+        let headers3 = HeaderSet::from_header(Header::EndOfBody(vec![1, 2]));
+        let response3 = ResponsePacket::new_no_data(ResponseCode::Continue, headers3);
         assert_matches!(
             GetOperation::handle_get_final_response(response3),
             Err(Error::Packet(PacketError::Data(_)))
         );
+    }
+
+    #[fuchsia::test]
+    fn get_data_ignores_invalid_srm_header_and_disables_srm() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let operation = setup_get_operation(&mut transport, HeaderSet::new());
+
+        let get_data_fut = operation.get_data(HeaderSet::new());
+        let mut get_data_fut = pin!(get_data_fut);
+        exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 1");
+
+        expect_request(&mut exec, &mut remote, expect_code(OpCode::GetFinal));
+        // Continue (0x90) carrying invalid SRM (0x97 0x02) and Body [1, 2].
+        let raw_response = vec![0x90, 0x00, 0x0a, 0x97, 0x02, 0x48, 0x00, 0x05, 0x01, 0x02];
+        let mut send_fut = remote.send(raw_response);
+        exec.run_until_stalled(&mut send_fut).expect("sent").expect("send ok");
+        exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 2");
+
+        // Invalid SRM is ignored, so SRM is treated as disabled and client sends another GetFinal.
+        let response2 = ResponsePacket::new_no_data(
+            ResponseCode::Ok,
+            HeaderSet::from_header(Header::EndOfBody(vec![3, 4])),
+        );
+        expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::GetFinal), response2);
+
+        let (user_data, response_headers) =
+            exec.run_until_stalled(&mut get_data_fut).expect("complete").expect("valid response");
+        assert_eq!(user_data, vec![1, 2, 3, 4]);
+        assert_eq!(response_headers, HeaderSet::new());
+    }
+
+    #[fuchsia::test]
+    fn get_data_returns_app_params_empty_body_and_merges_multipart_app_params() {
+        // Single-packet empty-body GET Ok (e.g., MaxListCount = 0).
+        {
+            let mut exec = fasync::TestExecutor::new();
+            let (mut transport, mut remote) =
+                new_transport(Transport::Socket, /* srm_supported */ false);
+            let operation = setup_get_operation(&mut transport, HeaderSet::new());
+
+            let get_data_fut = operation.get_data(HeaderSet::new());
+            let mut get_data_fut = pin!(get_data_fut);
+            exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response");
+
+            let app_params = Header::ApplicationParameters(vec![(0x11, vec![0x00, 0x04])].into());
+            let response = ResponsePacket::new_no_data(
+                ResponseCode::Ok,
+                HeaderSet::from_header(app_params.clone()),
+            );
+            expect_request_and_reply(
+                &mut exec,
+                &mut remote,
+                expect_code(OpCode::GetFinal),
+                response,
+            );
+
+            let (user_data, response_headers) = exec
+                .run_until_stalled(&mut get_data_fut)
+                .expect("complete")
+                .expect("valid response");
+            assert!(user_data.is_empty());
+            assert_eq!(response_headers, HeaderSet::from_header(app_params));
+        }
+
+        // Multi-packet GET with ApplicationParameters split across packets.
+        {
+            let mut exec = fasync::TestExecutor::new();
+            let (mut transport, mut remote) =
+                new_transport(Transport::Socket, /* srm_supported */ false);
+            let operation = setup_get_operation(&mut transport, HeaderSet::new());
+
+            let get_data_fut = operation.get_data(HeaderSet::new());
+            let mut get_data_fut = pin!(get_data_fut);
+            exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 1");
+
+            let response1 = ResponsePacket::new_no_data(
+                ResponseCode::Continue,
+                HeaderSet::from_headers(vec![
+                    Header::ApplicationParameters(vec![(0x0d, vec![1])].into()),
+                    Header::Body(vec![10, 20]),
+                ])
+                .unwrap(),
+            );
+            expect_request_and_reply(
+                &mut exec,
+                &mut remote,
+                expect_code(OpCode::GetFinal),
+                response1,
+            );
+            exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 2");
+
+            let response2 = ResponsePacket::new_no_data(
+                ResponseCode::Ok,
+                HeaderSet::from_headers(vec![
+                    Header::ApplicationParameters(vec![(0x12, vec![0x00, 0x02])].into()),
+                    Header::EndOfBody(vec![30, 40]),
+                ])
+                .unwrap(),
+            );
+            expect_request_and_reply(
+                &mut exec,
+                &mut remote,
+                expect_code(OpCode::GetFinal),
+                response2,
+            );
+
+            let (user_data, response_headers) = exec
+                .run_until_stalled(&mut get_data_fut)
+                .expect("complete")
+                .expect("valid response");
+            assert_eq!(user_data, vec![10, 20, 30, 40]);
+            assert_eq!(
+                response_headers,
+                HeaderSet::from_header(Header::ApplicationParameters(
+                    vec![(0x0d, vec![1]), (0x12, vec![0x00, 0x02])].into()
+                ))
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn get_data_srm_ignores_unexpected_srm_on_subsequent_packet() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let operation = setup_get_operation(&mut transport, HeaderSet::new());
+
+        let get_data_fut = operation.get_data(HeaderSet::new());
+        let mut get_data_fut = pin!(get_data_fut);
+        exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 1");
+
+        // Packet 1: SRM=Enable, Body.
+        let response1 = ResponsePacket::new_no_data(
+            ResponseCode::Continue,
+            HeaderSet::from_headers(vec![
+                SingleResponseMode::Enable.into(),
+                Header::Body(vec![1, 2]),
+            ])
+            .unwrap(),
+        );
+        expect_request_and_reply(&mut exec, &mut remote, expect_code(OpCode::GetFinal), response1);
+        exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 2");
+
+        // Packet 2: Unexpected SRM=Disable must be ignored instead of triggering AlreadyExists.
+        let response2 = ResponsePacket::new_no_data(
+            ResponseCode::Continue,
+            HeaderSet::from_headers(vec![
+                SingleResponseMode::Disable.into(),
+                Header::Body(vec![3, 4]),
+            ])
+            .unwrap(),
+        );
+        expect_stream_pending(&mut exec, &mut remote);
+        reply(&mut exec, &mut remote, response2);
+        exec.run_until_stalled(&mut get_data_fut).expect_pending("waiting for response 3");
+
+        // Packet 3: SRM streaming completes normally.
+        expect_stream_pending(&mut exec, &mut remote);
+        let response3 = ResponsePacket::new_no_data(
+            ResponseCode::Ok,
+            HeaderSet::from_header(Header::EndOfBody(vec![5, 6])),
+        );
+        reply(&mut exec, &mut remote, response3);
+
+        let (user_data, response_headers) =
+            exec.run_until_stalled(&mut get_data_fut).expect("complete").expect("valid response");
+        assert_eq!(user_data, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(response_headers, HeaderSet::new());
     }
 }

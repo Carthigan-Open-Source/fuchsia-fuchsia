@@ -24,8 +24,6 @@ zx_curry_vdso_library(
     vdso_lookup_dep = ":vx_vdso",
     visibility = [
         "//build/vx:__subpackages__",
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/vx:__subpackages__",
+        "//sdk/vx:clients",
     ],
 )

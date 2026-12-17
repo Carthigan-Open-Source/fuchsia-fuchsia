@@ -35,10 +35,11 @@ __NO_SAFESTACK NO_ASAN void __asan_early_init(void) {
 
   // Round it up to a power-of-two size.  There may be some pages at
   // the top that can't actually be mapped, but for purposes of the
-  // the shadow, we'll pretend they could be.
-  int bit = (sizeof(uintptr_t) * CHAR_BIT) - __builtin_clzl(top);
-  if (top != (uintptr_t)1 << bit)
-    top = (uintptr_t)1 << (bit + 1);
+  // shadow, we'll pretend they could be.
+  // TODO(https://fxbug.dev/297311726): Use std::bit_ceil once this is moved to
+  // a hermetic_source_set.
+  int bit = (sizeof(uintptr_t) * CHAR_BIT) - __builtin_clzl(top - 1);
+  top = uintptr_t{1} << bit;
 
   // The shadow is a fraction of the address space at the bottom.
   size_t shadow_virtual_size = top >> ASAN_SHADOW_SHIFT;

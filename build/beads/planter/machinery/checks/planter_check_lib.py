@@ -1904,7 +1904,7 @@ def read_review_diff_findings(workdir=None):
         if not path or not os.path.isfile(path):
             return []
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             return data if isinstance(data, list) else []
         except Exception:

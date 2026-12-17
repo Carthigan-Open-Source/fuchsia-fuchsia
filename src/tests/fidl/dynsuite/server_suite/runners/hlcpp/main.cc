@@ -56,6 +56,8 @@ const std::set<fidl::serversuite::Test> kDisabledTests = {
     fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_FLEXIBLE_OPEN_PROTOCOL,
     fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_FLEXIBLE_AJAR_PROTOCOL,
     fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_FLEXIBLE_TWO_WAY_OPEN_PROTOCOL,
+    // HLCPP's MessageReader does not check for handles attached to epitaphs.
+    fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_WITH_HANDLE,
     // HLCPP re-encodes unknown flexible union data instead of failing encode.
     fidl::serversuite::Test::REENCODE_UNKNOWN_FLEXIBLE_UNION_FAILS,
     // HLCPP reply callbacks do not tear down the server channel when dropped without replying.

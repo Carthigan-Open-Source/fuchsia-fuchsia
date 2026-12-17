@@ -224,9 +224,7 @@ def main() -> int:
     if args.message is not None:
         findings.extend(check_commit_message(args.message))
     elif args.message_file is not None:
-        with open(
-            args.message_file, "r", encoding="utf-8", errors="replace"
-        ) as f:
+        with open(args.message_file, encoding="utf-8", errors="replace") as f:
             findings.extend(
                 check_commit_message(f.read(), filepath=args.message_file)
             )
