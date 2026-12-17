@@ -28,6 +28,7 @@ syscall_tests_without_deps = [
   "cpuinfo_test",
   "custom_artifact_test",
   "epoll_test",
+  "erofs_test",
   "fallocate_test",
   "fcntl_test",
   "fs_test",
