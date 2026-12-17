@@ -6,7 +6,7 @@
 //! creation.
 
 use std::collections::HashSet;
-use std::fmt::{Debug, Display, Formatter};
+use std::fmt::{Debug, Display, Formatter, Write as _};
 use std::mem;
 use std::net::IpAddr;
 
@@ -259,7 +259,7 @@ impl<B: SplitByteSlice + Copy> Debug for Question<B> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}: type {:?}, class {:?}, unicast {}",
+            "{:?}: type {:?}, class {:?}, unicast {}",
             self.domain, self.qtype, self.class, self.unicast,
         )
     }
@@ -403,17 +403,17 @@ impl<B: SplitByteSlice + Copy> Display for Record<B> {
 
 impl<B: SplitByteSlice + Copy> Debug for Record<B> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: type {:?}, class {:?}", self.domain, self.rtype, self.class)?;
+        write!(f, "{:?}: type {:?}, class {:?}", self.domain, self.rtype, self.class)?;
         match self.rtype {
             Type::Srv => {
                 let srv = self.rdata.srv().unwrap();
                 write!(
                     f,
-                    ", priority {}, weight {}, port {}, target {}",
+                    ", priority {}, weight {}, port {}, target {:?}",
                     srv.priority, srv.weight, srv.port, srv.domain
                 )
             }
-            Type::Ptr => write!(f, ", {}", self.rdata.domain().unwrap()),
+            Type::Ptr => write!(f, ", {:?}", self.rdata.domain().unwrap()),
             // Don't print anything unless it's guaranteed that a certain type
             // will have certain data (Srv and Ptr will always be their
             // respective types for now).
@@ -681,29 +681,32 @@ enum DomainData<B: SplitByteSlice> {
 }
 
 impl<B: SplitByteSlice + Copy> Domain<B> {
-    fn fmt_byte_slice(f: &mut Formatter<'_>, b: &B) -> std::fmt::Result {
-        let mut iter = b.as_ref().iter();
-        let mut idx = 0;
-        loop {
-            let opt = iter.next();
-            // Here it's possible that there's no null terminator (in the case
-            // of pointers), but for any valid domain that has passed the
-            // `parse` method, this should not be an issue.
-            let c = match opt {
-                Some(v) => v,
-                None => break,
-            };
-            if *c == 0 {
-                break;
-            }
-            if idx > 0 {
+    fn fmt_fragments(
+        &self,
+        f: &mut Formatter<'_>,
+        mut emit: impl FnMut(&mut Formatter<'_>, char) -> std::fmt::Result,
+    ) -> std::fmt::Result {
+        for (frag_idx, fragment) in self.fragments.iter().enumerate() {
+            if frag_idx > 0 {
                 f.write_str(".")?;
             }
-            let skip = *c as usize;
-            for _ in 0..skip {
-                write!(f, "{}", *iter.next().unwrap() as char)?;
+            let mut iter = fragment.as_ref().iter();
+            let mut label_idx = 0;
+            // Here it's possible that there's no null terminator (in the case of
+            // pointers), but for any valid domain that has passed `parse`, label
+            // lengths are bounded by the slice.
+            while let Some(&label_len) = iter.next() {
+                if label_len == 0 {
+                    break;
+                }
+                if label_idx > 0 {
+                    f.write_str(".")?;
+                }
+                for &byte in iter.by_ref().take(label_len as usize) {
+                    emit(f, byte as char)?;
+                }
+                label_idx += 1;
             }
-            idx += 1;
         }
         Ok(())
     }
@@ -859,25 +862,28 @@ impl<B: SplitByteSlice + Copy> PartialEq<&str> for Domain<B> {
     }
 }
 
+/// Formats the domain as raw, unquoted wire bytes interpreted as Latin-1 (`u8 as char`).
+///
+/// Intended for protocol-level domain and nodename extraction; this does **not** escape control
+/// bytes and is unsafe to emit directly to untrusted logs or terminals. Use [`Debug`] (`{:?}`)
+/// when logging a [`Domain`].
 impl<B: SplitByteSlice + Copy> Display for Domain<B> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self)
+        self.fmt_fragments(f, |f, c| f.write_char(c))
     }
 }
 
+/// Formats the domain as a double-quoted string with control, quote, backslash, and non-printable
+/// wire bytes escaped via [`char::escape_debug`] (preserving `'`), matching `<str as Debug>`.
+///
+/// Safe for diagnostic logs and terminal output.
 impl<B: SplitByteSlice + Copy> Debug for Domain<B> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let mut iter = self.fragments.iter();
-        let data = iter.next().unwrap();
-        Domain::fmt_byte_slice(f, data)?;
-        loop {
-            if let Some(next) = iter.next() {
-                f.write_str(".")?;
-                Domain::fmt_byte_slice(f, next)?;
-            } else {
-                return Ok(());
-            }
-        }
+        f.write_char('"')?;
+        self.fmt_fragments(f, |f, c| {
+            if c == '\'' { f.write_char('\'') } else { Display::fmt(&c.escape_debug(), f) }
+        })?;
+        f.write_char('"')
     }
 }
 
@@ -1565,5 +1571,106 @@ mod tests {
         assert_eq!(q.qtype, Type::Ptr);
         assert_eq!(q.class, Class::In);
         assert_eq!(q.unicast, false);
+    }
+
+    #[test]
+    fn test_domain_debug_escapes_wire_bytes_while_display_stays_raw() {
+        fn parse_domain(w: &[u8]) -> Domain<&[u8]> {
+            let mut v = BufferViewWrapper(w);
+            Domain::parse(&mut v, None).expect("parse domain")
+        }
+
+        let label = b"node\x1b[31m\n'q'\"\\\r\t\x07\x7f\x9b";
+        let mut wire = Vec::with_capacity(1 + label.len() + 1 + 5 + 1);
+        wire.push(label.len() as u8);
+        wire.extend_from_slice(label);
+        wire.push(5);
+        wire.extend_from_slice(b"local");
+        wire.push(0);
+        let domain = parse_domain(&wire);
+
+        // Debug quotes and escapes controls, quotes, and backslashes (preserving `'`).
+        let debug_str = format!("{domain:?}");
+        assert_eq!(debug_str, r#""node\u{1b}[31m\n'q'\"\\\r\t\u{7}\u{7f}\u{9b}.local""#);
+        assert!(!debug_str.chars().any(char::is_control));
+
+        // Display stays unquoted and raw for nodename extraction.
+        assert_eq!(format!("{domain}"), "node\x1b[31m\n'q'\"\\\r\t\x07\x7f\u{9b}.local");
+
+        // Clean domain formatting.
+        let clean = parse_domain(b"\x04node\x05local\x00");
+        assert_eq!(format!("{clean:?}"), r#""node.local""#);
+        assert_eq!(format!("{clean}"), "node.local");
+
+        // Compressed multi-fragment domain escapes bytes in both prefix and pointed-to fragments.
+        // Offset 0: \x06lo\x1b"\\c\x00 (8 bytes); Offset 8: \x06a\x1b[2Jb + ptr to 0 (0xc0, 0x00).
+        let compressed = b"\x06lo\x1b\"\\c\x00\x06a\x1b[2Jb\xc0\x00";
+        let mut compressed_bv = BufferViewWrapper(&compressed[8..]);
+        let compressed_domain =
+            Domain::parse(&mut compressed_bv, Some(&compressed[..])).expect("parse compressed");
+        assert_eq!(format!("{compressed_domain:?}"), r#""a\u{1b}[2Jb.lo\u{1b}\"\\c""#);
+        assert_eq!(format!("{compressed_domain}"), "a\x1b[2Jb.lo\x1b\"\\c");
+
+        // Exhaustively verify every non-zero wire byte matches `<str as Debug>` on `Display`
+        // output and emits no raw control characters.
+        for byte in 1u8..=255u8 {
+            let single = [1u8, byte, 0u8];
+            let single_domain = parse_domain(&single);
+            let dbg = format!("{single_domain:?}");
+            let disp = format!("{single_domain}");
+            assert_eq!(dbg, format!("{disp:?}"), "mismatch for wire byte 0x{byte:02x}");
+            assert!(!dbg.chars().any(char::is_control), "control char for wire byte 0x{byte:02x}");
+        }
+
+        // Question and Record Debug/Display inherit Domain::Debug escaping for owner, SRV target,
+        // and PTR RData domains.
+        let owner_wire = b"\x07a\x1b\"\\\n\x7fb\x05local\x00";
+        let target_wire = b"\x06t\x1b\r\x9b\"\\\x05local\x00";
+
+        let question = Question {
+            domain: parse_domain(owner_wire),
+            qtype: Type::Ptr,
+            class: Class::In,
+            unicast: false,
+        };
+        let expected_owner_dbg = r#""a\u{1b}\"\\\n\u{7f}b.local""#;
+        let expected_target_dbg = r#""t\u{1b}\r\u{9b}\"\\.local""#;
+        for formatted in [format!("{question:?}"), format!("{question}")] {
+            assert!(!formatted.chars().any(char::is_control));
+            assert!(formatted.starts_with(&format!("{expected_owner_dbg}: ")));
+        }
+
+        let srv_record = Record {
+            domain: parse_domain(owner_wire),
+            rtype: Type::Srv,
+            class: Class::In,
+            ttl: 120,
+            flush: false,
+            rdata: RData::Srv(SrvRecord {
+                priority: 1,
+                weight: 2,
+                port: 8080,
+                domain: parse_domain(target_wire),
+            }),
+        };
+        for formatted in [format!("{srv_record:?}"), format!("{srv_record}")] {
+            assert!(!formatted.chars().any(char::is_control));
+            assert!(formatted.contains(expected_owner_dbg));
+            assert!(formatted.contains(&format!("target {expected_target_dbg}")));
+        }
+
+        let ptr_record = Record {
+            domain: parse_domain(owner_wire),
+            rtype: Type::Ptr,
+            class: Class::In,
+            ttl: 120,
+            flush: false,
+            rdata: RData::Domain(parse_domain(target_wire)),
+        };
+        for formatted in [format!("{ptr_record:?}"), format!("{ptr_record}")] {
+            assert!(!formatted.chars().any(char::is_control));
+            assert!(formatted.contains(expected_owner_dbg));
+            assert!(formatted.ends_with(&format!(", {expected_target_dbg}")));
+        }
     }
 }
