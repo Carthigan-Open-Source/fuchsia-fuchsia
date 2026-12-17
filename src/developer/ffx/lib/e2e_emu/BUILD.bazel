@@ -2,12 +2,38 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load(":ffx_e2e_package_repository.bzl", "ffx_e2e_package_repository")
 load(":ffx_e2e_product_bundle.bzl", "ffx_e2e_product_bundle")
 
 package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:skip
+py_library(
+    name = "generate_symbol_index_lib",
+    testonly = True,
+    srcs = ["generate_symbol_index.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/lib/e2e_emu/tests:__pkg__"],
+    deps = ["//build/api:debug_symbols"],
+)
+
+# @bazel2gn:skip
+py_binary(
+    name = "generate_symbol_index",
+    testonly = True,
+    srcs = ["generate_symbol_index.py"],
+    main = "generate_symbol_index.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/developer/ffx:__subpackages__",
+        "//src/memory/tools/dupefinder/tests/e2e:__pkg__",
+    ],
+    deps = ["//build/api:debug_symbols"],
+)
 
 # @bazel2gn:skip
 ffx_e2e_package_repository(

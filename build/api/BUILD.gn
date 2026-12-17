@@ -96,6 +96,7 @@ if (is_host) {
       "//build:*",
       "//build/bazel/scripts:*",
       "//build/scripts:*",
+      "//src/developer/ffx/lib/e2e_emu:*",
     ]
     enable_mypy = false
   }
