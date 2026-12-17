@@ -409,12 +409,17 @@ def get_sanitizer_features(
 sanitizer_features = get_sanitizer_features("fuchsia", False)
 
 # buildifier: disable=unnamed-macro
-def define_clang_sanitizer_config_settings():
+def define_clang_sanitizer_config_settings(visibility = ["//visibility:public"]):
     """Create sanitizer-related feature_flag() and config_setting() targets.
 
     This function must be called from the BUILD.bazel of a given
     Clang external repository, it defines multiple config_setting()
-    targets that other rules or functions depend on (e.g. package_resources.bzl)
+    targets that other rules or functions depend on (e.g. package_resources.bzl).
+
+    Args:
+      visibility: (optional) Visibility applied to the generated
+        `config_setting()` and `config_setting_group()` targets. Defaults to
+        `["//visibility:public"]`.
     """
 
     for flag_name in CLANG_RUNTIME_FEATURE_FLAGS:
@@ -433,20 +438,24 @@ def define_clang_sanitizer_config_settings():
         native.config_setting(
             name = variant.name,
             flag_values = flag_values,
-            visibility = ["//visibility:public"],
+            visibility = visibility,
         )
 
-    # Cpu specific config_filters.
+    # Cpu specific config_filters (also referenced externally by
+    # clang_package_resources.bzl).
     native.config_setting(
         name = "arm64_build",
+        visibility = visibility,
         constraint_values = ["@platforms//cpu:aarch64"],
     )
     native.config_setting(
         name = "x64_build",
+        visibility = visibility,
         constraint_values = ["@platforms//cpu:x86_64"],
     )
     native.config_setting(
         name = "riscv64_build",
+        visibility = visibility,
         constraint_values = ["@platforms//cpu:riscv64"],
     )
     for arch in ("arm64", "x64", "riscv64"):
@@ -457,5 +466,5 @@ def define_clang_sanitizer_config_settings():
                     ":%s_build" % arch,
                     ":%s" % variant.name,
                 ],
-                visibility = ["//visibility:public"],
+                visibility = visibility,
             )

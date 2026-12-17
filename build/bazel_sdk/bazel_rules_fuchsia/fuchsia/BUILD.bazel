@@ -8,22 +8,29 @@ load(
     "fuchsia_assembly_developer_overrides_list",
 )
 
-package(default_visibility = ["//visibility:public"])
+# Top-level public API Starlark files.
+# Do not use a glob here to avoid adding public files that we do not want to
+# expose.
+_PUBLIC_BZL_SRCS = [
+    "assembly.bzl",
+    "clang.bzl",
+    "defs.bzl",
+    "deps.bzl",
+    "licenses.bzl",
+    "products.bzl",
+    "workflows.bzl",
+]
+
+# Export public .bzl files as label inputs (e.g. for starlark_doc_extract).
+exports_files(
+    _PUBLIC_BZL_SRCS,
+    visibility = ["//visibility:public"],
+)
 
 # Specifies all of the starlark files in this repo
 filegroup(
     name = "bzl_srcs",
-    srcs = [
-        # These are the top level public API that users should import.
-        # Do not use a glob here to avoid adding public files that we do not
-        # want to expose.
-        "assembly.bzl",
-        "clang.bzl",
-        "deps.bzl",
-        "defs.bzl",
-        "products.bzl",
-        "licenses.bzl",
-        "workflows.bzl",
+    srcs = _PUBLIC_BZL_SRCS + [
 
         # These are the fuchsia specific files that are loaded by the top level
         # files.
@@ -58,6 +65,7 @@ filegroup(
         "@bazel_tools//tools/build_defs/repo:http.bzl",
         "@bazel_tools//tools/build_defs/repo:utils.bzl",
     ],
+    visibility = ["//visibility:public"],
 )
 
 # Set --@rules_fuchsia//fuchsia:assembly_developer_overrides_list=<label>
@@ -65,6 +73,7 @@ filegroup(
 label_flag(
     name = "assembly_developer_overrides_list",
     build_setting_default = ":empty_assembly_developer_overrides_list",
+    visibility = ["//visibility:public"],
 )
 
 fuchsia_assembly_developer_overrides_list(
@@ -74,4 +83,5 @@ fuchsia_assembly_developer_overrides_list(
 # Toolchain type for the Fuchsia devicetree toolchain.
 toolchain_type(
     name = "devicetree_toolchain_type",
+    visibility = ["//visibility:public"],
 )

@@ -7,15 +7,13 @@ load("@rules_fuchsia//fuchsia:defs.bzl", "fuchsia_cc_driver")
 load("@rules_python//python:defs.bzl", "py_binary")
 load(":driver_binary_test.bzl", "driver_binary_test")
 
-package(default_visibility = ["//visibility:public"])
-
 test_suite(
     name = "tests",
     tests = [
         ":test_driver_with_direct_srcs",
         ":test_fuchsia_cc_driver_without_srcs",
     ],
-    visibility = ["//visibility:public"],
+    visibility = ["//:__pkg__"],
 )
 
 driver_binary_test(

@@ -1001,11 +1001,17 @@ def compute_clang_features(
     return features
 
 # buildifier: disable=unnamed-macro
-def define_clang_runtime_filegroups(clang_constants):
+def define_clang_runtime_filegroups(
+        clang_constants,
+        visibility = ["//visibility:private"]):
     """Generate filegroups for Clang runtime headers and libraries.
 
     Args:
       clang_constants: A struct containing Clang configuration information.
+      visibility: (optional) Visibility applied to `libcxx_headers` and
+        `libcxx_runtime_libs`. Defaults to `["//visibility:private"]`, since
+        they are only consumed by `generate_clang_cc_toolchain()` in the same
+        package.
 
     Returns:
       A struct giving the names of the filegroups for the headers and runtime
@@ -1029,6 +1035,7 @@ def define_clang_runtime_filegroups(clang_constants):
 
     native.filegroup(
         name = "libcxx_headers",
+        visibility = visibility,
         srcs = native.glob([
             # built-in headers, e.g. <builtins.h> or <xmmintrin.h>
             "%s/include/**" % clang_constants.lib_clang_internal_dir,
@@ -1040,6 +1047,7 @@ def define_clang_runtime_filegroups(clang_constants):
 
     native.filegroup(
         name = "libcxx_runtime_libs",
+        visibility = visibility,
         srcs =
             # This contains the C++ runtime libraries, including libunwind,
             # and all their variants. Because individual targets can select
@@ -1253,7 +1261,8 @@ def generate_clang_cc_toolchain(
         sysroot_label = None,
         extra_target_compatible_with = [],
         fuchsia_api_level = None,
-        link_zircon = True):
+        link_zircon = True,
+        visibility = ["//visibility:public"]):
     """Define C++ toolchain related targets for a prebuilt Clang installation.
 
     This defines cc_toolchain(), cc_toolchain_config() and toolchain() targets
@@ -1298,9 +1307,14 @@ def generate_clang_cc_toolchain(
            Must be set if and only if `target_os` is "fuchsia".
 
        link_zircon: (optional) Whether Fuchsia targets implicitly link `-lzircon`.
+
+       visibility: (optional) Visibility applied to the `cc_toolchain()` and
+           `toolchain()` targets. Internal helper targets remain
+           package-private. Defaults to `["//visibility:public"]`.
     """
     _prebuilt_clang_cc_toolchain_config(
         name = name + "_cc_toolchain_config",
+        visibility = ["//visibility:private"],
         host_os = host_os,
         host_arch = host_arch,
         target_os = target_os,
@@ -1329,6 +1343,7 @@ def generate_clang_cc_toolchain(
     compiler_files = name + "_compiler_files"
     native.filegroup(
         name = compiler_files,
+        visibility = ["//visibility:private"],
         # Adding :libcxx_runtime_libs here is a workaround for b/360235447, b/354016617.
         # The clang driver became sensitive to the existence of runtime
         # libdirs for compiling -- there is now logic that probes for
@@ -1343,6 +1358,7 @@ def generate_clang_cc_toolchain(
     linker_files = name + "_linker_files"
     native.filegroup(
         name = linker_files,
+        visibility = ["//visibility:private"],
         srcs = common_linker_files + sysroot_library_files + extra_linker_files,
     )
 
@@ -1359,6 +1375,7 @@ def generate_clang_cc_toolchain(
     all_files = name + "_all_files"
     native.filegroup(
         name = all_files,
+        visibility = ["//visibility:private"],
         srcs = native.glob(["bin/**"]) + (
             common_compiler_files +
             common_linker_files +
@@ -1370,6 +1387,7 @@ def generate_clang_cc_toolchain(
 
     cc_toolchain(
         name = name,
+        visibility = visibility,
         all_files = ":" + all_files,
         ar_files = ":ar",
         as_files = ":" + compiler_files,
@@ -1388,6 +1406,7 @@ def generate_clang_cc_toolchain(
 
     native.toolchain(
         name = name + "_cc_toolchain",
+        visibility = visibility,
         exec_compatible_with = [
             "@platforms//os:" + host_os,
             "@platforms//cpu:" + host_arch,
