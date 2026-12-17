@@ -64,6 +64,7 @@ rustc_library(
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-fs",
         "//src/starnix/kernel/core",
+        "//src/starnix/kernel/service_watcher",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_syscalls",

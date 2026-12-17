@@ -61,6 +61,7 @@ rustc_library(
         "//src/lib/fuchsia-component",
         "//src/starnix/kernel/core",
         "//src/starnix/kernel/cpu_class",
+        "//src/starnix/kernel/service_watcher",
         "//src/starnix/lib/linux_uapi",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",

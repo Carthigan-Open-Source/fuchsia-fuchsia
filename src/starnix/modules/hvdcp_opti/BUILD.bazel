@@ -72,6 +72,7 @@ rustc_library(
         "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
         "//src/starnix/kernel/core",
+        "//src/starnix/kernel/service_watcher",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_syscalls",
