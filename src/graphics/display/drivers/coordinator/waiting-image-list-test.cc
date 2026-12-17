@@ -378,14 +378,23 @@ TEST_F(WaitingImageListTest, UpdateLatestClientConfigStamp) {
   // It's OK to update the stamp when there are no images; there will be no effect.
   waiting_images().UpdateLatestClientConfigStamp(++stamp);
 
-  // Add an image and update its stamp.
+  // Add an image and update its stamp. The stamp is stored on the waiting entry
+  // and must not mutate the image's own stamp until the entry is popped.
   EXPECT_OK(waiting_images().PushImage(image1, nullptr));
   waiting_images().UpdateLatestClientConfigStamp(++stamp);
-  EXPECT_EQ(waiting_images().GetNewestImageForTesting()->latest_client_config_stamp(),
-            display::ConfigStamp(3));
+  {
+    auto remaining = waiting_images().GetFullContentsForTesting();
+    ASSERT_EQ(remaining.size(), 1U);
+    EXPECT_EQ(remaining[0].config_stamp(), display::ConfigStamp(3));
+    EXPECT_EQ(image1->latest_client_config_stamp(), display::kInvalidConfigStamp);
+  }
   waiting_images().UpdateLatestClientConfigStamp(++stamp);
-  EXPECT_EQ(waiting_images().GetNewestImageForTesting()->latest_client_config_stamp(),
-            display::ConfigStamp(4));
+  {
+    auto remaining = waiting_images().GetFullContentsForTesting();
+    ASSERT_EQ(remaining.size(), 1U);
+    EXPECT_EQ(remaining[0].config_stamp(), display::ConfigStamp(4));
+    EXPECT_EQ(image1->latest_client_config_stamp(), display::kInvalidConfigStamp);
+  }
 
   // Add another image.  Now it will be the one whose stamp is updated, not the older image.
   EXPECT_OK(waiting_images().PushImage(image2, nullptr));
@@ -395,8 +404,10 @@ TEST_F(WaitingImageListTest, UpdateLatestClientConfigStamp) {
     ASSERT_EQ(remaining.size(), 2U);
     EXPECT_EQ(remaining[0].image(), image1);
     EXPECT_EQ(remaining[1].image(), image2);
-    EXPECT_EQ(remaining[0].image()->latest_client_config_stamp(), display::ConfigStamp(4));
-    EXPECT_EQ(remaining[1].image()->latest_client_config_stamp(), display::ConfigStamp(5));
+    EXPECT_EQ(remaining[0].config_stamp(), display::ConfigStamp(4));
+    EXPECT_EQ(remaining[1].config_stamp(), display::ConfigStamp(5));
+    EXPECT_EQ(image1->latest_client_config_stamp(), display::kInvalidConfigStamp);
+    EXPECT_EQ(image2->latest_client_config_stamp(), display::kInvalidConfigStamp);
   }
 
   // If we retire image2, then image1 will be the latest remaining image.
@@ -406,8 +417,59 @@ TEST_F(WaitingImageListTest, UpdateLatestClientConfigStamp) {
     auto remaining = waiting_images().GetFullContentsForTesting();
     ASSERT_EQ(remaining.size(), 1U);
     EXPECT_EQ(remaining[0].image(), image1);
-    EXPECT_EQ(remaining[0].image()->latest_client_config_stamp(), display::ConfigStamp(6));
+    EXPECT_EQ(remaining[0].config_stamp(), display::ConfigStamp(6));
+    EXPECT_EQ(image1->latest_client_config_stamp(), display::kInvalidConfigStamp);
   }
+
+  // Popping the ready image applies the entry's config stamp to the image.
+  fbl::RefPtr<Image> popped = waiting_images().PopNewestReadyImage();
+  ASSERT_EQ(popped, image1);
+  EXPECT_EQ(popped->latest_client_config_stamp(), display::ConfigStamp(6));
+}
+
+TEST_F(WaitingImageListTest, UpdateStampDoesNotClobberReusedImageStamp) {
+  auto image1 = CreateImage();
+  auto image2 = CreateImage();
+
+  constexpr display::EventId kWaitFenceId_2(2);
+  constexpr display::EventId kWaitFenceId_3(3);
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fences().ImportEvent(std::move(event), kWaitFenceId_2));
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fences().ImportEvent(std::move(event), kWaitFenceId_3));
+  auto fence_release = fit::defer([&]() mutable {
+    fences().ReleaseEvent(kWaitFenceId_2);
+    fences().ReleaseEvent(kWaitFenceId_3);
+  });
+
+  // Activate image1 with stamp 1.
+  ASSERT_OK(waiting_images().PushImage(image1, nullptr));
+  waiting_images().UpdateLatestClientConfigStamp(display::ConfigStamp(1));
+  ASSERT_EQ(waiting_images().PopNewestReadyImage(), image1);
+  EXPECT_EQ(image1->latest_client_config_stamp(), display::ConfigStamp(1));
+
+  // Queue image2 (stamp 2) and then re-queue image1 (stamp 3) behind unsignaled fences.
+  ASSERT_OK(waiting_images().PushImage(image2, fences().GetFence(kWaitFenceId_2)));
+  waiting_images().UpdateLatestClientConfigStamp(display::ConfigStamp(2));
+  ASSERT_OK(waiting_images().PushImage(image1, fences().GetFence(kWaitFenceId_3)));
+  waiting_images().UpdateLatestClientConfigStamp(display::ConfigStamp(3));
+
+  // Re-queueing image1 must not overwrite its already-activated stamp.
+  EXPECT_EQ(image1->latest_client_config_stamp(), display::ConfigStamp(1));
+
+  // Signaling fence 2 pops image2 with stamp 2, while image1's pending entry keeps stamp 3.
+  fences().GetFence(kWaitFenceId_2)->Signal();
+  driver_runtime_.RunUntilIdle();
+  ASSERT_EQ(waiting_images().PopNewestReadyImage(), image2);
+  EXPECT_EQ(image2->latest_client_config_stamp(), display::ConfigStamp(2));
+  EXPECT_EQ(image1->latest_client_config_stamp(), display::ConfigStamp(1));
+
+  // Signaling fence 3 pops image1 and updates its stamp to 3.
+  fences().GetFence(kWaitFenceId_3)->Signal();
+  driver_runtime_.RunUntilIdle();
+  ASSERT_EQ(waiting_images().PopNewestReadyImage(), image1);
+  EXPECT_EQ(image1->latest_client_config_stamp(), display::ConfigStamp(3));
 }
 
 }  // namespace

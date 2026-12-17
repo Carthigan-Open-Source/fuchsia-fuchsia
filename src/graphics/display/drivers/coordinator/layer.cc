@@ -113,6 +113,7 @@ bool Layer::ResolveDraftLayerProperties() {
 
     waiting_images_.RemoveAllImages();
     committed_image_ = nullptr;
+    committed_image_config_stamp_ = display::kInvalidConfigStamp;
   }
   return true;
 }
@@ -151,6 +152,7 @@ void Layer::CommitChanges() {
   const bool is_solid_color_fill = image_source.width() == 0 && image_source.height() == 0;
   if (is_solid_color_fill) {
     committed_image_ = nullptr;
+    committed_image_config_stamp_ = display::kInvalidConfigStamp;
     waiting_images_.RemoveAllImages();
   }
 
@@ -199,7 +201,7 @@ bool Layer::CleanUpImage(const Image& image) {
 
 std::optional<display::ConfigStamp> Layer::GetCurrentClientConfigStamp() const {
   if (committed_image_ != nullptr) {
-    return committed_image_->latest_client_config_stamp();
+    return committed_image_config_stamp_;
   }
   return std::nullopt;
 }
@@ -210,23 +212,25 @@ bool Layer::ActivateLatestReadyImage() {
     return false;
   }
 
+  const display::ConfigStamp newest_ready_config_stamp =
+      newest_ready_image->latest_client_config_stamp();
+
   // `newest_ready_image` can have the same config stamp as `committed_image_`,
   // since an image can be reused across multiple configs.
   if (committed_image_ != nullptr) {
     ZX_DEBUG_ASSERT_MSG(
-        newest_ready_image->latest_client_config_stamp() >=
-            committed_image_->latest_client_config_stamp(),
+        newest_ready_config_stamp >= committed_image_config_stamp_,
         "Invalid image applied on Layer #%" PRIu64 ": The most recent ready image (#%" PRIu64
         ") was applied in config #%" PRIu64 "; the current applied image (#%" PRIu64
         ") was applied in config #%" PRIu64
         ". It's not allowed to apply an image in a config "
         "with an earlier stamp.",
-        id().value(), newest_ready_image->id().value(),
-        newest_ready_image->latest_client_config_stamp().value(), committed_image_->id().value(),
-        committed_image_->latest_client_config_stamp().value());
+        id().value(), newest_ready_image->id().value(), newest_ready_config_stamp.value(),
+        committed_image_->id().value(), committed_image_config_stamp_.value());
   }
 
   committed_image_ = std::move(newest_ready_image);
+  committed_image_config_stamp_ = newest_ready_config_stamp;
   committed_layer_config_ = display::DriverLayer({
       .display_destination = committed_layer_config_.display_destination(),
       .image_source = committed_layer_config_.image_source(),
@@ -348,6 +352,8 @@ bool Layer::MarkFenceReady(Fence& fence) { return waiting_images_.MarkFenceReady
 
 bool Layer::HasWaitingImages() const { return waiting_images_.size() > 0; }
 
+void Layer::ClearWaitingImages() { waiting_images_.RemoveAllImages(); }
+
 void Layer::RetireDraftImage() {
   draft_image_ = nullptr;
   draft_image_wait_event_id_ = display::kInvalidEventId;
@@ -360,6 +366,7 @@ bool Layer::RetireAppliedImage() {
     return false;
   }
   committed_image_ = nullptr;
+  committed_image_config_stamp_ = display::kInvalidConfigStamp;
   return in_use();
 }
 

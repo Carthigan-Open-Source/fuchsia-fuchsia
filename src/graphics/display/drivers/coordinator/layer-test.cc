@@ -498,4 +498,109 @@ TEST_F(LayerTest, ReuseImageInDifferentConfigs) {
   EXPECT_EQ(layer.committed_image()->id(), image->id());
 }
 
+TEST_F(LayerTest, ReusedCommittedImageWithPendingFenceDoesNotRegressStamp) {
+  Layer layer(display::LayerId(1));
+
+  const display::ImageMetadata image_metadata({.width = kDisplayWidth,
+                                               .height = kDisplayHeight,
+                                               .tiling_type = display::ImageTilingType::kLinear});
+  const display::Rectangle display_area(
+      {.x = 0, .y = 0, .width = kDisplayWidth, .height = kDisplayHeight});
+  layer.SetPrimaryConfig(image_metadata);
+  layer.SetPrimaryPosition(display::CoordinateTransformation::kIdentity, display_area,
+                           display_area);
+  layer.SetPrimaryAlpha(display::AlphaMode::kDisable, 0);
+
+  fbl::RefPtr<Image> image1 = CreateReadyImage();
+  fbl::RefPtr<Image> image2 = CreateReadyImage();
+
+  // Config 1: activate image1 immediately.
+  layer.SetImage(image1, display::kInvalidEventId);
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(1)));
+  ASSERT_TRUE(layer.ActivateLatestReadyImage());
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(1));
+
+  zx::event event;
+  constexpr display::EventId kWaitFenceId_2(2);
+  constexpr display::EventId kWaitFenceId_3(3);
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fences_.ImportEvent(std::move(event), kWaitFenceId_2));
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fences_.ImportEvent(std::move(event), kWaitFenceId_3));
+  auto fence_release = fit::defer([&] {
+    fences_.ReleaseEvent(kWaitFenceId_2);
+    fences_.ReleaseEvent(kWaitFenceId_3);
+  });
+
+  // Config 2: submit image2 behind unsignaled fence 2.
+  layer.SetImage(image2, kWaitFenceId_2);
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(2)));
+  EXPECT_FALSE(layer.ActivateLatestReadyImage());
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(1));
+
+  // Config 3: re-submit the currently committed image1 behind unsignaled fence 3.
+  layer.SetImage(image1, kWaitFenceId_3);
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(3)));
+  EXPECT_FALSE(layer.ActivateLatestReadyImage());
+  // The currently displayed image is still from config 1.
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(1));
+
+  // Fence 2 becomes ready before fence 3: activating image2 (stamp 2) must succeed.
+  EXPECT_TRUE(layer.MarkFenceReady(*fences_.GetFence(kWaitFenceId_2)));
+  ASSERT_TRUE(layer.ActivateLatestReadyImage());
+  EXPECT_EQ(layer.committed_image(), image2);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(2));
+
+  // Fence 3 becomes ready: activating image1 (stamp 3) advances the stamp to 3.
+  EXPECT_TRUE(layer.MarkFenceReady(*fences_.GetFence(kWaitFenceId_3)));
+  ASSERT_TRUE(layer.ActivateLatestReadyImage());
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(3));
+}
+
+TEST_F(LayerTest, ClearWaitingImagesPreservesCommittedImage) {
+  Layer layer(display::LayerId(1));
+
+  const display::ImageMetadata image_metadata({.width = kDisplayWidth,
+                                               .height = kDisplayHeight,
+                                               .tiling_type = display::ImageTilingType::kLinear});
+  const display::Rectangle display_area(
+      {.x = 0, .y = 0, .width = kDisplayWidth, .height = kDisplayHeight});
+  layer.SetPrimaryConfig(image_metadata);
+  layer.SetPrimaryPosition(display::CoordinateTransformation::kIdentity, display_area,
+                           display_area);
+  layer.SetPrimaryAlpha(display::AlphaMode::kDisable, 0);
+
+  fbl::RefPtr<Image> image1 = CreateReadyImage();
+  fbl::RefPtr<Image> image2 = CreateReadyImage();
+
+  layer.SetImage(image1, display::kInvalidEventId);
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(1)));
+  ASSERT_TRUE(layer.ActivateLatestReadyImage());
+
+  zx::event event;
+  constexpr display::EventId kWaitFenceId(1);
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fences_.ImportEvent(std::move(event), kWaitFenceId));
+  auto fence_release = fit::defer([&] { fences_.ReleaseEvent(kWaitFenceId); });
+
+  layer.SetImage(image2, kWaitFenceId);
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(2)));
+  ASSERT_TRUE(layer.HasWaitingImages());
+
+  layer.ClearWaitingImages();
+  EXPECT_FALSE(layer.HasWaitingImages());
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(1));
+  EXPECT_FALSE(layer.MarkFenceReady(*fences_.GetFence(kWaitFenceId)));
+}
+
 }  // namespace display_coordinator

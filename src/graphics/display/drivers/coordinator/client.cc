@@ -810,8 +810,10 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
   // This guarantees that layers moved between displays don't end up in two
   // layer lists while each display's committed configuration is updated to match
   // its draft configuration.
+  bool any_display_has_layer_list_change = false;
   for (DisplayConfig& display_config : display_configs_) {
     if (display_config.draft_has_layer_list_change_) {
+      any_display_has_layer_list_change = true;
       display_config.committed_layers_.clear();
     }
   }
@@ -862,6 +864,7 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
         if (committed_layer->applied_to_display_id_ != display_config.id() &&
             committed_layer->committed_image_ != nullptr && committed_layer->HasWaitingImages()) {
           committed_layer->committed_image_ = nullptr;
+          committed_layer->committed_image_config_stamp_ = display::kInvalidConfigStamp;
 
           // This doesn't need to be reset anywhere, since we really care about the last
           // display this layer was shown on. Ignoring the 'null' display could cause
@@ -894,6 +897,17 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
     for (DisplayConfig& display_config : display_configs_) {
       if (!display_config.committed_layers_.is_empty()) {
         display_config.needs_submit_ = true;
+      }
+    }
+  }
+
+  // Retire stale waiting images on layers that are no longer attached to any
+  // display, so their fences do not trigger spurious config submissions or
+  // activate outdated images if the layer is later re-attached.
+  if (any_display_has_layer_list_change) {
+    for (Layer& layer : layers_) {
+      if (!layer.committed_display_config_list_node_.InContainer()) {
+        layer.ClearWaitingImages();
       }
     }
   }
@@ -1554,6 +1568,9 @@ void Client::OnDisplaysChanged(std::span<const display::DisplayId> added_display
     std::unique_ptr<DisplayConfig> display_config = display_configs_.erase(removed_display_id);
     if (display_config != nullptr) {
       display_config->draft_layers_.clear();
+      for (LayerNode& committed_layer_node : display_config->committed_layers_) {
+        committed_layer_node.layer->ClearWaitingImages();
+      }
       display_config->committed_layers_.clear();
       fidl_removed_display_ids.push_back(display_config->id().ToFidl());
     }

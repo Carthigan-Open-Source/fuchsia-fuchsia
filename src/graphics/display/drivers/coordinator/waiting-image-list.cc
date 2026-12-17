@@ -19,9 +19,24 @@
 
 namespace display_coordinator {
 
-WaitingImageList::Entry::Entry(fbl::RefPtr<Image> image, fbl::RefPtr<Fence> wait_fence)
-    : image_(std::move(image)), wait_fence_(std::move(wait_fence)) {
+WaitingImageList::Entry::Entry(fbl::RefPtr<Image> image, fbl::RefPtr<Fence> wait_fence,
+                               display::ConfigStamp config_stamp)
+    : image_(std::move(image)), wait_fence_(std::move(wait_fence)), config_stamp_(config_stamp) {
   ZX_DEBUG_ASSERT(image_ != nullptr);
+}
+
+WaitingImageList::Entry::Entry(Entry&& entry) noexcept
+    : image_(std::move(entry.image_)),
+      wait_fence_(std::move(entry.wait_fence_)),
+      config_stamp_(std::exchange(entry.config_stamp_, display::kInvalidConfigStamp)) {}
+
+WaitingImageList::Entry& WaitingImageList::Entry::operator=(Entry&& entry) noexcept {
+  if (this != &entry) {
+    image_ = std::move(entry.image_);
+    wait_fence_ = std::move(entry.wait_fence_);
+    config_stamp_ = std::exchange(entry.config_stamp_, display::kInvalidConfigStamp);
+  }
+  return *this;
 }
 
 fbl::RefPtr<Image> WaitingImageList::Entry::TakeImage() {
@@ -120,7 +135,10 @@ fbl::RefPtr<Image> WaitingImageList::PopNewestReadyImage() {
       ZX_DEBUG_ASSERT(!entry.wait_fence());
       --size_;
       ring_base_ = (ring_base_ + 1) % kMaxSize;
+      const display::ConfigStamp config_stamp = entry.config_stamp();
       fbl::RefPtr<Image> image = entry.TakeImage();
+      entry = Entry();
+      image->set_latest_client_config_stamp(config_stamp);
       CheckRepresentation();
       return image;
     }
@@ -145,8 +163,8 @@ void WaitingImageList::UpdateLatestClientConfigStamp(display::ConfigStamp stamp)
   if (size_ == 0) {
     return;
   }
-  const Entry& entry = GetEntry(size_ - 1);
-  entry.image()->set_latest_client_config_stamp(stamp);
+  Entry& entry = GetEntry(size_ - 1);
+  entry.set_config_stamp(stamp);
 }
 
 fbl::RefPtr<Image> WaitingImageList::GetNewestImageForTesting() const {
@@ -161,7 +179,7 @@ std::vector<WaitingImageList::Entry> WaitingImageList::GetFullContentsForTesting
   result.reserve(size_);
   for (size_t i = 0; i < size_; ++i) {
     const Entry& entry = GetEntry(i);
-    result.emplace_back(entry.image(), entry.wait_fence());
+    result.emplace_back(entry.image(), entry.wait_fence(), entry.config_stamp());
   }
   return result;
 }
@@ -205,6 +223,11 @@ void WaitingImageList::CheckRepresentation() const {
     ZX_ASSERT_MSG(
         entry.wait_fence() == nullptr,
         "Invalidity detected: wait fence must be null.  ring_base_: %lu  size_: %lu  i: %lu",
+        ring_base_, size_, i);
+
+    ZX_ASSERT_MSG(
+        entry.config_stamp() == display::kInvalidConfigStamp,
+        "Invalidity detected: config stamp must be invalid.  ring_base_: %lu  size_: %lu  i: %lu",
         ring_base_, size_, i);
   }
 
