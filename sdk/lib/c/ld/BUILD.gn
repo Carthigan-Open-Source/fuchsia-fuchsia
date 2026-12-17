@@ -295,9 +295,9 @@ hermetic_source_set("musl-ldsvc.basic") {
     "_dl_ldsvc_client_fetch",
     "_dl_ldsvc_client_init",
     "_dl_ldsvc_client_prefetch",
-    "_dl_ldsvc_get",
     "_dl_ldsvc_init",
     "_dl_ldsvc_set",
+    "dl_clone_loader_service",
   ]
 
   undefined_symbols = libc_hermetic_undefs + [
@@ -306,10 +306,15 @@ hermetic_source_set("musl-ldsvc.basic") {
                         "_dl_ldsvc_dso_needed_by",
                         "_dl_ldsvc_dso_vmo",
                         "_dl_ldsvc_error",
+                        "_dlfcn_lock",
+                        "_dlfcn_unlock",
                       ]
 
   public_deps = [ ":musl-ldsvc.headers" ]
-  sources = [ "musl-ldsvc.cc" ]
+  sources = [
+    "musl-dl-clone-loader-service.cc",
+    "musl-ldsvc.cc",
+  ]
   deps = [
     ":log-panic",
     "//sdk/lib/ld:fuchsia-ldsvc",
