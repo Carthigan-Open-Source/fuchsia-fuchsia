@@ -1386,6 +1386,416 @@ TEST_F(DisplayManagerMockTest, DisplayAddedAfterOwnershipAlreadyAcquired) {
       InputOwnershipSignal::kDisplayPlatformOwned | InputOwnershipSignal::kInputPlatformOwned);
 }
 
+TEST_F(DisplayManagerMockTest, MultiDisplayAddVsyncAndRemove) {
+  size_t display_available_calls = 0;
+  std::vector<DisplayId> added_ids;
+  std::vector<DisplayId> removed_ids;
+
+  auto manager = std::make_unique<DisplayManager>(
+      /*i_can_haz_display_id=*/std::nullopt,
+      /*display_mode_index_override=*/std::nullopt,
+      /*display_mode_constraints=*/DisplayModeConstraints{}, inspect::Node(),
+      [&display_available_calls]() { ++display_available_calls; },
+      CoordinatorProxy::CheckConfigHeuristics{.enable_heuristics = false},
+      /*enable_multi_display=*/true);
+
+  manager->SetDisplayAddedCallback(
+      [&added_ids](Display& d) { added_ids.push_back(d.display_id()); });
+  manager->SetDisplayRemovedCallback([&removed_ids](DisplayId id) { removed_ids.push_back(id); });
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  manager->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                         std::move(listener_server));
+
+  MockDisplayCoordinator mock_coordinator(WireDisplayInfo{});
+  mock_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  WireDisplayMode mode1 = {
+      .active_area = {.width = 1080, .height = 2342},
+      .refresh_rate_millihertz = 120'000,
+  };
+  WireDisplayMode mode2 = {
+      .active_area = {.width = 2152, .height = 2076},
+      .refresh_rate_millihertz = 60'000,
+  };
+  auto pixel_format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8;
+  WireDisplayInfo infos[2] = {
+      {
+          .id = {.value = 1},
+          .modes = fidl::VectorView<WireDisplayMode>::FromExternal(&mode1, 1),
+          .pixel_format =
+              fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+          .manufacturer_name = "mfr",
+          .monitor_name = "outer",
+          .monitor_serial = "0001",
+          .horizontal_size_mm = 70,
+          .vertical_size_mm = 150,
+          .max_layer_count = 4,
+      },
+      {
+          .id = {.value = 2},
+          .modes = fidl::VectorView<WireDisplayMode>::FromExternal(&mode2, 1),
+          .pixel_format =
+              fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+          .manufacturer_name = "mfr",
+          .monitor_name = "inner",
+          .monitor_serial = "0002",
+          .horizontal_size_mm = 140,
+          .vertical_size_mm = 135,
+          .max_layer_count = 4,
+      },
+  };
+
+  ASSERT_TRUE(mock_coordinator.listener()
+                  .sync()
+                  ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(infos, 2), {})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  EXPECT_EQ(display_available_calls, 1u);
+  EXPECT_THAT(added_ids, testing::ElementsAre(DisplayId(1), DisplayId(2)));
+  ASSERT_EQ(manager->displays().size(), 2u);
+  ASSERT_NE(manager->default_display(), nullptr);
+  EXPECT_EQ(manager->default_display()->display_id(), DisplayId(1));
+
+  auto d1 = manager->GetDisplay(DisplayId(1));
+  auto d2 = manager->GetDisplay(DisplayId(2));
+  ASSERT_NE(d1, nullptr);
+  ASSERT_NE(d2, nullptr);
+  EXPECT_EQ(d1->width_in_px(), 1080u);
+  EXPECT_EQ(d2->width_in_px(), 2152u);
+
+  // VSync events route independently to each display.
+  size_t d1_vsyncs = 0;
+  size_t d2_vsyncs = 0;
+  d1->AddVsyncCallback([&d1_vsyncs](auto, auto, auto) { ++d1_vsyncs; });
+  d2->AddVsyncCallback([&d2_vsyncs](auto, auto, auto) { ++d2_vsyncs; });
+
+  ASSERT_TRUE(mock_coordinator.listener()
+                  .sync()
+                  ->OnVsync({.value = 1}, zx::time_monotonic(10), {1u}, {0})
+                  .ok());
+  ASSERT_TRUE(mock_coordinator.listener()
+                  .sync()
+                  ->OnVsync({.value = 2}, zx::time_monotonic(20), {2u}, {0})
+                  .ok());
+  ASSERT_TRUE(mock_coordinator.listener()
+                  .sync()
+                  ->OnVsync({.value = 2}, zx::time_monotonic(30), {3u}, {0})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  EXPECT_EQ(d1_vsyncs, 1u);
+  EXPECT_EQ(d2_vsyncs, 2u);
+
+  // Removing display 1 promotes display 2 to default without crashing.
+  WireDisplayId remove_id = {.value = 1};
+  ASSERT_TRUE(
+      mock_coordinator.listener()
+          .sync()
+          ->OnDisplaysChanged({}, fidl::VectorView<WireDisplayId>::FromExternal(&remove_id, 1))
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  EXPECT_THAT(removed_ids, testing::ElementsAre(DisplayId(1)));
+  EXPECT_EQ(manager->GetDisplay(DisplayId(1)), nullptr);
+  ASSERT_NE(manager->default_display(), nullptr);
+  EXPECT_EQ(manager->default_display()->display_id(), DisplayId(2));
+}
+
+namespace {
+
+WireDisplayInfo MakeTestDisplayInfo(uint64_t id, WireDisplayMode* mode,
+                                    fuchsia_images2::wire::PixelFormat* pixel_format) {
+  return WireDisplayInfo{
+      .id = {.value = id},
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(mode, 1),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(pixel_format, 1),
+      .manufacturer_name = "mfr",
+      .monitor_name = "panel",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 70,
+      .vertical_size_mm = 150,
+      .max_layer_count = 4,
+  };
+}
+
+std::pair<std::unique_ptr<DisplayManager>, std::unique_ptr<MockDisplayCoordinator>>
+MakeBoundDisplayManager(async_dispatcher_t* dispatcher, bool enable_multi_display,
+                        size_t* display_available_calls) {
+  auto manager = std::make_unique<DisplayManager>(
+      /*i_can_haz_display_id=*/std::nullopt,
+      /*display_mode_index_override=*/std::nullopt,
+      /*display_mode_constraints=*/DisplayModeConstraints{}, inspect::Node(),
+      [display_available_calls]() {
+        if (display_available_calls) {
+          ++(*display_available_calls);
+        }
+      },
+      CoordinatorProxy::CheckConfigHeuristics{.enable_heuristics = false}, enable_multi_display);
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  manager->BindDefaultDisplayCoordinator(dispatcher, std::move(coordinator_client),
+                                         std::move(listener_server));
+
+  auto mock_coordinator = std::make_unique<MockDisplayCoordinator>(WireDisplayInfo{});
+  mock_coordinator->Bind(std::move(coordinator_server), std::move(listener_client));
+  return {std::move(manager), std::move(mock_coordinator)};
+}
+
+}  // namespace
+
+TEST_F(DisplayManagerMockTest, MultiDisplayCallbackReplayAndClear) {
+  size_t available_calls = 0;
+  auto [manager, mock_coordinator] =
+      MakeBoundDisplayManager(dispatcher(), /*enable_multi_display=*/true, &available_calls);
+
+  WireDisplayMode mode = {.active_area = {.width = 1080, .height = 2342},
+                          .refresh_rate_millihertz = 60'000};
+  auto pixel_format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8;
+  WireDisplayInfo infos[2] = {MakeTestDisplayInfo(5, &mode, &pixel_format),
+                              MakeTestDisplayInfo(2, &mode, &pixel_format)};
+
+  ASSERT_TRUE(mock_coordinator->listener()
+                  .sync()
+                  ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(infos, 2), {})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  // SetDisplayAddedCallback replays existing displays in DisplayId order.
+  std::vector<DisplayId> replayed;
+  manager->SetDisplayAddedCallback([&replayed](Display& d) { replayed.push_back(d.display_id()); });
+  EXPECT_THAT(replayed, testing::ElementsAre(DisplayId(2), DisplayId(5)));
+
+  // Clearing the callback with nullptr must not crash.
+  manager->SetDisplayAddedCallback(nullptr);
+}
+
+TEST_F(DisplayManagerMockTest, SingleDisplayModeIgnoresSecondaryAddAndRemove) {
+  size_t available_calls = 0;
+  auto [manager, mock_coordinator] =
+      MakeBoundDisplayManager(dispatcher(), /*enable_multi_display=*/false, &available_calls);
+
+  std::vector<DisplayId> added_ids;
+  std::vector<DisplayId> removed_ids;
+  manager->SetDisplayAddedCallback(
+      [&added_ids](Display& d) { added_ids.push_back(d.display_id()); });
+  manager->SetDisplayRemovedCallback([&removed_ids](DisplayId id) { removed_ids.push_back(id); });
+
+  WireDisplayMode mode = {.active_area = {.width = 1080, .height = 2342},
+                          .refresh_rate_millihertz = 60'000};
+  auto pixel_format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8;
+  WireDisplayInfo infos[2] = {MakeTestDisplayInfo(1, &mode, &pixel_format),
+                              MakeTestDisplayInfo(2, &mode, &pixel_format)};
+
+  ASSERT_TRUE(mock_coordinator->listener()
+                  .sync()
+                  ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(infos, 2), {})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  EXPECT_EQ(manager->displays().size(), 1u);
+  EXPECT_NE(manager->GetDisplay(DisplayId(1)), nullptr);
+  EXPECT_EQ(manager->GetDisplay(DisplayId(2)), nullptr);
+  EXPECT_THAT(added_ids, testing::ElementsAre(DisplayId(1)));
+
+  WireDisplayId remove_id = {.value = 2};
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged({}, fidl::VectorView<WireDisplayId>::FromExternal(&remove_id, 1))
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(removed_ids.empty());
+  EXPECT_EQ(manager->displays().size(), 1u);
+}
+
+TEST_F(DisplayManagerMockTest, MultiDisplayDuplicateAddIsNoOp) {
+  size_t available_calls = 0;
+  auto [manager, mock_coordinator] =
+      MakeBoundDisplayManager(dispatcher(), /*enable_multi_display=*/true, &available_calls);
+
+  std::vector<DisplayId> added_ids;
+  manager->SetDisplayAddedCallback(
+      [&added_ids](Display& d) { added_ids.push_back(d.display_id()); });
+
+  WireDisplayMode mode = {.active_area = {.width = 1080, .height = 2342},
+                          .refresh_rate_millihertz = 60'000};
+  auto pixel_format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8;
+  WireDisplayInfo info1 = MakeTestDisplayInfo(1, &mode, &pixel_format);
+
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(&info1, 1), {})
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  auto original_ptr = manager->GetDisplay(DisplayId(1));
+  ASSERT_NE(original_ptr, nullptr);
+
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(&info1, 1), {})
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  EXPECT_THAT(added_ids, testing::ElementsAre(DisplayId(1)));
+  EXPECT_EQ(manager->GetDisplay(DisplayId(1)), original_ptr);
+}
+
+TEST_F(DisplayManagerMockTest, MultiDisplayOwnershipSignalingAndPreOwnedSecondary) {
+  size_t available_calls = 0;
+  auto [manager, mock_coordinator] =
+      MakeBoundDisplayManager(dispatcher(), /*enable_multi_display=*/true, &available_calls);
+
+  WireDisplayMode mode = {.active_area = {.width = 1080, .height = 2342},
+                          .refresh_rate_millihertz = 60'000};
+  auto pixel_format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8;
+  WireDisplayInfo info1 = MakeTestDisplayInfo(1, &mode, &pixel_format);
+  WireDisplayInfo info2 = MakeTestDisplayInfo(2, &mode, &pixel_format);
+
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(&info1, 1), {})
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  // Gain ownership while only display 1 exists, then add display 2.
+  ASSERT_TRUE(mock_coordinator->listener().sync()->OnClientOwnershipChange(true).ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(&info2, 1), {})
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  auto d1 = manager->GetDisplay(DisplayId(1));
+  auto d2 = manager->GetDisplay(DisplayId(2));
+  ASSERT_NE(d1, nullptr);
+  ASSERT_NE(d2, nullptr);
+
+  // Set client input ownership on d2 and verify toggling display ownership preserves input bits.
+  ASSERT_EQ(
+      d2->ownership_event().signal(static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned),
+                                   static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned)),
+      ZX_OK);
+
+  ExpectOwnershipSignals(d1->ownership_event(), InputOwnershipSignal::kDisplayPlatformOwned |
+                                                    InputOwnershipSignal::kInputPlatformOwned);
+  ExpectOwnershipSignals(d2->ownership_event(), InputOwnershipSignal::kDisplayPlatformOwned |
+                                                    InputOwnershipSignal::kInputClientOwned);
+
+  ASSERT_TRUE(mock_coordinator->listener().sync()->OnClientOwnershipChange(false).ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  ExpectOwnershipSignals(d1->ownership_event(), InputOwnershipSignal::kDisplayUnowned |
+                                                    InputOwnershipSignal::kInputPlatformOwned);
+  ExpectOwnershipSignals(d2->ownership_event(), InputOwnershipSignal::kDisplayUnowned |
+                                                    InputOwnershipSignal::kInputClientOwned);
+
+  ASSERT_TRUE(mock_coordinator->listener().sync()->OnClientOwnershipChange(true).ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  ExpectOwnershipSignals(d1->ownership_event(), InputOwnershipSignal::kDisplayPlatformOwned |
+                                                    InputOwnershipSignal::kInputPlatformOwned);
+  ExpectOwnershipSignals(d2->ownership_event(), InputOwnershipSignal::kDisplayPlatformOwned |
+                                                    InputOwnershipSignal::kInputClientOwned);
+}
+
+TEST_F(DisplayManagerMockTest, MultiDisplayRemovalEdgeCasesAndStaleVsync) {
+  size_t available_calls = 0;
+  auto [manager, mock_coordinator] =
+      MakeBoundDisplayManager(dispatcher(), /*enable_multi_display=*/true, &available_calls);
+
+  std::vector<DisplayId> removed_ids;
+  manager->SetDisplayRemovedCallback([&removed_ids](DisplayId id) { removed_ids.push_back(id); });
+
+  WireDisplayMode mode = {.active_area = {.width = 1080, .height = 2342},
+                          .refresh_rate_millihertz = 60'000};
+  auto pixel_format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8;
+  WireDisplayInfo infos[3] = {MakeTestDisplayInfo(2, &mode, &pixel_format),
+                              MakeTestDisplayInfo(1, &mode, &pixel_format),
+                              MakeTestDisplayInfo(3, &mode, &pixel_format)};
+
+  ASSERT_TRUE(mock_coordinator->listener()
+                  .sync()
+                  ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(infos, 3), {})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(available_calls, 1u);
+  ASSERT_NE(manager->default_display(), nullptr);
+  EXPECT_EQ(manager->default_display()->display_id(), DisplayId(2));
+
+  // Unknown-ID removal is a no-op.
+  WireDisplayId unknown_id = {.value = 99};
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged({}, fidl::VectorView<WireDisplayId>::FromExternal(&unknown_id, 1))
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(removed_ids.empty());
+  EXPECT_EQ(manager->displays().size(), 3u);
+
+  // Removing non-default displays 1 and 3 keeps default_display() on 2.
+  auto d1 = manager->GetDisplay(DisplayId(1));
+  size_t d1_vsyncs = 0;
+  d1->AddVsyncCallback([&d1_vsyncs](auto, auto, auto) { ++d1_vsyncs; });
+
+  WireDisplayId non_default_ids[2] = {{.value = 1}, {.value = 3}};
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged({}, fidl::VectorView<WireDisplayId>::FromExternal(non_default_ids, 2))
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_THAT(removed_ids, testing::ElementsAre(DisplayId(1), DisplayId(3)));
+  ASSERT_NE(manager->default_display(), nullptr);
+  EXPECT_EQ(manager->default_display()->display_id(), DisplayId(2));
+
+  // Stale VSync for removed display 1 does not invoke its callback.
+  ASSERT_TRUE(mock_coordinator->listener()
+                  .sync()
+                  ->OnVsync({.value = 1}, zx::time_monotonic(100), {1u}, {0})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(d1_vsyncs, 0u);
+
+  // Removing the last display clears default_display() and displays().
+  WireDisplayId last_id = {.value = 2};
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged({}, fidl::VectorView<WireDisplayId>::FromExternal(&last_id, 1))
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(manager->default_display(), nullptr);
+  EXPECT_TRUE(manager->displays().empty());
+
+  // Re-adding a display restores default_display() without re-firing display_available_cb_.
+  WireDisplayInfo info4 = MakeTestDisplayInfo(4, &mode, &pixel_format);
+  ASSERT_TRUE(
+      mock_coordinator->listener()
+          .sync()
+          ->OnDisplaysChanged(fidl::VectorView<WireDisplayInfo>::FromExternal(&info4, 1), {})
+          .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  ASSERT_NE(manager->default_display(), nullptr);
+  EXPECT_EQ(manager->default_display()->display_id(), DisplayId(4));
+  EXPECT_EQ(available_calls, 1u);
+}
+
 }  // namespace
 
 }  // namespace display::test

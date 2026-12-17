@@ -10,6 +10,7 @@
 #include <lib/fit/function.h>
 #include <lib/inspect/cpp/inspect.h>
 
+#include <map>
 #include <optional>
 
 #include "src/lib/fxl/macros.h"
@@ -40,8 +41,9 @@ class DisplayManager {
                  std::optional<size_t> display_mode_index_override,
                  DisplayModeConstraints display_mode_constraints, inspect::Node inspect_node,
                  fit::closure display_available_cb,
-                 CoordinatorProxy::CheckConfigHeuristics check_config_heuristics = {
-                     .enable_heuristics = false});
+                 CoordinatorProxy::CheckConfigHeuristics check_config_heuristics =
+                     {.enable_heuristics = false},
+                 bool enable_multi_display = false);
   ~DisplayManager() = default;
 
   void BindDefaultDisplayCoordinator(
@@ -50,6 +52,7 @@ class DisplayManager {
       fidl::ServerEnd<fuchsia_hardware_display::CoordinatorListener> coordinator_listener);
 
   void SetDisplayAddedCallback(fit::function<void(display::Display&)> display_added_cb);
+  void SetDisplayRemovedCallback(fit::function<void(DisplayId)> display_removed_cb);
 
   // Gets information about the default display.
   // May return null if there isn't one.
@@ -57,6 +60,17 @@ class DisplayManager {
 
   // Only use this during Scenic initialization to pass a reference to FrameScheduler.
   std::shared_ptr<Display> default_display_shared() const { return default_display_; }
+
+  // Looks up a connected display by ID. Returns nullptr if not found.
+  std::shared_ptr<Display> GetDisplay(DisplayId display_id) const {
+    auto it = displays_.find(display_id);
+    return it != displays_.end() ? it->second : nullptr;
+  }
+
+  // All currently connected displays, ordered by DisplayId.
+  const std::map<DisplayId, std::shared_ptr<Display>>& displays() const { return displays_; }
+
+  bool multi_display_enabled() const { return enable_multi_display_; }
 
   const std::shared_ptr<CoordinatorProxy>& coordinator_proxy() const { return coordinator_proxy_; }
 
@@ -66,7 +80,23 @@ class DisplayManager {
 
   // For testing.
   void SetDefaultDisplayForTests(std::shared_ptr<Display> display) {
+    if (default_display_) {
+      displays_.erase(default_display_->display_id());
+    }
     default_display_ = std::move(display);
+    if (default_display_) {
+      displays_[default_display_->display_id()] = default_display_;
+    }
+    UpdateDisplayOwnershipEvent();
+  }
+
+  void AddDisplayForTests(std::shared_ptr<Display> display) {
+    FX_DCHECK(display);
+    const DisplayId id = display->display_id();
+    if (!default_display_) {
+      default_display_ = display;
+    }
+    displays_[id] = std::move(display);
     UpdateDisplayOwnershipEvent();
   }
 
@@ -85,6 +115,9 @@ class DisplayManager {
   std::shared_ptr<display::DisplayCoordinatorListener> display_coordinator_listener_;
 
   std::shared_ptr<Display> default_display_;
+  std::map<DisplayId, std::shared_ptr<Display>> displays_;
+
+  const bool enable_multi_display_ = false;
 
   // When new displays are detected, ignore all displays which don't match this ID.
   // TODO(https://fxbug.dev/42156949): Remove this when we have proper multi-display support.
@@ -102,6 +135,7 @@ class DisplayManager {
   bool owns_display_coordinator_ = false;
 
   fit::function<void(display::Display&)> display_added_cb_;
+  fit::function<void(DisplayId)> display_removed_cb_;
 
   zx::time_monotonic last_vsync_timestamp_;
 

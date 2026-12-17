@@ -109,12 +109,13 @@ void RetireConfigsBefore(DisplayInfo& display_info,
     //   `latest_driver_config_stamp` is greater than the incoming
     //   `latched_driver_config_stamp`) and yet to be presented.
     for (auto it = display_info.images.begin(); it != display_info.images.end();) {
-      bool image_should_be_removed = it->latest_driver_config_stamp() < latched_driver_config_stamp;
+      bool image_should_be_removed = it->latest_driver_config_stamp < latched_driver_config_stamp;
 
       // Retire any images which are older than whatever is currently in their
       // layer.
       if (image_should_be_removed) {
-        fbl::RefPtr<Image> removed_image = display_info.images.erase(it++);
+        fbl::RefPtr<Image> removed_image = std::move(it->image);
+        it = display_info.images.erase(it);
         // Older images may not be presented. Ending their flows here
         // ensures the correctness of traces.
         //
@@ -122,7 +123,7 @@ void RetireConfigsBefore(DisplayInfo& display_info,
         // corresponding FLOW_BEGIN.
         TRACE_FLOW_END("gfx", "present_image", removed_image->id().value());
       } else {
-        it++;
+        ++it;
       }
     }
   }
@@ -206,8 +207,7 @@ void Controller::RemoveDisplay(display::DisplayId removed_display_id) {
   }
 
   // Release references to all images on the display.
-  while (removed_display->images.pop_front()) {
-  }
+  removed_display->images.clear();
 
   const std::array<display::DisplayId, 1> removed_display_ids = {
       removed_display_id,
@@ -389,28 +389,22 @@ void Controller::SubmitConfig(DisplayConfig& display_config,
         continue;
       }
 
-      // Set the image controller config stamp so vsync knows what config the
-      // image was used at.
-      applied_image->set_latest_driver_config_stamp(driver_config_stamp);
-
       // NOTE: If changing this flow name or ID, please also do so in the
       // corresponding FLOW_END.
       TRACE_FLOW_BEGIN("gfx", "present_image", applied_image->id().value());
 
-      // It's possible that the image's layer was moved between displays. The logic around
-      // pending_layer_change guarantees that the old display will be done with the image
-      // before the new display is, so deleting it from the old list is fine.
-      //
-      // Even if we're on the same display, the entry needs to be moved to the end of the
-      // list to ensure that the last config->current.layer_count elements in the queue
-      // are the current images.
-      //
-      // TODO(https://fxbug.dev/317914671): investigate whether storing Images in doubly-linked
-      //                                    lists continues to be desirable.
-      if (applied_image->InDoublyLinkedList()) {
-        applied_image->RemoveFromDoublyLinkedList();
+      // Keep the entry at the back of this display's list with the new stamp
+      // without removing `applied_image` from any other display's list.
+      auto existing_it = std::ranges::find_if(
+          display_info.images,
+          [&](const DisplayInfo::PresentedImage& entry) { return entry.image == applied_image; });
+      if (existing_it != display_info.images.end()) {
+        display_info.images.erase(existing_it);
       }
-      display_info.images.push_back(applied_image);
+      display_info.images.push_back(DisplayInfo::PresentedImage{
+          .image = applied_image,
+          .latest_driver_config_stamp = driver_config_stamp,
+      });
       display_info.config_image_queue.back().images.push_back(
           {.image_id = applied_image->id(), .client_id = applied_image->client_id()});
     }
@@ -424,6 +418,7 @@ void Controller::SubmitConfig(DisplayConfig& display_config,
       }
 
       client_owning_displays->UpdateConfigStampMapping({
+          .display_id = display_config.id(),
           .driver_stamp = driver_config_stamp,
           .client_stamp = client_config_stamp,
       });
@@ -643,7 +638,9 @@ void Controller::PrepareStop() {
 
     // Dispose of all images without calling ReleaseImage().
     for (DisplayInfo& display : displays_) {
-      while (fbl::RefPtr<Image> displayed_image = display.images.pop_front()) {
+      while (!display.images.empty()) {
+        fbl::RefPtr<Image> displayed_image = std::move(display.images.front().image);
+        display.images.pop_front();
         displayed_image->MarkDisposed();
       }
     }

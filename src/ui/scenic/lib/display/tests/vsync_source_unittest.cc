@@ -232,4 +232,74 @@ TEST_F(VsyncSourceTest, GetLastVsyncWithoutDisplayReturnsUnavailable) {
   EXPECT_TRUE(got_reply);
 }
 
+TEST_F(VsyncSourceTest, DisableAndDestroyAfterDisplayReplacementPreservesOtherClients) {
+  auto old_display = display_manager()->default_display_shared();
+  ASSERT_NE(old_display, nullptr);
+
+  MockVsyncEventHandler mock_handler1;
+  auto [client_end1, server_end1] =
+      fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(server_end1));
+  fidl::WireClient client1(std::move(client_end1), dispatcher(), &mock_handler1);
+  ASSERT_TRUE(client1->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+
+  // Replace the default display and register a second client on the new display (which gets the
+  // same VsyncCallbackId on the new Display instance).
+  auto new_display =
+      std::make_shared<Display>(WireDisplayId{.value = 2}, 1024, 768, kMaxDisplayLayersCount);
+  display_manager()->SetDefaultDisplayForTests(new_display);
+
+  MockVsyncEventHandler mock_handler2;
+  auto [client_end2, server_end2] =
+      fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(server_end2));
+  fidl::WireClient client2(std::move(client_end2), dispatcher(), &mock_handler2);
+  ASSERT_TRUE(client2->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+
+  // Disabling and disconnecting client1 must unregister from old_display, not remove client2's
+  // callback on new_display.
+  ASSERT_TRUE(client1->SetVsyncEnabled(false).ok());
+  RunLoopUntilIdle();
+  client1 = {};
+  RunLoopUntilIdle();
+
+  old_display->OnVsync(zx::time_monotonic(100), {});
+  new_display->OnVsync(zx::time_monotonic(200), {});
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(mock_handler1.vsync_count(), 0);
+  EXPECT_EQ(mock_handler2.vsync_count(), 1);
+  EXPECT_EQ(mock_handler2.last_vsync_timestamp(), zx::time(200));
+}
+
+TEST_F(VsyncSourceTest, DisableWhileDefaultDisplayNullAllowsReEnableAfterReconnect) {
+  MockVsyncEventHandler mock_handler;
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(server_end));
+  fidl::WireClient client(std::move(client_end), dispatcher(), &mock_handler);
+
+  ASSERT_TRUE(client->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+
+  // Clear default display and disable vsync while default_display() is nullptr.
+  display_manager()->SetDefaultDisplayForTests(nullptr);
+  ASSERT_TRUE(client->SetVsyncEnabled(false).ok());
+  RunLoopUntilIdle();
+
+  // Reconnect a new display and re-enable vsync; events should resume cleanly.
+  auto reconnected =
+      std::make_shared<Display>(WireDisplayId{.value = 3}, 1024, 768, kMaxDisplayLayersCount);
+  display_manager()->SetDefaultDisplayForTests(reconnected);
+  ASSERT_TRUE(client->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+
+  reconnected->OnVsync(zx::time_monotonic(555), {});
+  RunLoopUntilIdle();
+  EXPECT_EQ(mock_handler.vsync_count(), 1);
+  EXPECT_EQ(mock_handler.last_vsync_timestamp(), zx::time(555));
+}
+
 }  // namespace display::test

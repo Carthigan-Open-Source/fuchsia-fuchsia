@@ -89,6 +89,12 @@ class DisplayConfig : public IdMappable<std::unique_ptr<DisplayConfig>, display:
 
   bool has_draft_nonlayer_config_change_ = false;
 
+  // Set when this display has committed configuration changes (or newly ready
+  // images, image cleanup, or ownership gain) that have not yet been submitted
+  // to the display engine. Cleared once `Controller::SubmitConfig()` runs for
+  // this display.
+  bool needs_submit_ = false;
+
   // Whether `CoordinatorListener.OnVsync2` delivery is enabled for this
   // display. Only used when `Client::uses_split_vsync_events()` is true.
   bool vsync_enabled_ = false;

@@ -11,6 +11,7 @@
 #include <lib/zx/time.h>
 
 #include <functional>
+#include <memory>
 
 #include "src/ui/scenic/lib/display/display_manager.h"
 
@@ -41,6 +42,7 @@ class VsyncSource : public fidl::Server<fuchsia_ui_display_singleton::VsyncSourc
 
   fidl::ServerBinding<fuchsia_ui_display_singleton::VsyncSource> binding_;
   DisplayManager& display_manager_;
+  std::weak_ptr<Display> registered_display_;
   std::optional<Display::VsyncCallbackId> callback_id_;
 };
 

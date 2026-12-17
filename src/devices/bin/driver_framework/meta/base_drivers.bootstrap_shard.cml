@@ -177,6 +177,12 @@
             availability: "optional",
         },
         {
+            config: "fuchsia.scenic.EnableMultiDisplay",
+            from: "parent",
+            to: "#base-drivers",
+            availability: "optional",
+        },
+        {
             config: [
                 "fuchsia.driver.ExposeDebugCapabilities",
                 "fuchsia.driver.UseHardwareIommu",

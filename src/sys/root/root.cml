@@ -81,6 +81,7 @@
                 "fuchsia.driver.index.StopOnIdleTimeoutMillis",
                 "fuchsia.network.PrimaryInterface",
                 "fuchsia.pkgcache.BlobFetchConcurrencyLimit",
+                "fuchsia.scenic.EnableMultiDisplay",
                 "fuchsia.sysmem.ContiguousGuardPagesUnused",
                 "fuchsia.sysmem.EagerCommitNonCpuGfx",
                 "fuchsia.sysmem.FixedContiguousMemorySize",

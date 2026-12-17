@@ -107,6 +107,22 @@ TEST(EngineInfoTest, IsValidFidlMultiLayerCaptureSupported) {
   }));
 }
 
+TEST(EngineInfoTest, IsValidFidlMultipleConnectedDisplays) {
+  EXPECT_TRUE(EngineInfo::IsValid(fuchsia_hardware_display_engine::wire::EngineInfo{
+      .max_layer_count = 1,
+      .max_connected_display_count = 2,
+      .is_capture_supported = false,
+  }));
+}
+
+TEST(EngineInfoTest, IsValidFidlAboveMaxConnectedDisplayCount) {
+  EXPECT_FALSE(EngineInfo::IsValid(fuchsia_hardware_display_engine::wire::EngineInfo{
+      .max_layer_count = 1,
+      .max_connected_display_count = 3,
+      .is_capture_supported = false,
+  }));
+}
+
 TEST(EngineInfoTest, IsValidFidlLargeMaxLayerCount) {
   EXPECT_FALSE(EngineInfo::IsValid(fuchsia_hardware_display_engine::wire::EngineInfo{
       .max_layer_count = 1'000,

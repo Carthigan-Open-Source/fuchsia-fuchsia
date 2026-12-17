@@ -66,17 +66,21 @@ void VsyncSource::UpdateVsyncCallbackRegistration(bool enabled) {
     return;
   }
 
-  // This would be an issue for multiple display case. Revisit when that functionality is available.
-  auto* display = display_manager_.default_display();
-  if (!display) {
-    FX_LOGS(ERROR) << "No default display found. No vsyncs will be received.";
-    return;
-  }
-
   if (enabled) {
+    // This would be an issue for multiple display case. Revisit when that functionality is
+    // available.
+    auto display = display_manager_.default_display_shared();
+    if (!display) {
+      FX_LOGS(ERROR) << "No default display found. No vsyncs will be received.";
+      return;
+    }
     callback_id_ = display->AddVsyncCallback(fit::bind_member<&VsyncSource::OnVsync>(this));
+    registered_display_ = std::move(display);
   } else {
-    display->RemoveVsyncCallback(callback_id_.value());
+    if (auto display = registered_display_.lock()) {
+      display->RemoveVsyncCallback(callback_id_.value());
+    }
+    registered_display_.reset();
     callback_id_.reset();
   }
 }

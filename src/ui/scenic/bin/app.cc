@@ -162,7 +162,8 @@ void LogConfig(const scenic_structured_config::Config& values,
                 << " image_import_workers: " << static_cast<int>(values.image_import_workers())
                 << " image_import_policy: '" << values.image_import_policy()
                 << "' (effective: " << flatland::FormatImageImportPolicy(image_importer_config)
-                << ")";
+                << ")"
+                << " enable_multi_display: " << values.enable_multi_display();
 }
 
 // See src/ui/scenic/lib/flatland/image_import/DESIGN.md#config.
