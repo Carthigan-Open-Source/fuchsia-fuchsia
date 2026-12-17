@@ -18,6 +18,7 @@ use log::{debug, info, warn};
 use netdevice_client::RxLease;
 use netstack3_core::CounterContext;
 
+use crate::bindings::BindingsCtx;
 use crate::bindings::counters::PowerCounters;
 use crate::bindings::sync::CoreMutex;
 use crate::bindings::util::{DataNotifier, DataWatcher, ResultExt as _};
@@ -109,34 +110,6 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
         }
     }
 
-    pub(crate) async fn serve_provider(
-        self,
-        mut stream: fnet_power::WakeGroupProviderRequestStream,
-    ) -> Result<(), fidl::Error> {
-        while let Some(request) = stream.try_next().await? {
-            let fnet_power::WakeGroupProviderRequest::CreateWakeGroup {
-                options,
-                wake_watcher,
-                responder,
-            } = request;
-            let fnet_power::WakeGroupOptions { debug_name, __source_breaking } = options;
-
-            let debug_name = debug_name.unwrap_or_else(|| {
-                static COUNTER: AtomicUsize = AtomicUsize::new(0);
-                format!("wake-group-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
-            });
-            let id = self.create_wake_group(debug_name, wake_watcher);
-
-            responder
-                .send(fnet_power::CreateWakeGroupResponse {
-                    token: Some(fnet_resources::WakeGroupToken { token: id.token }),
-                    __source_breaking: fidl::marker::SourceBreaking,
-                })
-                .unwrap_or_log("failed to respond to CreateWakeGroup");
-        }
-        Ok(())
-    }
-
     fn register_wake_group(
         &self,
         debug_name: String,
@@ -167,28 +140,6 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
         );
 
         (wake_group, id)
-    }
-
-    fn create_wake_group(&self, debug_name: String, wake_watcher: zx::EventPair) -> WakeGroupId {
-        let (wake_group, id) = self.register_wake_group(debug_name, wake_watcher);
-
-        info!("creating wake group '{}' {id:?}", wake_group.name);
-
-        let wake_groups = self.clone();
-        let _: fasync::JoinHandle<()> = fasync::Scope::current().spawn(async move {
-            let name = wake_group.name.clone();
-            let Err(reason) = wake_group.serve(wake_groups).await;
-            match reason {
-                WakeGroupShutdownReason::WakeWatcherClosed => {
-                    debug!("wake group '{name}' closing because of client closure");
-                }
-                WakeGroupShutdownReason::AwakeAndAsleepAsserted => {
-                    warn!("closing wake group '{name}' because both AWAKE and ASLEEP signals set");
-                }
-            }
-        });
-
-        id
     }
 
     fn remove_wake_group(&self, koid: zx::Koid) {
@@ -229,6 +180,58 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
             let _: Result<(), mpsc::TrySendError<Arc<DelegatedRxLease<C>>>> =
                 rx_leases.unbounded_send(Arc::clone(&lease));
         }
+    }
+}
+
+impl WakeGroups<BindingsCtx> {
+    pub(crate) async fn serve_provider(
+        self,
+        mut stream: fnet_power::WakeGroupProviderRequestStream,
+    ) -> Result<(), fidl::Error> {
+        while let Some(request) = stream.try_next().await? {
+            let fnet_power::WakeGroupProviderRequest::CreateWakeGroup {
+                options,
+                wake_watcher,
+                responder,
+            } = request;
+            let fnet_power::WakeGroupOptions { debug_name, __source_breaking } = options;
+
+            let debug_name = debug_name.unwrap_or_else(|| {
+                static COUNTER: AtomicUsize = AtomicUsize::new(0);
+                format!("wake-group-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+            });
+            let id = self.create_wake_group(debug_name, wake_watcher);
+
+            responder
+                .send(fnet_power::CreateWakeGroupResponse {
+                    token: Some(fnet_resources::WakeGroupToken { token: id.token }),
+                    __source_breaking: fidl::marker::SourceBreaking,
+                })
+                .unwrap_or_log("failed to respond to CreateWakeGroup");
+        }
+        Ok(())
+    }
+
+    fn create_wake_group(&self, debug_name: String, wake_watcher: zx::EventPair) -> WakeGroupId {
+        let (wake_group, id) = self.register_wake_group(debug_name, wake_watcher);
+
+        info!("creating wake group '{}' {id:?}", wake_group.name);
+
+        let wake_groups = self.clone();
+        let _: fasync::JoinHandle<()> = fasync::Scope::current().spawn(async move {
+            let name = wake_group.name.clone();
+            let Err(reason) = wake_group.serve(wake_groups).await;
+            match reason {
+                WakeGroupShutdownReason::WakeWatcherClosed => {
+                    debug!("wake group '{name}' closing because of client closure");
+                }
+                WakeGroupShutdownReason::AwakeAndAsleepAsserted => {
+                    warn!("closing wake group '{name}' because both AWAKE and ASLEEP signals set");
+                }
+            }
+        });
+
+        id
     }
 }
 
