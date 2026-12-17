@@ -2930,6 +2930,63 @@ TEST(FsTest, DeepPathLookup) {
   EXPECT_EQ(errno, ENOENT);
 }
 
+// Verify that `utimensat(..., AT_SYMLINK_NOFOLLOW)` and `lchown()` update symlink attributes and
+// `st_ctim` on mutable storage (Fxfs-backed `RemoteFs` on Starnix).
+// Regression test for https://fxbug.dev/591938799.
+TEST(FsTest, SymlinkLchownAndUtimensatOnMutableStorage) {
+  const char *dir = getenv("MUTABLE_STORAGE");
+  if (test_helper::IsStarnix()) {
+    ASSERT_NE(dir, nullptr) << "MUTABLE_STORAGE environment variable is not set.";
+  }
+  test_helper::ScopedTempDir temp_dir(dir == nullptr ? "/tmp" : dir);
+  ASSERT_FALSE(temp_dir.path().empty());
+  const std::string link_path = files::JoinPath(temp_dir.path(), "test_symlink");
+  ASSERT_THAT(symlink("target", link_path.c_str()), SyscallSucceeds());
+
+  auto drop_caches = [] {
+    if (test_helper::HasSysAdmin() || test_helper::IsStarnix()) {
+      ASSERT_TRUE(files::WriteFile("/proc/sys/vm/drop_caches", "2"));
+    }
+  };
+
+  struct stat prev{};
+  ASSERT_THAT(lstat(link_path.c_str(), &prev), SyscallSucceeds());
+
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
+  const struct timespec times[2] = {
+      {.tv_sec = 111, .tv_nsec = 0},
+      {.tv_sec = 222, .tv_nsec = 0},
+  };
+  ASSERT_THAT(utimensat(AT_FDCWD, link_path.c_str(), times, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(drop_caches());
+  struct stat after{};
+  ASSERT_THAT(lstat(link_path.c_str(), &after), SyscallSucceeds());
+  EXPECT_EQ(after.st_atim.tv_sec, 111);
+  EXPECT_EQ(after.st_mtim.tv_sec, 222);
+  EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+  prev = after;
+
+  if (test_helper::HasCapability(CAP_CHOWN) || test_helper::IsStarnix()) {
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
+    ASSERT_THAT(lchown(link_path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(drop_caches());
+    ASSERT_THAT(lstat(link_path.c_str(), &after), SyscallSucceeds());
+    EXPECT_EQ(after.st_uid, kUser1Uid);
+    EXPECT_EQ(after.st_gid, kUser1Gid);
+    EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+              std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    prev = after;
+  }
+
+  ASSERT_THAT(lchown(link_path.c_str(), static_cast<uid_t>(-1), static_cast<gid_t>(-1)),
+              SyscallSucceeds());
+  ASSERT_THAT(lstat(link_path.c_str(), &after), SyscallSucceeds());
+  EXPECT_GE(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+}
+
 fit::result<int, test_helper::ScopedLoopDevice> CreateLoopDeviceForImage(
     const std::string &img_path, std::string_view fs_type) {
   constexpr size_t kDefaultImageSizeBytes = 64 * 1024 * 1024;
