@@ -7288,9 +7288,6 @@ mod test {
         fn sync(&self) -> Result<(), zx::Status> {
             Ok(())
         }
-        fn clone_proxy(&self) -> Result<Option<fio::DirectorySynchronousProxy>, zx::Status> {
-            Ok(None)
-        }
     }
 
     #[derive(Clone, Default)]
