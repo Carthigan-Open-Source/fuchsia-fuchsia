@@ -102,7 +102,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "fuchsia-pkg_host_test",
     binary_name = "lib_test",
@@ -132,7 +131,6 @@ resource(
     dest = "data/dup3",
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "lib_test_packaged_bin",
     testonly = True,
@@ -140,7 +138,6 @@ fx_packaged_binary(
     binary_name = "fuchsia_pkg_lib_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "test-component-manifest",
     testonly = True,
@@ -153,7 +150,6 @@ fx_component_manifest(
     manifest = "meta/fuchsia-pkg-tests.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "test-component",
     compiled_manifest = ":test-component-manifest",
@@ -171,7 +167,6 @@ fx_package(
     test_components = [":test-component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "fuchsia-pkg-tests",
     package = ":fuchsia-pkg-tests-package",

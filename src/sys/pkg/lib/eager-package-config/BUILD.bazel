@@ -62,7 +62,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "eager-package-config_test_packaged_bin",
     testonly = True,
@@ -70,7 +69,6 @@ fx_packaged_binary(
     binary_name = "eager_package_config_lib_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "eager-package-config-lib-tests-manifest",
     testonly = True,
@@ -83,7 +81,6 @@ fx_component_manifest(
     manifest = "meta/eager-package-config-lib-test.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "eager-package-config-lib-tests-component",
     compiled_manifest = ":eager-package-config-lib-tests-manifest",
@@ -97,7 +94,6 @@ fx_package(
     test_components = [":eager-package-config-lib-tests-component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "eager-package-config-lib-tests",
     package = ":eager-package-config-lib-tests-package",

@@ -21,7 +21,6 @@ _FFX_LOG_TOOL_VISIBILITY = [
 ]
 
 # LINT.IfChange
-# @bazel2gn:skip
 idk_ffx_tool(
     name = "ffx_log_tool",
     testonly = False,

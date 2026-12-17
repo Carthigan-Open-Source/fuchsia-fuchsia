@@ -146,7 +146,6 @@ rustc_test(
 # (`:test-stash-secure`, `:test-component` and `:bt-gap-unittests`) are
 # written by hand in BUILD.gn because other GN packages include
 # `:test-stash-secure`.
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "bt_gap_bin_test_packaged_bin",
     testonly = True,
@@ -155,7 +154,6 @@ fx_packaged_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "bt-gap-unittests-manifest",
     testonly = True,
@@ -170,7 +168,6 @@ fx_component_manifest(
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "bt-gap-unittests-component",
     compiled_manifest = ":bt-gap-unittests-manifest",
@@ -178,7 +175,6 @@ fx_test_component(
     deps = [":bt_gap_bin_test_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "stash_packaged_bin",
     testonly = True,
@@ -187,7 +183,6 @@ fx_packaged_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "test-stash-secure-manifest",
     testonly = True,
@@ -220,7 +215,6 @@ fx_package(
     test_components = [":bt-gap-unittests-component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "bt-gap-unittests",
     # Expected ERROR logs in some tests; see the GN copy in BUILD.gn.

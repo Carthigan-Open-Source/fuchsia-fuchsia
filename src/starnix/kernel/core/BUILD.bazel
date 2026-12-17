@@ -484,7 +484,6 @@ fuchsia_package_resource_group(
     dest = "data",
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "starnix_core_test_packaged_bin",
     testonly = True,
@@ -492,7 +491,6 @@ fx_packaged_binary(
     binary_name = "starnix_core_lib_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "starnix_core_tests-manifest",
     testonly = True,
@@ -505,7 +503,6 @@ fx_component_manifest(
     manifest = "meta/starnix_core_tests.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "starnix_core_tests-component",
     compiled_manifest = ":starnix_core_tests-manifest",
@@ -525,7 +522,6 @@ fx_package(
     test_components = [":starnix_core_tests-component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "starnix_core_tests",
     # Tests exercise failure cases, so ERROR logs are expected.

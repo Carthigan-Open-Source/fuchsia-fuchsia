@@ -34,7 +34,6 @@ rustc_test(
     deps = ["//third_party/rust_crates/vendor:test-case"],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "redactor_host_test",
     binary_name = "redactor_test",

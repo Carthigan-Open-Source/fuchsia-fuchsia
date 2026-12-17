@@ -133,7 +133,6 @@ fx_packaged_binary(
 )
 
 # Only used by the Bazel fx_package below (skipped by bazel2gn).
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "blktest-packaged",
     testonly = True,
@@ -142,7 +141,6 @@ fx_packaged_binary(
 )
 
 # Only used by the Bazel fx_package below (skipped by bazel2gn).
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "iochk-packaged",
     testonly = True,

@@ -368,7 +368,6 @@ fx_component(
 
 # Keep the GN fuchsia_package("debug_agent") above the sentinel because it
 # preserves the empty riscv64 group and manual include_helper_executables flag.
-# @bazel2gn:skip
 fx_package(
     name = "debug_agent",
     components = [

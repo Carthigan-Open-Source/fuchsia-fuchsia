@@ -721,6 +721,7 @@ func checkCompiledManifestConsumers(f *syntax.File) error {
 // `compiled_manifest` by an unconverted test component or a skipped component
 // in the same file and not by any un-skipped converted component,
 // `fuchsia_structured_config_rust_lib`, or `fuchsia_structured_config_cpp_elf_lib`.
+// It returns an error if such a manifest also has a redundant `# @bazel2gn:skip`.
 func skipBazelOnlyComponentManifests(f *syntax.File) error {
 	convertedConsumers := map[string]bool{}
 	bazelOnlyConsumers := map[string]bool{}
@@ -774,8 +775,11 @@ func skipBazelOnlyComponentManifests(f *syntax.File) error {
 				if err != nil {
 					return err
 				}
-				if !skip && !hasRawAttributeAnnotation(stmt) {
+				if !hasRawAttributeAnnotation(stmt) {
 					if name, ok := callStringAttr(call, "name"); ok && bazelOnlyConsumers[name] && !convertedConsumers[name] {
+						if skip {
+							return stmtError(stmt, fmt.Errorf("redundant `# @bazel2gn:skip` on %s %q: bazel2gn automatically omits manifests referenced only by Bazel-only or skipped components", fn.Name, name))
+						}
 						continue
 					}
 				}

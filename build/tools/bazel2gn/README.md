@@ -1194,6 +1194,13 @@ comment explaining why) when `bazel2gn` shouldn't or can't generate a GN copy
 test in both build systems outweighs the benefit); see
 [Testing libraries in both build systems](/docs/development/build/bazel_concepts/tests.md#tests-in-both-build-systems).
 
+`bazel2gn` rejects redundant `# @bazel2gn:skip` annotations on statements it
+already ignores automatically (such as `load()`, `package()`, `noGNEquivalent`
+rules like `fx_packaged_binary()` or `wrap_host_rust_test()`, non-test
+`fx_package()`, `fx_test()` not paired with an unskipped test `fx_package()`,
+and `fx_component_manifest()` targets referenced only by Bazel-only or skipped
+components).
+
 #### `@bazel2gn:clear`
 
 This annotation tells `bazel2gn` an assignment is an explicit clear. It is

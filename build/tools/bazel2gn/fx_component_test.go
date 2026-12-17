@@ -257,7 +257,6 @@ fuchsia_component("empty_container_component") {
 	binary_name = "far",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
 	name = "skipped_manifest",
 	manifest = "meta/skipped.cml",

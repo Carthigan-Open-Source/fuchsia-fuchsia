@@ -78,7 +78,6 @@ fx_package(
 
 # GN copy is hand-written in BUILD.gn because it uses `vulkan_envs` (which uses
 # `select()` for `qemu_env`).
-# @bazel2gn:skip
 fx_test(
     name = "vkconnect_pkg_test",
     # Mirrors `vulkan_envs` in //src/lib/vulkan/vulkan.gni.

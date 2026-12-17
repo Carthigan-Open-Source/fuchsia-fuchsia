@@ -544,7 +544,6 @@ component_id_index_config(
     ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "component-manager-realm-builder-cmp-manifest",
     testonly = True,

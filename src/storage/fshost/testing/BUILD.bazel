@@ -34,7 +34,6 @@ cmc_merge(
     output_name = "test-fshost.cml",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "test-fshost_manifest",
     testonly = True,
@@ -61,7 +60,6 @@ generate_fshost_config_cml(
     name = "test-fshost.config_cml",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "test-fshost.config_manifest",
     testonly = True,

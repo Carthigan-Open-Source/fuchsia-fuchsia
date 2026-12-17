@@ -293,12 +293,6 @@ fx_package(
     test_components = [":brightness_manager_test"],
 )
 
-# Needs reviewer attention (bazel2gn skip): meta/brightness_manager_test.cml
-# hardcodes absolute
-# fuchsia-pkg://fuchsia.com/brightness_manager_tests#meta/brightness_manager_test_driver.cm,
-# which fails hermetic package resolution when bazel2gn renames the GN test
-# package to brightness_manager_tests-gn; TODO(https://fxbug.dev/570694755).
-# @bazel2gn:skip
 fx_test(
     name = "brightness_manager_tests_test",
     package = ":brightness_manager_tests",

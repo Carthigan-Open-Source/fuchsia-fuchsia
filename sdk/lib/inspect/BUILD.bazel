@@ -23,7 +23,6 @@ exports_files(
     ],
 )
 
-# @bazel2gn:skip
 cml_shard(
     name = "offer.shard",
     shard = "offer.shard.cml",
@@ -37,13 +36,11 @@ cml_shard(
     ],
 )
 
-# @bazel2gn:skip
 cml_shard(
     name = "use.shard",
     shard = "use.shard.cml",
 )
 
-# @bazel2gn:skip
 cml_shard(
     name = "client.shard",
     includes = [

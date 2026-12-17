@@ -51,7 +51,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "mock-resolver_test_packaged_bin",
     testonly = True,
@@ -59,7 +58,6 @@ fx_packaged_binary(
     binary_name = "mock_resolver_lib_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "mock-resolver-tests-manifest",
     testonly = True,
@@ -72,7 +70,6 @@ fx_component_manifest(
     manifest = "meta/mock-resolver-tests.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "mock-resolver-tests-component",
     compiled_manifest = ":mock-resolver-tests-manifest",
@@ -86,7 +83,6 @@ fx_package(
     test_components = [":mock-resolver-tests-component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "mock-resolver-tests",
     package = ":mock-resolver-tests-package",

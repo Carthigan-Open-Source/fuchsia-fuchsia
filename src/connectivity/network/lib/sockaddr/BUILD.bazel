@@ -39,7 +39,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "sockaddr_host_test",
     binary_name = "sockaddr_test",

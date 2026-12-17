@@ -97,7 +97,6 @@ fx_packaged_binary(
     binary_name = "virtual_camera",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "virtual_camera_manifest",
     component_name = "virtual_camera",

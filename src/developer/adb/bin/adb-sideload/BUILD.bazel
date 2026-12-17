@@ -140,12 +140,6 @@ fx_package(
     test_components = [":adb-sideload-test-component"],
 )
 
-# Needs reviewer attention (bazel2gn skip): meta/adb-sideload-test.cml
-# hardcodes absolute
-# fuchsia-pkg://fuchsia.com/adb-sideload-test#meta/test-driver.cm, which fails
-# hermetic package resolution when bazel2gn renames the GN test package to
-# adb-sideload-test-gn; TODO(https://fxbug.dev/570694755).
-# @bazel2gn:skip
 fx_test(
     name = "adb-sideload-test",
     package = ":adb-sideload-test_package",
