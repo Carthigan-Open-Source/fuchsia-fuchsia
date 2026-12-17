@@ -130,7 +130,7 @@ pub fn compile_jit_vmo(
 mod tests {
     use super::*;
     use crate::JitError;
-    use crate::conformance::test::parse_asm;
+    use ebpf_asm::parse_asm;
 
     #[test]
     fn test_executable_memory_rejects_invalid_vmo() {

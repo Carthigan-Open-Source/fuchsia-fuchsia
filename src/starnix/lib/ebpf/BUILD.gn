@@ -49,7 +49,10 @@ rustc_library("ebpf_core") {
   source_root = "core/src/lib.rs"
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
-  visibility = [ ":*" ]
+  visibility = [
+    ":*",
+    "//src/starnix/lib/ebpf_asm:*",
+  ]
 }
 
 rustc_library("ebpf") {
@@ -130,8 +133,7 @@ rustc_test("ebpf_test") {
     sources += [ "src/jit/arm64.rs" ]
   }
   edition = "2024"
-  proc_macro_deps = [ "//third_party/rust_crates:derivative" ] +
-                    [ "//third_party/rust_crates:pest_derive" ]
+  proc_macro_deps = [ "//third_party/rust_crates:derivative" ]
   deps = []
   deps += [
     ":ebpf_core",
@@ -152,8 +154,8 @@ rustc_test("ebpf_test") {
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
     "//src/lib/fdio/rust:fdio",
     "//src/lib/test_util",
+    "//src/starnix/lib/ebpf_asm",
     "//third_party/rust_crates:libc",
-    "//third_party/rust_crates:pest",
     "//third_party/rust_crates:test-case",
   ]
   inputs = [

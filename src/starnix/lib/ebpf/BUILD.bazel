@@ -52,8 +52,7 @@ rustc_library(
     crate_root = "core/src/lib.rs",
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
-    # Keep explicit private visibility so bazel2gn preserves `visibility = [ ":*" ]` in BUILD.gn.
-    visibility = ["//visibility:private"],
+    visibility = ["//src/starnix/lib/ebpf_asm:__pkg__"],
 )
 
 rustc_library(
@@ -377,17 +376,14 @@ rustc_test(
     crate_name = "ebpf_lib_test",
     edition = "2024",
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
-    proc_macro_deps = [
-        "//third_party/rust_crates/vendor:pest_derive",
-    ],
     # Keep explicit private visibility so bazel2gn preserves `visibility = [ ":*" ]` in BUILD.gn.
     visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
         "//src/lib/fdio/rust:fdio",
         "//src/lib/test_util",
+        "//src/starnix/lib/ebpf_asm",
         "//third_party/rust_crates/vendor:libc",
-        "//third_party/rust_crates/vendor:pest",
         "//third_party/rust_crates/vendor:test-case",
     ],
 )

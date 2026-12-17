@@ -1696,7 +1696,7 @@ pub fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conformance::test::parse_asm;
+    use ebpf_asm::parse_asm;
 
     #[test]
     fn test_ret_encoding_at_end_of_compiled_code() {
