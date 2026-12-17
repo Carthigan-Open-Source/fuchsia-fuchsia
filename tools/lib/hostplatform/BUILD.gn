@@ -38,6 +38,7 @@ if (is_host) {
     visibility = [
       ":*",
       "//tools/*",
+      "//vendor/google/*",
     ]
   }
 }

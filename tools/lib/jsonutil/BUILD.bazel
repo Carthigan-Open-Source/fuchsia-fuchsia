@@ -18,6 +18,7 @@ go_library(
     visibility = [
         "//src/connectivity/network/testing/conformance/ffx:__pkg__",
         "//tools:__subpackages__",
+        "//vendor/google:__subpackages__",
     ],
 )
 
