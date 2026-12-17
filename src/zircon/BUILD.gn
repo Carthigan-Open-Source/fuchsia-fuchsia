@@ -44,6 +44,12 @@ bazel_test_suite("bazel_tests") {
     # exclude_testonly_syscalls is true.
     exclude_tests += [ "//src/zircon/tests/next-vdso/..." ]
   }
+  if (is_asan) {
+    exclude_tests += [
+      # TODO: Enable this on ASAN once it supports shared processes.
+      "//src/zircon/tests/restricted-mode-shared/basic:restricted-mode-shared-test",
+    ]
+  }
 }
 
 # Exports the migrated Bazel `fx_bootfs_test()`s to `tests.json`, only in

@@ -37,6 +37,7 @@ exports_files(
         "@//sdk/lib/fdio/tests/constructors:__pkg__",
         "@//src/developer/ffx/lib/version/build:__pkg__",
         "@//src/memory/stacktrack/instrumentation:__pkg__",
+        "@//src/zircon/tests/restricted-mode-shared/basic/restricted-blob:__pkg__",
     ],
 )
 

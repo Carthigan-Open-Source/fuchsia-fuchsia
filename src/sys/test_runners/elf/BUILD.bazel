@@ -32,6 +32,7 @@ exports_files(
     ["create_raw_processes_ambient_exec.shard.cml"],
     visibility = [
         "//src/sys/component_manager/tests/structured_config/test_runners/elf:__pkg__",
+        "//src/zircon/tests/restricted-mode-shared/basic:__pkg__",
         "//zircon/system/utest/debugger:__pkg__",
     ],
 )
