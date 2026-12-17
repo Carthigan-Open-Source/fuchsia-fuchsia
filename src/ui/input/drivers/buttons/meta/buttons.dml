@@ -40,6 +40,7 @@
                         "FUNCTION",
                         "KEY_A",
                         "KEY_M",
+                        "LID",
                         "MIC_AND_CAM_MUTE",
                         "MIC_MUTE",
                         "PLAY_PAUSE",
@@ -147,7 +148,20 @@
             availability: "optional",
         },
         {
+            name: "lid",
+            service: "fuchsia.hardware.gpio.Service",
+            availability: "optional",
+        },
+
+        // One pin states node per pin controller referenced by `pinctrl-0`, e.g. when the
+        // buttons are spread over several controllers.
+        {
             name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-1",
             service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
         },

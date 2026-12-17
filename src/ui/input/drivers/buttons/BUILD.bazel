@@ -123,6 +123,8 @@ fx_cc_test_binary(
         "//src/lib/ddk:ddk_metadata",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        # @com_google_googletest//:gtest bundles GoogleMock; GN uses a separate :gmock target.
+        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
     ],
 )
 
