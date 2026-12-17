@@ -14,7 +14,7 @@ use fuchsia_async as fasync;
 use futures::channel::{mpsc, oneshot};
 use futures::future::FutureExt as _;
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
-use log::{debug, info, warn};
+use log::{debug, info, trace, warn};
 use netdevice_client::RxLease;
 use netstack3_core::CounterContext;
 use netstack3_core::inspect::{Inspectable, Inspector};
@@ -39,6 +39,10 @@ const WAITER_AWAKE_SIGNAL: zx::Signals =
 /// The signal the client raises to indicate that it's asleep.
 const WAITER_ASLEEP_SIGNAL: zx::Signals =
     zx::Signals::from_bits(fnet_power::WAITER_ASLEEP_SIGNAL).unwrap();
+
+/// Interval at which to warn when a wake group stays in Waking without the
+/// client acknowledging wakeup.
+const WAKE_WARN_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
 
 pub(crate) struct WakeGroups<C: CounterContext<PowerCounters>>(Arc<CoreMutex<WakeGroupsInner<C>>>);
 
@@ -354,10 +358,17 @@ impl WakeGroups<BindingsCtx> {
             let name = &metrics.name;
             match reason {
                 WakeGroupShutdownReason::WakeWatcherClosed => {
-                    debug!("wake group '{name}' closing because of client closure");
+                    info!(
+                        "wake group '{name}' koid={:?} closing because of client closure",
+                        metrics.koid
+                    );
                 }
                 WakeGroupShutdownReason::AwakeAndAsleepAsserted => {
-                    warn!("closing wake group '{name}' because both AWAKE and ASLEEP signals set");
+                    warn!(
+                        "closing wake group '{name}' koid={:?} because both AWAKE and ASLEEP \
+                         signals set",
+                        metrics.koid
+                    );
                 }
             }
         });
@@ -427,7 +438,7 @@ impl<C: CounterContext<PowerCounters>> Drop for DelegatedRxLease<C> {
         // Increment the counter before _lease closes its handle so that
         // observers of the handle's PEER_CLOSED (e.g. tests) always read the
         // updated count.
-        debug!("dropping delegated rx power lease");
+        trace!("dropping delegated rx power lease");
         ctx.counters().dropped_rx_leases.increment();
     }
 }
@@ -561,10 +572,20 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
         let name = &metrics.name;
         let WakeGroupId { token, koid: _ } = &id;
 
+        struct WakingState<'a, L> {
+            // NOTE: Drop signal before held_lease so GROUP_WAKEUP_SIGNAL is
+            // cleared and GROUP_IDLE_SIGNAL is raised before releasing the
+            // RX wake lease.
+            signal: WakeSignalGuard<'a>,
+            held_lease: Option<L>,
+            waking_since: fasync::MonotonicInstant,
+            warn_timer: fasync::Interval,
+        }
+
         enum WakeGroupState<'a, L> {
             Awake,
             Asleep,
-            Waking(WakeSignalGuard<'a>, Option<L>),
+            Waking(WakingState<'a, L>),
             SystemSuspended,
         }
 
@@ -589,12 +610,12 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                 WakeGroupState::Awake => {
                     // Other side is (probably) running. There's nothing for us
                     // to do except wait for them to suspend.
-                    debug!("wake group '{name}' {id:?} waiting for suspend");
                     futures::select_biased! {
                         res = wait_for_client_state(&wake_watcher, ClientState::Asleep).fuse() => {
                             res?;
 
                             data_watcher.reset();
+                            debug!("wake group '{name}' {id:?} client fell asleep");
                             metrics.set_state(LiveWakeGroupState::Asleep);
 
                             WakeGroupState::Asleep
@@ -609,6 +630,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                                     // on resume if we haven't seen the client
                                     // suspend yet.
                                     data_watcher.reset();
+                                    debug!("wake group '{name}' {id:?} system suspended");
                                     metrics.set_state(LiveWakeGroupState::SystemSuspended);
                                     // Completing the sender may fail on
                                     // shutdown because the power worker
@@ -636,6 +658,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                             res?;
 
                             // The other side woke up without us. Nothing left to do here.
+                            debug!("wake group '{name}' {id:?} client woke spontaneously");
                             metrics.set_state(LiveWakeGroupState::Awake);
                             metrics.update_counters(&ctx, |c| c.spontaneous_wakeups.increment());
 
@@ -652,9 +675,17 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                             });
                             // Assert the wake signal to wake up the other side.
                             let signal = WakeSignalGuard::raise(token);
-                            debug!("notified wake group '{name}' {id:?} of incoming data");
+                            debug!(
+                                "notified wake group '{name}' {id:?} of incoming data; \
+                                 has_lease={holding_rx_lease}",
+                            );
 
-                            WakeGroupState::Waking(signal, lease)
+                            WakeGroupState::Waking(WakingState {
+                                signal,
+                                held_lease: lease,
+                                waking_since: fasync::MonotonicInstant::now(),
+                                warn_timer: fasync::Interval::new(WAKE_WARN_INTERVAL),
+                            })
                         }
                         event = next_suspend_event().fuse() => {
                             if let SuspendEvent::Suspending(ack) = event {
@@ -665,20 +696,43 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                         }
                     }
                 }
-                WakeGroupState::Waking(signal, held_lease) => {
+                WakeGroupState::Waking(mut waking) => {
                     futures::select_biased! {
                         res = wait_for_client_state(&wake_watcher, ClientState::Awake).fuse() => {
                             res?;
+
+                            let WakingState {
+                                signal,
+                                held_lease,
+                                waking_since: _,
+                                warn_timer: _,
+                            } = waking;
 
                             metrics.set_state(LiveWakeGroupState::Awake);
                             // Deassert wake signal. When the other side is awake, we
                             // assume they're capable of staying awake until they're
                             // done processing the incoming data.
                             drop(signal);
-                            debug!("deasserted wake signal on '{name}' {id:?}");
+                            let had_lease = held_lease.is_some();
                             drop(held_lease);
+                            debug!(
+                                "wake group '{name}' {id:?} client awake; \
+                                 deasserted wake signal; had_lease={had_lease}",
+                            );
 
                             WakeGroupState::Awake
+                        }
+                        () = waking.warn_timer.select_next_some() => {
+                            let elapsed_secs = (fasync::MonotonicInstant::now()
+                                - waking.waking_since)
+                                .into_seconds();
+                            let has_lease = waking.held_lease.is_some();
+                            warn!(
+                                "wake group '{name}' {id:?} still waking after {elapsed_secs}s; \
+                                 has_lease={has_lease}",
+                            );
+
+                            WakeGroupState::Waking(waking)
                         }
                         // The client is being woken, and the wake signal is
                         // cleared only once the client is awake.
@@ -687,20 +741,18 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                                 let _: Result<(), ()> = ack.send(());
                             }
 
-                            WakeGroupState::Waking(signal, held_lease)
+                            WakeGroupState::Waking(waking)
                         }
                         // Hold just the first lease and drop the rest.
                         lease = rx_leases.next() => {
                             let lease = lease.expect("rx lease channel outlives wake group task");
-                            let held_lease = match held_lease {
-                                Some(existing) => Some(existing),
-                                None => {
-                                    metrics.record_rx_lease_retained(&ctx);
-                                    Some(lease)
-                                }
-                            };
+                            if waking.held_lease.is_none() {
+                                debug!("wake group '{name}' {id:?} retained rx wake lease");
+                                metrics.record_rx_lease_retained(&ctx);
+                                waking.held_lease = Some(lease);
+                            }
 
-                            WakeGroupState::Waking(signal, held_lease)
+                            WakeGroupState::Waking(waking)
                         }
                     }
                 }
@@ -718,6 +770,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                         // acting on pending data, so an awake client moves
                         // on to Awake without raising the wake signal.
                         SuspendEvent::Resumed => {
+                            debug!("wake group '{name}' {id:?} system resumed");
                             metrics.set_state(LiveWakeGroupState::Asleep);
 
                             WakeGroupState::Asleep
@@ -1454,5 +1507,49 @@ mod tests {
                 },
             },
         });
+    }
+
+    #[test]
+    fn waking_watchdog_timer() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let start = fasync::MonotonicInstant::from_nanos(1_000_000_000);
+        exec.set_fake_time(start);
+
+        let counters = Arc::new(PowerCounters::default());
+        let wake_groups = WakeGroups::default();
+        let mut group = TestWakeGroup::new(&wake_groups, "watchdog");
+
+        group.suspend_client();
+        group.run_until_stalled(&mut exec);
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
+
+        // Entering Waking arms the 10-second periodic watchdog.
+        group.notifier.notify();
+        group.run_until_stalled(&mut exec);
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(start + WAKE_WARN_INTERVAL));
+
+        // Retaining an RX lease while Waking preserves the original interval
+        // deadline instead of resetting the watchdog.
+        let five_secs = zx::MonotonicDuration::from_seconds(5);
+        exec.set_fake_time(start + five_secs);
+        let lease = delegate_rx_lease(&wake_groups, &counters);
+        group.run_until_stalled(&mut exec);
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(start + WAKE_WARN_INTERVAL));
+
+        // Firing at +10s stays Waking and schedules the next tick at +20s.
+        exec.set_fake_time(start + WAKE_WARN_INTERVAL);
+        assert!(exec.wake_expired_timers());
+        group.run_until_stalled(&mut exec);
+        assert_wake_signal_set(group.token());
+        assert_lease_held(&lease);
+        assert_eq!(
+            fasync::TestExecutor::next_timer(),
+            Some(start + WAKE_WARN_INTERVAL + WAKE_WARN_INTERVAL)
+        );
+
+        // Waking -> Awake drops the interval timer.
+        group.wake_client();
+        group.run_until_stalled(&mut exec);
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
     }
 }

@@ -12,7 +12,7 @@ use fidl_fuchsia_posix_socket as fposix_socket;
 use fidl_fuchsia_posix_socket_raw as fpraw;
 use fuchsia_async as fasync;
 use futures::TryStreamExt as _;
-use log::{debug, error};
+use log::{error, trace};
 use net_types::SpecifiedAddr;
 use net_types::ip::{Ip, IpInvariant, IpVersion, Ipv4, Ipv6};
 use netstack3_core::IpExt;
@@ -180,7 +180,7 @@ impl<I: IpExt> SocketWorkerState<I> {
         if let Some(group) = wake_group
             && notifier_is_some
         {
-            debug!("attaching socket {id:?} to wake group {group:?}");
+            trace!("attaching socket {id:?} to wake group {group:?}");
         }
         SocketWorkerState { peer_event, id, recv_hop_limit: false }
     }

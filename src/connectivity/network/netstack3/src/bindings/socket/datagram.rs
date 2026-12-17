@@ -1346,7 +1346,7 @@ where
         if let Some(group) = wake_group
             && notifier.is_some()
         {
-            debug!("attaching socket {:?} to wake group {group:?}", id);
+            trace!("attaching socket {:?} to wake group {group:?}", id);
         }
 
         Self {

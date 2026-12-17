@@ -17,7 +17,7 @@ use fidl_fuchsia_posix as fposix;
 use fidl_fuchsia_posix_socket as fposix_socket;
 use fuchsia_async as fasync;
 use futures::channel::oneshot;
-use log::{debug, error};
+use log::{error, trace};
 use net_types::ip::{GenericOverIp, Ip, IpAddress, IpVersion, Ipv4, Ipv6};
 use net_types::{NonMappedAddr, SpecifiedAddr, ZonedAddr};
 use netstack3_core::IpExt;
@@ -246,7 +246,7 @@ where
         if let Some(group) = wake_group
             && data_notifier.is_some()
         {
-            debug!("attaching socket {id:?} to wake group {group:?}");
+            trace!("attaching socket {id:?} to wake group {group:?}");
         }
 
         Self {
@@ -608,6 +608,7 @@ impl<I: IpSockAddrExt + IpExt> RequestHandler<'_, I> {
             let _: Option<()> =
                 ctx.api().tcp().with_receive_buffer(&accepted, |buffer: &mut CoreReceiveBuffer| {
                     buffer.set_notifier(notifier.clone());
+                    trace!("socket {accepted:?} inherited wake group notifier from {id:?}");
                 });
         }
 
