@@ -158,6 +158,12 @@ impl DefineSubsystemConfiguration<PlatformKernelConfig> for KernelSubsystem {
             builder.platform_bundle("kernel_arm64_event_stream_disable")?;
         }
 
+        // A board configuration is shared by every build type, and this argument is not allowed
+        // in user images, so a user build of a board that asks for it leaves it off.
+        if context.board_config.kernel.arm64_enable_amu && context.build_type != &BuildType::User {
+            builder.kernel_arg(KernelArg::Arm64EnableAmu(true));
+        }
+
         if context.board_config.kernel.quiet_early_boot {
             anyhow::ensure!(
                 context.build_type == &BuildType::Eng,
@@ -491,6 +497,113 @@ mod test {
                 "board serial {serial:?}, build type {build_type:?}"
             );
         }
+    }
+
+    // Boards that opt in to AMU counters receive the kernel argument on eng builds.
+    #[test]
+    fn test_board_arm64_enable_amu_eng() {
+        let board_config = BoardConfig {
+            kernel: BoardKernelConfig { arm64_enable_amu: true, ..Default::default() },
+            ..Default::default()
+        };
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::Eng,
+            board_config: &board_config,
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+        KernelSubsystem::define_configuration(&context, &Default::default(), &mut builder).unwrap();
+        let amu_args: Vec<_> = builder
+            .build()
+            .kernel_args
+            .into_iter()
+            .filter(|arg| arg.starts_with("kernel.arm64.enable-amu"))
+            .collect();
+        assert_eq!(amu_args, vec!["kernel.arm64.enable-amu=true"]);
+    }
+
+    // Boards that opt in to AMU counters also receive the kernel argument on userdebug builds,
+    // where the scrutiny golden allows it.
+    #[test]
+    fn test_board_arm64_enable_amu_userdebug() {
+        let board_config = BoardConfig {
+            kernel: BoardKernelConfig { arm64_enable_amu: true, ..Default::default() },
+            ..Default::default()
+        };
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::UserDebug,
+            board_config: &board_config,
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+        KernelSubsystem::define_configuration(&context, &Default::default(), &mut builder).unwrap();
+        let amu_args: Vec<_> = builder
+            .build()
+            .kernel_args
+            .into_iter()
+            .filter(|arg| arg.starts_with("kernel.arm64.enable-amu"))
+            .collect();
+        assert_eq!(amu_args, vec!["kernel.arm64.enable-amu=true"]);
+    }
+
+    // A board configuration is shared across build types, and `kernel.arm64.enable-amu` is not
+    // permitted in user images, so user builds must omit it even when the board sets it.
+    #[test]
+    fn test_board_arm64_enable_amu_omitted_on_user() {
+        let board_config = BoardConfig {
+            kernel: BoardKernelConfig { arm64_enable_amu: true, ..Default::default() },
+            ..Default::default()
+        };
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::User,
+            board_config: &board_config,
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+        KernelSubsystem::define_configuration(&context, &Default::default(), &mut builder).unwrap();
+        let amu_args: Vec<_> = builder
+            .build()
+            .kernel_args
+            .into_iter()
+            .filter(|arg| arg.starts_with("kernel.arm64.enable-amu"))
+            .collect();
+        assert!(amu_args.is_empty());
+    }
+
+    // Without an explicit board opt-in, the kernel argument is left off so the kernel keeps its
+    // default (off).
+    #[test]
+    fn test_board_arm64_enable_amu_disabled_by_default() {
+        let board_config = BoardConfig {
+            kernel: BoardKernelConfig { arm64_enable_amu: false, ..Default::default() },
+            ..Default::default()
+        };
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::Eng,
+            board_config: &board_config,
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+        let mut builder = ConfigurationBuilderImpl::default();
+        KernelSubsystem::define_configuration(&context, &Default::default(), &mut builder).unwrap();
+        let amu_args: Vec<_> = builder
+            .build()
+            .kernel_args
+            .into_iter()
+            .filter(|arg| arg.starts_with("kernel.arm64.enable-amu"))
+            .collect();
+        assert!(amu_args.is_empty());
     }
 
     // A board that sets only the threshold asks for reports and nothing else. The exception and

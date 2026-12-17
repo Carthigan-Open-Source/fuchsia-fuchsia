@@ -1519,6 +1519,18 @@ If set, disables all speculative execution information leak mitigations.
 
 If unset, the per-mitigation defaults will be used.
 
+### kernel.arm64.enable-amu=\<bool>
+
+**Default:** `false`
+
+This enables kernel use of the Arm Activity Monitors Unit (FEAT_AMUv1) when
+supported by hardware. When disabled, the kernel does not access the AMU
+system registers, and the `k amu` console command reads nothing.
+
+Disabled by default because a higher exception level can trap accesses to the
+AMU system registers: EL3 firmware with `CPTR_EL3.TAM`, or EL2 with `CPTR_EL2.TAM`
+when the kernel runs at EL1.
+
 ### kernel.arm64.enable-asid=\<bool>
 
 **Default:** `true`
