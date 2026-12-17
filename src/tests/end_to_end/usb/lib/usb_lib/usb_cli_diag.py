@@ -223,43 +223,42 @@ def get_endpoint_bytes(endpoints: dict[str, Any]) -> dict[str, int]:
 
 
 def run_usb_cli_diag(
-    dut: Any, *, over_ssh: bool, timeout_sec: float = DIAG_TIMEOUT_SEC
+    dut: Any, *, over_ffx: bool, timeout_sec: float = DIAG_TIMEOUT_SEC
 ) -> str:
-    """Runs `usb-cli diag` over SSH if `over_ssh`, else over serial.
+    """Runs `usb-cli diag` over `ffx target shell` if `over_ffx`, else over serial.
 
-    Falls back to serial if SSH fails, e.g. because a CDC endpoint is stuck.
+    Falls back to serial if FFX fails, e.g. because a USB endpoint is stuck.
     Serial doesn't use USB.
 
     Raises:
         honeydew.errors.HoneydewError: The command failed on every transport
             that was tried.
     """
-    ssh_error: honeydew_errors.HoneydewError | None = None
-    if over_ssh:
+    ffx_error: honeydew_errors.HoneydewError | None = None
+    if over_ffx:
         try:
-            # SSH is faster, and kernel logs don't get mixed in.
+            # FFX target shell is faster, and kernel logs don't get mixed in.
             return typing.cast(
                 str,
                 dut.ffx.run(
-                    ["target", "ssh", "usb-cli diag"],
+                    ["target", "shell", "usb-cli diag"],
                     timeout=timeout_sec,
                     log_output=False,
                     machine=MachineFormat.RAW,
-                    disable_controlmaster=True,
                 ),
             )
         except honeydew_errors.HoneydewError as e:
             _LOGGER.warning(
-                "usb-cli diag over SSH failed, so using serial: %s", e
+                "usb-cli diag over FFX failed, so using serial: %s", e
             )
-            ssh_error = e
+            ffx_error = e
     try:
         serial = dut.serial
     except honeydew_errors.HoneydewError as e:
-        # The testbed has no serial console. Report the SSH failure, which
+        # The testbed has no serial console. Report the FFX failure, which
         # is the real problem, rather than the missing fallback.
-        if ssh_error is not None:
-            raise ssh_error from e
+        if ffx_error is not None:
+            raise ffx_error from e
         raise
     try:
         return typing.cast(
@@ -275,8 +274,8 @@ def run_usb_cli_diag(
             ),
         )
     except honeydew_errors.HoneydewError as e:
-        if ssh_error is not None:
-            raise e from ssh_error
+        if ffx_error is not None:
+            raise e from ffx_error
         raise
 
 
@@ -350,7 +349,7 @@ def _did_hwo_slot_advance(
 
 
 def find_dut_diag_problems(
-    dut: Any, *, over_ssh: bool, timeout_sec: float = DIAG_TIMEOUT_SEC
+    dut: Any, *, over_ffx: bool, timeout_sec: float = DIAG_TIMEOUT_SEC
 ) -> tuple[list[str], str]:
     """Runs `usb-cli diag`, and returns the problems it shows and its output.
 
@@ -369,7 +368,7 @@ def find_dut_diag_problems(
         if attempt > 1:
             time.sleep(_DIAG_RETRY_DELAY_SEC)
         output = run_usb_cli_diag(
-            dut, over_ssh=over_ssh, timeout_sec=timeout_sec
+            dut, over_ffx=over_ffx, timeout_sec=timeout_sec
         )
         problems = find_diag_problems(output)
         if not problems:

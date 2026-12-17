@@ -32,6 +32,7 @@ from typing import Any
 import fuchsia_base_test
 from honeydew import errors as honeydew_errors
 from honeydew.device_classes import android_device
+from honeydew.typing import custom_types
 from mobly import asserts, expects, records, signals, test_runner
 from usb_lib import sysfs_usb
 from usb_lib.sysfs_usb import find_host_device
@@ -76,6 +77,8 @@ def _expect_no_raises(message: str) -> Iterator[None]:
     """
     try:
         yield
+    except (signals.TestAbortSignal, honeydew_errors.FatalDeviceError):
+        raise
     except Exception as e:
         record = records.ExceptionRecord(e)
         record.details = f"{message}: {str(record.details)}"
@@ -94,8 +97,19 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         self._initial: list[str] = []
         self._current: list[str] = []
         self._switched: bool = False
+        self._has_adb: bool = False
+        self._ffx_function: str = "cdc"
+        self._ffx_config: Any = None
         await super().setup_test()
 
+        self._ffx_config = self.dut.ffx.config
+        self._ffx_function = (
+            "vsock"
+            if isinstance(
+                self.dut.ffx.get_target_address(), custom_types.UsbAddress
+            )
+            else "cdc"
+        )
         serial = await self.dut.serial_number()
         if not serial:
             raise signals.TestError("The DUT has no serial number")
@@ -114,6 +128,7 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         if "adb" in self._initial:
             # Honeydew can only set up ADB while the DUT exposes it.
             _ = self.dut.adb
+            self._has_adb = True
 
     def test_usb_config_switch(self) -> None:
         """Switches to every config made from the starting functions."""
@@ -167,8 +182,22 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
                     _LOGGER.warning("Restore failed, retrying once: %s", e)
                     self._switch_to(self._initial)
         finally:
+            self.dut.ffx.set_available(True)
+            self.dut.fuchsia_controller.set_available(True)
+            if self._has_adb:
+                self.dut.adb.set_available(True)
             # Its health check needs FFX and ADB, so restore first.
             await super().teardown_test()
+
+    def _set_transports_for_config(self, config: list[str]) -> None:
+        """Updates Honeydew transport availability for `config`."""
+        # FFX/FC target address resolution stays pinned to the startup address
+        # family (UsbAddress for vsock, IpPort for cdc).
+        ffx_available = self._ffx_function in config
+        self.dut.ffx.set_available(ffx_available)
+        self.dut.fuchsia_controller.set_available(ffx_available)
+        if self._has_adb:
+            self.dut.adb.set_available("adb" in config)
 
     def _switch_to(self, config: list[str]) -> None:
         """Switches to `config`, and waits until the DUT is back.
@@ -211,25 +240,16 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
             time.sleep(0.5)
 
+        self._set_transports_for_config(config)
         try:
-            if "cdc" in config:
-                # Unlike `dut.wait_for_online()`, this gives up eventually.
-                self.dut.ffx.run(
-                    [
-                        "target",
-                        "wait",
-                        "--timeout",
-                        str(_RECONNECT_TIMEOUT_SEC),
-                    ],
-                    timeout=_RECONNECT_TIMEOUT_SEC + 5,
-                    log_status_on_failure=False,
-                    disable_controlmaster=True,
-                )
-                self.dut.usb.after_connect()
             if "adb" in config:
+                # Wait up to _RECONNECT_TIMEOUT_SEC for adbd before
+                # after_connect(), whose health_check() (called directly or
+                # via resolve_device_address()) caps ADB at 30s.
                 self.dut.adb.check_connection(
                     timeout=_RECONNECT_TIMEOUT_SEC, attempts=1
                 )
+            self.dut.usb.after_connect(timeout=_RECONNECT_TIMEOUT_SEC)
         except honeydew_errors.HoneydewError as e:
             # The diag result goes first, because FFX errors can be long.
             raise signals.TestFailure(
@@ -247,7 +267,11 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
             self._check_host_interfaces(config)
         if "cdc" in config:
             with _expect_no_raises(f"[{label}] CDC traffic"):
-                check_cdc_traffic(self.dut)
+                check_cdc_traffic(
+                    self.dut,
+                    serial=self._serial,
+                    ffx_cfg=self._ffx_config,
+                )
         if "adb" in config:
             with _expect_no_raises(f"[{label}] ADB traffic"):
                 check_adb_traffic(self.dut)
@@ -295,29 +319,32 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
 
     def _check_diag(self, config: list[str]) -> None:
         """Checks that `usb-cli diag` shows no errors or stuck endpoints."""
-        problems = self._run_diag(",".join(config), over_ssh="cdc" in config)
+        problems = self._run_diag(
+            ",".join(config),
+            over_ffx=self._ffx_function in config,
+        )
         asserts.assert_false(problems, f"usb-cli diag: {problems}")
 
     def _describe_diag(self, label: str) -> str:
         """Runs `usb-cli diag` over serial, and says what it shows.
 
-        For when the DUT doesn't come back, so it skips SSH, and it doesn't
+        For when the DUT doesn't come back, so it skips FFX, and it doesn't
         raise if the serial command fails.
         """
         try:
-            problems = self._run_diag(label, over_ssh=False)
+            problems = self._run_diag(label, over_ffx=False)
         except honeydew_errors.HoneydewError as e:
             return f"usb-cli diag over serial failed too: {e}"
         if not problems:
             return "usb-cli diag over serial shows no problems"
         return f"usb-cli diag over serial: {problems}"
 
-    def _run_diag(self, label: str, over_ssh: bool) -> list[str]:
+    def _run_diag(self, label: str, over_ffx: bool) -> list[str]:
         """Runs `usb-cli diag`, and returns the problems that it shows.
 
         Also logs the DWC3 endpoint types.
         """
-        problems, output = find_dut_diag_problems(self.dut, over_ssh=over_ssh)
+        problems, output = find_dut_diag_problems(self.dut, over_ffx=over_ffx)
         self._log_endpoint_types(label, output)
         return problems
 

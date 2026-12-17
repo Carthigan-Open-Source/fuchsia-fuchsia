@@ -45,6 +45,8 @@ def _discover_cdc_endpoint_sync(
     dut: Any,
     *,
     deadline: honeydew_deadline.Deadline,
+    serial: str | None = None,
+    ffx_cfg: Any = None,
 ) -> cdc_ssh.CdcEndpoint:
     """Bridge `cdc_ssh.discover_cdc_endpoint` onto `fuchsia_async_extension`."""
     try:
@@ -59,7 +61,12 @@ def _discover_cdc_endpoint_sync(
         )
 
     loop = fuchsia_async_extension.get_loop()
-    coro = cdc_ssh.discover_cdc_endpoint(dut, deadline=deadline)
+    discover_kwargs: dict[str, Any] = {"deadline": deadline}
+    if serial is not None:
+        discover_kwargs["serial"] = serial
+    if ffx_cfg is not None:
+        discover_kwargs["ffx_cfg"] = ffx_cfg
+    coro = cdc_ssh.discover_cdc_endpoint(dut, **discover_kwargs)
     if loop.is_running():
         remaining = deadline.remaining_seconds()
         wait_timeout = (
@@ -93,6 +100,8 @@ def check_cdc_traffic(
     size_bytes: int = DEFAULT_TRANSFER_SIZE_BYTES,
     timeout_sec: float = DEFAULT_COMMAND_TIMEOUT_SEC,
     phase: str = "",
+    serial: str | None = None,
+    ffx_cfg: Any = None,
 ) -> None:
     """Pulls `size_bytes` from the DUT over SSH, i.e. CDC.
 
@@ -100,15 +109,19 @@ def check_cdc_traffic(
     endpoint is IN, so only Bulk IN endpoints can be reassigned from
     Interrupt; the SSH request exercises Bulk OUT.
 
-    When `dut.ffx.get_target_address()` is a `custom_types.UsbAddress`, FFX
-    routes over VSOCK, so this helper targets the CDC Ethernet IPv6 link-local
-    interface directly via `cdc_ssh`.
+    When `dut.ffx` is marked unavailable or `dut.ffx.get_target_address()` is a
+    `custom_types.UsbAddress`, FFX routes over VSOCK (or is disabled), so this
+    helper targets the CDC Ethernet IPv6 link-local interface directly via
+    `cdc_ssh`.
 
     Args:
         dut: Honeydew device object.
         size_bytes: Exact byte payload size to pull from the DUT (at least 2).
         timeout_sec: Total budget in seconds across discovery and SSH pull.
         phase: Optional label prefix for assertions and logs.
+        serial: Optional DUT USB serial number for host-side CDC discovery.
+        ffx_cfg: Optional pre-captured `FfxConfigData` for use when `dut.ffx`
+            is marked unavailable.
 
     Raises:
         ValueError: `size_bytes` is less than 2.
@@ -126,10 +139,23 @@ def check_cdc_traffic(
     )
     prefix = f"[{phase}] " if phase else ""
     remote_cmd = f'printf "X%{size_bytes - 2}sX" ""'
-    if isinstance(dut.ffx.get_target_address(), custom_types.UsbAddress):
-        endpoint = _discover_cdc_endpoint_sync(dut, deadline=deadline)
-        ssh_key_paths = cdc_ssh.resolve_ssh_key_paths(dut)
-        ssh_auth_sock = cdc_ssh.resolve_ssh_auth_sock(dut)
+    use_direct_cdc = not getattr(dut.ffx, "is_available", True) or isinstance(
+        dut.ffx.get_target_address(), custom_types.UsbAddress
+    )
+    if use_direct_cdc:
+        endpoint = _discover_cdc_endpoint_sync(
+            dut, deadline=deadline, serial=serial, ffx_cfg=ffx_cfg
+        )
+        ssh_key_paths = (
+            cdc_ssh.resolve_ssh_key_paths(dut, ffx_cfg=ffx_cfg)
+            if ffx_cfg is not None
+            else cdc_ssh.resolve_ssh_key_paths(dut)
+        )
+        ssh_auth_sock = (
+            cdc_ssh.resolve_ssh_auth_sock(dut, ffx_cfg=ffx_cfg)
+            if ffx_cfg is not None
+            else cdc_ssh.resolve_ssh_auth_sock(dut)
+        )
         remaining = deadline.remaining_seconds()
         if remaining is None or remaining <= 0:
             raise TimeoutError(

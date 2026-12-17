@@ -293,6 +293,8 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
     _traffic_size_bytes: int = 0
     _check_battery_status: bool = False
     _last_battery_snapshot: battery_metrics.BatteryStatusSnapshot | None = None
+    _serial: str | None = None
+    _ffx_config: object | None = None
 
     async def pre_run(self) -> None:
         """Mobly method used to generate the test cases at run time."""
@@ -344,6 +346,9 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
             "check_battery_status", default=False
         )
         if self._parse_bool_param("verify_traffic", default=False):
+            if "cdc" in self._traffic_functions:
+                self._serial = await self.dut.serial_number()
+                self._ffx_config = self.dut.ffx.config
             if "adb" in self._traffic_functions:
                 if not isinstance(self.dut, android_device.AndroidDevice):
                     raise signals.TestAbortClass(
@@ -527,14 +532,20 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
         """Moves data over each traffic function, then checks `usb-cli diag`.
 
         The diag check comes last, so that the TRB rings have just carried
-        traffic. It runs over SSH, falling back to serial if that fails.
+        traffic. It runs over FFX, falling back to serial if that fails.
         """
         size_bytes = self._traffic_size_bytes
         if "cdc" in self._traffic_functions:
-            check_cdc_traffic(self.dut, size_bytes=size_bytes, phase=phase)
+            check_cdc_traffic(
+                self.dut,
+                size_bytes=size_bytes,
+                phase=phase,
+                serial=self._serial,
+                ffx_cfg=self._ffx_config,
+            )
         if "adb" in self._traffic_functions:
             check_adb_traffic(self.dut, size_bytes=size_bytes, phase=phase)
-        problems, _ = find_dut_diag_problems(self.dut, over_ssh=True)
+        problems, _ = find_dut_diag_problems(self.dut, over_ffx=True)
         asserts.assert_false(problems, f"[{phase}] usb-cli diag: {problems}")
 
     async def setup_test(self) -> None:

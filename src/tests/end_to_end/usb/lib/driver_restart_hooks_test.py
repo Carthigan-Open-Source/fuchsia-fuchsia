@@ -448,7 +448,7 @@ class UsbHealthChecksTest(unittest.IsolatedAsyncioTestCase):
             self.dut, size_bytes=100, timeout_sec=timeout_sec, phase=ctx.phase
         )
         self.find_dut_diag_problems.assert_called_once_with(
-            self.dut, over_ssh=True, timeout_sec=timeout_sec
+            self.dut, over_ffx=True, timeout_sec=timeout_sec
         )
         self.assertEqual(
             self.collect_dwc3_irq_metrics.call_args_list,

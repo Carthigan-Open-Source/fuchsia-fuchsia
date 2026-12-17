@@ -310,48 +310,52 @@ class EndpointSummaryTest(unittest.TestCase):
 class RunUsbCliDiagTest(unittest.TestCase):
     """Tests `run_usb_cli_diag`."""
 
-    def test_ssh_preferred(self) -> None:
+    def test_ffx_preferred(self) -> None:
         dut = mock.MagicMock()
         dut.ffx.run.return_value = _DIAG_OUTPUT
-        self.assertEqual(run_usb_cli_diag(dut, over_ssh=True), _DIAG_OUTPUT)
+        self.assertEqual(run_usb_cli_diag(dut, over_ffx=True), _DIAG_OUTPUT)
+        dut.ffx.run.assert_called_once()
+        self.assertEqual(
+            dut.ffx.run.call_args.args[0], ["target", "shell", "usb-cli diag"]
+        )
         dut.serial.send_and_recv.assert_not_called()
 
-    def test_ssh_failure_falls_back_to_serial(self) -> None:
+    def test_ffx_failure_falls_back_to_serial(self) -> None:
         dut = mock.MagicMock()
-        dut.ffx.run.side_effect = honeydew_errors.HoneydewError("ssh down")
+        dut.ffx.run.side_effect = honeydew_errors.HoneydewError("ffx down")
         dut.serial.send_and_recv.return_value = _DIAG_OUTPUT
-        self.assertEqual(run_usb_cli_diag(dut, over_ssh=True), _DIAG_OUTPUT)
+        self.assertEqual(run_usb_cli_diag(dut, over_ffx=True), _DIAG_OUTPUT)
         dut.serial.send_and_recv.assert_called_once()
 
     def test_serial_only(self) -> None:
         dut = mock.MagicMock()
         dut.serial.send_and_recv.return_value = _DIAG_OUTPUT
-        run_usb_cli_diag(dut, over_ssh=False)
+        run_usb_cli_diag(dut, over_ffx=False)
         dut.ffx.run.assert_not_called()
 
-    def test_ssh_failure_without_serial_reports_ssh_error(self) -> None:
+    def test_ffx_failure_without_serial_reports_ffx_error(self) -> None:
         dut = mock.MagicMock()
-        ssh_error = honeydew_errors.HoneydewError("ssh down")
-        dut.ffx.run.side_effect = ssh_error
+        ffx_error = honeydew_errors.HoneydewError("ffx down")
+        dut.ffx.run.side_effect = ffx_error
         type(dut).serial = mock.PropertyMock(
             side_effect=honeydew_errors.FuchsiaDeviceError("no serial_socket")
         )
         with self.assertRaises(honeydew_errors.HoneydewError) as ctx:
-            run_usb_cli_diag(dut, over_ssh=True)
-        self.assertIs(ctx.exception, ssh_error)
+            run_usb_cli_diag(dut, over_ffx=True)
+        self.assertIs(ctx.exception, ffx_error)
 
     def test_both_transports_fail(self) -> None:
         dut = mock.MagicMock()
-        ssh_error = honeydew_errors.HoneydewError("ssh down")
-        dut.ffx.run.side_effect = ssh_error
+        ffx_error = honeydew_errors.HoneydewError("ffx down")
+        dut.ffx.run.side_effect = ffx_error
         dut.serial.send_and_recv.side_effect = honeydew_errors.HoneydewError(
             "serial down"
         )
         with self.assertRaisesRegex(
             honeydew_errors.HoneydewError, "serial"
         ) as ctx:
-            run_usb_cli_diag(dut, over_ssh=True)
-        self.assertIs(ctx.exception.__cause__, ssh_error)
+            run_usb_cli_diag(dut, over_ffx=True)
+        self.assertIs(ctx.exception.__cause__, ffx_error)
 
 
 class FindDutDiagProblemsTest(unittest.TestCase):
@@ -364,7 +368,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         )
         dut = mock.MagicMock()
         dut.ffx.run.side_effect = [transient, _DIAG_OUTPUT]
-        problems, output = find_dut_diag_problems(dut, over_ssh=True)
+        problems, output = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, [])
         self.assertEqual(output, _DIAG_OUTPUT)
         self.assertEqual(dut.ffx.run.call_count, 2)
@@ -374,7 +378,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         dut = mock.MagicMock()
         dut.serial.send_and_recv.return_value = _DIAG_OUTPUT
         problems, _ = find_dut_diag_problems(
-            dut, over_ssh=False, timeout_sec=12.5
+            dut, over_ffx=False, timeout_sec=12.5
         )
         self.assertEqual(problems, [])
         dut.ffx.run.assert_not_called()
@@ -392,7 +396,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         )
         dut = mock.MagicMock()
         dut.ffx.run.return_value = stalled
-        problems, _ = find_dut_diag_problems(dut, over_ssh=True)
+        problems, _ = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, ["endpoint-0x02 is stalled"])
         self.assertEqual(dut.ffx.run.call_count, 2)
 
@@ -411,7 +415,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         )
         dut = mock.MagicMock()
         dut.ffx.run.side_effect = [read1, read2]
-        problems, _ = find_dut_diag_problems(dut, over_ssh=True)
+        problems, _ = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, ["endpoint-0x02 has TRB HWO bits [1, 0]"])
         self.assertEqual(dut.ffx.run.call_count, 2)
 
@@ -438,7 +442,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         ]
         dut = mock.MagicMock()
         dut.ffx.run.side_effect = reads
-        problems, output = find_dut_diag_problems(dut, over_ssh=True)
+        problems, output = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, [])
         self.assertEqual(output, reads[-1])
         self.assertEqual(dut.ffx.run.call_count, 3)
@@ -463,7 +467,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
         ]
         dut = mock.MagicMock()
         dut.ffx.run.side_effect = reads
-        problems, _ = find_dut_diag_problems(dut, over_ssh=True)
+        problems, _ = find_dut_diag_problems(dut, over_ffx=True)
         self.assertEqual(problems, ["endpoint-0x02 has TRB HWO bits [1, 0]"])
         self.assertEqual(dut.ffx.run.call_count, 3)
 
@@ -486,7 +490,7 @@ class FindDutDiagProblemsTest(unittest.TestCase):
             wedged_at_10,
             wedged_at_10,
         ]
-        problems, _ = find_dut_diag_problems(dut, over_ssh=False)
+        problems, _ = find_dut_diag_problems(dut, over_ffx=False)
         self.assertEqual(problems, ["endpoint-0x02 has TRB HWO bits [1, 0]"])
         self.assertEqual(dut.serial.send_and_recv.call_count, 3)
 

@@ -24,11 +24,13 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 from collections.abc import Collection, Sequence
 from typing import IO, Any
 
 from honeydew import errors as honeydew_errors
 from honeydew.affordances.connectivity.netstack import types as netstack_types
+from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import types as ffx_types
 from honeydew.utils import deadline as honeydew_deadline
 
@@ -44,6 +46,10 @@ _SERIAL_QUERY_TIMEOUT_SEC = 5.0
 _FFX_TARGET_SHOW_TIMEOUT_SEC = 10.0
 _FFX_TARGET_LIST_TIMEOUT_SEC = 15.0
 _HOST_IFACE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]*$")
+_HOST_NDP_TIMEOUT_SEC = 2.0
+_PROC_IF_INET6_PATH = pathlib.Path("/proc/net/if_inet6")
+_PING_FROM_IPV6_RE = re.compile(r"from\s+(fe80:[0-9a-fA-F:]+)", re.IGNORECASE)
+_INACTIVE_NEIGH_STATES = frozenset({"FAILED", "INCOMPLETE"})
 
 
 def _strip_ip_suffixes(addr: Any) -> str:
@@ -436,6 +442,246 @@ def _validate_cdc_endpoint(dut_ipv6: str, host_iface_name: str) -> None:
         )
 
 
+def _read_host_iface_ipv6s(
+    host_iface: str,
+    *,
+    proc_if_inet6: pathlib.Path = _PROC_IF_INET6_PATH,
+) -> frozenset[str]:
+    """Return canonical IPv6 addresses assigned to `host_iface` on the host."""
+    addrs: set[str] = set()
+    try:
+        lines = proc_if_inet6.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines()
+    except OSError:
+        return frozenset()
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 6 or parts[5] != host_iface:
+            continue
+        raw_hex = parts[0]
+        if len(raw_hex) != 32:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(bytes.fromhex(raw_hex))
+        except ValueError:
+            continue
+        addrs.add(str(addr))
+    return frozenset(addrs)
+
+
+def _which_host_tool(name: str, extra_paths: Sequence[str] = ()) -> str | None:
+    """Locate a Linux networking CLI even when `/sbin` is omitted from PATH."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in extra_paths:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _discover_peer_ipv6s_via_host_ndp(
+    host_iface: str,
+    *,
+    deadline: honeydew_deadline.Deadline,
+    proc_if_inet6: pathlib.Path = _PROC_IF_INET6_PATH,
+) -> Sequence[str]:
+    """Discover peer link-local IPv6 addresses on `host_iface` without VSOCK.
+
+    Triggers link-local all-nodes multicast ping on the point-to-point USB CDC
+    interface and reads the Linux IPv6 neighbor table, excluding the host's own
+    addresses on `host_iface`.
+    """
+    host_ipv6s = _read_host_iface_ipv6s(host_iface, proc_if_inet6=proc_if_inet6)
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add_candidate(raw_ip: str) -> None:
+        if not _is_link_local_ipv6(raw_ip):
+            return
+        canonical = _normalize_ipv6(raw_ip)
+        if canonical in host_ipv6s or canonical in seen:
+            return
+        seen.add(canonical)
+        candidates.append(canonical)
+
+    ping_bin = _which_host_tool("ping", ("/bin/ping", "/usr/bin/ping"))
+    remaining = deadline.remaining_seconds()
+    if ping_bin and remaining is not None and remaining > 0:
+        try:
+            res = subprocess.run(
+                [
+                    ping_bin,
+                    "-6",
+                    "-c",
+                    "1",
+                    "-W",
+                    "1",
+                    "-I",
+                    host_iface,
+                    "ff02::1",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=min(_HOST_NDP_TIMEOUT_SEC, remaining),
+                check=False,
+            )
+            for match in _PING_FROM_IPV6_RE.finditer(res.stdout):
+                _add_candidate(match.group(1))
+        except (OSError, subprocess.SubprocessError) as err:
+            _LOGGER.debug(
+                "Host multicast ping on %s failed: %s", host_iface, err
+            )
+
+    ip_bin = _which_host_tool("ip", ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"))
+    remaining = deadline.remaining_seconds()
+    if ip_bin and remaining is not None and remaining > 0:
+        try:
+            res = subprocess.run(
+                [ip_bin, "-6", "neigh", "show", "dev", host_iface],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=min(_HOST_NDP_TIMEOUT_SEC, remaining),
+                check=False,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    tokens = line.split()
+                    if not tokens:
+                        continue
+                    if tokens[-1].upper() in _INACTIVE_NEIGH_STATES:
+                        continue
+                    _add_candidate(tokens[0])
+        except (OSError, subprocess.SubprocessError) as err:
+            _LOGGER.debug("Host ip -6 neigh on %s failed: %s", host_iface, err)
+
+    return tuple(candidates)
+
+
+def _safe_ffx_config(dut: Any, ffx_cfg: Any = None) -> Any:
+    """Return `ffx_cfg` if provided, else `dut.ffx.config` if accessible."""
+    if ffx_cfg is not None:
+        return ffx_cfg
+    ffx = getattr(dut, "ffx", None)
+    if ffx is None:
+        return None
+    try:
+        return getattr(ffx, "config", None)
+    except honeydew_errors.HoneydewError:
+        return None
+
+
+def _discover_peer_ipv6s_via_ffx_mdns(
+    dut: Any,
+    host_iface: str,
+    *,
+    deadline: honeydew_deadline.Deadline,
+    ffx_cfg: Any = None,
+) -> Sequence[str]:
+    """Discover peer link-local IPv6 on `host_iface` via CDC mDNS (`ffx`).
+
+    Invokes `ffx --strict --direct target list --no-usb --no-probe --allow-addrs ip6`
+    directly via subprocess so discovery works even when `dut.ffx` is marked
+    unavailable (for example, on a VSOCK-booted target switched to CDC-only).
+    """
+    resolved_ffx_cfg = _safe_ffx_config(dut, ffx_cfg)
+    binary = getattr(resolved_ffx_cfg, "binary_path", None)
+    if not isinstance(binary, str) or not binary:
+        return ()
+
+    ffx_deadline = deadline.subdeadline_with_timeout(
+        datetime.timedelta(seconds=_FFX_TARGET_LIST_TIMEOUT_SEC)
+    )
+    ffx_timeout = ffx_deadline.remaining_seconds()
+    if ffx_timeout is None or ffx_timeout <= 0:
+        return ()
+
+    base_cfg: dict[str, Any] = {}
+    getter = getattr(resolved_ffx_cfg, "get_config_dict", None)
+    if callable(getter):
+        raw_cfg = getter()
+        if isinstance(raw_cfg, dict):
+            base_cfg = json.loads(json.dumps(raw_cfg))
+    ffx_config.set_nested_config(base_cfg, "connectivity.enable_usb", False)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="cdc_mdns_") as tmp_dir:
+            log_file = os.path.join(tmp_dir, "ffx.log")
+            cmd = [
+                binary,
+                "--strict",
+                "--machine",
+                "json",
+                "-o",
+                log_file,
+                "--direct",
+                "-c",
+                json.dumps(base_cfg),
+                "target",
+                "list",
+                "--no-usb",
+                "--no-probe",
+                "--allow-addrs",
+                "ip6",
+            ]
+            completed = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=ffx_timeout,
+                check=False,
+            )
+            if completed.returncode != 0:
+                return ()
+            targets = json.loads(completed.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as err:
+        _LOGGER.debug("Host-side CDC mDNS target list failed: %s", err)
+        return ()
+
+    if not isinstance(targets, list):
+        return ()
+
+    dut_name = getattr(dut, "device_name", None)
+    check_name = (
+        isinstance(dut_name, str)
+        and bool(dut_name)
+        and not _is_unknown_nodename(dut_name)
+    )
+    found: list[str] = []
+    seen: set[str] = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        nodename = target.get("nodename")
+        if (
+            check_name
+            and isinstance(nodename, str)
+            and nodename
+            and not _is_unknown_nodename(nodename)
+            and nodename != dut_name
+        ):
+            continue
+        addresses = target.get("addresses")
+        if not isinstance(addresses, list):
+            continue
+        for addr_entry in addresses:
+            parsed = _parse_addr_with_zone(addr_entry)
+            if parsed is None:
+                continue
+            bare_ip, zone = parsed
+            if zone != host_iface or not _is_link_local_ipv6(bare_ip):
+                continue
+            canonical = _normalize_ipv6(bare_ip)
+            if canonical not in seen:
+                seen.add(canonical)
+                found.append(canonical)
+    return tuple(found)
+
+
 @dataclasses.dataclass(frozen=True)
 class CdcEndpoint:
     """Resolved CDC Ethernet IPv6 target endpoint and host-side scope."""
@@ -453,9 +699,54 @@ class CdcEndpoint:
         return f"{self.dut_ipv6}%{self.host_iface_name}"
 
 
+async def _discover_host_cdc_endpoint(
+    dut: Any,
+    host_iface: str,
+    *,
+    deadline: honeydew_deadline.Deadline,
+    ffx_cfg: Any = None,
+) -> CdcEndpoint | None:
+    """Resolve and TCP-probe the DUT CDC IPv6 purely from host-side state."""
+    for discover_fn in (
+        lambda: _discover_peer_ipv6s_via_host_ndp(
+            host_iface, deadline=deadline
+        ),
+        lambda: _discover_peer_ipv6s_via_ffx_mdns(
+            dut, host_iface, deadline=deadline, ffx_cfg=ffx_cfg
+        ),
+    ):
+        candidates = await asyncio.to_thread(discover_fn)
+        for dut_ipv6 in candidates:
+            probe_deadline = deadline.subdeadline_with_timeout(
+                datetime.timedelta(seconds=_TCP_PROBE_TIMEOUT_SEC)
+            )
+            probe_timeout = probe_deadline.remaining_seconds()
+            if probe_timeout is None or probe_timeout <= 0:
+                return None
+            if await asyncio.to_thread(
+                _probe_cdc_ipv6_reachable,
+                dut_ipv6,
+                host_iface,
+                timeout_sec=probe_timeout,
+            ):
+                _LOGGER.info(
+                    "Discovered CDC endpoint %s%%%s via host-side lookup",
+                    dut_ipv6,
+                    host_iface,
+                )
+                return CdcEndpoint(
+                    dut_ipv6=dut_ipv6,
+                    dut_iface_name=host_iface,
+                    host_iface_name=host_iface,
+                )
+    return None
+
+
 async def discover_cdc_endpoint(
     dut: Any,
     *,
+    serial: str | None = None,
+    ffx_cfg: Any = None,
     timeout_sec: float = 60.0,
     poll_interval_sec: float = 1.0,
     sysfs_usb_root: pathlib.Path = _DEFAULT_SYSFS_USB_ROOT,
@@ -463,14 +754,16 @@ async def discover_cdc_endpoint(
 ) -> CdcEndpoint:
     """Discover the DUT's CDC Ethernet IPv6 link-local endpoint and host scope.
 
-    Polls `dut.netstack.list_interfaces()` until a `PortClass.ETHERNET` IPv6
-    link-local address is available, then resolves and TCP-probes the host-side
-    interface via sysfs `net/` lookup or falls back to
-    `ffx target list --no-usb --no-probe` for single-Ethernet setups without a
-    sysfs device.
+    First resolves the host USB CDC interface from sysfs (`serial`) and probes
+    the peer's link-local IPv6 directly from the host (Linux NDP / multicast
+    ping and CDC mDNS) without touching Netstack or VSOCK. If host-side
+    discovery has not yielded a reachable endpoint yet and Fuchsia-Controller
+    is available, falls back to polling `dut.netstack.list_interfaces()`.
 
     Args:
         dut: Honeydew device object.
+        serial: Optional DUT USB serial number. Passing it avoids querying
+            FFX/FC when those transports are unavailable (e.g. CDC-only configs).
         timeout_sec: Maximum seconds to wait when `deadline` is omitted.
         poll_interval_sec: Sleep interval between polls.
         sysfs_usb_root: Root sysfs USB device directory.
@@ -497,60 +790,94 @@ async def discover_cdc_endpoint(
     )
     last_eth_ipv6s: Sequence[tuple[str, str]] = ()
     last_error: str | None = None
-    serial: str | None = None
+    resolved_serial: str | None = (
+        serial.strip() if isinstance(serial, str) and serial.strip() else None
+    )
 
     while True:
         remaining = active_deadline.remaining_seconds()
         if remaining is not None and remaining <= 0:
             break
         try:
-            interfaces = await _list_netstack_interfaces(dut, active_deadline)
-            eth_iface_count = sum(
-                1
-                for iface in interfaces
-                if getattr(iface, "port_class", None)
-                == netstack_types.PortClass.ETHERNET
-                and str(getattr(iface, "name", "")) != "lo"
-            )
-            eth_ipv6s = _extract_cdc_ethernet_ipv6s(interfaces)
-            last_eth_ipv6s = eth_ipv6s
-            link_local_ipv6s = tuple(
-                (ip, name) for ip, name in eth_ipv6s if _is_link_local_ipv6(ip)
-            )
-            if link_local_ipv6s:
-                if serial is None:
-                    serial = await _get_dut_serial(
-                        dut, deadline=active_deadline
+            host_iface: str | None = None
+            usb_device_in_sysfs = False
+            if resolved_serial:
+                host_iface, usb_device_in_sysfs = _find_host_cdc_interface(
+                    resolved_serial, sysfs_usb_root=sysfs_usb_root
+                )
+                if host_iface is not None:
+                    host_endpoint = await _discover_host_cdc_endpoint(
+                        dut,
+                        host_iface,
+                        deadline=active_deadline,
+                        ffx_cfg=ffx_cfg,
                     )
-                if serial:
-                    host_iface, usb_device_in_sysfs = _find_host_cdc_interface(
-                        serial, sysfs_usb_root=sysfs_usb_root
+                    if host_endpoint is not None:
+                        return host_endpoint
+                    last_error = (
+                        f"host CDC interface {host_iface!r} found for serial "
+                        f"{resolved_serial!r}, waiting for reachable peer IPv6"
+                    )
+                elif usb_device_in_sysfs:
+                    last_error = (
+                        f"USB device {resolved_serial!r} present in sysfs, "
+                        "waiting for CDC netdev to bind"
+                    )
+
+            fc = getattr(dut, "fuchsia_controller", None)
+            fc_available = getattr(fc, "is_available", True)
+            if fc_available:
+                interfaces = await _list_netstack_interfaces(
+                    dut, active_deadline
+                )
+                eth_iface_count = sum(
+                    1
+                    for iface in interfaces
+                    if getattr(iface, "port_class", None)
+                    == netstack_types.PortClass.ETHERNET
+                    and str(getattr(iface, "name", "")) != "lo"
+                )
+                eth_ipv6s = _extract_cdc_ethernet_ipv6s(interfaces)
+                last_eth_ipv6s = eth_ipv6s
+                link_local_ipv6s = tuple(
+                    (ip, name)
+                    for ip, name in eth_ipv6s
+                    if _is_link_local_ipv6(ip)
+                )
+                if link_local_ipv6s:
+                    if resolved_serial is None:
+                        resolved_serial = await _get_dut_serial(
+                            dut, deadline=active_deadline
+                        )
+                    if resolved_serial and host_iface is None:
+                        (
+                            host_iface,
+                            usb_device_in_sysfs,
+                        ) = _find_host_cdc_interface(
+                            resolved_serial, sysfs_usb_root=sysfs_usb_root
+                        )
+
+                    endpoint = await _select_cdc_endpoint(
+                        dut,
+                        link_local_ipv6s,
+                        has_multiple_eth=eth_iface_count > 1,
+                        host_iface=host_iface,
+                        usb_device_in_sysfs=usb_device_in_sysfs,
+                        deadline=active_deadline,
+                    )
+                    if endpoint is not None:
+                        return endpoint
+
+                    last_error = (
+                        f"found DUT CDC IPv6(s) {link_local_ipv6s} (serial="
+                        f"{resolved_serial!r}, host_iface={host_iface!r}), "
+                        "but endpoint is not yet confirmed reachable"
                     )
                 else:
-                    host_iface = None
-                    usb_device_in_sysfs = False
-
-                endpoint = await _select_cdc_endpoint(
-                    dut,
-                    link_local_ipv6s,
-                    has_multiple_eth=eth_iface_count > 1,
-                    host_iface=host_iface,
-                    usb_device_in_sysfs=usb_device_in_sysfs,
-                    deadline=active_deadline,
-                )
-                if endpoint is not None:
-                    return endpoint
-
-                last_error = (
-                    f"found DUT CDC IPv6(s) {link_local_ipv6s} (serial="
-                    f"{serial!r}, host_iface={host_iface!r}), but endpoint "
-                    "is not yet confirmed reachable"
-                )
-            else:
-                last_error = (
-                    "no PortClass.ETHERNET IPv6 link-local address found "
-                    f"(non-link-local Ethernet IPv6s: {eth_ipv6s})"
-                )
+                    last_error = (
+                        "no PortClass.ETHERNET IPv6 link-local address found "
+                        f"(non-link-local Ethernet IPv6s: {eth_ipv6s})"
+                    )
         except (
             honeydew_errors.HoneydewError,
             TimeoutError,
@@ -574,19 +901,6 @@ async def discover_cdc_endpoint(
         f"{last_error or 'unknown failure'} (last Ethernet IPv6s: "
         f"{last_eth_ipv6s})"
     )
-
-
-def _safe_ffx_config(dut: Any, ffx_cfg: Any = None) -> Any:
-    """Return `ffx_cfg` if provided, else `dut.ffx.config` if accessible."""
-    if ffx_cfg is not None:
-        return ffx_cfg
-    ffx = getattr(dut, "ffx", None)
-    if ffx is None:
-        return None
-    try:
-        return getattr(ffx, "config", None)
-    except honeydew_errors.HoneydewError:
-        return None
 
 
 def resolve_ssh_key_paths(
