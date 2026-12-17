@@ -2,11 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/drivers.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_driver_package("package") {
+# Bridged in GN because //src/tests/end_to_end/usb E2E tests still
+# consume this package via `package_deps`.
+bazel_fuchsia_package("package") {
+  bazel_config = "fuchsia_platform"
   package_name = "usb-zero-function"
-  driver_components = [ ":usb-zero-function" ]
 }
 
 group("tests") {

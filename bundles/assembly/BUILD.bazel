@@ -387,7 +387,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-zero-function:package",
+            "package_target": "//src/devices/usb/drivers/usb-zero-function:package",
             "driver_components": ["meta/usb-zero-function.cm"],
         },
     ],

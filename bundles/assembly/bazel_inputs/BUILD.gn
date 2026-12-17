@@ -166,7 +166,7 @@ group("usb_cdc_function_base") {
 }
 
 group("usb_zero_function_base") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-zero-function:package" ]
+  deps = []
 }
 
 group("usb_policy") {
