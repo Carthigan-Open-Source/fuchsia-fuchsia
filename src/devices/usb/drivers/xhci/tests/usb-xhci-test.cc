@@ -9,6 +9,7 @@
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
+#include <lib/dma-buffer/buffer.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
@@ -19,7 +20,9 @@
 #include <lib/zx/bti.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/vmar.h>
+#include <threads.h>
 #include <unistd.h>
+#include <zircon/status.h>
 #include <zircon/syscalls/object.h>
 
 #include <atomic>
@@ -1596,11 +1599,32 @@ class XhciMmioHarness : public XhciHarness {
     offline->completion.Wait();
     return offline;
   }
+
+  [[nodiscard]] auto InstallCommandDoorbellAutoCompleter(std::atomic<uint32_t>& cmd_count) {
+    auto success_event = std::make_shared<CommandCompletionEvent>();
+    success_event->set_CompletionCode(CommandCompletionEvent::Success);
+    SetDoorbellListener([this, &cmd_count, success_event = std::move(success_event)](
+                            uint8_t doorbell, uint8_t /*target*/) {
+      if (doorbell != 0) {
+        return;
+      }
+      for (auto& cmd : driver_test().driver()->GetCommandRing()->TakePendingTRBs()) {
+        cmd_count.fetch_add(1, std::memory_order_release);
+        if (cmd.completer.has_value()) {
+          cmd.completer->complete_ok(success_event.get());
+        }
+      }
+    });
+    return fit::defer(fit::closure([this] { SetDoorbellListener([](uint8_t, uint8_t) {}); }));
+  }
+
   bool stopped_ = false;
 };
 
 namespace {
 std::atomic<const TransferRing*> g_fail_on_take_pending_ring{nullptr};
+std::atomic<const TransferRing*> g_fail_add_trb_ring{nullptr};
+std::atomic<zx_status_t> g_fail_add_trb_status{ZX_ERR_NO_MEMORY};
 }  // namespace
 
 fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs() {
@@ -1734,6 +1758,9 @@ void TransferRing::Restore(const State& state) {
 }
 
 zx_status_t TransferRing::AddTRB(const TRB& trb, std::unique_ptr<TRBContext> context) {
+  if (g_fail_add_trb_ring.load(std::memory_order_acquire) == this) {
+    return g_fail_add_trb_status.load(std::memory_order_acquire);
+  }
   fbl::AutoLock _(&mutex_);
   if (context->token != token_) {
     return ZX_ERR_INVALID_ARGS;
@@ -4480,6 +4507,701 @@ TEST_F(XhciMmioHarness, SetMaxPacketSizeCommandValidatesFullSpeedMps) {
     const EndpointContext ep0_ctx =
         ReadEndpointContext(*state->GetInputContext(), xhci->slot_size_bytes(), 0);
     EXPECT_EQ(ep0_ctx.MAX_PACKET_SIZE(), valid_mps);
+  }
+}
+
+namespace {
+
+class FailingPagedBufferFactory final : public dma_buffer::BufferFactory {
+ public:
+  explicit FailingPagedBufferFactory(std::unique_ptr<dma_buffer::BufferFactory> inner,
+                                     size_t fail_on_paged_call = 0)
+      : inner_(std::move(inner)), fail_on_paged_call_(fail_on_paged_call) {}
+
+  zx_status_t CreateContiguous(const zx::bti& bti, size_t size, uint32_t alignment_log2,
+                               dma_buffer::CacheOptions cache_options,
+                               std::unique_ptr<dma_buffer::ContiguousBuffer>* out) const override {
+    return inner_->CreateContiguous(bti, size, alignment_log2, cache_options, out);
+  }
+
+  zx_status_t CreatePaged(const zx::bti& bti, size_t size, dma_buffer::CacheOptions cache_options,
+                          std::unique_ptr<dma_buffer::PagedBuffer>* out) const override {
+    const size_t call = paged_calls_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (call == fail_on_paged_call_.load(std::memory_order_acquire)) {
+      return ZX_ERR_NO_MEMORY;
+    }
+    zx_status_t status = inner_->CreatePaged(bti, size, cache_options, out);
+    if (status == ZX_OK) {
+      fit::closure cb;
+      {
+        fbl::AutoLock _(&lock_);
+        if (call == on_paged_callback_call_ && on_paged_callback_) {
+          cb = std::move(on_paged_callback_);
+          on_paged_callback_call_ = 0;
+        }
+      }
+      if (cb) {
+        cb();
+      }
+    }
+    return status;
+  }
+
+  void SetFailOnPagedCall(size_t fail_on_paged_call) {
+    paged_calls_.store(0, std::memory_order_release);
+    fail_on_paged_call_.store(fail_on_paged_call, std::memory_order_release);
+  }
+
+  void SetOnPagedCall(size_t call_index, fit::closure callback) {
+    fbl::AutoLock _(&lock_);
+    on_paged_callback_call_ = call_index;
+    on_paged_callback_ = std::move(callback);
+  }
+
+  size_t paged_calls() const { return paged_calls_.load(std::memory_order_acquire); }
+
+  void SetInner(std::unique_ptr<dma_buffer::BufferFactory> inner) { inner_ = std::move(inner); }
+  std::unique_ptr<dma_buffer::BufferFactory> TakeInner() { return std::move(inner_); }
+
+ private:
+  std::unique_ptr<dma_buffer::BufferFactory> inner_;
+  std::atomic<size_t> fail_on_paged_call_;
+  mutable std::atomic<size_t> paged_calls_{0};
+  mutable fbl::Mutex lock_;
+  mutable size_t on_paged_callback_call_ __TA_GUARDED(lock_) = 0;
+  mutable fit::closure on_paged_callback_ __TA_GUARDED(lock_);
+};
+
+class ScopedFailingBufferFactory {
+ public:
+  explicit ScopedFailingBufferFactory(UsbXhci* xhci, size_t fail_on_paged_call = 0) : xhci_(xhci) {
+    auto factory =
+        std::make_unique<FailingPagedBufferFactory>(/*inner=*/nullptr, fail_on_paged_call);
+    factory_ = factory.get();
+    factory_->SetInner(xhci_->SetBufferFactoryForTesting(std::move(factory)));
+  }
+
+  ~ScopedFailingBufferFactory() { xhci_->SetBufferFactoryForTesting(factory_->TakeInner()); }
+
+  ScopedFailingBufferFactory(const ScopedFailingBufferFactory&) = delete;
+  ScopedFailingBufferFactory& operator=(const ScopedFailingBufferFactory&) = delete;
+
+  FailingPagedBufferFactory* operator->() const { return factory_; }
+
+ private:
+  UsbXhci* const xhci_;
+  FailingPagedBufferFactory* factory_ = nullptr;
+};
+
+struct InputContextSentinel {
+  uint32_t drop_flags = 0xfeedfaceu;
+  uint32_t add_flags = 0xffffffffu;
+  EndpointContext ep0 = [] {
+    EndpointContext ctx{};
+    ctx.a = 0x13572468u;
+    ctx.set_MAX_PACKET_SIZE(16);
+    ctx.set_MaxBurstSize(0x5au);
+    ctx.set_EP_TYPE(EndpointContext::BulkIn);
+    ctx.set_CErr(1);
+    ctx.dequeue_pointer_a = 0xabcdef10u;
+    ctx.dequeue_pointer_b = 0x89abcdefu;
+    ctx.c = 0x2468ace0u;
+    return ctx;
+  }();
+};
+
+void SeedInputContextSentinel(UsbXhci* xhci, const fbl::RefPtr<DeviceState>& state) {
+  const InputContextSentinel sentinel;
+  fbl::AutoLock _(&state->transaction_lock());
+  const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+  WriteInputControlContext(input_context,
+                           {.drop_flags = sentinel.drop_flags, .add_flags = sentinel.add_flags});
+  WriteEndpointContext(input_context, xhci->slot_size_bytes(), 0, sentinel.ep0);
+}
+
+void AssertUnaddressedSlotUnchanged(UsbXhci* xhci, const uint64_t* dcbaa, uint8_t unaddressed_slot,
+                                    uint8_t unaddressed_port,
+                                    const fbl::RefPtr<DeviceState>& unaddressed_state) {
+  EXPECT_EQ(dcbaa[unaddressed_slot], 0u);
+  {
+    fbl::AutoLock _(&unaddressed_state->transaction_lock());
+    EXPECT_EQ(unaddressed_state->GetInterrupterTarget(), 0u);
+    EXPECT_FALSE(unaddressed_state->GetEndpoint().transfer_ring().active());
+    EXPECT_EQ(unaddressed_state->GetInputContext(), nullptr);
+    EXPECT_EQ(unaddressed_state->GetDeviceContext(), nullptr);
+  }
+  {
+    fbl::AutoLock _(&xhci->port_state_mutex());
+    EXPECT_EQ(xhci->GetPortState(unaddressed_port).slot_id, 0u);
+  }
+}
+
+void AssertRootSlotAddressed(UsbXhci* xhci, const uint64_t* dcbaa, uint8_t slot, uint8_t port,
+                             const fbl::RefPtr<DeviceState>& state,
+                             const std::atomic<uint32_t>& cmd_count, uint32_t expected_cmds = 1u) {
+  EXPECT_EQ(cmd_count.load(std::memory_order_acquire), expected_cmds);
+  EXPECT_NE(dcbaa[slot], 0u);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_TRUE(state->GetEndpoint().transfer_ring().active());
+    EXPECT_NE(state->GetInputContext(), nullptr);
+    EXPECT_NE(state->GetDeviceContext(), nullptr);
+  }
+  {
+    fbl::AutoLock _(&xhci->port_state_mutex());
+    EXPECT_EQ(xhci->GetPortState(port).slot_id, slot);
+  }
+}
+
+void AssertRejectedCommandsPreserveState(UsbXhci* xhci, const uint64_t* dcbaa,
+                                         uint8_t addressed_slot,
+                                         const fbl::RefPtr<DeviceState>& addressed_state,
+                                         uint8_t unaddressed_slot, uint8_t unaddressed_port,
+                                         const fbl::RefPtr<DeviceState>& unaddressed_state,
+                                         zx_status_t expected_status,
+                                         const std::atomic<uint32_t>& cmd_count) {
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(addressed_slot, 1)),
+                expected_status);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(addressed_slot, 64)),
+                expected_status);
+  EXPECT_STATUS(
+      xhci->RunSynchronously(
+          0, xhci->AddressDeviceCommand(unaddressed_slot, unaddressed_port, std::nullopt, false)),
+      expected_status);
+  EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(xhci->GetCommandRing()->TakePendingTRBs().is_empty());
+  {
+    const InputContextSentinel expected;
+    fbl::AutoLock _(&addressed_state->transaction_lock());
+    const dma_buffer::PagedBuffer& input_context = *addressed_state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const EndpointContext ep0 = ReadEndpointContext(input_context, xhci->slot_size_bytes(), 0);
+    EXPECT_EQ(control.drop_flags, expected.drop_flags);
+    EXPECT_EQ(control.add_flags, expected.add_flags);
+    EXPECT_EQ(ep0.a, expected.ep0.a);
+    EXPECT_EQ(ep0.b, expected.ep0.b);
+    EXPECT_EQ(ep0.dequeue_pointer_a, expected.ep0.dequeue_pointer_a);
+    EXPECT_EQ(ep0.dequeue_pointer_b, expected.ep0.dequeue_pointer_b);
+    EXPECT_EQ(ep0.c, expected.ep0.c);
+  }
+  AssertUnaddressedSlotUnchanged(xhci, dcbaa, unaddressed_slot, unaddressed_port,
+                                 unaddressed_state);
+}
+
+}  // namespace
+
+TEST_F(XhciMmioHarness, AddressDeviceAndSetMaxPacketSizeHoldTransactionLockAcrossSubmit) {
+  UsbXhci* xhci = driver_test().driver();
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_FULL);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  const uint8_t slot = UsbXhci::DeviceIdToSlotId(static_cast<uint8_t>(dev.device_id));
+  fbl::RefPtr<DeviceState> addressed_state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(addressed_state);
+  // Drain the AddressDeviceCommand queued by ConnectDevice before probing.
+  for (auto& cmd : xhci->GetCommandRing()->TakePendingTRBs()) {
+    if (cmd.completer.has_value()) {
+      cmd.completer->complete_ok(&success_event);
+    }
+  }
+
+  fbl::RefPtr<DeviceState> observed_state = addressed_state;
+  uint32_t cmd_count = 0;
+  uint32_t last_cmd_type = 0;
+  int trylock_result = thrd_error;
+
+  auto clear_listener = fit::defer([this] { SetDoorbellListener([](uint8_t, uint8_t) {}); });
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t /*target*/) {
+    if (doorbell != 0) {
+      return;
+    }
+    // Probe transaction_lock() from another thread while TrySubmitCommand()
+    // rings doorbell 0; C11 mtx_trylock lacks a __TA_TRY_ACQUIRE annotation.
+    std::thread probe([state = observed_state, &trylock_result] __TA_NO_THREAD_SAFETY_ANALYSIS {
+      trylock_result = mtx_trylock(state->transaction_lock().GetInternal());
+      if (trylock_result == thrd_success) {
+        mtx_unlock(state->transaction_lock().GetInternal());
+      }
+    });
+    probe.join();
+    for (auto& cmd : xhci->GetCommandRing()->TakePendingTRBs()) {
+      ++cmd_count;
+      if (cmd.trb) {
+        last_cmd_type = Control::FromTRB(cmd.trb).Type();
+      }
+      if (cmd.completer.has_value()) {
+        cmd.completer->complete_ok(&success_event);
+      }
+    }
+  });
+
+  ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1)));
+  EXPECT_EQ(cmd_count, 1u);
+  EXPECT_EQ(last_cmd_type, static_cast<uint32_t>(Control::AddressDeviceCommand));
+  EXPECT_EQ(trylock_result, thrd_busy);
+
+  cmd_count = 0;
+  last_cmd_type = 0;
+  trylock_result = thrd_error;
+  ASSERT_OK(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(slot, 64)));
+  EXPECT_EQ(cmd_count, 1u);
+  EXPECT_EQ(last_cmd_type, static_cast<uint32_t>(Control::EvaluateContextCommand));
+  EXPECT_EQ(trylock_result, thrd_busy);
+
+  const uint8_t unaddressed_slot = AllocateSlot();
+  xhci->SetDeviceInformation(unaddressed_slot, 2, std::nullopt);
+  fbl::RefPtr<DeviceState> unaddressed_state =
+      xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(unaddressed_slot));
+  ASSERT_TRUE(unaddressed_state);
+  uint64_t* dcbaa = GetDcbaa();
+  ASSERT_NE(dcbaa, nullptr);
+
+  observed_state = unaddressed_state;
+  cmd_count = 0;
+  last_cmd_type = 0;
+  trylock_result = thrd_error;
+  ASSERT_OK(xhci->RunSynchronously(
+      0, xhci->AddressDeviceCommand(unaddressed_slot, 2, std::nullopt, false)));
+  EXPECT_EQ(cmd_count, 1u);
+  EXPECT_EQ(last_cmd_type, static_cast<uint32_t>(Control::AddressDeviceCommand));
+  EXPECT_EQ(trylock_result, thrd_busy);
+  EXPECT_NE(dcbaa[unaddressed_slot], 0u);
+  {
+    fbl::AutoLock _(&xhci->port_state_mutex());
+    EXPECT_EQ(xhci->GetPortState(2).slot_id, unaddressed_slot);
+  }
+}
+
+TEST_F(XhciMmioHarness, CommandSubmissionRejectsHaltedOrStoppingController) {
+  UsbXhci* xhci = driver_test().driver();
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_FULL);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  const uint8_t slot = UsbXhci::DeviceIdToSlotId(static_cast<uint8_t>(dev.device_id));
+  fbl::RefPtr<DeviceState> addressed_state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(addressed_state);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  for (auto& cmd : xhci->GetCommandRing()->TakePendingTRBs()) {
+    if (cmd.completer.has_value()) {
+      cmd.completer->complete_ok(&success_event);
+    }
+  }
+  SeedInputContextSentinel(xhci, addressed_state);
+
+  const uint8_t unaddressed_slot = AllocateSlot();
+  xhci->SetDeviceInformation(unaddressed_slot, 2, std::nullopt);
+  fbl::RefPtr<DeviceState> unaddressed_state =
+      xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(unaddressed_slot));
+  ASSERT_TRUE(unaddressed_state);
+  uint64_t* dcbaa = GetDcbaa();
+  ASSERT_NE(dcbaa, nullptr);
+
+  std::atomic<uint32_t> cmd_count{0};
+  auto clear_listener = InstallCommandDoorbellAutoCompleter(cmd_count);
+
+  // Fail AllocateContext() and CreatePaged() to verify halted/stopping and
+  // disconnecting rejection returns ZX_ERR_IO_NOT_PRESENT before allocations.
+  xhci->GetCommandRing()->SetFailAllocateContextForTesting(true);
+  auto restore_alloc =
+      fit::defer([xhci] { xhci->GetCommandRing()->SetFailAllocateContextForTesting(false); });
+  ScopedFailingBufferFactory failing_factory(xhci, /*fail_on_paged_call=*/1);
+
+  {
+    SCOPED_TRACE("stopping (!running_)");
+    cmd_count.store(0, std::memory_order_release);
+    failing_factory->SetFailOnPagedCall(1);
+    xhci->SetRunningForTesting(false);
+    auto restore_running = fit::defer([xhci] { xhci->SetRunningForTesting(true); });
+    AssertRejectedCommandsPreserveState(xhci, dcbaa, slot, addressed_state, unaddressed_slot, 2,
+                                        unaddressed_state, ZX_ERR_IO_NOT_PRESENT, cmd_count);
+    EXPECT_EQ(failing_factory->paged_calls(), 0u);
+  }
+
+  // Hold HCHalted == 0 across the !USBCMD.ENABLE check so TearDown() still sees
+  // HCHalted == 1 once halt_ctrl goes out of scope.
+  auto halt_ctrl = InstallHaltStatusControl();
+  {
+    SCOPED_TRACE("halted/stopping (running_ && !USBCMD.ENABLE && !HCHalted)");
+    cmd_count.store(0, std::memory_order_release);
+    failing_factory->SetFailOnPagedCall(1);
+    const uint8_t cap_length = xhci->CapLength();
+    driver_test().RunInEnvironmentTypeContext([cap_length](XhciTestEnvironment& env) {
+      fdf::MmioBuffer mmio = env.fake_device().mmio();
+      USBCMD::Get(cap_length).ReadFrom(&mmio).set_ENABLE(0).WriteTo(&mmio);
+    });
+    auto restore_enable = fit::defer([this, cap_length] {
+      driver_test().RunInEnvironmentTypeContext([cap_length](XhciTestEnvironment& env) {
+        fdf::MmioBuffer mmio = env.fake_device().mmio();
+        USBCMD::Get(cap_length).ReadFrom(&mmio).set_ENABLE(1).WriteTo(&mmio);
+      });
+    });
+    ASSERT_TRUE(xhci->Running());
+    ASSERT_FALSE(xhci->IsControllerHalted());
+    ASSERT_TRUE(xhci->IsHaltedOrStopping());
+    AssertRejectedCommandsPreserveState(xhci, dcbaa, slot, addressed_state, unaddressed_slot, 2,
+                                        unaddressed_state, ZX_ERR_IO_NOT_PRESENT, cmd_count);
+    EXPECT_EQ(failing_factory->paged_calls(), 0u);
+  }
+
+  {
+    fbl::AutoLock _(&unaddressed_state->transaction_lock());
+    unaddressed_state->Disconnect();
+  }
+  cmd_count.store(0, std::memory_order_release);
+  failing_factory->SetFailOnPagedCall(1);
+  EXPECT_STATUS(xhci->RunSynchronously(
+                    0, xhci->AddressDeviceCommand(unaddressed_slot, 2, std::nullopt, false)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(failing_factory->paged_calls(), 0u);
+  EXPECT_TRUE(xhci->GetCommandRing()->TakePendingTRBs().is_empty());
+  AssertUnaddressedSlotUnchanged(xhci, dcbaa, unaddressed_slot, 2, unaddressed_state);
+}
+
+TEST_F(XhciMmioHarness, CommandAllocationAndBufferFailureRollBackCleanly) {
+  UsbXhci* xhci = driver_test().driver();
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_FULL);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  const uint8_t slot = UsbXhci::DeviceIdToSlotId(static_cast<uint8_t>(dev.device_id));
+  fbl::RefPtr<DeviceState> addressed_state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(addressed_state);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  for (auto& cmd : xhci->GetCommandRing()->TakePendingTRBs()) {
+    if (cmd.completer.has_value()) {
+      cmd.completer->complete_ok(&success_event);
+    }
+  }
+  SeedInputContextSentinel(xhci, addressed_state);
+
+  const uint8_t unaddressed_slot = AllocateSlot();
+  xhci->SetDeviceInformation(unaddressed_slot, 2, std::nullopt);
+  fbl::RefPtr<DeviceState> unaddressed_state =
+      xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(unaddressed_slot));
+  ASSERT_TRUE(unaddressed_state);
+  uint64_t* dcbaa = GetDcbaa();
+  ASSERT_NE(dcbaa, nullptr);
+
+  std::atomic<uint32_t> cmd_count{0};
+  auto clear_listener = InstallCommandDoorbellAutoCompleter(cmd_count);
+  ScopedFailingBufferFactory failing_factory(xhci, /*fail_on_paged_call=*/0);
+
+  {
+    SCOPED_TRACE("AllocateContext OOM");
+    cmd_count.store(0, std::memory_order_release);
+    xhci->GetCommandRing()->SetFailAllocateContextForTesting(true);
+    auto restore_alloc =
+        fit::defer([xhci] { xhci->GetCommandRing()->SetFailAllocateContextForTesting(false); });
+    // Exercises SubmitCommand()'s null trb_context guard via
+    // EnableSlotCommand().
+    EXPECT_STATUS(xhci->RunSynchronously(0, xhci->EnableSlotCommand()), ZX_ERR_NO_MEMORY);
+    AssertRejectedCommandsPreserveState(xhci, dcbaa, slot, addressed_state, unaddressed_slot, 2,
+                                        unaddressed_state, ZX_ERR_NO_MEMORY, cmd_count);
+    // Verify AllocateContext() fails before InitializeSlotBuffer() or
+    // InitializeOutputContextBuffer().
+    EXPECT_EQ(failing_factory->paged_calls(), 0u);
+  }
+
+  for (const size_t fail_call : {size_t{1}, size_t{2}}) {
+    SCOPED_TRACE(fail_call == 1 ? "InitializeSlotBuffer OOM"
+                                : "InitializeOutputContextBuffer OOM after tr_.Init() unwinds tr_");
+    cmd_count.store(0, std::memory_order_release);
+    failing_factory->SetFailOnPagedCall(fail_call);
+    EXPECT_STATUS(xhci->RunSynchronously(
+                      0, xhci->AddressDeviceCommand(unaddressed_slot, 2, std::nullopt, false)),
+                  ZX_ERR_NO_MEMORY);
+    EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
+    EXPECT_TRUE(xhci->GetCommandRing()->TakePendingTRBs().is_empty());
+    AssertUnaddressedSlotUnchanged(xhci, dcbaa, unaddressed_slot, 2, unaddressed_state);
+  }
+
+  // Restoring allocation succeeds because deinit_tr tore down tr_ on error.
+  failing_factory->SetFailOnPagedCall(0);
+  ASSERT_OK(xhci->RunSynchronously(
+      0, xhci->AddressDeviceCommand(unaddressed_slot, 2, std::nullopt, false)));
+  AssertRootSlotAddressed(xhci, dcbaa, unaddressed_slot, 2, unaddressed_state, cmd_count);
+}
+
+TEST_F(XhciMultiInterrupterMmioHarness,
+       AddressDeviceCommandDefersInterrupterTargetAndSetsHubTarget) {
+  UsbXhci* xhci = driver_test().driver();
+  ASSERT_EQ(xhci->irq_count(), 2u);
+
+  FakeUsbDevice hub = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> hub_state = xhci->GetDeviceState(hub.device_id);
+  ASSERT_TRUE(hub_state);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  for (auto& cmd : xhci->GetCommandRing()->TakePendingTRBs()) {
+    if (cmd.completer.has_value()) {
+      cmd.completer->complete_ok(&success_event);
+    }
+  }
+
+  const uint8_t child_slot = AllocateSlot();
+  HubInfo hub_info;
+  hub_info.hub_state = hub_state;
+  hub_info.speed = USB_SPEED_HIGH;
+  hub_info.hub_speed = USB_SPEED_HIGH;
+  hub_info.route_string = 0x1;
+  hub_info.rh_port = 1;
+  xhci->SetDeviceInformation(child_slot, 1, hub_info);
+  fbl::RefPtr<DeviceState> child_state =
+      xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(child_slot));
+  ASSERT_TRUE(child_state);
+  uint64_t* dcbaa = GetDcbaa();
+  ASSERT_NE(dcbaa, nullptr);
+
+  std::optional<fdf::MmioBuffer> mmio;
+  driver_test().RunInEnvironmentTypeContext(
+      [&mmio](XhciTestEnvironment& env) { mmio.emplace(env.fake_device().mmio()); });
+  auto reset_child = fit::defer([&child_state] { child_state->ResetHci(); });
+
+  std::atomic<uint32_t> cmd_count{0};
+  auto clear_listener = InstallCommandDoorbellAutoCompleter(cmd_count);
+
+  ScopedFailingBufferFactory failing_factory(xhci, /*fail_on_paged_call=*/2);
+
+  constexpr uint16_t kInterrupterTarget = 1;
+  {
+    SCOPED_TRACE("InitializeOutputContextBuffer OOM");
+    EXPECT_STATUS(
+        xhci->RunSynchronously(0, child_state->AddressDeviceCommand(
+                                      xhci, child_slot, 1, hub_info, dcbaa, kInterrupterTarget,
+                                      xhci->GetCommandRing(), &mmio.value(), /*bsr=*/false)),
+        ZX_ERR_NO_MEMORY);
+    EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(dcbaa[child_slot], 0u);
+    {
+      fbl::AutoLock _(&child_state->transaction_lock());
+      EXPECT_EQ(child_state->GetInterrupterTarget(), 0u);
+      EXPECT_FALSE(child_state->GetEndpoint().transfer_ring().active());
+      EXPECT_EQ(child_state->GetInputContext(), nullptr);
+      EXPECT_EQ(child_state->GetDeviceContext(), nullptr);
+    }
+    {
+      fbl::AutoLock _(&xhci->port_state_mutex());
+      EXPECT_EQ(xhci->GetPortState(1).slot_id, hub_state->GetSlot());
+    }
+  }
+
+  failing_factory->SetFailOnPagedCall(0);
+  {
+    SCOPED_TRACE("TrySubmitCommand AddTRB failure keeps interrupter_target_ deferred");
+    auto clear_add_trb_failure = fit::defer([] {
+      g_fail_add_trb_ring.store(nullptr, std::memory_order_release);
+      g_fail_add_trb_status.store(ZX_ERR_NO_MEMORY, std::memory_order_release);
+    });
+    g_fail_add_trb_status.store(ZX_ERR_NO_MEMORY, std::memory_order_release);
+    g_fail_add_trb_ring.store(xhci->GetCommandRing(), std::memory_order_release);
+    EXPECT_STATUS(
+        xhci->RunSynchronously(0, child_state->AddressDeviceCommand(
+                                      xhci, child_slot, 1, hub_info, dcbaa, kInterrupterTarget,
+                                      xhci->GetCommandRing(), &mmio.value(), /*bsr=*/false)),
+        ZX_ERR_NO_MEMORY);
+    EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(dcbaa[child_slot], 0u);
+    {
+      fbl::AutoLock _(&child_state->transaction_lock());
+      EXPECT_EQ(child_state->GetInterrupterTarget(), 0u);
+      EXPECT_FALSE(child_state->GetEndpoint().transfer_ring().active());
+      EXPECT_EQ(child_state->GetInputContext(), nullptr);
+      EXPECT_EQ(child_state->GetDeviceContext(), nullptr);
+    }
+    {
+      fbl::AutoLock _(&xhci->port_state_mutex());
+      EXPECT_EQ(xhci->GetPortState(1).slot_id, hub_state->GetSlot());
+    }
+  }
+
+  cmd_count.store(0, std::memory_order_release);
+  ASSERT_OK(xhci->RunSynchronously(
+      0, child_state->AddressDeviceCommand(xhci, child_slot, 1, hub_info, dcbaa, kInterrupterTarget,
+                                           xhci->GetCommandRing(), &mmio.value(), /*bsr=*/false)));
+  EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 1u);
+  EXPECT_NE(dcbaa[child_slot], 0u);
+  {
+    fbl::AutoLock _(&child_state->transaction_lock());
+    EXPECT_EQ(child_state->GetInterrupterTarget(), kInterrupterTarget);
+    EXPECT_TRUE(child_state->GetEndpoint().transfer_ring().active());
+    ASSERT_NE(child_state->GetInputContext(), nullptr);
+    const SlotContext slot_ctx =
+        ReadSlotContext(*child_state->GetInputContext(), xhci->slot_size_bytes());
+    EXPECT_EQ(slot_ctx.INTERRUPTER_TARGET(), kInterrupterTarget);
+  }
+  {
+    fbl::AutoLock _(&xhci->port_state_mutex());
+    EXPECT_EQ(xhci->GetPortState(1).slot_id, hub_state->GetSlot());
+  }
+}
+
+TEST_F(XhciMmioHarness, DeviceStateAddressDeviceRollsBackOnHaltBeforeSubmitCommand) {
+  UsbXhci* xhci = driver_test().driver();
+  const uint8_t unaddressed_slot = AllocateSlot();
+  xhci->SetDeviceInformation(unaddressed_slot, 2, std::nullopt);
+  fbl::RefPtr<DeviceState> unaddressed_state =
+      xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(unaddressed_slot));
+  ASSERT_TRUE(unaddressed_state);
+  uint64_t* dcbaa = GetDcbaa();
+  ASSERT_NE(dcbaa, nullptr);
+
+  std::optional<fdf::MmioBuffer> mmio;
+  driver_test().RunInEnvironmentTypeContext(
+      [&mmio](XhciTestEnvironment& env) { mmio.emplace(env.fake_device().mmio()); });
+  const uint8_t cap_length = xhci->CapLength();
+  auto restore_controller = fit::defer([&mmio, cap_length] {
+    USBCMD::Get(cap_length).ReadFrom(&mmio.value()).set_ENABLE(1).WriteTo(&mmio.value());
+  });
+
+  std::atomic<uint32_t> cmd_count{0};
+  auto clear_listener = InstallCommandDoorbellAutoCompleter(cmd_count);
+  ScopedFailingBufferFactory failing_factory(xhci);
+  // Flip USBCMD.ENABLE=0 (HCHalted=1) right after
+  // InitializeOutputContextBuffer() writes dcbaa[slot], so TrySubmitCommand()
+  // sees IsHaltedOrStopping() after AddressDeviceCommand()'s entry guard.
+  failing_factory->SetOnPagedCall(/*call_index=*/2, [&mmio, cap_length] {
+    USBCMD::Get(cap_length).ReadFrom(&mmio.value()).set_ENABLE(0).WriteTo(&mmio.value());
+  });
+
+  EXPECT_STATUS(xhci->RunSynchronously(
+                    0, xhci->AddressDeviceCommand(unaddressed_slot, 2, std::nullopt, false)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(failing_factory->paged_calls(), 2u);
+  EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(xhci->GetCommandRing()->TakePendingTRBs().is_empty());
+  AssertUnaddressedSlotUnchanged(xhci, dcbaa, unaddressed_slot, 2, unaddressed_state);
+
+  // Re-enable controller and verify retry succeeds cleanly after rollback.
+  USBCMD::Get(cap_length).ReadFrom(&mmio.value()).set_ENABLE(1).WriteTo(&mmio.value());
+  ASSERT_FALSE(xhci->IsHaltedOrStopping());
+  ASSERT_OK(xhci->RunSynchronously(
+      0, xhci->AddressDeviceCommand(unaddressed_slot, 2, std::nullopt, false)));
+  AssertRootSlotAddressed(xhci, dcbaa, unaddressed_slot, 2, unaddressed_state, cmd_count);
+}
+
+TEST_F(XhciMmioHarness, DeviceStateHubChildRollsBackTtInfoOnHaltBeforeSubmitCommand) {
+  UsbXhci* xhci = driver_test().driver();
+  std::atomic<uint32_t> cmd_count{0};
+  auto clear_listener = InstallCommandDoorbellAutoCompleter(cmd_count);
+
+  FakeUsbDevice hub = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> hub_state = xhci->GetDeviceState(hub.device_id);
+  ASSERT_TRUE(hub_state);
+  const uint8_t child_slot = AllocateSlot();
+  HubInfo hub_info(hub_state, /*hub_depth=*/1, USB_SPEED_HIGH, false);
+  hub_info.speed = USB_SPEED_FULL;
+  hub_info.rh_port = 1;
+  hub_info.parent_port_number = 1;
+  xhci->SetDeviceInformation(child_slot, 1, hub_info);
+  fbl::RefPtr<DeviceState> child_state =
+      xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(child_slot));
+  ASSERT_TRUE(child_state);
+  uint64_t* dcbaa = GetDcbaa();
+  ASSERT_NE(dcbaa, nullptr);
+
+  std::optional<fdf::MmioBuffer> mmio;
+  driver_test().RunInEnvironmentTypeContext(
+      [&mmio](XhciTestEnvironment& env) { mmio.emplace(env.fake_device().mmio()); });
+  const uint8_t cap_length = xhci->CapLength();
+  auto restore_controller = fit::defer([&mmio, cap_length] {
+    USBCMD::Get(cap_length).ReadFrom(&mmio.value()).set_ENABLE(1).WriteTo(&mmio.value());
+  });
+  auto reset_child = fit::defer([&child_state] { child_state->ResetHci(); });
+
+  cmd_count.store(0, std::memory_order_release);
+  ScopedFailingBufferFactory failing_factory(xhci);
+  failing_factory->SetOnPagedCall(/*call_index=*/2, [&mmio, cap_length] {
+    USBCMD::Get(cap_length).ReadFrom(&mmio.value()).set_ENABLE(0).WriteTo(&mmio.value());
+  });
+  EXPECT_STATUS(
+      xhci->RunSynchronously(0, child_state->AddressDeviceCommand(
+                                    xhci, child_slot, 1, hub_info, dcbaa, /*interrupter_target=*/0,
+                                    xhci->GetCommandRing(), &mmio.value(), /*bsr=*/false)),
+      ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(dcbaa[child_slot], 0u);
+  {
+    fbl::AutoLock _(&child_state->transaction_lock());
+    EXPECT_FALSE(child_state->GetEndpoint().transfer_ring().active());
+    EXPECT_EQ(child_state->GetInputContext(), nullptr);
+    EXPECT_EQ(child_state->GetDeviceContext(), nullptr);
+    ASSERT_TRUE(child_state->GetHubLocked().has_value());
+    EXPECT_FALSE(child_state->GetHubLocked()->tt_info.has_value());
+  }
+  {
+    fbl::AutoLock _(&xhci->port_state_mutex());
+    EXPECT_EQ(xhci->GetPortState(1).slot_id, hub_state->GetSlot());
+  }
+
+  USBCMD::Get(cap_length).ReadFrom(&mmio.value()).set_ENABLE(1).WriteTo(&mmio.value());
+  ASSERT_OK(xhci->RunSynchronously(
+      0, child_state->AddressDeviceCommand(xhci, child_slot, 1, hub_info, dcbaa,
+                                           /*interrupter_target=*/0, xhci->GetCommandRing(),
+                                           &mmio.value(), /*bsr=*/false)));
+  EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 1u);
+  {
+    fbl::AutoLock _(&child_state->transaction_lock());
+    ASSERT_TRUE(child_state->GetHubLocked().has_value());
+    EXPECT_TRUE(child_state->GetHubLocked()->tt_info.has_value());
+  }
+  {
+    fbl::AutoLock _(&xhci->port_state_mutex());
+    EXPECT_EQ(xhci->GetPortState(1).slot_id, hub_state->GetSlot());
+  }
+}
+
+TEST_F(XhciMmioHarness, DeviceStateAddressDeviceRollsBackOnCommandRingAddTrbFailureAndRetries) {
+  UsbXhci* xhci = driver_test().driver();
+  std::atomic<uint32_t> cmd_count{0};
+  auto clear_listener = InstallCommandDoorbellAutoCompleter(cmd_count);
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_FULL);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  const uint8_t slot = UsbXhci::DeviceIdToSlotId(static_cast<uint8_t>(dev.device_id));
+  fbl::RefPtr<DeviceState> addressed_state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(addressed_state);
+  SeedInputContextSentinel(xhci, addressed_state);
+
+  const uint8_t unaddressed_slot = AllocateSlot();
+  xhci->SetDeviceInformation(unaddressed_slot, 2, std::nullopt);
+  fbl::RefPtr<DeviceState> unaddressed_state =
+      xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(unaddressed_slot));
+  ASSERT_TRUE(unaddressed_state);
+  uint64_t* dcbaa = GetDcbaa();
+  ASSERT_NE(dcbaa, nullptr);
+
+  auto clear_add_trb_failure = fit::defer([] {
+    g_fail_add_trb_ring.store(nullptr, std::memory_order_release);
+    g_fail_add_trb_status.store(ZX_ERR_NO_MEMORY, std::memory_order_release);
+  });
+
+  for (const zx_status_t injected_error : {ZX_ERR_NO_MEMORY, ZX_ERR_BAD_STATE}) {
+    SCOPED_TRACE(zx_status_get_string(injected_error));
+    cmd_count.store(0, std::memory_order_release);
+    g_fail_add_trb_status.store(injected_error, std::memory_order_release);
+    g_fail_add_trb_ring.store(xhci->GetCommandRing(), std::memory_order_release);
+    AssertRejectedCommandsPreserveState(xhci, dcbaa, slot, addressed_state, unaddressed_slot, 2,
+                                        unaddressed_state, injected_error, cmd_count);
+  }
+
+  clear_add_trb_failure.call();
+  cmd_count.store(0, std::memory_order_release);
+  ASSERT_OK(xhci->RunSynchronously(
+      0, xhci->AddressDeviceCommand(unaddressed_slot, 2, std::nullopt, false)));
+  AssertRootSlotAddressed(xhci, dcbaa, unaddressed_slot, 2, unaddressed_state, cmd_count);
+
+  ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1)));
+  ASSERT_OK(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(slot, 64)));
+  EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 3u);
+  {
+    fbl::AutoLock _(&addressed_state->transaction_lock());
+    const EndpointContext ep0 =
+        ReadEndpointContext(*addressed_state->GetInputContext(), xhci->slot_size_bytes(), 0);
+    EXPECT_EQ(ep0.MAX_PACKET_SIZE(), 64u);
   }
 }
 
