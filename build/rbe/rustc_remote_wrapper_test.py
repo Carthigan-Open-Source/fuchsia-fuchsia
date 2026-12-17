@@ -193,6 +193,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         compiler_shlibs: Sequence[Path] | None = None,
         clang_rt_libdir: Path | None = None,
         libcxx_static: Path | None = None,
+        libcxx_isdir: bool = True,
         source_files_path_contents: Sequence[Path] | None = None,
         compilation_deps_path_contents: Sequence[Path] | None = None,
     ) -> Iterable[Any]:
@@ -223,6 +224,12 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
 
         yield mock.patch.object(
             rustc_remote_wrapper, "_libcxx_isfile", return_value=True
+        )
+        yield mock.patch.object(
+            rustc_remote_wrapper,
+            "_libcxx_isdir",
+            return_value=libcxx_isdir,
+            autospec=True,
         )
 
         if clang_rt_libdir:
@@ -899,6 +906,74 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
             ),
         )
         self.assertEqual(remote_output_files, {exe})
+
+    def test_prepare_needs_linker_with_cxx_stdlibdir(self) -> None:
+        exec_root = Path("/home/project")
+        working_dir = exec_root / "build-here"
+        compiler = Path("../tools/bin/rustc")
+        shlib = Path("tools/lib/librusteze.so")
+        shlib_abs = exec_root / shlib
+        shlib_rel = cl_utils.relpath(shlib_abs, start=working_dir)
+        linker = Path("../tools/bin/lld")
+        clang_rt_libdir = Path("../fake/lib/clang/x86_64-unknown-fuchsia")
+        cxx_libdir = Path("../fake/lib/x86_64-unknown-fuchsia/noexcept")
+        source = Path("../foo/src/lib.rs")
+        target = "x86_64-unknown-fuchsia"
+        exe = Path("obj/foo.exe")
+        sources = [source, Path("../foo/src/other.rs")]
+        command = _strs(
+            [
+                compiler,
+                source,
+                "-o",
+                exe,
+                "--crate-type",
+                "bin",
+                f"-Clinker={linker}",
+                f"--target={target}",
+            ]
+        )
+        for libcxx_isdir, extra_inputs in (
+            (True, (cxx_libdir,)),
+            (False, ()),
+        ):
+            with self.subTest(libcxx_isdir=libcxx_isdir):
+                r = rustc_remote_wrapper.RustRemoteAction(
+                    [f"--cxx-stdlibdir={cxx_libdir}", "--", *command],
+                    env={},
+                    exec_root=exec_root,
+                    working_dir=working_dir,
+                    auto_reproxy=False,
+                )
+                mocks = self.generate_prepare_mocks(
+                    source_files_path_contents=sources,
+                    compiler_shlibs=[shlib_rel],
+                    clang_rt_libdir=clang_rt_libdir,
+                    libcxx_isdir=libcxx_isdir,
+                )
+                with contextlib.ExitStack() as stack:
+                    for m in mocks:
+                        stack.enter_context(m)
+                    prepare_status = r.prepare()
+
+                self.assertEqual(prepare_status, 0)
+                a = r.remote_action
+                remote_inputs = set(a.inputs_relative_to_working_dir)
+                remote_output_files = set(
+                    a.output_files_relative_to_working_dir
+                )
+                self.assertEqual(
+                    remote_inputs,
+                    {
+                        compiler,
+                        shlib_rel,
+                        *sources,
+                        linker,
+                        clang_rt_libdir,
+                        *extra_inputs,
+                    },
+                )
+                self.assertEqual(remote_output_files, {exe})
 
     def test_prepare_remote_option_forwarding(self) -> None:
         exec_root = Path("/home/project")
