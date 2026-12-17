@@ -908,6 +908,20 @@ host_test_data_files(
 			wantGN: "",
 		},
 		{
+			name: "Ignored fidl_curry_library rule",
+			bazel: `load("//build/vx:fidl_curry_library.bzl", "fidl_curry_library")
+
+fidl_curry_library(
+	name = "fuchsia_example",
+	facets = ["types", "coding_table", "server"],
+	fidl_crate_name = "fidl_fuchsia_example",
+	fidl_json = ":fuchsia.example",
+	namespace = "FidlGen.Fuchsia.Example",
+	visibility = ["//sdk/vx:clients"],
+)`,
+			wantGN: "",
+		},
+		{
 			name: "Rust proto library",
 			bazel: `load("//tools/protobuf:rust_proto_library.bzl", "rust_proto_library")
 

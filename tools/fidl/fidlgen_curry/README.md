@@ -248,7 +248,7 @@ top of the VX runtime crates in `//sdk/vx/vx_fidl_wire/` and
 ### Bazel Integration (`fidl_curry_library.bzl`)
 
 Callers use three build-time macros from
-`//tools/fidl/fidlgen_curry:fidl_curry_library.bzl` (all rejecting
+`//build/vx:fidl_curry_library.bzl` (all rejecting
 `role = "trusted"`):
 
 * `fidl_curry_schema(name, fidl_json, namespace, ...)`: Placed in a `specs/`
@@ -258,14 +258,18 @@ Callers use three build-time macros from
 * `fidl_curry_spec_decoders(name, fidl_json, schema, namespace, ...)`:
   Standalone definitions-only typed protocol ADT & decoder target plus
   `:<name>_audit_test` (`lean_proof_test` running `lean_env_audit`).
-* `fidl_curry_library(name, fidl_json, namespace, schema, ...)`: Invokes
-  `fidlgen_curry --out-dir` once to produce the compiled `#![no_std]` Rust
-  library target (`:<name>_fidl_rs` via `//build/vx:vx_rust_library.bzl`), the
-  Lean coding-table proof target (`:<name>_coding_table`), its hygiene
+* `fidl_curry_library(name, fidl_json = None, namespace = "", schema = None, ...)`:
+  Invokes `fidlgen_curry --out-dir` once to produce the compiled `#![no_std]`
+  Rust library target (`:<name>_fidl_rs` via `//build/vx:vx_rust_library.bzl`),
+  the Lean coding-table proof target (`:<name>_coding_table`), its hygiene
   environment audit (`:<name>_coding_table_audit_test`), the Rust-vs-Lean
   `.rodata` word-stream parity check (`:<name>_coding_table_blob_verify_test`),
   and (when `schema` is omitted and generated inline)
-  `:<name>_ir_conformance_test` + `:<name>_ir_json_verify_test`.
+  `:<name>_ir_conformance_test` + `:<name>_ir_json_verify_test`. When omitted,
+  `fidl_json` defaults to `:<package_basename>`, `namespace` defaults to
+  `FidlGen.<PascalCase>`, transitive `dep_irs` are inferred from
+  `FidlLibraryInfo` when `fidl_json` is a `fidl_library()` target, and
+  `visibility` defaults to `["//sdk/vx:clients"]` on non-`testonly` targets.
 
 ## How Outputs Are Used Elsewhere in VX
 
@@ -379,4 +383,3 @@ library `specs/` packages have `role = "spec"`.
 | `verify/` | `proof` | Self-verification checkers and soundness proofs for `fidlgen_curry` (FIPS 180-4 SHA-256 RFC-0029 ordinals, first-principles FIDL v2 layout recomputation, `LowerSoundness`). |
 | `tests/` | `test` | Architecture smoke tests, CLI & macro integration tests, and the 29-file in-tree GIDL conformance suite (`tests/gidl_upstream/`). |
 | `Main.lean` | `proof` | Host CLI entry point (`--ir`, `--dep-ir`, `--out-dir`, `--emit`, `--facets`, `--arch`). |
-| `fidl_curry_library.bzl` | -- | Bazel macros (`fidl_curry_schema`, `fidl_curry_spec_decoders`, `fidl_curry_library`) wiring build-time codegen and hygiene audits into Rust and Lean targets. |

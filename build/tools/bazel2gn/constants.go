@@ -268,6 +268,9 @@ var bazelRuleToGNTemplate = map[string]string{
 	// translates to a GN `rustc_test()` that already runs as a host test.
 	"wrap_host_rust_test": noGNEquivalent,
 
+	// `fidl_curry_library()` is a Bazel-only VX FIDL codegen and Lean proof macro.
+	"fidl_curry_library": noGNEquivalent,
+
 	// TODO(https://fxbug.dev/574121341): Translate these host test rules too.
 	// Until then, keep hand-written GN copies of these tests above the
 	// sentinel.

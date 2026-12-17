@@ -15,6 +15,7 @@ lean_library(
     role = "trusted",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//build/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
@@ -30,6 +31,7 @@ lean_library(
     role = "trusted",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//build/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
@@ -45,6 +47,7 @@ lean_library(
     role = "trusted",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//build/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
@@ -60,6 +63,7 @@ lean_library(
     role = "trusted",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//build/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],

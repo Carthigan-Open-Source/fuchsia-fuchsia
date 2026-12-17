@@ -29,9 +29,8 @@ lean_library(
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
-        "//examples:__subpackages__",
-        "//sdk:__subpackages__",
-        "//src:__subpackages__",
+        "//build/vx:__subpackages__",
+        "//sdk/vx:clients",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
     deps = [
@@ -122,9 +121,8 @@ py_binary(
     main = "verify_coding_table_blob.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
-        "//examples:__subpackages__",
-        "//sdk:__subpackages__",
-        "//src:__subpackages__",
+        "//build/vx:__subpackages__",
+        "//sdk/vx:clients",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
 )

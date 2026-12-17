@@ -16,14 +16,9 @@ vx_rust_library(
     ],
     crate_name = "vx_syslog_encoding",
     proc_macro_deps = ["//sdk/vx/curry"],
-    visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/developer/build_info/vx:__subpackages__",
-        "//src/vx:__subpackages__",
-    ],
+    visibility = ["//sdk/vx:clients"],
     deps = [
-        "//sdk/vx/fidl:fuchsia_logger_fidl_rs",
+        "//sdk/fidl/fuchsia.logger:fuchsia_logger_fidl_rs",
         "//sdk/vx/vx_core",
         "//sdk/vx/vx_zx",
     ],

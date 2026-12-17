@@ -64,6 +64,47 @@ LEAN_ENV_AUDIT_DRIVER_ATTR = attr.label(
     doc = "Standalone `lean --run` driver auditing compiled `.olean` environments.",
 )
 
+# Lean 4 binds each top-level module prefix (e.g. `sdk`) to the first `LEAN_PATH`
+# entry containing `<prefix>/` instead of merging directories across entries.
+# When a compilation or audit mixes multiple roots (e.g. `bazel-out/.../bin` and
+# a dotted package's `*_olean_root`), symlink the explicit artifacts into one
+# temporary root so siblings like `sdk.vx.*` and `sdk.fidl.fuchsia.*` coexist.
+_STAGE_LEAN_PATH_SH = """
+_stage_lean_file() {
+  local dst_root="$1"
+  local file="$2"
+  shift 2
+  local best=""
+  local r
+  for r in "$@"; do
+    case "$file" in
+      "$r"/*)
+        if [ "${#r}" -gt "${#best}" ]; then
+          best="$r"
+        fi
+        ;;
+    esac
+  done
+  if [ -z "$best" ]; then
+    echo "error: Lean artifact '$file' is not under any LEAN_PATH root." >&2
+    exit 1
+  fi
+  local rel="${file#"$best"/}"
+  local target="$dst_root/$rel"
+  local src_real
+  src_real="$(realpath "$file")"
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    if [ "$(realpath "$target")" != "$src_real" ]; then
+      echo "error: conflicting Lean artifact '$rel' in merged LEAN_PATH." >&2
+      exit 1
+    fi
+    return
+  fi
+  mkdir -p "$(dirname "$target")"
+  ln -s "$src_real" "$target"
+}
+"""
+
 # Shared shell driver executing:
 #   1. `lean --deps` strict direct-import verification against `direct_oleans`
 #      (and blocking `Lean`/`Lake` metaprogramming imports in `trusted`/`spec`).
@@ -84,20 +125,55 @@ dep_lean_path="$9"
 direct_oleans_colon="${10}"
 shift 10
 
+dep_oleans=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --vx-dep-olean)
+      dep_oleans+=("$2")
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+""" + _STAGE_LEAN_PATH_SH + """
 lean_bin_dir="$(cd "$lean_dir/bin" && pwd)"
 lean_raw_libdir="$("$lean_bin_dir/lean" --print-libdir)"
 lean_real_libdir="$(dirname "$(realpath "$lean_raw_libdir/Init.olean")")"
 export PATH="$lean_bin_dir:$PATH"
-if [ -n "$dep_lean_path" ]; then
-  export LEAN_PATH="$dep_lean_path"
-else
-  unset LEAN_PATH || true
-fi
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$(dirname "$rel")"
 cp "$src" "$stage/$rel"
+
+dep_roots=()
+if [ -n "$dep_lean_path" ]; then
+  IFS=':' read -r -a dep_roots <<< "$dep_lean_path"
+fi
+
+merged_lean_path=""
+_ensure_merged_deps() {
+  if [ -n "$merged_lean_path" ]; then
+    return
+  fi
+  merged_lean_path="$stage/.lean_path"
+  mkdir -p "$merged_lean_path"
+  local f
+  for f in "${dep_oleans[@]}"; do
+    _stage_lean_file "$merged_lean_path" "$f" "${dep_roots[@]}"
+  done
+}
+
+if [ "${#dep_roots[@]}" -gt 1 ] && [ "${#dep_oleans[@]}" -gt 0 ]; then
+  _ensure_merged_deps
+  export LEAN_PATH="$merged_lean_path"
+elif [ -n "$dep_lean_path" ]; then
+  export LEAN_PATH="$dep_lean_path"
+else
+  unset LEAN_PATH || true
+fi
 
 allowed_realpaths=":"
 if [ -n "$direct_oleans_colon" ]; then
@@ -159,30 +235,39 @@ else
   fi
 fi
 
-if [ -n "$dep_lean_path" ]; then
-  checker_lean_path="$out_olean_root:$dep_lean_path"
-else
+if [ -z "$dep_lean_path" ] || [ "$dep_lean_path" = "$out_olean_root" ]; then
   checker_lean_path="$out_olean_root"
+elif [ "${#dep_oleans[@]}" -gt 0 ]; then
+  _ensure_merged_deps
+  _copy_staged_lean_file() {
+    local dst_root="$1"
+    local file="$2"
+    local root="$3"
+    _stage_lean_file "$dst_root" "$file" "$root"
+    local target="$dst_root/${file#"$root"/}"
+    rm -f "$target"
+    cp -L "$file" "$target"
+  }
+  # `leanchecker` resolves the target module's `.olean` to its realpath and
+  # rejects symlinks pointing outside `LEAN_PATH`, while loading imported
+  # dependencies through symlinks. Copy only the target module's outputs and
+  # leave dependency symlinks intact.
+  _copy_staged_lean_file "$merged_lean_path" "$out_olean" "$out_olean_root"
+  if [ "$is_module" = "1" ]; then
+    for extra in "${out_olean}.private" "${out_olean}.server" "${out_olean%.olean}.ir" "${out_olean%.olean}.ir.sig"; do
+      if [ -e "$extra" ]; then
+        _copy_staged_lean_file "$merged_lean_path" "$extra" "$out_olean_root"
+      fi
+    done
+  fi
+  checker_lean_path="$merged_lean_path"
+else
+  checker_lean_path="$out_olean_root:$dep_lean_path"
 fi
 LEAN_PATH="$checker_lean_path" "$lean_bin_dir/leanchecker" "$module_name"
 """
 
-def lean_module_name(src):
-    """Derives the repo-root-qualified Lean module name from a `.lean` File.
-
-    Args:
-      src: Input `.lean` `File` in the main repository.
-
-    Returns:
-      The dotted Lean module name corresponding to `src.short_path`.
-    """
-    if not src.short_path.endswith(".lean"):
-        fail("Expected a .lean source file, got: " + src.short_path)
-    if src.short_path.startswith("../"):
-        fail("Expected a main-repository .lean source file, got: " + src.short_path)
-    return src.short_path.removesuffix(".lean").replace("/", ".")
-
-def resolve_lean_module_paths(label_str, pkg, stem, strip_import_prefix):
+def resolve_lean_module_paths(label_str, pkg, stem, strip_import_prefix, *, target_name = ""):
     """Computes module identity, staged source path, and root subpath for `stem`.
 
     Args:
@@ -193,18 +278,37 @@ def resolve_lean_module_paths(label_str, pkg, stem, strip_import_prefix):
         leading/trailing `/` or `..`) to strip from the module root. Permitted
         only in `//third_party/` packages and blocked from emitting reserved
         stdlib or first-party module roots.
+      target_name: Bazel target name within `pkg`, used to allocate a
+        package-local `.olean` root when `pkg` or `stem` contains `.` (e.g.
+        `sdk/fidl/fuchsia.buildinfo`), since Lean 4 maps `.` to `/` under
+        `LEAN_PATH`.
 
     Returns:
       A `(result, err)` pair where `err` is `None` on success and `result` is a
-      `struct(module_name, stage_rel, olean_root_rel)` describing the dotted
-      module name, path relative to `lean -R`, and root directory relative to
-      `ctx.bin_dir.path` (`""` for `ctx.bin_dir.path` itself).
+      `struct(module_name, stage_rel, olean_rel, olean_root_rel)` describing the
+      dotted module name, path relative to `lean -R`, package-relative `.olean`
+      stem (without `.olean`), and root directory relative to `ctx.bin_dir.path`
+      (`""` for `ctx.bin_dir.path` itself).
     """
     if not strip_import_prefix:
-        mod_rel = (pkg + "/" + stem) if pkg else stem
+        raw_rel = (pkg + "/" + stem) if pkg else stem
+        if "." in raw_rel:
+            if not target_name:
+                return None, (
+                    "{}: `target_name` is required for dotted Lean module path '{}'."
+                ).format(label_str, raw_rel)
+            mod_rel = raw_rel.replace(".", "/")
+            root_dir = target_name + "_olean_root"
+            return struct(
+                module_name = mod_rel.replace("/", "."),
+                stage_rel = mod_rel + ".lean",
+                olean_rel = root_dir + "/" + mod_rel,
+                olean_root_rel = (pkg + "/" + root_dir) if pkg else root_dir,
+            ), None
         return struct(
-            module_name = mod_rel.replace("/", "."),
-            stage_rel = mod_rel + ".lean",
+            module_name = raw_rel.replace("/", "."),
+            stage_rel = raw_rel + ".lean",
+            olean_rel = stem,
             olean_root_rel = "",
         ), None
 
@@ -242,14 +346,44 @@ def resolve_lean_module_paths(label_str, pkg, stem, strip_import_prefix):
     return struct(
         module_name = mod_rel.replace("/", "."),
         stage_rel = mod_rel + ".lean",
+        olean_rel = stem,
         olean_root_rel = olean_root_rel,
     ), None
+
+def declare_lean_module_outputs(ctx, stem, *, strip_import_prefix = ""):
+    """Resolves Lean module paths and declares the primary `.olean` output.
+
+    Args:
+      ctx: Bazel rule context.
+      stem: Package-relative path of the `.lean` file stripped of `.lean`.
+      strip_import_prefix: Optional normalized prefix stripped in
+        `//third_party/` packages.
+
+    Returns:
+      A `(mod_paths, out_olean, out_olean_root)` tuple where `mod_paths` is the
+      struct from `resolve_lean_module_paths`, `out_olean` is the declared
+      `.olean` `File`, and `out_olean_root` is the root path for `LEAN_PATH`.
+    """
+    mod_paths, err = resolve_lean_module_paths(
+        str(ctx.label),
+        ctx.label.package,
+        stem,
+        strip_import_prefix,
+        target_name = ctx.label.name,
+    )
+    if err != None:
+        fail(err)
+    out_olean = ctx.actions.declare_file(mod_paths.olean_rel + ".olean")
+    out_olean_root = (
+        ctx.bin_dir.path + "/" + mod_paths.olean_root_rel if mod_paths.olean_root_rel else ctx.bin_dir.path
+    )
+    return mod_paths, out_olean, out_olean_root
 
 def package_relative_stem(label, src):
     """Returns the package-relative path stem of `src` without `.lean`.
 
     Rejects `.lean` files owned by another package or external repository so
-    output `.olean` paths always match `lean_module_name(src)` and trust-role
+    output `.olean` paths always match the resolved Lean module name and trust-role
     checks on `label.package` cannot be bypassed via `exports_files()`.
 
     Args:
@@ -422,6 +556,7 @@ def run_lean_compile(
     args.add(out_olean_root)
     args.add_joined(dep_olean_roots, join_with = ":", omit_if_empty = False)
     args.add_joined(direct_dep_oleans, join_with = ":", omit_if_empty = False)
+    args.add_all(dep_oleans, before_each = "--vx-dep-olean")
     if warnings_as_errors:
         args.add("-DwarningAsError=true")
     if out_c != None:
@@ -476,6 +611,7 @@ def run_lean_env_audit(
     args.add(audit_driver)
     args.add(audit_stamp)
     args.add_joined(olean_roots, join_with = ":", omit_if_empty = False)
+    args.add_all(oleans, before_each = "--vx-olean")
     args.add_all(cli_flags)
 
     ctx.actions.run_shell(
@@ -488,9 +624,36 @@ audit_driver="$2"
 audit_stamp="$3"
 lean_path="$4"
 shift 4
+
+audit_oleans=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --vx-olean)
+      audit_oleans+=("$2")
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+""" + _STAGE_LEAN_PATH_SH + """
 lean_bin_dir="$(cd "$lean_dir/bin" && pwd)"
 export PATH="$lean_bin_dir:$PATH"
-export LEAN_PATH="$lean_path"
+audit_roots=()
+if [ -n "$lean_path" ]; then
+  IFS=':' read -r -a audit_roots <<< "$lean_path"
+fi
+if [ "${#audit_roots[@]}" -gt 1 ] && [ "${#audit_oleans[@]}" -gt 0 ]; then
+  audit_stage="$(mktemp -d)"
+  trap 'rm -rf "$audit_stage"' EXIT
+  for f in "${audit_oleans[@]}"; do
+    _stage_lean_file "$audit_stage" "$f" "${audit_roots[@]}"
+  done
+  export LEAN_PATH="$audit_stage"
+else
+  export LEAN_PATH="$lean_path"
+fi
 "$lean_bin_dir/lean" -DwarningAsError=true --run "$audit_driver" "$@"
 echo "ok" > "$audit_stamp"
 """,

@@ -9,11 +9,11 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load("//build/bazel/rules/rust:rustc_cdylib.bzl", "rustc_cdylib")
+load("//build/vx:fidl_curry_library.bzl", "fidl_curry_schema")
 load("//build/vx:lean_binary.bzl", "lean_binary")
 load("//build/vx:lean_library.bzl", "lean_library")
 load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
 load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
-load("//tools/fidl/fidlgen_curry:fidl_curry_library.bzl", "fidl_curry_schema")
 
 package(default_applicable_licenses = ["//:license"])
 

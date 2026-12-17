@@ -43,6 +43,10 @@ def _fidlc_impl(ctx):
         index_json_files.append(index_json_representation)
 
     dep_libraries = [dep[FidlLibraryInfo].libraries_file for dep in ctx.attr.deps]
+    dep_irs = depset(
+        direct = [dep[FidlLibraryInfo].ir for dep in ctx.attr.deps],
+        transitive = [dep[FidlLibraryInfo].dep_irs for dep in ctx.attr.deps],
+    )
     srcs_depset = depset(
         direct = ctx.files.srcs,
         transitive = [dep[FidlLibraryInfo].srcs_depset for dep in ctx.attr.deps],
@@ -93,6 +97,8 @@ def _fidlc_impl(ctx):
         DefaultInfo(files = depset([json_representation])),
         FidlLibraryInfo(
             name = library_name,
+            ir = json_representation,
+            dep_irs = dep_irs,
             srcs_depset = srcs_depset,
             libraries_file = libraries_file,
         ),
