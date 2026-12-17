@@ -12,7 +12,9 @@ use crate::error::Error;
 use crate::header::{
     ConnectionIdentifier, Header, HeaderIdentifier, HeaderSet, SingleResponseMode,
 };
-use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket, SetPathFlags};
+use crate::operation::{
+    MIN_MAX_PACKET_SIZE, OpCode, RequestPacket, ResponseCode, ResponsePacket, SetPathFlags,
+};
 pub use crate::transport::TransportType;
 use crate::transport::{ObexTransport, max_packet_size_from_transport};
 
@@ -102,17 +104,26 @@ impl ConnectionStatus {
 pub struct ObexClient {
     /// Whether the CONNECT operation has completed.
     connected: ConnectionStatus,
-    /// The maximum OBEX packet length for this OBEX session.
-    max_packet_size: u16,
+    /// Maximum inbound OBEX packet size in bytes advertised in CONNECT (OBEX v1.5 §3.4.1.4).
+    max_rx_packet_size: u16,
+    /// Maximum outbound OBEX packet size in bytes. Initialized from the transport and
+    /// negotiated with the peer during CONNECT.
+    max_tx_packet_size: u16,
     /// The underlying RFCOMM or L2CAP transport for this OBEX session.
     transport: ObexTransport,
 }
 
 impl ObexClient {
     pub fn new(channel: Channel, type_: TransportType) -> Self {
-        let max_packet_size = max_packet_size_from_transport(channel.max_tx_size());
+        let max_rx_packet_size = max_packet_size_from_transport(channel.max_tx_size());
+        let max_tx_packet_size = u16::try_from(channel.max_tx_size()).unwrap_or(u16::MAX);
         let transport = ObexTransport::new(channel, type_);
-        Self { connected: ConnectionStatus::default(), max_packet_size, transport }
+        Self {
+            connected: ConnectionStatus::default(),
+            max_rx_packet_size,
+            max_tx_packet_size,
+            transport,
+        }
     }
 
     pub fn is_transport_connected(&self) -> bool {
@@ -134,14 +145,15 @@ impl ObexClient {
         }
     }
 
-    fn set_max_packet_size(&mut self, peer_max_packet_size: u16) {
-        // We have no opinion on the preferred max packet size, so just use the peer's.
-        self.max_packet_size = peer_max_packet_size;
-        trace!("Max packet size set to {peer_max_packet_size}");
+    fn set_max_tx_packet_size(&mut self, peer_max_rx_packet_size: u16) {
+        self.max_tx_packet_size = std::cmp::min(self.max_tx_packet_size, peer_max_rx_packet_size);
+        trace!(peer_max_rx_packet_size; "Max TX packet size set to {}", self.max_tx_packet_size);
     }
 
-    fn max_packet_size(&self) -> u16 {
-        self.max_packet_size
+    /// Returns the max outbound OBEX packet size in bytes, bounded after CONNECT by both the
+    /// local transport TX cap and the peer's advertised RX limit (OBEX v1.5 Section 3.4.1.3).
+    pub fn max_tx_packet_size(&self) -> u16 {
+        self.max_tx_packet_size
     }
 
     fn handle_connect_response(
@@ -157,7 +169,10 @@ impl ObexClient {
         if response.data().len() != request.response_data_length() {
             return Err(Error::response(request, "Invalid CONNECT data"));
         }
-        let peer_max_packet_size = u16::from_be_bytes(response.data()[2..4].try_into().unwrap());
+        let peer_max_rx_packet_size = u16::from_be_bytes(response.data()[2..4].try_into().unwrap());
+        if usize::from(peer_max_rx_packet_size) < MIN_MAX_PACKET_SIZE {
+            return Err(Error::response(request, "peer max packet size below minimum"));
+        }
 
         // Check to see if the response headers contain a Connection Identifier. If so, this should
         // be included in all subsequent operations. Directed connections (those specifying a
@@ -177,7 +192,7 @@ impl ObexClient {
             }
             _ => None,
         };
-        self.set_max_packet_size(peer_max_packet_size);
+        self.set_max_tx_packet_size(peer_max_rx_packet_size);
         self.set_connection_status(ConnectionStatus::Connected { id });
         Ok(headers)
     }
@@ -191,7 +206,7 @@ impl ObexClient {
         }
 
         let is_directed = headers.contains_header(&HeaderIdentifier::Target);
-        let request = RequestPacket::new_connect(self.max_packet_size(), headers);
+        let request = RequestPacket::new_connect(self.max_rx_packet_size, headers);
         self.transport.send(request).await?;
         trace!("Successfully made CONNECT request");
         let response = self.transport.receive_response(OpCode::Connect).await?;
@@ -281,7 +296,9 @@ impl ObexClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bt_channel_test_support::{Transport, create_test_channels};
+    use bt_channel_test_support::{
+        Transport, create_test_channels, create_test_channels_with_max_tx,
+    };
     use test_case::test_case;
 
     use assert_matches::assert_matches;
@@ -324,7 +341,7 @@ mod tests {
         let (mut client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
 
         assert!(!client.is_connected());
-        assert_eq!(client.max_packet_size(), Channel::DEFAULT_MAX_TX as u16);
+        assert_eq!(client.max_tx_packet_size(), Channel::DEFAULT_MAX_TX as u16);
         assert_eq!(client.connection_id(), None);
 
         {
@@ -355,10 +372,126 @@ mod tests {
             assert_eq!(connect_result, response_headers);
         }
 
-        // Should be connected with the max packet size specified by the peer.
+        // Should be connected with the outbound max packet size capped by the local transport's
+        // TX SDU size when the peer advertises a larger limit (0xffff).
         assert!(client.is_connected());
-        assert_eq!(client.max_packet_size(), 0xffff);
+        assert_eq!(client.max_tx_packet_size(), Channel::DEFAULT_MAX_TX as u16);
         assert_eq!(client.connection_id(), Some(ConnectionIdentifier(1)));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn client_connect_small_transport_caps_tx_and_advertises_min_rx(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (local, mut remote) = create_test_channels_with_max_tx(transport, 127);
+        let mut client = ObexClient::new(local, TransportType::Rfcomm);
+
+        assert_eq!(client.max_tx_packet_size(), 127);
+
+        {
+            let connect_fut = client.connect(HeaderSet::new());
+            let mut connect_fut = pin!(connect_fut);
+            exec.run_until_stalled(&mut connect_fut).expect_pending("waiting for response");
+
+            let response = ResponsePacket::new(
+                ResponseCode::Ok,
+                vec![0x10, 0x00, 0xff, 0xff],
+                HeaderSet::new(),
+            );
+            expect_request_and_reply(
+                &mut exec,
+                &mut remote,
+                |request: RequestPacket| {
+                    assert_eq!(*request.code(), OpCode::Connect);
+                    let advertised_rx =
+                        u16::from_be_bytes(request.data()[2..4].try_into().unwrap());
+                    assert_eq!(advertised_rx, MIN_MAX_PACKET_SIZE as u16);
+                },
+                response,
+            );
+
+            let _ = exec
+                .run_until_stalled(&mut connect_fut)
+                .expect("received response")
+                .expect("response is ok");
+        }
+
+        assert!(client.is_connected());
+        assert_eq!(client.max_tx_packet_size(), 127);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn client_connect_peer_max_packet_size_below_minimum_is_error(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
+        let initial_max = client.max_tx_packet_size();
+
+        {
+            let connect_fut = client.connect(HeaderSet::new());
+            let mut connect_fut = pin!(connect_fut);
+            exec.run_until_stalled(&mut connect_fut).expect_pending("waiting for response");
+
+            // Per OBEX 1.5 Section 3.4.1.4, max packet size must be >= 255.
+            let response = ResponsePacket::new(
+                ResponseCode::Ok,
+                vec![0x10, 0x00, 0x00, 0xfe], // Max packet = 254
+                HeaderSet::new(),
+            );
+            expect_request_and_reply(
+                &mut exec,
+                &mut remote,
+                expect_code(OpCode::Connect),
+                response,
+            );
+
+            let connect_result = exec.run_until_stalled(&mut connect_fut).expect("finished");
+            assert_matches!(
+                connect_result,
+                Err(Error::PeerResponse { operation: OpCode::Connect, .. })
+            );
+        }
+
+        assert!(!client.is_connected());
+        assert_eq!(client.connection_id(), None);
+        assert_eq!(client.max_tx_packet_size(), initial_max);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn client_connect_peer_max_packet_size_at_minimum_is_ok(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
+
+        {
+            let connect_fut = client.connect(HeaderSet::new());
+            let mut connect_fut = pin!(connect_fut);
+            exec.run_until_stalled(&mut connect_fut).expect_pending("waiting for response");
+
+            // Per OBEX 1.5 Section 3.4.1.4, 255 is the minimum valid max packet size.
+            let response = ResponsePacket::new(
+                ResponseCode::Ok,
+                vec![0x10, 0x00, 0x00, 0xff], // Max packet = 255
+                HeaderSet::new(),
+            );
+            expect_request_and_reply(
+                &mut exec,
+                &mut remote,
+                expect_code(OpCode::Connect),
+                response,
+            );
+
+            let _ = exec
+                .run_until_stalled(&mut connect_fut)
+                .expect("received response")
+                .expect("response is ok");
+        }
+
+        assert!(client.is_connected());
+        assert_eq!(client.max_tx_packet_size(), MIN_MAX_PACKET_SIZE as u16);
     }
 
     #[test_case(Transport::Socket ; "socket")]
@@ -399,7 +532,7 @@ mod tests {
 
         // Should be connected without a ConnectionId and able to start subsequent operations.
         assert!(client.is_connected());
-        assert_eq!(client.max_packet_size(), 512);
+        assert_eq!(client.max_tx_packet_size(), 512);
         assert_eq!(client.connection_id(), None);
         let get_op = client.get().expect("can start get after undirected connect");
         drop(get_op);
@@ -411,7 +544,7 @@ mod tests {
     fn client_connect_directed_missing_connection_id_is_error(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
         let (mut client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
-        let initial_max = client.max_packet_size();
+        let initial_max = client.max_tx_packet_size();
 
         {
             let request_headers = HeaderSet::from_header(Header::Target(vec![0xbb, 0x58]));
@@ -441,7 +574,7 @@ mod tests {
 
         assert!(!client.is_connected());
         assert_eq!(client.connection_id(), None);
-        assert_eq!(client.max_packet_size(), initial_max);
+        assert_eq!(client.max_tx_packet_size(), initial_max);
     }
 
     #[test_case(Transport::Socket ; "socket")]
