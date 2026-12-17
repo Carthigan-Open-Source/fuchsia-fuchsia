@@ -3481,6 +3481,64 @@ TEST_F(DispatcherTest, MaximumThreads) {
   }
 }
 
+namespace {
+
+TEST_F(DispatcherTest, FailedFirstDispatcherDoesNotLeakDriverState) {
+  auto* thread_pool = driver_runtime::GetDispatcherCoordinator().default_thread_pool();
+  ASSERT_OK(thread_pool->set_thread_limit(1));
+
+  const void* driver1 = CreateFakeDriver();
+  driver_runtime::Dispatcher* dispatcher1 = nullptr;
+  DispatcherShutdownObserver observer1;
+  {
+    thread_context::PushDriver(driver1);
+    auto pop_driver = fit::defer([] { thread_context::PopDriver(); });
+    ASSERT_OK(driver_runtime::Dispatcher::Create(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__,
+                                                 "", observer1.fdf_observer(), &dispatcher1));
+  }
+  auto shutdown_dispatcher1 = fit::defer([&] {
+    if (dispatcher1 != nullptr) {
+      dispatcher1->ShutdownAsync();
+      EXPECT_OK(observer1.WaitUntilShutdown());
+      dispatcher1->Destroy();
+      dispatcher1 = nullptr;
+    }
+  });
+
+  // A second distinct driver fails to register its first dispatcher because the
+  // pool is already at its sync-call thread limit. That failed registration must
+  // not leave an empty DriverState behind in DispatcherCoordinator::drivers_.
+  const void* driver2 = CreateFakeDriver();
+  driver_runtime::Dispatcher* dispatcher2 = nullptr;
+  {
+    thread_context::PushDriver(driver2);
+    auto pop_driver = fit::defer([] { thread_context::PopDriver(); });
+    ASSERT_STATUS(driver_runtime::Dispatcher::Create(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS,
+                                                     __func__, "", nullptr, &dispatcher2),
+                  ZX_ERR_NO_RESOURCES);
+    ASSERT_EQ(nullptr, dispatcher2);
+  }
+
+  shutdown_dispatcher1.call();
+
+  // Verify driver2 was not left behind in DispatcherCoordinator::drivers_.
+  // ShutdownDispatchersAsync returns ZX_ERR_INVALID_ARGS when a driver is not registered.
+  libsync::Completion unexpected_shutdown;
+  fdf_env::DriverShutdown driver2_shutdown;
+  zx_status_t shutdown_status =
+      driver2_shutdown.Begin(driver2, [&](const void*) { unexpected_shutdown.Signal(); });
+  if (shutdown_status == ZX_OK) {
+    EXPECT_OK(unexpected_shutdown.Wait(zx::sec(5)));
+  }
+  ASSERT_STATUS(shutdown_status, ZX_ERR_INVALID_ARGS);
+
+  // Both DestroyAllDispatchers() and Reset() require DispatcherCoordinator::drivers_ to be empty.
+  driver_runtime::DispatcherCoordinator::DestroyAllDispatchers();
+  driver_runtime::GetDispatcherCoordinator().Reset();
+}
+
+}  // namespace
+
 TEST_F(DispatcherTest, GetDefaultThreadPoolSize) {
   ASSERT_EQ(driver_runtime::ThreadPool::kDefaultThreadLimit,
             driver_runtime::GetDispatcherCoordinator().default_thread_pool()->thread_limit());
