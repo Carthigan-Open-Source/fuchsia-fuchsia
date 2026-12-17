@@ -445,6 +445,8 @@ template("rustc_bindgen") {
       _clang_resource_dir =
           "${rebased_clang_dir}/${clang_target_toolchain_info.resource_dir}"
       args += [
+        "--clang-install-dir",
+        rebased_clang_prefix,
         "--clang-resource-dir",
         _clang_resource_dir,
       ]
