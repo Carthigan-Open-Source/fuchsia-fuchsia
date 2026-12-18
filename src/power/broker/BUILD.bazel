@@ -12,6 +12,10 @@ load(
     "fuchsia_structured_config_rust_lib",
 )
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -114,6 +118,13 @@ fx_component(
         "//src/power:__subpackages__",
     ],
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "power-broker",
+    components = [":component"],
+    visibility = ["//src/starnix:__subpackages__"],
 )
 
 # Run with `fx test power-broker-unittests`.

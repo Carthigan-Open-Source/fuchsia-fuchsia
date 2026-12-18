@@ -128,6 +128,12 @@ fx_component(
     deps = [":erofs_packaged_bin"],
 )
 
+fx_package(
+    name = "erofs",
+    components = [":erofs_component"],
+    visibility = ["//src/starnix:__subpackages__"],
+)
+
 rustc_test(
     name = "erofs_integration_test_bin",
     srcs = ["tests/integration_test.rs"],
