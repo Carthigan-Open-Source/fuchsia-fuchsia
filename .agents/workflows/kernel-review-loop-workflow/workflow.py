@@ -96,6 +96,12 @@ REVIEW_SCHEMA = {
             "type": "string",
             "description": "Path to scratch/kernel_review_gate.json if written.",
         },
+        "chain_index_path": {
+            "type": "string",
+            "description": (
+                "Concrete absolute path to scratch/chain_index.json if written."
+            ),
+        },
     },
     "required": [
         "verdict",
@@ -188,7 +194,7 @@ def _resolve_workspace_root(wf_args):
     return os.getcwd()
 
 
-def _build_knobs_text(wf_args):
+def _build_knobs_text(wf_args, chain_index_path=None):
     lines = ["- Review mode: `gated` (short-circuit at Gates 1-3)."]
     if wf_args.get("skip_build", False):
         lines.append("- Build and test (Step 2): skip build/test.")
@@ -200,6 +206,18 @@ def _build_knobs_text(wf_args):
     lines.append(f"- Upstream Fuchsia review effort (Step 4a): `{effort}`.")
     perf = wf_args.get("perf", "none")
     lines.append(f"- Performance and codegen (Step 5): `{perf}`.")
+    chain = wf_args.get("chain", "auto")
+    if chain == "none":
+        lines.append('- Chain awareness (Step 9): `"no chain"` (disabled).')
+    elif chain_index_path:
+        lines.append(
+            "- Chain awareness (Step 9): reuse pre-fetched chain index at "
+            f"`{chain_index_path}` (do not re-run discover after amending HEAD)."
+        )
+    elif chain == "local":
+        lines.append('- Chain awareness (Step 9): `"local chain only"`.')
+    else:
+        lines.append("- Chain awareness (Step 9): `auto`.")
     return "\n".join(lines)
 
 
@@ -371,7 +389,7 @@ async def _run_workflow(wf_args):
     max_rounds = int(wf_args.get("max_rounds", 3))
     coder_type = wf_args.get("coder_type") or "self"
     stop_on_local_only = bool(wf_args.get("stop_on_local_only", True))
-    knobs_text = _build_knobs_text(wf_args)
+    saved_chain_index_path = None
     skill_path = os.path.join(
         workspace_root, "zircon", "skills", "kernel-review", "SKILL.md"
     )
@@ -430,6 +448,7 @@ async def _run_workflow(wf_args):
             else ""
         )
 
+        knobs_text = _build_knobs_text(wf_args, saved_chain_index_path)
         review_prompt = (
             f"Run `/kernel-review` against commit `{head}` in `{repo_root}` "
             f"(Fuchsia checkout root: `{workspace_root}`).\n\n"
@@ -440,7 +459,8 @@ async def _run_workflow(wf_args):
             "structured result matching `scratch/kernel_review_gate.json` "
             "(verdict, stopped_after_tier, steps_run, "
             "steps_skipped_short_circuit, invasive_count, local_count, "
-            "finding_keys, findings_markdown, gate_json_path)."
+            "finding_keys, findings_markdown, gate_json_path, and the concrete "
+            "absolute chain_index_path if written)."
         )
         review = await agent(
             review_prompt,
@@ -450,6 +470,20 @@ async def _run_workflow(wf_args):
             workspace="inherit",
         )
         final_review = review
+        if saved_chain_index_path is None and (
+            candidate_chain_path := review.get("chain_index_path")
+        ):
+            if (
+                isinstance(candidate_chain_path, str)
+                and os.path.isabs(candidate_chain_path)
+                and os.path.isfile(candidate_chain_path)
+            ):
+                saved_chain_index_path = candidate_chain_path
+            else:
+                log(
+                    f"Ignoring invalid chain_index_path from Round {round_idx}: "
+                    f"{candidate_chain_path!r}"
+                )
 
         verdict = review["verdict"]
         stopped_tier = str(review["stopped_after_tier"]).strip().lower()

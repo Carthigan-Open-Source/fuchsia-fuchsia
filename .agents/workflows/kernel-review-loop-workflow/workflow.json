@@ -53,6 +53,16 @@
                 "default": "standard",
                 "description": "Step 4a upstream Fuchsia /review effort level."
             },
+            "chain": {
+                "type": "string",
+                "enum": [
+                    "auto",
+                    "local",
+                    "none"
+                ],
+                "default": "auto",
+                "description": "Step 9 chain-aware comment filter mode: 'auto' (local and Gerrit), 'local' (local only, no Gerrit), or 'none' (disabled). Round 1's chain_index.json is reused on later rounds so amending HEAD mid-stack preserves local descendants."
+            },
             "coder_type": {
                 "type": "string",
                 "default": "self",
