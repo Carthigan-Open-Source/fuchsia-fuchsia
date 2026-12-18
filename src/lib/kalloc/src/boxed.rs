@@ -483,7 +483,7 @@ impl<T: Clone> TryFrom<&[T]> for Box<[T]> {
 
 impl<T: FromZeros, A: Allocator> Box<[T], A> {
     /// Tries to allocate a new zeroed slice of the given length.
-    pub fn try_new_zeroed_slice_in(len: usize, allocator: A) -> Result<Self, AllocError> {
+    pub fn try_new_zeroed_init_slice_in(len: usize, allocator: A) -> Result<Self, AllocError> {
         let fat_ptr = allocate_zeroed_slice::<T, A>(&allocator, len)?;
         // SAFETY: `fat_ptr` points to a valid zero-initialized allocation.
         // Since T implements FromZeros, all zeroes is a valid bit pattern for T.
@@ -495,8 +495,8 @@ impl<T: FromZeros, A: Allocator> Box<[T], A> {
 
 impl<T: FromZeros> Box<[T], DefaultAllocator> {
     /// Tries to allocate a new zeroed slice of the given length.
-    pub fn try_new_zeroed_slice(len: usize) -> Result<Self, AllocError> {
-        Self::try_new_zeroed_slice_in(len, DefaultAllocator)
+    pub fn try_new_zeroed_init_slice(len: usize) -> Result<Self, AllocError> {
+        Self::try_new_zeroed_init_slice_in(len, DefaultAllocator)
     }
 }
 
@@ -1078,8 +1078,8 @@ mod tests {
     }
 
     #[test]
-    fn test_box_try_new_zeroed_slice() {
-        let b = Box::<[u32]>::try_new_zeroed_slice(3).unwrap();
+    fn test_box_try_new_zeroed_init_slice() {
+        let b = Box::<[u32]>::try_new_zeroed_init_slice(3).unwrap();
         assert_eq!(*b, [0, 0, 0]);
     }
 
