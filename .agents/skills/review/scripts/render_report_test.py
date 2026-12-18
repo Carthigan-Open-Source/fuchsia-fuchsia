@@ -1131,6 +1131,54 @@ Reviewed library changes.
             render_report.render(filtered, "/repo", min_confidence=80),
         )
 
+    def test_empty_workspace_omits_file_uris(self):
+        payload = {
+            "decision": "approved_with_suggestions",
+            "findings": [
+                {
+                    "severity": "suggestion",
+                    "headline": "Normal path",
+                    "why": "Reason.",
+                    "file_path": "src/lib.rs",
+                    "line_start": 10,
+                    "line_end": 12,
+                    "rule_reference": "rust/style",
+                    "rule_link": " file:///repo/.agents/skills/r/SKILL.md#L1 ",
+                },
+                {
+                    "severity": "suggestion",
+                    "headline": "HTTP rule link",
+                    "why": "Reason.",
+                    "file_path": "src/other.rs",
+                    "line_start": 4,
+                    "rule_reference": "fuchsia/style",
+                    "rule_link": "https://fuchsia.dev/rules/style",
+                },
+            ],
+        }
+        rendered = render_report.render(payload, "")
+        self.assertNotIn("file://", rendered)
+        self.assertIn("**Normal path** (`src/lib.rs:10-12`)", rendered)
+        self.assertIn("(*rust/style*)", rendered)
+        self.assertIn("**HTTP rule link** (`src/other.rs:4`)", rendered)
+        self.assertIn(
+            "([**fuchsia/style**](https://fuchsia.dev/rules/style))", rendered
+        )
+        with self.assertRaises(render_report.ReportError):
+            render_report.render(
+                {
+                    "decision": "approved_with_suggestions",
+                    "findings": [
+                        {
+                            "severity": "suggestion",
+                            "comment": "Bad rule link.",
+                            "rule_link": 123,
+                        }
+                    ],
+                },
+                "",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
