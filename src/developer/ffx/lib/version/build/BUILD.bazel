@@ -15,27 +15,6 @@ cc_binary_host_tool(
 
 # LINT.IfChange
 genrule(
-    name = "gen_version_info_txt",
-    srcs = [
-        "//build/info:latest_commit_hash",
-        "//build/info:minimum_utc_stamp",
-    ],
-    outs = ["ffx_version_info.txt"],
-    cmd = "$(execpath gn_write_version_info.sh) $@ $(execpath //build/info:latest_commit_hash) $(execpath //build/info:minimum_utc_stamp)",
-    tags = ["no-remote"],
-    tools = ["gn_write_version_info.sh"],
-)
-
-genrule(
-    name = "version_info_bin",
-    srcs = [":ffx_version_info.txt"],
-    outs = ["version_info.bin"],
-    cmd = "$(execpath :truncate) $< $@ 64",
-    tags = ["no-remote"],
-    tools = [":truncate"],
-)
-
-genrule(
     name = "build_version_bin",
     srcs = ["//build/info:version"],
     outs = ["build_version.bin"],

@@ -2,14 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// ffx embeds and extracts version information in `.ffx_version` and `.ffx_build`
-// link sections (injected into the versioned binary by `ffx_apply_version`).
-#[used]
-#[unsafe(no_mangle)]
-#[cfg_attr(target_os = "macos", unsafe(link_section = ".FFX_VERSION,.ffx_version"))]
-#[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".ffx_version"))]
-static VERSION_INFO: [u8; 64] = [b'v'; 64];
-
+// ffx embeds and extracts build version information in the `.ffx_build` link
+// section (injected into the versioned binary by `ffx_apply_version`).
 #[used]
 #[unsafe(no_mangle)]
 #[cfg_attr(target_os = "macos", unsafe(link_section = ".FFX_BUILD,.ffx_build"))]
