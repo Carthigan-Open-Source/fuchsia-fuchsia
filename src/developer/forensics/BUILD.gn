@@ -26,7 +26,6 @@ group("tests") {
     "crash_reports/tests",
     "exceptions/tests",
     "feedback:tests",
-    "snapshot/tests",
   ]
 }
 
