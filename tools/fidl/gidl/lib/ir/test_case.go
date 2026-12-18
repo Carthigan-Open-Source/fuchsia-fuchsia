@@ -90,6 +90,7 @@ const (
 	LanguageFuzzerCorpus      Language = "fuzzer_corpus"
 	LanguageHlcpp             Language = "hlcpp"
 	LanguageCppWire           Language = "cpp_wire"
+	LanguageLeanCurry         Language = "lean_curry"
 	LanguagePython            Language = "python"
 	LanguageReference         Language = "reference"
 	LanguageRust              Language = "rust"
@@ -108,6 +109,7 @@ func AllLanguages() []Language {
 		LanguageFuzzerCorpus,
 		LanguageHlcpp,
 		LanguageCppWire,
+		LanguageLeanCurry,
 		LanguagePython,
 		LanguageReference,
 		LanguageRust,
