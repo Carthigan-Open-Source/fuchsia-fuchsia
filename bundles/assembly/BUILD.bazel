@@ -4695,7 +4695,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "brightness_manager",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/ui/bin/brightness_manager:brightness_manager_pkg",
+        "//src/ui/bin/brightness_manager:brightness_manager_pkg",
     ],
     core_shards = [
         "//src/ui/bin/brightness_manager:meta/brightness_manager.core_shard.cml",

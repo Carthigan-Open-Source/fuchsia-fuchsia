@@ -1258,7 +1258,7 @@ group("sensors_framework_eng") {
 }
 
 group("brightness_manager") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/ui/bin/brightness_manager:brightness_manager_pkg" ]
+  deps = []
 }
 
 group("legacy_power_framework") {
