@@ -83,6 +83,44 @@ class BorderRoutingTest(
         # raises if all pings fail or the command times out, failing the test.
         self.openwrt_ap.ping(str(dut_wlan_ula), count=3, timeout_sec=2)
 
+    async def test_add_thread_end_node_ipv6_connectivity(self) -> None:
+        """TC 1.1.1.2: Verifies end node OMR assignment and bidirectional IPv6 ping across BR."""
+        assert self.nrf_node is not None
+        assert self.openwrt_ap is not None
+
+        omr_prefixes = await self.dut.thread.get_omr_prefixes()
+        asserts.assert_is_not_none(
+            omr_prefixes.favored,
+            f"Expected Fuchsia BR to advertise a favored OMR prefix, got: {omr_prefixes}",
+        )
+        assert omr_prefixes.favored is not None
+        favored_omr = omr_prefixes.favored
+
+        nrf_role = self.nrf_node.get_role()
+        asserts.assert_equal(
+            nrf_role,
+            thread_types.ThreadRole.CHILD,
+            f"Expected nRF52840 to be attached as CHILD, got: {nrf_role}",
+        )
+
+        nrf_omr_addrs = self.nrf_node.get_omr_addresses(omr_prefix=favored_omr)
+        asserts.assert_true(
+            bool(nrf_omr_addrs),
+            f"Expected nRF52840 to have an OMR address in {favored_omr}",
+        )
+        nrf_omr_ip = nrf_omr_addrs[0]
+
+        ping_res = self.nrf_node.ping(self.ap_ipv6_ula, count=3)
+        asserts.assert_greater(
+            ping_res.received,
+            0,
+            f"Expected nRF52840 -> AP IPv6 ping to succeed, got: {ping_res}",
+        )
+
+        # OpenWrtAP.ping() returns None if at least one reply succeeds and
+        # raises if all pings fail or the command times out, failing the test.
+        self.openwrt_ap.ping(str(nrf_omr_ip), count=3, timeout_sec=2)
+
 
 if __name__ == "__main__":
     test_runner.main()
