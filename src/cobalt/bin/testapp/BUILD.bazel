@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
+
+package(default_applicable_licenses = ["//:license"])
+
+metrics_registry(
+    name = "testapp_metrics_registry",
+    features = ["testing"],
+    generate_cc = True,
+    namespace = "cobalt_registry",
+    # This must match the ID of our Cobalt project as specified in:
+    # third_party/cobalt_config/projects.yaml
+    project_id = 657579885,
+)
+
+metrics_registry(
+    name = "prober_metrics_registry",
+    generate_cc = True,
+    namespace = "cobalt_prober_registry",
+    # This must match the ID of our Cobalt project as specified in:
+    # third_party/cobalt_config/projects.yaml
+    project_id = 929352809,
+)
+
+metrics_registry(
+    name = "internal_metrics_registry",
+    customer_id = 2147483647,
+    generate_cc = True,
+    namespace = "cobalt_internal_registry",
+    # This must match the IDs of our Cobalt project as specified in:
+    # third_party/cobalt_config/projects.yaml
+    project_id = 205836624,
+)
+
+# //src/sys/pkg/bin/fake-channel-control is an fx_component, not a C++ library,
+# so it cannot be a Bazel cc_binary dep; GN packages it via deps.
+# @cobalt targets expose includes = ["."] in Bazel, while GN still needs
+# //third_party/cobalt:cobalt_config for cobalt_root-relative includes.
+# @bazel2gn:raw_attribute:deps += [ "//src/sys/pkg/bin/fake-channel-control" ]
+# @bazel2gn:raw_attribute:configs += [ "//third_party/cobalt:cobalt_config" ]
+fx_cc_test_binary(
+    name = "cobalt_testapp",
+    srcs = [
+        "cobalt_testapp.cc",
+        "cobalt_testapp.h",
+        "cobalt_testapp_logger.cc",
+        "cobalt_testapp_logger.h",
+        "cobalt_testapp_main.cc",
+        "test_constants.h",
+        "tests.cc",
+        "tests.h",
+    ],
+    visibility = ["//src/cobalt/bin:__pkg__"],
+    deps = [
+        ":internal_metrics_registry_cc",
+        ":prober_metrics_registry_cc",
+        ":testapp_metrics_registry_cc",
+        "//sdk/fidl/fuchsia.cobalt:fuchsia.cobalt_hlcpp",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/cobalt/bin/utils:error_utils",
+        "//src/lib/fsl",
+        "//src/lib/fxl:fxl_cli",
+        "@cobalt//:clock_interfaces",
+        "@cobalt//:cobalt_registry_proto",
+        "@cobalt//:datetime_util",
+        "@rapidjson",
+    ],
+)
