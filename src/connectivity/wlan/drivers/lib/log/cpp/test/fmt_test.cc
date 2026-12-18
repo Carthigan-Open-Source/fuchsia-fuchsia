@@ -50,7 +50,7 @@ TEST(SsidTest, MacroTestVect2Str) {
 // this format.
 TEST(SsidText, FMTTest) {
   constexpr char exp_ssid[] = "<ssid-test>";
-  char ssid[strlen(exp_ssid) + 1];
+  char ssid[sizeof(exp_ssid)];
   snprintf(ssid, sizeof(ssid), FMT_SSID, "test");
   EXPECT_STREQ(exp_ssid, ssid);
 }
