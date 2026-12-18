@@ -66,6 +66,7 @@ bazel_test_suite("bazel_tests") {
     "//src/testing/end_to_end/honeydew/honeydew/affordances/power/system_power_state_controller/tests/functional_tests/test_system_power_state_controller/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/trace_session/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/virtual_audio/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/functional_tests/...",
