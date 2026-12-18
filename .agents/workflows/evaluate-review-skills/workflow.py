@@ -142,9 +142,11 @@ def parse_textproto(text):
 def _filter_matches(flt, path, project):
     """True if one include/exclude filter block matches `path`."""
     projects = flt.get("project", [])
+    regexes = flt.get("path_regex", [])
+    if not projects and not regexes:
+        return False
     if projects and project not in projects:
         return False
-    regexes = flt.get("path_regex", [])
     return not regexes or any(re.fullmatch(rx, path) for rx in regexes)
 
 

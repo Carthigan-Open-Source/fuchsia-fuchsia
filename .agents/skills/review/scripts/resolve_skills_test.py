@@ -1426,6 +1426,44 @@ configs: {
                 ],
             )
 
+    def test_empty_filter_matches_nothing(self):
+        self.assertFalse(
+            resolve_skills._filter_matches({}, "src/lib/foo.rs", "fuchsia")
+        )
+        empty_include_cfg = r"""
+configs: {
+  id: "empty-include"
+  skills: "rust_best_practices"
+  include_filters: {}
+}
+"""
+        self.assertEqual(
+            resolve_skills.resolve(empty_include_cfg, ["src/lib/foo.rs"], ROOT),
+            [],
+        )
+        empty_exclude_cfg = r"""
+configs: {
+  id: "empty-exclude"
+  skills: "rust_best_practices"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: ".*\\.rs"
+  }
+  exclude_filters: {}
+}
+"""
+        self.assertEqual(
+            resolve_skills.resolve(empty_exclude_cfg, ["src/lib/foo.rs"], ROOT),
+            [
+                {
+                    "skill_path": (
+                        "/repo/.agents/skills/rust_best_practices/SKILL.md"
+                    ),
+                    "files": ["src/lib/foo.rs"],
+                }
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
