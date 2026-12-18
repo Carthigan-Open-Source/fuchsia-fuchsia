@@ -243,6 +243,56 @@ python_mobly_test("throughput_odpm_test") {
   produces_perf_results = true
 }
 
+_testbed_qualification_libraries = [
+  "//src/connectivity/wlan/tests/utils:wlan_test_utils",
+  "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+  "//src/testing/end_to_end/mobly_controller/iperf",
+  "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
+  "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
+  "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
+  "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
+  "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
+  "//sdk/fidl/fuchsia.wlan.stats:fuchsia.wlan.stats_host_test_data",
+]
+
+# Profile names must match the test_<profile>_* method prefixes in
+# TestbedQualificationTest.py (matched by the test_cases regex below).
+# produces_perf_results is intentionally omitted because these targets validate
+# testbed RF health rather than publishing product throughput metrics.
+_testbed_qualification_profiles = [
+  {
+    name = "whirlwind_no_iperf_no_atten"
+    needs_iperf = false
+  },
+  {
+    name = "whirlwind_iperf_no_atten"
+    needs_iperf = true
+  },
+  {
+    name = "whirlwind_iperf_atten"
+    needs_iperf = true
+  },
+  {
+    name = "openwrt_no_atten"
+    needs_iperf = true
+  },
+  {
+    name = "openwrt_atten"
+    needs_iperf = true
+  },
+]
+
+foreach(profile, _testbed_qualification_profiles) {
+  python_mobly_test("testbed_qualification_${profile.name}_test") {
+    main_source = "TestbedQualificationTest.py"
+    libraries = _testbed_qualification_libraries
+    if (profile.needs_iperf) {
+      package_deps = [ "//third_party/iperf:iperf3_pkg" ]
+    }
+    test_cases = [ "re:^test_${profile.name}_.*" ]
+  }
+}
+
 python_mobly_test("phy_compliance_ac_test") {
   main_source = "PhyCompliance11ACTest.py"
   libraries = [

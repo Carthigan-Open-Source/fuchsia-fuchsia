@@ -2,14 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import asyncio
+import gc
 import json
 import os
 import tempfile
 import unittest
+from datetime import timedelta
+from types import SimpleNamespace
 from typing import Literal
 from unittest import mock
 
 import perf_publish.publish as perf_publish
+from honeydew.affordances.connectivity.wlan.core import wlan_core
+from honeydew.typing.custom_types import MacAddress
 from legacy_access_point.access_point import AccessPoint
 from mobly import signals
 from openwrt_access_point import OpenWrtAP
@@ -190,7 +196,11 @@ class ThroughputUtilsTest(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            reporter = throughput_utils.ThroughputReporter(log_path=tmpdir)
+            reporter = throughput_utils.ThroughputReporter(
+                log_path=tmpdir,
+                publish_fuchsiaperf=True,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
             reporter.write_initial_json()
             reporter.record_test_case(params, measurements, ap_name="ap0")
 
@@ -234,7 +244,11 @@ class ThroughputUtilsTest(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            reporter = throughput_utils.ThroughputReporter(log_path=tmpdir)
+            reporter = throughput_utils.ThroughputReporter(
+                log_path=tmpdir,
+                publish_fuchsiaperf=True,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
             reporter.write_initial_json()
             reporter.record_test_case(
                 params, measurements, ap_name="ap0", is_primary_ap=True
@@ -285,19 +299,33 @@ class ThroughputUtilsTest(unittest.TestCase):
             udp_tx_phy=90.0,
             udp_rx_phy=72.0,
         )
-        self.assertFalse(throughput_utils.has_phy_rate_below_target(passing))
-        throughput_utils.assert_phy_rate_targets(passing, 100.0, "iris")
+        self.assertFalse(
+            throughput_utils.has_phy_rate_below_target(
+                passing, throughput_utils.PHY_RATE_TARGET_RATIO
+            )
+        )
+        throughput_utils.assert_phy_rate_targets(
+            passing,
+            100.0,
+            "iris",
+            target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+        )
 
         failing_direction = _make_measurements(
             phy_possible_mbps=100.0,
             udp_rx_phy=71.9,
         )
         self.assertTrue(
-            throughput_utils.has_phy_rate_below_target(failing_direction)
+            throughput_utils.has_phy_rate_below_target(
+                failing_direction, throughput_utils.PHY_RATE_TARGET_RATIO
+            )
         )
         with self.assertRaises(signals.TestFailure):
             throughput_utils.assert_phy_rate_targets(
-                failing_direction, 100.0, "iris"
+                failing_direction,
+                100.0,
+                "iris",
+                target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
             )
 
         missing_rate = _make_measurements(
@@ -305,11 +333,16 @@ class ThroughputUtilsTest(unittest.TestCase):
             tcp_tx_phy=None,
         )
         self.assertTrue(
-            throughput_utils.has_phy_rate_below_target(missing_rate)
+            throughput_utils.has_phy_rate_below_target(
+                missing_rate, throughput_utils.PHY_RATE_TARGET_RATIO
+            )
         )
         with self.assertRaises(signals.TestFailure):
             throughput_utils.assert_phy_rate_targets(
-                missing_rate, 100.0, "iris"
+                missing_rate,
+                100.0,
+                "iris",
+                target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
             )
 
     def test_finalize_reports_publishes_all_when_phy_rates_meet_target(
@@ -318,11 +351,13 @@ class ThroughputUtilsTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(
-                perf_publish, "publish_fuchsiaperf"
+                perf_publish, "publish_fuchsiaperf", autospec=True
             ) as mock_publish,
         ):
             reporter = throughput_utils.ThroughputReporter(
                 tmpdir,
+                publish_fuchsiaperf=True,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
                 fuchsiaperf_suite_name="fuchsia.wlan.throughput_test_adb",
             )
             reporter.write_initial_json()
@@ -372,10 +407,14 @@ class ThroughputUtilsTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(
-                perf_publish, "publish_fuchsiaperf"
+                perf_publish, "publish_fuchsiaperf", autospec=True
             ) as mock_publish,
         ):
-            reporter = throughput_utils.ThroughputReporter(tmpdir)
+            reporter = throughput_utils.ThroughputReporter(
+                tmpdir,
+                publish_fuchsiaperf=True,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
             reporter.write_initial_json()
             # Ch 1 fails PHY target in a single direction; entire case is red.
             reporter.record_test_case(
@@ -462,10 +501,14 @@ class ThroughputUtilsTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(
-                perf_publish, "publish_fuchsiaperf"
+                perf_publish, "publish_fuchsiaperf", autospec=True
             ) as mock_publish,
         ):
-            reporter = throughput_utils.ThroughputReporter(tmpdir)
+            reporter = throughput_utils.ThroughputReporter(
+                tmpdir,
+                publish_fuchsiaperf=True,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
             reporter.write_initial_json()
             reporter.record_test_case(
                 _test_params(Band.BAND_2G, 1, 20),
@@ -498,10 +541,14 @@ class ThroughputUtilsTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(
-                perf_publish, "publish_fuchsiaperf"
+                perf_publish, "publish_fuchsiaperf", autospec=True
             ) as mock_publish,
         ):
-            writer = throughput_utils.ThroughputReporter(tmpdir)
+            writer = throughput_utils.ThroughputReporter(
+                tmpdir,
+                publish_fuchsiaperf=True,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
             writer.write_initial_json()
             writer.record_test_case(
                 _test_params(Band.BAND_2G, 1, 20),
@@ -514,7 +561,11 @@ class ThroughputUtilsTest(unittest.TestCase):
                 ap_name="ap0",
             )
 
-            reloaded = throughput_utils.ThroughputReporter(tmpdir)
+            reloaded = throughput_utils.ThroughputReporter(
+                tmpdir,
+                publish_fuchsiaperf=True,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
             reloaded.finalize_reports()
 
             mock_publish.assert_called_once()
@@ -570,7 +621,11 @@ class ThroughputUtilsTest(unittest.TestCase):
         params = _test_params(Band.BAND_2G, 1, 20)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            reporter = throughput_utils.ThroughputReporter(log_path=tmpdir)
+            reporter = throughput_utils.ThroughputReporter(
+                log_path=tmpdir,
+                publish_fuchsiaperf=True,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
             reporter.write_initial_json()
             reporter.record_test_case(params, measurements, ap_name="ap0")
             with mock.patch.object(perf_publish, "publish_fuchsiaperf"):
@@ -626,6 +681,20 @@ class ThroughputUtilsTest(unittest.TestCase):
             ),
         ]
         summary = throughput_utils.LinkMetricSummary.from_samples(samples)
+        self.assertEqual(
+            summary.ap_rssi_per_chain,
+            (
+                throughput_utils.MetricStats(avg=-52.0, min=-54, max=-50),
+                throughput_utils.MetricStats(avg=-57.0, min=-58, max=-56),
+            ),
+        )
+        self.assertEqual(
+            summary.to_link_metrics_dict()["ap_rssi_per_chain"],
+            [
+                {"avg": -52.0, "min": -54, "max": -50},
+                {"avg": -57.0, "min": -58, "max": -56},
+            ],
+        )
         self.assertIn("Chains: [-52.0, -57.0] dBm", summary.format_summary())
         table_text = "\n".join(summary.format_sample_table())
         self.assertIn("Chain RSSI (ap):", table_text)
@@ -646,7 +715,225 @@ class ThroughputUtilsTest(unittest.TestCase):
             ),
         ]
         summary = throughput_utils.LinkMetricSummary.from_samples(samples)
+        self.assertEqual(summary.ap_rssi_per_chain, ())
+        self.assertEqual(
+            summary.to_link_metrics_dict()["ap_rssi_per_chain"], []
+        )
         self.assertNotIn("Chains:", summary.format_summary())
+
+    def test_throughput_reporter_disable_fuchsiaperf(self) -> None:
+        measurements = _make_measurements()
+        params = _test_params(Band.BAND_2G, 1, 20)
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(
+                perf_publish, "publish_fuchsiaperf", autospec=True
+            ) as mock_publish,
+        ):
+            reporter = throughput_utils.ThroughputReporter(
+                log_path=tmpdir,
+                publish_fuchsiaperf=False,
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
+            reporter.write_initial_json()
+            reporter.record_test_case(params, measurements, ap_name="ap0")
+            reporter.finalize_reports()
+
+            mock_publish.assert_not_called()
+            self.assertTrue(os.path.exists(reporter.json_file_path))
+            self.assertTrue(os.path.exists(reporter.html_file_path))
+            self.assertFalse(os.path.exists(reporter.fuchsiaperf_file_path))
+
+    def test_throughput_reporter_custom_phy_target_ratio(self) -> None:
+        measurements = _make_measurements(
+            phy_possible_mbps=100.0, tcp_tx_phy=65.5
+        )
+        params = _test_params(Band.BAND_5G, 36, 80)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reporter = throughput_utils.ThroughputReporter(
+                log_path=tmpdir,
+                publish_fuchsiaperf=False,
+                phy_target_ratio=0.65,
+            )
+            reporter.write_initial_json()
+            reporter.record_test_case(params, measurements, ap_name="ap0")
+            reporter.finalize_reports()
+
+            with open(reporter.html_file_path, encoding="utf-8") as f:
+                html_report = f.read()
+            self.assertNotIn('<tr class="fail">', html_report)
+
+    def test_assert_phy_rate_targets_custom_ratio(self) -> None:
+        measurements = _make_measurements(
+            phy_possible_mbps=100.0, tcp_tx_phy=65.5
+        )
+        with self.assertRaises(signals.TestFailure):
+            throughput_utils.assert_phy_rate_targets(
+                measurements,
+                100.0,
+                "nelson",
+                target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
+            )
+        throughput_utils.assert_phy_rate_targets(
+            measurements, 100.0, "nelson", target_ratio=0.65
+        )
+
+    def test_parse_iperf_json(self) -> None:
+        self.assertEqual(
+            throughput_utils.parse_iperf_json('{"end": {"sum": {}}}'),
+            {"end": {"sum": {}}},
+        )
+        with self.assertRaises(signals.TestError):
+            throughput_utils.parse_iperf_json("not json")
+        with self.assertRaises(signals.TestError) as ctx:
+            throughput_utils.parse_iperf_json('{"error": "server busy"}')
+        self.assertIn("server busy", str(ctx.exception))
+
+
+class ThroughputUtilsAsyncTest(unittest.IsolatedAsyncioTestCase):
+    async def _run_iperf_expecting_sample_error(
+        self,
+        *,
+        run_iperf_client: throughput_utils.IperfClientRunner,
+        measure_fn: object,
+        expected_regex: str,
+    ) -> None:
+        async def _unused_dut_sampler() -> throughput_utils.DutLinkMetrics:
+            raise AssertionError("should not be called")
+
+        mock_openwrt = mock.create_autospec(OpenWrtAP, instance=True)
+        with (
+            mock.patch.object(
+                throughput_utils,
+                "measure_link_metrics",
+                autospec=True,
+                side_effect=measure_fn,
+            ),
+            mock.patch.object(
+                throughput_utils,
+                "IPERF_DURATION",
+                timedelta(seconds=2),
+            ),
+        ):
+            with self.assertRaisesRegex(signals.TestFailure, expected_regex):
+                await throughput_utils.get_iperf_throughput_bps(
+                    iperf_server_address="192.168.1.1",
+                    reverse=False,
+                    udp=False,
+                    openwrt_ap=mock_openwrt,
+                    dut_mac=MacAddress("00:11:22:33:44:55"),
+                    band=Band.BAND_5G,
+                    run_iperf_client=run_iperf_client,
+                    sample_dut_metrics=_unused_dut_sampler,
+                )
+
+    async def test_sample_dut_link_metrics_validation_failures(self) -> None:
+        invalid_reports = (
+            SimpleNamespace(connection_signal_report=None),
+            SimpleNamespace(
+                connection_signal_report=SimpleNamespace(
+                    rssi_dbm=None, tx_rate_500kbps=100
+                )
+            ),
+            SimpleNamespace(
+                connection_signal_report=SimpleNamespace(
+                    rssi_dbm=-45, tx_rate_500kbps=None
+                )
+            ),
+            SimpleNamespace(
+                connection_signal_report=SimpleNamespace(
+                    rssi_dbm=-45, tx_rate_500kbps=0
+                )
+            ),
+        )
+        for report in invalid_reports:
+            iface = mock.create_autospec(wlan_core.ClientIface, instance=True)
+            iface.get_signal_report.return_value = report
+            with self.assertRaises(signals.TestFailure):
+                await throughput_utils.sample_dut_link_metrics(iface)
+
+    async def test_get_iperf_throughput_bps_cancels_running_task_on_sample_error(
+        self,
+    ) -> None:
+        iperf_cancelled = False
+        started = asyncio.Event()
+
+        async def _slow_iperf(_args: list[str]) -> str:
+            nonlocal iperf_cancelled
+            started.set()
+            try:
+                await asyncio.sleep(60)
+                return "{}"
+            except asyncio.CancelledError:
+                iperf_cancelled = True
+                raise
+
+        async def _failing_measure(*_args: object, **_kwargs: object) -> object:
+            await started.wait()
+            raise signals.TestFailure("sample boom")
+
+        await self._run_iperf_expecting_sample_error(
+            run_iperf_client=_slow_iperf,
+            measure_fn=_failing_measure,
+            expected_regex="sample boom",
+        )
+        self.assertTrue(iperf_cancelled)
+
+    async def test_get_iperf_throughput_bps_preserves_primary_error_when_iperf_fails(
+        self,
+    ) -> None:
+        iperf_failed = asyncio.Event()
+
+        async def _failing_iperf(_args: list[str]) -> str:
+            try:
+                await asyncio.sleep(60)
+                return "{}"
+            finally:
+                iperf_failed.set()
+                raise RuntimeError("iperf cleanup error")
+
+        async def _failing_measure(*_args: object, **_kwargs: object) -> object:
+            raise signals.TestFailure("primary sampling error")
+
+        await self._run_iperf_expecting_sample_error(
+            run_iperf_client=_failing_iperf,
+            measure_fn=_failing_measure,
+            expected_regex="primary sampling error",
+        )
+        self.assertTrue(iperf_failed.is_set())
+
+    async def test_get_iperf_throughput_bps_consumes_done_task_exception_on_sample_error(
+        self,
+    ) -> None:
+        """Verifies a finished iperf task's exception is retrieved when sampling fails."""
+        task_errors: list[dict[str, object]] = []
+        loop = asyncio.get_running_loop()
+        orig_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: task_errors.append(ctx))
+        self.addCleanup(loop.set_exception_handler, orig_handler)
+
+        iperf_ran = asyncio.Event()
+
+        async def _failing_iperf(_args: list[str]) -> str:
+            await iperf_ran.wait()
+            raise RuntimeError("iperf died during sampling")
+
+        async def _failing_measure(*_args: object, **_kwargs: object) -> object:
+            iperf_ran.set()
+            # Yield so iperf_task finishes with RuntimeError before sampling raises.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            raise signals.TestFailure("primary sampling error")
+
+        await self._run_iperf_expecting_sample_error(
+            run_iperf_client=_failing_iperf,
+            measure_fn=_failing_measure,
+            expected_regex="primary sampling error",
+        )
+        gc.collect()
+        self.assertEqual(task_errors, [])
 
 
 if __name__ == "__main__":

@@ -11,9 +11,11 @@ import os
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Literal, TypedDict, get_args, overload
+from typing import Any, Literal, NotRequired, TypedDict, get_args, overload
 
 import perf_publish.publish as publish
+from honeydew.affordances.connectivity.wlan.core import wlan_core
+from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.typing.custom_types import MacAddress
 from legacy_access_point.access_point import AccessPoint
 from legacy_access_point.ap_lib import hostapd_constants
@@ -40,14 +42,20 @@ from openwrt_access_point.lib.access_point_config_mapper import (
 logger = logging.getLogger(__name__)
 
 IPERF_DURATION: timedelta = timedelta(seconds=10)
+# Cancelling an asyncio.to_thread task cannot interrupt a blocked ffx shell
+# call, so this timeout (margin above IPERF_DURATION plus SSH startup) is what
+# bounds how long a cancelled iperf3 invocation can keep running.
+IPERF_SHELL_CMD_TIMEOUT_SECS: float = 30.0
 WHIRLWIND_DOWNLINK_WARMUP_DURATION: timedelta = timedelta(seconds=2)
 FUCHSIAPERF_SUITE_NAME: str = "fuchsia.wlan.throughput_test"
 EXPECTED_METRICS_FILENAME: str = "throughput_expected_metrics.txt"
-# Require at least 72% of the theoretical max PHY rate (b/573545021, b/573502794):
+# Shared minimum PHY rate ratio for ThroughputTest and
+# throughput_test_using_adb (b/573545021, b/573502794):
 # - 80% fails on HE80 MCS9 (iw reports 960.7 Mbps vs 960.8 target) and leaves
 #   no margin around VHT80 MCS7 (75.0%, dipping to ~73-74% on minor MCS6 drops).
-# - 72% clears those false failures while still catching 1SS fallbacks (~50%)
-#   and degraded RF paths.
+# - 72% avoids false failures on minor rate dips while still catching 1SS
+#   fallbacks (~50%) and degraded RF paths. TestbedQualificationTest defines its
+#   own per-AP qualification ratios independently.
 PHY_RATE_TARGET_RATIO: float = 0.72
 
 
@@ -126,8 +134,11 @@ def theoretical_max_phy_mbps(
     return round(_MAX_PHY_RATE_1SS_MBPS[(gen, bw)] * nss, 1)
 
 
-def phy_rate_target_mbps(phy_possible_mbps: float) -> float:
-    return round(PHY_RATE_TARGET_RATIO * phy_possible_mbps, 1)
+def phy_rate_target_mbps(
+    phy_possible_mbps: float,
+    target_ratio: float,
+) -> float:
+    return round(target_ratio * phy_possible_mbps, 1)
 
 
 LinkMetricKey = Literal[
@@ -158,6 +169,7 @@ class MetricStatsDict(TypedDict):
 
 class LinkMetricsDict(TypedDict):
     ap_rssi: MetricStatsDict
+    ap_rssi_per_chain: NotRequired[list[MetricStatsDict]]
     ap_snr: MetricStatsDict
     ap_tx_rate_mbps: MetricStatsDict
     ap_rx_rate_mbps: MetricStatsDict
@@ -302,6 +314,7 @@ class LinkMetricSummary:
     phy_mode: str | None
     nss: int | None
     samples: list[LinkMetricSample]
+    ap_rssi_per_chain: Sequence[MetricStats]
 
     @classmethod
     def from_samples(cls, samples: list[LinkMetricSample]) -> LinkMetricSummary:
@@ -319,10 +332,25 @@ class LinkMetricSummary:
                 nss = s.ap_nss
                 break
 
+        chain_samples = tuple(
+            s.ap_rssi_per_chain for s in samples if s.ap_rssi_per_chain
+        )
+        if chain_samples:
+            num_chains = min(len(c) for c in chain_samples)
+            ap_rssi_per_chain = tuple(
+                MetricStats.from_values(
+                    [c[i] for c in chain_samples], round_digits=1
+                )
+                for i in range(num_chains)
+            )
+        else:
+            ap_rssi_per_chain = ()
+
         return cls(
             ap_rssi=MetricStats.from_values(
                 [s.ap_rssi for s in samples], round_digits=1
             ),
+            ap_rssi_per_chain=ap_rssi_per_chain,
             ap_snr=MetricStats.from_values(
                 [s.ap_snr for s in samples], round_digits=1
             ),
@@ -359,16 +387,11 @@ class LinkMetricSummary:
         mode_str = self.phy_mode or "N/A"
         nss_str = str(self.nss) if self.nss is not None else "N/A"
 
-        chain_samples = tuple(
-            s.ap_rssi_per_chain for s in self.samples if s.ap_rssi_per_chain
-        )
-        if chain_samples:
-            num_chains = min(len(c) for c in chain_samples)
-            chain_avgs = tuple(
-                round(sum(c[i] for c in chain_samples) / len(chain_samples), 1)
-                for i in range(num_chains)
+        if self.ap_rssi_per_chain:
+            formatted_chains = ", ".join(
+                f"{chain.avg:.1f}" if chain.avg is not None else "N/A"
+                for chain in self.ap_rssi_per_chain
             )
-            formatted_chains = ", ".join(f"{avg:.1f}" for avg in chain_avgs)
             chain_str = f", Chains: [{formatted_chains}] dBm"
         else:
             chain_str = ""
@@ -438,6 +461,9 @@ class LinkMetricSummary:
     def to_link_metrics_dict(self) -> LinkMetricsDict:
         return {
             "ap_rssi": self.ap_rssi.to_dict(),
+            "ap_rssi_per_chain": [
+                chain.to_dict() for chain in self.ap_rssi_per_chain
+            ],
             "ap_snr": self.ap_snr.to_dict(),
             "ap_tx_rate_mbps": self.ap_tx_rate_mbps.to_dict(),
             "ap_rx_rate_mbps": self.ap_rx_rate_mbps.to_dict(),
@@ -609,15 +635,23 @@ def compute_phy_avg_pct(measurement: MeasurementRecord) -> float | None:
     return round((avg_rate / phy_possible_mbps) * 100.0, 1)
 
 
-def is_phy_rate_below_target(measurement: MeasurementRecord) -> bool:
+def is_phy_rate_below_target(
+    measurement: MeasurementRecord,
+    target_ratio: float,
+) -> bool:
     phy_possible = measurement["phy_possible_mbps"]
     avg_rate = get_phy_avg_mbps(measurement)
-    return avg_rate is None or avg_rate < phy_rate_target_mbps(phy_possible)
+    return avg_rate is None or avg_rate < phy_rate_target_mbps(
+        phy_possible, target_ratio=target_ratio
+    )
 
 
-def has_phy_rate_below_target(measurements: MeasurementsByDirection) -> bool:
+def has_phy_rate_below_target(
+    measurements: MeasurementsByDirection,
+    target_ratio: float,
+) -> bool:
     return any(
-        is_phy_rate_below_target(measurement)
+        is_phy_rate_below_target(measurement, target_ratio=target_ratio)
         for measurement in (
             measurements["tcp_tx"],
             measurements["tcp_rx"],
@@ -708,11 +742,14 @@ def _log_measurement_result(
     mbps: float,
     metrics: LinkMetricSummary,
     phy_possible_mbps: float,
+    phy_target_ratio: float,
 ) -> None:
-    target_mbps = phy_rate_target_mbps(phy_possible_mbps)
+    target_mbps = phy_rate_target_mbps(
+        phy_possible_mbps, target_ratio=phy_target_ratio
+    )
     phy_target = (
         f" | PHY Theoretical max: {phy_possible_mbps:.1f} Mbps, "
-        f"PHY target ({PHY_RATE_TARGET_RATIO:.0%}): {target_mbps:.1f} Mbps"
+        f"PHY target ({phy_target_ratio:.0%}): {target_mbps:.1f} Mbps"
     )
     logger.info(
         f"{test_label} Result: {mbps} Mbps | {metrics.format_summary()}{phy_target}"
@@ -735,54 +772,106 @@ def _log_udp_correction(
     )
 
 
-async def _measure_link_metrics(
-    openwrt_ap: OpenWrtAP | None,
-    access_point: AccessPoint | None,
+async def sample_dut_link_metrics(
+    iface: wlan_core.ClientIface,
+) -> DutLinkMetrics:
+    """Samples RSSI and TX PHY rate from a Fuchsia WLAN client interface."""
+    signal_report = await iface.get_signal_report()
+    conn_report = getattr(signal_report, "connection_signal_report", None)
+    if conn_report is None:
+        raise signals.TestFailure(
+            f"DUT signal report missing connection_signal_report: {signal_report}"
+        )
+    dut_rssi = getattr(conn_report, "rssi_dbm", None)
+    if dut_rssi is None:
+        raise signals.TestFailure(
+            f"DUT connection signal report missing rssi_dbm: {conn_report}"
+        )
+
+    tx_rate_500kbps = getattr(conn_report, "tx_rate_500kbps", None)
+    if tx_rate_500kbps is None:
+        raise signals.TestFailure(
+            f"DUT connection signal report missing tx_rate_500kbps: {conn_report}"
+        )
+    asserts.assert_greater(
+        tx_rate_500kbps,
+        0,
+        f"DUT connection signal report non-positive tx_rate_500kbps: {tx_rate_500kbps}",
+    )
+    # Note: ConnectionSignalReport does not include an RX rate, so
+    # rx_rate_mbps remains None.
+    return DutLinkMetrics(
+        rssi=dut_rssi,
+        tx_rate_mbps=round(tx_rate_500kbps * 0.5, 2),
+    )
+
+
+async def run_fuchsia_iperf_client(
+    ffx: ffx_transport.FFX,
+    args: Sequence[str],
+    *,
+    timeout: float,
+) -> str:
+    """Runs iperf3 on a Fuchsia DUT over ffx with a bounded shell timeout."""
+    cmd = f"iperf3 {' '.join(args)}"
+    return await asyncio.to_thread(ffx.run_shell_cmd, cmd=cmd, timeout=timeout)
+
+
+async def query_ap_sta_status(
+    *,
+    ap: OpenWrtAP | AccessPoint,
+    dut_mac: MacAddress,
+    band: Band,
+) -> OpenWrtStationStatus | HostapdStationStatus:
+    """Queries station telemetry for a connected DUT from OpenWrt or legacy AP."""
+    if isinstance(ap, OpenWrtAP):
+        return await asyncio.to_thread(ap.get_sta_status, dut_mac, band)
+    if isinstance(ap, AccessPoint):
+        ap_iface = ap.wlan_2g if band == Band.BAND_2G else ap.wlan_5g
+        return await asyncio.to_thread(ap.get_sta_status, ap_iface, dut_mac)
+    raise RuntimeError(f"Unsupported AP controller: {type(ap)}")
+
+
+async def measure_link_metrics(
+    ap: OpenWrtAP | AccessPoint,
     dut_mac: MacAddress,
     band: Band,
     sample_dut_metrics: DutMetricsSampler,
+    *,
+    require_phy_rates: bool,
 ) -> LinkMetricSample:
+    """Samples AP and DUT link metrics for a connected client."""
     metrics = LinkMetricSample()
 
     # 1. Query AP perspective
-    ap_status: OpenWrtStationStatus | HostapdStationStatus
-    if openwrt_ap is not None:
-        ap_status = await asyncio.to_thread(
-            openwrt_ap.get_sta_status, dut_mac, band
-        )
-    elif isinstance(access_point, AccessPoint):
-        ap_iface = (
-            access_point.wlan_2g
-            if band == Band.BAND_2G
-            else access_point.wlan_5g
-        )
-        ap_status = await asyncio.to_thread(
-            access_point.get_sta_status, ap_iface, dut_mac
-        )
-    else:
-        raise RuntimeError("No AP controller available to query station status")
+    ap_status = await query_ap_sta_status(
+        ap=ap,
+        dut_mac=dut_mac,
+        band=band,
+    )
     if ap_status.rssi is None:
         raise signals.TestFailure(
             f"Expected AP RSSI to be present for {dut_mac}: {ap_status}"
         )
-    if ap_status.tx_rate_mbps is None:
-        raise signals.TestFailure(
-            f"Expected AP TX PHY rate to be present for {dut_mac}: {ap_status}"
+    if require_phy_rates:
+        if ap_status.tx_rate_mbps is None:
+            raise signals.TestFailure(
+                f"Expected AP TX PHY rate to be present for {dut_mac}: {ap_status}"
+            )
+        asserts.assert_greater(
+            ap_status.tx_rate_mbps,
+            0,
+            f"Expected positive AP TX PHY rate for {dut_mac}: {ap_status}",
         )
-    asserts.assert_greater(
-        ap_status.tx_rate_mbps,
-        0,
-        f"Expected positive AP TX PHY rate for {dut_mac}: {ap_status}",
-    )
-    if ap_status.rx_rate_mbps is None:
-        raise signals.TestFailure(
-            f"Expected AP RX PHY rate to be present for {dut_mac}: {ap_status}"
+        if ap_status.rx_rate_mbps is None:
+            raise signals.TestFailure(
+                f"Expected AP RX PHY rate to be present for {dut_mac}: {ap_status}"
+            )
+        asserts.assert_greater(
+            ap_status.rx_rate_mbps,
+            0,
+            f"Expected positive AP RX PHY rate for {dut_mac}: {ap_status}",
         )
-    asserts.assert_greater(
-        ap_status.rx_rate_mbps,
-        0,
-        f"Expected positive AP RX PHY rate for {dut_mac}: {ap_status}",
-    )
     metrics.ap_rssi = ap_status.rssi
     metrics.ap_rssi_per_chain = (
         ap_status.rssi_per_chain
@@ -804,7 +893,7 @@ async def _measure_link_metrics(
     return metrics
 
 
-def _parse_iperf_json(output: str) -> dict[str, Any]:
+def parse_iperf_json(output: str) -> dict[str, Any]:
     try:
         data: dict[str, Any] = json.loads(output)
     except json.JSONDecodeError as e:
@@ -877,6 +966,12 @@ async def get_iperf_throughput_bps(
     if reverse:
         args.append("--reverse")
 
+    ap: OpenWrtAP | AccessPoint | None = (
+        openwrt_ap if openwrt_ap is not None else access_point
+    )
+    if ap is None:
+        raise RuntimeError("No AP controller available to query station status")
+
     # Launch iperf3 in the background so link measurements can be taken mid-test
     iperf_task = asyncio.create_task(run_iperf_client(args))
 
@@ -899,24 +994,24 @@ async def get_iperf_throughput_bps(
                 break
 
             samples.append(
-                await _measure_link_metrics(
-                    openwrt_ap,
-                    access_point,
+                await measure_link_metrics(
+                    ap,
                     dut_mac,
                     band,
                     sample_dut_metrics,
+                    require_phy_rates=True,
                 )
             )
 
         # Wait for iperf3 to complete
         output = await iperf_task
-    except Exception:
+    finally:
         if not iperf_task.done():
             iperf_task.cancel()
-        raise
+        await asyncio.gather(iperf_task, return_exceptions=True)
 
     # Check for iperf3 errors before verifying samples were collected
-    data = _parse_iperf_json(output)
+    data = parse_iperf_json(output)
 
     asserts.assert_true(samples, "Expected at least one link metrics sample")
     metrics = LinkMetricSummary.from_samples(samples)
@@ -980,6 +1075,7 @@ async def run_iperf_measurements(
     max_phy_mbps: float,
     run_iperf_client: IperfClientRunner,
     sample_dut_metrics: DutMetricsSampler,
+    phy_target_ratio: float,
     access_point: AccessPoint | None = None,
 ) -> MeasurementsByDirection:
     udp_bandwidth = get_target_udp_bandwidth(channel_bandwidth)
@@ -1002,6 +1098,7 @@ async def run_iperf_measurements(
         tcp_tx_record["throughput_mbps"],
         tcp_tx_metrics,
         max_phy_mbps,
+        phy_target_ratio=phy_target_ratio,
     )
 
     async def _wait_for_legacy_iperf_listener() -> None:
@@ -1036,7 +1133,7 @@ async def run_iperf_measurements(
                 "--reverse",
             ]
         )
-        _parse_iperf_json(warmup_output)
+        parse_iperf_json(warmup_output)
 
     await _wait_for_legacy_iperf_listener()
     tcp_rx, tcp_rx_metrics = await get_iperf_throughput_bps(
@@ -1058,6 +1155,7 @@ async def run_iperf_measurements(
         tcp_rx_record["throughput_mbps"],
         tcp_rx_metrics,
         max_phy_mbps,
+        phy_target_ratio=phy_target_ratio,
     )
 
     await _wait_for_legacy_iperf_listener()
@@ -1082,6 +1180,7 @@ async def run_iperf_measurements(
         udp_tx_record["throughput_mbps"],
         udp_tx_metrics,
         max_phy_mbps,
+        phy_target_ratio=phy_target_ratio,
     )
 
     await _wait_for_legacy_iperf_listener()
@@ -1106,6 +1205,7 @@ async def run_iperf_measurements(
         udp_rx_record["throughput_mbps"],
         udp_rx_metrics,
         max_phy_mbps,
+        phy_target_ratio=phy_target_ratio,
     )
 
     return {
@@ -1120,8 +1220,10 @@ def assert_phy_rate_targets(
     measurements: MeasurementsByDirection,
     max_phy_mbps: float,
     dut_board: str,
+    *,
+    target_ratio: float,
 ) -> None:
-    target_mbps = phy_rate_target_mbps(max_phy_mbps)
+    target_mbps = phy_rate_target_mbps(max_phy_mbps, target_ratio=target_ratio)
     failures: list[str] = []
     for label, record in [
         ("TCP TX", measurements["tcp_tx"]),
@@ -1129,7 +1231,7 @@ def assert_phy_rate_targets(
         ("UDP TX", measurements["udp_tx"]),
         ("UDP RX", measurements["udp_rx"]),
     ]:
-        if is_phy_rate_below_target(record):
+        if is_phy_rate_below_target(record, target_ratio=target_ratio):
             # `direction` is relative to the DUT, and the DUT does not
             # always report RX PHY rates. Check the AP's rate in the
             # data-carrying direction: AP RX rate when the DUT is transmitting
@@ -1143,7 +1245,7 @@ def assert_phy_rate_targets(
             pct = compute_phy_avg_pct(record)
             failures.append(
                 f"{label}: avg PHY {avg_rate} Mbps ({pct}%) "
-                f"< {target_mbps} Mbps ({PHY_RATE_TARGET_RATIO:.0%} of {max_phy_mbps} Mbps for {dut_board})"
+                f"< {target_mbps} Mbps ({target_ratio:.0%} of {max_phy_mbps} Mbps for {dut_board})"
             )
     if failures:
         raise signals.TestFailure(
@@ -1162,10 +1264,15 @@ class ThroughputReporter:
     def __init__(
         self,
         log_path: str,
+        *,
+        publish_fuchsiaperf: bool,
+        phy_target_ratio: float,
         fuchsiaperf_suite_name: str = FUCHSIAPERF_SUITE_NAME,
     ) -> None:
         self.log_path = log_path
         self.fuchsiaperf_suite_name = fuchsiaperf_suite_name
+        self.publish_fuchsiaperf = publish_fuchsiaperf
+        self.phy_target_ratio = phy_target_ratio
         self.json_file_path = os.path.join(log_path, "throughput.json")
         self.html_file_path = os.path.join(log_path, "throughput.html")
         self.fuchsiaperf_file_path = os.path.join(
@@ -1204,7 +1311,8 @@ class ThroughputReporter:
 
     def finalize_reports(self) -> None:
         self._update_html_report()
-        self._publish_fuchsiaperf_report()
+        if self.publish_fuchsiaperf:
+            self._publish_fuchsiaperf_report()
 
     def _write_json_report(self) -> None:
         payload: ThroughputReportJson = {
@@ -1271,7 +1379,14 @@ class ThroughputReporter:
                 for m_key in LINK_METRIC_KEYS:
                     stat = link_metrics[m_key]
                     row.extend(stat[s] for s in STAT_KEYS)
-                data_rows.append((is_phy_rate_below_target(measurement), row))
+                data_rows.append(
+                    (
+                        is_phy_rate_below_target(
+                            measurement, target_ratio=self.phy_target_ratio
+                        ),
+                        row,
+                    )
+                )
 
         html_lines: list[str] = [
             "<!DOCTYPE html>",
@@ -1388,7 +1503,9 @@ class ThroughputReporter:
             if not test_case.get("is_primary_ap", True):
                 continue
             measurements = test_case["measurements"]
-            if has_phy_rate_below_target(measurements):
+            if has_phy_rate_below_target(
+                measurements, target_ratio=self.phy_target_ratio
+            ):
                 logger.info(
                     f"Skipping fuchsiaperf publish for ch{test_case['channel']}_"
                     f"{test_case['channel_bandwidth']}mhz: PHY rate below target"
