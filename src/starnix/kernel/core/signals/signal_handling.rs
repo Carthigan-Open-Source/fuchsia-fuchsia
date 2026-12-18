@@ -88,7 +88,7 @@ pub fn send_signal(task: &Task, signal_info: SignalInfo) -> Result<(), Errno> {
     )
 }
 
-pub fn send_freeze_signal(task: &Task, waiter: Waiter) -> Result<(), Errno> {
+pub fn send_freeze_signal(task: &Task) -> Result<(), Errno> {
     let state = task.write();
     if !task.is_running() || task.flags().contains(TaskFlags::EXITED) {
         return Ok(());
@@ -96,7 +96,7 @@ pub fn send_freeze_signal(task: &Task, waiter: Waiter) -> Result<(), Errno> {
     send_signal_prio(
         task,
         state,
-        KernelSignalInfo::Freeze(waiter),
+        KernelSignalInfo::Freeze,
         SignalPriority::First,
         /* force_wake = */ true,
     )
@@ -171,7 +171,7 @@ fn send_signal_prio<'a>(
                     Some(action),
                 )
             }
-            KernelSignalInfo::Freeze(_) => (None, None, false, false, false, None, None),
+            KernelSignalInfo::Freeze => (None, None, false, false, false, None, None),
         };
 
     if is_real_time
@@ -205,8 +205,8 @@ fn send_signal_prio<'a>(
                     enqueued = task_state.enqueue_signal(signal_info.clone());
                 }
             }
-            KernelSignalInfo::Freeze(waiter) => {
-                task_state.enqueue_kernel_signal(KernelSignal::Freeze(waiter));
+            KernelSignalInfo::Freeze => {
+                task_state.enqueue_kernel_signal(KernelSignal::Freeze);
                 enqueued = true;
             }
         }
@@ -302,59 +302,77 @@ pub fn action_for_signal(siginfo: &SignalInfo, sigaction: sigaction_t) -> Delive
 
 /// Dequeues and handles a pending signal for `current_task`.
 pub fn dequeue_signal(current_task: &mut CurrentTask) {
-    if !current_task.task.should_check_for_pending_signals() {
-        return;
-    }
-
-    let group_state = current_task.task.thread_group().read();
-    let mut task_state = current_task.task.write();
-    // This code is occasionally executed as the task is stopping. Stopping /
-    // stopped threads should not get signals.
-    if group_state.base.load_stopped().is_stopping_or_stopped()
-        || current_task.task.load_stopped().is_stopping_or_stopped()
-    {
-        return;
-    }
-
-    // If there is a kernel signal needs to handle, deliver the signal right away.
-    let kernel_signal = task_state.take_kernel_signal();
-    let siginfo = if kernel_signal.is_some() { None } else { task_state.take_any_signal() };
-    prepare_to_restart_syscall(
-        &mut current_task.thread_state,
-        siginfo
-            .as_ref()
-            .map(|siginfo| current_task.task.thread_group().signal_actions().get(siginfo.signal)),
-    );
-
-    if let Some(ref siginfo) = siginfo {
-        if task_state.ptrace_on_signal_consume() && siginfo.signal != SIGKILL {
-            // Indicate we will be stopping for ptrace at the next opportunity.
-            // Whether you actually deliver the signal is now up to ptrace, so
-            // we can return.
-            task_state.set_stopped(
-                StopState::SignalDeliveryStopping,
-                Some(siginfo.clone()),
-                None,
-                None,
-            );
+    loop {
+        if !current_task.task.should_check_for_pending_signals() {
             return;
         }
+
+        let group_state = current_task.task.thread_group().read();
+        let mut task_state = current_task.task.write();
+        // This code is occasionally executed as the task is stopping. Stopping /
+        // stopped threads should not get signals.
+        if group_state.base.load_stopped().is_stopping_or_stopped()
+            || current_task.task.load_stopped().is_stopping_or_stopped()
+        {
+            return;
+        }
+
+        // Handle pending freeze signals before restarting syscalls or restoring a temporary signal
+        // mask, then loop to deliver any remaining signals before returning to userspace.
+        if let Some(kernel_signal) = task_state.take_kernel_signal() {
+            let KernelSignal::Freeze = kernel_signal;
+            let waiter = Waiter::new();
+            // Record the freeze waiter before dropping `task_state` so a concurrent `thaw()`
+            // during the transition into `waiter.freeze()` still notifies it.
+            task_state.set_active_freeze_waiter(waiter.clone());
+            drop(task_state);
+            drop(group_state);
+            let _clear_freeze_waiter = scopeguard::guard((), |()| {
+                current_task.write().clear_active_freeze_waiter();
+            });
+
+            waiter.freeze(current_task);
+            drop(_clear_freeze_waiter);
+            if current_task.is_exitted() {
+                return;
+            }
+            continue;
+        }
+
+        let siginfo = task_state.take_any_signal();
+        prepare_to_restart_syscall(
+            &mut current_task.thread_state,
+            siginfo.as_ref().map(|siginfo| {
+                current_task.task.thread_group().signal_actions().get(siginfo.signal)
+            }),
+        );
+
+        if let Some(ref siginfo) = siginfo {
+            if task_state.ptrace_on_signal_consume() && siginfo.signal != SIGKILL {
+                // Indicate we will be stopping for ptrace at the next opportunity.
+                // Whether you actually deliver the signal is now up to ptrace, so
+                // we can return.
+                task_state.set_stopped(
+                    StopState::SignalDeliveryStopping,
+                    Some(siginfo.clone()),
+                    None,
+                    None,
+                );
+                return;
+            }
+        }
+
+        // A syscall may have been waiting with a temporary mask which should be used to dequeue the
+        // signal, but after the signal has been dequeued the old mask should be restored.
+        task_state.restore_signal_mask();
+        drop(group_state);
+
+        if let Some(siginfo) = siginfo {
+            let outcome = deliver_signal(current_task, task_state, siginfo, None);
+            outcome.apply(current_task);
+        }
+        return;
     }
-
-    // A syscall may have been waiting with a temporary mask which should be used to dequeue the
-    // signal, but after the signal has been dequeued the old mask should be restored.
-    task_state.restore_signal_mask();
-    drop(group_state);
-
-    if let Some(kernel_signal) = kernel_signal {
-        let KernelSignal::Freeze(waiter) = kernel_signal;
-        drop(task_state);
-
-        waiter.freeze(current_task);
-    } else if let Some(siginfo) = siginfo {
-        let outcome = deliver_signal(current_task, task_state, siginfo, None);
-        outcome.apply(current_task);
-    };
 }
 
 struct SignalHandlerState {
@@ -808,6 +826,33 @@ mod tests {
                 current_task.thread_state.registers.instruction_pointer_register(),
                 HANDLER_ADDRESS.ptr() as u64
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dequeue_signal_delivers_user_signal_after_freeze() {
+        spawn_kernel_and_run(async |current_task| {
+            let mut child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            {
+                let mut state = child.write();
+                state.enqueue_kernel_signal(KernelSignal::Freeze);
+                state.enqueue_signal(SignalInfo::kernel(SIGTERM));
+            }
+
+            let child_task = Arc::clone(&child.task);
+            let thawer = std::thread::spawn(move || {
+                while !child_task.read().is_frozen() {
+                    std::thread::yield_now();
+                }
+                child_task.write().thaw();
+            });
+
+            dequeue_signal(&mut child);
+            thawer.join().expect("join thawer");
+
+            assert_eq!(child.exit_status(), Some(ExitStatus::Kill(SIGTERM)));
+            assert!(!child.read().is_frozen());
         })
         .await;
     }

@@ -3876,10 +3876,11 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_clone_in_frozen_cgroup_enqueues_freeze_signal() {
+    async fn test_clone_in_frozen_cgroup_enqueues_freeze_signal_and_thaws_on_migrate() {
         spawn_kernel_and_run(async move |current_task| {
             let root = &current_task.kernel().cgroups.cgroup2;
             let frozen = root.new_child("frozen".into()).expect("create frozen cgroup");
+            let unfrozen = root.new_child("unfrozen".into()).expect("create unfrozen cgroup");
 
             let parent = current_task.clone_task_for_test(0, Some(SIGCHLD));
             frozen.add_process(parent.thread_group()).expect("add parent to frozen cgroup");
@@ -3888,7 +3889,7 @@ mod tests {
             let child_proc = parent.clone_task_for_test(0, Some(SIGCHLD));
             assert_matches!(
                 child_proc.read().kernel_signals_for_test().front(),
-                Some(KernelSignal::Freeze(_))
+                Some(KernelSignal::Freeze)
             );
             assert!(child_proc.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
             assert!(frozen.get_pids(current_task.kernel()).contains(&child_proc.pid));
@@ -3897,9 +3898,15 @@ mod tests {
                 parent.clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
             assert_matches!(
                 child_thread.read().kernel_signals_for_test().front(),
-                Some(KernelSignal::Freeze(_))
+                Some(KernelSignal::Freeze)
             );
             assert!(child_thread.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+
+            unfrozen
+                .add_process(child_proc.thread_group())
+                .expect("migrate child_proc to unfrozen cgroup");
+            assert!(child_proc.read().kernel_signals_for_test().is_empty());
+            assert!(!child_proc.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
 
             frozen.thaw();
         })
