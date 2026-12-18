@@ -830,7 +830,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/testing/fake-powersensor:fake_power_sensor_package",
+        "//src/power/testing/fake-powersensor:fake_power_sensor_package",
     ],
     core_shards = [
         "//src/power/testing/fake-powersensor:meta/fake-power-sensor.core_shard.cml",

@@ -283,7 +283,7 @@ group("fake_battery_driver") {
 }
 
 group("fake_power_sensor") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/testing/fake-powersensor:fake_power_sensor_package" ]
+  deps = []
 }
 
 group("fake_display_stack_host") {
