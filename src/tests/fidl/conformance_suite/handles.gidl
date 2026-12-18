@@ -653,7 +653,7 @@ success("ChannelMaxUnknownHandlesStored") {
 }
 
 encode_success("EncodeHandleTypeAndRightsComeFromFIDL") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -754,7 +754,7 @@ decode_failure("DecodeHandleHasTooFewRights") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with structs, which may have different behavior than other types.
 encode_success("EncodeArrayOfVectorOfEventInStruct") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -777,7 +777,7 @@ encode_success("EncodeArrayOfVectorOfEventInStruct") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with structs, which may have different behavior than other types.
 encode_success("EncodeVectorOfArrayOfEventInStruct") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -800,7 +800,7 @@ encode_success("EncodeVectorOfArrayOfEventInStruct") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with tables, which may have different behavior than other types.
 encode_success("EncodeArrayOfVectorOfEventInTable") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -832,7 +832,7 @@ encode_success("EncodeArrayOfVectorOfEventInTable") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with tables, which may have different behavior than other types.
 encode_success("EncodeVectorOfArrayOfEventInTable") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -864,7 +864,7 @@ encode_success("EncodeVectorOfArrayOfEventInTable") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with unions, which may have different behavior than other types.
 encode_success("EncodeArrayOfVectorOfEventInUnion") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -894,7 +894,7 @@ encode_success("EncodeArrayOfVectorOfEventInUnion") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with unions, which may have different behavior than other types.
 encode_success("EncodeVectorOfArrayOfEventInUnion") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
