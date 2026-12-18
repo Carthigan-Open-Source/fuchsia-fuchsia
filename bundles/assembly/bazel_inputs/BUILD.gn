@@ -686,8 +686,6 @@ group("common_standard") {
     ":global_metrics_registry_pb",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
-    "//bundles/assembly/bazel_inputs/src/diagnostics/persistence:diagnostics-persistence",
-    "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
     "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
   ]
 }
@@ -708,8 +706,7 @@ group("standard_eng") {
 }
 
 group("standard_userdebug_and_eng") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect" ]
+  deps = []
 }
 
 group("memory_monitor") {
@@ -1454,7 +1451,12 @@ group("gnss") {
 }
 
 group("resources") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/diagnostics/sampler:default-config",
-  ]
+  deps = [ ":sampler_default_config" ]
+}
+
+bazel_input_file("sampler_default_config") {
+  generator = "//src/diagnostics/config/sampler:default-config"
+  outputs =
+      [ get_label_info("//src/diagnostics/config/sampler:default-config",
+                       "target_gen_dir") + "/default_sampler_config.json5" ]
 }

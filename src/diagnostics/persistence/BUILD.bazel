@@ -47,6 +47,12 @@ fx_component(
     ],
 )
 
+fx_package(
+    name = "diagnostics-persistence",
+    components = [":diagnostics-persistence-component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fuchsia_structured_config_rust_lib(
     name = "persistence-build-config",
     cm_label = ":persistence-manifest",

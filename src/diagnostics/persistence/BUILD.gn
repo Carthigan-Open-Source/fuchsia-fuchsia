@@ -2,14 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-# Kept in GN because cutting this package over to Bazel exceeded the
-# binary size creep budget on smart_display_userdebug.astro-release-build_only.
-fuchsia_package("diagnostics-persistence") {
-  deps = [ ":diagnostics-persistence-component" ]
-}
-
 group("tests") {
   testonly = true
   deps = [ ":diagnostics-persistence-tests-package" ]

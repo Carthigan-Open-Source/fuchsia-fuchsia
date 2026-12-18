@@ -2413,8 +2413,8 @@ assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
         # Diagnostics
-        "//bundles/assembly/bazel_inputs/src/diagnostics/persistence:diagnostics-persistence",
-        "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
+        "//src/diagnostics/persistence:diagnostics-persistence",
+        "//src/diagnostics/sampler:sampler",
         # Internationalization
         "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
         # Activity
@@ -2555,7 +2555,7 @@ assembly_input_bundle(
         "standard::eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect",
+        "//src/diagnostics/detect:triage-detect",
         "//src/sys/pkg/bin/pkgctl",
         "//src/sys/pkg/bin/update",
     ],
