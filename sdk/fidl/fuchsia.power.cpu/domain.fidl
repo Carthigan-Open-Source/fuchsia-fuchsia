@@ -79,8 +79,9 @@ open protocol DomainController {
     /// this domain's `available_frequencies_hz` list retrieved via
     /// [`ListDomains`].
     ///
-    /// If no floor lease is currently active, this will return the index that
-    /// corresponds to the lowest available frequency for this domain.
+    /// If no floor lease or active boot-time minimum floor is in effect, this
+    /// will return the index that corresponds to the lowest available frequency
+    /// for this domain.
     ///
     /// If `domain_id` is invalid, INVALID_ARGUMENTS is returned.
     flexible GetMinFrequency(struct {
@@ -88,6 +89,31 @@ open protocol DomainController {
     }) -> (struct {
         min_frequency_index uint64;
     }) error DomainControllerError;
+
+    /// Permanently clears the boot-time minimum frequency floor on `domain_id`.
+    ///
+    /// Intended for platform or guest boot initialization (such as Starnix) to
+    /// release the initial boot floor once early boot completes. Runtime callers
+    /// should use [`fuchsia.power.cpu.manager/Boost`] or [`LeaseMinFrequency`]
+    /// instead.
+    ///
+    /// Once cleared, the boot floor cannot be re-armed and repeated calls are
+    /// no-ops (unlike [`ClearMaxFrequency`], which clears legacy
+    /// [`SetMaxFrequency`] limits that can be re-set). Calls on domains with no
+    /// boot floor configured are also no-ops. Runtime floor leases acquired via
+    /// [`LeaseMinFrequency`] and active `fuchsia.power.cpu.manager/Boost`
+    /// requests remain unaffected.
+    ///
+    /// On success, the boot floor stops contributing to [`GetMinFrequency`]
+    /// immediately, but any resulting frequency drop may complete
+    /// asynchronously after this call returns.
+    ///
+    /// If `domain_id` is invalid, INVALID_ARGUMENTS is returned.
+    /// If the server fails to release the boot floor, INTERNAL is returned and
+    /// the boot floor remains in effect, so callers may retry.
+    flexible ClearBootMinFrequency(struct {
+        domain_id uint64;
+    }) -> () error DomainControllerError;
 
     /// Acquires a ceiling lease on `domain_id` capping its maximum operating
     /// point at `frequency_index`.

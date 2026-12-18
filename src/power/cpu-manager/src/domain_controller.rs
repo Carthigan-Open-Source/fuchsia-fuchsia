@@ -31,6 +31,7 @@ use std::rc::Rc;
 ///     - SetMaxFrequency
 ///     - LeaseMaxFrequency
 ///     - GetMinFrequency
+///     - ClearBootMinFrequency
 ///     - LeaseMinFrequency
 ///
 /// FIDL dependencies: No direct dependencies
@@ -279,6 +280,41 @@ impl DomainController {
 
                     if let Err(e) = responder.send(Ok(min_frequency_index as u64)) {
                         error!("Failed to send GetMinFrequency response to client: {:?}", e);
+                        continue;
+                    }
+                }
+                fcpu::DomainControllerRequest::ClearBootMinFrequency { domain_id, responder } => {
+                    if !domain_info_map.contains_key(&domain_id) {
+                        let _ = responder.send(Err(fcpu::DomainControllerError::InvalidArguments));
+                        continue;
+                    }
+
+                    match cpu_manager_main
+                        .handle_message(&Message::ClearBootMinFrequency(domain_id))
+                        .await
+                    {
+                        Ok(MessageReturn::ClearBootMinFrequency) => {}
+                        Err(CpuManagerError::InvalidArgument(e)) => {
+                            warn!(
+                                "Invalid arguments to ClearBootMinFrequency for domain {}: {}",
+                                domain_id, e
+                            );
+                            let _ =
+                                responder.send(Err(fcpu::DomainControllerError::InvalidArguments));
+                            continue;
+                        }
+                        e => {
+                            error!(
+                                "Failed to clear boot min frequency for domain {}: {:?}",
+                                domain_id, e
+                            );
+                            let _ = responder.send(Err(fcpu::DomainControllerError::Internal));
+                            continue;
+                        }
+                    };
+
+                    if let Err(e) = responder.send(Ok(())) {
+                        error!("Failed to send ClearBootMinFrequency response to client: {:?}", e);
                         continue;
                     }
                 }
@@ -537,6 +573,10 @@ mod tests {
                     Ok(MessageReturn::GetMinFrequency(default_min_frequency_index)),
                 ),
                 (
+                    MessageMatcher::Eq(Message::ClearBootMinFrequency(expected_domain_id)),
+                    Ok(MessageReturn::ClearBootMinFrequency),
+                ),
+                (
                     MessageMatcher::Eq(Message::LeaseMinFrequency(
                         expected_domain_id,
                         new_min_frequency_index,
@@ -595,6 +635,11 @@ mod tests {
                     .unwrap()
                     .unwrap()
             );
+            domain_controller_proxy
+                .clear_boot_min_frequency(expected_domain_id)
+                .await
+                .unwrap()
+                .unwrap();
             let _min_lease = domain_controller_proxy
                 .lease_min_frequency(expected_domain_id, new_min_frequency_index, "test_min_lease")
                 .await
@@ -654,6 +699,18 @@ mod tests {
                     )),
                     Err(CpuManagerError::InvalidArgument("out of bounds".to_string())),
                 ),
+                (
+                    MessageMatcher::Eq(Message::ClearBootMinFrequency(valid_domain_id)),
+                    Err(CpuManagerError::InvalidArgument("bad cluster".to_string())),
+                ),
+                (
+                    MessageMatcher::Eq(Message::ClearBootMinFrequency(valid_domain_id)),
+                    Err(CpuManagerError::GenericError(anyhow::anyhow!("boom"))),
+                ),
+                (
+                    MessageMatcher::Eq(Message::ClearBootMinFrequency(valid_domain_id)),
+                    Ok(MessageReturn::GetMinFrequency(0)),
+                ),
             ],
         );
 
@@ -690,6 +747,10 @@ mod tests {
             );
             assert_eq!(
                 Err(fcpu::DomainControllerError::InvalidArguments),
+                domain_controller_proxy.clear_boot_min_frequency(unknown_domain_id).await.unwrap()
+            );
+            assert_eq!(
+                Err(fcpu::DomainControllerError::InvalidArguments),
                 domain_controller_proxy
                     .lease_max_frequency(unknown_domain_id, 0, "test_max_lease")
                     .await
@@ -723,6 +784,18 @@ mod tests {
                     .lease_min_frequency(valid_domain_id, invalid_frequency_index, "test_min_lease")
                     .await
                     .unwrap()
+            );
+            assert_eq!(
+                Err(fcpu::DomainControllerError::InvalidArguments),
+                domain_controller_proxy.clear_boot_min_frequency(valid_domain_id).await.unwrap()
+            );
+            assert_eq!(
+                Err(fcpu::DomainControllerError::Internal),
+                domain_controller_proxy.clear_boot_min_frequency(valid_domain_id).await.unwrap()
+            );
+            assert_eq!(
+                Err(fcpu::DomainControllerError::Internal),
+                domain_controller_proxy.clear_boot_min_frequency(valid_domain_id).await.unwrap()
             );
         }
 
