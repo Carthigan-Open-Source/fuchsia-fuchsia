@@ -1692,7 +1692,6 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
   if (!IsValidDeviceId(device_id) || !IsValidEndpointAddress(ep_addr) || ep_addr == 0) {
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
   }
-  auto context = command_ring_.AllocateContext();
   auto state = GetDeviceState(device_id);
   if (!state) {
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
@@ -1700,11 +1699,25 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
   }
   uint8_t index = XhciEndpointIndex(ep_addr);
   uint32_t prev_context_entries;
-  TRB trb;
+  uint64_t ring_token;
+  TRBPromise disable_promise;
   {
     fbl::AutoLock _(&state->transaction_lock());
     if (state->IsDisconnecting() || IsHaltedOrStopping() || !state->GetInputContext()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+    }
+    // Disabling an already-disabled endpoint is a no-op. Callers may disable on both an
+    // interface alt-setting change and an endpoint close.
+    Endpoint* target_ep = state->TryGetEndpoint(index - 1);
+    if (!target_ep || !target_ep->transfer_ring().active()) {
+      return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+    }
+    // Identifies the ring this call disables. If the token has changed when the command
+    // completes, that ring is gone and the endpoint has been enabled again with a new one.
+    ring_token = target_ep->transfer_ring().token();
+    auto context = command_ring_.AllocateContext();
+    if (!context) {
+      return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
     }
     const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
     // Set the Drop Context flag for the disabled endpoint and A0 = 1 for the Slot Context,
@@ -1725,15 +1738,19 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
     slot_context.set_CONTEXT_ENTRIES(max_context_entries);
     WriteSlotContext(input_context, slot_size_bytes_, slot_context);
     WriteInputControlContext(input_context, {.drop_flags = 1u << (index + 1), .add_flags = 1});
+    TRB trb;
     trb.ptr = input_context.phys()[0];
     Control::Get()
         .FromValue((device_id + 1) << 24)
         .set_Type(Control::ConfigureEndpointCommand)
         .ToTrb(&trb);
+    DataMemoryBarrier();
+    // See UsbHciResetEndpointAsync() for transaction_lock_ ->
+    // command_ring_.mutex_ ordering.
+    disable_promise = SubmitCommand(trb, std::move(context));
   }
   // TODO(https://fxbug.dev/42109415): Implement async support
-  DataMemoryBarrier();
-  return SubmitCommand(trb, std::move(context))
+  return disable_promise
       .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::result<void, zx_status_t> {
         auto restore_context_entries = fit::defer([=, this]() {
@@ -1755,23 +1772,55 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
         }
         auto completion = reinterpret_cast<CommandCompletionEvent*>(result.value());
         if (completion->CompletionCode() != CommandCompletionEvent::Success) {
+          {
+            // A concurrent disable of this endpoint may have finished first. The controller can
+            // then reject this command, but the ring this call set out to disable is gone, so
+            // the disable has succeeded. The slot context has been rewritten since (by that
+            // disable, and by an enable if the ring's token changed), so don't roll it back.
+            fbl::AutoLock _(&state->transaction_lock());
+            if (state->IsDisconnecting()) {
+              restore_context_entries.cancel();
+              return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+            }
+            Endpoint* ep = state->TryGetEndpoint(index - 1);
+            if (!ep || !ep->transfer_ring().active() || ep->transfer_ring().token() != ring_token) {
+              restore_context_entries.cancel();
+              return fpromise::ok();
+            }
+          }
           fdf::error("Failed to configure endpoint: CompletionCode() == {}",
                      completion->CompletionCode());
           return fpromise::error(ZX_ERR_BAD_STATE);
         }
-        fbl::AutoLock _(&state->transaction_lock());
-        if (state->IsDisconnecting()) {
+        Endpoint::ScopedTransferCompletion completion_guard;
+        fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
+        Endpoint* ep = nullptr;
+        zx_status_t deinit_status;
+        {
+          fbl::AutoLock _(&state->transaction_lock());
+          if (state->IsDisconnecting()) {
+            restore_context_entries.cancel();
+            return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+          }
           restore_context_entries.cancel();
-          return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+          ep = state->TryGetEndpoint(index - 1);
+          if (!ep || !ep->transfer_ring().active() || ep->transfer_ring().token() != ring_token) {
+            // A concurrent disable already tore down the ring this call set out to disable. If
+            // the token changed, the endpoint has been enabled again since: leave its endpoint
+            // context and its new ring alone.
+            return fpromise::ok();
+          }
+          if (state->GetInputContext()) {
+            const EndpointContext cleared_ep = {};
+            WriteEndpointContext(*state->GetInputContext(), slot_size_bytes_, index, cleared_ep);
+          }
+          // Requests still on the ring would never complete once it is torn down.
+          trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
+          deinit_status = ep->transfer_ring().Deinit();
         }
-        if (state->GetInputContext()) {
-          const EndpointContext cleared_ep = {};
-          WriteEndpointContext(*state->GetInputContext(), slot_size_bytes_, index, cleared_ep);
-        }
-        restore_context_entries.cancel();
-        zx_status_t status = state->GetEndpoint(index - 1).transfer_ring().Deinit();
+        CompleteCanceledTrbs(ep, trbs);
         // If we can't deinit the ring something is seriously wrong.
-        if (status != ZX_OK) {
+        if (deinit_status != ZX_OK) {
           return fpromise::error(ZX_ERR_BAD_STATE);
         }
         return fpromise::ok();

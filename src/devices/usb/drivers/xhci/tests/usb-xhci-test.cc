@@ -3641,6 +3641,216 @@ TEST_F(XhciMmioHarness, ResetEndpointAndCancelAllAllocateContextOomAndHaltedPrec
       run_cancel_to_dequeue(/*halt_before_dequeue=*/true, ZX_ERR_IO_NOT_PRESENT));
 }
 
+// Fixture for disabling endpoint 1 (OUT) on device 0. Its doorbell listener completes and counts
+// the Configure Endpoint commands the driver issues, and can reject a chosen one.
+class XhciDisabledEndpointHarness : public XhciMmioHarness {
+ public:
+  // Connects device 0, enables endpoint 1 and installs the doorbell listener.
+  void SetUpEnabledEndpoint() {
+    ConnectDevice(1, USB_SPEED_HIGH);
+    EnableEndpoint(0, 1, false);
+    CompleteSetupCommands();
+    SetDoorbellListener(DoorbellListener());
+  }
+
+  void EnableThenDisableEndpoint() {
+    SetUpEnabledEndpoint();
+    ASSERT_OK(Disable());
+    ASSERT_EQ(configure_endpoint_count_, 1);
+    ASSERT_FALSE(RingActive());
+  }
+
+  // Completes the Address Device and Configure Endpoint commands issued by ConnectDevice() and
+  // EnableEndpoint().
+  void CompleteSetupCommands() {
+    success_event_.set_CompletionCode(CommandCompletionEvent::Success);
+    error_event_.set_CompletionCode(CommandCompletionEvent::ContextStateError);
+    cr_ = crcr_next();
+    EXPECT_EQ(Control::FromTRB(cr_).Type(), Control::AddressDeviceCommand);
+    EXPECT_OK(CompleteCommand(cr_, &success_event_));
+    cr_ = FakeTRB::get(cr_->next);
+    EXPECT_EQ(Control::FromTRB(cr_).Type(), Control::ConfigureEndpointCommand);
+    EXPECT_OK(CompleteCommand(cr_, &success_event_));
+  }
+
+  // Completes each command the driver rings the command doorbell for and counts it.
+  fit::function<void(uint8_t, uint8_t)> DoorbellListener() {
+    return [this](uint8_t doorbell, uint8_t target) {
+      if (doorbell != 0) {
+        return;
+      }
+      cr_ = FakeTRB::get(cr_->next);
+      switch (Control::FromTRB(cr_).Type()) {
+        case Control::ConfigureEndpointCommand:
+          ++configure_endpoint_count_;
+          EXPECT_OK(CompleteCommand(cr_, configure_endpoint_count_ == rejected_configure_
+                                             ? &error_event_
+                                             : &success_event_));
+          break;
+        case Control::StopEndpointCommand:
+          EXPECT_OK(CompleteCommand(cr_, &success_event_));
+          break;
+        default:
+          break;
+      }
+    };
+  }
+
+  zx_status_t Disable() {
+    usb_endpoint_descriptor_t ep_desc = {};
+    ep_desc.b_endpoint_address = 1;
+    ep_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+    // UsbHciEnableEndpoint() disables the endpoint when `enable` is false.
+    return driver_test().driver()->UsbHciEnableEndpoint(0, &ep_desc, nullptr, /*enable=*/false);
+  }
+
+  bool RingActive() {
+    auto state = driver_test().driver()->GetDeviceState(0);
+    EXPECT_TRUE(state);
+    fbl::AutoLock l(&state->transaction_lock());
+    return state->GetEndpoint(0).transfer_ring().active();
+  }
+
+  uint64_t RingToken() {
+    auto state = driver_test().driver()->GetDeviceState(0);
+    EXPECT_TRUE(state);
+    fbl::AutoLock l(&state->transaction_lock());
+    return state->GetEndpoint(0).transfer_ring().token();
+  }
+
+  uint32_t ContextEntries() {
+    auto state = driver_test().driver()->GetDeviceState(0);
+    EXPECT_TRUE(state);
+    fbl::AutoLock l(&state->transaction_lock());
+    return ReadSlotContext(*state->GetInputContext(), driver_test().driver()->slot_size_bytes())
+        .CONTEXT_ENTRIES();
+  }
+
+  int configure_endpoint_count_ = 0;
+  // The Configure Endpoint command with this count (1-based, counted from when the doorbell
+  // listener is installed) is completed with Context State Error. 0 rejects none.
+  int rejected_configure_ = 0;
+
+ private:
+  CommandCompletionEvent success_event_;
+  CommandCompletionEvent error_event_;
+  FakeTRB* cr_ = nullptr;
+};
+
+// Disabling an endpoint twice must not fail. A client that sets its interface to the idle
+// setting (which disables the endpoint) and then closes its endpoint connection makes the driver
+// disable the endpoint a second time.
+TEST_F(XhciDisabledEndpointHarness, DisableEndpointTwiceIsNoOp) {
+  ASSERT_NO_FATAL_FAILURE(EnableThenDisableEndpoint());
+
+  EXPECT_OK(Disable());
+  EXPECT_EQ(configure_endpoint_count_, 1);
+  EXPECT_TRUE(driver_test().driver()->Running());
+}
+
+// Two disables that overlap both pass the already-disabled check, because the ring is only torn
+// down when the first command completes. The second must still succeed.
+TEST_F(XhciDisabledEndpointHarness, OverlappingDisablesBothSucceed) {
+  SetUpEnabledEndpoint();
+
+  auto first = driver_test().driver()->UsbHciDisableEndpoint(0, 1);
+  auto second = driver_test().driver()->UsbHciDisableEndpoint(0, 1);
+  EXPECT_EQ(configure_endpoint_count_, 2);
+
+  EXPECT_OK(driver_test().driver()->RunSynchronously(0, std::move(first)));
+  EXPECT_OK(driver_test().driver()->RunSynchronously(0, std::move(second)));
+  EXPECT_FALSE(RingActive());
+  EXPECT_TRUE(driver_test().driver()->Running());
+}
+
+// The controller can reject the second of two overlapping disables with Context State Error,
+// because the first already removed the endpoint. That is still a successful disable.
+TEST_F(XhciDisabledEndpointHarness, OverlappingDisableRejectedByControllerSucceeds) {
+  SetUpEnabledEndpoint();
+  rejected_configure_ = 2;
+
+  auto first = driver_test().driver()->UsbHciDisableEndpoint(0, 1);
+  auto second = driver_test().driver()->UsbHciDisableEndpoint(0, 1);
+  EXPECT_EQ(configure_endpoint_count_, 2);
+
+  // The second disable recorded CONTEXT_ENTRIES == 1, written by the first, as the value to roll
+  // back to. Enabling endpoint 2 now raises it, so a rollback by the rejected disable would
+  // visibly lower it again.
+  EnableEndpoint(0, 2, false);
+  const uint32_t entries_with_ep2 = ContextEntries();
+  ASSERT_GT(entries_with_ep2, 1u);
+
+  EXPECT_OK(driver_test().driver()->RunSynchronously(0, std::move(first)));
+  EXPECT_OK(driver_test().driver()->RunSynchronously(0, std::move(second)));
+  EXPECT_FALSE(RingActive());
+  EXPECT_TRUE(driver_test().driver()->Running());
+  EXPECT_EQ(ContextEntries(), entries_with_ep2);
+}
+
+// A disable can complete after another disable has torn the ring down and the endpoint has been
+// enabled again. It must leave the new ring, and the slot context the enable wrote, alone.
+TEST_F(XhciDisabledEndpointHarness, DisableCompletingAfterReenableLeavesNewRing) {
+  ASSERT_NO_FATAL_FAILURE(EnableThenDisableEndpoint());
+
+  for (const bool reject_second : {false, true}) {
+    SCOPED_TRACE(reject_second ? "second disable rejected" : "second disable succeeds");
+    if (reject_second) {
+      // The enable below is the next Configure Endpoint, then the two disables.
+      rejected_configure_ = configure_endpoint_count_ + 3;
+    }
+    EnableEndpoint(0, 1, false);
+    ASSERT_TRUE(RingActive());
+    const uint64_t old_token = RingToken();
+
+    auto first = driver_test().driver()->UsbHciDisableEndpoint(0, 1);
+    auto second = driver_test().driver()->UsbHciDisableEndpoint(0, 1);
+    EXPECT_OK(driver_test().driver()->RunSynchronously(0, std::move(first)));
+    ASSERT_FALSE(RingActive());
+
+    EnableEndpoint(0, 1, false);
+    ASSERT_TRUE(RingActive());
+    ASSERT_NE(RingToken(), old_token);
+    const uint64_t new_token = RingToken();
+    const uint32_t entries = ContextEntries();
+    auto request = QueueTrackedRequest(0, 0x01, driver_test().driver());
+
+    EXPECT_OK(driver_test().driver()->RunSynchronously(0, std::move(second)));
+    EXPECT_TRUE(RingActive());
+    EXPECT_EQ(RingToken(), new_token);
+    EXPECT_EQ(ContextEntries(), entries);
+    EXPECT_FALSE(request->done.signaled());
+    EXPECT_TRUE(driver_test().driver()->Running());
+
+    ASSERT_OK(Disable());
+    ASSERT_FALSE(RingActive());
+  }
+}
+
+// Disabling an endpoint completes any requests still queued on it, instead of leaving them
+// stranded on the torn-down ring.
+TEST_F(XhciDisabledEndpointHarness, DisableCancelsQueuedRequests) {
+  SetUpEnabledEndpoint();
+
+  auto request = QueueTrackedRequest(0, 0x01, driver_test().driver());
+  ASSERT_FALSE(request->done.signaled());
+
+  ASSERT_OK(Disable());
+  EXPECT_TRUE(request->done.signaled());
+  EXPECT_EQ(request->status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+  EXPECT_FALSE(RingActive());
+}
+
+// The sequence Endpoint::OnUnbound runs when a client closes its connection to an endpoint that
+// was already disabled: cancel everything, then disable. The cancel may fail; the disable must not.
+TEST_F(XhciDisabledEndpointHarness, UnbindSequenceAfterDisableKeepsControllerRunning) {
+  ASSERT_NO_FATAL_FAILURE(EnableThenDisableEndpoint());
+
+  (void)driver_test().driver()->UsbHciCancelAll(0, 1);
+  EXPECT_OK(Disable());
+  EXPECT_EQ(configure_endpoint_count_, 1);
+  EXPECT_TRUE(driver_test().driver()->Running());
+}
+
 TEST_F(XhciMmioHarness, GetMaxDeviceCount) { ASSERT_EQ(GetMaxDeviceCount(), 34UL); }
 
 namespace {
