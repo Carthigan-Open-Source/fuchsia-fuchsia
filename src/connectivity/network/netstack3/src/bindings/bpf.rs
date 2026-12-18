@@ -1175,7 +1175,10 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
         let mut data_buffer = SmallVec::new();
         let sk_buff = SkBuffImpl::from_ip_packet(
             packet,
-            PacketType::Outgoing,
+            // On Linux, `BPF_CGROUP_INET_EGRESS` receives `PACKET_HOST` on
+            // outgoing IP packets, whereas packet sockets report
+            // `PACKET_OUTGOING`.
+            PacketType::Host,
             device.get_ifindex(),
             marks,
             &mut data_buffer,

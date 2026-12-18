@@ -1016,7 +1016,7 @@ mod ebpf_test {
         assert_eq!(test_result.sk_type, kind.sk_type());
         assert_eq!(test_result.sk_protocol, kind.protocol());
         assert_eq!(test_result.sk_family, socket_family.family() as u32);
-        assert_eq!(test_result.pkt_type, linux_uapi::PACKET_OUTGOING);
+        assert_eq!(test_result.pkt_type, linux_uapi::PACKET_HOST);
 
         // SAFETY: `getuid()` is always safe to call.
         let uid = unsafe { libc::getuid() };
