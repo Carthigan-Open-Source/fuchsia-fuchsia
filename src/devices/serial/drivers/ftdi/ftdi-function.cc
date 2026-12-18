@@ -13,6 +13,7 @@
 #include <zircon/process.h>
 #include <zircon/syscalls.h>
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -55,6 +56,7 @@ class FakeFtdiFunction : public fdf::DriverBase2,
       fidl::UnknownMethodCompleter::Sync& completer) override;
 
  private:
+  void DrainPendingIn();
   void InComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
   void OutComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
   fidl::SyncClient<fuchsia_hardware_usb_function::UsbFunction> function_;
@@ -77,7 +79,42 @@ class FakeFtdiFunction : public fdf::DriverBase2,
 
   bool configured_ = false;
   bool active_ = false;
+  std::vector<uint8_t> pending_in_data_;
 };
+
+void FakeFtdiFunction::DrainPendingIn() {
+  // Keep each IN transfer strictly below BULK_MAX_PACKET so usb-virtual-bus treats it as a
+  // short packet and completes the host's 2048-byte read without coalescing or needing a ZLP.
+  static_assert(BULK_MAX_PACKET > FTDI_STATUS_SIZE + 1);
+  constexpr size_t kMaxInPayload = BULK_MAX_PACKET - FTDI_STATUS_SIZE - 1;
+  while (configured_ && !pending_in_data_.empty()) {
+    const size_t chunk = std::min(pending_in_data_.size(), kMaxInPayload);
+    zx::result<> in_result =
+        bulk_in_ep_.QueueFreeRequest([&](usb::FidlRequest& in_req) -> zx::result<> {
+          if (!in_req->data().has_value() || in_req->data()->empty()) {
+            return zx::error(ZX_ERR_INVALID_ARGS);
+          }
+          in_req.reset_buffers(bulk_in_ep_.GetMapped());
+          const std::vector<size_t> copied = in_req.CopyTo(
+              FTDI_STATUS_SIZE, pending_in_data_.data(), chunk, bulk_in_ep_.GetMapped());
+          if (copied.empty() || copied[0] != chunk) {
+            return zx::error(ZX_ERR_OUT_OF_RANGE);
+          }
+          (*in_req->data())[0].size(copied[0] + FTDI_STATUS_SIZE);
+          return zx::ok();
+        });
+    if (in_result.is_error()) {
+      if (in_result.status_value() != ZX_ERR_SHOULD_WAIT) {
+        logger().log(fdf::ERROR, "QueueRequests IN failed: {}", in_result.status_string());
+        pending_in_data_.clear();
+      }
+      break;
+    }
+    pending_in_data_.erase(
+        pending_in_data_.begin(),
+        pending_in_data_.begin() + static_cast<std::vector<uint8_t>::difference_type>(chunk));
+  }
+}
 
 void FakeFtdiFunction::InComplete(
     std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
@@ -86,38 +123,47 @@ void FakeFtdiFunction::InComplete(
       bulk_in_ep_.PutRequest(usb::FidlRequest(std::move(*completion.request())));
     }
   }
+  DrainPendingIn();
 }
 
 void FakeFtdiFunction::OutComplete(
     std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
   for (auto& completion : completions) {
-    if (completion.status() && *completion.status() != ZX_OK) {
-      logger().log(fdf::ERROR, "OutComplete error: {}", zx_status_get_string(*completion.status()));
+    if (!completion.request()) {
       continue;
     }
-
-    if (!completion.transfer_size() || *completion.transfer_size() == 0) {
-      continue;
-    }
-
-    size_t size = *completion.transfer_size();
-    std::vector<uint8_t> data(size);
-
     usb::FidlRequest req(std::move(*completion.request()));
-    req.CopyFrom(0, data.data(), size, bulk_out_ep_.GetMapped());
+    const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+    if (status != ZX_OK || !configured_) {
+      if (status != ZX_OK && status != ZX_ERR_CANCELED && status != ZX_ERR_IO_NOT_PRESENT) {
+        logger().log(fdf::ERROR, "OutComplete error: {}", zx_status_get_string(status));
+      }
+      bulk_out_ep_.PutRequest(std::move(req));
+      continue;
+    }
 
-    zx::result<> in_result = bulk_in_ep_.QueueFreeRequest([&](usb::FidlRequest& in_req) {
-      in_req.CopyTo(FTDI_STATUS_SIZE, data.data(), size, bulk_in_ep_.GetMapped());
-      (*in_req->data())[0].size(size + FTDI_STATUS_SIZE);
-      return zx::ok();
-    });
-    if (in_result.is_error() && in_result.status_value() != ZX_ERR_SHOULD_WAIT) {
-      logger().log(fdf::ERROR, "QueueRequests IN failed: {}", in_result.status_string());
+    const size_t size = completion.transfer_size().value_or(0);
+    if (size > 0) {
+      std::vector<uint8_t> data(size);
+      const std::vector<size_t> out_copied =
+          req.CopyFrom(0, data.data(), size, bulk_out_ep_.GetMapped());
+      size_t copied_size = 0;
+      for (size_t n : out_copied) {
+        copied_size += n;
+      }
+      if (copied_size < size) {
+        logger().log(fdf::ERROR, "OutComplete short copy: {} < {}", copied_size, size);
+        data.resize(copied_size);
+      }
+
+      if (!data.empty()) {
+        pending_in_data_.insert(pending_in_data_.end(), data.begin(), data.end());
+        DrainPendingIn();
+      }
     }
 
     // Re-queue OUT request
-    auto& out_d = (*req.operator->()->data())[0];
-    out_d.size(BULK_MAX_PACKET);
+    req.reset_buffers(bulk_out_ep_.GetMapped());
 
     fidl::OneWayStatus result = bulk_out_ep_.QueueRequest(std::move(req));
     if (!result.ok()) {
@@ -137,6 +183,7 @@ void FakeFtdiFunction::SetConfigured(
     SetConfiguredCompleter::Sync& completer) {
   if (!request.configured()) {
     configured_ = false;
+    pending_in_data_.clear();
     function_->DisableEndpoint({bulk_in_addr_});
     function_->DisableEndpoint({bulk_out_addr_});
     completer.Reply(zx::ok());
@@ -328,7 +375,13 @@ zx::result<> FakeFtdiFunction::Start(fdf::DriverContext context) {
   return zx::ok();
 }
 
-void FakeFtdiFunction::Stop(fdf::StopCompleter completer) { completer(zx::ok()); }
+void FakeFtdiFunction::Stop(fdf::StopCompleter completer) {
+  configured_ = false;
+  pending_in_data_.clear();
+  bulk_in_ep_.Close();
+  bulk_out_ep_.Close();
+  completer(zx::ok());
+}
 
 }  // namespace fake_ftdi_function
 
