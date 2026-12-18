@@ -15,9 +15,9 @@ use crate::task::limits::SystemLimits;
 use crate::task::net::NetstackDevices;
 use crate::task::tracing::TracePerformanceEventManager;
 use crate::task::{
-    AbstractUnixSocketNamespace, AbstractVsockSocketNamespace, CurrentTask, DelayedReleaser,
-    ExitStatus, IpTables, KernelCgroups, KernelStats, KernelThreads, PidTable, SchedulerManager,
-    Syslog, Task, ThreadGroup, UtsNamespace, UtsNamespaceHandle,
+    AbstractUnixSocketNamespace, CurrentTask, DelayedReleaser, ExitStatus, IpTables, KernelCgroups,
+    KernelStats, KernelThreads, PidTable, SchedulerManager, Syslog, Task, ThreadGroup,
+    UtsNamespace, UtsNamespaceHandle,
 };
 use crate::time::{HrTimerManager, HrTimerManagerHandle};
 use crate::vdso::vdso_loader::Vdso;
@@ -53,9 +53,9 @@ use starnix_sync::{
 };
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{Errno, errno};
+use starnix_uapi::from_status_like_fdio;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::signals::SIGKILL;
-use starnix_uapi::{VMADDR_CID_HOST, from_status_like_fdio};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -332,9 +332,6 @@ pub struct Kernel {
     /// object because some Task objects might have a non-default namespace.
     pub default_abstract_socket_namespace: Arc<AbstractUnixSocketNamespace>,
 
-    /// The default namespace for abstract AF_VSOCK sockets in this kernel.
-    pub default_abstract_vsock_namespace: Arc<AbstractVsockSocketNamespace>,
-
     /// The kernel command line. Shows up in /proc/cmdline.
     pub cmdline: BString,
 
@@ -565,9 +562,6 @@ impl Kernel {
     ) -> Result<Arc<Kernel>, zx::Status> {
         let unix_address_maker =
             Box::new(|x: FsString| -> SocketAddress { SocketAddress::Unix(x) });
-        let vsock_address_maker = Box::new(|x: u32| -> SocketAddress {
-            SocketAddress::Vsock { port: x, cid: VMADDR_CID_HOST }
-        });
 
         let hrtimer_manager = HrTimerManager::new(&inspect_node);
 
@@ -592,9 +586,6 @@ impl Kernel {
             trace_event_manager: Arc::new(TracePerformanceEventManager::new(kernel.clone())),
             expando: Default::default(),
             default_abstract_socket_namespace: AbstractUnixSocketNamespace::new(unix_address_maker),
-            default_abstract_vsock_namespace: AbstractVsockSocketNamespace::new(
-                vsock_address_maker,
-            ),
             cmdline,
             device_tree,
             security_state,
@@ -809,9 +800,10 @@ impl Kernel {
                 .into_iter()
                 // Don't wait for ourselves or already-terminated processes to exit.
                 // In Zircon, a dying process asserts `ZX_PROCESS_TERMINATED` before removing
-                // itself from its parent job's process list (`ProcessDispatcher::FinishDeadTransition`),
-                // so `kernel_job.processes()` can briefly still return a process whose
-                // `PROCESS_TERMINATED` signal has already been awaited.
+                // itself from its parent job's process list
+                // (`ProcessDispatcher::finish_dead_transition`), so `kernel_job.processes()` can
+                // briefly still return a process whose `PROCESS_TERMINATED` signal has already
+                // been awaited.
                 .filter(|pid| terminated_pids.insert(*pid))
                 .peekable();
             if remaining_processes.peek().is_none() {

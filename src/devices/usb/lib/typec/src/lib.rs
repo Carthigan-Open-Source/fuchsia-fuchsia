@@ -26,7 +26,8 @@ mod typec;
 pub use cc::{Accessory, CcPinState, CcStatus, CcTermination, PowerRole, RoleControl, RpValue};
 pub use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 pub use port::{
-    DebounceDirection, PortType, RecoveryConfig, TryRole, TypecConfig, TypecPort, TypecState,
+    AttachInfo, DebounceDirection, PortType, RecoveryConfig, TryRole, TypecConfig, TypecPort,
+    TypecState, TypecStatus,
 };
 pub use typec::{DisableReason, PortController, Typec, TypecExt};
 

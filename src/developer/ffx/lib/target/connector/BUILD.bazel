@@ -17,7 +17,6 @@ rustc_library(
     visibility = ["//src/developer/ffx:__subpackages__"],
     deps = [
         "//src/developer/ffx/command/error:lib",
-        "//src/developer/ffx/fidl:fuchsia.developer.ffx_rust_common",
         "//src/developer/ffx/lib/errors:lib",
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/target:lib",

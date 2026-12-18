@@ -23,7 +23,6 @@ group("fuchsia_controller_test_data") {
   deps = [
     ":fuchsia_controller_host_test_data",
     "//src/developer/ffx:test_data",
-    "//src/developer/ffx/fidl:fuchsia.developer.ffx_host_test_data",
   ]
 }
 
@@ -56,7 +55,6 @@ python_host_test("fuchsia_controller_isolate_directory_test") {
 python_host_test("fuchsia_controller_e2e_test") {
   main_source = "e2e.py"
   libraries = [
-    "//src/developer/ffx/fidl:fuchsia.developer.ffx_python",
     "//src/developer/fuchsia-controller/fidl:fuchsia.controller.othertest_python",
     "//src/developer/fuchsia-controller/fidl:fuchsia.controller.test_python",
     "//src/developer/fuchsia-controller:fidl_bindings",

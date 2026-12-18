@@ -36,8 +36,6 @@ encode_failure("VectorExceedsLimit") {
 }
 
 decode_failure("EmptyVectorWithNullPtrBody") {
-    // TODO(https://fxbug.dev/42170062) Rust does not produce the correct error.
-    bindings_denylist = [rust],
     type = VectorWrapper,
     bytes = {
         v2 = [
@@ -396,8 +394,6 @@ success("LotsOfVectors_AFewVectors") {
 // specific, but in many cases this test will result in exactly 16 iovecs
 // (1 for primary object and 1 for each of the 15 byte vectors).
 success("ByteVectors15") {
-    // TODO(https://fxbug.dev/42052020) Fix for CPP / HLCPP.
-    bindings_denylist = [cpp, hlcpp],
     value = VectorOfByteVector{
         v: [
             [repeat(1):512],
@@ -479,8 +475,6 @@ success("ByteVectors15") {
 // the bindings ability to handle more iovecs than are supported by its iovec
 // buffer.
 success("ByteVectors16") {
-    // TODO(https://fxbug.dev/42052020) Fix for CPP / HLCPP.
-    bindings_denylist = [cpp, hlcpp],
     value = VectorOfByteVector{
         v: [
             [repeat(1):512],

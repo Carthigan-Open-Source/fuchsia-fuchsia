@@ -136,6 +136,11 @@ pub struct PlatformUiConfig {
     /// (https://fxbug.dev/403545512)
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub enable_dso: bool,
+
+    /// Enables multi-display discovery, composition, and DisplayRegistry in Scenic and
+    /// multi-display mode in foldable display drivers.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
+    pub enable_multi_display: bool,
 }
 
 impl Default for PlatformUiConfig {
@@ -165,6 +170,7 @@ impl Default for PlatformUiConfig {
             attach_a11y_view: true,
             enable_merge_touch_events: false,
             enable_dso: false,
+            enable_multi_display: false,
         }
     }
 }

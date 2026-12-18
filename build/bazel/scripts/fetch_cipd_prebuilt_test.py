@@ -26,6 +26,14 @@ from build.bazel.scripts import fetch_cipd_prebuilt
 _REAL_RMTREE_READONLY = fetch_cipd_prebuilt._rmtree_readonly
 
 
+def _prebuilt_rel(*parts: str) -> Path:
+    return Path("prebuilt", *parts)
+
+
+def _prebuilt_arg(*parts: str) -> str:
+    return f"//{_prebuilt_rel(*parts).as_posix()}"
+
+
 class FetchCipdPrebuiltTest(unittest.TestCase):
     def setUp(self) -> None:
         self._temp_dir = tempfile.TemporaryDirectory()
@@ -1206,6 +1214,144 @@ chmod 0555 "$target_dir"
         self.assertEqual((out_dir / "tool-sub").read_text(), "sub-bin")
         self.assertTrue((out_dir / "tool-link").is_symlink())
         self.assertFalse((out_dir / ".jiri_cache_hash").exists())
+
+    def test_in_source_file_skips_jiri(self) -> None:
+        in_source_file = self.fuchsia_dir / _prebuilt_rel("foo", "bar.bin")
+        in_source_file.parent.mkdir(parents=True, exist_ok=True)
+        in_source_file.write_text("in-source-content")
+        in_source_file.chmod(0o444)
+        # Fake jiri fails if called, ensuring the fast path skips it.
+        self._write_fake_jiri(exit_code=99)
+
+        out_file = self.root / "bazel-out" / "bar.bin"
+        rc = fetch_cipd_prebuilt.main(
+            [
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                _prebuilt_arg("foo", "bar.bin"),
+                "--output-file",
+                str(out_file),
+            ],
+            {},
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.args_log.exists())
+        self.assertTrue(out_file.is_file())
+        self.assertEqual(out_file.read_text(), "in-source-content")
+        # In-source files must be copied, not hardlinked, so Bazel's
+        # --experimental_writable_outputs chmod cannot mutate source/CIPD files.
+        self.assertNotEqual(
+            os.stat(out_file).st_ino, os.stat(in_source_file).st_ino
+        )
+        out_file.chmod(0o755)
+        self.assertEqual(stat.S_IMODE(in_source_file.stat().st_mode), 0o444)
+        self.assertEqual(list(out_file.parent.glob(".cipd_stage_*")), [])
+
+    def test_in_source_directory_skips_jiri_and_strips_cache_hash(self) -> None:
+        in_source_dir = self.fuchsia_dir / _prebuilt_rel("drivers", "bundle")
+        (in_source_dir / "sub").mkdir(parents=True, exist_ok=True)
+        (in_source_dir / ".jiri_cache_hash").write_text("hash")
+        config_file = in_source_dir / "config.json"
+        config_file.write_text('{"name": "bundle"}')
+        config_file.chmod(0o444)
+        (in_source_dir / "sub" / "driver.far").write_text("far-data")
+        (in_source_dir / "sub" / "driver_link.far").symlink_to("driver.far")
+        self._write_fake_jiri(exit_code=99)
+
+        out_dir = self.root / "bazel-out" / "bundle"
+        rc = fetch_cipd_prebuilt.main(
+            [
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                _prebuilt_arg("drivers", "bundle"),
+                "--output-dir",
+                str(out_dir),
+            ],
+            {},
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.args_log.exists())
+        self.assertFalse((out_dir / ".jiri_cache_hash").exists())
+        out_config = out_dir / "config.json"
+        self.assertEqual(out_config.read_text(), '{"name": "bundle"}')
+        self.assertNotEqual(
+            os.stat(out_config).st_ino, os.stat(config_file).st_ino
+        )
+        self.assertTrue((out_dir / "sub" / "driver_link.far").is_symlink())
+        self.assertEqual(
+            os.readlink(out_dir / "sub" / "driver_link.far"), "driver.far"
+        )
+
+    def test_in_source_empty_or_cache_hash_only_dir_falls_back_to_jiri(
+        self,
+    ) -> None:
+        fixture_root = self.root / "fixtures"
+        fetched_dir = fixture_root / _prebuilt_rel("drivers", "optional")
+        fetched_dir.mkdir(parents=True, exist_ok=True)
+        (fetched_dir / "driver.far").write_text("from-jiri")
+        self._write_fake_jiri(fixture_root=fixture_root)
+
+        for label, write_cache_hash in (
+            ("empty_dir", False),
+            ("cache_hash_only_dir", True),
+        ):
+            with self.subTest(case=label):
+                in_source_dir = self.fuchsia_dir / _prebuilt_rel(
+                    "drivers", "optional"
+                )
+                if in_source_dir.exists():
+                    shutil.rmtree(in_source_dir)
+                in_source_dir.mkdir(parents=True, exist_ok=True)
+                if write_cache_hash:
+                    (in_source_dir / ".jiri_cache_hash").write_text("stale")
+                if self.args_log.exists():
+                    self.args_log.unlink()
+
+                out_dir = self.root / "bazel-out" / label
+                rc = fetch_cipd_prebuilt.main(
+                    [
+                        "--fuchsia-dir",
+                        str(self.fuchsia_dir),
+                        "--path",
+                        _prebuilt_arg("drivers", "optional"),
+                        "--output-dir",
+                        str(out_dir),
+                    ],
+                    {},
+                )
+                self.assertEqual(rc, 0)
+                self.assertTrue(self.args_log.exists())
+                self.assertEqual(
+                    (out_dir / "driver.far").read_text(), "from-jiri"
+                )
+
+    def test_in_source_rejects_external_symlink_escape(self) -> None:
+        outside_file = self.root / "outside.txt"
+        outside_file.write_text("secret")
+        escape_link = self.fuchsia_dir / _prebuilt_rel("foo", "escape.txt")
+        escape_link.parent.mkdir(parents=True, exist_ok=True)
+        escape_link.symlink_to(outside_file)
+        self._write_fake_jiri(exit_code=99)
+
+        out_file = self.root / "bazel-out" / "escape.txt"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    _prebuilt_arg("foo", "escape.txt"),
+                    "--output-file",
+                    str(out_file),
+                ],
+                {},
+            )
+        self.assertEqual(rc, 1)
+        self.assertFalse(self.args_log.exists())
+        self.assertIn("outside allowed prebuilt/CIPD roots", stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -226,6 +226,10 @@ void Bus::RemoveDeviceService(std::string_view name) {
 // Maps a vmo as an mmio_buffer to be used as this Bus driver's ECAM region
 // for config space access.
 zx::result<fdf::MmioBuffer> Bus::MapConfigRegion(zx::vmo cam_vmo) {
+  if (!cam_vmo.is_valid()) {
+    fdf::error("ecam vmo handle is invalid!");
+    return zx::error(ZX_ERR_BAD_HANDLE);
+  }
   size_t size;
   zx_status_t status = cam_vmo.get_size(&size);
   if (status != ZX_OK) {

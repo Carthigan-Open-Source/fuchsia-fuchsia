@@ -10,12 +10,15 @@ fidl_library(
     name = "fuchsia.ui.composition.internal",
     srcs = [
         "display_ownership.fidl",
+        "display_registry.fidl",
         "screen_capture.fidl",
     ],
     visibility = ["//visibility:public"],
     deps = [
+        "//sdk/fidl/fuchsia.hardware.display.types",
         "//sdk/fidl/fuchsia.math",
         "//sdk/fidl/fuchsia.ui.composition",
+        "//sdk/fidl/fuchsia.ui.display.singleton",
         "//zircon/vdso/zx",
     ],
 )

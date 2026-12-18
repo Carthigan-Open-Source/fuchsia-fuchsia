@@ -156,70 +156,49 @@ void StartChildBlockedInStartException(ExceptionBlockedChild* out) {
   ASSERT_NO_FATAL_FAILURE(WaitAndReadException(out, ZX_EXCP_THREAD_STARTING));
 }
 
-TEST(ZirconThreadHandleTest, WaitForSuspensionSignalReturnsFalseOnTimeoutAndTrueWhenSuspended) {
+TEST(ZirconThreadHandleTest, WaitForSuspensionReturnsTrueWhenSuspended) {
   LiveZirconWorker live;
   ASSERT_NO_FATAL_FAILURE(StartLiveZirconWorker(&live));
 
   // Declare the thread handle and suspend token after live so the thread resumes before join.
   ZirconThreadHandle thread_handle(std::move(live.thread));
-  EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(TickTimePoint{}));
-  EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(std::chrono::steady_clock::now()));
-
   std::unique_ptr<SuspendHandle> suspend = thread_handle.Suspend();
   ASSERT_TRUE(suspend);
-  EXPECT_TRUE(thread_handle.WaitForSuspensionSignal(DebuggedThread::DefaultSuspendDeadline()));
-  EXPECT_TRUE(thread_handle.WaitForSuspensionSignal(TickTimePoint{}));
+  EXPECT_TRUE(thread_handle.WaitForSuspension(DebuggedThread::DefaultSuspendDeadline()));
+  EXPECT_TRUE(thread_handle.WaitForSuspension(TickTimePoint{}));
 }
 
-TEST(ZirconThreadHandleTest, WaitForSuspensionSignalReturnsFalseWhenBlockedOnException) {
+TEST(ZirconThreadHandleTest, WaitForSuspensionReturnsFalseWhenBlockedOnExceptionWithoutSuspend) {
   ExceptionBlockedChild child;
   ASSERT_NO_FATAL_FAILURE(StartChildBlockedInStartException(&child));
 
   ZirconThreadHandle thread_handle(std::move(child.thread));
   ASSERT_TRUE(thread_handle.GetState().is_blocked_on_exception());
-  EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(TickTimePoint{}));
-  EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(std::chrono::steady_clock::now()));
+  EXPECT_TRUE(thread_handle.IsInThreadStartingException());
+  EXPECT_FALSE(thread_handle.WaitForSuspension(TickTimePoint{}));
+  EXPECT_FALSE(thread_handle.WaitForSuspension(std::chrono::steady_clock::now()));
+  EXPECT_FALSE(thread_handle.WaitForSuspension(std::chrono::steady_clock::now() +
+                                               std::chrono::milliseconds(20)));
 }
 
-TEST(ZirconThreadHandleTest, WaitForSuspensionSignalWaitsForExceptionReleaseWhenSuspended) {
+TEST(ZirconThreadHandleTest, WaitForSuspensionReturnsTrueWhenSuspendedInException) {
   // Declare suspend before child so child_process is killed before the suspend token closes.
   std::unique_ptr<SuspendHandle> suspend;
   ExceptionBlockedChild child;
   ASSERT_NO_FATAL_FAILURE(StartChildBlockedInStartException(&child));
-
-  zx::thread waiter_thread;
-  ASSERT_ZX_EQ(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &waiter_thread), ZX_OK);
 
   ZirconThreadHandle thread_handle(std::move(child.thread));
   ASSERT_TRUE(thread_handle.GetState().is_blocked_on_exception());
 
   suspend = thread_handle.Suspend();
   ASSERT_TRUE(suspend);
-  EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(std::chrono::steady_clock::now() +
-                                                     std::chrono::milliseconds(20)));
+  EXPECT_TRUE(thread_handle.WaitForSuspension(DebuggedThread::DefaultSuspendDeadline()));
+  EXPECT_TRUE(thread_handle.WaitForSuspension(TickTimePoint{}));
   EXPECT_TRUE(thread_handle.GetState().is_blocked_on_exception());
 
-  std::atomic<bool> wait_done{false};
-  zx_status_t wait_status = ZX_ERR_INTERNAL;
-  std::thread releaser;
-  auto cleanup_releaser = fit::defer([&] {
-    wait_done.store(true, std::memory_order_release);
-    if (releaser.joinable()) {
-      releaser.join();
-    }
-  });
-
-  releaser = std::thread([&] {
-    wait_status = WaitForThreadBlockedWaitOne(waiter_thread.borrow(), wait_done);
-    if (wait_status == ZX_OK) {
-      child.exception.reset();
-    }
-  });
-  EXPECT_TRUE(thread_handle.WaitForSuspensionSignal(std::chrono::steady_clock::now() +
-                                                    std::chrono::seconds(10)));
-  wait_done.store(true, std::memory_order_release);
-  cleanup_releaser.call();
-  ASSERT_ZX_EQ(wait_status, ZX_OK);
+  // Closing the exception handle while suspended synchronously transitions ZX_INFO_THREAD to
+  // ZX_THREAD_STATE_SUSPENDED without another wait.
+  child.exception.reset();
   EXPECT_EQ(thread_handle.GetState().state, debug_ipc::ThreadRecord::State::kSuspended);
 }
 
@@ -235,15 +214,11 @@ void CreateTerminatedZirconThread(zx::thread* out) {
                ZX_OK);
 }
 
-TEST(ZirconThreadHandleTest, WaitForSuspensionSignalReturnsFalseWhenThreadTerminated) {
+TEST(ZirconThreadHandleTest, WaitForSuspensionReturnsFalseWhenThreadTerminated) {
   zx::thread worker_thread;
   ASSERT_NO_FATAL_FAILURE(CreateTerminatedZirconThread(&worker_thread));
 
   ZirconThreadHandle thread_handle(std::move(worker_thread));
-  const TickTimePoint signal_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(signal_deadline));
-  EXPECT_LT(std::chrono::steady_clock::now(), signal_deadline);
-
   const TickTimePoint wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   EXPECT_FALSE(thread_handle.WaitForSuspension(wait_deadline));
   EXPECT_LT(std::chrono::steady_clock::now(), wait_deadline);
@@ -298,17 +273,6 @@ TEST(ZirconThreadHandleTest, WaitForSuspensionWakesWhenThreadSuspendsMidWait) {
   ASSERT_ZX_EQ(wait_status, ZX_OK);
   ASSERT_ZX_EQ(suspend_status, ZX_OK);
   EXPECT_TRUE(thread_handle.WaitForSuspension(TickTimePoint{}));
-}
-
-TEST(ZirconThreadHandleTest, WaitForSuspensionReturnsTrueWhenBlockedOnException) {
-  ExceptionBlockedChild child;
-  ASSERT_NO_FATAL_FAILURE(StartChildBlockedInStartException(&child));
-
-  ZirconThreadHandle thread_handle(std::move(child.thread));
-  ASSERT_TRUE(thread_handle.GetState().is_blocked_on_exception());
-  EXPECT_TRUE(thread_handle.IsInThreadStartingException());
-  EXPECT_TRUE(thread_handle.WaitForSuspension(TickTimePoint{}));
-  EXPECT_TRUE(thread_handle.WaitForSuspension(DebuggedThread::DefaultSuspendDeadline()));
 }
 
 TEST(ZirconThreadHandleTest, IsInThreadStartingExceptionReturnsFalseForNonStartException) {

@@ -10,13 +10,12 @@ load(
     "fuchsia_devicetree_source",
 )
 
-package(default_visibility = ["//visibility:public"])
-
 test_suite(
     name = "tests",
     tests = [
         ":test-board-dts_golden_test",
     ],
+    visibility = ["//:__pkg__"],
 )
 
 fuchsia_devicetree_fragment(

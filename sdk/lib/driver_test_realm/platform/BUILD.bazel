@@ -34,6 +34,13 @@ package(default_applicable_licenses = ["//:license"])
 expect_includes(
     name = "client_includes",
     includes = ["meta/client.shard.cml"],
+    required_package_components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//sdk/lib/driver_test_realm/platform:platform_component",
+        # The platform bus driver that `platform_component` starts. This is the
+        # target behind the `//src/devices/bus/drivers/platform` alias, because
+        # the check compares the resolved labels of package components.
+        "//src/devices/bus/drivers/platform:platform-bus",
+    ],
 )
 
 # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
@@ -109,8 +116,6 @@ fx_unittest_component(
     component_name = "platform_driver_test_realm_test",
 )
 
-# Needs reviewer attention (bazel2gn skip): uses DriverTestRealm component/resource lists.
-# @bazel2gn:skip
 fx_package(
     name = "platform_driver_test_realm_test.package",
     package_name = "platform_driver_test_realm_test",

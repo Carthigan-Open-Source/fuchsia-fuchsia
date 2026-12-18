@@ -25,11 +25,33 @@ unsafe impl<T: RcuDroppable + Sync> RcuDroppable for DeferredBox<T> {}
 
 impl<T: RcuDroppable + Sync> Drop for DeferredBox<T> {
     fn drop(&mut self) {
-        // SAFETY: `self.0` came from `Box::into_raw`, and `replace_box` only drops `DeferredBox`
+        // SAFETY: `self.0` came from `Box::into_raw`, and `rcu_drop_box` only drops `DeferredBox`
         // via `rcu_drop` so the RCU grace period has elapsed and no reader references remain.
         unsafe {
             drop(Box::from_raw(self.0.as_ptr()));
         }
+    }
+}
+
+/// Schedules a raw `Box<T>` pointer for deferred deallocation after an RCU grace period.
+///
+/// Reconstructing `Box<T>` via `Box::from_raw` is deferred until the RCU grace period elapses so
+/// unique ownership is not asserted while concurrent readers may still hold `&T` references.
+///
+/// Passing a null pointer is a no-op.
+///
+/// # Safety
+///
+/// If `ptr` is non-null:
+/// - `ptr` must have been created by `Box::into_raw`.
+/// - `ptr` must no longer be reachable by new RCU readers, and any remaining accesses to `*ptr`
+///   must be shared accesses guarded by an `RcuReadScope` entered before calling `rcu_drop_box`.
+/// - `ptr` must not be reclaimed more than once.
+pub unsafe fn rcu_drop_box<T: RcuDroppable + Sync>(ptr: *mut T) {
+    if let Some(ptr) = NonNull::new(ptr) {
+        // Deferring `Box::from_raw` inside `DeferredBox::drop` via `rcu_drop` delays taking
+        // unique ownership until after the RCU grace period.
+        rcu_drop(DeferredBox(ptr));
     }
 }
 
@@ -38,14 +60,19 @@ impl<T: RcuDroppable + Sync> Drop for DeferredBox<T> {
 ///
 /// # Safety
 ///
-/// `ptr` and any non-null pointer stored in `rcu_ptr` must have been created by `Box::into_raw`
-/// (or be `std::ptr::null_mut()`).
+/// - `ptr` and any non-null pointer stored in `rcu_ptr` must have been created by `Box::into_raw`
+///   (or be `std::ptr::null_mut()`).
+/// - `rcu_ptr` must be the sole publication point for any stored non-null pointer, so the
+///   swapped-out pointer is no longer reachable by new RCU readers and is reclaimed only once.
+/// - Any remaining accesses to the swapped-out pointer must be shared references guarded by an
+///   active `RcuReadScope` or `RcuReadGuard` entered before calling `replace_box`.
 pub(crate) unsafe fn replace_box<T: RcuDroppable + Sync>(rcu_ptr: &RcuPtr<T>, ptr: *mut T) {
-    if let Some(old_ptr) = NonNull::new(rcu_ptr.replace(ptr)) {
-        // Deferring `Box::from_raw` inside `DeferredBox::drop` via `rcu_drop` delays taking
-        // unique ownership until after the RCU grace period.
-        rcu_drop(DeferredBox(old_ptr));
-    }
+    let old_ptr = rcu_ptr.replace(ptr);
+    // SAFETY: If non-null, `old_ptr` was created by `Box::into_raw`, has been swapped out of
+    // `rcu_ptr` so it is no longer reachable by new RCU readers, any remaining accesses are shared
+    // references guarded by an active `RcuReadScope` or `RcuReadGuard` entered before this call,
+    // and it is reclaimed once here.
+    unsafe { rcu_drop_box(old_ptr) };
 }
 
 /// An RCU (Read-Copy-Update) wrapper around a `Box`.
@@ -131,6 +158,8 @@ mod tests {
     use super::*;
     use crate::state_machine::rcu_run_callbacks;
     use std::ops::Deref;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn test_rcu_cell() {
@@ -154,5 +183,46 @@ mod tests {
     fn test_rcu_cell_drop() {
         let value = RcuBox::new(42);
         drop(value);
+    }
+
+    #[test]
+    fn test_rcu_drop_box_null_and_deferred() {
+        #[derive(Debug)]
+        struct DropCounter {
+            value: usize,
+            drops: Arc<AtomicUsize>,
+        }
+
+        // SAFETY: `DropCounter::drop` only increments an atomic counter.
+        unsafe impl RcuDroppable for DropCounter {}
+
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        while rcu_run_callbacks() {}
+        // SAFETY: Passing a null pointer is a documented no-op.
+        unsafe { rcu_drop_box(std::ptr::null_mut::<DropCounter>()) };
+        assert!(!rcu_run_callbacks());
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let ptr = Box::into_raw(Box::new(DropCounter { value: 7, drops: Arc::clone(&drops) }));
+        {
+            let _scope = RcuReadScope::new();
+            // SAFETY: `ptr` points to a valid `DropCounter` that will not be reclaimed until after
+            // `_scope` ends.
+            let shared_ref = unsafe { &*ptr };
+            // SAFETY: `ptr` came from `Box::into_raw`, is not reachable by new readers, any
+            // remaining accesses are shared accesses guarded by `_scope`, and it is reclaimed once
+            // here.
+            unsafe { rcu_drop_box(ptr) };
+            assert_eq!(shared_ref.value, 7);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+        }
+
+        assert!(rcu_run_callbacks());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

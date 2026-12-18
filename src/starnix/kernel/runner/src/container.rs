@@ -54,7 +54,8 @@ use starnix_logging::{
 };
 use starnix_modules::{
     LayeredFsBuilder, ModuleRegistry, OverlayStack, RemoteBlockDeviceRegistry, init_common_devices,
-    register_common_file_systems, register_common_syscalls, remote_block_device_init,
+    register_common_file_systems, register_common_socket_domains, register_common_syscalls,
+    remote_block_device_init,
 };
 
 use starnix_task_command::TaskCommand;
@@ -1115,7 +1116,7 @@ async fn create_container(
     log_info!("Registering devices and filesystems.");
     init_common_devices(&kernel)?;
     register_common_file_systems(&kernel);
-
+    register_common_socket_domains(&kernel);
     register_common_syscalls(&kernel);
 
     log_info!("Mounting filesystems.");

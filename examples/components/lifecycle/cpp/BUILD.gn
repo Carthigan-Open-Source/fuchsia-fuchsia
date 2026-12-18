@@ -2,17 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# TODO(https://fxbug.dev/564211708): Remove once //examples/components/lifecycle:lifecycle-example-cpp migrates to Bazel.
-fuchsia_package_with_single_component("cpp") {
-  # Since `//examples/components/lifecycle/README.md` includes instructions to
-  # use `ffx component run` to launch one of two versions of `lifecycle`, the
-  # two versions need unique package names (`lifecycle_cpp` in this case).
-  component_name = "default"
+# Since `//examples/components/lifecycle/README.md` includes instructions to
+# use `ffx component run` to launch one of two versions of `lifecycle`, the
+# two versions need unique package names (`lifecycle_cpp` in this case).
+bazel_fuchsia_package("cpp") {
+  bazel_config = "fuchsia_platform"
   package_name = "lifecycle_cpp"
-  manifest = "meta/lifecycle.cml"
-  deps = [ ":lifecycle_example" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -51,6 +48,16 @@ executable("lifecycle_example") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/syslog/cpp",
   ]
+}
+
+fuchsia_component_manifest("lifecycle-component_manifest") {
+  component_name = "default"
+  manifest = "meta/lifecycle.cml"
+}
+
+fuchsia_component("lifecycle-component") {
+  cm_label = ":lifecycle-component_manifest"
+  deps = [ ":lifecycle_example" ]
 }
 
 executable("lifecycle_manager") {

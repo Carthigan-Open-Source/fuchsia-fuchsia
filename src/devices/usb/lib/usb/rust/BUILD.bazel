@@ -47,7 +47,6 @@ rustc_test(
     tags = ["manual"],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "usb_rust_host_test",
     binary_name = "usb_rust_test",

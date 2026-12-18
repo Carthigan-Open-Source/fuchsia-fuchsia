@@ -149,12 +149,12 @@ impl Into<ffx_command_error::Error> for FfxTargetCrateError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl_fuchsia_developer_ffx_common as ffx;
+    use target_errors::OpenTargetError;
 
     #[test]
     fn test_into_command_error_from_ffx_target_error() {
         let target_err = FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::TargetNotFound,
+            err: OpenTargetError::TargetNotFound,
             target: Some("test-target".to_string()),
             targets: vec![],
             target_source: None,
@@ -171,10 +171,7 @@ mod tests {
                     .expect("expected inner FfxTargetError");
                 assert!(matches!(
                     inner,
-                    FfxTargetError::OpenTargetError {
-                        err: ffx::OpenTargetError::TargetNotFound,
-                        ..
-                    }
+                    FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
                 ));
             }
             other => panic!("expected Error::User, got {other:?}"),
@@ -198,7 +195,7 @@ mod tests {
     #[test]
     fn test_into_command_error_from_anyhow_wrapping_ffx_target_error() {
         let target_err = FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::QueryAmbiguous,
+            err: OpenTargetError::QueryAmbiguous,
             target: Some("ambiguous".to_string()),
             targets: vec!["t1".to_string(), "t2".to_string()],
             target_source: None,

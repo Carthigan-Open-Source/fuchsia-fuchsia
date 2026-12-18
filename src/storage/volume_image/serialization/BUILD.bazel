@@ -34,6 +34,7 @@ fx_cc_library(
 
 # Keep schema JSON file list in sync with BUILD.gn.
 # LINT.IfChange(schema_json)
+# @bazel2gn:skip
 host_test_data_files(
     name = "schema_json",
     testonly = True,

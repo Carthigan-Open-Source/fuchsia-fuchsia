@@ -17,6 +17,7 @@ fx_cc_library(
     visibility = [
         "//src/ui/lib/escher:__pkg__",
         "//src/ui/scenic/lib/flatland/renderer:__pkg__",
+        "//src/ui/scenic/lib/flatland/tests:__pkg__",
     ],
     deps = [
         "//:glm",

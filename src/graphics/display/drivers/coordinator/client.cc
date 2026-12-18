@@ -810,21 +810,30 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
   // This guarantees that layers moved between displays don't end up in two
   // layer lists while each display's committed configuration is updated to match
   // its draft configuration.
+  bool any_display_has_layer_list_change = false;
   for (DisplayConfig& display_config : display_configs_) {
     if (display_config.draft_has_layer_list_change_) {
+      any_display_has_layer_list_change = true;
       display_config.committed_layers_.clear();
     }
   }
 
+  bool any_display_marked_dirty = false;
   for (DisplayConfig& display_config : display_configs_) {
     if (display_config.has_draft_nonlayer_config_change_) {
       display_config.committed_ = display_config.draft_;
       display_config.has_draft_nonlayer_config_change_ = false;
+      display_config.needs_submit_ = true;
+      any_display_marked_dirty = true;
     }
 
     // Update any image layers. This needs to be done before migrating layers, as
     // that needs to know if there are any waiting images.
     for (LayerNode& draft_layer_node : display_config.draft_layers_) {
+      if (draft_layer_node.layer->draft_image_ != nullptr) {
+        display_config.needs_submit_ = true;
+        any_display_marked_dirty = true;
+      }
       if (!draft_layer_node.layer->ResolveDraftLayerProperties()) {
         fdf::error("Failed to resolve draft layer properties for layer {}",
                    draft_layer_node.layer->id().value());
@@ -855,6 +864,7 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
         if (committed_layer->applied_to_display_id_ != display_config.id() &&
             committed_layer->committed_image_ != nullptr && committed_layer->HasWaitingImages()) {
           committed_layer->committed_image_ = nullptr;
+          committed_layer->committed_image_config_stamp_ = display::kInvalidConfigStamp;
 
           // This doesn't need to be reset anywhere, since we really care about the last
           // display this layer was shown on. Ignoring the 'null' display could cause
@@ -866,11 +876,39 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
       display_config.draft_has_layer_list_change_property_.Set(false);
       display_config.pending_commit_layer_change_ = true;
       display_config.pending_commit_layer_change_property_.Set(true);
+      display_config.needs_submit_ = true;
+      any_display_marked_dirty = true;
     }
 
     // Commit draft configuration changes in committed layers.
     for (LayerNode& committed_layer_node : display_config.committed_layers_) {
+      if (committed_layer_node.layer->draft_layer_config_differs_from_committed_) {
+        display_config.needs_submit_ = true;
+        any_display_marked_dirty = true;
+      }
       committed_layer_node.layer->CommitChanges();
+    }
+  }
+
+  // If the client called CommitConfig() with no draft changes on any display
+  // (e.g. to advance the config stamp on an existing single-display config),
+  // submit all configured displays so the stamp is not silently dropped.
+  if (!any_display_marked_dirty) {
+    for (DisplayConfig& display_config : display_configs_) {
+      if (!display_config.committed_layers_.is_empty()) {
+        display_config.needs_submit_ = true;
+      }
+    }
+  }
+
+  // Retire stale waiting images on layers that are no longer attached to any
+  // display, so their fences do not trigger spurious config submissions or
+  // activate outdated images if the layer is later re-attached.
+  if (any_display_has_layer_list_change) {
+    for (Layer& layer : layers_) {
+      if (!layer.committed_display_config_list_node_.InContainer()) {
+        layer.ClearWaitingImages();
+      }
     }
   }
 
@@ -1079,6 +1117,7 @@ bool Client::IsVsync2Enabled(display::DisplayId display_id) const {
 display::ConfigCheckResult Client::CheckConfigImpl() {
   TRACE_DURATION("gfx", "Display::Client::CheckConfig");
 
+  bool checked_any_display = false;
   for (const DisplayConfig& display_config : display_configs_) {
     if (display_config.draft_layers_.is_empty()) {
       // `SetDisplayLayers()` prevents the client from directly specifying an
@@ -1104,12 +1143,17 @@ display::ConfigCheckResult Client::CheckConfigImpl() {
     }
 
     std::span<const display::ModeAndId> preferred_modes = preferred_modes_result.value();
-    return CheckConfigForDisplay(display_config, preferred_modes);
+    display::ConfigCheckResult result = CheckConfigForDisplay(display_config, preferred_modes);
+    if (result != display::ConfigCheckResult::kOk) {
+      return result;
+    }
+    checked_any_display = true;
   }
 
   // The client needs to process display changes and prepare a configuration
   // that accounts for the added / removed displays.
-  return display::ConfigCheckResult::kEmptyConfig;
+  return checked_any_display ? display::ConfigCheckResult::kOk
+                             : display::ConfigCheckResult::kEmptyConfig;
 }
 
 display::ConfigCheckResult Client::CheckConfigForDisplay(
@@ -1193,6 +1237,11 @@ display::ConfigCheckResult Client::CheckConfigForDisplay(
 
 void Client::SubmitLastCommittedConfig() {
   if (latest_config_stamp_ != display::kInvalidConfigStamp) {
+    for (DisplayConfig& display_config : display_configs_) {
+      if (!display_config.committed_layers_.is_empty()) {
+        display_config.needs_submit_ = true;
+      }
+    }
     SubmitConfig();
   }
 }
@@ -1203,34 +1252,37 @@ void Client::SubmitConfig() {
 
   ZX_DEBUG_ASSERT_MSG(!layers_.is_empty(), "Empty layers during SubmitConfig");
 
-  bool config_missing_image = false;
-
-  // Layers may have pending images, and it is possible that a layer still
-  // uses images from previous configurations. We should take this into account
-  // when sending the config_stamp to `Controller`.
-  //
-  // We keep track of the "current client config stamp" for each image, the
-  // value of which is only updated when a configuration uses an image that is
-  // ready on application, or when the image's wait fence has been signaled and
-  // `ActivateLatestReadyImage()` activates the new image.
-  //
-  // The final config_stamp sent to `Controller` will be the minimum of all
-  // per-layer stamps.
-  display::ConfigStamp displayed_config_stamp = latest_config_stamp_;
-
   for (DisplayConfig& display_config : display_configs_) {
     display_config.committed_.layer_count = 0;
 
-    // Displays with no current layers are filtered out in `Controller::SubmitConfig`,
-    // after it updates its own image tracking logic.
+    if (display_config.committed_layers_.is_empty()) {
+      continue;
+    }
+
+    // Layers may have pending images, and it is possible that a layer still
+    // uses images from previous configurations. We should take this into account
+    // when sending the config_stamp to `Controller`.
+    //
+    // We keep track of the "current client config stamp" for each image, the
+    // value of which is only updated when a configuration uses an image that is
+    // ready on application, or when the image's wait fence has been signaled and
+    // `ActivateLatestReadyImage()` activates the new image.
+    //
+    // The final config_stamp sent to `Controller` will be the minimum of all
+    // per-layer stamps for this display.
+    display::ConfigStamp displayed_config_stamp = latest_config_stamp_;
+    bool config_missing_image = false;
 
     for (LayerNode& applied_layer_node : display_config.committed_layers_) {
       display_config.committed_.layer_count++;
       Layer* applied_layer = applied_layer_node.layer;
       const bool activated = applied_layer->ActivateLatestReadyImage();
-      if (activated && applied_layer->committed_image()) {
-        display_config.pending_commit_layer_change_ = true;
-        display_config.pending_commit_layer_change_property_.Set(true);
+      if (activated) {
+        display_config.needs_submit_ = true;
+        if (applied_layer->committed_image()) {
+          display_config.pending_commit_layer_change_ = true;
+          display_config.pending_commit_layer_change_property_.Set(true);
+        }
       }
 
       // This is subtle. Compute the config stamp for this config as the *earliest* stamp of any
@@ -1260,10 +1312,9 @@ void Client::SubmitConfig() {
         }
       }
     }
-  }
 
-  if (!config_missing_image && is_owner_) {
-    for (DisplayConfig& display_config : display_configs_) {
+    if (display_config.needs_submit_ && !config_missing_image && is_owner_) {
+      display_config.needs_submit_ = false;
       controller_.SubmitConfig(display_config, displayed_config_stamp, id_);
     }
   }
@@ -1510,9 +1561,16 @@ void Client::OnDisplaysChanged(std::span<const display::DisplayId> added_display
   fidl_removed_display_ids.reserve(removed_display_ids.size());
 
   for (display::DisplayId removed_display_id : removed_display_ids) {
+    std::erase_if(pending_displayed_config_stamps_,
+                  [removed_display_id](const ConfigStampPair& stamp) {
+                    return stamp.display_id == removed_display_id;
+                  });
     std::unique_ptr<DisplayConfig> display_config = display_configs_.erase(removed_display_id);
     if (display_config != nullptr) {
       display_config->draft_layers_.clear();
+      for (LayerNode& committed_layer_node : display_config->committed_layers_) {
+        committed_layer_node.layer->ClearWaitingImages();
+      }
       display_config->committed_layers_.clear();
       fidl_removed_display_ids.push_back(display_config->id().ToFidl());
     }
@@ -1620,7 +1678,18 @@ bool Client::CleanUpAllImages() {
     // short-circuit here.
     bool any_layer_changed = false;
     for (Layer& layer : layers_) {
-      any_layer_changed |= layer.CleanUpAllImages();
+      const bool layer_changed = layer.CleanUpAllImages();
+      if (layer_changed) {
+        for (DisplayConfig& display_config : display_configs_) {
+          for (const LayerNode& committed_layer_node : display_config.committed_layers_) {
+            if (committed_layer_node.layer == &layer) {
+              display_config.needs_submit_ = true;
+              break;
+            }
+          }
+        }
+      }
+      any_layer_changed |= layer_changed;
     }
     return any_layer_changed;
   }();
@@ -1636,7 +1705,18 @@ bool Client::CleanUpImage(Image& image) {
     // short-circuit here.
     bool any_layer_changed = false;
     for (Layer& layer : layers_) {
-      any_layer_changed |= layer.CleanUpImage(image);
+      const bool layer_changed = layer.CleanUpImage(image);
+      if (layer_changed) {
+        for (DisplayConfig& display_config : display_configs_) {
+          for (const LayerNode& committed_layer_node : display_config.committed_layers_) {
+            if (committed_layer_node.layer == &layer) {
+              display_config.needs_submit_ = true;
+              break;
+            }
+          }
+        }
+      }
+      any_layer_changed |= layer_changed;
     }
     return any_layer_changed;
   }();
@@ -1755,19 +1835,27 @@ void Client::OnCaptureComplete() {
 }
 
 display::ConfigStamp Client::MapLatchedDriverConfigStamp(
-    display::DriverConfigStamp driver_config_stamp) {
-  auto it =
-      std::find_if(pending_displayed_config_stamps_.begin(), pending_displayed_config_stamps_.end(),
-                   [driver_config_stamp](const ConfigStampPair& stamp) {
-                     return stamp.driver_stamp >= driver_config_stamp;
-                   });
+    display::DisplayId display_id, display::DriverConfigStamp driver_config_stamp) {
+  auto it = std::find_if(
+      pending_displayed_config_stamps_.begin(), pending_displayed_config_stamps_.end(),
+      [display_id, driver_config_stamp](const ConfigStampPair& stamp) {
+        return stamp.display_id == display_id && stamp.driver_stamp >= driver_config_stamp;
+      });
 
   if (it == pending_displayed_config_stamps_.end() || it->driver_stamp != driver_config_stamp) {
     return display::kInvalidConfigStamp;
   }
 
   const display::ConfigStamp client_stamp = it->client_stamp;
-  pending_displayed_config_stamps_.erase(pending_displayed_config_stamps_.begin(), it);
+  // Evict only strictly older stamps for this display so VSyncs from one
+  // display never prune pending stamps belonging to another display.
+  for (auto cur = pending_displayed_config_stamps_.begin(); cur != it;) {
+    if (cur->display_id == display_id) {
+      cur = pending_displayed_config_stamps_.erase(cur);
+    } else {
+      ++cur;
+    }
+  }
   return client_stamp;
 }
 
@@ -1776,7 +1864,8 @@ void Client::OnDisplayVsync(display::DisplayId display_id, zx_instant_mono_t tim
   ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
   ZX_DEBUG_ASSERT(!uses_split_vsync_events_);
 
-  const display::ConfigStamp client_stamp = MapLatchedDriverConfigStamp(driver_config_stamp);
+  const display::ConfigStamp client_stamp =
+      MapLatchedDriverConfigStamp(display_id, driver_config_stamp);
 
   vsync_queue_.Push(ClientVsyncQueue::Message{.display_id = display_id,
                                               .timestamp = zx::time_monotonic(timestamp),
@@ -1805,7 +1894,8 @@ void Client::OnDisplayConfigLatched(display::DisplayId display_id, zx::time_mono
     return;
   }
 
-  const display::ConfigStamp client_stamp = MapLatchedDriverConfigStamp(driver_config_stamp);
+  const display::ConfigStamp client_stamp =
+      MapLatchedDriverConfigStamp(display_id, driver_config_stamp);
   if (client_stamp == display::kInvalidConfigStamp) {
     return;
   }
@@ -1842,6 +1932,7 @@ void Client::UpdateConfigStampMapping(ConfigStampPair stamps) {
                   pending_displayed_config_stamps_.back().driver_stamp < stamps.driver_stamp);
 
   pending_displayed_config_stamps_.push_back({
+      .display_id = stamps.display_id,
       .driver_stamp = stamps.driver_stamp,
       .client_stamp = stamps.client_stamp,
   });

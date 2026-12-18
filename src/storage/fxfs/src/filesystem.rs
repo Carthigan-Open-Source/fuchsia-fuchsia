@@ -680,6 +680,8 @@ impl FxFilesystemBuilder {
                 filesystem.device().flush().await.context("Device flush failed")?;
 
                 // The device has now been flushed, so the replayed super-block is durable.
+                // This won't panic because `replay` above succeeded and registered the root parent
+                // store.
                 filesystem.journal.zero_journal_before_checkpoint();
 
                 // Queue all purged entries for tombstoning.  Don't start the reaper yet because

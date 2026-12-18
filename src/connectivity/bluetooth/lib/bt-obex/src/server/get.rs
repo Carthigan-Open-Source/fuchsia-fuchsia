@@ -12,9 +12,6 @@ use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket};
 use crate::server::handler::ObexOperationError;
 use crate::server::{ApplicationResponse, OperationRequest, ServerOperation};
 
-/// All Body & EndOfBody headers have 3 bytes (1 byte HI, 2 bytes Length) preceding the payload.
-const BODY_HEADER_PREFIX_LENGTH_BYTES: usize = 3;
-
 /// A collection that maintains the staged data during a GET operation.
 #[derive(Debug, PartialEq)]
 struct StagedData {
@@ -60,7 +57,7 @@ impl StagedData {
         // The maximum header size must be able to fit at least a Body/EndOfBody Header with one
         // byte of data. In practice, this max is in the range of [255, u16::MAX], but this
         // function is resilient to smaller values.
-        if max_headers_size <= BODY_HEADER_PREFIX_LENGTH_BYTES {
+        if max_headers_size <= Header::BODY_PREFIX_LENGTH_BYTES {
             return Err(Error::operation(OpCode::Get, "max_headers_size too small"));
         }
 
@@ -69,14 +66,14 @@ impl StagedData {
         let max_first_data_packet_size = max_headers_size - headers_size;
 
         // Check if the entire payload can fit in a single packet.
-        let data_encoded_len = data.len() + BODY_HEADER_PREFIX_LENGTH_BYTES;
+        let data_encoded_len = data.len() + Header::BODY_PREFIX_LENGTH_BYTES;
         if data_encoded_len <= max_first_data_packet_size {
             return Ok(Self::new(Some(data), VecDeque::new()));
         }
 
         // Otherwise, we'll need more than one packet. Chunk the special first packet.
         let first_chunk_size =
-            max_first_data_packet_size.checked_sub(BODY_HEADER_PREFIX_LENGTH_BYTES);
+            max_first_data_packet_size.checked_sub(Header::BODY_PREFIX_LENGTH_BYTES);
         let (first, remaining) = if let Some(max) = first_chunk_size {
             let remaining = data.split_off(max);
             (Some(data), remaining)
@@ -86,7 +83,7 @@ impl StagedData {
         };
 
         // The maximum size of all other packets where only data is present.
-        let max_data_packet_size = max_headers_size - BODY_HEADER_PREFIX_LENGTH_BYTES;
+        let max_data_packet_size = max_headers_size - Header::BODY_PREFIX_LENGTH_BYTES;
         // Chunk up the rest.
         let mut chunks = VecDeque::new();
         for chunk in remaining.chunks(max_data_packet_size as usize) {
@@ -406,7 +403,7 @@ impl ServerOperation for GetOperation {
                 self.check_complete_and_update_state();
                 Ok(responses)
             }
-            ApplicationResponse::Put => {
+            ApplicationResponse::Put(_) => {
                 Err(Error::operation(OpCode::Get, "invalid application response to GET request"))
             }
         }

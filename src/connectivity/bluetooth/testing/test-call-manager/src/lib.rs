@@ -964,13 +964,15 @@ impl TestCallManager {
         if value > 5 {
             bail!("Value out of range: {}. Battery level must be 0-5.", value);
         }
-        let mut inner = self.inner.lock().await;
-        let proxy = inner
-            .test_proxy
-            .as_ref()
-            .ok_or_else(|| format_err!("Cannot set battery without HfpTest proxy"))?;
-        proxy.battery_indicator(value as u8)?;
-        inner.manager.battery_level = Some(value as u8);
+        let proxy = {
+            let inner = self.inner.lock().await;
+            inner
+                .test_proxy
+                .clone()
+                .ok_or_else(|| format_err!("Cannot set battery without HfpTest proxy"))?
+        };
+        proxy.battery_indicator(value as u8).await?;
+        self.inner.lock().await.manager.battery_level = Some(value as u8);
         Ok(())
     }
 
@@ -1028,14 +1030,18 @@ impl TestCallManager {
     ///     `autoconnect`: determine whether the component should automatically attempt to
     ///                    make a new RFCOMM connection.
     pub async fn set_connection_behavior(&self, autoconnect: bool) -> Result<(), Error> {
-        let inner = self.inner.lock().await;
-        let proxy = inner.test_proxy.as_ref().ok_or_else(|| {
-            format_err!("Cannot set slc connection behavior on command without HfpTest proxy")
-        })?;
-        let () = proxy.set_connection_behavior(&ConnectionBehavior {
-            autoconnect: Some(autoconnect),
-            ..Default::default()
-        })?;
+        let proxy = {
+            let inner = self.inner.lock().await;
+            inner.test_proxy.clone().ok_or_else(|| {
+                format_err!("Cannot set slc connection behavior on command without HfpTest proxy")
+            })?
+        };
+        proxy
+            .set_connection_behavior(&ConnectionBehavior {
+                autoconnect: Some(autoconnect),
+                ..Default::default()
+            })
+            .await?;
         Ok(())
     }
 
@@ -1049,6 +1055,7 @@ impl TestCallManager {
 mod tests {
     use super::*;
     use fidl_fuchsia_bluetooth_hfp::PeerHandlerMarker;
+    use fidl_fuchsia_bluetooth_hfp_test::HfpTestRequest;
 
     #[fuchsia::test]
     async fn outgoing_call_does_not_deadlock() {
@@ -1072,5 +1079,45 @@ mod tests {
         let result =
             proxy.request_outgoing_call(&CallAction::DialFromNumber("123".to_string())).await;
         assert!(result.is_ok());
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn hfp_test_requests_await_reply_without_holding_lock() {
+        let manager = TestCallManager::new();
+        let (test_proxy, mut test_stream) =
+            fidl::endpoints::create_proxy_and_stream::<HfpTestMarker>();
+        manager.inner.lock().await.test_proxy = Some(test_proxy);
+
+        // set_battery_level awaits the server reply and does not hold `inner` lock during IPC.
+        let set_battery = manager.set_battery_level(4);
+        let serve_battery = async {
+            let Some(Ok(HfpTestRequest::BatteryIndicator { level, responder })) =
+                test_stream.next().await
+            else {
+                panic!("expected BatteryIndicator request");
+            };
+            assert_eq!(level, 4);
+            // Lock must not be held while awaiting reply.
+            assert_eq!(manager.get_state().await.manager.battery_level, None);
+            responder.send().expect("send reply");
+        };
+        let (res, ()) = futures::future::join(set_battery, serve_battery).await;
+        assert!(res.is_ok());
+        assert_eq!(manager.get_state().await.manager.battery_level, Some(4));
+
+        // set_connection_behavior awaits the server reply and does not hold `inner` lock.
+        let set_behavior = manager.set_connection_behavior(false);
+        let serve_behavior = async {
+            let Some(Ok(HfpTestRequest::SetConnectionBehavior { behavior, responder })) =
+                test_stream.next().await
+            else {
+                panic!("expected SetConnectionBehavior request");
+            };
+            assert_eq!(behavior.autoconnect, Some(false));
+            let _ = manager.get_state().await;
+            responder.send().expect("send reply");
+        };
+        let (res, ()) = futures::future::join(set_behavior, serve_behavior).await;
+        assert!(res.is_ok());
     }
 }

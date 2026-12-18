@@ -55,9 +55,7 @@ def _get_source_agent_session_ids_txt_path(
     return (base_file.parent / _SOURCE_AGENT_SESSION_IDS_TXT_RELPATH).resolve()
 
 
-def _read_vars_file(
-    resource_name: str, source_path: pathlib.Path
-) -> typing.List[str]:
+def _read_vars_file(resource_name: str, source_path: pathlib.Path) -> list[str]:
     if data is not None:
         try:
             with files(data).joinpath(resource_name).open(
@@ -90,7 +88,7 @@ def _read_vars_file(
     )
 
 
-def get_agent_session_id_env_vars() -> typing.List[str]:
+def get_agent_session_id_env_vars() -> list[str]:
     """Read the list of agent session ID environment variable names from agent_session_ids.txt."""
     return _read_vars_file(
         "agent_session_ids.txt",
@@ -98,7 +96,7 @@ def get_agent_session_id_env_vars() -> typing.List[str]:
     )
 
 
-def get_agent_env_vars() -> typing.List[str]:
+def get_agent_env_vars() -> list[str]:
     """Read the list of agent environment variable names from agents.txt and agent_session_ids.txt."""
     agent_vars = _read_vars_file(
         "agents.txt", _get_source_agents_txt_path(__file__)

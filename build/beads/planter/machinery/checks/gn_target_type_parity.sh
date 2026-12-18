@@ -44,8 +44,11 @@ set -euo pipefail
 #      `bazel_input_file` or `bazel_input_directory` whose generator moved to
 #      Bazel may become an empty `group` for soft transitions, or stay above
 #      `## BAZEL2GN SENTINEL` when its generator still syncs below the sentinel
-#      as a native GN target (while keeping `bazel_input_file` for a
-#      `bazel_host_tool` or non-dual-built generator, or leaving unbacked
+#      as a native GN target or stays above the sentinel as an unmigrated native
+#      GN target (for example, a GN package/placeholder imported by a Bazel
+#      `fuchsia_prebuilt_*` or `@gn_targets` consumer rule; keeping
+#      `bazel_input_file` for a `bazel_host_tool` or Bazel-migrated generator
+#      without a native GN generator, or leaving unbacked
 #      `@gn_targets//.../<pkg>` references under `build/bazel/`, is an error).
 #      A pure single-target forwarding `group("<outer>")` whose sole
 #      same-package convertible target `:<inner>` has no external callers may
@@ -63,6 +66,10 @@ set -euo pipefail
 #      `fuchsia_test_component` via `fx_test_component`), because
 #      `//build/components/fuchsia_test_component.gni` only adds
 #      `testonly = true` and `test_type` metadata to `fuchsia_component`.
+#      A GN `fuchsia_library_fuzzer` may become `cpp_fuzzer` emitted by
+#      `bazel2gn` for `cc_fuzzer`, because `//build/cpp/cpp_fuzzer.gni`
+#      forwards directly to `fuchsia_library_fuzzer` when `is_fuchsia` is true
+#      with identical `default_executable_configs` defaults.
 #      A C++ umbrella `group()` (forwarding deps/configs with no metadata) may
 #      likewise become a sourceless `source_set()` or `static_library()`
 #      generated below `## BAZEL2GN SENTINEL` from a sourceless `cc_library` or
@@ -111,6 +118,7 @@ TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 python3 - "$WORKDIR" "$TARGET_DIR" "$SCRIPT_DIR" <<'PYEOF'
+import ast
 import json
 import os
 import re
@@ -190,7 +198,10 @@ GN_TEST_TEMPLATES = {
     "fuchsia_unittest_component",
     "fuchsia_test_component",
     "fuchsia_test",
+    "bootfs_test",
     "python_host_test",
+    "python_mobly_test",
+    "python_perf_test",
     "host_test",
     "rustc_test",
     "go_test",
@@ -366,6 +377,12 @@ BAZEL_HOST_WRAPPER_TEMPLATES = {
     "bazel_py_host_tool",
     "bazel_ffx_tool",
 }
+BAZEL_WRAPPER_TEMPLATES = BAZEL_HOST_WRAPPER_TEMPLATES | {
+    "bazel_fuchsia_package",
+    "bazel_driver_package",
+    "bazel_fuchsia_test_package",
+}
+PREBUILT_RULE_RE = re.compile(r"(?<![\w.])fuchsia_prebuilt_\w+\s*\(")
 
 
 # Resolve a same-package GN label (`:foo`, `//<pkg>:foo`, or `//<pkg>`) to its target name.
@@ -380,24 +397,126 @@ def resolve_same_pkg_gn_target(label_str, pkg):
     return None
 
 
-# Collect `(valid_input_names, exported_gn_targets)` for `bazel_input_*` targets kept above
-# `## BAZEL2GN SENTINEL` whose same-package generator still syncs below the sentinel as a
-# native GN target during a staged `bazel2gn` dual-build migration.
-def active_dual_build_bazel_inputs(gn_text, pkg, has_bazel_host_tool):
+# Map each same-package GN generator referenced by `bazel_input_file` /
+# `bazel_input_directory` in `gn_text` to the `@gn_targets` target name(s) it
+# exports (`gn_targets_name` if specified, otherwise the generator's name).
+def _bazel_input_exports_by_generator(gn_text, pkg):
+    exports = {}
+    if not gn_text:
+        return exports
+    code = blank_comments(gn_text)
+    input_pat = re.compile(
+        r'\b(?:bazel_input_file|bazel_input_directory)\(\s*"([^"$]+)"\s*\)\s*\{'
+    )
+    for m in input_pat.finditer(code):
+        body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+        gm = re.search(r'\bgenerator\s*=\s*"([^"]+)"', body)
+        if not gm:
+            continue
+        gname = resolve_same_pkg_gn_target(gm.group(1), pkg)
+        if not gname:
+            continue
+        nm = re.search(r'\bgn_targets_name\s*=\s*"([^"]+)"', body)
+        exports.setdefault(gname, set()).add(nm.group(1) if nm else gname)
+    return exports
+
+
+# Collect Bazel target names in `bazel_text` that wrap or import GN outputs
+# (e.g. `fuchsia_prebuilt_*` rules, or any rule call referencing
+# `@gn_targets//.../<pkg>:<exported>` for its own name or that generator's
+# `gn_targets_name`) rather than building a migrated Bazel replacement.
+def bazel_gn_targets_wrapper_names(bazel_text, pkg, input_exports_by_gen=None):
+    if not bazel_text:
+        return set()
+    gn_ref_re = re.compile(
+        r"^@gn_targets//(?:[^\s\"':]+/)?"
+        + re.escape(pkg)
+        + r"(?::([^\s\"',)\]]+))?$"
+    )
+    pkg_default = os.path.basename(pkg)
+    wrappers = set()
+    try:
+        tree = ast.parse(bazel_text)
+    except SyntaxError:
+        code = blank_comments(bazel_text)
+        for m in PREBUILT_RULE_RE.finditer(code):
+            body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+            nm = BAZEL_NAME.search(body)
+            if nm:
+                wrappers.add(nm.group(1))
+        return wrappers
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        rule_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        tname = None
+        for kw in node.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                tname = kw.value.value
+                break
+        if not tname:
+            continue
+        if rule_name.startswith("fuchsia_prebuilt_"):
+            wrappers.add(tname)
+            continue
+        expected_refs = {tname} | set((input_exports_by_gen or {}).get(tname, ()))
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                rm = gn_ref_re.match(sub.value.strip())
+                if rm and (rm.group(1) or pkg_default) in expected_refs:
+                    wrappers.add(tname)
+                    break
+    return wrappers
+
+
+# Collect `(valid_input_names, exported_gn_targets)` for `bazel_input_*` targets
+# kept above `## BAZEL2GN SENTINEL` (or in a sentinel-free `BUILD.gn`) whose
+# same-package generator either still syncs below the sentinel as a native GN
+# target during a staged `bazel2gn` dual-build migration, or stays above the
+# sentinel as an unmigrated native GN target (not wrapped by a Bazel wrapper
+# template and not replaced by a non-wrapper target in `BUILD.bazel`).
+def active_dual_build_bazel_inputs(
+    gn_text, pkg, has_bazel_host_tool, migrated_bazel_names=None
+):
     if not gn_text or has_bazel_host_tool:
         return set(), set()
     m_sent = BAZEL2GN_SENTINEL_RE.search(gn_text)
-    if not m_sent:
-        return set(), set()
-    below_raw = "#" + gn_text[m_sent.end() :]
-    post_native = {
+    if m_sent:
+        above_raw = gn_text[: m_sent.start()]
+        below_raw = "#" + gn_text[m_sent.end() :]
+        below_types = gn_types(below_raw)
+    else:
+        above_raw = gn_text
+        below_raw = ""
+        below_types = {}
+    above_types = gn_types(above_raw)
+    migrated = migrated_bazel_names if migrated_bazel_names is not None else set()
+    below_native = {
         tname
-        for tname, (ttypes, _) in gn_types(below_raw).items()
-        if ttypes and not (ttypes & BAZEL_HOST_WRAPPER_TEMPLATES)
+        for tname, (ttypes, _) in below_types.items()
+        if ttypes and not (ttypes & BAZEL_WRAPPER_TEMPLATES)
     }
-    if not post_native:
+    above_gn_only_native = {
+        tname
+        for tname, (ttypes, _) in above_types.items()
+        if ttypes
+        and not (ttypes & BAZEL_WRAPPER_TEMPLATES)
+        and tname not in below_types
+        and tname not in migrated
+    }
+    valid_generators = below_native | above_gn_only_native
+    if not valid_generators:
         return set(), set()
-    above_code = blank_comments(gn_text[: m_sent.start()])
+    above_code = blank_comments(above_raw)
     below_code = blank_comments(below_raw)
     input_pat = re.compile(
         r'\b(?:bazel_input_file|bazel_input_directory)\(\s*"([^"$]+)"\s*\)\s*\{'
@@ -416,7 +535,7 @@ def active_dual_build_bazel_inputs(gn_text, pkg, has_bazel_host_tool):
             per_name_valid[iname] = False
             continue
         gname = resolve_same_pkg_gn_target(gm.group(1), pkg)
-        if not gname or gname not in post_native:
+        if not gname or gname not in valid_generators:
             per_name_valid[iname] = False
             continue
         per_name_valid.setdefault(iname, True)
@@ -429,10 +548,11 @@ def active_dual_build_bazel_inputs(gn_text, pkg, has_bazel_host_tool):
     return valid_names, exported_targets
 
 
-# Check whether `bazel_input_*("<name>")` wraps a generator that moved to Bazel without an
-# active native GN generator synced below `## BAZEL2GN SENTINEL`.
+# Check whether `bazel_input_*("<name>")` wraps a generator that moved to Bazel
+# (a non-wrapper target in `BUILD.bazel` or a GN Bazel wrapper template) without
+# an active native GN generator kept above or synced below `## BAZEL2GN SENTINEL`.
 def bazel_input_generator_migrated(
-    gn_text, name, pkg, bazel_names, new_map, valid_dual_inputs
+    gn_text, name, pkg, migrated_bazel_names, new_map, valid_dual_inputs
 ):
     if not gn_text or name in valid_dual_inputs:
         return False
@@ -451,7 +571,7 @@ def bazel_input_generator_migrated(
         if not gname:
             continue
         gtypes = new_map.get(gname, (set(), 0))[0]
-        if gname in bazel_names or bool(gtypes & BAZEL_HOST_WRAPPER_TEMPLATES):
+        if gname in migrated_bazel_names or bool(gtypes & BAZEL_WRAPPER_TEMPLATES):
             return True
     return False
 
@@ -618,7 +738,7 @@ def equivalent_test_component_templates(before_gn, after_gn, orig_name, name, ol
 
 
 def gn_types(text):
-    """Maps each GN target name to the set of templates defining it (resolving file-local single-target templates)."""
+    """Maps each GN target name to the set of templates defining it (resolving file-local templates)."""
     code = blank_comments(text)
     local_templates = {}
     tmpl_spans = []
@@ -626,17 +746,23 @@ def gn_types(text):
         end = call_end(code, m.end() - 1)
         tmpl_spans.append((m.start(), end))
         body = code[m.end() : end - 1]
+        # Resolve the primary rule/template invoked with `target_name` even when the
+        # template also creates internal helper side-targets (e.g. generated_file or
+        # config components).
+        nested_tmpl_spans = [
+            (nm.start(), call_end(body, nm.end() - 1))
+            for nm in GN_TEMPLATE.finditer(body)
+        ]
         target_name_tmpls = set()
-        has_non_test_side_target = False
         for im in GN_INNER_TARGET.finditer(body):
+            if any(s <= im.start() < e for s, e in nested_tmpl_spans):
+                continue
             inner_tmpl, arg = im.group(1), im.group(2).strip()
             if inner_tmpl in NOT_TARGETS:
                 continue
             if arg in TARGET_NAME_ARGS:
                 target_name_tmpls.add(inner_tmpl)
-            elif inner_tmpl not in GN_TEST_TEMPLATES:
-                has_non_test_side_target = True
-        if target_name_tmpls and not has_non_test_side_target:
+        if target_name_tmpls:
             local_templates[m.group(1)] = target_name_tmpls
     for _ in range(len(local_templates)):
         for k, vals in list(local_templates.items()):
@@ -1764,6 +1890,10 @@ for pkg in sorted(candidate_dirs):
     bazel_text = new_text(bazel_rel)
     old_bazel_text = old_text(bazel_rel)
     bazel_names = set(BAZEL_NAME.findall(blank_comments(bazel_text))) if bazel_text else set()
+    gn_targets_wrapper_names = bazel_gn_targets_wrapper_names(
+        bazel_text, pkg, _bazel_input_exports_by_generator(after, pkg)
+    )
+    migrated_bazel_names = bazel_names - gn_targets_wrapper_names
     prebuilt_names = bazel_prebuilt_package_names(bazel_text)
     bazel_norm_names = {bn.replace("-", "_") for bn in bazel_names}
     cc_libs = bazel_cc_libraries(bazel_text) if bazel_text else {}
@@ -1774,7 +1904,7 @@ for pkg in sorted(candidate_dirs):
     )
     had_bazel_input = any(t & GN_BAZEL_INPUT_TEMPLATES for t, _ in old.values())
     valid_dual_inputs, active_gn_target_names = active_dual_build_bazel_inputs(
-        after, pkg, has_bazel_host_tool
+        after, pkg, has_bazel_host_tool, migrated_bazel_names
     )
     folded_from_group, folded_into_group = find_folded_forwarding_groups(
         before, old, new, bazel_names, pkg
@@ -1823,11 +1953,11 @@ for pkg in sorted(candidate_dirs):
         if name in new:
             new_types, line = new[name]
             # Flag `bazel_input_*` targets whose generator moved to Bazel without remaining
-            # synced below `## BAZEL2GN SENTINEL` as a native GN target.
+            # kept above or synced below `## BAZEL2GN SENTINEL` as a native GN target.
             if new_types & GN_BAZEL_INPUT_TEMPLATES and (
                 has_bazel_host_tool
                 or bazel_input_generator_migrated(
-                    after, name, pkg, bazel_names, new, valid_dual_inputs
+                    after, name, pkg, migrated_bazel_names, new, valid_dual_inputs
                 )
             ):
                 _emit(
@@ -2085,6 +2215,14 @@ for pkg in sorted(candidate_dirs):
             is_sourceless_umbrella_group = is_sourceless_umbrella_cc_group(
                 before, after, orig_name, name, old_types, new_types, bazel_text, cc_libs
             )
+            # `bazel2gn` converts `cc_fuzzer()` to `cpp_fuzzer()`, which forwards
+            # directly to `fuchsia_library_fuzzer()` (with identical
+            # `default_executable_configs` defaults) when `is_fuchsia` is true.
+            is_fuzzer_template_equivalent = (
+                old_types == {"fuchsia_library_fuzzer"}
+                and new_types == {"cpp_fuzzer"}
+                and name in bazel_names
+            )
             # A pre-migration component target colliding with a pre-existing
             # `fuchsia_prebuilt_package` in `BUILD.bazel` may stay above the sentinel
             # as a pure forwarding `group` pointing to the bazel2gn-generated component
@@ -2130,6 +2268,7 @@ for pkg in sorted(candidate_dirs):
                 or equiv_test_comp
                 or is_header_only_source_set
                 or is_sourceless_umbrella_group
+                or is_fuzzer_template_equivalent
                 or is_prebuilt_collision_forwarding
                 or is_starnix_linux_resource_conversion
             ):

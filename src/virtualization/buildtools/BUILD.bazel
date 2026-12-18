@@ -6,6 +6,11 @@ load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["romfsck.py"],
+    visibility = ["//visibility:private"],
+)
+
 cc_binary_host_tool(
     name = "mkromfs",
     srcs = ["mkromfs.cc"],

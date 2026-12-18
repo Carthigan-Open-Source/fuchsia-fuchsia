@@ -29,8 +29,16 @@ class VsyncSourceManager {
  public:
   explicit VsyncSourceManager(DisplayManager& display_manager);
 
-  // Creates a new binding for the VsyncSource service.
+  // Creates a new binding for the VsyncSource service bound to the default display.
   void CreateBinding(fidl::ServerEnd<fuchsia_ui_display_singleton::VsyncSource> server_end);
+
+  // Creates a new binding for the VsyncSource service bound to a specific display ID.
+  // Returns ZX_ERR_NOT_FOUND if no display with `display_id` is currently connected.
+  zx_status_t CreateBindingForDisplay(
+      DisplayId display_id, fidl::ServerEnd<fuchsia_ui_display_singleton::VsyncSource> server_end);
+
+  // Closes and removes any per-display VsyncSource bindings targeting `display_id`.
+  void OnDisplayRemoved(DisplayId display_id);
 
  private:
   friend class display::test::VsyncSourceTest;

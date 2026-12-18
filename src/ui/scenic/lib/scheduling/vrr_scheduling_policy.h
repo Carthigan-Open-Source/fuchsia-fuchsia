@@ -70,6 +70,14 @@ class VrrSchedulingPolicy final : public FrameSchedulingPolicy {
                       std::unique_ptr<FramePredictor> frame_predictor);
   ~VrrSchedulingPolicy() override = default;
 
+  void SetVsyncTiming(std::shared_ptr<const VsyncTiming> vsync_timing) override {
+    vsync_timing_ = std::move(vsync_timing);
+  }
+
+  std::unique_ptr<FramePredictor> TakeFramePredictor() override {
+    return std::move(frame_predictor_);
+  }
+
   std::vector<FuturePresentationInfo> GetFuturePresentationInfos(
       zx::time now, zx::duration requested_prediction_span) const override;
 
@@ -93,8 +101,8 @@ class VrrSchedulingPolicy final : public FrameSchedulingPolicy {
   // any frame has been presented or launched).
   zx::time LastOrInFlightPresentTime() const;
 
-  const std::shared_ptr<const VsyncTiming> vsync_timing_;
-  const std::unique_ptr<FramePredictor> frame_predictor_;
+  std::shared_ptr<const VsyncTiming> vsync_timing_;
+  std::unique_ptr<FramePredictor> frame_predictor_;
 
   // Updated by `OnFrameRenderStarted()` and `OnFramePresented()`, and read by
   // `LastOrInFlightPresentTime()` to enforce `min_frame_interval`.

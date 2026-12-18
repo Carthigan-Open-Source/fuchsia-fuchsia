@@ -6,6 +6,7 @@
 #define SRC_DEVICES_USB_DRIVERS_AML_USB_PHY_AML_USB_PHY_H_
 
 #include <fidl/fuchsia.hardware.registers/cpp/wire.h>
+#include <fidl/fuchsia.hardware.usb.connector/cpp/fidl.h>
 #include <lib/async/cpp/irq.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/mmio/cpp/mmio.h>
@@ -47,7 +48,12 @@ class AmlUsbPhy {
   zx_status_t Init();
 
   // Records peripheral-role connection state reported on the `"dwc2-phy"` instance.
-  void SetDwc2Connected(bool connected) { dwc2_connected_ = connected; }
+  void SetDwc2Connected(bool connected);
+
+  // Reconciled active USB data role for the dedicated host port (if present).
+  fuchsia_hardware_usb_connector::DataRole ActiveHostPortRole() const;
+  // Reconciled active USB data role for the OTG / peripheral port (if present).
+  fuchsia_hardware_usb_connector::DataRole ActiveOtgPortRole() const;
 
   // For testing.
   bool dwc2_connected() const { return dwc2_connected_; }
@@ -63,6 +69,11 @@ class AmlUsbPhy {
   zx_status_t InitPhy2();
   zx_status_t InitPhy3();
   zx_status_t InitOtg();
+
+  // Returns the USB 2.0 PHY for the OTG/peripheral port: prefers the first OTG-capable PHY
+  // (in case an earlier entry has dr_mode=kUnknown), falling back to the first non-host PHY,
+  // or nullptr if the board only has dedicated host PHYs.
+  const UsbPhy2* FindOtgPortPhy() const;
 
   void ChangeMode(UsbPhyBase& phy, fuchsia_hardware_usb_phy::Mode new_mode,
                   fit::callback<void(zx::result<>)> completer);
@@ -88,6 +99,7 @@ class AmlUsbPhy {
   // S905D3.
   const bool needs_hack_;
   bool dwc2_connected_ = false;
+  uint32_t pending_otg_transitions_ = 0;
 
   std::vector<std::unique_ptr<async::TaskClosure>> init_tasks_;
 };

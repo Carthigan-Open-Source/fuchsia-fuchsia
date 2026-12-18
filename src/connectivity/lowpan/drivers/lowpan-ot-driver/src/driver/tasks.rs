@@ -433,11 +433,17 @@ where
         // Make sure SLAAC addresses are turned on.
         driver_state.ot_instance.ip6_set_slaac_enabled(true);
 
-        // Enable the receive filter.
+        // Enable the receive filter so packets OpenThread consumes itself (Echo
+        // Requests it answers, UDP to ports it has bound) are not also delivered
+        // to Netstack.
         driver_state.ot_instance.ip6_set_receive_filter_enabled(true);
 
-        // Turn off ICMPv6 ping auto-reply except for RLOC and ALOC address.
-        driver_state.ot_instance.icmp6_set_echo_mode(ot::Icmp6EchoMode::HandleRlocAlocOnly);
+        // Handle unicast ICMPv6 Echo Requests (including RLOC, ALOC, ML-EID,
+        // and OMR) inside OpenThread so off-mesh replies follow Thread Network
+        // Data routes even when the host backbone interface is down, while
+        // leaving multicast Echo Requests to Netstack (PassToHost only filters
+        // multicast up to realm-local).
+        driver_state.ot_instance.icmp6_set_echo_mode(ot::Icmp6EchoMode::HandleUnicastOnly);
 
         // Enable SRP Server
         driver_state.ot_instance.srp_server_set_auto_enable_mode(true);

@@ -108,6 +108,8 @@ def _rustfmt(ctx):
 _RUSTC_THIRD_PARTY_GLOB = [
     "/build/bazel/update-rustc-third-party/**",
     "/scripts/shac/rust.star",
+    "/src/connectivity/bluetooth/sunstone/**/BUILD.bazel",
+    "/src/lib/fuchsia-cprng/BUILD.bazel",
     "/third_party/rust_crates/**",
 ]
 

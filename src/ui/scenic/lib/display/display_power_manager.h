@@ -38,6 +38,11 @@ class DisplayPowerManager : public fidl::Server<fuchsia_ui_display_singleton::Di
   void SetPowerMode(fuchsia_ui_display_singleton::PowerMode power_mode,
                     fit::function<void(fit::result<zx_status_t>)> completer);
 
+  // Records a power-mode transition applied outside `fuchsia.ui.display.singleton.DisplayPower`
+  // (e.g. via `DisplayRegistry.SetPowerMode()` or default-display failover) so health inspection
+  // and inspect event history stay in sync without re-invoking `set_display_power_mode_`.
+  void RecordPowerModeChange(fuchsia_hardware_display_types::PowerMode mode);
+
   fuchsia_ui_display_singleton::PowerMode current_power_mode() const { return current_power_mode_; }
   zx::time_monotonic last_power_change_time() const { return last_power_change_time_; }
 

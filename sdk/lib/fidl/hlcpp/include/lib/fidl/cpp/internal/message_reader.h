@@ -129,6 +129,9 @@ class MessageReader final {
   //
   // The handler can destroy the |MessageReader|.
   void set_error_handler(fit::function<void(zx_status_t)> error_handler) {
+    // Move the existing error handler onto the stack before destroying it in
+    // case destroying its captures destroys |this|.
+    auto old_error_handler = std::move(error_handler_);
     error_handler_ = std::move(error_handler);
   }
 

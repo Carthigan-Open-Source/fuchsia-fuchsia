@@ -68,7 +68,8 @@ func fileToGN(f *syntax.File, pkgPath string, hasPkgPath bool, cfg *Config) ([]s
 	if err := inlineRustTestCrates(f); err != nil {
 		return nil, err
 	}
-	if err := resolveTestPackages(f); err != nil {
+	loadBearingSkips := map[syntax.Stmt]bool{}
+	if err := resolveTestPackages(f, loadBearingSkips); err != nil {
 		return nil, err
 	}
 	if err := resolveComponentTargetsWithConfig(f, cfg); err != nil {
@@ -89,6 +90,9 @@ func fileToGN(f *syntax.File, pkgPath string, hasPkgPath bool, cfg *Config) ([]s
 	if err := validateGzipSources(f); err != nil {
 		return nil, err
 	}
+	if err := validateHostTestDataSources(f); err != nil {
+		return nil, err
+	}
 	varStmts := map[string]*syntax.AssignStmt{}
 	for _, stmt := range f.Stmts {
 		if assign, ok := stmt.(*syntax.AssignStmt); ok {
@@ -103,7 +107,7 @@ func fileToGN(f *syntax.File, pkgPath string, hasPkgPath bool, cfg *Config) ([]s
 	}
 	var lines []string
 	for _, stmt := range f.Stmts {
-		stmtLines, err := stmtToGN(stmt, pkgPath, hasPkgPath, cfg, varStmts)
+		stmtLines, err := stmtToGN(stmt, pkgPath, hasPkgPath, cfg, varStmts, loadBearingSkips)
 		if err != nil {
 			return nil, stmtError(stmt, err)
 		}
@@ -144,18 +148,48 @@ func (e *FileError) Unwrap() error {
 //
 // [0] https://github.com/bazelbuild/starlark/blob/master/spec.md#statements
 func StmtToGN(stmt syntax.Stmt) ([]string, error) {
-	return stmtToGN(stmt, "", false, nil, nil)
+	return stmtToGN(stmt, "", false, nil, nil, nil)
 }
 
-func stmtToGN(stmt syntax.Stmt, pkgPath string, hasPkgPath bool, cfg *Config, varStmts map[string]*syntax.AssignStmt) ([]string, error) {
-	// Skip the statement if it is mark for skipping by users.
+func redundantSkipError(stmt syntax.Stmt, cfg *Config) error {
+	if _, ok := stmt.(*syntax.LoadStmt); ok {
+		return errors.New("redundant `# @bazel2gn:skip` on load(): bazel2gn already ignores load statements")
+	}
+	if call, ok := callOfStmt(stmt); ok {
+		if fn, ok := call.Fn.(*syntax.Ident); ok && (fn.Name == "package" || cfg.isNoGNEquivalent(fn.Name)) {
+			return fmt.Errorf("redundant `# @bazel2gn:skip` on %s(): bazel2gn already ignores this statement without an annotation", fn.Name)
+		}
+	}
+	return nil
+}
+
+func stmtToGN(stmt syntax.Stmt, pkgPath string, hasPkgPath bool, cfg *Config, varStmts map[string]*syntax.AssignStmt, loadBearingSkips map[syntax.Stmt]bool) ([]string, error) {
+	// Skip the statement if it is marked for skipping by users.
 	shouldSkip, err := hasSkipAnnotation(stmt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check skip annotation: %v", err)
 	}
 	if shouldSkip {
+		// Isolated StmtToGN calls pass nil loadBearingSkips because whole-file
+		// passes haven't run, so only check for redundant skips under fileToGN.
+		if loadBearingSkips == nil || loadBearingSkips[stmt] {
+			return nil, nil
+		}
+		if skipErr := redundantSkipError(stmt, cfg); skipErr != nil {
+			// Dry-run per-statement conversion: a skip is load-bearing if removing
+			// it would emit GN output or fail validation (e.g. non-conforming
+			// cml_shard), and redundant if conversion succeeds with empty output.
+			if lines, err := stmtToGNBody(stmt, pkgPath, hasPkgPath, cfg, varStmts); err == nil && len(lines) == 0 {
+				return nil, skipErr
+			}
+		}
 		return nil, nil
 	}
+
+	return stmtToGNBody(stmt, pkgPath, hasPkgPath, cfg, varStmts)
+}
+
+func stmtToGNBody(stmt syntax.Stmt, pkgPath string, hasPkgPath bool, cfg *Config, varStmts map[string]*syntax.AssignStmt) ([]string, error) {
 
 	switch v := stmt.(type) {
 	case *syntax.LoadStmt:
@@ -478,6 +512,18 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
 		}
 		return gzipToGN(expr)
+	}
+	if bazelRule == hostTestDataFilesRule {
+		if len(rawAttrs) > 0 {
+			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
+		}
+		return hostTestDataFilesToGN(expr, pkgPath, hasPkgPath)
+	}
+	if bazelRule == hostTestDataMapRule {
+		if len(rawAttrs) > 0 {
+			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
+		}
+		return hostTestDataMapToGN(expr)
 	}
 	if bazelRule == "linux_resource" {
 		if len(rawAttrs) > 0 {

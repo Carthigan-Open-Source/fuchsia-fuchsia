@@ -47,10 +47,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/toolchains/clang/prebuilt_clang.BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/toolchains/rust/rust.BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -70,37 +66,7 @@
             ]
         },
         {
-            "path": "build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "arm64_build",
-                "riscv64_build",
-                "x64_build"
-            ]
-        },
-        {
-            "path": "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/constraints/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "can_host_build_fuchsia",
-                "cpu_arm64_flag",
-                "cpu_riscv64_flag",
-                "cpu_x64_flag"
-            ]
-        },
-        {
-            "path": "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/select/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "dynamic_cpp_standard_library_for_drivers_enabled"
-            ]
-        },
-        {
             "path": "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/clang_templates/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/clang_templates/fuchsia_clang.BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {

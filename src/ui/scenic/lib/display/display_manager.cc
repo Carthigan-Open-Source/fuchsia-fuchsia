@@ -52,8 +52,10 @@ DisplayManager::DisplayManager(std::optional<WireDisplayId> i_can_haz_display_id
                                std::optional<size_t> display_mode_index_override,
                                DisplayModeConstraints display_mode_constraints,
                                inspect::Node inspect_node, fit::closure display_available_cb,
-                               CoordinatorProxy::CheckConfigHeuristics check_config_heuristics)
+                               CoordinatorProxy::CheckConfigHeuristics check_config_heuristics,
+                               bool enable_multi_display)
     : check_config_heuristics_(check_config_heuristics),
+      enable_multi_display_(enable_multi_display),
       i_can_haz_display_id_(i_can_haz_display_id),
       display_mode_index_override_(display_mode_index_override),
       display_mode_constraints_(std::move(display_mode_constraints)),
@@ -98,71 +100,100 @@ void DisplayManager::OnDisplaysChanged(fidl::VectorView<WireDisplayInfo> added,
       continue;
     }
 
-    if (default_display_) {
+    if (!enable_multi_display_ && default_display_) {
       FX_LOGS(INFO) << "Default display already exists with id="
                     << default_display_->display_id().value()
                     << " ... skipping newly added display id=" << display_info.id.value;
-    } else {
-      size_t mode_index = 0;
+      continue;
+    }
 
-      // Set display mode if requested.
-      if (display_mode_index_override_.has_value()) {
-        if (*display_mode_index_override_ < display_info.modes.size()) {
-          mode_index = *display_mode_index_override_;
-        } else {
-          FX_LOGS(ERROR) << "Requested display mode=" << *display_mode_index_override_
-                         << " doesn't exist for display with id=" << display_info.id.value;
-        }
+    const DisplayId display_id(display_info.id);
+    if (displays_.contains(display_id)) {
+      FX_LOGS(WARNING) << "Display already exists with id=" << display_id.value()
+                       << " ... skipping duplicate add";
+      continue;
+    }
+
+    size_t mode_index = 0;
+
+    // Set display mode if requested.
+    if (display_mode_index_override_.has_value()) {
+      if (*display_mode_index_override_ < display_info.modes.size()) {
+        mode_index = *display_mode_index_override_;
       } else {
-        std::optional<size_t> mode_index_satisfying_constraints =
-            PickFirstDisplayModeSatisfyingConstraints(display_info.modes,
-                                                      display_mode_constraints_);
-
-        // TODO(https://fxbug.dev/42097581): handle this more robustly.
-        FX_CHECK(mode_index_satisfying_constraints.has_value())
-            << "Failed to find a display mode satisfying all display constraints for "
-               "display with id="
-            << display_info.id.value;
-
-        mode_index = *mode_index_satisfying_constraints;
+        FX_LOGS(ERROR) << "Requested display mode=" << *display_mode_index_override_
+                       << " doesn't exist for display with id=" << display_info.id.value;
       }
+    } else {
+      std::optional<size_t> mode_index_satisfying_constraints =
+          PickFirstDisplayModeSatisfyingConstraints(display_info.modes, display_mode_constraints_);
 
-      if (mode_index != 0) {
-        // TODO(https://fxbug.dev/402804098): `flatland::DisplayCompositor` now handles this, so
-        // this is redundant, right?  Verify and delete.
-        [[maybe_unused]] fidl::OneWayStatus set_display_mode_result =
-            coordinator_proxy_->raw()->SetDisplayMode(display_info.id,
-                                                      display_info.modes[mode_index]);
-      }
+      // TODO(https://fxbug.dev/42097581): handle this more robustly.
+      FX_CHECK(mode_index_satisfying_constraints.has_value())
+          << "Failed to find a display mode satisfying all display constraints for "
+             "display with id="
+          << display_info.id.value;
 
-      const WireDisplayMode& mode = display_info.modes[mode_index];
-      std::vector<fuchsia_images2::PixelFormat> pixel_formats(display_info.pixel_format.begin(),
-                                                              display_info.pixel_format.end());
-      std::optional<fuchsia_hardware_display_types::VrrConfig> vrr_config;
-      if (mode_index < display_info.mode_vrr_configs.size()) {
-        vrr_config = fidl::ToNatural(display_info.mode_vrr_configs[mode_index]);
-      }
+      mode_index = *mode_index_satisfying_constraints;
+    }
 
-      default_display_ = std::make_unique<Display>(
-          display_info.id, mode, display_info.horizontal_size_mm, display_info.vertical_size_mm,
-          display_info.max_layer_count, std::move(pixel_formats), std::move(vrr_config));
-      UpdateDisplayOwnershipEvent();
+    if (mode_index != 0) {
+      // TODO(https://fxbug.dev/402804098): `flatland::DisplayCompositor` now handles this, so
+      // this is redundant, right?  Verify and delete.
+      [[maybe_unused]] fidl::OneWayStatus set_display_mode_result =
+          coordinator_proxy_->raw()->SetDisplayMode(display_info.id,
+                                                    display_info.modes[mode_index]);
+    }
 
-      if (display_available_cb_) {
-        display_available_cb_();
-        display_available_cb_ = nullptr;
-      }
-      if (display_added_cb_) {
-        display_added_cb_(*default_display_);
-      }
+    const WireDisplayMode& mode = display_info.modes[mode_index];
+    std::vector<fuchsia_images2::PixelFormat> pixel_formats(display_info.pixel_format.begin(),
+                                                            display_info.pixel_format.end());
+    std::optional<fuchsia_hardware_display_types::VrrConfig> vrr_config;
+    if (mode_index < display_info.mode_vrr_configs.size()) {
+      vrr_config = fidl::ToNatural(display_info.mode_vrr_configs[mode_index]);
+    }
+
+    auto display = std::make_shared<Display>(
+        display_info.id, mode, display_info.horizontal_size_mm, display_info.vertical_size_mm,
+        display_info.max_layer_count, std::move(pixel_formats), std::move(vrr_config));
+    if (!default_display_) {
+      default_display_ = display;
+    }
+    displays_.emplace(display_id, display);
+    UpdateDisplayOwnershipEvent();
+
+    if (display_available_cb_) {
+      display_available_cb_();
+      display_available_cb_ = nullptr;
+    }
+    if (display_added_cb_) {
+      display_added_cb_(*display);
     }
   }
 
   for (const WireDisplayId& id : removed) {
-    if (default_display_ && default_display_->display_id() == display::DisplayId(id)) {
-      // TODO(https://fxbug.dev/42097581): handle this more robustly.
-      FX_CHECK(false) << "Display disconnected";
-      return;
+    const DisplayId display_id(id);
+    if (!enable_multi_display_) {
+      if (default_display_ && default_display_->display_id() == display_id) {
+        // TODO(https://fxbug.dev/42097581): handle this more robustly.
+        FX_CHECK(false) << "Display disconnected";
+        return;
+      }
+      continue;
+    }
+
+    auto it = displays_.find(display_id);
+    if (it == displays_.end()) {
+      continue;
+    }
+    const bool was_default = default_display_ && default_display_->display_id() == display_id;
+    displays_.erase(it);
+    if (was_default) {
+      default_display_ = displays_.empty() ? nullptr : displays_.begin()->second;
+    }
+    FX_LOGS(INFO) << "Display disconnected: id=" << display_id.value();
+    if (display_removed_cb_) {
+      display_removed_cb_(display_id);
     }
   }
 }
@@ -170,9 +201,15 @@ void DisplayManager::OnDisplaysChanged(fidl::VectorView<WireDisplayInfo> added,
 void DisplayManager::SetDisplayAddedCallback(
     fit::function<void(display::Display&)> display_added_cb) {
   display_added_cb_ = std::move(display_added_cb);
-  if (default_display_) {
-    display_added_cb_(*default_display_);
+  if (display_added_cb_) {
+    for (auto& [_, display] : displays_) {
+      display_added_cb_(*display);
+    }
   }
+}
+
+void DisplayManager::SetDisplayRemovedCallback(fit::function<void(DisplayId)> display_removed_cb) {
+  display_removed_cb_ = std::move(display_removed_cb);
 }
 
 void DisplayManager::OnClientOwnershipChange(bool has_ownership) {
@@ -181,17 +218,16 @@ void DisplayManager::OnClientOwnershipChange(bool has_ownership) {
 }
 
 void DisplayManager::UpdateDisplayOwnershipEvent() {
-  if (!default_display_) {
-    return;
-  }
-  if (owns_display_coordinator_) {
-    default_display_->ownership_event().signal(
-        static_cast<uint32_t>(InputOwnershipSignal::kDisplayUnowned),
-        static_cast<uint32_t>(InputOwnershipSignal::kDisplayPlatformOwned));
-  } else {
-    default_display_->ownership_event().signal(
-        static_cast<uint32_t>(InputOwnershipSignal::kDisplayPlatformOwned),
-        static_cast<uint32_t>(InputOwnershipSignal::kDisplayUnowned));
+  for (auto& [_, display] : displays_) {
+    if (owns_display_coordinator_) {
+      display->ownership_event().signal(
+          static_cast<uint32_t>(InputOwnershipSignal::kDisplayUnowned),
+          static_cast<uint32_t>(InputOwnershipSignal::kDisplayPlatformOwned));
+    } else {
+      display->ownership_event().signal(
+          static_cast<uint32_t>(InputOwnershipSignal::kDisplayPlatformOwned),
+          static_cast<uint32_t>(InputOwnershipSignal::kDisplayUnowned));
+    }
   }
 }
 
@@ -211,17 +247,13 @@ void DisplayManager::OnVsync(WireDisplayId display_id, zx::time_monotonic timest
                          << "  with no cookie.";
   }
 
-  if (!default_display_) {
-    FLATLAND_VERBOSE_LOG << "DisplayManager::OnVsync(): ignoring vsync, no default display";
+  auto it = displays_.find(DisplayId(display_id));
+  if (it == displays_.end()) {
+    FLATLAND_VERBOSE_LOG << "DisplayManager::OnVsync(): ignoring vsync for unknown display_id="
+                         << display_id.value;
     return;
   }
-  if (default_display_->display_id() != display::DisplayId(display_id)) {
-    FLATLAND_VERBOSE_LOG << "DisplayManager::OnVsync(): ignoring vsync, display_id="
-                         << display_id.value << "  doesn't match default_display->display_id="
-                         << default_display_->display_id().value();
-    return;
-  }
-  default_display_->OnVsync(timestamp, displayed_config_stamp);
+  it->second->OnVsync(timestamp, displayed_config_stamp);
 
   last_vsync_timestamp_ = timestamp;
 }

@@ -99,7 +99,7 @@ class FakePDev : public fidl::testing::WireTestBase<fuchsia_hardware_platform_de
       fuchsia_hardware_platform_device::wire::DeviceGetInterruptByIdRequest* request,
       GetInterruptByIdCompleter::Sync& completer) override {
     if (request->index != 0 || !interrupt_) {
-      return completer.ReplyError(ZX_ERR_NOT_FOUND);
+      return completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
     }
 
     zx::interrupt out_interrupt;
@@ -114,7 +114,7 @@ class FakePDev : public fidl::testing::WireTestBase<fuchsia_hardware_platform_de
   void GetBtiById(fuchsia_hardware_platform_device::wire::DeviceGetBtiByIdRequest* request,
                   GetBtiByIdCompleter::Sync& completer) override {
     if (request->index != 0 || !bti_) {
-      return completer.ReplyError(ZX_ERR_NOT_FOUND);
+      return completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
     }
 
     zx::bti out_bti;

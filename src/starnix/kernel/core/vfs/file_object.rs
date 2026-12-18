@@ -1716,8 +1716,16 @@ pub fn default_vfs_ioctl(
 ) -> Result<Option<SyscallResult>, Errno> {
     match request {
         FIGETBSZ if file.node().is_reg() || file.node().is_dir() => {
-            let blocksize = file.node().stat(current_task)?.st_blksize;
-            current_task.write_object(arg.into(), &blocksize)?;
+            // `FIGETBSZ` writes a 4-byte `int`. Convert `blksize` (`usize`) directly rather than
+            // going through `stat()` so overflow returns `EINVAL` uniformly on all architectures
+            // without repeating the `getattr` check.
+            let blocksize: uapi::c_int = file
+                .node()
+                .fetch_and_refresh_info(current_task)?
+                .blksize
+                .try_into()
+                .map_err(|_| errno!(EINVAL))?;
+            current_task.write_object(UserRef::<uapi::c_int>::from(arg), &blocksize)?;
             Ok(Some(SUCCESS))
         }
         FIONBIO => {
@@ -1868,16 +1876,8 @@ pub fn default_vfs_ioctl(
 
             let attributes = file.node().fetch_and_refresh_info(current_task)?;
             if let Some(existing_policy) = &attributes.encryption_policy {
-                // TODO(https://fxbug.dev/567619442): Legacy directories formatted before fxfs
-                // persisted policy flags in `DirType` only report `PAD_16`, even on legacy eMMC
-                // devices that used `PAD_16 | IV_INO_LBLK_32`. Allow `PAD_16 | IV_INO_LBLK_32` to
-                // match an existing `PAD_16` policy until support for those legacy devices is
-                // dropped.
-                let is_legacy_lblk32_fallback = existing_policy.flags == FscryptPolicyFlags::PAD_16
-                    && new_policy.flags
-                        == (FscryptPolicyFlags::PAD_16 | FscryptPolicyFlags::IV_INO_LBLK_32);
                 if existing_policy.key_identifier != new_policy.key_identifier
-                    || (existing_policy.flags != new_policy.flags && !is_legacy_lblk32_fallback)
+                    || existing_policy.flags != new_policy.flags
                 {
                     return error!(EEXIST);
                 }
@@ -3957,7 +3957,8 @@ mod tests {
     use super::{
         AES256_KEY_SIZE, AsyncIoCanceler, AsyncReadCompleter, AsyncWriteCompleter, CloseFreeSafe,
         FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE, FileObject, FileOps,
-        MAX_LFS_FILESIZE, ProxyFileOps, SeekTarget, default_mmap, enforce_and_strip_memory_rights,
+        MAX_LFS_FILESIZE, ProxyFileOps, SeekTarget, default_mmap, default_vfs_ioctl,
+        enforce_and_strip_memory_rights,
     };
     use crate::device::mem::{DevNull, mem_device_init, new_null_file};
     use crate::fs::tmpfs::TmpFs;
@@ -4017,8 +4018,8 @@ mod tests {
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::vfs::ResolveFlags;
     use starnix_uapi::{
-        MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, errno, error,
-        from_status_like_fdio, off_t, statfs,
+        FIGETBSZ, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, errno,
+        error, from_status_like_fdio, off_t, statfs, uapi,
     };
     use std::ffi::CString;
     use std::sync::Arc;
@@ -9219,6 +9220,34 @@ mod tests {
                     }
                 }
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_figetbsz_overflow_and_non_file_dispatch() {
+        spawn_kernel_and_run(async |current_task| {
+            let buf_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let file = current_task
+                .open_file_at(
+                    FdNumber::AT_FDCWD,
+                    "figetbsz_test".into(),
+                    OpenFlags::RDWR | OpenFlags::CREAT,
+                    FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    ResolveFlags::empty(),
+                )
+                .expect("open regular file");
+
+            // Block sizes exceeding `c_int::MAX` return `EINVAL`.
+            file.node().update_info(|info| info.blksize = uapi::c_int::MAX as usize + 1);
+            assert_eq!(file.ioctl(&current_task, FIGETBSZ, buf_addr.into()), error!(EINVAL));
+
+            // Non-regular, non-directory files are not handled by `default_vfs_ioctl`'s `FIGETBSZ`.
+            let epoll_file = EpollFileObject::new_file(&current_task);
+            assert_eq!(
+                default_vfs_ioctl(&epoll_file, &current_task, FIGETBSZ, buf_addr.into()),
+                Ok(None)
+            );
         })
         .await;
     }

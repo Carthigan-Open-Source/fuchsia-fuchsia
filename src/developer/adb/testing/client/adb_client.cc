@@ -45,17 +45,17 @@ void AdbClientImpl::ClearWritePool() {
 void AdbClientImpl::SetEndpointsForTesting(
     fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in,
     fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out, zx::vmo read_vmo,
-    zx::vmo write_vmo) {
+    std::unordered_map<uint64_t, zx::vmo> write_vmos) {
   ResetSessionState(ZX_ERR_CANCELED);
   usb_ = {};
   read_request_pending_ = false;
   read_vmo_ = std::move(read_vmo);
   ClearWritePool();
-  if (write_vmo.is_valid()) {
-    write_vmos_.emplace(kFirstBulkWriteVmoId, std::move(write_vmo));
+  for (auto& [vmo_id, vmo] : write_vmos) {
     usb::FidlRequest req(usb::EndpointType::BULK);
-    req.add_vmo_id(kFirstBulkWriteVmoId);
+    req.add_vmo_id(vmo_id);
     write_reqs_->Add(std::move(req));
+    write_vmos_.emplace(vmo_id, std::move(vmo));
   }
   bulk_in_.Bind(std::move(bulk_in), dispatcher_, this);
   bulk_out_.Bind(std::move(bulk_out), dispatcher_, &bulk_out_handler_);
@@ -173,7 +173,7 @@ void AdbClientImpl::OpenStream(std::string_view destination, std::span<const uin
     return;
   }
 
-  const size_t max_write_payload = std::min(max_payload_, kBulkWriteSize - sizeof(amessage));
+  const size_t max_write_payload = std::min(max_payload_, kBulkWriteSize);
   if (destination.length() >= max_write_payload) {
     done(zx::error(ZX_ERR_OUT_OF_RANGE));
     return;
@@ -922,66 +922,93 @@ zx_status_t AdbClientImpl::SendOkay() {
   return status;
 }
 
+zx_status_t AdbClientImpl::FillWriteRequest(usb::FidlRequest& req, std::span<const uint8_t> data) {
+  const uint64_t vmo_id = req->data()->at(0).vmo_id().value();
+  auto vmo_it = write_vmos_.find(vmo_id);
+  if (vmo_it == write_vmos_.end()) {
+    FX_LOGS(ERROR) << "Missing VMO for bulk OUT vmo_id=" << vmo_id;
+    return ZX_ERR_INTERNAL;
+  }
+  if (zx_status_t write_status = vmo_it->second.write(data.data(), 0, data.size());
+      write_status != ZX_OK) {
+    FX_LOGS(ERROR) << "Failed to write bulk OUT VMO: " << zx_status_get_string(write_status);
+    return write_status;
+  }
+  if (zx_status_t cache_status =
+          vmo_it->second.op_range(ZX_VMO_OP_CACHE_CLEAN, 0, data.size(), nullptr, 0);
+      cache_status != ZX_OK) {
+    FX_LOGS(ERROR) << "Failed to clean bulk OUT VMO cache: " << zx_status_get_string(cache_status);
+    return cache_status;
+  }
+
+  req->data()->at(0).offset(0).size(data.size());
+  req->defer_completion(false);
+  req->short_(true);
+  return ZX_OK;
+}
+
 zx_status_t AdbClientImpl::SendPacket(apacket* p) {
   if (!usb_connected_ || !bulk_out_.is_valid()) {
     return ZX_ERR_BAD_STATE;
   }
 
-  size_t data_len = sizeof(amessage) + p->msg.data_length;
-  if (data_len > kBulkWriteSize) {
-    FX_LOGS(ERROR) << "Packet too large for bulk OUT buffer: " << data_len;
+  if (p->msg.data_length > kBulkWriteSize) {
+    FX_LOGS(ERROR) << "Packet payload too large for bulk OUT buffer: " << p->msg.data_length;
     return ZX_ERR_BUFFER_TOO_SMALL;
   }
+  ZX_ASSERT(p->payload.size() >= p->msg.data_length);
 
-  auto req = write_reqs_->Get();
-  if (!req.has_value()) {
-    FX_LOGS(ERROR) << "No free bulk OUT requests available";
-    return ZX_ERR_SHOULD_WAIT;
-  }
-
-  const uint64_t vmo_id = (*req)->data()->at(0).vmo_id().value();
-  auto vmo_it = write_vmos_.find(vmo_id);
-  if (vmo_it == write_vmos_.end()) {
-    FX_LOGS(ERROR) << "Missing VMO for bulk OUT vmo_id=" << vmo_id;
-    write_reqs_->Put(std::move(*req));
-    return ZX_ERR_INTERNAL;
-  }
-
-  std::vector<uint8_t> data(data_len);
-  memcpy(data.data(), &p->msg, sizeof(amessage));
+  // Like host adb, send the header and the payload as separate transfers. usb-adb-function relies
+  // on this to recognize a CNXN, e.g. from a host whose adb server restarted without a USB
+  // disconnect.
+  std::vector<std::span<const uint8_t>> transfers = {
+      std::span(reinterpret_cast<const uint8_t*>(&p->msg), sizeof(amessage))};
   if (p->msg.data_length > 0) {
-    ZX_ASSERT(p->payload.size() >= p->msg.data_length);
-    memcpy(data.data() + sizeof(amessage), p->payload.data(), p->msg.data_length);
-  }
-  if (zx_status_t write_status = vmo_it->second.write(data.data(), 0, data_len);
-      write_status != ZX_OK) {
-    FX_LOGS(ERROR) << "Failed to write bulk OUT VMO: " << zx_status_get_string(write_status);
-    write_reqs_->Put(std::move(*req));
-    return write_status;
-  }
-  if (zx_status_t cache_status =
-          vmo_it->second.op_range(ZX_VMO_OP_CACHE_CLEAN, 0, data_len, nullptr, 0);
-      cache_status != ZX_OK) {
-    FX_LOGS(ERROR) << "Failed to clean bulk OUT VMO cache: " << zx_status_get_string(cache_status);
-    write_reqs_->Put(std::move(*req));
-    return cache_status;
+    transfers.emplace_back(reinterpret_cast<const uint8_t*>(p->payload.data()), p->msg.data_length);
   }
 
-  (*req)->data()->at(0).offset(0).size(data_len);
-  (*req)->defer_completion(false);
-  (*req)->short_(true);
+  // Take the requests for all the transfers before filling any of them, so that a header is never
+  // sent without its payload.
+  std::vector<usb::FidlRequest> reqs;
+  auto put_back_requests = [this, &reqs]() {
+    for (usb::FidlRequest& req : reqs) {
+      write_reqs_->Put(std::move(req));
+    }
+  };
+  while (reqs.size() < transfers.size()) {
+    std::optional<usb::FidlRequest> req = write_reqs_->Get();
+    if (!req.has_value()) {
+      FX_LOGS(ERROR) << "Not enough free bulk OUT requests: need " << transfers.size()
+                     << ", available " << reqs.size();
+      put_back_requests();
+      return ZX_ERR_SHOULD_WAIT;
+    }
+    reqs.push_back(std::move(*req));
+  }
+  for (size_t i = 0; i < transfers.size(); ++i) {
+    if (zx_status_t status = FillWriteRequest(reqs[i], transfers[i]); status != ZX_OK) {
+      put_back_requests();
+      return status;
+    }
+  }
 
+  std::vector<uint64_t> vmo_ids;
   std::vector<fuchsia_hardware_usb_request::Request> requests;
-  requests.emplace_back(req->take_request());
+  for (usb::FidlRequest& req : reqs) {
+    vmo_ids.push_back(req->data()->at(0).vmo_id().value());
+    requests.emplace_back(req.take_request());
+  }
 
   fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest queue_request;
   queue_request.req(std::move(requests));
   auto result = bulk_out_->QueueRequests(std::move(queue_request));
   if (result.is_error()) {
-    usb::FidlRequest recycle(usb::EndpointType::BULK);
-    recycle.add_vmo_id(vmo_id);
-    write_reqs_->Put(std::move(recycle));
-    FX_LOGS(ERROR) << "Failed to queue write request: " << result.error_value();
+    for (uint64_t vmo_id : vmo_ids) {
+      usb::FidlRequest recycle(usb::EndpointType::BULK);
+      recycle.add_vmo_id(vmo_id);
+      write_reqs_->Put(std::move(recycle));
+    }
+    FX_LOGS(ERROR) << "Failed to queue write requests: " << result.error_value();
     return result.error_value().status();
   }
   return ZX_OK;

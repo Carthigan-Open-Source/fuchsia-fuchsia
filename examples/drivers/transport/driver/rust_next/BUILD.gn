@@ -4,25 +4,11 @@
 
 import("//build/bazel/bazel_fuchsia_package.gni")
 
-# GN pulls DriverTestRealm runtime components/shared libraries through
-# //sdk/lib/driver_test_realm/realm_builder/rust's non_sdk_deps.
-DRIVER_TEST_REALM_COMPONENTS = []
-DRIVER_TEST_REALM_RESOURCES = []
-
 # Bridged in GN because //examples/drivers/transport/driver:driver still
 # consumes this package.
 bazel_fuchsia_package("pkg") {
   bazel_config = "fuchsia_platform"
   package_name = "driver_transport_rust_next"
-}
-
-group("hermetic-tests") {
-  testonly = true
-  deps = [
-    ":realm-test-pkg",
-    "child:test-pkg",
-    "parent:test-pkg",
-  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -78,10 +64,11 @@ fuchsia_test_package("realm-test-pkg") {
   package_name = "driver-rust-next-driver-realm-test-gn"
   test_components = [ ":realm-test-component" ]
   deps = [
-           "//examples/drivers/transport/driver/rust_next/child:component",
-           "//examples/drivers/transport/driver/rust_next/parent:component",
-           "//src/devices/misc/drivers/test-parent",
-         ] + DRIVER_TEST_REALM_COMPONENTS + DRIVER_TEST_REALM_RESOURCES
+    "//examples/drivers/transport/driver/rust_next/child:component",
+    "//examples/drivers/transport/driver/rust_next/parent:component",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/misc/drivers/test-parent",
+  ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"

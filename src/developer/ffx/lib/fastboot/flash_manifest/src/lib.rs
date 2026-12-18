@@ -7,12 +7,13 @@ use crate::v2::FlashManifest as FlashManifestV2;
 use crate::v3::{Condition, FlashManifest as FlashManifestV3, Partition, Product};
 use crate::v4::FlashManifest as FlashManifestV4;
 use assembly_partitions_config::{PartitionAndImage, PartitionImageMapper, Slot};
+pub use ffx_fastboot_plan::{OemFile, OemFileError, SSH_OEM_COMMAND};
 use product_bundle::{ProductBundle, ProductBundleV2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_value, to_value};
 use std::default::Default;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub mod v1;
 pub mod v2;
@@ -21,18 +22,10 @@ pub mod v4;
 
 pub const UNKNOWN_VERSION: &str = "Unknown flash manifest version";
 
-// The default OEM command to process the staged SSH keys.
-pub const SSH_OEM_COMMAND: &str = "add-staged-bootloader-file ssh.authorized_keys";
-
 #[derive(thiserror::Error, Debug)]
 pub enum FlashManifestError {
-    #[error(
-        "Unrecognized OEM staged file. Expected comma-separated pair: \"<OEM_COMMAND>,<PATH_TO_FILE>\""
-    )]
-    InvalidOemFile,
-
-    #[error("File does not exist: {0}")]
-    FileDoesNotExist(String),
+    #[error(transparent)]
+    OemFile(#[from] OemFileError),
 
     #[error("JSON serialization error: {0}")]
     Serialize(#[from] serde_json::Error),
@@ -117,46 +110,6 @@ pub struct BootParams {
     pub zbi: Option<String>,
     pub vbmeta: Option<String>,
     pub slot: String,
-}
-
-#[derive(Default, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct OemFile(String, String);
-
-impl OemFile {
-    pub fn new(command: String, path: String) -> Self {
-        Self(command, path)
-    }
-
-    pub fn command(&self) -> &str {
-        self.0.as_str()
-    }
-
-    pub fn file(&self) -> &str {
-        self.1.as_str()
-    }
-}
-
-impl std::str::FromStr for OemFile {
-    type Err = FlashManifestError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.is_empty() {
-            return Err(FlashManifestError::InvalidOemFile);
-        }
-
-        let splits: Vec<&str> = s.split(",").collect();
-
-        if splits.len() != 2 {
-            return Err(FlashManifestError::InvalidOemFile);
-        }
-
-        let file = Path::new(splits[1]);
-        if !file.exists() {
-            return Err(FlashManifestError::FileDoesNotExist(splits[1].to_string()));
-        }
-
-        Ok(Self(splits[0].to_string(), file.to_string_lossy().to_string()))
-    }
 }
 
 #[derive(Debug)]

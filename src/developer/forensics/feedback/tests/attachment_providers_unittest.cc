@@ -36,6 +36,7 @@
 #include "src/developer/forensics/feedback_data/inspect_data_budget.h"
 #include "src/developer/forensics/testing/gmatchers.h"
 #include "src/developer/forensics/testing/gpretty_printers.h"  // IWYU pragma: keep
+#include "src/developer/forensics/testing/stubs/zxdump_collector.h"
 #include "src/developer/forensics/testing/unit_test_fixture.h"
 #include "src/developer/forensics/utils/cobalt/logger.h"
 #include "src/developer/forensics/utils/errors.h"
@@ -50,6 +51,7 @@
 namespace forensics::feedback {
 namespace {
 
+using ::testing::IsEmpty;
 using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 
@@ -287,6 +289,28 @@ TEST_F(AttachmentProvidersTest, RunsPreviousBootLogsBeforeSmallerSyncProviders) 
   EXPECT_EQ(attachments.at(feedback_data::kAttachmentKernelBootOptions).CollectionDuration(),
             zx::sec(0));
   EXPECT_EQ(attachments.at(feedback_data::kAttachmentProcessTree).CollectionDuration(), zx::sec(0));
+}
+
+TEST_F(AttachmentProvidersTest, CollectsStarnixDumpOnlyWhenRequested) {
+  const std::string payload("\x28\xb5\x2f\xfd\x00\x01\xff\xfe", 8);
+  stubs::ZxdumpCollector collector;
+  collector.SetDumpData(payload);
+  InjectServiceProvider(&collector);
+
+  AttachmentProviders providers =
+      MakeMultiBootProviders(/*max_previous_boots=*/0, /*allowlist=*/{});
+  EXPECT_THAT(providers.Allowlist(), IsEmpty());
+
+  EXPECT_THAT(Collect(providers), IsEmpty());
+  EXPECT_EQ(collector.connections(), 0u);
+  EXPECT_EQ(collector.collect_calls(), 0u);
+
+  const Attachments attachments = Run(providers.GetAttachmentManager()->GetAttachments(
+      zx::duration::infinite(), {feedback_data::kAttachmentStarnixZxdump}));
+  EXPECT_THAT(attachments, UnorderedElementsAre(Pair(feedback_data::kAttachmentStarnixZxdump,
+                                                     AttachmentValueIs(payload))));
+  EXPECT_EQ(collector.connections(), 1u);
+  EXPECT_EQ(collector.collect_calls(), 1u);
 }
 
 }  // namespace

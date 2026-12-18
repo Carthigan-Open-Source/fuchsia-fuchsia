@@ -1,8 +1,8 @@
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from _typeshed import Incomplete
-from mobly import records
-from mobly import controller_manager
+from mobly import controller_manager, records
 
 TEST_CASE_TOKEN: str
 RESULT_LINE_TEMPLATE: Incomplete

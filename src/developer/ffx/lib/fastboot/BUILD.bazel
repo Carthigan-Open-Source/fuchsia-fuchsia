@@ -12,7 +12,6 @@ rustc_library(
     name = "lib",
     srcs = [
         "src/boot/mod.rs",
-        "src/common/caching.rs",
         "src/common/crypto.rs",
         "src/common/mod.rs",
         "src/common/vars.rs",
@@ -28,6 +27,7 @@ rustc_library(
         "src/manifest/v2.rs",
         "src/manifest/v3.rs",
         "src/manifest/v4.rs",
+        "src/plan_executor.rs",
         "src/unlock/mod.rs",
         "src/util.rs",
     ],
@@ -36,7 +36,6 @@ rustc_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//src/developer/ffx/lib/diagnostics/checks:__pkg__",
-        "//src/developer/ffx/lib/fastboot/connection_factory:__pkg__",
         "//src/developer/ffx/plugins/product/create:__pkg__",
         "//src/developer/ffx/plugins/target/bootloader:__pkg__",
         "//src/developer/ffx/plugins/target/fastboot:__pkg__",
@@ -47,7 +46,7 @@ rustc_library(
         "//src/developer/ffx/config:lib",
         "//src/developer/ffx/lib/fastboot/flash_manifest:lib",
         "//src/developer/ffx/lib/fastboot/interface:lib",
-        "//src/developer/ffx/lib/futures:lib",
+        "//src/developer/ffx/lib/fastboot/plan:lib",
         "//src/developer/ffx/lib/pbms:lib",
         "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/sdk:lib",

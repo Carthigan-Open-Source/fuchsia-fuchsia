@@ -12,7 +12,7 @@ use crate::name::Name;
 use crate::node::{Node, OpenNode};
 use crate::object_request::{ConnectionCreator, Representation, run_synchronous_future_or_spawn};
 use crate::request_handler::{RequestHandler, RequestListener};
-use crate::{ObjectRequest, ObjectRequestRef, ProtocolsExt, ToObjectRequest};
+use crate::{ObjectRequest, ObjectRequestRef, ProtocolsExt};
 use flex_client::fidl::{DiscoverableProtocolMarker as _, Responder, ServerEnd};
 use flex_fuchsia_io as fio;
 use std::future::Future;
@@ -24,6 +24,17 @@ use zx_status::Status;
 
 pub trait Symlink: Node {
     fn read_target(&self) -> impl Future<Output = Result<Vec<u8>, Status>> + Send;
+
+    /// Sets the mutable attributes of this symlink based on the values in `attributes`.
+    ///
+    /// Implementations should fail with `Status::NOT_SUPPORTED` if they do not support updating
+    /// all of the specified attributes. Defaults to returning `Err(Status::NOT_SUPPORTED)`.
+    fn update_attributes(
+        &self,
+        _attributes: fio::MutableNodeAttributes,
+    ) -> impl Future<Output = Result<(), Status>> + Send {
+        async { Err(Status::NOT_SUPPORTED) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -78,9 +89,8 @@ impl<T: Symlink> Connection<T> {
     async fn handle_request(&mut self, req: fio::SymlinkRequest) -> Result<bool, fidl::Error> {
         match req {
             fio::SymlinkRequest::Clone { request, control_handle: _ } => {
-                self.handle_clone(ServerEnd::new(request.into_channel()))
-                    .trace(trace::trace_future_args!("storage", "Symlink::Clone"))
-                    .await
+                trace::duration!("storage", "Symlink::Clone");
+                self.handle_clone(ServerEnd::new(request.into_channel()));
             }
             fio::SymlinkRequest::Close { responder } => {
                 trace::duration!("storage", "Symlink::Close");
@@ -142,9 +152,14 @@ impl<T: Symlink> Connection<T> {
                 .trace(trace::trace_future_args!("storage", "Symlink::GetAttributes"))
                 .await?;
             }
-            fio::SymlinkRequest::UpdateAttributes { payload: _, responder } => {
-                trace::duration!("storage", "Symlink::UpdateAttributes");
-                responder.send(Err(Status::NOT_SUPPORTED.into_raw()))?;
+            fio::SymlinkRequest::UpdateAttributes { payload, responder } => {
+                async move {
+                    responder.send(
+                        self.handle_update_attributes(payload).await.map_err(Status::into_raw),
+                    )
+                }
+                .trace(trace::trace_future_args!("storage", "Symlink::UpdateAttributes"))
+                .await?;
             }
             fio::SymlinkRequest::ListExtendedAttributes { iterator, control_handle: _ } => {
                 self.handle_list_extended_attribute(iterator)
@@ -241,24 +256,24 @@ impl<T: Symlink> Connection<T> {
         self.symlink.get_attributes(query).await
     }
 
-    async fn handle_clone(&mut self, server_end: ServerEnd<fio::SymlinkMarker>) {
-        let mut flags = fio::Flags::PROTOCOL_SYMLINK;
-        if self.options.rights.contains(fio::Operations::GET_ATTRIBUTES) {
-            flags |= fio::Flags::PERM_GET_ATTRIBUTES;
+    async fn handle_update_attributes(
+        &self,
+        attributes: fio::MutableNodeAttributes,
+    ) -> Result<(), Status> {
+        if !self.options.rights.contains(fio::Operations::UPDATE_ATTRIBUTES) {
+            return Err(Status::BAD_HANDLE);
         }
-        if self.options.rights.contains(fio::Operations::READ_BYTES) {
-            flags |= fio::Flags::PERM_READ_BYTES;
-        }
-        if self.options.rights.contains(fio::Operations::WRITE_BYTES) {
-            flags |= fio::Flags::PERM_WRITE_BYTES;
-        }
+        self.symlink.update_attributes(attributes).await
+    }
+
+    fn handle_clone(&mut self, server_end: ServerEnd<fio::SymlinkMarker>) {
         self.symlink.will_clone();
-        flags
-            .to_object_request(server_end)
-            .handle_async(async |object_request| {
-                Self::create(self.scope.clone(), self.symlink.clone(), flags, object_request).await
-            })
-            .await;
+        let connection = Self {
+            scope: self.scope.clone(),
+            symlink: OpenNode::new(self.symlink.clone()),
+            options: self.options,
+        };
+        self.scope.spawn(RequestListener::new(server_end.into_stream(), connection));
     }
 
     async fn handle_link_into(
@@ -271,12 +286,13 @@ impl<T: Symlink> Connection<T> {
 
         // Enforce the maximum supported rights for symlinks to prevent rights escalation by
         // hardlinking it into a more privileged connection. In particular, this protects
-        // attributes guarded by GET_ATTRIBUTES as well as extended attributes which are governed
-        // by READ_BYTES and WRITE_BYTES.
+        // attributes guarded by GET_ATTRIBUTES/UPDATE_ATTRIBUTES as well as extended attributes
+        // which are governed by READ_BYTES and WRITE_BYTES.
         if !self.options.rights.contains(
             fio::Operations::READ_BYTES
                 | fio::Operations::WRITE_BYTES
-                | fio::Operations::GET_ATTRIBUTES,
+                | fio::Operations::GET_ATTRIBUTES
+                | fio::Operations::UPDATE_ATTRIBUTES,
         ) {
             return Err(Status::ACCESS_DENIED);
         }
@@ -525,9 +541,9 @@ mod tests {
         }
     }
 
-    async fn serve_test_symlink(
+    async fn serve_test_symlink<T: Symlink>(
         client: &flex_client::ClientArg,
-        symlink: Arc<TestSymlink>,
+        symlink: Arc<T>,
         rights: fio::Flags,
     ) -> fio::SymlinkProxy {
         let (client_end, server_end) = client.create_proxy::<fio::SymlinkMarker>();
@@ -782,5 +798,183 @@ mod tests {
 
         scope.wait().await;
         assert_eq!(symlink.close_count.load(Ordering::Relaxed), 2);
+    }
+
+    #[fuchsia::test]
+    async fn test_update_attributes() {
+        struct MutableSymlink {
+            attrs: Mutex<fio::MutableNodeAttributes>,
+        }
+
+        impl Symlink for MutableSymlink {
+            async fn read_target(&self) -> Result<Vec<u8>, Status> {
+                Ok(TARGET.to_vec())
+            }
+
+            async fn update_attributes(
+                &self,
+                attributes: fio::MutableNodeAttributes,
+            ) -> Result<(), Status> {
+                *self.attrs.lock() = attributes;
+                Ok(())
+            }
+        }
+
+        impl Node for MutableSymlink {
+            async fn get_attributes(
+                &self,
+                requested_attributes: fio::NodeAttributesQuery,
+            ) -> Result<fio::NodeAttributes2, Status> {
+                let attrs = self.attrs.lock().clone();
+                Ok(crate::attributes!(
+                    requested_attributes,
+                    Mutable { uid: attrs.uid, gid: attrs.gid },
+                    Immutable {
+                        protocols: fio::NodeProtocolKinds::SYMLINK,
+                        abilities: fio::Abilities::GET_ATTRIBUTES
+                            | fio::Abilities::UPDATE_ATTRIBUTES,
+                    }
+                ))
+            }
+        }
+
+        impl GetEntryInfo for MutableSymlink {
+            fn entry_info(&self) -> EntryInfo {
+                EntryInfo::new(fio::INO_UNKNOWN, fio::DirentType::Symlink)
+            }
+        }
+
+        let client = flex_local::local_client_empty();
+
+        // Default `Symlink::update_attributes` returns `NOT_SUPPORTED` when the connection has
+        // `UPDATE_ATTRIBUTES`, and `BAD_HANDLE` otherwise.
+        let ro_default =
+            serve_test_symlink(&client, Arc::new(TestSymlink::new()), fio::PERM_READABLE).await;
+        assert_eq!(
+            ro_default.update_attributes(&fio::MutableNodeAttributes::default()).await.unwrap(),
+            Err(Status::BAD_HANDLE.into_raw()),
+        );
+        let rw_default = serve_test_symlink(
+            &client,
+            Arc::new(TestSymlink::new()),
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
+        .await;
+        assert_eq!(
+            rw_default.update_attributes(&fio::MutableNodeAttributes::default()).await.unwrap(),
+            Err(Status::NOT_SUPPORTED.into_raw()),
+        );
+
+        // Mutable symlink updates require `PERM_UPDATE_ATTRIBUTES` specifically (not merely
+        // `PERM_WRITE_BYTES`), succeed with `PERM_UPDATE_ATTRIBUTES` alone (including across
+        // `Clone`), and fail with `BAD_HANDLE` without it.
+        let symlink = Arc::new(MutableSymlink { attrs: Mutex::new(Default::default()) });
+        let ro = serve_test_symlink(&client, symlink.clone(), fio::PERM_READABLE).await;
+        let write_bytes_only = serve_test_symlink(
+            &client,
+            symlink.clone(),
+            fio::PERM_READABLE | fio::Flags::PERM_WRITE_BYTES,
+        )
+        .await;
+        let update_attrs_only = serve_test_symlink(
+            &client,
+            symlink.clone(),
+            fio::PERM_READABLE | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+        )
+        .await;
+
+        for proxy in [&ro, &write_bytes_only] {
+            assert_eq!(
+                proxy
+                    .update_attributes(&fio::MutableNodeAttributes {
+                        uid: Some(1),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap(),
+                Err(Status::BAD_HANDLE.into_raw()),
+            );
+        }
+
+        update_attrs_only
+            .update_attributes(&fio::MutableNodeAttributes {
+                uid: Some(42),
+                gid: Some(43),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("update_attributes failed");
+
+        let (cloned, cloned_server) = client.create_proxy::<fio::SymlinkMarker>();
+        update_attrs_only.clone(ServerEnd::new(cloned_server.into_channel())).unwrap();
+        cloned
+            .update_attributes(&fio::MutableNodeAttributes {
+                uid: Some(100),
+                gid: Some(200),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("cloned update_attributes failed");
+
+        let (mutable, _) = ro
+            .get_attributes(fio::NodeAttributesQuery::UID | fio::NodeAttributesQuery::GID)
+            .await
+            .unwrap()
+            .expect("get_attributes failed");
+        assert_eq!(mutable.uid, Some(100));
+        assert_eq!(mutable.gid, Some(200));
+    }
+
+    #[fuchsia::test]
+    async fn test_link_into_requires_update_attributes() {
+        let client = flex_local::local_client_empty();
+        let symlink = Arc::new(TestSymlink::new());
+
+        #[cfg(feature = "fdomain")]
+        let create_event = || client.create_event();
+        #[cfg(not(feature = "fdomain"))]
+        let create_event = || fidl::Event::create();
+
+        #[cfg(fuchsia_api_level_at_least = "NEXT")]
+        let link_into = |proxy: &fio::SymlinkProxy| {
+            proxy.link_into(create_event(), "dst", &fio::LinkIntoOptions::default())
+        };
+        #[cfg(not(fuchsia_api_level_at_least = "NEXT"))]
+        let link_into = |proxy: &fio::SymlinkProxy| proxy.link_into(create_event(), "dst");
+
+        // All other symlink rights without `PERM_UPDATE_ATTRIBUTES` must be rejected.
+        let without_update_attrs = serve_test_symlink(
+            &client,
+            symlink.clone(),
+            fio::Flags::PERM_READ_BYTES
+                | fio::Flags::PERM_WRITE_BYTES
+                | fio::Flags::PERM_GET_ATTRIBUTES,
+        )
+        .await;
+        assert_eq!(
+            link_into(&without_update_attrs).await.unwrap(),
+            Err(Status::ACCESS_DENIED.into_raw()),
+        );
+
+        // Adding `PERM_UPDATE_ATTRIBUTES` passes the symlink rights check and reaches token lookup.
+        let with_all_rights = serve_test_symlink(
+            &client,
+            symlink,
+            fio::Flags::PERM_READ_BYTES
+                | fio::Flags::PERM_WRITE_BYTES
+                | fio::Flags::PERM_GET_ATTRIBUTES
+                | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+        )
+        .await;
+        #[cfg(feature = "fdomain")]
+        let expected_after_rights = Status::NOT_SUPPORTED;
+        #[cfg(not(feature = "fdomain"))]
+        let expected_after_rights = Status::NOT_FOUND;
+        assert_eq!(
+            link_into(&with_all_rights).await.unwrap(),
+            Err(expected_after_rights.into_raw()),
+        );
     }
 }

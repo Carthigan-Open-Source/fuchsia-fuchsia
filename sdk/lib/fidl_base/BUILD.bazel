@@ -20,7 +20,6 @@ fx_cc_library(
     public_configs = [":fidl_base.config"],  # For bazel2gn.
     visibility = [
         "//sdk/lib/ld:__pkg__",
-        "//zircon/system/ulib/ldmsg:__subpackages__",
     ],
     deps = ["//src/zircon/lib/zircon:headers"],
     alwayslink = True,

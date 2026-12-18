@@ -37,7 +37,6 @@ python_library("trace_processing") {
     "run_suspend_metrics.py",
     "run_wakeup_metrics.py",
     "trace_importing.py",
-    "trace_importing_fxt.py",
     "trace_metrics.py",
     "trace_model.py",
     "trace_time.py",
@@ -46,8 +45,6 @@ python_library("trace_processing") {
   library_deps = [
     "//src/performance/lib/reporting",
     "//src/performance/lib/tp_shell",
-    "//src/performance/lib/trace_processing:process_monitor",
-    "//src/performance/trace2json:bin",
 
     # TODO(https://fxbug.dev/587470364): Remove with decompress_trace_file().
     "//third_party/zstd:zstdcli",
@@ -55,18 +52,9 @@ python_library("trace_processing") {
 
   data_package_name = "data"
   data_sources = [
-    "${root_out_dir}/process_monitor",
-    "${root_out_dir}/trace2json",
-
     # TODO(https://fxbug.dev/587470364): Remove with decompress_trace_file().
     "${root_out_dir}/zstd",
   ]
-}
-
-executable("process_monitor") {
-  testonly = true
-  output_name = "process_monitor"
-  sources = [ "process_monitor.cc" ]
 }
 
 python_binary("run_cpu_breakdown_bin") {

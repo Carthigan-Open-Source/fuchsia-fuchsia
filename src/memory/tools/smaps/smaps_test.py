@@ -5,12 +5,11 @@
 import tempfile
 import unittest
 from pathlib import Path
-from typing import List
 
 import smaps
 
 
-def smap_parse(content: str) -> List[smaps.SmapEntry]:
+def smap_parse(content: str) -> list[smaps.SmapEntry]:
     with tempfile.NamedTemporaryFile("wt") as tf:
         tf.write(content)
         tf.flush()

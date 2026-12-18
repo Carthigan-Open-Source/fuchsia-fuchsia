@@ -42,6 +42,9 @@ pub struct Config {
     pub bti_names: HashMap<String, u32>,
     /// Key is the index of the SMC.
     pub smcs: HashMap<u32, zx::Resource>,
+    /// Maps the name of an SMC to the index of the SMC. The key is the name of the SMC and the
+    /// value is the index of the SMC.
+    pub smc_names: HashMap<String, u32>,
     /// Key is the index of the IOMMU.
     pub iommus: HashMap<u32, zx::Iommu>,
     /// Maps the name of an IOMMU to the index of the IOMMU. The key is the name of the IOMMU and
@@ -174,7 +177,7 @@ impl DeviceServerHandler for FakePDevServer {
         if let Some(mmio) = mmio_clone {
             let _ = responder.respond(mmio).await;
         } else {
-            let _ = responder.respond_err(Status::NOT_FOUND).await;
+            let _ = responder.respond_err(Status::OUT_OF_RANGE).await;
         }
     }
 
@@ -184,6 +187,10 @@ impl DeviceServerHandler for FakePDevServer {
         responder: Responder<fdevice::device::GetMmioByName>,
     ) {
         let name = request.payload().name.as_str().to_string();
+        if name.is_empty() {
+            let _ = responder.respond_err(Status::INVALID_ARGS).await;
+            return;
+        }
         let mmio_clone = {
             let state = self.state.lock();
             state
@@ -194,7 +201,7 @@ impl DeviceServerHandler for FakePDevServer {
                 .map(FakePDevServer::duplicate_mmio)
         };
 
-        let _ = responder.respond_with(mmio_clone.ok_or(Status::NOT_FOUND)).await;
+        let _ = responder.respond_with(mmio_clone.ok_or(Status::OUT_OF_RANGE)).await;
     }
 
     async fn get_interrupt_by_id(
@@ -218,7 +225,7 @@ impl DeviceServerHandler for FakePDevServer {
         } else if use_fake {
             zx::VirtualInterrupt::create_virtual().map(|irq| zx::Interrupt::from(irq.into_handle()))
         } else {
-            Err(Status::NOT_FOUND)
+            Err(Status::OUT_OF_RANGE)
         };
 
         match res {
@@ -239,6 +246,10 @@ impl DeviceServerHandler for FakePDevServer {
         let payload = request.payload();
         let name = payload.name.as_str().to_string();
         let flags = payload.flags;
+        if name.is_empty() {
+            let _ = responder.respond_err(Status::INVALID_ARGS).await;
+            return;
+        }
         let (irq_res, use_fake) = {
             let mut state = self.state.lock();
             state.irq_flags_by_name.insert(name.clone(), flags);
@@ -256,7 +267,7 @@ impl DeviceServerHandler for FakePDevServer {
         } else if use_fake {
             zx::VirtualInterrupt::create_virtual().map(|irq| zx::Interrupt::from(irq.into_handle()))
         } else {
-            Err(Status::NOT_FOUND)
+            Err(Status::OUT_OF_RANGE)
         };
 
         match res {
@@ -287,7 +298,7 @@ impl DeviceServerHandler for FakePDevServer {
         } else if use_fake {
             FakeBti::create().and_then(|fake| fake.duplicate_handle(zx::Rights::SAME_RIGHTS))
         } else {
-            Err(Status::NOT_FOUND)
+            Err(Status::OUT_OF_RANGE)
         };
 
         match res {
@@ -306,6 +317,10 @@ impl DeviceServerHandler for FakePDevServer {
         responder: Responder<fdevice::device::GetBtiByName>,
     ) {
         let name = request.payload().name.as_str().to_string();
+        if name.is_empty() {
+            let _ = responder.respond_err(Status::INVALID_ARGS).await;
+            return;
+        }
         let (bti_res, use_fake) = {
             let state = self.state.lock();
             let bti_res = state
@@ -322,7 +337,7 @@ impl DeviceServerHandler for FakePDevServer {
         } else if use_fake {
             FakeBti::create().and_then(|fake| fake.duplicate_handle(zx::Rights::SAME_RIGHTS))
         } else {
-            Err(Status::NOT_FOUND)
+            Err(Status::OUT_OF_RANGE)
         };
 
         match res {
@@ -349,7 +364,7 @@ impl DeviceServerHandler for FakePDevServer {
             .get(&index)
             .map(|s| s.duplicate_handle(zx::Rights::SAME_RIGHTS));
 
-        let res = smc_res.unwrap_or(Err(Status::NOT_FOUND));
+        let res = smc_res.unwrap_or(Err(Status::OUT_OF_RANGE));
 
         match res {
             Ok(dup) => {
@@ -363,10 +378,34 @@ impl DeviceServerHandler for FakePDevServer {
 
     async fn get_smc_by_name(
         &mut self,
-        _request: Request<fdevice::device::GetSmcByName>,
+        request: Request<fdevice::device::GetSmcByName>,
         responder: Responder<fdevice::device::GetSmcByName>,
     ) {
-        let _ = responder.respond_err(Status::NOT_FOUND).await;
+        let name = request.payload().name.as_str().to_string();
+        if name.is_empty() {
+            let _ = responder.respond_err(Status::INVALID_ARGS).await;
+            return;
+        }
+        let smc_res = {
+            let state = self.state.lock();
+            state
+                .config
+                .smc_names
+                .get(&name)
+                .and_then(|idx| state.config.smcs.get(idx))
+                .map(|s| s.duplicate_handle(zx::Rights::SAME_RIGHTS))
+        };
+
+        let res = smc_res.unwrap_or(Err(Status::OUT_OF_RANGE));
+
+        match res {
+            Ok(dup) => {
+                let _ = responder.respond(dup).await;
+            }
+            Err(status) => {
+                let _ = responder.respond_err(status).await;
+            }
+        }
     }
 
     async fn get_iommu_by_id(
@@ -383,7 +422,7 @@ impl DeviceServerHandler for FakePDevServer {
             .get(&index)
             .map(|i| i.duplicate_handle(zx::Rights::SAME_RIGHTS));
 
-        let res = iommu_res.unwrap_or(Err(Status::NOT_FOUND));
+        let res = iommu_res.unwrap_or(Err(Status::OUT_OF_RANGE));
 
         match res {
             Ok(dup) => {
@@ -401,6 +440,10 @@ impl DeviceServerHandler for FakePDevServer {
         responder: Responder<fdevice::device::GetIommuByName>,
     ) {
         let name = request.payload().name.as_str().to_string();
+        if name.is_empty() {
+            let _ = responder.respond_err(Status::INVALID_ARGS).await;
+            return;
+        }
         let iommu_res = {
             let state = self.state.lock();
             state
@@ -501,7 +544,7 @@ mod tests {
                 assert_eq!(mmio.size, Some(11));
 
                 let res_err = client.get_mmio_by_id(4).await.unwrap();
-                assert!(res_err.is_err());
+                assert_eq!(res_err.unwrap_err(), Status::OUT_OF_RANGE);
 
                 // By Name
                 let res_name = client.get_mmio_by_name("test-name").await.unwrap();
@@ -511,7 +554,10 @@ mod tests {
                 assert_eq!(mmio_name.size, Some(11));
 
                 let res_name_err = client.get_mmio_by_name("unknown-name").await.unwrap();
-                assert!(res_name_err.is_err());
+                assert_eq!(res_name_err.unwrap_err(), Status::OUT_OF_RANGE);
+
+                let res_empty_err = client.get_mmio_by_name("").await.unwrap();
+                assert_eq!(res_empty_err.unwrap_err(), Status::INVALID_ARGS);
             },
         )
         .await;
@@ -551,10 +597,16 @@ mod tests {
                 assert!(res.is_ok());
 
                 let res_err = client.get_interrupt_by_id(4, 0).await.unwrap();
-                assert!(res_err.is_err());
+                assert_eq!(res_err.unwrap_err(), Status::OUT_OF_RANGE);
 
                 let res_name = client.get_interrupt_by_name("test-name", 0).await.unwrap();
                 assert!(res_name.is_ok());
+
+                let res_name_err = client.get_interrupt_by_name("unknown-name", 0).await.unwrap();
+                assert_eq!(res_name_err.unwrap_err(), Status::OUT_OF_RANGE);
+
+                let res_empty_err = client.get_interrupt_by_name("", 0).await.unwrap();
+                assert_eq!(res_empty_err.unwrap_err(), Status::INVALID_ARGS);
             },
         )
         .await;
@@ -565,14 +617,28 @@ mod tests {
         let mut btis = HashMap::new();
         let bti = FakeBti::create().unwrap();
         btis.insert(5, bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap());
+        let mut bti_names = HashMap::new();
+        bti_names.insert("test-name".to_string(), 5);
 
-        run_test_with_config(Config { btis, ..Default::default() }, |client, _| async move {
-            let res = client.get_bti_by_id(5).await.unwrap();
-            assert!(res.is_ok());
+        run_test_with_config(
+            Config { btis, bti_names, ..Default::default() },
+            |client, _| async move {
+                let res = client.get_bti_by_id(5).await.unwrap();
+                assert!(res.is_ok());
 
-            let res_err = client.get_bti_by_id(4).await.unwrap();
-            assert!(res_err.is_err());
-        })
+                let res_err = client.get_bti_by_id(4).await.unwrap();
+                assert_eq!(res_err.unwrap_err(), Status::OUT_OF_RANGE);
+
+                let res_name = client.get_bti_by_name("test-name").await.unwrap();
+                assert!(res_name.is_ok());
+
+                let res_name_err = client.get_bti_by_name("unknown-name").await.unwrap();
+                assert_eq!(res_name_err.unwrap_err(), Status::OUT_OF_RANGE);
+
+                let res_empty_err = client.get_bti_by_name("").await.unwrap();
+                assert_eq!(res_empty_err.unwrap_err(), Status::INVALID_ARGS);
+            },
+        )
         .await;
     }
 
@@ -592,13 +658,42 @@ mod tests {
 
         let mut smcs = HashMap::new();
         smcs.insert(5, smc);
+        let mut smc_names = HashMap::new();
+        smc_names.insert("test-name".to_string(), 5);
 
-        run_test_with_config(Config { smcs, ..Default::default() }, |client, _| async move {
-            let res = client.get_smc_by_id(5).await.unwrap();
-            assert!(res.is_ok());
+        run_test_with_config(
+            Config { smcs, smc_names, ..Default::default() },
+            |client, _| async move {
+                let res = client.get_smc_by_id(5).await.unwrap();
+                assert!(res.is_ok());
 
-            let res_err = client.get_smc_by_id(4).await.unwrap();
-            assert!(res_err.is_err());
+                let res_err = client.get_smc_by_id(4).await.unwrap();
+                assert_eq!(res_err.unwrap_err(), Status::OUT_OF_RANGE);
+
+                let res_name = client.get_smc_by_name("test-name").await.unwrap();
+                assert!(res_name.is_ok());
+
+                let res_name_err = client.get_smc_by_name("unknown-name").await.unwrap();
+                assert_eq!(res_name_err.unwrap_err(), Status::OUT_OF_RANGE);
+
+                let res_empty_err = client.get_smc_by_name("").await.unwrap();
+                assert_eq!(res_empty_err.unwrap_err(), Status::INVALID_ARGS);
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_get_iommu_errors() {
+        run_test_with_config(Config::default(), |client, _| async move {
+            let res_err = client.get_iommu_by_id(4).await.unwrap();
+            assert_eq!(res_err.unwrap_err(), Status::OUT_OF_RANGE);
+
+            let res_name_err = client.get_iommu_by_name("unknown-name").await.unwrap();
+            assert_eq!(res_name_err.unwrap_err(), Status::NOT_FOUND);
+
+            let res_empty_err = client.get_iommu_by_name("").await.unwrap();
+            assert_eq!(res_empty_err.unwrap_err(), Status::INVALID_ARGS);
         })
         .await;
     }
@@ -683,7 +778,7 @@ mod tests {
             assert_eq!(res.unwrap().metadata, vec![1, 2, 3, 4]);
 
             let res_err = client.get_metadata("unknown_id").await.unwrap();
-            assert!(res_err.is_err());
+            assert_eq!(res_err.unwrap_err(), Status::NOT_FOUND);
         })
         .await;
     }
@@ -702,11 +797,11 @@ mod tests {
 
         // Flags are recorded even when the requested interrupt is not configured.
         let res = client.get_interrupt_by_id(0, 0x1111).await.unwrap();
-        assert!(res.is_err());
+        assert_eq!(res.unwrap_err(), Status::OUT_OF_RANGE);
         assert_eq!(fake_pdev.irq_flags_by_id(0), Some(0x1111));
 
         let res = client.get_interrupt_by_name("test-irq", 0x2222).await.unwrap();
-        assert!(res.is_err());
+        assert_eq!(res.unwrap_err(), Status::OUT_OF_RANGE);
         assert_eq!(fake_pdev.irq_flags_by_name("test-irq"), Some(0x2222));
 
         // Subsequent calls overwrite the recorded flags with the most recent value.

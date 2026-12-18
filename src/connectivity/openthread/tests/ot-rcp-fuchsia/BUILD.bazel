@@ -34,10 +34,6 @@ fx_cc_library(
         "rcp/rcp_instance.h",
         "rcp/spinel_device_server.h",
     ],
-    # Every RCP translation unit must see OPENTHREAD_RADIO=1 so that
-    # openthread-config-fuchsia.h selects the RCP branch (and not the host
-    # stack's), even in targets that only use the public headers.
-    public_configs = ["//third_party/openthread:openthread_radio_config"],
     # Uses Fuchsia-only FIDL bindings.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/connectivity/openthread/tests/ot-rcp-fuchsia:__subpackages__"],
@@ -45,9 +41,10 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.lowpan.spinel:fuchsia.lowpan.spinel_cpp",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/fit",
-        # In Bazel, openthread_radio_config is an fx_cc_library that propagates
-        # OPENTHREAD_RADIO=1 transitively via deps, replacing GN public_configs.
-        "//third_party/openthread:openthread_radio_config",  # @bazel2gn:skip
+        # Every RCP translation unit, including header-only users, needs
+        # OPENTHREAD_RADIO=1 so openthread-config-fuchsia.h selects the RCP
+        # configuration; this dep propagates that define.
+        "//third_party/openthread:openthread_radio_config",
         "//third_party/openthread/include/openthread",
         "//zircon/system/ulib/zx",
         "//sdk/lib/async",
@@ -84,10 +81,6 @@ fx_cc_library(
 
 # Everything except main(): the OpenThread RADIO core + NCP, NcpAdapter,
 # RcpInstance, SpinelDeviceServer and the rfsim RfsimClient.
-# Includes internal OpenThread headers (common/tasklet.hpp, ncp/ncp_base.hpp)
-# whose Bazel target restricts visibility to //third_party/openthread.
-# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
-# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "rcp-lib",
     testonly = True,
@@ -140,7 +133,6 @@ fx_cc_binary(
     name = "bin",
     testonly = True,
     srcs = ["rcp/main.cc"],
-    gn_output_name = "ot_rcp_fuchsia",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":ot-rcp-fuchsia-config",
@@ -185,7 +177,6 @@ fx_cc_test_binary(
         "rcp/platform/platform_unittest.cc",
         "rcp/platform/radio_unittest.cc",
     ],
-    gn_output_name = "ot_rcp_fuchsia_platform_unittests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":platform",
@@ -210,7 +201,6 @@ fx_unittest_package(
 fx_cc_test_binary(
     name = "spinel_device_server_unittests",
     srcs = ["rcp/spinel_device_server_unittest.cc"],
-    gn_output_name = "ot_rcp_fuchsia_spinel_device_server_unittests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":rcp-lib",

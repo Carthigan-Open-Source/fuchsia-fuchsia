@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-min_shac_version: "0.1.71"
+min_shac_version: "0.1.75"
 allow_network: False
 requirements: {
   direct: [

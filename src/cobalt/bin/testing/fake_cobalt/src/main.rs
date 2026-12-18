@@ -221,7 +221,7 @@ async fn run_metrics_query_service(
                     fidl_fuchsia_metrics_test::MetricEventLoggerQuerierRequest::ResetLogger {
                         project_id,
                         method,
-                        ..
+                        responder,
                     } => {
                         if let Some(log) = loggers.lock().await.get(&project_id) {
                             let mut state = log.lock().await;
@@ -235,6 +235,7 @@ async fn run_metrics_query_service(
                                 LogMethod::LogMetricEvents => state.log_metric_events.log.clear(),
                             }
                         }
+                        responder.send()?;
                     }
                 }
                 Ok(client_state)
@@ -600,9 +601,17 @@ mod metrics_tests {
                 .expect("log_event fidl call to succeed")
         );
 
+        // Resetting a non-existent project is a no-op that still replies and does not create it.
+        querier_proxy
+            .reset_logger(999, LogMethod::LogInteger)
+            .await
+            .expect("reset_logger fidl call to succeed");
+        assert!(!loggers.lock().await.contains_key(&999));
+
         // Clear logger state.
         querier_proxy
             .reset_logger(987, LogMethod::LogInteger)
+            .await
             .expect("reset_logger fidl call to succeed");
 
         assert_eq!(

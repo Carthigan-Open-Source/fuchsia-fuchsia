@@ -29,8 +29,8 @@ import dataclasses
 import enum
 import types
 import typing
-from collections.abc import Mapping, Set
-from typing import Any, Callable, TypeVar
+from collections.abc import Callable, Mapping, Set
+from typing import Any, TypeVar
 
 
 class DataParseError(Exception):

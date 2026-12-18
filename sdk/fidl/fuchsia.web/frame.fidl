@@ -158,7 +158,6 @@ type FrameMediaSettings = table {
     /// The [`fuchsia.media/AudioRenderUsage`] to set for every [`fuchsia.media/AudioRenderer`]
     /// instance created by the [`Frame`]. If not set, the usage is `COMMUNICATION` for WebRTC
     /// streams and `MEDIA` for all other streams.
-    // TODO(https://fxbug.dev/384934089): deprecate and remove |AudioRenderUsage|
     @available(deprecated=26, removed=31)
     1: renderer_usage fuchsia.media.AudioRenderUsage;
 

@@ -39,16 +39,30 @@ ProxyController::ProxyController(ProxyController&& other)
       destroyed_(nullptr),
       handlers_(std::move(other.handlers_)),
       next_txid_(other.next_txid_) {
+  Canary other_canary(&other.destroyed_);
   reader_.TakeChannelAndErrorHandlerFrom(&other.reader());
-  other.Reset();
+  if (!other_canary.should_stop()) {
+    other.Reset();
+  }
 }
 
 ProxyController& ProxyController::operator=(ProxyController&& other) {
   if (this != &other) {
+    Canary canary(&destroyed_);
+    Canary other_canary(&other.destroyed_);
     reader_.TakeChannelAndErrorHandlerFrom(&other.reader());
-    handlers_ = std::move(other.handlers_);
-    next_txid_ = other.next_txid_;
-    other.Reset();
+    if (canary.should_stop()) {
+      return *this;
+    }
+    if (!other_canary.should_stop()) {
+      auto doomed_handlers = std::move(handlers_);
+      handlers_ = std::move(other.handlers_);
+      next_txid_ = other.next_txid_;
+      doomed_handlers.clear();
+      if (!other_canary.should_stop()) {
+        other.Reset();
+      }
+    }
   }
   return *this;
 }
@@ -112,8 +126,17 @@ void ProxyController::Send(const fidl_type_t* type, HLCPPOutgoingMessage message
 }
 
 void ProxyController::Reset() {
-  reader_.Reset();
-  ClearPendingHandlers();
+  Canary canary(&destroyed_);
+  do {
+    reader_.Reset();
+    if (canary.should_stop()) {
+      return;
+    }
+    ClearPendingHandlers();
+    if (canary.should_stop()) {
+      return;
+    }
+  } while (reader_.is_bound() || reader_.has_error_handler() || !handlers_.empty());
 }
 
 zx_status_t ProxyController::OnMessage(HLCPPIncomingMessage message) {

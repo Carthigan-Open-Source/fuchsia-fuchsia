@@ -2,3 +2,8 @@ include /src/security/fuzzing/OWNERS
 
 mcgrathr@google.com
 phosek@google.com
+
+# Package validity is enforced by CQ (`core.x64-fuzz_asan-build_only`) and
+# `fuchsia_fuzzer_package.gni` asserts membership, so any CR+2 reviewer can
+# approve updates to this temporary list (https://fxbug.dev/590211961).
+per-file fuzzer_packages.gni = *

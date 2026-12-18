@@ -253,7 +253,7 @@ def git(workdir: str, args: list[str]) -> str:
         return ""
 
 
-def git_show(workdir: str, rev: str, path: str) -> T.Optional[str]:
+def git_show(workdir: str, rev: str, path: str) -> str | None:
     """Returns the content of `path` at `rev`, or None if it does not exist."""
     try:
         return subprocess.check_output(
@@ -265,7 +265,7 @@ def git_show(workdir: str, rev: str, path: str) -> T.Optional[str]:
         return None
 
 
-def read_text(path: str) -> T.Optional[str]:
+def read_text(path: str) -> str | None:
     try:
         with open(path, encoding="utf-8") as f:
             return f.read()
@@ -286,7 +286,7 @@ def sha256_file(path: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def bazel_targets(text: T.Optional[str]) -> dict[str, dict[str, T.Any]]:
+def bazel_targets(text: str | None) -> dict[str, dict[str, T.Any]]:
     """Returns {name: {"rule": ..., <string or string-list kwargs>...}}."""
     if not text:
         return {}
@@ -360,7 +360,7 @@ def _skip_gn_balanced(code: str, i: int, open_ch: str, close_ch: str) -> int:
 
 
 def _gn_calls(
-    text: T.Optional[str], templates: T.Container[str]
+    text: str | None, templates: T.Container[str]
 ) -> T.Iterator[tuple[str, str]]:
     """Yields (target name, body) for calls of `templates` in a BUILD.gn."""
     if not text:
@@ -373,14 +373,14 @@ def _gn_calls(
         yield m.group(2), code[m.end() : end]
 
 
-def _gn_string(body: str, name: str) -> T.Optional[str]:
+def _gn_string(body: str, name: str) -> str | None:
     m = re.search(rf'^\s*{name}\s*=\s*"([^"$]+)"', body, re.M)
     return m.group(1) if m else None
 
 
 def _eval_gn_str(
     expr: str, env: T.Mapping[str, str], inv: T.Mapping[str, str]
-) -> T.Optional[str]:
+) -> str | None:
     """Evaluates a GN string expression (`"..."`, `$var`, `+`, `invoker.x`)."""
     expr = expr.strip()
     if not expr:
@@ -634,7 +634,7 @@ def _template_packages(
     return packages
 
 
-def gn_packages(text: T.Optional[str]) -> dict[str, list[str]]:
+def gn_packages(text: str | None) -> dict[str, list[str]]:
     """Returns {package_name: [target names]} for GN package targets.
 
     Several targets can build packages with the same name (e.g. a debug and a
@@ -683,7 +683,7 @@ def gn_packages(text: T.Optional[str]) -> dict[str, list[str]]:
     return out
 
 
-def gn_bridges(text: T.Optional[str]) -> dict[str, str]:
+def gn_bridges(text: str | None) -> dict[str, str]:
     """Returns {GN target: Bazel target name} for package bridges.
 
     A `bazel_fuchsia_package("x")` bridge (or another GN_BRIDGE_TEMPLATES
@@ -697,7 +697,7 @@ def gn_bridges(text: T.Optional[str]) -> dict[str, str]:
     return out
 
 
-def gn_exports(text: T.Optional[str]) -> dict[str, str]:
+def gn_exports(text: str | None) -> dict[str, str]:
     """Returns {GN target: `package` label} for GN_EXPORT_TEMPLATES calls."""
     out = {}
     for target, body in _gn_calls(text, GN_EXPORT_TEMPLATES):
@@ -710,9 +710,7 @@ def gn_exports(text: T.Optional[str]) -> dict[str, str]:
 _SENTINEL_RE = re.compile(r"^[ \t]*## BAZEL2GN SENTINEL", re.M)
 
 
-def gn_package_state(
-    text: T.Optional[str], target: str, package_name: str
-) -> str:
+def gn_package_state(text: str | None, target: str, package_name: str) -> str:
     """Returns where the GN package `target` lives in a BUILD.gn.
 
     "hand" when it is hand-written (above the bazel2gn sentinel), "mirror"
@@ -874,7 +872,7 @@ def assembly_labels(line: str) -> list[tuple[str, str]]:
     ]
 
 
-def export_package(text: T.Optional[str], target: str) -> str:
+def export_package(text: str | None, target: str) -> str:
     """The `package` that `bazel_inputs` BUILD.gn `text` exports as `target`.
 
     Falls back to the only export in the file; "" when there is none or the
@@ -888,7 +886,7 @@ def export_package(text: T.Optional[str], target: str) -> str:
     return ""
 
 
-def flat_package(text: T.Optional[str], target: str) -> tuple[str, str]:
+def flat_package(text: str | None, target: str) -> tuple[str, str]:
     """(package name, GN target) of the GN package that a flat
     `//bundles/assembly/bazel_inputs:<target>` label names in that
     directory's BUILD.gn `text`: the package target itself, or the package
@@ -906,7 +904,7 @@ def flat_package(text: T.Optional[str], target: str) -> tuple[str, str]:
     return "", ""
 
 
-def bazel_package_name_of(attrs: T.Optional[dict[str, T.Any]]) -> str:
+def bazel_package_name_of(attrs: dict[str, T.Any] | None) -> str:
     """The package name of a Bazel package rule, or "" for anything else."""
     if attrs is None or attrs.get("rule") not in BAZEL_PACKAGE_RULES:
         return ""
@@ -922,7 +920,7 @@ def detect_cutovers(
     workdir: str,
     base: str,
     changed: T.Sequence[str],
-    head: T.Optional[str] = None,
+    head: str | None = None,
 ) -> list[Cutover]:
     """Detects package cutovers in the change from `base` to the working tree.
 
@@ -940,7 +938,7 @@ def detect_cutovers(
     """
     found: dict[str, Cutover] = {}
 
-    def now(path: str) -> T.Optional[str]:
+    def now(path: str) -> str | None:
         if head:
             return git_show(workdir, head, path)
         return read_text(os.path.join(workdir, path))
@@ -951,7 +949,7 @@ def detect_cutovers(
         )
 
     @functools.cache
-    def flat_base() -> T.Optional[str]:
+    def flat_base() -> str | None:
         """`bundles/assembly/bazel_inputs/BUILD.gn` at `base`."""
         return git_show(workdir, base, f"{BAZEL_INPUTS_DIR}/BUILD.gn")
 
@@ -1156,7 +1154,7 @@ def unpaired_gn_packages(
     base: str,
     changed: T.Sequence[str],
     cutovers: T.Sequence[Cutover],
-    head: T.Optional[str] = None,
+    head: str | None = None,
 ) -> list[UnpairedGnPackage]:
     """GN packages at `base` that the change deletes or bridges unpaired.
 
@@ -1236,8 +1234,8 @@ def read_far(path: str) -> dict[str, bytes]:
 class Tools:
     """Host tools used to decode package contents. None when unavailable."""
 
-    cmc: T.Optional[str] = None
-    readelf: T.Optional[str] = None
+    cmc: str | None = None
+    readelf: str | None = None
 
     @staticmethod
     def find(workdir: str, build_dir: T.Optional[str]) -> "Tools":
@@ -1265,7 +1263,7 @@ class Tools:
         return Tools(cmc=found.get("cmc"), readelf=found.get("llvm-readelf"))
 
 
-def decode_cm(cmc: T.Optional[str], content: bytes, name: str) -> str:
+def decode_cm(cmc: str | None, content: bytes, name: str) -> str:
     """Returns the `cmc debug-print-cm` text of a `.cm`, or its sha256."""
     digest = "sha256:" + hashlib.sha256(content).hexdigest()
     if not cmc:
@@ -1389,7 +1387,7 @@ META_SPECIAL = (
 
 
 def package_facts(
-    manifest_path: str, tools: Tools, cwd: T.Optional[str] = None
+    manifest_path: str, tools: Tools, cwd: str | None = None
 ) -> dict[str, T.Any]:
     """Collects comparable facts from a built package's package_manifest.json.
 
@@ -1771,8 +1769,8 @@ def normalization_matches(entry: dict[str, T.Any], diff: Diff) -> bool:
 
 def _blob_referenced_in_cm(
     path: str,
-    gn: T.Optional[dict[str, T.Any]],
-    bazel: T.Optional[dict[str, T.Any]],
+    gn: dict[str, T.Any] | None,
+    bazel: dict[str, T.Any] | None,
 ) -> bool:
     """True if any `.cm` manifest references `path`, or could not be decoded."""
     for facts in (gn, bazel):
@@ -1798,8 +1796,8 @@ def _drop_orphan_needed_shlibs(
     kept: list[Diff],
     dropped_missing_elf: dict[str, str],
     applied: dict[str, int],
-    gn: T.Optional[dict[str, T.Any]],
-    bazel: T.Optional[dict[str, T.Any]],
+    gn: dict[str, T.Any] | None,
+    bazel: dict[str, T.Any] | None,
 ) -> list[Diff]:
     """Drops missing `lib/` shlibs needed only by normalized-away missing ELFs."""
     if not dropped_missing_elf or gn is None or bazel is None:
@@ -1899,8 +1897,8 @@ def _drop_orphan_needed_shlibs(
 def apply_normalizations(
     diffs: list[Diff],
     entries: list[dict[str, T.Any]],
-    gn: T.Optional[dict[str, T.Any]] = None,
-    bazel: T.Optional[dict[str, T.Any]] = None,
+    gn: dict[str, T.Any] | None = None,
+    bazel: dict[str, T.Any] | None = None,
 ) -> tuple[list[Diff], dict[str, int]]:
     """Drops normalized diffs. Returns (remaining diffs, {id: count}).
 
@@ -2145,7 +2143,7 @@ def findings_from_diffs(
     file: str,
     package_name: str,
     extra_impact: T.Callable[[Diff], str] = lambda d: "",
-    anchor: T.Optional[T.Callable[[Diff], Anchor]] = None,
+    anchor: T.Callable[[Diff], Anchor] | None = None,
 ) -> list[dict[str, T.Any]]:
     """Groups diffs by (kind, key) into one finding each.
 
@@ -2311,7 +2309,7 @@ def check_inside(path: str, directory: str) -> None:
 RECORD_MAX_AGE_SECS = 14 * 24 * 3600
 
 
-def prune_records(record_dir: str, now: T.Optional[float] = None) -> list[str]:
+def prune_records(record_dir: str, now: float | None = None) -> list[str]:
     """Deletes phase-1 records older than 14 days or whose worktree is gone.
 
     The git common dir is shared by all fx worktrees, so records outlive the
@@ -2363,11 +2361,11 @@ def write_record(
     findings: list[dict[str, T.Any]],
     applied: dict[str, int],
     change_base: str,
-    bazel_manifest: T.Optional[str] = None,
+    bazel_manifest: str | None = None,
     workdir: str = "",
     package_cpu: str = "",
-    summary: T.Optional[dict[str, T.Any]] = None,
-    gn_facts: T.Optional[dict[str, T.Any]] = None,
+    summary: dict[str, T.Any] | None = None,
+    gn_facts: dict[str, T.Any] | None = None,
     build_cpu: str = "",
 ) -> None:
     """Writes the phase-1 record plus a copy of the Bazel package manifest.
@@ -2496,7 +2494,7 @@ def _write_new_file(path: str, directory: str, text: str) -> None:
         f.write(text)
 
 
-def read_record(path: str) -> T.Optional[dict[str, T.Any]]:
+def read_record(path: str) -> dict[str, T.Any] | None:
     try:
         with open(path, encoding="utf-8") as f:
             record = json.load(f)

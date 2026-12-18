@@ -21,8 +21,8 @@ import typing
 import unittest
 import unittest.mock as mock
 import warnings
-from collections.abc import Awaitable, Sequence
-from typing import Any, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
 import args
 import async_utils.command as command
@@ -6504,6 +6504,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                         "emu",
                         "--temporary-target-lifetime",
                         "session",
+                        "--temporary-gce-nested-virtualization",
                     ]
                 ),
                 recorder=recorder,
@@ -6526,3 +6527,291 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             ),
             warnings,
         )
+        self.assertTrue(
+            any(
+                "--temporary-gce-nested-virtualization" in w
+                and "--temporary-target-backend=gce" in w
+                for w in warnings
+            ),
+            warnings,
+        )
+
+    @parameterized.expand(
+        [
+            ("nested_enabled_reuses_vm", True, True, "false\n", 0, None),
+            (
+                "nested_disabled_fails_fast",
+                True,
+                False,
+                "false\n",
+                1,
+                "disabled",
+            ),
+            ("nested_unknown_fails_fast", True, None, "false\n", 1, "unknown"),
+            (
+                "flag_off_allows_non_nested_vm_even_with_ffx_config_true",
+                False,
+                False,
+                "true\n",
+                0,
+                None,
+            ),
+            (
+                "flag_unset_with_ffx_config_true_fails_fast",
+                None,
+                False,
+                "true\n",
+                1,
+                "disabled",
+            ),
+            (
+                "flag_unset_with_ffx_config_false_allows_non_nested_vm",
+                None,
+                False,
+                "false\n",
+                0,
+                None,
+            ),
+        ]
+    )
+    async def test_active_gce_nested_virtualization_mismatch_guard(
+        self,
+        _name: str,
+        request_nested: bool | None,
+        vm_nested: bool | None,
+        ffx_config_nested_stdout: str,
+        expected_ret: int,
+        expected_error_state: str | None,
+    ) -> None:
+        """Guard fails fast when --temporary-gce-nested-virtualization targets a non-nested VM."""
+        seen_commands: list[tuple[str, ...]] = []
+        with tempfile.TemporaryDirectory() as state_home:
+            gce_dir = os.path.join(
+                state_home, "Fuchsia", "ffx", "shared", "gce_instances"
+            )
+            os.makedirs(gce_dir)
+            payload: dict[str, Any] = {
+                "instance_name": "session-gce-vm",
+                "pid": os.getpid(),
+                "ssh_port": 41234,
+                "serial_number": "GC-SESSION123",
+            }
+            if vm_nested is not None:
+                payload["enable_nested_virtualization"] = vm_nested
+            with open(
+                os.path.join(gce_dir, "proj_zone_session-gce-vm.json"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                json.dump(payload, f)
+
+            async def handler(
+                *cmd_args: Any, **kwargs: Any
+            ) -> command.CommandOutput:
+                str_args = tuple(str(a) for a in cmd_args)
+                seen_commands.append(str_args)
+                if "serve" in str_args:
+                    abort_signal = kwargs.get("abort_signal")
+                    if abort_signal is not None:
+                        await abort_signal.wait()
+                if (
+                    "config" in str_args
+                    and "get" in str_args
+                    and "gce.enable_nested_virtualization" in str_args
+                ):
+                    return self._make_cmd_out(stdout=ffx_config_nested_stdout)
+                if "target" in str_args and "list" in str_args:
+                    return self._make_cmd_out(
+                        stdout=json.dumps(
+                            [
+                                {
+                                    "nodename": "session-gce-vm",
+                                    "serial": "GC-SESSION123",
+                                    "rcs_state": "Y",
+                                    "addresses": [
+                                        {"ip": "127.0.0.1", "ssh_port": 41234}
+                                    ],
+                                }
+                            ]
+                        )
+                    )
+                return self._make_cmd_out()
+
+            self._mock_has_active_device(True)
+            self._mock_wait_for_repository_registration(True)
+            self._mock_run_command(0).side_effect = handler
+            self._mock_has_package_server_connected_to_device(False)
+            self._mock_has_tests_in_base([])
+
+            cli = [
+                "--simple",
+                "--temporary-target-backend",
+                "gce",
+                "--temporary-target-lifetime",
+                "session",
+            ]
+            if request_nested is True:
+                cli.append("--temporary-gce-nested-virtualization")
+            elif request_nested is False:
+                cli.append("--no-temporary-gce-nested-virtualization")
+
+            recorder = event.EventRecorder()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_STATE_HOME": state_home,
+                        "XDG_CONFIG_HOME": os.path.join(
+                            state_home, "empty-cfg"
+                        ),
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(
+                    main.AsyncMain,
+                    "_do_build",
+                    autospec=True,
+                    return_value=True,
+                ) as mock_build,
+            ):
+                os.environ.pop("FUCHSIA_NODENAME", None)
+                os.environ.pop("FFX_ISOLATE_DIR", None)
+                ret = await main.async_main_wrapper(
+                    args.parse_args(cli), recorder=recorder
+                )
+
+        self.assertEqual(ret, expected_ret)
+        self.assertFalse(
+            any("gce" in cmd and "start" in cmd for cmd in seen_commands)
+        )
+        if expected_error_state is not None:
+            mock_build.assert_not_awaited()
+            end_errors = [
+                e.error for e in recorder._events if e.error is not None
+            ]
+            self.assertTrue(end_errors, "expected failure error event")
+            err = end_errors[-1]
+            self.assertIn(expected_error_state, err)
+            self.assertIn("fx ffx gce stop session-gce-vm", err)
+            self.assertIn("fx -t <target>", err)
+            self.assertFalse(
+                any("serve" in cmd for cmd in seen_commands),
+                "mismatch guard must fail before starting package server",
+            )
+        else:
+            mock_build.assert_awaited_once()
+
+    @parameterized.expand(
+        [
+            ("reachable_default_target", "192.0.2.1:22", ""),
+            ("fuchsia_device_addr_env", "", "192.0.2.1:22"),
+        ]
+    )
+    async def test_active_gce_nested_virtualization_overrides_default_and_device_addr(
+        self,
+        _name: str,
+        default_target_stdout: str,
+        device_addr_env: str,
+    ) -> None:
+        """Guard matches `_bind_to_active_device()` when `FUCHSIA_NODENAME` is unset."""
+        seen_commands: list[tuple[str, ...]] = []
+        with tempfile.TemporaryDirectory() as state_home:
+            gce_dir = os.path.join(
+                state_home, "Fuchsia", "ffx", "shared", "gce_instances"
+            )
+            os.makedirs(gce_dir)
+            with open(
+                os.path.join(gce_dir, "proj_zone_session-gce-vm.json"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                json.dump(
+                    {
+                        "instance_name": "session-gce-vm",
+                        "pid": os.getpid(),
+                        "ssh_port": 41234,
+                        "serial_number": "GC-SESSION123",
+                        "enable_nested_virtualization": False,
+                    },
+                    f,
+                )
+
+            async def handler(
+                *cmd_args: Any, **kwargs: Any
+            ) -> command.CommandOutput:
+                del kwargs
+                str_args = tuple(str(a) for a in cmd_args)
+                seen_commands.append(str_args)
+                if "default" in str_args and "get" in str_args:
+                    return self._make_cmd_out(stdout=default_target_stdout)
+                if "target" in str_args and "echo" in str_args:
+                    return self._make_cmd_out(return_code=0)
+                if "target" in str_args and "list" in str_args:
+                    return self._make_cmd_out(
+                        stdout=json.dumps(
+                            [
+                                {
+                                    "nodename": "fuchsia-4201-0a80-0002",
+                                    "serial": "GC-SESSION123",
+                                    "rcs_state": "Y",
+                                    "addresses": [
+                                        {"ip": "127.0.0.1", "ssh_port": 41234}
+                                    ],
+                                }
+                            ]
+                        )
+                    )
+                return self._make_cmd_out()
+
+            self._has_active_device_patch.stop()
+            self._mock_run_command(0).side_effect = handler
+            self._mock_has_tests_in_base([])
+
+            recorder = event.EventRecorder()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_STATE_HOME": state_home,
+                        "XDG_CONFIG_HOME": os.path.join(
+                            state_home, "empty-cfg"
+                        ),
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(
+                    main.AsyncMain,
+                    "_do_build",
+                    autospec=True,
+                    return_value=True,
+                ) as mock_build,
+            ):
+                os.environ.pop("FUCHSIA_NODENAME", None)
+                os.environ.pop("FFX_ISOLATE_DIR", None)
+                if device_addr_env:
+                    os.environ["FUCHSIA_DEVICE_ADDR"] = device_addr_env
+                else:
+                    os.environ.pop("FUCHSIA_DEVICE_ADDR", None)
+                ret = await main.async_main_wrapper(
+                    args.parse_args(
+                        [
+                            "--simple",
+                            "--temporary-target-backend",
+                            "gce",
+                            "--temporary-target-lifetime",
+                            "session",
+                            "--temporary-gce-nested-virtualization",
+                        ]
+                    ),
+                    recorder=recorder,
+                )
+
+        self.assertEqual(ret, 1)
+        mock_build.assert_not_awaited()
+        self.assertFalse(any("serve" in cmd for cmd in seen_commands))
+        end_errors = [e.error for e in recorder._events if e.error is not None]
+        self.assertTrue(end_errors, "expected failure error event")
+        err = end_errors[-1]
+        self.assertIn("disabled", err)
+        self.assertIn("fx ffx gce stop session-gce-vm", err)
+        self.assertIn("fx -t <target>", err)

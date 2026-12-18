@@ -1,0 +1,61 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+alias(
+    name = "rust",
+    actual = ":inspect-ringbuffer",
+    visibility = ["//src/lib/diagnostics:__subpackages__"],
+)
+
+rustc_library(
+    name = "inspect-ringbuffer",
+    srcs = [
+        "src/circular/circular_slice.rs",
+        "src/circular/circular_slice_mut.rs",
+        "src/circular/mod.rs",
+        "src/error.rs",
+        "src/format.rs",
+        "src/lib.rs",
+        "src/varint.rs",
+    ],
+    crate_name = "inspect_ringbuffer",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    version = "0.1.0",
+    # Keep intra-package visibility explicit so bazel2gn emits `visibility = [ ":*" ]`.
+    visibility = [":__pkg__"],
+    deps = [
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "inspect_ringbuffer_test",
+    crate = ":inspect-ringbuffer",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "inspect_ringbuffer_host_test",
+    binary_name = "inspect_ringbuffer_test",
+)
+
+fx_unittest_package(
+    name = "inspect-ringbuffer-tests",
+    unit_tests = [":inspect_ringbuffer_test"],
+)

@@ -21,8 +21,8 @@ import subprocess
 import tempfile
 import typing
 import urllib.parse
-from collections.abc import Collection, Sequence, Set
-from typing import Any, Callable, NotRequired, TextIO, TypedDict, TypeVar
+from collections.abc import Callable, Collection, Sequence, Set
+from typing import Any, NotRequired, TextIO, TypedDict, TypeVar
 
 import perfcompare
 

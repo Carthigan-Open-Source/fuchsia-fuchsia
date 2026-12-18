@@ -20,7 +20,6 @@ closed protocol SessionAudioConsumerFactory {
 };
 
 /// Interface for creating audio consumers for local rendering.
-// TODO(https://fxbug.dev/384934089): deprecate and remove |AudioRenderUsage|
 @discoverable
 @available(deprecated=26, removed=31)
 closed protocol UsageAudioConsumerFactory {

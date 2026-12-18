@@ -14,8 +14,8 @@ import sys
 import tempfile
 import unittest
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
-from typing import Any, Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import Any
 from unittest import mock
 
 import agents.agents as agents_lib

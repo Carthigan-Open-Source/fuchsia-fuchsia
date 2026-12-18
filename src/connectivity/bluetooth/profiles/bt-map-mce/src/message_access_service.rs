@@ -66,6 +66,38 @@ impl MasState {
         }
         Ok(())
     }
+
+    /// Sends a SetNotificationRegistration OBEX PUT request on this MAS instance.
+    // See MAP v1.4.2 section 5.2 and section 6.4.1.
+    async fn send_register_notification(
+        &mut self,
+        mas_config: &MasConfig,
+        on: bool,
+    ) -> Result<(), Error> {
+        if !mas_config.features().contains(
+            MapSupportedFeatures::NOTIFICATION_REGISTRATION | MapSupportedFeatures::NOTIFICATION,
+        ) {
+            return Err(Error::NotSupported);
+        }
+
+        // If we're not connected, first connect.
+        if !self.obex_client.is_connected() {
+            let _ = self.connect(mas_config).await?;
+        }
+
+        // See MAP v1.4.2 section 5.2.
+        let app_params = vec![(NOTIFICATION_STATUS_TAG_ID, vec![on as u8])];
+        let headers = HeaderSet::from_headers(vec![
+            Header::Type(NOTIFICATION_TYPE.to_string().into()),
+            Header::ApplicationParameters(app_params.into()),
+        ])?;
+
+        let put_op = self.obex_client.put()?;
+        let _ = put_op.write_final(PUT_FILLER_BYTES, headers).await?;
+        self.notification_registered = on;
+
+        Ok(())
+    }
 }
 
 /// Manages the OBEX client connection to the peer's MAS server.
@@ -123,37 +155,32 @@ impl MasInstance {
         self.inner.lock().await.connect(&self.mas_config).await
     }
 
-    /// Send notification register ON/OFF on a MAS instance.
+    /// Send notification register ON/OFF on a MAS instance. No-op if already in the requested
+    /// state.
     // See MAP v1.4.2 section 6.4.1.
     pub async fn set_register_notification(&self, on: bool) -> Result<(), Error> {
         let mut state = self.inner.lock().await;
         if state.notification_registered == on {
             return Ok(());
         }
+        state.send_register_notification(&self.mas_config, on).await
+    }
 
-        if !self.mas_config.features().contains(
-            MapSupportedFeatures::NOTIFICATION_REGISTRATION | MapSupportedFeatures::NOTIFICATION,
-        ) {
-            return Err(Error::NotSupported);
+    /// Enables notifications on a MAS instance by always sending ON, even if the cached flag is
+    /// already `true` (unlike `set_register_notification(true)`, which is a no-op when already
+    /// set). Per the MAP specification, terminating an MNS connection resets the MSE to inactive,
+    /// so retries and additional MAS instances on a new MNS session can send ON directly without
+    /// waiting for local cache cleanup.
+    ///
+    /// Clears the cached flag to `false` if sending ON fails so a stale `true` flag cannot cause a
+    /// subsequent `set_register_notification(true)` to skip registration.
+    pub async fn refresh_register_notification(&self) -> Result<(), Error> {
+        let mut state = self.inner.lock().await;
+        let res = state.send_register_notification(&self.mas_config, true).await;
+        if res.is_err() {
+            state.notification_registered = false;
         }
-
-        // If we're not connected, first connect.
-        if !state.obex_client.is_connected() {
-            let _ = state.connect(&self.mas_config).await?;
-        }
-
-        // See MAP v1.4.2 section 5.2.
-        let app_params = vec![(NOTIFICATION_STATUS_TAG_ID, vec![on as u8])];
-        let headers = HeaderSet::from_headers(vec![
-            Header::Type(NOTIFICATION_TYPE.to_string().into()),
-            Header::ApplicationParameters(app_params.into()),
-        ])?;
-
-        let put_op = state.obex_client.put()?;
-        let _ = put_op.write_final(PUT_FILLER_BYTES, headers).await?;
-        state.notification_registered = on;
-
-        Ok(())
+        res
     }
 }
 
@@ -574,5 +601,115 @@ pub(crate) mod tests {
 
         // Once the operation completes and releases the lock, closed transport is reported.
         assert!(!mas_instance.is_transport_connected());
+    }
+
+    pub(crate) async fn send_error_response(channel: &mut Channel, code: ResponseCode) {
+        let response = ResponsePacket::new(code, vec![], HeaderSet::new());
+        let mut response_buf = vec![0; response.encoded_len()];
+        response.encode(&mut response_buf[..]).unwrap();
+        let _ = channel.send(response_buf).await.unwrap();
+    }
+
+    #[track_caller]
+    pub(crate) fn expect_notification_put(
+        exec: &mut fasync::TestExecutor,
+        remote: &mut Channel,
+        expected_on: bool,
+    ) {
+        let request_raw = expect_stream_item(exec, remote).expect("expected PUT request");
+        let request = RequestPacket::decode(&request_raw[..]).expect("can decode request");
+        assert_eq!(request.code(), &OpCode::PutFinal);
+        assert_eq!(
+            request.headers().get(&HeaderIdentifier::ApplicationParameters),
+            Some(&Header::ApplicationParameters(
+                vec![(NOTIFICATION_STATUS_TAG_ID, vec![expected_on as u8])].into()
+            ))
+        );
+    }
+
+    #[track_caller]
+    pub(crate) fn expect_notification_put_and_respond(
+        exec: &mut fasync::TestExecutor,
+        remote: &mut Channel,
+        expected_on: bool,
+        response: ResponseCode,
+    ) {
+        expect_notification_put(exec, remote, expected_on);
+        if response == ResponseCode::Ok {
+            exec.run_until_stalled(&mut pin!(send_ok_response(remote, vec![], vec![])))
+                .expect("response should complete");
+        } else {
+            exec.run_until_stalled(&mut pin!(send_error_response(remote, response)))
+                .expect("response should complete");
+        }
+    }
+
+    #[track_caller]
+    fn registered_mas_instance(
+        exec: &mut fasync::TestExecutor,
+        transport: Transport,
+    ) -> (MasInstance, Channel) {
+        let (mas_instance, mut remote) = mas_instance_with_obex_connection(exec, transport);
+        {
+            let mut fut = pin!(mas_instance.set_register_notification(true));
+            exec.run_until_stalled(&mut fut).expect_pending("waiting for ON response");
+            expect_notification_put_and_respond(exec, &mut remote, true, ResponseCode::Ok);
+            exec.run_until_stalled(&mut fut).expect("complete").expect("no error");
+        }
+        assert!(mas_instance.notification_registered());
+        (mas_instance, remote)
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn refresh_register_notification_when_unregistered(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mas_instance, mut remote) = mas_instance_with_obex_connection(&mut exec, transport);
+        assert!(!mas_instance.notification_registered());
+
+        let mut fut = pin!(mas_instance.refresh_register_notification());
+        exec.run_until_stalled(&mut fut).expect_pending("waiting for ON response");
+        expect_notification_put_and_respond(&mut exec, &mut remote, true, ResponseCode::Ok);
+
+        exec.run_until_stalled(&mut fut).expect("complete").expect("no error");
+        assert!(mas_instance.notification_registered());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn refresh_register_notification_sends_on_when_registered(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mas_instance, mut remote) = registered_mas_instance(&mut exec, transport);
+
+        // Refreshing when already marked registered sends ON directly while serializing callers.
+        let mut fut = pin!(mas_instance.refresh_register_notification());
+        exec.run_until_stalled(&mut fut).expect_pending("waiting for ON response");
+
+        let mut concurrent_fut = pin!(mas_instance.set_register_notification(true));
+        exec.run_until_stalled(&mut concurrent_fut).expect_pending("blocked while ON in flight");
+
+        expect_notification_put_and_respond(&mut exec, &mut remote, true, ResponseCode::Ok);
+
+        exec.run_until_stalled(&mut fut).expect("complete").expect("no error");
+        exec.run_until_stalled(&mut concurrent_fut).expect("concurrent completes").expect("ok");
+        expect_stream_pending(&mut exec, &mut remote);
+        assert!(mas_instance.notification_registered());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn refresh_register_notification_clears_flag_on_failure(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mas_instance, mut remote) = registered_mas_instance(&mut exec, transport);
+
+        let mut fut = pin!(mas_instance.refresh_register_notification());
+        exec.run_until_stalled(&mut fut).expect_pending("waiting for ON response");
+        expect_notification_put_and_respond(&mut exec, &mut remote, true, ResponseCode::Forbidden);
+
+        let _ = exec.run_until_stalled(&mut fut).expect("complete").expect_err("ON rejected");
+        assert!(!mas_instance.notification_registered());
     }
 }

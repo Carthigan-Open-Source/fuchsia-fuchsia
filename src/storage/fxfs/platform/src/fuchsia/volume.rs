@@ -8,13 +8,14 @@ use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::dirent_cache::DirentCache;
 use crate::fuchsia::file::{FlushType, FxFile};
 use crate::fuchsia::memory_pressure::{MemoryPressureLevel, MemoryPressureMonitor};
-use crate::fuchsia::node::{FxNode, GetResult, NodeCache, OpenedNode};
+use crate::fuchsia::node::{FxNode, GetResult, NodeCache, OpenedNode, TryOpenFileResult};
 use crate::fuchsia::paged_object_handle::{FLUSH_BATCH_SIZE, PagerOwner};
 use crate::fuchsia::pager::Pager;
 use crate::fuchsia::profile::{
     AttributeRecordingHandle, FileRecordingHandle, IO_SIZE, ProfileState, RecordingHandle,
 };
 use crate::fuchsia::symlink::FxSymlink;
+use crate::fuchsia::verity_file::FxFsVerityFile;
 use crate::fuchsia::volumes_directory::VolumesDirectory;
 use anyhow::{Context as _, Error, bail, ensure};
 use async_trait::async_trait;
@@ -45,7 +46,9 @@ use fxfs::object_store::{
     ObjectDescriptor, ObjectKey, ObjectKind, ObjectStore, ObjectValue, ProjectId,
 };
 use fxfs_trace::{TraceFutureExt, trace_future_args};
+use mapping::fsverity::MAX_FSVERITY_METADATA_SIZE;
 use refaults_vmo::PageFaultCounter;
+use rustc_hash::FxHashMap;
 use scopeguard::ScopeGuard;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -177,6 +180,14 @@ pub struct FxVolume {
 
     /// Active global dirty-byte ceiling, background flush latch, and teardown state.
     dirty_ceiling: DirtyCeiling,
+
+    /// Signaled whenever an in-flight `enable_verity` transition finishes (either committing or
+    /// rolling back) so concurrent openers waiting on `VERITY_TRANSITION` can retry lookup.
+    verity_transition_event: Event,
+
+    /// Tracks in-flight driver-pager registrations by `object_id` so concurrent cold opens of the
+    /// same [`FxFsVerityFile`] coalesce onto a single registration.
+    verity_registrations: Mutex<FxHashMap<u64, Arc<Event>>>,
 }
 
 /// Upper bound on the default dirty-byte hard ceiling so writeback cache does not balloon on
@@ -318,7 +329,7 @@ impl DirtyCeiling {
 /// connections and will be purged when its last connection closes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
-pub(super) enum PurgeAction {
+pub enum PurgeAction {
     /// No open connections exist in the node cache; the caller must purge the object now.
     PurgeNow,
     /// Open connections exist and the node has been marked to be purged when closed.
@@ -353,7 +364,32 @@ impl FxVolume {
             page_fault_counter,
             pager_dirty_byte_count: AtomicU64::new(0),
             dirty_ceiling: DirtyCeiling::new(memory_pressure_config.mem_normal.dirty_bytes_limit),
+            verity_transition_event: Event::new(),
+            verity_registrations: Mutex::new(FxHashMap::default()),
         })
+    }
+
+    pub(crate) fn verity_registrations(&self) -> &Mutex<FxHashMap<u64, Arc<Event>>> {
+        &self.verity_registrations
+    }
+
+    /// Wakes any concurrent openers waiting for an `enable_verity` transition to finish.
+    pub fn notify_verity_transition(&self) {
+        self.verity_transition_event.notify(usize::MAX);
+    }
+
+    /// Waits until an in-progress `enable_verity` transition on `node` finishes (either by
+    /// replacing `node` in `NodeCache` or clearing `VERITY_TRANSITION` on rollback).
+    ///
+    /// Callers must drop any object or directory locks before calling this method.
+    pub async fn wait_for_verity_transition(&self, node: Arc<dyn FxNode>) {
+        let listener = self.verity_transition_event.listen();
+        let still_transitioning =
+            node.is_verity_transition() && self.cache.is_cached(node.as_ref());
+        drop(node);
+        if still_transitioning {
+            listener.await;
+        }
     }
 
     pub fn store(&self) -> &Arc<ObjectStore> {
@@ -684,12 +720,21 @@ impl FxVolume {
             GetResult::Node(node) => Ok(node),
             GetResult::Placeholder(placeholder) => {
                 let node = match object_descriptor {
-                    ObjectDescriptor::File => FxFile::new(
-                        ObjectStore::open_object(self, object_id, HandleOptions::default()).await?,
-                    ) as Arc<dyn FxNode>,
+                    ObjectDescriptor::File => {
+                        let handle =
+                            ObjectStore::open_object(self, object_id, HandleOptions::default())
+                                .await?;
+                        if handle.is_verified_file()
+                            && handle.supports_driver_fsverity(MAX_FSVERITY_METADATA_SIZE).await?
+                        {
+                            FxFsVerityFile::open(handle) as Arc<dyn FxNode>
+                        } else {
+                            FxFile::new(handle) as Arc<dyn FxNode>
+                        }
+                    }
                     ObjectDescriptor::Directory => {
-                        // Can't use open_unchecked because we don't know if the dir is casefolded
-                        // or encrypted.
+                        // Can't use open_unchecked because we don't know if the dir is
+                        // casefolded or encrypted.
                         Arc::new(FxDirectory::new(parent, Directory::open(self, object_id).await?))
                             as Arc<dyn FxNode>
                     }
@@ -718,49 +763,72 @@ impl FxVolume {
     ) -> Result<OpenedNode<dyn FxNode>, Error> {
         let store = self.store();
         let fs = store.filesystem();
-        // A read lock blocks the commit of any transaction that would modify the object,
-        // including deletion. So the object cannot be unlinked or purged while the checks below
-        // run.
-        let _guard = fs
-            .lock_manager()
-            .read_lock(lock_keys![LockKey::object(store.store_object_id(), object_id)])
-            .await;
+        loop {
+            // A read lock blocks the commit of any transaction that would modify the object,
+            // including deletion. So the object cannot be unlinked or purged while the checks below
+            // run.
+            let _guard = fs
+                .lock_manager()
+                .read_lock(lock_keys![LockKey::object(store.store_object_id(), object_id)])
+                .await;
 
-        match store.tree().find(&ObjectKey::object(object_id)).await? {
-            Some(ObjectItem {
-                value: ObjectValue::Object { kind: ObjectKind::File { .. }, .. },
-                ..
-            }) => {}
-            Some(_) => bail!(FxfsError::NotSupported),
-            None => bail!(FxfsError::NotFound),
+            match store.tree().find(&ObjectKey::object(object_id)).await? {
+                Some(ObjectItem {
+                    value: ObjectValue::Object { kind: ObjectKind::File { .. }, .. },
+                    ..
+                }) => {}
+                Some(_) => bail!(FxfsError::NotSupported),
+                None => bail!(FxfsError::NotFound),
+            }
+
+            // An object with no remaining links is kept alive solely by its graveyard entry, and is
+            // either awaiting purge or is an unnamed temporary file. Its object record is
+            // indistinguishable from that of a linked file, because `adjust_refs` leaves `refs` at
+            // one for objects in the graveyard, so the graveyard entry is the only way to tell them
+            // apart.
+            // TODO(https://fxbug.dev/570648396): Consider adding a permanent in-memory copy of the
+            // graveyard to make this faster.
+            if matches!(
+                store
+                    .tree()
+                    .find_value(&ObjectKey::graveyard_entry(
+                        store.graveyard_directory_object_id(),
+                        object_id,
+                    ))
+                    .await?,
+                Some(ObjectValue::Some)
+            ) {
+                bail!(FxfsError::NotFound);
+            }
+
+            let node = self
+                .get_or_load_node(object_id, ObjectDescriptor::File, None)
+                .await
+                .map_err(|_| FxfsError::NotFound)?;
+
+            // The open count must be taken before `_guard` is released. Once the open count is
+            // held, any later unlink defers the tombstone until the returned node is dropped.
+            match node.open_as_file() {
+                TryOpenFileResult::Opened(opened) => {
+                    // Release `_guard` before lazily registering `FxFsVerityFile` so registration
+                    // does not hold the object lock across driver-pager IPC.
+                    drop(_guard);
+                    if let Ok(verity_file) =
+                        (*opened).clone().into_any().downcast::<FxFsVerityFile>()
+                    {
+                        verity_file.ensure_registered().await?;
+                    }
+                    return Ok(opened);
+                }
+                TryOpenFileResult::NotOpenable => bail!(FxfsError::NotFound),
+                TryOpenFileResult::VerityTransition(node) => {
+                    // Release `_guard` before waiting so `enable_verity` can commit its transaction
+                    // on `object_id` without deadlocking.
+                    drop(_guard);
+                    self.wait_for_verity_transition(node).await;
+                }
+            }
         }
-
-        // An object with no remaining links is kept alive solely by its graveyard entry, and is
-        // either awaiting purge or is an unnamed temporary file. Its object record is
-        // indistinguishable from that of a linked file, because `adjust_refs` leaves `refs` at one
-        // for objects in the graveyard, so the graveyard entry is the only way to tell them apart.
-        // TODO(https:///fxbug.dev/570648396): Consider adding a permanent in-memory copy of the
-        // graveyard to make this faster.
-        if matches!(
-            store
-                .tree()
-                .find_value(&ObjectKey::graveyard_entry(
-                    store.graveyard_directory_object_id(),
-                    object_id,
-                ))
-                .await?,
-            Some(ObjectValue::Some)
-        ) {
-            bail!(FxfsError::NotFound);
-        }
-
-        let node = self
-            .get_or_load_node(object_id, ObjectDescriptor::File, None)
-            .await
-            .map_err(|_| FxfsError::NotFound)?;
-        // The open count must be taken before `_guard` is released. Once the open count is held,
-        // any later unlink defers the tombstone until the returned node is dropped.
-        node.open_as_file().ok_or_else(|| FxfsError::NotFound.into())
     }
 
     /// If `object_id` is currently open in the node cache, marks it to be purged when its last open
@@ -774,8 +842,7 @@ impl FxVolume {
     #[must_use]
     pub(super) fn mark_to_be_purged_if_open(&self, object_id: u64) -> PurgeAction {
         if let Some(node) = self.cache.get(object_id) {
-            node.mark_to_be_purged();
-            PurgeAction::Defer
+            node.mark_to_be_purged()
         } else {
             PurgeAction::PurgeNow
         }

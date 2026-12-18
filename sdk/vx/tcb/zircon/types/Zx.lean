@@ -745,18 +745,16 @@ def abi_zx_profile_create : SyscallAbi :=
   { cName := "zx_profile_create", shortSuffix := "profile_create", upperName := "ZX_PROFILE_CREATE", slot := 44, params := [{ name := "profile_rsrc", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "profile", rustType := "*const ZxProfileInfo", width := .x64, loc := .reg 2 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 def abi_zx_object_set_profile : SyscallAbi :=
   { cName := "zx_object_set_profile", shortSuffix := "object_set_profile", upperName := "ZX_OBJECT_SET_PROFILE", slot := 45, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "profile", rustType := "ZxHandle", width := .w32, loc := .reg 1 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
-def abi_zx_port_cancel : SyscallAbi :=
-  { cName := "zx_port_cancel", shortSuffix := "port_cancel", upperName := "ZX_PORT_CANCEL", slot := 46, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "source", rustType := "ZxHandle", width := .w32, loc := .reg 1 }, { name := "key", rustType := "u64", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 def abi_zx_clock_get_boot : SyscallAbi :=
-  { cName := "zx_clock_get_boot", shortSuffix := "clock_get_boot", upperName := "ZX_CLOCK_GET_BOOT", slot := 47, params := [], rustRet := "ZxInstantBoot", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+  { cName := "zx_clock_get_boot", shortSuffix := "clock_get_boot", upperName := "ZX_CLOCK_GET_BOOT", slot := 46, params := [], rustRet := "ZxInstantBoot", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 def abi_zx_port_cancel_key : SyscallAbi :=
-  { cName := "zx_port_cancel_key", shortSuffix := "port_cancel_key", upperName := "ZX_PORT_CANCEL_KEY", slot := 48, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "key", rustType := "u64", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+  { cName := "zx_port_cancel_key", shortSuffix := "port_cancel_key", upperName := "ZX_PORT_CANCEL_KEY", slot := 47, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "key", rustType := "u64", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 def abi_zx_vmar_protect : SyscallAbi :=
-  { cName := "zx_vmar_protect", shortSuffix := "vmar_protect", upperName := "ZX_VMAR_PROTECT", slot := 49, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "ZxVmOption", width := .w32, loc := .reg 1 }, { name := "addr", rustType := "ZxVaddr", width := .x64, loc := .reg 2 }, { name := "len", rustType := "usize", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+  { cName := "zx_vmar_protect", shortSuffix := "vmar_protect", upperName := "ZX_VMAR_PROTECT", slot := 48, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "ZxVmOption", width := .w32, loc := .reg 1 }, { name := "addr", rustType := "ZxVaddr", width := .x64, loc := .reg 2 }, { name := "len", rustType := "usize", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 def abi_zx_cprng_draw : SyscallAbi :=
-  { cName := "zx_cprng_draw", shortSuffix := "cprng_draw", upperName := "ZX_CPRNG_DRAW", slot := 50, params := [{ name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 0 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 1 }], rustRet := "()", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+  { cName := "zx_cprng_draw", shortSuffix := "cprng_draw", upperName := "ZX_CPRNG_DRAW", slot := 49, params := [{ name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 0 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 1 }], rustRet := "()", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 
-def syscallCount : Nat := 51
+def syscallCount : Nat := 50
 
 def syscallAbis : List SyscallAbi := [
   abi_zx_process_exit,
@@ -805,7 +803,6 @@ def syscallAbis : List SyscallAbi := [
   abi_zx_system_get_event,
   abi_zx_profile_create,
   abi_zx_object_set_profile,
-  abi_zx_port_cancel,
   abi_zx_clock_get_boot,
   abi_zx_port_cancel_key,
   abi_zx_vmar_protect,
@@ -859,7 +856,6 @@ def syscallNames : List String := [
   "zx_system_get_event",
   "zx_profile_create",
   "zx_object_set_profile",
-  "zx_port_cancel",
   "zx_clock_get_boot",
   "zx_port_cancel_key",
   "zx_vmar_protect",

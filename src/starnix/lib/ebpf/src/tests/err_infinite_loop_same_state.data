@@ -8,4 +8,4 @@ exit
 -- mem
 01
 -- error
-bpf byte code does not terminate
+verification complexity limit exceeded

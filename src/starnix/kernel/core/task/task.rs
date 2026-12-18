@@ -138,6 +138,12 @@ pub struct TaskMutableState {
     /// This design is not about observable consequence, but about convenient implementation.
     kernel_signals: VecDeque<KernelSignal>,
 
+    /// The freeze [`Waiter`] currently being entered or waited on by `dequeue_signal`.
+    ///
+    /// Kept here across `take_kernel_signal()` through `Waiter::freeze()` so `thaw()` wakes the
+    /// waiter whether the task is entering, parked in, or retrying `RunState::Frozen`.
+    active_freeze_waiter: Option<Waiter>,
+
     /// The signal that caused this task to dump core, if any.
     ///
     /// If set when the task exits with [`ExitStatus::CoreDump`], the executor dumps the stack of
@@ -207,8 +213,10 @@ impl TaskMutableState {
         self.no_new_privs = true;
     }
 
+    /// Returns the current timer slack as a non-negative Zircon duration, saturating values above
+    /// `i64::MAX` while preserving the raw `u64` in `timerslack_ns`.
     pub fn get_timerslack<T: zx::Timeline>(&self) -> zx::Duration<T> {
-        zx::Duration::from_nanos(self.timerslack_ns as i64)
+        zx::Duration::from_nanos(i64::try_from(self.timerslack_ns).unwrap_or(i64::MAX))
     }
 
     /// Sets the current timerslack of the task to `ns`.
@@ -369,19 +377,21 @@ impl TaskMutableState {
         self.signals.signal_wait.notify_signal(signal);
     }
 
-    /// Thaw the task if has been frozen
-    pub fn thaw(&mut self) {
-        if let RunState::Frozen(waiter) = &self.run_state {
-            waiter.notify();
-        }
+    pub fn is_frozen(&self) -> bool {
+        matches!(self.run_state, RunState::Frozen) || self.active_freeze_waiter.is_some()
     }
 
-    pub fn is_frozen(&self) -> bool {
-        matches!(self.run_state, RunState::Frozen(_))
+    pub fn set_active_freeze_waiter(&mut self, waiter: Waiter) {
+        debug_assert!(self.active_freeze_waiter.is_none());
+        self.active_freeze_waiter = Some(waiter);
+    }
+
+    pub fn clear_active_freeze_waiter(&mut self) {
+        self.active_freeze_waiter = None;
     }
 
     pub fn has_pending_freeze(&self) -> bool {
-        self.kernel_signals.iter().any(|sig| matches!(sig, KernelSignal::Freeze(_)))
+        self.kernel_signals.iter().any(|sig| matches!(sig, KernelSignal::Freeze))
     }
 
     #[cfg(test)]
@@ -837,6 +847,18 @@ impl TaskMutableState<Base = Task> {
         signal
     }
 
+    /// Thaws the task if it is frozen (or about to enter a freeze wait) and drops any pending
+    /// freeze signals from `kernel_signals`.
+    pub fn thaw(&mut self) {
+        if let Some(waiter) = self.active_freeze_waiter.take() {
+            waiter.notify();
+        }
+        self.kernel_signals.retain(|sig| !matches!(sig, KernelSignal::Freeze));
+        if self.kernel_signals.is_empty() {
+            self.set_flags(TaskFlags::KERNEL_SIGNALS_AVAILABLE, false);
+        }
+    }
+
     pub fn queued_signal_count_for_test(&self, signal: Signal) -> usize {
         self.signals.queued_count(signal)
             + self.base.thread_group().pending_signals.lock().queued_count(signal)
@@ -1271,6 +1293,7 @@ impl Task {
                     signals: SignalState::with_mask(signal_mask),
                     run_state: RunState::default(),
                     kernel_signals: VecDeque::new(),
+                    active_freeze_waiter: None,
                     core_dump_signal: None,
                     uts_ns,
                     no_new_privs: false,
@@ -2619,8 +2642,7 @@ mod test {
             // Kernel signals are reported by `has_pending_kernel_signal`, not
             // `is_interrupt_pending`, so callers mapping `is_interrupt_pending` to raw `EINTR`
             // do not surface spurious errors during cgroup freeze.
-            send_freeze_signal(&current_task.task, Waiter::new())
-                .expect("send_freeze_signal should succeed");
+            send_freeze_signal(&current_task.task).expect("send_freeze_signal should succeed");
             run_while_task_write_locked(&current_task.task, || {
                 assert!(current_task.has_pending_kernel_signal());
                 assert!(!current_task.is_interrupt_pending());
@@ -2682,5 +2704,64 @@ mod test {
         let later_lock = LockDepMutex::<(), starnix_sync::IntervalTimerState>::new(());
         let _guard = later_lock.lock();
         let _ = system_task.thread_group().is_any_signal_allowed_by_mask(SigSet::default());
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_timerslack_saturates_to_i64_max() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mut state = current_task.write();
+            let default_slack = state.default_timerslack_ns;
+
+            state.timerslack_ns = 0;
+            assert_eq!(
+                state.get_timerslack::<zx::MonotonicTimeline>(),
+                zx::MonotonicDuration::ZERO
+            );
+            assert_eq!(state.get_timerslack::<zx::BootTimeline>(), zx::BootDuration::ZERO);
+
+            for (raw_ns, expected_ns) in [
+                (123_456u64, 123_456i64),
+                (i64::MAX as u64, i64::MAX),
+                (1u64 << 63, i64::MAX),
+                (u64::MAX, i64::MAX),
+            ] {
+                state.set_timerslack_ns(raw_ns);
+                assert_eq!(state.timerslack_ns, raw_ns);
+                assert_eq!(
+                    state.get_timerslack::<zx::MonotonicTimeline>(),
+                    zx::MonotonicDuration::from_nanos(expected_ns),
+                );
+                assert_eq!(
+                    state.get_timerslack::<zx::BootTimeline>(),
+                    zx::BootDuration::from_nanos(expected_ns),
+                );
+            }
+
+            state.set_timerslack_ns(0);
+            assert_eq!(state.timerslack_ns, default_slack);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_thaw_notifies_active_freeze_waiter() {
+        spawn_kernel_and_run(async |current_task| {
+            let waiter = Waiter::new();
+            current_task.write().set_active_freeze_waiter(waiter.clone());
+            assert!(current_task.read().is_frozen());
+            current_task.write().clear_active_freeze_waiter();
+            assert!(!current_task.read().is_frozen());
+
+            // Thawing while the waiter is active before entering `waiter.freeze()` latches the
+            // wake so `waiter.freeze()` returns immediately.
+            current_task.write().set_active_freeze_waiter(waiter.clone());
+            assert!(current_task.read().is_frozen());
+            current_task.write().thaw();
+            assert!(!current_task.read().is_frozen());
+
+            waiter.freeze(current_task);
+            assert!(!current_task.read().is_frozen());
+        })
+        .await;
     }
 }

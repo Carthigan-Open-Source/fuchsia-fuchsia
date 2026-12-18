@@ -101,7 +101,8 @@ impl FscryptFileKey {
             EncryptionKey::FscryptInoLblk32File { key_identifier } => {
                 Some(Self::InoLblk32(*key_identifier))
             }
-            EncryptionKey::FscryptInoLblk64File { key_identifier } => {
+            EncryptionKey::FscryptInoLblk64File { key_identifier }
+            | EncryptionKey::FscryptInoLblk64Hctr2File { key_identifier } => {
                 Some(Self::InoLblk64(*key_identifier))
             }
             _ => None,
@@ -654,6 +655,7 @@ mod tests {
             _wrapping_key_id: WrappingKeyId,
             _object_type: ObjectType,
             _flags: fidl_fuchsia_io::FscryptPolicyFlags,
+            _filenames_mode: fidl_fuchsia_io::FscryptFilenamesMode,
         ) -> Result<(fxfs_crypto::EncryptionKey, UnwrappedKey), zx::Status> {
             unimplemented!("Not used in tests");
         }

@@ -22,6 +22,8 @@
 #include <vector>
 
 #include <fake-dma-buffer/fake-dma-buffer.h>
+#include <fbl/auto_lock.h>
+#include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
 #include <usb/usb.h>
 
@@ -55,6 +57,7 @@ struct Command : public fbl::DoublyLinkedListable<std::unique_ptr<Command>> {
   CommandType type;
   uint8_t endpoint;
   uint32_t device_id;
+  fbl::RefPtr<DeviceState> expected_state;
 };
 
 class InterrupterTestPeer {
@@ -530,14 +533,15 @@ class EventRingHarness : public ::testing::Test {
     }
     fdf::MmioBuffer& buffer = buffer_.value();
     ring_ = ring;
-    zx_status_t status = command_ring_.TransferRing::Init(zx_system_get_page_size(), kFakeBti, ring,
-                                                          false, &buffer, driver_test().driver());
+    zx_status_t status =
+        command_ring_.TransferRing::Init(zx_system_get_page_size(), driver_test().driver()->bti(),
+                                         ring, false, &buffer, driver_test().driver());
     if (status != ZX_OK) {
       return status;
     }
     auto regoffset = RuntimeRegisterOffset::Get().ReadFrom(&buffer);
     status = ring->Init(
-        zx_system_get_page_size(), kFakeBti, &buffer, false, kErstMax,
+        zx_system_get_page_size(), driver_test().driver()->bti(), &buffer, false, kErstMax,
         ERSTSZ::Get(regoffset, 0).ReadFrom(&buffer), ERDP::Get(regoffset, 0).ReadFrom(&buffer),
         IMAN::Get(regoffset, 0).ReadFrom(&buffer), CapLength::Get().ReadFrom(&buffer).Length(),
         HCSPARAMS1::Get().ReadFrom(&buffer), &command_ring_,
@@ -913,6 +917,7 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
   for (size_t i = 0; i < max_slots_; i++) {
     device_states[i] = fbl::MakeRefCounted<DeviceState>(static_cast<uint32_t>(i), this);
     fbl::AutoLock l(&device_states[i]->transaction_lock());
+    device_states[i]->GetEndpoint().Init(nullptr, nullptr);
     for (size_t c = 0; c < max_slots_; c++) {
       device_states[i]->InitEndpoint(static_cast<uint8_t>(c), nullptr, nullptr);
     }
@@ -936,14 +941,16 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
   return zx::ok();
 }
 
-fpromise::promise<void, zx_status_t> UsbXhci::UsbHciResetEndpointAsync(uint32_t device_id,
-                                                                       uint8_t ep_address) {
+// NOLINTNEXTLINE(readability-make-member-function-const)
+fpromise::promise<void, zx_status_t> UsbXhci::UsbHciResetEndpointAsync(
+    uint32_t device_id, uint8_t ep_address, const fbl::RefPtr<DeviceState>& expected_state) {
   auto harness = GetTestHarness<EventRingHarness>();
   std::unique_ptr<Command> command = std::make_unique<Command>();
   fpromise::bridge<TRB*, zx_status_t> bridge;
   command->type = CommandType::ResetEndpoint;
   command->device_id = device_id;
   command->endpoint = ep_address;
+  command->expected_state = expected_state;
   command->completer = std::move(bridge.completer);
   harness->AddCommand(std::move(command));
   return bridge.consumer.promise().discard_value();
@@ -986,6 +993,8 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
                                fdf::MmioBuffer* mmio, UsbXhci* hci) {
   fbl::AutoLock _(&mutex_);
   hci_ = hci;
+  trbs_ = reinterpret_cast<TRB*>(kFakeTrbVirt);
+  stalled_ = false;
   return ZX_OK;
 }
 
@@ -1023,7 +1032,11 @@ zx_status_t TransferRing::CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContex
   return hci_->GetTestHarness<EventRingHarness>()->CompleteCommandTRB(trb, context);
 }
 
-zx_status_t TransferRing::DeinitIfActive() { return ZX_OK; }
+zx_status_t TransferRing::DeinitIfActive() {
+  fbl::AutoLock _(&mutex_);
+  trbs_ = nullptr;
+  return ZX_OK;
+}
 
 fpromise::promise<void, zx_status_t> EnumerateDevice(UsbXhci* hci, uint8_t port,
                                                      std::optional<HubInfo> hub_info) {
@@ -1232,6 +1245,7 @@ TEST_F(EventRingHarness, BadHubStallOnDtDeviceQualifier) {
   ASSERT_EQ(cmd->type, CommandType::ResetEndpoint);
   ASSERT_EQ(cmd->endpoint, 0UL);
   ASSERT_EQ(cmd->device_id, 1UL);
+  EXPECT_EQ(cmd->expected_state.get(), driver_test().driver()->GetDeviceState(0).get());
   cmd->completer.complete_ok(nullptr);
   Interrupt();
 
@@ -1413,6 +1427,75 @@ TEST_F(EventRingHarness, TransferEventInvalidSlotIdIgnored) {
   }
   Interrupt();
   EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(EventRingHarness, TransferEventUninitializedEndpointIgnored) {
+  auto state = fbl::MakeRefCounted<DeviceState>(0, driver_test().driver());
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    state->SetDeviceInformation(1, 1, std::nullopt);
+    ASSERT_EQ(state->TryGetEndpoint(2), nullptr);
+  }
+  driver_test().driver()->SetDeviceState(0, state);
+
+  TRB trb;
+  trb.ptr = kFakeTrb;
+  Control::FromTRB(&trb).set_Type(Control::TransferEvent).ToTrb(&trb);
+  auto* evt = static_cast<TransferEvent*>(&trb);
+  evt->set_SlotID(1);
+  evt->set_EndpointID(4);  // Maps to non-EP0 index 2 (DCI 4).
+  evt->set_CompletionCode(CommandCompletionEvent::Success);
+  evt->set_TransferLength(kFinalTransferLength);
+  AddTRB(trb);
+  Interrupt();
+
+  EXPECT_FALSE(HasCommand());
+  fbl::AutoLock _(&state->transaction_lock());
+  EXPECT_EQ(state->TryGetEndpoint(2), nullptr);
+}
+
+TEST_F(EventRingHarness, TransferEventInactiveEndpointIgnored) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_TRUE(state->GetEndpoint().transfer_ring().active());
+    ASSERT_TRUE(state->GetEndpoint(0).transfer_ring().active());
+    ASSERT_OK(state->GetEndpoint().transfer_ring().DeinitIfActive());
+    ASSERT_OK(state->GetEndpoint(0).transfer_ring().DeinitIfActive());
+    ASSERT_FALSE(state->GetEndpoint().transfer_ring().active());
+    ASSERT_FALSE(state->GetEndpoint(0).transfer_ring().active());
+  }
+
+  bool short_packet_called = false;
+  SetShortPacketHandler([&](TRB*, size_t, usb_xhci::TRB**) {
+    short_packet_called = true;
+    return ZX_ERR_BAD_STATE;
+  });
+
+  // Deliver ShortPacket and StallError to both inactive EP0 (DCI 1) and an
+  // already-constructed but deactivated non-EP0 endpoint (DCI 2).
+  for (uint8_t dci : {uint8_t{1}, uint8_t{2}}) {
+    for (uint8_t code : {CommandCompletionEvent::ShortPacket, CommandCompletionEvent::StallError}) {
+      TRB trb;
+      trb.ptr = kFakeTrb;
+      Control::FromTRB(&trb).set_Type(Control::TransferEvent).ToTrb(&trb);
+      auto* evt = static_cast<TransferEvent*>(&trb);
+      evt->set_SlotID(1);
+      evt->set_EndpointID(dci);
+      evt->set_CompletionCode(code);
+      evt->set_TransferLength(kFinalTransferLength);
+      AddTRB(trb);
+    }
+  }
+  Interrupt();
+
+  EXPECT_FALSE(short_packet_called);
+  EXPECT_FALSE(HasCommand());
+  fbl::AutoLock _(&state->transaction_lock());
+  EXPECT_FALSE(state->GetEndpoint().transfer_ring().stalled());
+  EXPECT_FALSE(state->GetEndpoint(0).transfer_ring().stalled());
 }
 
 TEST_F(EventRingHarness, Ring0BringupUsb2PortResetWithEarlyCscEvent) {
@@ -3056,7 +3139,7 @@ TEST_F(EventRingHarness, HandleIrqUpdatesAvoidYieldLoopsInspectProperty) {
   fdf::MmioBuffer* buffer = mmio_buffer();
   const auto regoffset = RuntimeRegisterOffset::Get().ReadFrom(buffer);
   ASSERT_OK(ring.Init(
-      zx_system_get_page_size(), kFakeBti, buffer, false, kErstMax,
+      zx_system_get_page_size(), driver_test().driver()->bti(), buffer, false, kErstMax,
       ERSTSZ::Get(regoffset, 1).ReadFrom(buffer), ERDP::Get(regoffset, 1).ReadFrom(buffer),
       IMAN::Get(regoffset, 1).ReadFrom(buffer), CapLength::Get().ReadFrom(buffer).Length(),
       HCSPARAMS1::Get().ReadFrom(buffer), nullptr, DoorbellOffset::Get().ReadFrom(buffer),

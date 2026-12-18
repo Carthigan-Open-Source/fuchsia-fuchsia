@@ -68,9 +68,9 @@ impl Number {
     }
 
     /// Converts a String to a Number, from an AT command, leaving the delimiting quotes in place.
-    /// Returns an error if the string contains ASCII control characters or internal quotes.
+    /// Returns an error if the string contains control characters or internal quotes.
     pub fn from_at_string(s: &str) -> Result<Self, NumberError> {
-        if s.chars().any(|c| c.is_ascii_control()) {
+        if s.chars().any(char::is_control) {
             return Err(NumberError::ControlCharacters);
         }
 
@@ -147,8 +147,45 @@ mod tests {
         assert!(Number::from_non_at_string("").is_ok());
         assert!(Number::from_non_at_string("123456").is_ok());
         assert!(Number::from_non_at_string("\"123456\"").is_ok());
+        assert!(Number::from_non_at_string("+1 (555) 123-4567").is_ok());
+        assert!(Number::from_non_at_string("*67#1234").is_ok());
+        assert!(Number::from_non_at_string("sip:alice@example.com").is_ok());
+        assert!(Number::from_non_at_string("~+1\u{00a0}café").is_ok());
         assert!(Number::from_at_string("").is_ok());
         assert!(Number::from_at_string("\"123456\"").is_ok());
+        assert!(Number::from_at_string("\"+1 (555) 123-4567\"").is_ok());
+        assert!(Number::from_at_string("\"*67#1234\"").is_ok());
+        assert!(Number::from_at_string("\"sip:alice@example.com\"").is_ok());
+        assert!(Number::from_at_string("\"~+1\u{00a0}café\"").is_ok());
+    }
+
+    #[fuchsia::test]
+    fn number_rejects_c0_del_and_c1_control_characters() {
+        for control in ('\0'..='\x1f').chain(std::iter::once('\x7f')).chain('\u{0080}'..='\u{009f}')
+        {
+            let raw = format!("+1{control}555");
+            assert_eq!(
+                Number::from_non_at_string(&raw),
+                Err(NumberError::ControlCharacters),
+                "expected from_non_at_string to reject U+{:04X}",
+                control as u32,
+            );
+
+            let quoted = format!("\"+1{control}555\"");
+            assert_eq!(
+                Number::from_non_at_string(&quoted),
+                Err(NumberError::ControlCharacters),
+                "expected quoted from_non_at_string to reject U+{:04X}",
+                control as u32,
+            );
+
+            assert_eq!(
+                Number::from_at_string(&quoted),
+                Err(NumberError::ControlCharacters),
+                "expected from_at_string to reject U+{:04X}",
+                control as u32,
+            );
+        }
     }
 
     #[fuchsia::test]

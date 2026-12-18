@@ -2,26 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:host-test-images, //src/storage/volume_image/fvm:fvm-sparse-image migrate
-source_set("lz4-decompress-reader-test") {
-  testonly = true
-  sources = [ "lz4_decompress_reader_test.cc" ]
-  deps = [
-    ":fd-io",
-    ":fd-test-helper",
-    ":lz4-decompress-reader",
-    "//src/storage/volume_image/fvm:fvm-sparse-image",
-    "//third_party/googletest:gmock",
-    "//third_party/googletest:gtest",
-  ]
-
-  configs += [ "//src/storage/volume_image/adapter:test-image-path" ]
-
-  if (is_host) {
-    deps += [ "//src/storage/volume_image/adapter:host-test-images" ]
-  }
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -288,5 +268,23 @@ source_set("lz4-decompress-reader") {
     ":lz4-compression",
     "//sdk/lib/fit",
     "//zircon/system/ulib/fbl",
+  ]
+}
+
+source_set("lz4-decompress-reader-test") {
+  testonly = true
+  sources = [ "lz4_decompress_reader_test.cc" ]
+  configs += [ "//src/storage/volume_image/adapter:test-image-path" ]
+  if (is_host) {
+    data_deps = [ "//src/storage/volume_image/adapter:host-test-images" ]
+  } else {
+    data_deps = []
+  }
+  deps = [
+    ":fd-io",
+    ":fd-test-helper",
+    ":lz4-decompress-reader",
+    "//src/storage/volume_image/fvm:fvm-sparse-image",
+    "//third_party/googletest:gtest",
   ]
 }

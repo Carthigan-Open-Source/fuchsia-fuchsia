@@ -176,9 +176,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	internalFxTestComponentWithExpectationsRule: "fuchsia_test_component_with_expectations",
 
 	// Host tools
-	"cc_binary_host_tool": "executable",
-	"ffx_plugin":          "ffx_plugin",
-	"go_binary_host_tool": "go_binary",
+	"cc_binary_host_tool":    "executable",
+	"ffx_plugin":             "ffx_plugin",
+	"go_binary_host_tool":    "go_binary",
+	"rustc_binary_host_tool": "rustc_binary",
 
 	// ICU and internationalization
 	"icu_executable":          "icu_executable",
@@ -263,6 +264,8 @@ var bazelRuleToGNTemplate = map[string]string{
 	"fx_unittest_package": "fuchsia_unittest_package",
 	"host_go_test":        "go_test",
 	"host_rustc_test":     "rustc_test",
+	hostTestDataFilesRule: "host_test_data",
+	hostTestDataMapRule:   "host_test_data",
 
 	// `wrap_host_rust_test()` wraps an existing `rustc_test()`, which bazel2gn
 	// translates to a GN `rustc_test()` that already runs as a host test.
@@ -284,7 +287,6 @@ var bazelRuleToGNTemplate = map[string]string{
 
 	// Runtime data and wrappers for Bazel host tests, so they are only consumed
 	// by host test rules.
-	"host_test_data_files":          noGNEquivalent,
 	"host_test_data_product_bundle": noGNEquivalent,
 	"emulator_go_test":              noGNEquivalent,
 
@@ -355,9 +357,10 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// depfile instead.
 	"rust_proto_library": {"proto_deps": true},
 	// `binary_name` names the inner Bazel test binary that the host test
-	// wraps. GN has no such wrapper.
+	// wraps, and `test_label` overrides the label reported in Bazel's
+	// tests.json. GN has no such wrapper or label override.
 	"host_go_test":    {"size": true, "binary_name": true},
-	"host_rustc_test": {"size": true, "binary_name": true},
+	"host_rustc_test": {"size": true, "binary_name": true, "test_label": true},
 	// `required_package_components` is checked by Bazel `fx_package()` only. In
 	// GN, packages get these components through regular dependencies instead.
 	"expect_includes": {"required_package_components": true},
@@ -430,9 +433,8 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 	"fx_cc_shared_library_zx": fxCcSharedLibUnsupportedAttrs,
 	// GN `python_binary()` stages its own sources at the top level of the
 	// archive and doesn't support `imports` (unlike `python_library()`).
-	"py_binary":       {"imports": true},
-	"host_go_test":    {"data": true, "test_data": true},
-	"host_rustc_test": {"test_data": true, "test_label": true},
+	"py_binary":    {"imports": true},
+	"host_go_test": {"data": true},
 	// `additional_linker_inputs` has no GN `devicetree_visitor()` equivalent,
 	// and GN `devicetree_visitor()` only accepts `defines` (not `local_defines`).
 	"devicetree_visitor": {"additional_linker_inputs": true, "local_defines": true},
@@ -495,6 +497,9 @@ var implicitConditionsByRules = map[string]string{
 	// GN's `go_test()` asserts that `args` and `timeout` are only set on host.
 	"host_go_test":    "is_host",
 	"host_rustc_test": "is_host",
+	// `rustc_binary_host_tool()` defaults `target_compatible_with` to
+	// `HOST_OS_CONSTRAINTS` and is host-only.
+	"rustc_binary_host_tool": "is_host",
 	// GN's `python_c_extension()` uses `//build/config/python`, which asserts
 	// `is_host && is_linux`.
 	"python_c_extension": "is_host && is_linux",
@@ -668,6 +673,7 @@ var ffxPluginAttrMap = mustMergeMaps(rustCommonAttrMap, map[string]string{
 // parameter names.
 var hostTestAttrMap = map[string]string{
 	"test_args": "args",
+	"test_data": "data_deps",
 }
 
 // hostRustTestAttrMap maps from attribute names in `host_rustc_test()` to GN
@@ -878,24 +884,25 @@ var attrMapsByRules = map[string]map[string]string{
 	"hwreg_asm_header":        hwregAsmHeaderAttrMap,
 
 	// Rust
-	"fuchsia_rust_dso":    rustCommonAttrMap,
-	"icu_rustc_binary":    icuRustBinAttrMap,
-	"icu_rustc_library":   icuRustLibAttrMap,
-	"icu_rustc_staticlib": icuRustStaticlibAttrMap,
-	"rust_binary":         rustBinAttrMap,
-	"rust_driver":         rustCommonAttrMap,
-	"rust_library":        rustCommonAttrMap,
-	"rust_proc_macro":     rustCommonAttrMap,
-	"rust_static_library": rustCommonAttrMap,
-	"rustc_binary":        rustBinAttrMap,
-	"rustc_cdylib":        rustCommonAttrMap,
-	"rustc_dylib":         rustCommonAttrMap,
-	"rustc_fuzzer":        rustCommonAttrMap,
-	"rustc_library":       rustCommonAttrMap,
-	"rustc_proc_macro":    rustCommonAttrMap,
-	"rustc_staticlib":     rustCommonAttrMap,
-	"rustc_test":          rustBinAttrMap,
-	"host_rustc_test":     hostRustTestAttrMap,
+	"fuchsia_rust_dso":       rustCommonAttrMap,
+	"icu_rustc_binary":       icuRustBinAttrMap,
+	"icu_rustc_library":      icuRustLibAttrMap,
+	"icu_rustc_staticlib":    icuRustStaticlibAttrMap,
+	"rust_binary":            rustBinAttrMap,
+	"rust_driver":            rustCommonAttrMap,
+	"rust_library":           rustCommonAttrMap,
+	"rust_proc_macro":        rustCommonAttrMap,
+	"rust_static_library":    rustCommonAttrMap,
+	"rustc_binary":           rustBinAttrMap,
+	"rustc_binary_host_tool": rustBinAttrMap,
+	"rustc_cdylib":           rustCommonAttrMap,
+	"rustc_dylib":            rustCommonAttrMap,
+	"rustc_fuzzer":           rustCommonAttrMap,
+	"rustc_library":          rustCommonAttrMap,
+	"rustc_proc_macro":       rustCommonAttrMap,
+	"rustc_staticlib":        rustCommonAttrMap,
+	"rustc_test":             rustBinAttrMap,
+	"host_rustc_test":        hostRustTestAttrMap,
 
 	// Go
 	"host_go_test": hostTestAttrMap,
@@ -1025,6 +1032,28 @@ var bazelConstraintListVarsToGNConditions = map[string]string{
 	"HOST_OS_CONSTRAINTS": "is_host",
 }
 
+// bazelPackageListVarsToGNDeps maps Bazel list constants used in the
+// `components` and `resources` of `fx_package()` to the GN dependencies that
+// bring in the same targets.
+//
+// Bazel packages list every component and resource they contain, so these
+// constants spell out the targets one by one. GN packages collect them
+// through the metadata of their dependencies, so a group that depends on them
+// is enough.
+var bazelPackageListVarsToGNDeps = map[string][]string{
+	// From //sdk/lib/driver_test_realm:driver_test_realm_deps.bzl. The GN
+	// groups bundle the same components plus `driver_shared_libraries`, and
+	// GN gets the Realm Builder server through the DriverTestRealm component.
+	"DRIVER_TEST_REALM_COMPONENTS":                   {"//sdk/lib/driver_test_realm"},
+	"DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER": {"//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager"},
+	// Elided by expandPackageListVars when either DriverTestRealm component
+	// constant above is also present (those GN groups already include it).
+	"DRIVER_TEST_REALM_RESOURCES": {"//src/devices/bin/driver_manager:driver_shared_libraries"},
+	// From //src/storage/fshost/testing:defs.bzl. GN `test-fshost` depends on
+	// the filesystem components that its configuration launches.
+	"TEST_FSHOST_COMPONENTS": {"//src/storage/fshost/testing:test-fshost"},
+}
+
 // thirdPartyRustCrateVendoredRE matches Bazel third-party Rust crate dependency prefixes for purely
 // vendored crates. It is used to extract the crate name from the dependency path.
 var thirdPartyRustCrateVendoredRE = regexp.MustCompile(`^"\/\/third_party\/rust_crates\/vendor:`)
@@ -1109,21 +1138,22 @@ var excludeToolchainTagsAttrGNTemplates = map[string]bool{
 // excludeToolchainTagsSupportedBazelRules are the Bazel rules that support
 // `exclude_toolchain_tags` and `disable_instrumentation`.
 var excludeToolchainTagsSupportedBazelRules = map[string]bool{
-	"cc_binary_host_tool":  true,
-	"fx_cc_binary":         true,
-	"fx_cc_shared_library": true,
-	"fx_cc_test_binary":    true,
-	"fuchsia_cc_dso":       true,
-	"fuchsia_rust_dso":     true,
-	"icu_executable":       true,
-	"icu_rustc_binary":     true,
-	"rust_driver":          true,
-	"rustc_binary":         true,
-	"rustc_cdylib":         true,
-	"rustc_dylib":          true,
-	"rustc_library":        true,
-	"rustc_test":           true,
-	"host_rustc_test":      true,
+	"cc_binary_host_tool":    true,
+	"fx_cc_binary":           true,
+	"fx_cc_shared_library":   true,
+	"fx_cc_test_binary":      true,
+	"fuchsia_cc_dso":         true,
+	"fuchsia_rust_dso":       true,
+	"icu_executable":         true,
+	"icu_rustc_binary":       true,
+	"rust_driver":            true,
+	"rustc_binary":           true,
+	"rustc_binary_host_tool": true,
+	"rustc_cdylib":           true,
+	"rustc_dylib":            true,
+	"rustc_library":          true,
+	"rustc_test":             true,
+	"host_rustc_test":        true,
 }
 
 // disableInstrumentationAttr is the name of the attribute on rules in

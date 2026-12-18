@@ -63,7 +63,8 @@ void DefaultFrameScheduler::Initialize(std::shared_ptr<const VsyncTiming> vsync_
   FX_CHECK(vsync_timing_ == nullptr) << "Tried to initialize twice";
   FX_CHECK(vsync_timing != nullptr);
   vsync_timing_ = std::move(vsync_timing);
-  switch (scheduling_mode) {
+  scheduling_mode_ = scheduling_mode;
+  switch (scheduling_mode_) {
     case SchedulingMode::kVrr:
       scheduling_policy_ =
           std::make_unique<VrrSchedulingPolicy>(vsync_timing_, std::move(frame_predictor_));
@@ -114,6 +115,41 @@ void DefaultFrameScheduler::OnHardwareVsyncEdge(zx::time edge_time) {
 
   frame_render_task_.Cancel();
   frame_render_task_.PostForTime(dispatcher_, wakeup_time_);
+}
+
+void DefaultFrameScheduler::SetVsyncTiming(std::shared_ptr<const VsyncTiming> vsync_timing,
+                                           std::optional<SchedulingMode> scheduling_mode) {
+  FX_CHECK(vsync_timing_ != nullptr) << "SetVsyncTiming() called before Initialize()";
+  FX_CHECK(vsync_timing != nullptr);
+  const SchedulingMode target_mode = scheduling_mode.value_or(scheduling_mode_);
+  if (vsync_timing_ == vsync_timing && scheduling_mode_ == target_mode) {
+    return;
+  }
+  vsync_timing_ = std::move(vsync_timing);
+  if (scheduling_mode_ != target_mode) {
+    scheduling_mode_ = target_mode;
+    auto predictor = scheduling_policy_->TakeFramePredictor();
+    switch (scheduling_mode_) {
+      case SchedulingMode::kVrr:
+        scheduling_policy_ =
+            std::make_unique<VrrSchedulingPolicy>(vsync_timing_, std::move(predictor));
+        break;
+      case SchedulingMode::kFixedRate:
+        scheduling_policy_ =
+            std::make_unique<FixedRateSchedulingPolicy>(vsync_timing_, std::move(predictor));
+        break;
+    }
+    if (in_flight_target_presentation_time_.has_value()) {
+      scheduling_policy_->OnFrameRenderStarted(*in_flight_target_presentation_time_);
+    }
+  } else {
+    scheduling_policy_->SetVsyncTiming(vsync_timing_);
+  }
+  if (frame_render_task_.is_pending()) {
+    frame_render_task_.Cancel();
+    pending_vsync_edge_barrier_.reset();
+    ReschedulePendingWakeup();
+  }
 }
 
 void DefaultFrameScheduler::NotifyExpectedPresent(SessionId session_id,
@@ -230,6 +266,33 @@ WakeupCandidates DefaultFrameScheduler::CollectPendingWakeupCandidates() const {
 
 void DefaultFrameScheduler::HandleNextFrameRequest() {
   const WakeupCandidates candidates = CollectPendingWakeupCandidates();
+  if (!candidates.empty()) {
+    RequestFrame(candidates);
+  }
+}
+
+void DefaultFrameScheduler::ReschedulePendingWakeup() {
+  WakeupCandidates candidates = CollectPendingWakeupCandidates();
+  if (force_render_next_frame_) {
+    // Re-arm a pending `ForceRenderFrame()` immediately because `OnFramePresented()` or
+    // `SetVsyncTiming()` may have cancelled its wakeup with no pending session request.
+    candidates.AddAsap(zx::time(0));
+  } else if (deferred_render_.has_value()) {
+    // Deferred renders (including empty ones under `render_continuously_` or
+    // `force_render_next_frame_`) were already erased from `pending_present_requests_`, so
+    // `CollectPendingWakeupCandidates()` cannot recover their scheduling mode or requested
+    // presentation time. Preserve the minimum deferred ASAP timestamp so immediate ASAP requests
+    // wake at `now` while future ASAP requests pace post-VSync instead of presenting early; keep
+    // non-ASAP deferred frames paced via `FramePredictor` to avoid waking immediately after
+    // presentation and contending with sysmem buffer teardown.
+    if (deferred_render_->min_asap_requested_time.has_value()) {
+      candidates.AddAsap(*deferred_render_->min_asap_requested_time);
+    } else {
+      candidates.AddPredicted(zx::time(0));
+    }
+  } else if (render_continuously_) {
+    candidates.AddPredicted(zx::time(0));
+  }
   if (!candidates.empty()) {
     RequestFrame(candidates);
   }
@@ -355,6 +418,7 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
   inspect_frame_number_.Set(frame_number);
 
   force_render_next_frame_ = false;
+  in_flight_target_presentation_time_ = target_presentation_time;
   scheduling_policy_->OnFrameRenderStarted(target_presentation_time);
 
   // Render the frame.
@@ -465,6 +529,7 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
   }
 
   const bool frame_dropped = timestamps.actual_presentation_time == kTimeDropped;
+  in_flight_target_presentation_time_.reset();
   const std::optional<ScheduledFrameTimes> pending_wakeup =
       frame_render_task_.is_pending()
           ? std::optional<ScheduledFrameTimes>({
@@ -512,30 +577,7 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
 
   sessions_with_unsquashable_updates_pending_presentation_.clear();
 
-  WakeupCandidates candidates = CollectPendingWakeupCandidates();
-  if (force_render_next_frame_) {
-    // Re-arm a pending `ForceRenderFrame()` immediately because `OnFramePresented()` may have
-    // cancelled its wakeup with no pending session request.
-    candidates.AddAsap(zx::time(0));
-  } else if (deferred_render_.has_value()) {
-    // Deferred renders (including empty ones under `render_continuously_` or
-    // `force_render_next_frame_`) were already erased from `pending_present_requests_`, so
-    // `CollectPendingWakeupCandidates()` cannot recover their scheduling mode or requested
-    // presentation time. Preserve the minimum deferred ASAP timestamp so immediate ASAP requests
-    // wake at `now` while future ASAP requests pace post-VSync instead of presenting early; keep
-    // non-ASAP deferred frames paced via `FramePredictor` to avoid waking immediately after
-    // presentation and contending with sysmem buffer teardown.
-    if (deferred_render_->min_asap_requested_time.has_value()) {
-      candidates.AddAsap(*deferred_render_->min_asap_requested_time);
-    } else {
-      candidates.AddPredicted(zx::time(0));
-    }
-  } else if (render_continuously_) {
-    candidates.AddPredicted(zx::time(0));
-  }
-  if (!candidates.empty()) {
-    RequestFrame(candidates);
-  }
+  ReschedulePendingWakeup();
 }
 
 void DefaultFrameScheduler::RemoveSession(SessionId session_id) {

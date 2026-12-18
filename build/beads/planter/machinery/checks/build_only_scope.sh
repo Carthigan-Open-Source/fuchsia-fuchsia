@@ -1037,11 +1037,17 @@ def check_stale_package_readme_test_names() -> list[dict]:
     return out_findings
 
 
-# Check whether a modified C/C++ file only removes unused
+# Check whether a modified C/C++ file only normalizes checkout-root-relative
+# `#include "zircon/system/public/zircon/..."` or `<zircon/system/public/zircon/...>`
+# directives to `<zircon/...>` (exposed via Fuchsia sysroot or `//zircon/system/public`
+# / `//sdk/lib/zircon-assert` `includes = ["."]`), or removes unused
 # `#include <fidl/.../cpp/*test_base.h>` directives (isolated in `testonly = True`
 # `<fidl>_cpp_testing` targets in Bazel), optionally adding a standard header for
 # the same FIDL library plus clang-format include sorting.
 INCLUDE_LINE_RE = re.compile(r'^#\s*include\s+[<"][^>"]+[>"]\s*(?://.*|/\*.*\*/)?$')
+ZIRCON_PUBLIC_INCLUDE_RE = re.compile(
+    r'^(\s*#\s*include\s+)[<"]zircon/system/public/(zircon/[^>"]+)[>"](.*)$'
+)
 FIDL_TEST_BASE_INCLUDE_RE = re.compile(
     r"^#\s*include\s+<fidl/([^/>]+)/cpp/(?:driver/)?(?:wire_)?test_base\.h>"
     r"\s*(?://.*|/\*.*\*/)?$"
@@ -1110,7 +1116,18 @@ def is_fidl_test_base_include_fix(path: str) -> bool:
             )
             if kept_removed == kept_added:
                 return True
-    return False
+    has_include_rewrite = any(
+        ZIRCON_PUBLIC_INCLUDE_RE.match(l.strip()) for l in removed
+    )
+    if not has_include_rewrite:
+        return False
+
+    def _norm_include_line(raw_line: str) -> str:
+        return ZIRCON_PUBLIC_INCLUDE_RE.sub(r"\1<\2>\3", raw_line.strip())
+
+    norm_removed = sorted(_norm_include_line(l) for l in removed if l.strip())
+    norm_added = sorted(_norm_include_line(l) for l in added_lines if l.strip())
+    return norm_removed == norm_added
 
 
 # Verify that any modified C/C++ file with normalized `#include` directives is
@@ -1151,7 +1168,7 @@ def check_cpp_include_formatting(path: str):
             break
     msg = (
         f"File '{path}' is not formatted properly (Format/ClangFormat) after "
-        "updating FIDL '#include' directives."
+        "normalizing its '#include' directives for Bazel."
     )
     remediation = (
         f"Run 'fx format-code --changed-lines --files={path}' "
@@ -1636,8 +1653,9 @@ for path in sorted(changed):
             "(lint_config, rustc_flags, configs, features, deps) instead of editing sources "
             "(for an unused C/C++ '#include <fidl/.../cpp/*test_base.h>' on a "
             "non-testonly target, remove only that include, optionally adding a "
-            "standard header for the same FIDL library, and run "
-            "'fx format-code --changed-lines --files=<file>'; for a host test using "
+            "standard header for the same FIDL library, or for "
+            "'#include \"zircon/system/public/zircon/...\"', rewrite only that include "
+            "to '<zircon/...>', and run 'fx format-code --changed-lines --files=<file>'; for a host test using "
             "host_test_data_files/host_test_data_map whose #[cfg(test)]/test code hardcodes "
             "'../../<pkg>/...' or current_exe(), keep the edit strictly inside "
             "#[cfg(test)]/test files to use a single consistent '<dest_dir>/...' path (never "

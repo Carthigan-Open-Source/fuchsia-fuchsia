@@ -240,10 +240,6 @@ fx_unittest_component(
     component_name = "usb-hid-test",
 )
 
-# DRIVER_TEST_REALM_COMPONENTS and DRIVER_TEST_REALM_RESOURCES are Bazel-only
-# constants that bazel2gn cannot translate; GN test package is kept above the
-# sentinel.
-# @bazel2gn:skip
 fx_package(
     name = "usb-hid-test-package",
     package_name = "usb-hid-test",

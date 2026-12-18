@@ -51,6 +51,7 @@ AttachmentProviders::AttachmentProviders(
                                 /*warn_if_unavailable=*/false),
       kernel_boot_options_(feedback_data::kAttachmentKernelBootOptions, kKernelBootOptionsPath),
       process_tree_(std::move(root_job)),
+      starnix_dump_(dispatcher, services),
       allowlist_(AddPreviousBootAttachmentKeys(previous_boot_logs_.get(), std::move(allowlist))),
       attachment_manager_(dispatcher, clock, allowlist_,
                           {
@@ -72,6 +73,9 @@ AttachmentProviders::AttachmentProviders(
                               &previous_boot_serial_log_,
                               &kernel_boot_options_,
                               &process_tree_,
+                          },
+                          {
+                              &starnix_dump_,
                           }) {
   if (allowlist_.empty()) {
     FX_LOGS(WARNING)

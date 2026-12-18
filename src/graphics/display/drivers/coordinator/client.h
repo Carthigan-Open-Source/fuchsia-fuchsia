@@ -81,6 +81,7 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   inspect::Node& node() { return node_; }
 
   struct ConfigStampPair {
+    display::DisplayId display_id = display::kInvalidDisplayId;
     display::DriverConfigStamp driver_stamp;
     display::ConfigStamp client_stamp;
   };
@@ -256,9 +257,11 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   // Discards all the draft configs on all displays and layers.
   void DiscardConfig();
 
-  // Maps `driver_config_stamp` to the client's `ConfigStamp` and evicts
-  // strictly older entries from `pending_displayed_config_stamps_`.
-  display::ConfigStamp MapLatchedDriverConfigStamp(display::DriverConfigStamp driver_config_stamp);
+  // Maps `driver_config_stamp` for `display_id` to the client's `ConfigStamp`
+  // and evicts strictly older entries for `display_id` from
+  // `pending_displayed_config_stamps_`.
+  display::ConfigStamp MapLatchedDriverConfigStamp(display::DisplayId display_id,
+                                                   display::DriverConfigStamp driver_config_stamp);
 
   void DrainVsyncQueue();
 

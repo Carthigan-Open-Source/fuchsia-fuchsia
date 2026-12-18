@@ -93,6 +93,7 @@ class Layer {
   void AcceptDraftState();
 
   const LayerEquivalence& draft_equiv() const { return draft_equiv_; }
+  bool draft_image_dirty() const { return draft_image_dirty_; }
 
  private:
   // Helper for `SendLayoutDiffsToCoordinator()`.
@@ -114,6 +115,7 @@ class Layer {
   ConfigValues draft_values_;
   ImageId draft_image_ = kInvalidImageId;
   EventId draft_wait_event_ = kInvalidEventId;
+  bool draft_image_dirty_ = false;
 };
 
 }  // namespace display::internal

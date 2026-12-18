@@ -13,7 +13,6 @@ namespace fidlcat {
 std::string ClockExpected(time_t time, const char* format);
 
 constexpr uint64_t kSignalCount = 2;
-constexpr uint64_t kSource = 0xab1234;
 
 // zx_port_create tests.
 
@@ -558,37 +557,5 @@ PORT_WAIT_DISPLAY_TEST(
     "        reserved1: \x1B[32muint64\x1B[0m = \x1B[34m1\x1B[0m\n"
     "      }\n"
     "    }\n")
-
-// zx_port_cancel tests.
-
-std::unique_ptr<SystemCallTest> ZxPortCancel(int64_t status, std::string_view status_name,
-                                             zx_handle_t handle, zx_handle_t source, uint64_t key) {
-  auto value = std::make_unique<SystemCallTest>("zx_port_cancel", status, status_name);
-  value->AddInput(handle);
-  value->AddInput(source);
-  value->AddInput(key);
-  return value;
-}
-
-#define PORT_CANCEL_DISPLAY_TEST_CONTENT(status, expected) \
-  PerformDisplayTest("$plt(zx_port_cancel)",               \
-                     ZxPortCancel(status, #status, kHandle, kSource, kKey), expected)
-
-#define PORT_CANCEL_DISPLAY_TEST(name, status, expected) \
-  TEST_F(InterceptionWorkflowTestX64, name) {            \
-    PORT_CANCEL_DISPLAY_TEST_CONTENT(status, expected);  \
-  }                                                      \
-  TEST_F(InterceptionWorkflowTestArm, name) { PORT_CANCEL_DISPLAY_TEST_CONTENT(status, expected); }
-
-PORT_CANCEL_DISPLAY_TEST(ZxPortCancel, ZX_OK,
-                         "\n"
-                         "\x1B[32m0.000000\x1B[0m "
-                         "test_3141 \x1B[31m3141\x1B[0m:\x1B[31m8764\x1B[0m "
-                         "zx_port_cancel("
-                         "handle: \x1B[32mhandle\x1B[0m = \x1B[31mcefa1db0\x1B[0m, "
-                         "source: \x1B[32mhandle\x1B[0m = \x1B[31m00ab1234\x1B[0m, "
-                         "key: \x1B[32muint64\x1B[0m = \x1B[34m1234\x1B[0m)\n"
-                         "\x1B[32m0.000000\x1B[0m "
-                         "  -> \x1B[32mZX_OK\x1B[0m\n")
 
 }  // namespace fidlcat

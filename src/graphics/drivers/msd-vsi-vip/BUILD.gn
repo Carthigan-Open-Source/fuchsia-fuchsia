@@ -183,7 +183,6 @@ fuchsia_driver_component("msd_vsi") {
   visibility = [
     ":*",
     "//src/graphics/bundles:*",
-    "//vendor/google/*",
   ]
   deps = [
     ":msd_vsi-driver",

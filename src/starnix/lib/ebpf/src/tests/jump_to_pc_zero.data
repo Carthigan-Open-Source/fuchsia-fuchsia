@@ -1,0 +1,9 @@
+# Verify a backward jump targeting PC 0 is accepted by the verifier and executes
+# correctly in both the interpreter and JIT.
+-- asm
+add %r1, 1
+jlt %r1, 5, -2
+mov %r0, %r1
+exit
+-- result
+5

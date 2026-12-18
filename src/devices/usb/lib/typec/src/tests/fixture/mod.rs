@@ -269,9 +269,9 @@ impl FakeTcpc {
         config: TypecConfig,
         initial_cc: CcStatus,
     ) -> Arc<Self> {
-        let initial_role = config.port_type.role_control();
+        let reset_role = config.port_type.role_control();
         let port = TypecPort::new(scope.to_handle(), config);
-        Arc::new(Self { port, shared: Arc::new(FakeTcpcHw::new(initial_cc, initial_role)) })
+        Arc::new(Self { port, shared: Arc::new(FakeTcpcHw::new(initial_cc, reset_role)) })
     }
 
     pub(in crate::tests) fn set_cc(&self, cc: CcStatus) {
@@ -373,9 +373,16 @@ impl FakeTcpc {
                     assert_eq!(role, RoleControl::FORCE_OPEN);
                 }
             }
+            TypecState::ErrorRecovery => {
+                if self.is_role_control_synced()
+                    && let Some(role) = hw_role
+                {
+                    assert_eq!(role, RoleControl::FORCE_OPEN);
+                }
+            }
             _ => {}
         }
-        if state != TypecState::Disabled
+        if !matches!(state, TypecState::Disabled | TypecState::ErrorRecovery)
             && self.is_role_control_synced()
             && let Some(role) = hw_role
         {
@@ -669,9 +676,10 @@ impl Typec for FakeTcpc {
 
     async fn on_partner_attached(
         &self,
-        role: PowerRole,
+        partner: AttachInfo,
         wake_lease: Option<&zx::EventPair>,
     ) -> Result<()> {
+        let role = partner.role;
         let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
         let (reentrant, should_yield) = {
             let hw = self.hw();
@@ -698,21 +706,21 @@ impl Typec for FakeTcpc {
         };
         if reentrant {
             let _ = self.sample_attachable_role().await.unwrap();
-            let _ = self.typec_state();
-            let _ = self.orientation();
-            let _ = self.accessory();
+            assert_eq!(self.orientation(), partner.orientation);
+            assert_eq!(self.accessory(), partner.accessory);
+            assert_eq!(self.sink_rp_level(), partner.sink_rp_level);
+            assert_eq!(self.is_vconn_enabled(), partner.vconn_enabled);
         }
         self.shared.attach.pass().await;
         if should_yield {
             fasync::yield_now().await;
         }
-        let source_enabled = self.is_vbus_source_enabled();
-        let vconn_enabled = self.is_vconn_enabled();
         let mut hw = self.hw();
-        if vconn_enabled {
+        if partner.vconn_enabled {
             assert_eq!(hw.hw_vconn, Some(true));
         }
-        hw.source_enabled_at_attach = Some(source_enabled);
+        hw.source_enabled_at_attach = Some(hw.vbus.local_sourced);
+        hw.last_attach_info = Some(partner);
         hw.faults.attach.check("simulated attach failure")?;
         hw.events.push(CallbackEvent::Attached { role, lease: wake_lease.is_some() });
         Ok(())
@@ -732,9 +740,8 @@ impl Typec for FakeTcpc {
         if should_yield {
             fasync::yield_now().await;
         }
-        let source_enabled = self.is_vbus_source_enabled();
         let mut hw = self.hw();
-        hw.source_enabled_at_detach = Some(source_enabled);
+        hw.source_enabled_at_detach = Some(hw.vbus.local_sourced);
         hw.events.push(CallbackEvent::Detached { lease: wake_lease.is_some() });
     }
 
@@ -755,11 +762,11 @@ impl Typec for FakeTcpc {
         self.hw().events.push(CallbackEvent::PortEnabling { lease: wake_lease.is_some() });
     }
 
-    async fn on_port_reset(&self, wake_lease: Option<&zx::EventPair>) {
+    async fn on_port_reset(&self, is_disabled: bool, wake_lease: Option<&zx::EventPair>) {
         let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
-        let presented = self.port.state.lock().machine.port_type.role_control();
-        let source = self.is_vbus_source_enabled();
         let mut hw = self.hw();
+        let source = hw.vbus.local_sourced;
+        hw.last_reset_disabled = Some(is_disabled);
         hw.faults.clear_until_reset();
         hw.toggling = false;
         hw.hw_discharge = None;
@@ -770,7 +777,7 @@ impl Typec for FakeTcpc {
         hw.vconn_cut_failed = false;
         hw.hw_sink = None;
         hw.hw_role = None;
-        hw.presented_role = presented;
+        hw.presented_role = hw.reset_role;
         let role_writes = hw.writes.role_writes().len();
         hw.events.push(CallbackEvent::PortReset {
             source,
@@ -804,7 +811,7 @@ impl Typec for MinimalTcpc {
     }
     async fn on_partner_attached(
         &self,
-        _role: PowerRole,
+        _partner: AttachInfo,
         _wake_lease: Option<&zx::EventPair>,
     ) -> Result<()> {
         Ok(())

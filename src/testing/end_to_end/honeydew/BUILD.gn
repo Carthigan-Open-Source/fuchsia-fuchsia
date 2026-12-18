@@ -129,6 +129,10 @@ group("unit_tests") {
   }
 }
 
+bazel_test_suite("cpu_load_functional_tests") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/cpu_load/tests/functional_tests:cpu_load_test" ]
+}
+
 # Honeydew functional tests
 group("functional_tests") {
   testonly = true
@@ -137,15 +141,11 @@ group("functional_tests") {
   if (host_os != "mac") {
     public_deps += [
       ":bazel_functional_tests",
-      "honeydew/affordances/android_idle/tests/functional_tests:tests",
-      "honeydew/affordances/android_session/tests/functional_tests:tests",
+      ":bazel_hello_fuchsia_functional_tests",
+      ":cpu_load_functional_tests",
       "honeydew/affordances/android_settings/tests/functional_tests:tests",
-      "honeydew/affordances/component/tests/functional_tests:tests",
-      "honeydew/affordances/connectivity/bluetooth/gap/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
-      "honeydew/affordances/cpu_load/tests/functional_tests:tests",
       "honeydew/affordances/drivers/charger/tests/functional_tests:tests",
-      "honeydew/affordances/hello_fuchsia/tests/functional_tests:tests",
       "honeydew/affordances/hello_world/tests/functional_tests:tests",
       "honeydew/affordances/location/tests:functional_tests($host_toolchain)",
       "honeydew/affordances/media/tests/functional_tests:tests",
@@ -154,12 +154,10 @@ group("functional_tests") {
       "honeydew/affordances/rtc/tests/functional_tests:tests",
       "honeydew/affordances/session/tests/functional_tests:tests",
       "honeydew/affordances/starnix/tests/functional_tests:tests",
-      "honeydew/affordances/trace_session/tests/functional_tests:tests",
       "honeydew/affordances/tracing/tests/functional_tests:tests",
       "honeydew/affordances/ui/screenshot/tests/functional_tests:tests",
       "honeydew/affordances/ui/user_input/tests/functional_tests:tests",
       "honeydew/affordances/ui_navigation/tests/functional_tests:tests",
-      "honeydew/affordances/usb/tests/functional_tests:tests",
       "honeydew/affordances/virtual_audio/tests/functional_tests:tests",
       "honeydew/auxiliary_devices/power_switch/tests/functional_tests:tests",
       "honeydew/device_classes/tests/functional_tests:tests",
@@ -178,14 +176,28 @@ group("functional_tests") {
 bazel_test_suite("bazel_functional_tests") {
   tests = [
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_idle/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_session/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/bluetooth/gap/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/trace_session/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
   ]
 }
 
+bazel_test_suite("bazel_hello_fuchsia_functional_tests") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/tests/functional_tests/..." ]
+}
+
 # Individual wrappers so product_bundle_test_group() targets can stage or
 # promote these Bazel-migrated functional tests independently.
+bazel_test_suite("component_test") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests:component_test" ]
+}
+
 bazel_test_suite("usb_power_hub_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test" ]
 }

@@ -66,23 +66,36 @@ async fn async_main(config: Config) -> Result<(), Error> {
         return Err(e).context("init_diagnostics");
     }
 
-    component::inspector()
-        .root()
-        .record_child("config", |config_node| config.record_inspect(config_node));
+    let scope_dispatcher =
+        libasync_scope_dispatcher::ScopeDispatcher::builder().serialize_callbacks(true).build();
+    let trace_provider =
+        fuchsia_trace_provider::SendTraceProvider::new_with_fdio(&scope_dispatcher, None);
 
-    let archivist = Archivist::new(ring_buffer, config).await;
-    debug!("Archivist initialized from configuration.");
+    let result = async {
+        component::inspector()
+            .root()
+            .record_child("config", |config_node| config.record_inspect(config_node));
 
-    let startup_handle =
-        fuchsia_runtime::take_startup_handle(fuchsia_runtime::HandleType::DirectoryRequest.into())
-            .ok_or(MissingStartupHandle)?;
+        let archivist = Archivist::new(ring_buffer, config).await;
+        debug!("Archivist initialized from configuration.");
 
-    let mut fs = ServiceFs::new();
-    fs.serve_connection(fidl::endpoints::ServerEnd::new(zx::Channel::from(startup_handle)))?;
-    let lifecycle_requests = component_lifecycle::take_lifecycle_request_stream();
-    archivist.run(fs, is_embedded, lifecycle_requests).await?;
+        let startup_handle = fuchsia_runtime::take_startup_handle(
+            fuchsia_runtime::HandleType::DirectoryRequest.into(),
+        )
+        .ok_or(MissingStartupHandle)?;
 
-    Ok(())
+        let mut fs = ServiceFs::new();
+        fs.serve_connection(fidl::endpoints::ServerEnd::new(zx::Channel::from(startup_handle)))?;
+        let lifecycle_requests = component_lifecycle::take_lifecycle_request_stream();
+        archivist.run(fs, is_embedded, lifecycle_requests).await?;
+
+        Ok(())
+    }
+    .await;
+
+    drop(trace_provider);
+    scope_dispatcher.shutdown().await;
+    result
 }
 
 struct Logger {
@@ -224,7 +237,6 @@ async fn init_diagnostics(
     component::init_inspector_with_size(INSPECTOR_SIZE);
     component::health().set_starting_up();
 
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
     Ok(())
 }
 

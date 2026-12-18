@@ -1,0 +1,111 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "driver_runner_integration_test",
+    srcs = ["driver_runner_integration_test.rs"],
+    edition = "2024",
+    tags = ["manual"],
+    # Uses Fuchsia-only RealmBuilder and DriverTestRealm APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "driver_runner_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":driver_runner_integration_test",
+    binary_name = "driver_runner_integration_test",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    testonly = True,
+    component_name = "driver_runner_integration_test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/driver_runner_integration_test.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":driver_runner_integration_test_packaged_bin"],
+)
+
+# TODO(https://fxbug.dev/80878): Make ERROR logs fail the test.
+fx_package(
+    name = "package",
+    package_name = "driver_runner_integration_test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//src/devices/misc/drivers/packaged:component",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "driver_runner_integration_test-test",
+    max_log_severity = "ERROR",
+    package = ":package",
+)
+
+# TODO(https://fxbug.dev/80878): Make ERROR logs fail the test.
+fx_package(
+    name = "package-rust",
+    package_name = "driver_runner_integration_test-rustdm",
+    testonly = True,
+    components = [
+        c
+        for c in DRIVER_TEST_REALM_COMPONENTS
+        if c != "//sdk/lib/driver_test_realm:driver_manager_test"
+    ] + [
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//src/devices/misc/drivers/packaged:component",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "driver_runner_integration_test-rustdm",
+    max_log_severity = "ERROR",
+    package = ":package-rust",
+)

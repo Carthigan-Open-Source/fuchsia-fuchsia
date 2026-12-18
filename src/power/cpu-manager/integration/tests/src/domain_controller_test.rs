@@ -208,9 +208,20 @@ async fn test_boot_init_starnix_boost_and_thermal_hal_sequence() {
     )
     .await;
 
-    // Disabling boost (dropping the token) clears `boot_min_opp` and drops minimum frequency to
-    // the idle floor (`opps.len() - 1 = 2`).
+    // Disabling boost (dropping the token) keeps `boot_min_opp` (OPP 1) active until
+    // `ClearBootMinFrequency` releases it to the idle floor (`opps.len() - 1 = 2`).
     drop(boost_token);
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        boot_opp as u64,
+        boot_opp as u64,
+        boot_opp,
+        boot_opp,
+    )
+    .await;
+
+    domain_controller.clear_boot_min_frequency(DOMAIN_ID).await.unwrap().unwrap();
     wait_for_domain_and_driver_state(
         &domain_controller,
         &cpu_ctrl,
@@ -347,9 +358,127 @@ async fn test_boost_disabled_returns_not_supported() {
     let cpu_ctrl = connect_to_cpu_ctrl(&env).await;
 
     // When `BoostEnabled` is false (e.g. headless minimal builds), `Boost()` returns `NotSupported`
-    // and `boot_min_opp` (OPP 1) remains pinned.
+    // and `boot_min_opp` (OPP 1) remains pinned until explicitly cleared via
+    // `ClearBootMinFrequency`.
     assert_eq!(Err(fcpumanager::BoostError::NotSupported), boost.boost().await.unwrap());
     wait_for_domain_and_driver_state(&domain_controller, &cpu_ctrl, 1, 1, 1, 1).await;
+
+    let idle_opp = (AVAILABLE_FREQUENCIES_HZ.len() - 1) as u32;
+    domain_controller.clear_boot_min_frequency(DOMAIN_ID).await.unwrap().unwrap();
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        idle_opp as u64,
+        1,
+        1,
+        idle_opp,
+    )
+    .await;
+
+    env.destroy().await;
+}
+
+#[fuchsia::test]
+async fn test_clear_boot_min_frequency() {
+    let mut env = create_boot_sequence_test_env(true).await;
+    let boot_opp = 1u32;
+    let idle_opp = (AVAILABLE_FREQUENCIES_HZ.len() - 1) as u32;
+    let domain_controller = env.connect_to_protocol::<fcpu::DomainControllerMarker>();
+    let cpu_ctrl = connect_to_cpu_ctrl(&env).await;
+
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        boot_opp as u64,
+        boot_opp as u64,
+        boot_opp,
+        boot_opp,
+    )
+    .await;
+
+    assert_eq!(
+        Err(fcpu::DomainControllerError::InvalidArguments),
+        domain_controller.clear_boot_min_frequency(99).await.unwrap()
+    );
+
+    // Acquire a stricter runtime floor lease (OPP 0) that must survive ClearBootMinFrequency.
+    let floor_lease = domain_controller
+        .lease_min_frequency(DOMAIN_ID, 0, "starnix:powerhint_min_freq")
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        0,
+        boot_opp as u64,
+        boot_opp,
+        0,
+    )
+    .await;
+    domain_controller.clear_boot_min_frequency(DOMAIN_ID).await.unwrap().unwrap();
+    assert_eq!(0, domain_controller.get_min_frequency(DOMAIN_ID).await.unwrap().unwrap());
+
+    // Dropping the runtime floor lease reveals that boot_min_opp is cleared.
+    drop(floor_lease);
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        idle_opp as u64,
+        boot_opp as u64,
+        boot_opp,
+        idle_opp,
+    )
+    .await;
+
+    // Repeated ClearBootMinFrequency calls are idempotent.
+    domain_controller.clear_boot_min_frequency(DOMAIN_ID).await.unwrap().unwrap();
+    assert_eq!(
+        idle_opp as u64,
+        domain_controller.get_min_frequency(DOMAIN_ID).await.unwrap().unwrap()
+    );
+
+    env.destroy().await;
+}
+
+#[fuchsia::test]
+async fn test_clear_boot_min_frequency_while_boosted() {
+    let mut env = create_boot_sequence_test_env(true).await;
+    let boot_opp = 1u32;
+    let idle_opp = (AVAILABLE_FREQUENCIES_HZ.len() - 1) as u32;
+    let domain_controller = env.connect_to_protocol::<fcpu::DomainControllerMarker>();
+    let boost = env.connect_to_protocol::<fcpumanager::BoostMarker>();
+    let cpu_ctrl = connect_to_cpu_ctrl(&env).await;
+
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        boot_opp as u64,
+        boot_opp as u64,
+        boot_opp,
+        boot_opp,
+    )
+    .await;
+
+    // Clearing the boot floor while boost is active updates the domain floor to idle immediately.
+    // (The driver-side boost_opp invariant is covered with a lease-prune barrier in
+    // cpu_manager_main.rs test_clear_boot_min_frequency_while_boosted_power_broker_lease.)
+    let boost_token = boost.boost().await.unwrap().unwrap();
+    wait_for_domain_and_driver_state(&domain_controller, &cpu_ctrl, 1, 1, 1, 0).await;
+
+    domain_controller.clear_boot_min_frequency(DOMAIN_ID).await.unwrap().unwrap();
+    wait_for_domain_and_driver_state(&domain_controller, &cpu_ctrl, idle_opp as u64, 1, 1, 0).await;
+
+    drop(boost_token);
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        idle_opp as u64,
+        1,
+        1,
+        idle_opp,
+    )
+    .await;
 
     env.destroy().await;
 }

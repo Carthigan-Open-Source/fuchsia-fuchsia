@@ -31,6 +31,18 @@ where
 pub type AbstractUnixSocketNamespace = AbstractSocketNamespace<FsString>;
 pub type AbstractVsockSocketNamespace = AbstractSocketNamespace<u32>;
 
+impl Default for AbstractVsockSocketNamespace {
+    fn default() -> Self {
+        Self {
+            table: RcuHashMap::new(),
+            address_maker: Box::new(|port| SocketAddress::Vsock {
+                port,
+                cid: starnix_uapi::VMADDR_CID_HOST,
+            }),
+        }
+    }
+}
+
 impl<K> AbstractSocketNamespace<K>
 where
     K: std::cmp::Eq + std::hash::Hash + Clone + RcuDroppable + Sync,

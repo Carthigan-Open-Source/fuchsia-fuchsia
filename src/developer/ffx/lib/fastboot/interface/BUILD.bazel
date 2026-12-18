@@ -10,6 +10,7 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "lib",
     srcs = [
+        "src/caching.rs",
         "src/fastboot_interface.rs",
         "src/fastboot_proxy.rs",
         "src/interface_factory.rs",

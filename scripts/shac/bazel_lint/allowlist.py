@@ -7,8 +7,8 @@
 import dataclasses
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 _BUG_URL_RE = re.compile(r"^https://fxbug\.dev/\d+$")
 _ALLOWED_ENTRY_KEYS = frozenset(

@@ -10,8 +10,8 @@ use diagnostics_reader::ArchiveReader;
 use fidl_fuchsia_fxfs::BlobCreatorProxy;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_update_verify::HealthStatus;
-use fshost_test_fixture::VFS_TYPE_MEMFS;
 use fshost_test_fixture::disk_builder::{BLOBFS_MAX_BYTES, VolumesSpec};
+use fshost_test_fixture::{TEEC_ERROR_NOT_SUPPORTED, VFS_TYPE_MEMFS};
 use fuchsia_async as fasync;
 use futures::FutureExt as _;
 
@@ -44,12 +44,15 @@ async fn blobfs_and_data_mounted() {
 #[cfg_attr(any(feature = "f2fs-no-zxcrypt", feature = "minfs-no-zxcrypt"), ignore)]
 async fn data_formatted_and_remounted_with_tee() {
     let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::TeeRequired);
+    let tee = builder.tee();
     builder.with_disk().format_volumes(volumes_spec());
     let fixture = builder.build().await;
 
     fixture.check_fs_type("blob", blob_fs_type()).await;
     fixture.check_fs_type("data", data_fs_type()).await;
     fixture.check_test_blob().await;
+    assert_eq!(tee.rotate_count(), 1);
+    assert_eq!(tee.epoch(), 1);
 
     let data_dir = fixture.dir("data", fio::PERM_READABLE | fio::PERM_WRITABLE);
     let file = fuchsia_fs::directory::open_file(
@@ -66,16 +69,82 @@ async fn data_formatted_and_remounted_with_tee() {
     let disk = fixture.tear_down().await.unwrap();
     let fixture = new_builder()
         .with_crypt_policy(crypt_policy::Policy::TeeRequired)
+        .with_tee_instance(tee.clone())
         .with_disk_from(disk)
         .build()
         .await;
 
     fixture.check_fs_type("data", data_fs_type()).await;
+    // Remounting an existing data volume must not rotate the hardware key.
+    assert_eq!(tee.rotate_count(), 1);
+    assert_eq!(tee.epoch(), 1);
     let data_dir = fixture.dir("data", fio::PERM_READABLE);
     let contents = fuchsia_fs::directory::read_file_to_string(&data_dir, "tee_test_file")
         .await
         .expect("read tee_test_file after remount");
     assert_eq!(contents, "hello tee");
+    fixture.tear_down().await;
+}
+
+#[fuchsia::test]
+#[cfg_attr(any(feature = "f2fs-no-zxcrypt", feature = "minfs-no-zxcrypt"), ignore)]
+async fn data_formatted_with_non_rotatable_tee() {
+    let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::TeeRequired);
+    let tee = builder.tee();
+    tee.set_rotate_error(Some(TEEC_ERROR_NOT_SUPPORTED));
+    builder.with_disk().format_volumes(volumes_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("blob", blob_fs_type()).await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_test_blob().await;
+    assert_eq!(tee.rotate_count(), 1);
+    assert_eq!(tee.epoch(), 0);
+
+    let data_dir = fixture.dir("data", fio::PERM_READABLE | fio::PERM_WRITABLE);
+    let file = fuchsia_fs::directory::open_file(
+        &data_dir,
+        "tee_test_file",
+        fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+    )
+    .await
+    .expect("open tee_test_file");
+    fuchsia_fs::file::write(&file, "hello fixed tee").await.expect("write tee_test_file");
+    drop(file);
+    drop(data_dir);
+
+    let disk = fixture.tear_down().await.unwrap();
+    let fixture = new_builder()
+        .with_crypt_policy(crypt_policy::Policy::TeeRequired)
+        .with_tee_instance(tee.clone())
+        .with_disk_from(disk)
+        .build()
+        .await;
+
+    fixture.check_fs_type("data", data_fs_type()).await;
+    assert_eq!(tee.rotate_count(), 1);
+    let data_dir = fixture.dir("data", fio::PERM_READABLE);
+    let contents = fuchsia_fs::directory::read_file_to_string(&data_dir, "tee_test_file")
+        .await
+        .expect("read tee_test_file after remount");
+    assert_eq!(contents, "hello fixed tee");
+    fixture.tear_down().await;
+}
+
+#[fuchsia::test]
+#[cfg_attr(not(any(feature = "f2fs-no-zxcrypt", feature = "minfs-no-zxcrypt")), ignore)]
+async fn data_formatted_with_tee_no_zxcrypt_does_not_rotate_key() {
+    let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::TeeRequired);
+    let tee = builder.tee();
+    builder.with_disk().format_volumes(volumes_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("blob", blob_fs_type()).await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_test_blob().await;
+    assert_eq!(tee.rotate_count(), 0);
+    assert_eq!(tee.epoch(), 0);
+
     fixture.tear_down().await;
 }
 
@@ -119,12 +188,14 @@ async fn blobfs_and_data_mounted_legacy_label() {
 #[fuchsia::test]
 async fn data_formatted() {
     let mut builder = new_builder();
+    let tee = builder.tee();
     builder.with_disk().format_volumes(volumes_spec());
     let fixture = builder.build().await;
 
     fixture.check_fs_type("blob", blob_fs_type()).await;
     fixture.check_fs_type("data", data_fs_type()).await;
     fixture.check_test_blob().await;
+    assert_eq!(tee.rotate_count(), 0);
 
     fixture.tear_down().await;
 }

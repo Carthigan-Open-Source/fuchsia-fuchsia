@@ -1033,24 +1033,30 @@ mod tests {
                 assert_selinux_label(task, &dir.lookup(path.into()).unwrap(), expected_context);
             }
 
-            // Labeling error aborts, skips remaining entries, rolls back new subdirs, and
+            // A mutator error aborts, skips remaining entries, rolls back new subdirs, and
             // preserves pre-existing subdirs.
-            let invalid_mode = FileMode::from_bits(starnix_uapi::S_IFMT);
             let err = dir.try_edit(&fs, |dir| {
                 dir.subdir("new", 0o755, |subdir| {
-                    subdir.entry("bad", empty(), invalid_mode);
+                    subdir.entry("bad", empty(), mode!(IFREG, 0o644));
+                    subdir.subdir("bad", 0o755, |_| {});
                     subdir.entry("skip", empty(), mode!(IFREG, 0o644));
                 });
                 dir.entry("skip2", empty(), mode!(IFREG, 0o644));
             });
-            assert_eq!(err.unwrap_err(), errno!(EINVAL));
+            assert_eq!(err.unwrap_err(), errno!(EEXIST));
             assert!(dir.lookup("new".into()).is_none() && dir.lookup("skip2".into()).is_none());
 
             let existing_subdir = dir.get_or_create_subdir(&fs, "sub".into(), 0o755).unwrap();
-            let err = dir.try_edit(&fs, |dir| {
-                dir.subdir("sub", 0o755, |subdir| subdir.entry("bad", empty(), invalid_mode));
+            existing_subdir.edit(&fs, |subdir| {
+                subdir.entry("existing", empty(), mode!(IFREG, 0o644));
             });
-            assert_eq!(err.unwrap_err(), errno!(EINVAL));
+            let err = dir.try_edit(&fs, |dir| {
+                dir.subdir("sub", 0o755, |subdir| {
+                    subdir.subdir("existing", 0o755, |_| {});
+                    subdir.entry("bad", empty(), mode!(IFREG, 0o644));
+                });
+            });
+            assert_eq!(err.unwrap_err(), errno!(EEXIST));
             assert!(
                 !existing_subdir.is_removed() && existing_subdir.lookup("bad".into()).is_none()
             );
@@ -1083,8 +1089,13 @@ mod tests {
             assert!(!non_kernfs_fs.is_kernfs());
             set_selinux_label(task, &non_kernfs_fs.root().node, parent_context);
             non_kernfs_dir
-                .try_edit(&non_kernfs_fs, |dir| dir.entry("f", empty(), invalid_mode))
+                .try_edit(&non_kernfs_fs, |dir| dir.entry("f", empty(), mode!(IFREG, 0o644)))
                 .unwrap();
+            let non_kernfs_file = non_kernfs_fs
+                .root()
+                .component_lookup(task, &MountInfo::detached(), "f".into())
+                .unwrap();
+            assert_selinux_label(task, &non_kernfs_file.node, b"u:object_r:unlabeled_t:s0");
         })
         .await;
     }

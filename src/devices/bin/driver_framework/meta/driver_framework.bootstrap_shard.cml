@@ -133,6 +133,12 @@
             availability: "optional",
         },
         {
+            config: "fuchsia.scenic.EnableMultiDisplay",
+            from: "parent",
+            to: "#boot-drivers",
+            availability: "optional",
+        },
+        {
             config: "fuchsia.platform.bus.SoftwareDeviceNames",
             from: "parent",
             to: "#boot-drivers",

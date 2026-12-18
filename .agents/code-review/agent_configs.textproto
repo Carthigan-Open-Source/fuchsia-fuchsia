@@ -733,6 +733,20 @@ configs: {
 }
 
 configs: {
+  id: "forensics-add-shutdown-reason"
+  display_name: "Fuchsia Add Shutdown Reason"
+  description: "Workflow and review checklist for adding new ShutdownReason or RebootReason values across FIDL, Cobalt, Feedback, shutdown-shim, Starnix bootreason, docs, and tests."
+  automatic: true
+  skills: "src/developer/forensics/.agents/skills/add-shutdown-reason"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "sdk/fidl/fuchsia\\.hardware\\.power\\.statecontrol/shutdown_reason\\.fidl"
+    path_regex: "sdk/fidl/fuchsia\\.feedback/last_reboot_info\\.fidl"
+    path_regex: "src/developer/forensics/feedback/reboot_log/.*"
+  }
+}
+
+configs: {
   id: "fuchsia-code-simplification"
   display_name: "Fuchsia Code Simplification"
   description: "On-demand review for dead branches, duplicated helpers, abstraction altitude, and localized clarity simplifications."

@@ -156,6 +156,22 @@ pub enum GceError {
     #[error("`ffx gce start` supports x64 and arm64 product bundles, but this one targets {arch}.")]
     UnsupportedArchitecture { arch: CpuArchitecture },
 
+    /// Nested virtualization was requested for a non-x64 product bundle.
+    #[error(
+        "Nested virtualization is only supported on x64 product bundles, but this bundle targets \
+         {arch}. Use an x64 product bundle with a supported Intel machine type such as \
+         `n2-standard-4` (`n2-*`), or disable nested virtualization."
+    )]
+    NestedVirtualizationUnsupportedArchitecture { arch: CpuArchitecture },
+
+    /// Nested virtualization was requested for an incompatible GCE machine family.
+    #[error(
+        "GCE machine type '{machine_type}' does not support nested virtualization. Use a \
+         supported x64 Intel machine type such as `n2-standard-4` (`n2-*`) via `--machine-type` \
+         or `gce.machine_type`, or disable nested virtualization."
+    )]
+    NestedVirtualizationUnsupportedMachineType { machine_type: String },
+
     /// There is not enough scratch space to synthesize a disk image.
     #[error(
         "Synthesizing a GCE disk image needs about {needed_gib} GiB of free space in {dir}, \

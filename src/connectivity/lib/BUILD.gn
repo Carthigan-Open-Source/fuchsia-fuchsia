@@ -6,7 +6,6 @@ group("lib") {
   testonly = true
   deps = [
     "fidl_fuchsia_net_dhcpv6_ext",
-    "fidl_fuchsia_net_name_ext",
     "fidl_fuchsia_net_neighbor_ext",
     "fidl_fuchsia_net_stack_ext",
     "fuzz-util",
@@ -26,7 +25,6 @@ group("tests") {
 
   deps = [
     "fidl_fuchsia_net_dhcpv6_ext:tests",
-    "fidl_fuchsia_net_name_ext:tests",
     "fidl_fuchsia_net_neighbor_ext:tests",
     "fidl_fuchsia_net_stack_ext:tests",
     "packet-formats:tests",

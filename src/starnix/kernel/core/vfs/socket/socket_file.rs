@@ -11,18 +11,15 @@ use crate::vfs::socket::{
     SocketType,
 };
 use crate::vfs::{
-    Anon, BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FileObjectState, FileOps,
-    FsNodeFlags, FsNodeInfo, SpliceOutputBuffer, fileops_impl_nonseekable, fileops_impl_noop_sync,
+    BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FileObjectState, FileOps,
+    SpliceOutputBuffer, fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::error;
 use starnix_uapi::errors::{Errno, errno};
-use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
-
-use super::socket_fs;
 
 pub struct SocketFile {
     pub(super) socket: SocketHandle,
@@ -43,18 +40,7 @@ impl SocketFile {
         open_flags: OpenFlags,
         kernel_private: bool,
     ) -> Result<FileHandle, Errno> {
-        let fs = socket_fs(current_task.kernel());
-        security::file_system_resolve_security(current_task, &fs)?;
-        let mode = mode!(IFSOCK, 0o777);
-        let flags = if kernel_private { FsNodeFlags::IS_PRIVATE } else { FsNodeFlags::empty() };
-        let node = fs.create_node_with_flags(
-            None,
-            Anon::new_for_socket(),
-            FsNodeInfo::new(mode, current_task.current_fscred()),
-            flags,
-        );
-        socket.set_fs_node(&node);
-        security::socket_post_create(current_task, &socket);
+        let node = socket.attach_fs_node(current_task, kernel_private)?;
         Ok(FileObject::new_anonymous(current_task, SocketFile::new(socket), node, open_flags))
     }
 

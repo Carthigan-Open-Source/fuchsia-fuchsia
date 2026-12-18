@@ -5,7 +5,6 @@
 
 import argparse
 import sys
-from typing import List
 
 from common import Identifier, Style, Use
 from identifiers import IDENTIFIERS
@@ -54,7 +53,7 @@ def generate_fidl(
     style: Style,
     use: Use,
     library_name: str,
-    identifier_defs: List[Identifier],
+    identifier_defs: list[Identifier],
 ):
     idents = [ident.scoped(style, use) for ident in identifier_defs]
     with open(fidl_file, "w") as f:

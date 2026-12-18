@@ -170,10 +170,15 @@ impl From<Error> for fidl_avrcp::BrowseControllerError {
         match e {
             Error::PacketError(_) => fidl_avrcp::BrowseControllerError::PacketEncoding,
             Error::AvctpError(AvctpError::Timeout) => fidl_avrcp::BrowseControllerError::TimedOut,
+            Error::AvctpError(
+                AvctpError::PeerDisconnected | AvctpError::PeerWrite(zx::Status::PEER_CLOSED),
+            ) => fidl_avrcp::BrowseControllerError::RemoteNotConnected,
             Error::AvctpError(_) => fidl_avrcp::BrowseControllerError::ProtocolError,
             Error::RemoteNotFound => fidl_avrcp::BrowseControllerError::RemoteNotConnected,
             Error::CommandNotSupported => fidl_avrcp::BrowseControllerError::CommandNotImplemented,
+            Error::CommandFailed => fidl_avrcp::BrowseControllerError::CommandRejected,
             Error::ConnectionFailure(_) => fidl_avrcp::BrowseControllerError::ConnectionError,
+            Error::UnexpectedResponse => fidl_avrcp::BrowseControllerError::CommandUnexpected,
             _ => fidl_avrcp::BrowseControllerError::UnknownFailure,
         }
     }
@@ -1358,5 +1363,73 @@ pub mod tests {
             let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
             assert!(peer.is_browse_connected());
         }
+    }
+
+    #[fuchsia::test]
+    fn peer_error_to_browse_controller_error() {
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::PacketError(
+                PacketError::InvalidMessage
+            )),
+            fidl_avrcp::BrowseControllerError::PacketEncoding
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(bt_avctp::Error::Timeout)),
+            fidl_avrcp::BrowseControllerError::TimedOut
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(
+                bt_avctp::Error::PeerDisconnected
+            )),
+            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(bt_avctp::Error::PeerWrite(
+                zx::Status::PEER_CLOSED
+            ))),
+            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(bt_avctp::Error::PeerWrite(
+                zx::Status::SHOULD_WAIT
+            ))),
+            fidl_avrcp::BrowseControllerError::ProtocolError
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(
+                bt_avctp::Error::InvalidHeader
+            )),
+            fidl_avrcp::BrowseControllerError::ProtocolError
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::RemoteNotFound),
+            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::CommandNotSupported),
+            fidl_avrcp::BrowseControllerError::CommandNotImplemented
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::CommandFailed),
+            fidl_avrcp::BrowseControllerError::CommandRejected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::ConnectionFailure(format_err!(
+                "connect failed"
+            ))),
+            fidl_avrcp::BrowseControllerError::ConnectionError
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::UnexpectedResponse),
+            fidl_avrcp::BrowseControllerError::CommandUnexpected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::TargetBound),
+            fidl_avrcp::BrowseControllerError::UnknownFailure
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::GenericError(format_err!("other"))),
+            fidl_avrcp::BrowseControllerError::UnknownFailure
+        );
     }
 }

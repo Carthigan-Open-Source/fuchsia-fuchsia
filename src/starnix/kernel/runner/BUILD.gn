@@ -70,6 +70,7 @@ rustc_library("starnix_kernel_runner") {
     "//sdk/fidl/fuchsia.starnix.container:fuchsia.starnix.container_rust",
     "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_rust",
     "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
+    "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_rust",
     "//sdk/rust/zbi",
     "//sdk/rust/zx",
     "//src/lib/diagnostics/inspect/rust",
@@ -136,6 +137,7 @@ if (is_fuchsia) {
              "//sdk/fidl/fuchsia.starnix.container:fuchsia.starnix.container_rust",
              "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_rust",
              "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
+             "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_rust",
              "//sdk/rust/zbi",
              "//sdk/rust/zx",
              "//src/lib/diagnostics/inspect/rust",
@@ -167,10 +169,11 @@ if (is_fuchsia) {
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:rand",
              "//third_party/rust_crates:serde",
-           ] +
-           [
+           ] + [
              "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
+             "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_rust",
              "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+             "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_rust",
              "//src/lib/fuchsia",
              "//src/storage/lib/vfs/rust:vfs",
              "//third_party/rust_crates:assert_matches",

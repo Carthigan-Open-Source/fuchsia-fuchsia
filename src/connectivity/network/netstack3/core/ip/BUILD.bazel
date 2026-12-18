@@ -223,7 +223,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "netstack3-ip-host-test",
     binary_name = "netstack3-ip-instrumented_test",

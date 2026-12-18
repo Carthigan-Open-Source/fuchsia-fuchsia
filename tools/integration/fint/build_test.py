@@ -6,7 +6,6 @@
 """Unit tests for build_lib.py and fint_build.py."""
 
 import contextlib
-import importlib
 import io
 import json
 import os
@@ -22,15 +21,14 @@ from unittest import mock
 from unittest.mock import MagicMock
 
 from build.scripts import signal_utils
-from tools.integration.fint import build_lib, fint_build
+from tools.integration.fint import build_lib, fint_build, protobuf_support
 
-# Ensure google.protobuf is importable before importing protobuf modules below.
-# Importing build_lib above already handles standalone zipimport bootstrapping
-# when not invoked via python_build_time_tests.
-importlib.import_module("google.protobuf")
+# Keep protobuf_support ahead of google.protobuf when isort sorts imports, so
+# the vendored protobuf wheel is bootstrapped before importing protobuf modules.
+# isort: split
 
-from google.protobuf import json_format, text_format  # noqa: E402
-from tools.integration.fint.proto import (  # noqa: E402
+from google.protobuf import json_format, text_format
+from tools.integration.fint.proto import (
     build_artifacts_pb2,
     context_pb2,
     static_pb2,
@@ -1150,27 +1148,12 @@ class CheckNinjaNoopTest(unittest.TestCase):
         )
 
 
-class HostPropertiesTest(unittest.TestCase):
-    """Tests the HostProperties domain model detection, properties, and matching."""
+class ToolPathSpecTest(unittest.TestCase):
+    """Tests ToolPathSpec host matching."""
 
-    def test_host_properties_detection_and_matching(self) -> None:
-        """Verifies HostProperties attributes, properties, and matches_tool method."""
+    def test_matches_host(self) -> None:
+        """Verifies ToolPathSpec.matches_host checks both os and cpu."""
         host = build_lib.HostProperties(os="linux", cpu="x64")
-        self.assertEqual(host.os, "linux")
-        self.assertEqual(host.cpu, "x64")
-        self.assertTrue(host.is_linux)
-        self.assertFalse(host.is_mac)
-        self.assertEqual(host.platform_dir, "linux-x64")
-        self.assertEqual(
-            host.gn_relative_path,
-            pathlib.Path("prebuilt/third_party/gn/linux-x64/gn"),
-        )
-        self.assertEqual(
-            host.ninja_relative_path,
-            pathlib.Path("prebuilt/third_party/ninja/linux-x64/ninja"),
-        )
-
-        # Test matches_tool
         tool_matching = build_lib.ToolPathSpec(
             name="tool", os="linux", cpu="x64", path="path/to/tool"
         )
@@ -1181,9 +1164,9 @@ class HostPropertiesTest(unittest.TestCase):
             name="tool", os="linux", cpu="arm64", path="path/to/tool"
         )
 
-        self.assertTrue(host.matches_tool(tool_matching))
-        self.assertFalse(host.matches_tool(tool_mismatch_os))
-        self.assertFalse(host.matches_tool(tool_mismatch_cpu))
+        self.assertTrue(tool_matching.matches_host(host))
+        self.assertFalse(tool_mismatch_os.matches_host(host))
+        self.assertFalse(tool_mismatch_cpu.matches_host(host))
 
 
 class MainArgParserTest(unittest.TestCase):
@@ -2603,12 +2586,14 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
             wheel_dir = pathlib.Path(tmp_dir)
             wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
             wheel.touch()
-            self.assertEqual(build_lib._find_protobuf_wheel(wheel_dir), wheel)
+            self.assertEqual(
+                protobuf_support._find_protobuf_wheel(wheel_dir), wheel
+            )
 
     def test_find_protobuf_wheel_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             wheel_dir = pathlib.Path(tmp_dir)
-            self.assertIsNone(build_lib._find_protobuf_wheel(wheel_dir))
+            self.assertIsNone(protobuf_support._find_protobuf_wheel(wheel_dir))
 
     def test_find_protobuf_wheel_multiple_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -2616,22 +2601,28 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
             (wheel_dir / "protobuf-6.33.0-py3-none-any.whl").touch()
             (wheel_dir / "protobuf-7.35.1-py3-none-any.whl").touch()
             with self.assertRaises(RuntimeError):
-                build_lib._find_protobuf_wheel(wheel_dir)
+                protobuf_support._find_protobuf_wheel(wheel_dir)
 
-    @mock.patch.object(build_lib, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(
+        protobuf_support, "subprocess", autospec=True, spec_set=True
+    )
     def test_ensure_protobuf_wheel_existing_skips_fetch(
         self, mock_subprocess: mock.Mock
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = pathlib.Path(tmp_dir)
-            wheel_dir = root / build_lib.PREBUILT_PROTOBUF_WHEEL_DIR
+            wheel_dir = root / protobuf_support.PREBUILT_PROTOBUF_WHEEL_DIR
             wheel_dir.mkdir(parents=True)
             wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
             wheel.touch()
-            self.assertEqual(build_lib._ensure_protobuf_wheel(root), wheel)
+            self.assertEqual(
+                protobuf_support._ensure_protobuf_wheel(root), wheel
+            )
             mock_subprocess.run.assert_not_called()
 
-    @mock.patch.object(build_lib, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(
+        protobuf_support, "subprocess", autospec=True, spec_set=True
+    )
     def test_ensure_protobuf_wheel_fetches_on_demand(
         self, mock_subprocess: mock.Mock
     ) -> None:
@@ -2641,7 +2632,7 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
             jiri_bin.parent.mkdir(parents=True)
             jiri_bin.touch()
             jiri_bin.chmod(0o755)
-            wheel_dir = root / build_lib.PREBUILT_PROTOBUF_WHEEL_DIR
+            wheel_dir = root / protobuf_support.PREBUILT_PROTOBUF_WHEEL_DIR
             wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
 
             def fake_run(
@@ -2652,12 +2643,14 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             mock_subprocess.run.side_effect = fake_run
-            self.assertEqual(build_lib._ensure_protobuf_wheel(root), wheel)
+            self.assertEqual(
+                protobuf_support._ensure_protobuf_wheel(root), wheel
+            )
             mock_subprocess.run.assert_called_once_with(
                 [
                     str(jiri_bin),
                     "fetch-package",
-                    str(build_lib.PREBUILT_PROTOBUF_WHEEL_DIR),
+                    str(protobuf_support.PREBUILT_PROTOBUF_WHEEL_DIR),
                 ],
                 cwd=root,
                 stdout=sys.stderr,
@@ -2668,7 +2661,7 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = pathlib.Path(tmp_dir)
             with self.assertRaises(FileNotFoundError):
-                build_lib._ensure_protobuf_wheel(root)
+                protobuf_support._ensure_protobuf_wheel(root)
 
 
 class TestFintBuildCliBootstrap(unittest.TestCase):
@@ -2724,7 +2717,7 @@ class TestFintBuildCliBootstrap(unittest.TestCase):
             "    else:\n"
             "        raise AssertionError('--help did not exit')\n"
             "assert 'Python-based fint build command wrapper' in buf.getvalue()\n"
-            "for mod in ('tools.integration.fint.build_lib', 'build_lib', 'google.protobuf'):\n"
+            "for mod in ('tools.integration.fint.build_lib', 'tools.integration.fint.common', 'tools.integration.fint.protobuf_support', 'build_lib', 'google.protobuf'):\n"
             "    assert mod not in sys.modules, f'{mod} was imported eagerly'\n"
         )
         env = self._isolated_python_env()

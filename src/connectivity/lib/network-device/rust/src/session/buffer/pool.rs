@@ -790,27 +790,25 @@ impl Buffer<Tx> {
     ///   - requested new length
     ///   - device required minimum Tx data length
     ///
+    /// If `new_len` is smaller than the device required minimum Tx data length,
+    /// the trailing padding bytes up to the minimum length are zero-filled.
+    ///
     /// It is an error to try to increase the buffer length.
-    pub fn shrink_to(&mut self, mut new_len: usize) -> Result<()> {
+    pub fn shrink_to(&mut self, new_len: usize) -> Result<()> {
         let current_len = self.len();
 
         if new_len > current_len {
             return Err(Error::TxLength);
         }
 
-        let min_tx_data = usize::from(self.alloc.pool.buffer_layout.min_tx_data);
-        new_len = new_len.max(min_tx_data);
-
-        let layouts = self.alloc.calculate_descriptor_layouts(new_len)?;
-
-        for (desc_id, DescriptorLayout { data_length, tail_length, .. }) in
-            self.alloc.descs.iter_mut().zip(layouts)
-        {
-            let mut descriptor = self.alloc.pool.descriptors.borrow_mut(desc_id);
-            descriptor.set_data_length(data_length);
-            descriptor.set_tail_length(tail_length);
-        }
-        Ok(())
+        self.alloc.apply_layouts(
+            new_len,
+            |descriptor,
+             DescriptorLayout { chain_length: _, head_length: _, data_length, tail_length }| {
+                descriptor.set_data_length(data_length);
+                descriptor.set_tail_length(tail_length);
+            },
+        )
     }
 }
 
@@ -1243,6 +1241,52 @@ impl AllocGuard<Tx> {
             .collect()
     }
 
+    /// Updates descriptors of a tx allocation to `requested_bytes` (clamped up
+    /// to `min_tx_data`) and zero-pads any excess trailing bytes added to
+    /// satisfy `min_tx_data`.
+    fn apply_layouts(
+        &mut self,
+        requested_bytes: usize,
+        mut update_descriptor: impl FnMut(&mut DescRefMut<'_, Tx>, DescriptorLayout),
+    ) -> Result<()> {
+        let min_tx_data = self.pool.buffer_layout.min_tx_data;
+        let target_len = requested_bytes.max(usize::from(min_tx_data));
+        let layouts = self.calculate_descriptor_layouts(target_len)?;
+
+        let mut remaining_requested = requested_bytes;
+
+        for (desc_id, layout) in self.descs.iter_mut().zip(layouts) {
+            let data_length = layout.data_length;
+            {
+                let mut descriptor = self.pool.descriptors.borrow_mut(desc_id);
+                update_descriptor(&mut descriptor, layout);
+            }
+
+            let data_length_usize = usize::try_from(data_length).expect("u32 must fit in a usize");
+            let requested_in_part = std::cmp::min(remaining_requested, data_length_usize);
+            let pad_in_part = data_length_usize - requested_in_part;
+
+            // Zero-pad any excess capacity in this buffer part that was allocated
+            // to satisfy the min_tx_data layout requirement but not requested by
+            // the caller.
+            //
+            // We decided to pad the buffer on initialization/shrink because the
+            // lazy commit model can only avoid padding for the following 2 cases:
+            // 1) User only allocates but never sends.
+            // 2) User writes past their requested size and meets the min_tx_data
+            //    requirement.
+            // Both should be uncommon, and in case 2) we can fix the client by
+            // requesting a larger size to avoid padding.
+            if pad_in_part > 0 {
+                let slice = self.pool.get_slice_mut(desc_id);
+                slice[requested_in_part..requested_in_part + pad_in_part].fill(0);
+            }
+
+            remaining_requested -= requested_in_part;
+        }
+        Ok(())
+    }
+
     /// Initializes descriptors of a tx allocation.
     ///
     /// We choose to enforce and satisfy the `min_tx_data` layout requirement
@@ -1258,44 +1302,13 @@ impl AllocGuard<Tx> {
     /// usage), this guarantees that buffer is always suitable for sending. This
     /// also makes the transmit path (`Session::send`) infallible.
     fn init(&mut self, requested_bytes: usize) -> Result<()> {
-        let min_tx_data = self.pool.buffer_layout.min_tx_data;
-        let target_len = requested_bytes.max(usize::from(min_tx_data));
-        let layouts = self.calculate_descriptor_layouts(target_len)?;
-
-        let mut remaining_requested = requested_bytes;
-
-        for (desc_id, DescriptorLayout { chain_length, head_length, data_length, tail_length }) in
-            self.descs.iter_mut().zip(layouts)
-        {
-            // Initialize the descriptor.
-            {
-                let mut descriptor = self.pool.descriptors.borrow_mut(desc_id);
+        self.apply_layouts(
+            requested_bytes,
+            |descriptor,
+             DescriptorLayout { chain_length, head_length, data_length, tail_length }| {
                 descriptor.initialize(chain_length, head_length, data_length, tail_length);
-            }
-
-            let data_length_usize = usize::try_from(data_length).expect("u32 must fit in a usize");
-            let requested_in_part = std::cmp::min(remaining_requested, data_length_usize);
-            let pad_in_part = data_length_usize - requested_in_part;
-
-            // Zero-pad any excess capacity in this buffer part that was allocated
-            // to satisfy the `min_tx_data` layout requirement but not requested by
-            // the caller.
-            //
-            // We decided to pad the buffer on initialization because the lazy commit
-            // model can only avoid padding for the following 2 cases:
-            // 1) User only allocates but never sends.
-            // 2) User writes past their requested size and meets the min_tx_data
-            //    requirement.
-            // Both should be uncommon, and in case 2) we can fix the client by
-            // requesting a larger size to avoid padding.
-            if pad_in_part > 0 {
-                let slice = self.pool.get_slice_mut(desc_id);
-                slice[requested_in_part..requested_in_part + pad_in_part].fill(0);
-            }
-
-            remaining_requested -= requested_in_part;
-        }
-        Ok(())
+            },
+        )
     }
 }
 
@@ -2231,6 +2244,51 @@ mod tests {
                 pool.alloc_tx_buffer_now_or_never(offset + 1).expect("failed to allocate buffer");
             buffer.check_write_and_pad(offset, pad_size);
         }
+    }
+
+    // Regression test for https://fxbug.dev/594406507.
+    // Shrinking a TX buffer below min_tx_data zero-fills the trailing padding
+    // region so recycled buffer bytes are not leaked.
+    #[test_case(48, 32; "single buffer part")]
+    #[test_case(MAX_BUFFER_BYTES, 100; "multiple buffer parts")]
+    #[test_case(MAX_BUFFER_BYTES, MAX_BUFFER_BYTES; "full chain min tx data")]
+    fn buffer_shrink_to_pad(initial_len: usize, pad_size: usize) {
+        let mut pool = Pool::new_test_default();
+        pool.set_min_tx_buffer_length(pad_size);
+        const INIT_BYTE: u8 = 42;
+        for new_len in 0..=pad_size {
+            Arc::get_mut(&mut pool).expect("pool should have a single owner").fill_sentinel_bytes();
+            let mut buffer = pool
+                .alloc_tx_buffer_now_or_never(initial_len)
+                .expect("tx buffer allocation should succeed");
+            buffer.shrink_to(new_len).expect("shrink_to should succeed");
+            assert_eq!(buffer.len(), pad_size);
+            let mut read_buf = vec![INIT_BYTE; pad_size];
+            assert_eq!(buffer.io().read_at(0, &mut read_buf[..]), pad_size);
+            assert_eq!(&read_buf[..new_len], &vec![SENTINEL_BYTE; new_len][..]);
+            assert_eq!(&read_buf[new_len..], &vec![PAD_BYTE; pad_size - new_len][..]);
+        }
+    }
+
+    #[test]
+    fn buffer_shrink_to_above_min_and_errors() {
+        const MIN_TX_DATA: usize = 32;
+        const SHRUNK_LEN: usize = 64;
+        let mut pool = Pool::new_test_default();
+        pool.set_min_tx_buffer_length(MIN_TX_DATA);
+        Arc::get_mut(&mut pool).expect("pool should have a single owner").fill_sentinel_bytes();
+        let mut buffer = pool
+            .alloc_tx_buffer_now_or_never(MAX_BUFFER_BYTES)
+            .expect("tx buffer allocation should succeed");
+
+        assert_matches!(buffer.shrink_to(MAX_BUFFER_BYTES + 1), Err(Error::TxLength));
+        assert_eq!(buffer.len(), MAX_BUFFER_BYTES);
+
+        buffer.shrink_to(SHRUNK_LEN).expect("shrink_to above min_tx_data should succeed");
+        assert_eq!(buffer.len(), SHRUNK_LEN);
+        let mut read_buf = vec![PAD_BYTE; SHRUNK_LEN];
+        assert_eq!(buffer.io().read_at(0, &mut read_buf[..]), SHRUNK_LEN);
+        assert_eq!(read_buf, vec![SENTINEL_BYTE; SHRUNK_LEN]);
     }
 
     #[test]

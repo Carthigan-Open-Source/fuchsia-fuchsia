@@ -35,7 +35,7 @@ impl TryFromEnv for RemoteControlProxyHolder {
         let target_env = target_interface(env);
         let connector = target_env.init(env.environment_context());
         let (_resolution, conn) = connector.connect(env.environment_context()).await?;
-        conn.rcs_proxy_fdomain().await.bug().map(Into::into).map_err(Into::into)
+        conn.rcs_proxy().await.bug().map(Into::into).map_err(Into::into)
     }
 }
 

@@ -510,3 +510,76 @@ def test_ignored_file_types():
         "third_party/foo/foo.BUILD.bazel": _VIOLATION,
     })
     asserts.eq(res.findings, ())
+
+def test_test_kinds_coverage():
+    res = _run_no_undiscovered_tests_test({
+        "src/host_only/BUILD.gn": """
+bazel_test_suite("host_tests") {
+  tests = [ "//src/host_only/..." ]
+  test_kinds = [ "host" ]
+}
+""",
+        "src/host_only/BUILD.bazel": """
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+host_test(name = "ok_host", binary = ":bin")
+fx_test(name = "uncovered_device", package = ":pkg")
+fx_bootfs_test(name = "uncovered_bootfs", binary = ":bin")
+""",
+        "src/no_bootfs/BUILD.gn": """
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/no_bootfs/..." ]
+  test_kinds = [ "device", "host" ]
+}
+""",
+        "src/no_bootfs/BUILD.bazel": """
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+host_test(name = "ok_host", binary = ":bin")
+fx_test(name = "ok_device", package = ":pkg")
+fx_bootfs_test(name = "uncovered_bootfs", binary = ":bin")
+""",
+        # Conditional-only test_kinds keeps default kinds active too.
+        "src/cond_kinds/BUILD.gn": """
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/cond_kinds/..." ]
+  if (is_linux) {
+    test_kinds = [ "host" ]
+  }
+}
+""",
+        "src/cond_kinds/BUILD.bazel": """
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+host_test(name = "covered_host", binary = ":bin")
+fx_test(name = "covered_default_device", package = ":pkg")
+""",
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _expected_msg("//src/host_only:uncovered_device", "device"),
+            filepath = "src/host_only/BUILD.bazel",
+            line = 6,
+            col = 1,
+            end_col = 53,
+        ),
+        testing.finding(
+            level = "error",
+            message = _expected_msg("//src/host_only:uncovered_bootfs", "bootfs"),
+            filepath = "src/host_only/BUILD.bazel",
+            line = 7,
+            col = 1,
+            end_col = 59,
+        ),
+        testing.finding(
+            level = "error",
+            message = _expected_msg("//src/no_bootfs:uncovered_bootfs", "bootfs"),
+            filepath = "src/no_bootfs/BUILD.bazel",
+            line = 7,
+            col = 1,
+            end_col = 59,
+        ),
+    ))

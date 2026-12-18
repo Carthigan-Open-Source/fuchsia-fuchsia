@@ -7,11 +7,16 @@ import("//build/testing/cc_test_executable.gni")
 cc_test_executable("unittests") {
   output_name = "health_inspector_unittests"
   testonly = true
-  sources = [ "health_inspector_unittest.cc" ]
+  sources = [
+    "health_inspector_unittest.cc",
+    "multi_display_coordinator_unittest.cc",
+  ]
   deps = [
     "//sdk/lib/fit-promise",
     "//src/lib/fxl/test:gtest_main",
     "//src/ui/scenic/bin:health_inspector",
+    "//src/ui/scenic/bin:multi_display_coordinator",
+    "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/inspect",
   ]

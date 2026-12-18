@@ -5295,15 +5295,6 @@ From //third_party/mini_chromium/src/build/platform.gni:31
 
 From //third_party/perfetto/src/gn/perfetto.gni:254
 
-### msd_arm_mali_csf_firmware_label
-
-Label of the firmware target for msd-arm-mali-csf.
-If empty, no firmware is included in the driver package.
-
-**Current value (from the default):** `""`
-
-From //src/graphics/drivers/msd-arm-mali-csf/BUILD.gn:13
-
 ### ninja_implicit_inputs_root_labels
 
 A set of target labels that will be used to generate list of
@@ -9317,17 +9308,6 @@ configuration mechanism.
 **Current value (from the default):** `1`
 
 From //src/devices/mcu/drivers/vim3-mcu/args.gni:15
-
-### virtio_gpu_display_flavor
-
-Toggles between the C++ and Rust driver implementations.
-
-TODO(https://fxbug.dev/504722357): Remove the toggle after the Rust port is completed.
-Valid values: "cpp", "rust"
-
-**Current value (from the default):** `"rust"`
-
-From //src/graphics/display/drivers/virtio-gpu-display/BUILD.gn:12
 
 ### vm_tracing_level
 

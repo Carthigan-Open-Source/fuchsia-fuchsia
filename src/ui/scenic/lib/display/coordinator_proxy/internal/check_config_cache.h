@@ -141,9 +141,9 @@ class BoundedLruCache {
 
 // Caches the results of `fuchsia.hardware.display.Coordinator/CheckConfig()`, so that it is
 // unnecessary to make subsequent calls for equivalent configs (using the notion of equivalence
-// defined by `DisplayEquivalence`).  Keeps track of which "equivs" were used most recently, in
+// defined by `ConfigEquivalence`). Keeps track of which "equivs" were used most recently, in
 // order to maintain a maximum cache size by trimming equivs that have not been used for a while.
-using CheckConfigCache = BoundedLruCache<DisplayEquivalence, bool>;
+using CheckConfigCache = BoundedLruCache<ConfigEquivalence, bool>;
 
 }  // namespace display::internal
 

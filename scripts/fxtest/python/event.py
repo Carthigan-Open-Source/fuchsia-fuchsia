@@ -20,8 +20,8 @@ import os
 import string
 import time
 import typing
-from collections.abc import AsyncIterator, Mapping, Sequence, Set
-from typing import Any, Callable, Self
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence, Set
+from typing import Any, Self
 
 import dataparse
 import environment

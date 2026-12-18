@@ -69,7 +69,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_buttons",
     ],
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 fuchsia_board_input_bundle(
@@ -98,7 +98,7 @@ fuchsia_board_input_bundle_set(
         ":platform_drivers",
     ],
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 fuchsia_board_input_bundle_set(
@@ -107,7 +107,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_media",
     ],
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 fuchsia_board_input_bundle_set(

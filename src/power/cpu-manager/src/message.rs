@@ -72,6 +72,10 @@ pub enum Message {
     /// Arg: the index of the CPU cluster to get the min frequency of.
     GetMinFrequency(u64),
 
+    /// Clears the boot-time min frequency floor of the CPU cluster.
+    /// Arg: the index of the CPU cluster to clear the boot floor on.
+    ClearBootMinFrequency(u64),
+
     /// Acquires a ceiling lease on the CPU cluster.
     /// Args:
     ///     - The index of the CPU cluster.
@@ -137,6 +141,9 @@ pub enum MessageReturn {
 
     /// Arg: the frequency index of the CPU cluster.
     GetMinFrequency(u64),
+
+    /// There is no arg in this MessageReturn type. It only serves as an ACK.
+    ClearBootMinFrequency,
 
     /// Arg: lease token whose peer closure releases the max-frequency lease.
     LeaseMaxFrequency(fbroker::LeaseToken),

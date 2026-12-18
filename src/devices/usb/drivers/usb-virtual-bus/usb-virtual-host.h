@@ -77,6 +77,9 @@ class UsbVirtualHost
   void ResetDevice(ResetDeviceRequest& request, ResetDeviceCompleter::Sync& completer) override;
   void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                           GetMaxTransferSizeCompleter::Sync& completer) override;
+  void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override;
 
   fuchsia_hardware_usb_hci::UsbHciService::InstanceHandler GetInstanceHandler();
   compat::DeviceServer::BanjoConfig GetBanjoConfig() {

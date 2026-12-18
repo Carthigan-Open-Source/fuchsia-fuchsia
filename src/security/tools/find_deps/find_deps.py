@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Set, TypedDict
+from typing import TypedDict
 
 
 class DependencyInfo(TypedDict):
@@ -25,7 +25,7 @@ class DependencyInfo(TypedDict):
 
 def get_jiri_projects(
     fuchsia_root: Path,
-) -> Dict[str, Dict[str, Optional[str]]]:
+) -> dict[str, dict[str, str | None]]:
     """Runs `jiri project -json-output` to get a list of active projects.
 
     Note: The listing of `jiri project` is almost entirely references to 3p dep
@@ -79,7 +79,7 @@ def get_jiri_projects(
     return projects
 
 
-def discover_local_deps(fuchsia_root: Path) -> Set[str]:
+def discover_local_deps(fuchsia_root: Path) -> set[str]:
     """Scans third_party directory for build or metadata files.
 
     Args:
@@ -129,7 +129,7 @@ def discover_local_deps(fuchsia_root: Path) -> Set[str]:
     return paths
 
 
-def parse_cargo_lock(lock_path: Path) -> Dict[str, str]:
+def parse_cargo_lock(lock_path: Path) -> dict[str, str]:
     """Parses Cargo.lock to find package names and versions.
 
     Example Cargo.lock entry:
@@ -189,7 +189,7 @@ def parse_cargo_lock(lock_path: Path) -> Dict[str, str]:
     return packages
 
 
-def parse_go_mod(mod_path: Path) -> Dict[str, str]:
+def parse_go_mod(mod_path: Path) -> dict[str, str]:
     """Parses go.mod to find required modules and versions.
 
     Example go.mod entry:
@@ -237,7 +237,7 @@ def parse_go_mod(mod_path: Path) -> Dict[str, str]:
     return modules
 
 
-def parse_requirements_txt(req_path: Path) -> Dict[str, str]:
+def parse_requirements_txt(req_path: Path) -> dict[str, str]:
     """Parses a requirements.txt file.
 
     See https://pip.pypa.io/en/stable/reference/requirements-file-format/
@@ -334,7 +334,7 @@ def parse_requirements_txt(req_path: Path) -> Dict[str, str]:
     return packages
 
 
-def find_requirements_txts(root_dir: Path) -> List[str]:
+def find_requirements_txts(root_dir: Path) -> list[str]:
     """Finds all requirements.txt files in third_party and manifests/third_party/pylibs.
 
     Args:
@@ -404,8 +404,8 @@ def find_metadata(base_dir: Path, dep_path: str) -> str:
 
 
 def collect_jiri_deps(
-    fuchsia_root: Path, jiri_projects: Dict[str, Dict[str, Optional[str]]]
-) -> List[DependencyInfo]:
+    fuchsia_root: Path, jiri_projects: dict[str, dict[str, str | None]]
+) -> list[DependencyInfo]:
     """Collects dependencies from Jiri projects.
 
     Args:
@@ -415,7 +415,7 @@ def collect_jiri_deps(
     Returns:
         A list of DependencyInfo dictionaries.
     """
-    deps: List[DependencyInfo] = []
+    deps: list[DependencyInfo] = []
     for path, info in jiri_projects.items():
         if "third_party" not in path:
             continue
@@ -442,8 +442,8 @@ def collect_jiri_deps(
 
 
 def collect_rust_deps(
-    fuchsia_root: Path, rust_packages: Dict[str, str]
-) -> List[DependencyInfo]:
+    fuchsia_root: Path, rust_packages: dict[str, str]
+) -> list[DependencyInfo]:
     """Collects Rust dependencies from Cargo.lock.
 
     Args:
@@ -453,7 +453,7 @@ def collect_rust_deps(
     Returns:
         A list of DependencyInfo dictionaries.
     """
-    deps: List[DependencyInfo] = []
+    deps: list[DependencyInfo] = []
     rust_vendor_prefix = "third_party/rust_crates/vendor/"
     for pkg, ver in rust_packages.items():
         path = f"{rust_vendor_prefix}{pkg}"
@@ -474,8 +474,8 @@ def collect_rust_deps(
 
 
 def collect_go_deps(
-    fuchsia_root: Path, go_modules: Dict[str, str]
-) -> List[DependencyInfo]:
+    fuchsia_root: Path, go_modules: dict[str, str]
+) -> list[DependencyInfo]:
     """Collects Go dependencies from go.mod.
 
     Args:
@@ -485,7 +485,7 @@ def collect_go_deps(
     Returns:
         A list of DependencyInfo dictionaries.
     """
-    deps: List[DependencyInfo] = []
+    deps: list[DependencyInfo] = []
     go_vendor_prefix = "third_party/golibs/vendor/"
     for mod, ver in go_modules.items():
         path = f"{go_vendor_prefix}{mod}"
@@ -507,7 +507,7 @@ def collect_go_deps(
 
 def collect_python_deps(
     fuchsia_root: Path,
-) -> List[DependencyInfo]:
+) -> list[DependencyInfo]:
     """Collects Python dependencies from requirements.txt files.
 
     Args:
@@ -516,7 +516,7 @@ def collect_python_deps(
     Returns:
         A list of DependencyInfo dictionaries.
     """
-    deps: List[DependencyInfo] = []
+    deps: list[DependencyInfo] = []
     python_pkg_info = {}
     req_files = find_requirements_txts(fuchsia_root)
     for req_file in req_files:
@@ -557,7 +557,7 @@ def collect_python_deps(
     return deps
 
 
-def get_third_party_root(path: str) -> Optional[str]:
+def get_third_party_root(path: str) -> str | None:
     """Finds the third_party root directory for a given path.
 
     Args:
@@ -579,9 +579,9 @@ def get_third_party_root(path: str) -> Optional[str]:
 
 def collect_local_deps(
     fuchsia_root: Path,
-    local_paths: Set[str],
-    processed_paths: Set[str],
-) -> List[DependencyInfo]:
+    local_paths: set[str],
+    processed_paths: set[str],
+) -> list[DependencyInfo]:
     """Collects remaining local dependencies with filtering logic.
 
     Args:
@@ -592,7 +592,7 @@ def collect_local_deps(
     Returns:
         A list of DependencyInfo dictionaries.
     """
-    deps: List[DependencyInfo] = []
+    deps: list[DependencyInfo] = []
 
     # Pre-calculate roots of existing processed paths
     known_roots = set()
@@ -669,7 +669,7 @@ def collect_local_deps(
 
 
 def write_report(
-    rows: List[DependencyInfo],
+    rows: list[DependencyInfo],
     fuchsia_root: Path,
     output_file: str = "deps_report.csv",
 ):

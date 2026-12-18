@@ -509,6 +509,13 @@ template("fshost_integration_test_package") {
       data_filesystem_format = fshost_options.data_filesystem_format
       data_filesystem_variant = invoker.data_filesystem_variant
       source_root = "tests/corrupt.rs"
+      deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-fs",
+        "//src/storage/crypt/policy",
+        "//third_party/rust_crates:assert_matches",
+      ]
     }
 
     # Corruption tests get their own package so we can give them separate test

@@ -276,7 +276,6 @@ async fn test_port_config_and_minimal_trait_impl() {
     }
     assert!(format!("{default_port:?}").contains("TypecPort"));
     assert!(format!("{default_port:?}").contains("role_control_synced"));
-    assert!(format!("{default_port:?}").contains("needs_clear_attached: true"));
     assert!(format!("{default_port:?}").contains("detection_pending: false"));
     assert!(format!("{default_port:?}").contains("detection_retry"));
     {
@@ -335,11 +334,11 @@ async fn test_port_config_and_minimal_trait_impl() {
 
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.role_control(), None);
-    crate::actor::PortActor::new(&tcpc, None).set_role_control(RoleControl::DRP_RD).await.unwrap();
+    crate::actor::PortActor::new(&tcpc, None).commit_role_control(RoleControl::DRP_RD).await.unwrap();
     tcpc.refresh_role_control().await.unwrap();
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
     crate::actor::PortActor::new(&tcpc, None)
-        .set_role_control(RoleControl::STATIC_RD)
+        .commit_role_control(RoleControl::STATIC_RD)
         .await
         .unwrap();
     assert_eq!(tcpc.role_writes(), vec![RoleControl::DRP_RD, RoleControl::STATIC_RD]);
@@ -347,7 +346,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     tcpc.hw().faults.role_write = Fault::Always;
     assert!(
         crate::actor::PortActor::new(&tcpc, None)
-            .set_role_control(RoleControl::FORCE_OPEN)
+            .commit_role_control(RoleControl::FORCE_OPEN)
             .await
             .is_err()
     );
@@ -369,7 +368,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
-    crate::actor::PortActor::new(&tcpc, None).set_role_control(RESOLVED_SRC).await.unwrap();
+    crate::actor::PortActor::new(&tcpc, None).commit_role_control(RESOLVED_SRC).await.unwrap();
     tcpc.set_cc(CcStatus::new(CcPinState::SrcRd, CcPinState::Open));
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), Some(PowerRole::Source));
     tcpc.set_cc(searching);
@@ -415,11 +414,13 @@ async fn test_port_config_and_minimal_trait_impl() {
     minimal.handle_vbus_change(None).await.unwrap();
     minimal.wait_for_debounce().await;
     assert!(!minimal.is_vbus_discharge_armed());
+    let minimal_status = minimal.status();
+    assert_eq!(minimal_status.state, TypecState::UnattachedSnk);
     minimal.on_sink_rp_changed(RpValue::Default, None).await;
     minimal.on_unattached().await;
     minimal.on_port_disabled(DisableReason::Requested { detached_partner: false }, None).await;
     minimal.on_port_enabling(None).await;
-    minimal.on_port_reset(None).await;
+    minimal.on_port_reset(false, None).await;
     minimal.on_vsafe0v(None).await;
     minimal.wait_for_debounce().await;
     assert!(!minimal.is_disabled());

@@ -44,6 +44,7 @@ mod mocks;
 
 pub use disk_builder::write_blob;
 pub use fshost_assembly_config::{BlockDeviceConfig, BlockDeviceIdentifiers, BlockDeviceParent};
+pub use mocks::{FakeTee, TEEC_ERROR_NOT_SUPPORTED};
 
 pub const VFS_TYPE_BLOBFS: u32 = 0x9e694d21;
 pub const VFS_TYPE_MINFS: u32 = 0x6e694d21;
@@ -82,6 +83,7 @@ pub struct TestFixtureBuilder {
     zbi_ramdisk: Option<disk_builder::DiskBuilder>,
     force_fxfs_provisioner_failure: bool,
     keymint: std::sync::Arc<FakeKeymint>,
+    tee: Arc<FakeTee>,
     crypt_policy: crypt_policy::Policy,
     simulated_gpt: Option<Arc<VmoBackedServer>>,
 }
@@ -99,6 +101,7 @@ impl TestFixtureBuilder {
             zbi_ramdisk: None,
             force_fxfs_provisioner_failure: false,
             keymint: std::sync::Arc::new(FakeKeymint::default()),
+            tee: Arc::new(FakeTee::default()),
             crypt_policy: crypt_policy::Policy::Null,
             simulated_gpt: None,
         }
@@ -110,6 +113,15 @@ impl TestFixtureBuilder {
 
     pub fn keymint(&mut self) -> std::sync::Arc<FakeKeymint> {
         self.keymint.clone()
+    }
+
+    pub fn tee(&self) -> Arc<FakeTee> {
+        self.tee.clone()
+    }
+
+    pub fn with_tee_instance(mut self, tee: Arc<FakeTee>) -> Self {
+        self.tee = tee;
+        self
     }
 
     pub fn with_keymint_instance(mut self, keymint: std::sync::Arc<FakeKeymint>) -> Self {
@@ -240,6 +252,7 @@ impl TestFixtureBuilder {
             tx,
             self.force_fxfs_provisioner_failure,
             self.keymint.clone(),
+            self.tee.clone(),
             self.simulated_gpt.clone(),
         );
 

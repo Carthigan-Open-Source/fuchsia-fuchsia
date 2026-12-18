@@ -70,8 +70,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
-from typing import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 # Marker line that separates hand-written GN targets from bazel2gn generated
 # targets in a BUILD.gn file.

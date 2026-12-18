@@ -1,5 +1,5 @@
-# ConstPtrToMap is not guaranteed to be non-zero at runtime, so jeq %r1, 0
-# must not constant-fold away the taken branch.
+# ConstPtrToMap cannot be compared with 0, so `jeq %r1, 0` is rejected directly
+# rather than constant-folded. The invalid taken branch is kept as defense-in-depth.
 -- asm
 lddw %r1, map[0]
 jeq %r1, 0, +2
@@ -8,4 +8,4 @@ exit
 ldxdw %r0, [%r10-8]
 exit
 -- error
-reading unwritten value from the stack
+at PC 2: non permitted comparison

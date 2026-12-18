@@ -12,6 +12,7 @@ group("tests") {
     "bin:tests",
     "tests",
     "//zircon/kernel:tests",
+    "//zircon/skills/kernel-review:tests",
     "//zircon/skills/zpo:tests",
     "//zircon/system/ulib:tests",
     "//zircon/system/utest:tests",
@@ -32,6 +33,7 @@ bazel_test_suite("bazel_tests") {
     "//src/zircon/tests/entropy:entropy-bootfs-test",
     "//src/zircon/tests/exception:exception-bootfs-test",
     "//src/zircon/tests/futex-ownership:futex-ownership-bootfs-test",
+    "//src/zircon/tests/kcounter:kcounter-bootfs-test",
     "//src/zircon/tests/thread-state:thread-state-bootfs-test",
     "//src/zircon/tests/time:time-bootfs-test",
     "//src/zircon/tests/vdso:vdso-base-bootfs-test",
@@ -42,6 +44,12 @@ bazel_test_suite("bazel_tests") {
     # next-vdso tests syscalls marked [testonly], which aren't generated when
     # exclude_testonly_syscalls is true.
     exclude_tests += [ "//src/zircon/tests/next-vdso/..." ]
+  }
+  if (is_asan) {
+    exclude_tests += [
+      # TODO: Enable this on ASAN once it supports shared processes.
+      "//src/zircon/tests/restricted-mode-shared/basic:restricted-mode-shared-test",
+    ]
   }
 }
 
@@ -55,6 +63,7 @@ bazel_test_suite("bazel_bootfs_tests") {
     "//src/zircon/tests/entropy:entropy-bootfs-test",
     "//src/zircon/tests/exception:exception-bootfs-test",
     "//src/zircon/tests/futex-ownership:futex-ownership-bootfs-test",
+    "//src/zircon/tests/kcounter:kcounter-bootfs-test",
     "//src/zircon/tests/thread-state:thread-state-bootfs-test",
     "//src/zircon/tests/time:time-bootfs-test",
     "//src/zircon/tests/vdso:vdso-base-bootfs-test",

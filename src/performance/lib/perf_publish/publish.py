@@ -158,10 +158,6 @@ class CatapultConverter:
         self._fuchsia_expected_metric_names_dest_dir = (
             fuchsia_expected_metric_names_dest_dir
         )
-        if runtime_deps_dir:
-            self._runtime_deps_dir = runtime_deps_dir
-        else:
-            self._runtime_deps_dir = get_associated_runtime_deps_dir(__file__)
 
         self._upload_enabled: bool = True
         if master is None and bot is None:
@@ -218,7 +214,7 @@ class CatapultConverter:
             expected_metric_names_filename,
             fuchsia_perf_file_paths,
             test_data_module=test_data_module,
-            runtime_deps_dir=self._runtime_deps_dir,
+            runtime_deps_dir=runtime_deps_dir,
         )
 
         self._results_path = os.path.join(
@@ -341,7 +337,8 @@ class CatapultConverter:
     def run(self) -> None:
         """Publishes the given metrics."""
         with as_file(files(data).joinpath("catapult_converter")) as f:
-            f.chmod(f.stat().st_mode | stat.S_IEXEC)
+            if not os.access(f, os.X_OK):
+                f.chmod(f.stat().st_mode | stat.S_IEXEC)
             args = self._args()
             _LOGGER.info(f'Performance: Running {f} {" ".join(args)}')
             self._subprocess_check_call([str(f)] + args)
@@ -354,7 +351,7 @@ class CatapultConverter:
         expected_metric_names_file: str | os.PathLike[str],
         input_files: Sequence[str],
         test_data_module: types.ModuleType | None,
-        runtime_deps_dir: str | os.PathLike[str],
+        runtime_deps_dir: str | os.PathLike[str] | None,
     ) -> tuple[bool, Set[str]]:
         metrics = self._extract_perf_file_metrics(input_files)
         if self._fuchsia_expected_metric_names_dest_dir is None:
@@ -371,8 +368,15 @@ class CatapultConverter:
                         filepath
                     )
             else:
+                resolved_runtime_deps_dir = (
+                    runtime_deps_dir
+                    if runtime_deps_dir
+                    else get_associated_runtime_deps_dir(__file__)
+                )
                 metric_allowlist = metrics_allowlist.MetricsAllowlist(
-                    os.path.join(runtime_deps_dir, expected_metric_names_file)
+                    os.path.join(
+                        resolved_runtime_deps_dir, expected_metric_names_file
+                    )
                 )
             metric_allowlist.check(metrics)
             return (

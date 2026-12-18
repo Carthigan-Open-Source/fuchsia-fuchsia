@@ -5,26 +5,31 @@
 //! Host controller and UFS device quirks.
 //!
 //! [`HostQuirks`] describes host controller workarounds known before UniPro setup (from PCI IDs
-//! at bind or host controller manufacturer ID (`HCMID`) after link startup). [`DeviceQuirks`]
-//! describes attached-device workarounds known after reading the Device Descriptor's
-//! `wManufacturerID`.
+//! at bind, board configuration in `meta/ufs-rust-pdev.dml`, or host controller manufacturer ID
+//! (`HCMID`) after link startup). [`DeviceQuirks`] describes attached-device workarounds known
+//! after reading the Device Descriptor's `wManufacturerID`.
 
 use crate::constants::{
     GOOGLE_UFSHCI_MANUFACTURER_ID, INTEL_VENDOR_ID, QEMU_UFS_DEVICE_ID, REDHAT_VENDOR_ID,
     SAMSUNG_MANUFACTURER_ID,
 };
 
-/// Host controller quirks detected from PCI IDs or the host controller manufacturer ID (`HCMID`).
+/// Host controller quirks detected from PCI IDs, board configuration, or the host controller
+/// manufacturer ID (`HCMID`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HostQuirks {
     /// Intel host: 19.2 MHz `bRefClkFreq` and link timing workarounds.
     pub intel: bool,
     /// QEMU: skip UniPro attribute setup, power mode change, auto-hibernate, and all power
-    /// management (`LinkIdle`, runtime `Sleep`, suspend/resume).
+    /// management (`LinkIdle`, runtime `Sleep`, suspend/resume), and accept `OCS = 1` on
+    /// `Invalid INDEX` (`0xFC`) Unit Descriptor discovery queries.
     pub qemu: bool,
     /// Increment local `PA_TActivate` by 1 granularity unit after link startup on hosts whose reset
     /// default leaves too little PHY wake margin on hibernate exit.
     pub increment_host_pa_tactivate: bool,
+    /// Minimum delay in microseconds to wait asynchronously after `DME_LINKSTARTUP` succeeds before
+    /// issuing the first UTP command (`NOP OUT`); `0` disables the wait.
+    pub post_link_startup_delay_us: u32,
 }
 
 impl HostQuirks {
@@ -40,6 +45,7 @@ impl HostQuirks {
             intel: !qemu && vendor_id == INTEL_VENDOR_ID,
             qemu,
             increment_host_pa_tactivate: false,
+            post_link_startup_delay_us: 0,
         }
     }
 
@@ -56,6 +62,17 @@ impl HostQuirks {
     pub fn with_bump_host_tactivate(mut self, bump: bool) -> Self {
         self.increment_host_pa_tactivate |= bump;
         self
+    }
+
+    /// Configures the post-link-startup settle delay in microseconds (`0` disables the wait).
+    pub fn with_post_link_startup_delay_us(mut self, delay_us: u32) -> Self {
+        self.post_link_startup_delay_us = delay_us;
+        self
+    }
+
+    /// Returns the post-link-startup settle delay (`ZERO` when disabled).
+    pub fn post_link_startup_delay(self) -> zx::MonotonicDuration {
+        zx::MonotonicDuration::from_micros(i64::from(self.post_link_startup_delay_us))
     }
 }
 
@@ -142,11 +159,33 @@ mod tests {
         );
         assert_eq!(
             HostQuirks::from_pci_ids(INTEL_VENDOR_ID, 0x98FA).with_bump_host_tactivate(true),
-            HostQuirks { intel: true, qemu: false, increment_host_pa_tactivate: true }
+            HostQuirks {
+                intel: true,
+                qemu: false,
+                increment_host_pa_tactivate: true,
+                post_link_startup_delay_us: 0,
+            }
         );
         assert_eq!(
             HostQuirks::from_pci_ids(0x144D, 0x0001).with_bump_host_tactivate(false),
             HostQuirks::default()
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_host_quirks_with_post_link_startup_delay_us() {
+        assert_eq!(HostQuirks::for_pdev().post_link_startup_delay(), zx::MonotonicDuration::ZERO);
+        let delayed = HostQuirks::for_pdev()
+            .with_post_link_startup_delay_us(5_000)
+            .with_host_manufacturer_id(GOOGLE_UFSHCI_MANUFACTURER_ID);
+        assert_eq!(delayed.post_link_startup_delay_us, 5_000);
+        assert_eq!(delayed.post_link_startup_delay(), zx::MonotonicDuration::from_micros(5_000));
+        assert!(delayed.increment_host_pa_tactivate);
+
+        let max_delay = HostQuirks::for_pdev().with_post_link_startup_delay_us(u32::MAX);
+        assert_eq!(
+            max_delay.post_link_startup_delay(),
+            zx::MonotonicDuration::from_micros(i64::from(u32::MAX))
         );
     }
 

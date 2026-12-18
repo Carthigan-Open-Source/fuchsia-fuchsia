@@ -9,8 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 
 def merge_bcr_registry(src_bcr_dir: Path, dst_bcr_dir: Path) -> None:

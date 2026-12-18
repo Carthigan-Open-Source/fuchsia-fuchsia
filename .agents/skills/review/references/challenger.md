@@ -42,7 +42,9 @@ it via `git show <rev>:<path>` (or `jj file show -r <rev> <path>`).
 When `draft_findings.json` includes `/COMMIT_MSG` findings, read the literal
 commit message and that commit's own `--stat` and diff (using `-C <repo_root>` /
 `-R <repo_root>`, or `-r @` for a `jj` working copy), rather than rejecting them
-because `/COMMIT_MSG` does not appear in file diffs. Judge commit-message
+because `/COMMIT_MSG` does not appear in file diffs. Also read
+`<fuchsia.git root>/docs/contribute/commit-message-style-guide.md` so candidate
+findings are checked against the canonical guide, and judge commit-message
 completeness strictly on the literal commit message text, not on conversation
 context in `intent summary`.
 

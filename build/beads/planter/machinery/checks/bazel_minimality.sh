@@ -336,7 +336,7 @@ for _raw_u in git_lines(["ls-files", "--others", "--exclude-standard"]):
     _ws_u = pcl.to_workspace_path(_raw_u, repo_prefix)
     if (
         not _ws_u
-        or _ws_u.startswith("third_party/bazel_vendor/")
+        or _ws_u.startswith(("third_party/bazel_vendor/", "build/info/jiri_generated/"))
         or "/__pycache__/" in _ws_u
         or _ws_u.startswith("__pycache__/")
         or _ws_u.endswith(".pyc")
@@ -355,6 +355,7 @@ if _env_changed is not None:
             )
         )
         and ("/" in ws_l or not re.fullmatch(r"CoderReport[\w.-]*\.json", ws_l))
+        and not l.strip().startswith("build/info/jiri_generated/")
     }
     untracked = [f for f in untracked if f in changed]
 else:
@@ -1324,6 +1325,9 @@ def is_surgical_upstream_dep_repair(norm: str) -> bool:
             extra.add("alwayslink")
         return {"hdrs", "visibility"} | extra
 
+    zx_host_public_deps = {"//zircon/system/public", "//sdk/lib/zircon-assert"}
+    zx_host_rules = {"idk_cc_source_library_zx", "fx_cc_source_library_zx"}
+
     def _non_repair_attrs(tree):
         snap = []
         for stmt in tree.body:
@@ -1333,15 +1337,43 @@ def is_surgical_upstream_dep_repair(norm: str) -> bool:
             if fn in ancillary_repair_fns:
                 continue
             skip_attrs = _repairable_attrs_for_rule(fn)
-            kws = {
-                kw.arg: ast.dump(kw.value)
-                for kw in stmt.value.keywords
-                if kw.arg not in skip_attrs
-            }
-            snap.append((_canon_repair_rule(fn), kws))
+            kws = {}
+            zx_nfd = set()
+            for kw in stmt.value.keywords:
+                if kw.arg in skip_attrs:
+                    continue
+                if (
+                    kw.arg == "non_fuchsia_deps"
+                    and fn in zx_host_rules
+                    and isinstance(kw.value, ast.List)
+                    and all(
+                        isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        for elt in kw.value.elts
+                    )
+                ):
+                    kept = [
+                        elt
+                        for elt in kw.value.elts
+                        if elt.value not in zx_host_public_deps
+                    ]
+                    zx_nfd = {
+                        elt.value
+                        for elt in kw.value.elts
+                        if elt.value in zx_host_public_deps
+                    }
+                    if kept:
+                        kws[kw.arg] = ast.dump(ast.List(elts=kept, ctx=kw.value.ctx))
+                    continue
+                kws[kw.arg] = ast.dump(kw.value)
+            snap.append((_canon_repair_rule(fn), kws, zx_nfd))
         return snap
 
-    return _non_repair_attrs(base_tree) == _non_repair_attrs(cur_tree)
+    base_snap = _non_repair_attrs(base_tree)
+    cur_snap = _non_repair_attrs(cur_tree)
+    return len(base_snap) == len(cur_snap) and all(
+        b_fn == c_fn and b_kws == c_kws and b_zx.issubset(c_zx)
+        for (b_fn, b_kws, b_zx), (c_fn, c_kws, c_zx) in zip(base_snap, cur_snap)
+    )
 
 
 # Check whether a deleted out-of-package .cml file was referenced by an in-scope
@@ -4862,6 +4894,12 @@ for rel_path, full_path in bazel_files:
             if inner == outer or inner not in libs:
                 continue
             r_id, k_strs, _ = libs[inner]
+            # Do not ask to fold/rename a pre-existing BUILD.bazel target or remove a pre-existing
+            # alias: dropping pre-existing targets violates migration_sanity/dropped_preexisting_bazel_target.
+            if is_preexisting_target_attr(r_id, inner) or (
+                outer in aliases and is_preexisting_target_attr("alias", outer)
+            ):
+                continue
             if r_id.startswith(("rustc_", "rust_")):
                 eff_crate = k_strs.get("crate_name", inner)
                 if eff_crate != outer and eff_crate != outer.replace("-", "_"):
@@ -4917,13 +4955,42 @@ for rel_path, full_path in bazel_files:
                         ext_files.append(ws_f)
             if ext_files:
                 continue
-            _emit(findings, "redundant_forwarding_alias", "error", rel_path, alias_line, f"Target '{outer}' (`alias` to `:{inner}`) and '{inner}' (`{r_id}`) in "
+            if outer in aliases:
+                msg = (
+                    f"Target '{outer}' (`alias` to `:{inner}`) and '{inner}' (`{r_id}`) in "
                     f"'{rel_path}' preserve a redundant single-target forwarding indirection "
-                    f"when no external caller depends on `//{pkg_dir}:{inner}`.", f"Fold `:{inner}` directly into `{r_id}(name = \"{outer}\", ...)` in "
+                    f"when no external caller depends on `//{pkg_dir}:{inner}`."
+                )
+                rem = (
+                    f"Fold `:{inner}` directly into `{r_id}(name = \"{outer}\", ...)` in "
                     f"'{rel_path}' (removing `alias(name = \"{outer}\")`, omitting `crate_name` "
                     f"when it matches `{outer}`, updating any same-package unit test "
                     f"`crate = \":{outer}\"`, and removing `group(\"{outer}\")` from "
-                    f"'{pkg_dir}/BUILD.gn'), then re-run `fx bazel2gn -d {pkg_dir}`.")
+                    f"'{pkg_dir}/BUILD.gn'), then re-run `fx bazel2gn -d {pkg_dir}`."
+                )
+            else:
+                msg = (
+                    f"Target '{inner}' (`{r_id}` with `crate_name = \"{outer}\"`) in "
+                    f"'{rel_path}' and `group(\"{outer}\")` in '{pkg_dir}/BUILD.gn' preserve "
+                    f"a redundant single-target forwarding indirection when no external caller "
+                    f"depends on `//{pkg_dir}:{inner}`."
+                )
+                rem = (
+                    f"Fold `:{inner}` directly into `{r_id}(name = \"{outer}\", ...)` in "
+                    f"'{rel_path}' (omitting `crate_name` when it matches `{outer}`, updating "
+                    f"any same-package unit test `crate = \":{outer}\"`, and removing "
+                    f"`group(\"{outer}\")` from '{pkg_dir}/BUILD.gn'), then re-run "
+                    f"`fx bazel2gn -d {pkg_dir}`."
+                )
+            _emit(
+                findings,
+                "redundant_forwarding_alias",
+                "error",
+                rel_path,
+                alias_line,
+                msg,
+                rem,
+            )
 
     # Check for commented-out dependency or source entries carried over into BUILD.bazel lists.
     def check_commented_out_deps(tree_node):
@@ -6227,10 +6294,25 @@ for rel_path, full_path in bazel_files:
                 "//build/bazel/rules/cc:fx_cc_binary.bzl",
                 "build/bazel/rules/cc/fx_cc_binary.bzl",
             ),
+            "cc_shared_library": (
+                "fx_cc_shared_library",
+                "//build/bazel/rules/cc:fx_cc_shared_library.bzl",
+                "build/bazel/rules/cc/fx_cc_shared_library.bzl",
+            ),
+            "cc_test": (
+                "fx_cc_binary",
+                "//build/bazel/rules/cc:fx_cc_binary.bzl",
+                "build/bazel/rules/cc/fx_cc_binary.bzl",
+            ),
             "rust_library": (
                 "rustc_library",
                 "//build/bazel/rules/rust:rustc_library.bzl",
                 "build/bazel/rules/rust/rustc_library.bzl",
+            ),
+            "rust_library_group": (
+                "rustc_library_group",
+                "//build/bazel/rules/rust:rustc_library_group.bzl",
+                "build/bazel/rules/rust/rustc_library_group.bzl",
             ),
             "rust_binary": (
                 "rustc_binary",
@@ -6266,12 +6348,40 @@ for rel_path, full_path in bazel_files:
             wrapper_rule, wrapper_bzl, wrapper_path = UNWRAPPED_FUCHSIA_RULES[rule_name]
             if os.path.isfile(os.path.join(workdir, wrapper_path)):
                 pkg_d = os.path.dirname(rel_path).strip("/")
-                _emit(findings, "unwrapped_external_language_rule", "error", rel_path, getattr(node, "lineno", 1), f"Target '{target_name}' in '{rel_path}' uses unwrapped `{rule_name}()` "
-                        f"instead of the Fuchsia-specific wrapper `{wrapper_rule}()` from "
-                        f"`{wrapper_bzl}` (see "
-                        "https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/common#use_fuchsia-specific_wrappers).", f"Replace `load(..., \"{rule_name}\")` and `{rule_name}(...)` in "
-                        f"'{rel_path}' with `load(\"{wrapper_bzl}\", \"{wrapper_rule}\")` and "
-                        f"`{wrapper_rule}(...)`, then re-run `fx bazel2gn -d {pkg_d}` if dual-building.")
+                _wrap_zx_hint = (
+                    " (or `fx_cc_{source,static}_library_zx()` for Zircon libraries)"
+                    if rule_name == "cc_library"
+                    else (
+                        " (or `fx_cc_shared_library_zx()` for Zircon libraries)"
+                        if rule_name == "cc_shared_library"
+                        else ""
+                    )
+                )
+                _wrap_msg = (
+                    f"Target '{target_name}' in '{rel_path}' uses unwrapped `{rule_name}()` "
+                    f"instead of the Fuchsia-specific wrapper `{wrapper_rule}()`{_wrap_zx_hint} "
+                    f"from `{wrapper_bzl}` (see "
+                    "https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/common"
+                    "#use-fuchsia-specific-wrappers)."
+                )
+                _wrap_rem = (
+                    f"Load `{wrapper_rule}` from `{wrapper_bzl}` and use `{wrapper_rule}(...)`"
+                    f"{_wrap_zx_hint} for target '{target_name}' in '{rel_path}'. Keep any "
+                    f"pre-existing `load(..., \"{rule_name}\")` only if untouched allowlisted "
+                    f"target(s) in the same file still call `{rule_name}()` (do not rewrite "
+                    "untouched allowlisted targets; shac suppresses the upstream `load()` once "
+                    f"only allowlisted targets call it), then re-run `fx bazel2gn -d {pkg_d}` "
+                    "if dual-building."
+                )
+                _emit(
+                    findings,
+                    "unwrapped_external_language_rule",
+                    "error",
+                    rel_path,
+                    getattr(node, "lineno", 1),
+                    _wrap_msg,
+                    _wrap_rem,
+                )
 
         # 1. Redundant crate_name matching name (or name with '-' -> '_').
         # On rustc_binary, bazel2gn maps crate_name to GN output_name, so crate_name is intentional when output_name is needed.

@@ -156,17 +156,21 @@ void ReleaseFenceManager::OnVsync(uint64_t frame_number, zx::time_monotonic time
 }
 
 void ReleaseFenceManager::MarkAllFramesPresented(zx::time_monotonic timestamp) {
-  direct_scanout_on_screen_ = false;
+  ClearDirectScanoutOnScreen(timestamp);
   if (frame_records_.empty()) {
     return;
   }
+  OnVsync(frame_records_.rbegin()->first, timestamp);
+}
+
+void ReleaseFenceManager::ClearDirectScanoutOnScreen(zx::time_monotonic timestamp) {
+  direct_scanout_on_screen_ = false;
   for (auto& [_, record] : frame_records_) {
     utils::SignalReleaseFences(record->release_fences_to_carry_forward);
     record->release_fences_to_carry_forward.clear();
     utils::SignalCounterFences(record->release_counters_to_carry_forward, timestamp);
     record->release_counters_to_carry_forward.clear();
   }
-  OnVsync(frame_records_.rbegin()->first, timestamp);
 }
 
 bool ReleaseFenceManager::MaybeInvokeFramePresentedCallback(FrameRecord& record) {

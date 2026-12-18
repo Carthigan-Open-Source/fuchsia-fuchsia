@@ -2,16 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/drivers.gni")
-
 config("wlansoftmac_config") {
   include_dirs = [ "." ]
-}
-
-# Kept in GN: CQ check size creep failed (fx repro 8662753026722730049).
-fuchsia_driver_package("wlansoftmac") {
-  package_name = "wlansoftmac"
-  driver_components = [ ":wlansoftmac_driver" ]
 }
 
 group("tests") {

@@ -614,11 +614,24 @@ pub trait SessionManager: 'static {
     /// `offset_map` is an optional client-provided map to adjust the offset/length of FIFO
     /// requests.  If the implementation supports mapping requests, it must forward this back to
     /// [`SessionHelper::new`].
+    ///
+    /// `read_only` indicates whether this connection was opened read-only (e.g. via
+    /// [`BlockServer::handle_requests_read_only`]) and must reject mutating FIFO operations
+    /// (write/trim) with `ZX_ERR_ACCESS_DENIED`. `BlockServer` only passes the per-connection
+    /// flag here; `DeviceFlag::READONLY` from `get_info()` is folded in inside
+    /// [`SessionHelper::new`]. Implementations that bypass [`SessionHelper`] (such as passthrough
+    /// sessions) therefore see `read_only == false` on a `READONLY` device served via
+    /// `handle_requests` and rely on the underlying server to enforce `DeviceFlag::READONLY`.
+    /// When `read_only == true`, a passthrough implementation cannot simply forward via
+    /// `OpenSessionWithOptions` to a writable underlying `Block` handle (which has no read-only
+    /// option); it must serve the session locally with `read_only == true`, forward to a
+    /// read-only `Block` handle, or reject the session (e.g. with `ZX_ERR_NOT_SUPPORTED`).
     fn open_session(
         orchestrator: Arc<Self::Orchestrator>,
         stream: fblock::SessionRequestStream,
         offset_map: OffsetMap,
         block_size: u32,
+        read_only: bool,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Called to get block/partition information for Block::GetInfo, Partition::GetTypeGuid, etc.
@@ -732,15 +745,31 @@ impl<SM: SessionManager> BlockServer<SM> {
     }
 
     /// Called to process requests for fuchsia.storage.block.Block.
-    pub async fn handle_requests(
+    pub async fn handle_requests(&self, requests: fblock::BlockRequestStream) -> Result<(), Error> {
+        self.handle_requests_impl(requests, false).await
+    }
+
+    /// Called to process read-only requests for fuchsia.storage.block.Block.
+    ///
+    /// Responses to `GetInfo` include `DeviceFlag::READONLY`, and mutating operations (write,
+    /// trim, and for volumes, extend and shrink) fail with `ZX_ERR_ACCESS_DENIED`.
+    pub async fn handle_requests_read_only(
+        &self,
+        requests: fblock::BlockRequestStream,
+    ) -> Result<(), Error> {
+        self.handle_requests_impl(requests, true).await
+    }
+
+    async fn handle_requests_impl(
         &self,
         mut requests: fblock::BlockRequestStream,
+        read_only: bool,
     ) -> Result<(), Error> {
         let scope = fasync::Scope::new();
         loop {
             match requests.try_next().await {
                 Ok(Some(request)) => {
-                    if let Some(session) = self.handle_request(request, &scope).await? {
+                    if let Some(session) = self.handle_request(request, &scope, read_only).await? {
                         scope.spawn(session.map(|_| ()));
                     }
                 }
@@ -819,6 +848,7 @@ impl<SM: SessionManager> BlockServer<SM> {
         &self,
         request: fblock::BlockRequest,
         scope: &fasync::Scope,
+        read_only: bool,
     ) -> Result<Option<impl Future<Output = Result<(), Error>> + Send + use<SM>>, Error> {
         match request {
             fblock::BlockRequest::GetInfo { responder } => {
@@ -839,6 +869,9 @@ impl<SM: SessionManager> BlockServer<SM> {
                         (block_count, volume_info.device_flags)
                     }
                 };
+                if read_only {
+                    flags |= fblock::DeviceFlag::READONLY;
+                }
                 if SM::SUPPORTS_DECOMPRESSION {
                     flags |= fblock::DeviceFlag::ZSTD_DECOMPRESSION_SUPPORT;
                 }
@@ -855,6 +888,7 @@ impl<SM: SessionManager> BlockServer<SM> {
                     session.into_stream(),
                     OffsetMap::empty(),
                     self.block_size,
+                    read_only,
                 )));
             }
             fblock::BlockRequest::OpenSessionWithOptions {
@@ -884,6 +918,7 @@ impl<SM: SessionManager> BlockServer<SM> {
                     session.into_stream(),
                     offset_map,
                     self.block_size,
+                    read_only,
                 )));
             }
             fblock::BlockRequest::ConnectMapper { server_end, responder } => {
@@ -1003,20 +1038,37 @@ impl<SM: SessionManager> BlockServer<SM> {
                 }
             }
             fblock::BlockRequest::Extend { responder, start_slice, slice_count } => {
-                responder.send(zx::Status::result_into_raw(
-                    self.session_manager().extend(start_slice, slice_count).await,
-                ))?;
+                let status = match self.check_volume_writable(read_only) {
+                    Ok(()) => self.session_manager().extend(start_slice, slice_count).await,
+                    Err(e) => Err(e),
+                };
+                responder.send(zx::Status::result_into_raw(status))?;
             }
             fblock::BlockRequest::Shrink { responder, start_slice, slice_count } => {
-                responder.send(zx::Status::result_into_raw(
-                    self.session_manager().shrink(start_slice, slice_count).await,
-                ))?;
+                let status = match self.check_volume_writable(read_only) {
+                    Ok(()) => self.session_manager().shrink(start_slice, slice_count).await,
+                    Err(e) => Err(e),
+                };
+                responder.send(zx::Status::result_into_raw(status))?;
             }
             fblock::BlockRequest::Destroy { responder, .. } => {
                 responder.send(zx::sys::ZX_ERR_NOT_SUPPORTED)?;
             }
         }
         Ok(None)
+    }
+
+    fn check_volume_writable(&self, read_only: bool) -> Result<(), zx::Status> {
+        let info = self.device_info();
+        if read_only || info.device_flags().contains(fblock::DeviceFlag::READONLY) {
+            if matches!(info.as_ref(), DeviceInfo::Volume(_)) {
+                Err(zx::Status::ACCESS_DENIED)
+            } else {
+                Err(zx::Status::NOT_SUPPORTED)
+            }
+        } else {
+            Ok(())
+        }
     }
 
     fn device_info(&self) -> Cow<'_, DeviceInfo> {
@@ -1077,6 +1129,7 @@ struct SessionHelper<SM: SessionManager> {
     offset_map: OffsetMap,
     max_transfer_blocks: Option<NonZero<u32>>,
     block_size: u32,
+    read_only: bool,
     peer_fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest>,
     vmos: Mutex<BTreeMap<u16, RegisteredVmo>>,
     keys: Arc<SessionKeySlots>,
@@ -1124,7 +1177,15 @@ impl<SM: SessionManager> SessionHelper<SM> {
         offset_map: OffsetMap,
         max_transfer_blocks: Option<NonZero<u32>>,
         block_size: u32,
+        read_only: bool,
     ) -> Result<(Self, zx::Fifo<BlockFifoRequest, BlockFifoResponse>), zx::Status> {
+        let read_only = read_only
+            || orchestrator
+                .as_ref()
+                .borrow()
+                .get_info()
+                .device_flags()
+                .contains(fblock::DeviceFlag::READONLY);
         let (peer_fifo, fifo) = zx::Fifo::create(16)?;
         Ok((
             Self {
@@ -1132,6 +1193,7 @@ impl<SM: SessionManager> SessionHelper<SM> {
                 offset_map,
                 max_transfer_blocks,
                 block_size,
+                read_only,
                 peer_fifo,
                 vmos: Mutex::default(),
                 keys: Arc::new(SessionKeySlots::default()),
@@ -1301,6 +1363,9 @@ impl<SM: SessionManager> SessionHelper<SM> {
                         },
                     },
                     BlockOpcode::Write => {
+                        if self.read_only {
+                            return Err(zx::Status::ACCESS_DENIED);
+                        }
                         let mut options = WriteOptions {
                             inline_crypto: self.resolve_inline_crypto(
                                 flags,
@@ -1327,10 +1392,15 @@ impl<SM: SessionManager> SessionHelper<SM> {
                         }
                     }
                     BlockOpcode::Flush => Operation::Flush,
-                    BlockOpcode::Trim => Operation::Trim {
-                        device_block_offset: request.dev_offset,
-                        block_count: request.length,
-                    },
+                    BlockOpcode::Trim => {
+                        if self.read_only {
+                            return Err(zx::Status::ACCESS_DENIED);
+                        }
+                        Operation::Trim {
+                            device_block_offset: request.dev_offset,
+                            block_count: request.length,
+                        }
+                    }
                     BlockOpcode::CloseVmo => Operation::CloseVmo,
                 })
             });
@@ -2019,7 +2089,7 @@ mod tests {
 
     fn test_device_info() -> DeviceInfo {
         DeviceInfo::Partition(PartitionInfo {
-            device_flags: fblock::DeviceFlag::READONLY
+            device_flags: fblock::DeviceFlag::REMOVABLE
                 | fblock::DeviceFlag::BARRIER_SUPPORT
                 | fblock::DeviceFlag::FUA_SUPPORT,
             max_transfer_blocks: NonZero::new(MAX_TRANSFER_BLOCKS),
@@ -2147,7 +2217,7 @@ mod tests {
                 assert_eq!(block_info.block_count, expected_info.block_count().unwrap());
                 assert_eq!(
                     block_info.flags,
-                    fblock::DeviceFlag::READONLY
+                    fblock::DeviceFlag::REMOVABLE
                         | fblock::DeviceFlag::ZSTD_DECOMPRESSION_SUPPORT
                         | fblock::DeviceFlag::BARRIER_SUPPORT
                         | fblock::DeviceFlag::FUA_SUPPORT
@@ -5414,5 +5484,392 @@ mod tests {
         assert!(session_keys.contains(3));
         registry.revoke_key_slots(&[3]);
         assert!(!session_keys.contains(3));
+    }
+
+    #[fuchsia::test]
+    async fn test_read_only_device_flag_rejects_write_and_trim() {
+        struct ReadOnlyInterface;
+        impl super::async_interface::Interface for ReadOnlyInterface {
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(DeviceInfo::Partition(PartitionInfo {
+                    device_flags: fblock::DeviceFlag::READONLY | fblock::DeviceFlag::TRIM_SUPPORT,
+                    max_transfer_blocks: NonZero::new(MAX_TRANSFER_BLOCKS),
+                    start_block_offset: Some(0),
+                    block_count: 100,
+                    type_guid: [1; 16],
+                    instance_guid: [2; 16],
+                    name: "ro".to_string(),
+                    flags: Some(0),
+                }))
+            }
+            async fn read(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: ReadOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn write(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: WriteOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                unreachable!("write must be rejected on READONLY devices");
+            }
+            async fn flush(&self, _trace_flow_id: TraceFlowId) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn trim(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                unreachable!("trim must be rejected on READONLY devices");
+            }
+        }
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
+        let block_server = BlockServer::new(BLOCK_SIZE, Arc::new(ReadOnlyInterface));
+        futures::join!(
+            async {
+                block_server.handle_requests(stream).await.unwrap();
+            },
+            async {
+                let info = proxy.get_info().await.unwrap().unwrap();
+                assert!(info.flags.contains(fblock::DeviceFlag::READONLY));
+
+                let (session_proxy, server) =
+                    fidl::endpoints::create_proxy::<fblock::SessionMarker>();
+                proxy.open_session(server).unwrap();
+                let vmo = zx::Vmo::create(zx::system_get_page_size() as u64).unwrap();
+                let vmo_id = session_proxy
+                    .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut fifo =
+                    fasync::Fifo::from_fifo(session_proxy.get_fifo().await.unwrap().unwrap());
+                let (mut reader, mut writer) = fifo.async_io();
+
+                for (reqid, opcode, expected) in [
+                    (1, BlockOpcode::Read, Ok(())),
+                    (2, BlockOpcode::Write, Err(zx::Status::ACCESS_DENIED)),
+                    (3, BlockOpcode::Trim, Err(zx::Status::ACCESS_DENIED)),
+                    (4, BlockOpcode::Flush, Ok(())),
+                ] {
+                    writer
+                        .write_entries(&BlockFifoRequest {
+                            command: BlockFifoCommand {
+                                opcode: opcode.into_primitive(),
+                                ..Default::default()
+                            },
+                            reqid,
+                            vmoid: vmo_id.id,
+                            dev_offset: 0,
+                            length: if opcode == BlockOpcode::Flush { 0 } else { 1 },
+                            vmo_offset: 0,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    let mut response = BlockFifoResponse::default();
+                    reader.read_entries(&mut response).await.unwrap();
+                    assert_eq!(response.reqid, reqid);
+                    assert_eq!(zx::Status::ok(response.status), expected);
+                }
+
+                drop(session_proxy);
+                drop(proxy);
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_requests_read_only() {
+        let block_server = Arc::new(BlockServer::new(
+            BLOCK_SIZE,
+            Arc::new(MockInterface {
+                read_hook: Some(Box::new(|_, _, _, _| Box::pin(async { Ok(()) }))),
+                write_hook: Some(Box::new(|_| Box::pin(async { Ok(()) }))),
+                ..MockInterface::default()
+            }),
+        ));
+        let (ro_proxy, ro_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
+        let (rw_proxy, rw_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
+
+        let ro_server = block_server.clone();
+        let rw_server = block_server.clone();
+        futures::join!(
+            async move {
+                ro_server.handle_requests_read_only(ro_stream).await.unwrap();
+            },
+            async move {
+                rw_server.handle_requests(rw_stream).await.unwrap();
+            },
+            async move {
+                let ro_info = ro_proxy.get_info().await.unwrap().unwrap();
+                assert!(ro_info.flags.contains(fblock::DeviceFlag::READONLY));
+                let rw_info = rw_proxy.get_info().await.unwrap().unwrap();
+                assert!(!rw_info.flags.contains(fblock::DeviceFlag::READONLY));
+
+                // Both OpenSession and OpenSessionWithOptions on the read-only handle must reject
+                // writes and trims with ACCESS_DENIED while allowing reads and flushes.
+                for use_options in [false, true] {
+                    let (session_proxy, server) =
+                        fidl::endpoints::create_proxy::<fblock::SessionMarker>();
+                    if use_options {
+                        ro_proxy
+                            .open_session_with_options(
+                                server,
+                                &[fblock::BlockOffsetMapping {
+                                    target_block_offset: 0,
+                                    length: 10,
+                                }],
+                            )
+                            .unwrap();
+                    } else {
+                        ro_proxy.open_session(server).unwrap();
+                    }
+                    let vmo = zx::Vmo::create(zx::system_get_page_size() as u64).unwrap();
+                    let vmo_id = session_proxy
+                        .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut fifo =
+                        fasync::Fifo::from_fifo(session_proxy.get_fifo().await.unwrap().unwrap());
+                    let (mut reader, mut writer) = fifo.async_io();
+
+                    for (reqid, opcode, expected) in [
+                        (1, BlockOpcode::Read, Ok(())),
+                        (2, BlockOpcode::Write, Err(zx::Status::ACCESS_DENIED)),
+                        (3, BlockOpcode::Trim, Err(zx::Status::ACCESS_DENIED)),
+                        (4, BlockOpcode::Flush, Ok(())),
+                    ] {
+                        writer
+                            .write_entries(&BlockFifoRequest {
+                                command: BlockFifoCommand {
+                                    opcode: opcode.into_primitive(),
+                                    ..Default::default()
+                                },
+                                reqid,
+                                vmoid: vmo_id.id,
+                                dev_offset: 0,
+                                length: if opcode == BlockOpcode::Flush { 0 } else { 1 },
+                                vmo_offset: 0,
+                                ..Default::default()
+                            })
+                            .await
+                            .unwrap();
+                        let mut response = BlockFifoResponse::default();
+                        reader.read_entries(&mut response).await.unwrap();
+                        assert_eq!(response.reqid, reqid);
+                        assert_eq!(zx::Status::ok(response.status), expected);
+                    }
+
+                    // A grouped FIFO request containing a write must fail with ACCESS_DENIED.
+                    writer
+                        .write_entries(&[
+                            BlockFifoRequest {
+                                command: BlockFifoCommand {
+                                    opcode: BlockOpcode::Read.into_primitive(),
+                                    flags: BlockIoFlag::GROUP_ITEM.bits(),
+                                    ..Default::default()
+                                },
+                                group: 1,
+                                vmoid: vmo_id.id,
+                                dev_offset: 0,
+                                length: 1,
+                                vmo_offset: 0,
+                                ..Default::default()
+                            },
+                            BlockFifoRequest {
+                                command: BlockFifoCommand {
+                                    opcode: BlockOpcode::Write.into_primitive(),
+                                    flags: (BlockIoFlag::GROUP_ITEM | BlockIoFlag::GROUP_LAST)
+                                        .bits(),
+                                    ..Default::default()
+                                },
+                                reqid: 5,
+                                group: 1,
+                                vmoid: vmo_id.id,
+                                dev_offset: 0,
+                                length: 1,
+                                vmo_offset: 0,
+                                ..Default::default()
+                            },
+                        ])
+                        .await
+                        .unwrap();
+                    let mut group_resp = BlockFifoResponse::default();
+                    reader.read_entries(&mut group_resp).await.unwrap();
+                    assert_eq!(group_resp.reqid, 5);
+                    assert_eq!(group_resp.group, 1);
+                    assert_eq!(zx::Status::ok(group_resp.status), Err(zx::Status::ACCESS_DENIED));
+                }
+
+                // Extend/Shrink on a non-volume partition remain NOT_SUPPORTED.
+                assert_eq!(
+                    zx::Status::ok(ro_proxy.extend(0, 1).await.unwrap()),
+                    Err(zx::Status::NOT_SUPPORTED)
+                );
+                assert_eq!(
+                    zx::Status::ok(ro_proxy.shrink(0, 1).await.unwrap()),
+                    Err(zx::Status::NOT_SUPPORTED)
+                );
+
+                // Meanwhile, the concurrent read-write handle on the same server still allows
+                // writes.
+                let (rw_session, rw_server) =
+                    fidl::endpoints::create_proxy::<fblock::SessionMarker>();
+                rw_proxy.open_session(rw_server).unwrap();
+                let vmo = zx::Vmo::create(zx::system_get_page_size() as u64).unwrap();
+                let vmo_id = rw_session
+                    .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut fifo =
+                    fasync::Fifo::from_fifo(rw_session.get_fifo().await.unwrap().unwrap());
+                let (mut reader, mut writer) = fifo.async_io();
+                writer
+                    .write_entries(&BlockFifoRequest {
+                        command: BlockFifoCommand {
+                            opcode: BlockOpcode::Write.into_primitive(),
+                            ..Default::default()
+                        },
+                        reqid: 1,
+                        vmoid: vmo_id.id,
+                        dev_offset: 0,
+                        length: 1,
+                        vmo_offset: 0,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                let mut response = BlockFifoResponse::default();
+                reader.read_entries(&mut response).await.unwrap();
+                assert_eq!(zx::Status::ok(response.status), Ok(()));
+
+                drop(rw_session);
+                drop(ro_proxy);
+                drop(rw_proxy);
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_read_only_volume_rejects_extend_and_shrink() {
+        struct VolumeInterface {
+            device_flags: fblock::DeviceFlag,
+        }
+        impl super::async_interface::Interface for VolumeInterface {
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(DeviceInfo::Volume(super::VolumeInfo {
+                    device_flags: self.device_flags,
+                    max_transfer_blocks: None,
+                    type_guid: [1; 16],
+                    instance_guid: [2; 16],
+                    name: "vol".to_string(),
+                    flags: 0,
+                }))
+            }
+            async fn read(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: ReadOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn write(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: WriteOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                unreachable!();
+            }
+            async fn flush(&self, _trace_flow_id: TraceFlowId) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn trim(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                unreachable!();
+            }
+            async fn extend(&self, _start_slice: u64, _slice_count: u64) -> Result<(), zx::Status> {
+                unreachable!("extend must be rejected on read-only volumes");
+            }
+            async fn shrink(&self, _start_slice: u64, _slice_count: u64) -> Result<(), zx::Status> {
+                unreachable!("shrink must be rejected on read-only volumes");
+            }
+        }
+
+        // Case 1: Writable volume served via handle_requests_read_only.
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
+        let block_server = BlockServer::new(
+            BLOCK_SIZE,
+            Arc::new(VolumeInterface { device_flags: fblock::DeviceFlag::empty() }),
+        );
+        futures::join!(
+            async {
+                block_server.handle_requests_read_only(stream).await.unwrap();
+            },
+            async {
+                assert_eq!(
+                    zx::Status::ok(proxy.extend(0, 1).await.unwrap()),
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+                assert_eq!(
+                    zx::Status::ok(proxy.shrink(0, 1).await.unwrap()),
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+                drop(proxy);
+            }
+        );
+
+        // Case 2: DeviceFlag::READONLY volume served via handle_requests.
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
+        let block_server = BlockServer::new(
+            BLOCK_SIZE,
+            Arc::new(VolumeInterface { device_flags: fblock::DeviceFlag::READONLY }),
+        );
+        futures::join!(
+            async {
+                block_server.handle_requests(stream).await.unwrap();
+            },
+            async {
+                assert_eq!(
+                    zx::Status::ok(proxy.extend(0, 1).await.unwrap()),
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+                assert_eq!(
+                    zx::Status::ok(proxy.shrink(0, 1).await.unwrap()),
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+                drop(proxy);
+            }
+        );
     }
 }

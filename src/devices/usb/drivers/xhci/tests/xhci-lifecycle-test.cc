@@ -746,7 +746,7 @@ TEST(XhciLifecycleTest, StartFailsOnPartialGetInterruptReleasesPriorIrq) {
 
   zx::result<> start_result = driver_test.StartDriverWithCustomStartArgs(
       [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); });
-  ASSERT_STATUS(start_result, ZX_ERR_NOT_FOUND);
+  ASSERT_STATUS(start_result, ZX_ERR_OUT_OF_RANGE);
   EXPECT_FALSE(driver_test.driver()->HasDeviceState());
 
   driver_test.RunInEnvironmentTypeContext(

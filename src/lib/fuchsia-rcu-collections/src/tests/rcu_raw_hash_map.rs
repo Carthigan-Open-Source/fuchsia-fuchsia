@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 use crate::rcu_raw_hash_map::*;
-use fuchsia_rcu::{RcuReadScope, rcu_run_callbacks};
+use fuchsia_rcu::{RcuDroppable, RcuReadScope, rcu_run_callbacks};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 
 #[test]
 fn test_rcu_hash_map_custom_hasher() {
@@ -242,4 +244,223 @@ fn test_rcu_hash_map_bucket_lengths() {
 
     std::mem::drop(scope);
     rcu_run_callbacks();
+}
+
+const LIVE_SENTINEL: u64 = 0x55AA_55AA_55AA_55AA;
+const DROPPED_SENTINEL: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+
+#[derive(Debug)]
+struct TrackedValue {
+    state: AtomicU64,
+    key: usize,
+    generation: usize,
+    payload: String,
+    live_count: Arc<AtomicUsize>,
+}
+
+impl TrackedValue {
+    fn new(key: usize, generation: usize, live_count: Arc<AtomicUsize>) -> Self {
+        live_count.fetch_add(1, Ordering::SeqCst);
+        Self {
+            state: AtomicU64::new(LIVE_SENTINEL),
+            key,
+            generation,
+            payload: format!("k={key},g={generation}"),
+            live_count,
+        }
+    }
+
+    fn assert_live(&self, expected_key: usize) {
+        assert_eq!(
+            self.state.load(Ordering::Acquire),
+            LIVE_SENTINEL,
+            "observed dropped TrackedValue for key {expected_key}"
+        );
+        assert_eq!(self.key, expected_key);
+        assert!(self.payload.starts_with("k="));
+    }
+}
+
+impl Clone for TrackedValue {
+    fn clone(&self) -> Self {
+        self.assert_live(self.key);
+        self.live_count.fetch_add(1, Ordering::SeqCst);
+        Self {
+            state: AtomicU64::new(LIVE_SENTINEL),
+            key: self.key,
+            generation: self.generation,
+            payload: self.payload.clone(),
+            live_count: Arc::clone(&self.live_count),
+        }
+    }
+}
+
+impl Drop for TrackedValue {
+    fn drop(&mut self) {
+        let previous = self.state.swap(DROPPED_SENTINEL, Ordering::AcqRel);
+        assert_eq!(previous, LIVE_SENTINEL, "TrackedValue dropped more than once");
+        self.live_count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// SAFETY: `TrackedValue::drop` only updates atomics and frees its owned `String` without blocking
+// or thread affinity.
+unsafe impl RcuDroppable for TrackedValue {}
+
+#[test]
+fn test_rcu_hash_map_drop_accounting() {
+    let live_count = Arc::new(AtomicUsize::new(0));
+    let map = RcuRawHashMap::with_capacity(0);
+    let before_grow = INITIAL_CAPACITY * 2;
+    let num_entries = INITIAL_CAPACITY * 3;
+
+    {
+        let scope = RcuReadScope::new();
+        for key in 0..before_grow {
+            // SAFETY: Single-threaded test has exclusive writer access to `map`.
+            let result = unsafe {
+                map.insert(&scope, key, TrackedValue::new(key, 0, Arc::clone(&live_count)))
+            };
+            assert!(matches!(result, InsertionResult::Inserted(_)));
+        }
+
+        // Capture references before crossing the `grow()` threshold so they stay held across the
+        // table resize and retirement of the old bucket table.
+        assert_eq!(map.bucket_lengths(&scope).len(), INITIAL_CAPACITY);
+        let observed_before_grow: Vec<_> = map.iter(&scope).collect();
+        assert_eq!(observed_before_grow.len(), before_grow);
+
+        for key in before_grow..num_entries {
+            // SAFETY: Single-threaded test has exclusive writer access to `map`.
+            let result = unsafe {
+                map.insert(&scope, key, TrackedValue::new(key, 0, Arc::clone(&live_count)))
+            };
+            assert!(matches!(result, InsertionResult::Inserted(_)));
+        }
+        assert_eq!(map.bucket_lengths(&scope).len(), INITIAL_CAPACITY * 2);
+
+        for (key, value) in &observed_before_grow {
+            value.assert_live(**key);
+        }
+
+        // Hold references across update, remove, and clear to verify reclamation waits for `scope`.
+        let observed_before: Vec<_> = map.iter(&scope).collect();
+        assert_eq!(observed_before.len(), num_entries);
+
+        // SAFETY: Single-threaded test has exclusive writer access to `map`.
+        let updated =
+            unsafe { map.insert(&scope, 0, TrackedValue::new(0, 1, Arc::clone(&live_count))) };
+        assert!(matches!(updated, InsertionResult::Updated(old) if old.generation == 0));
+
+        // SAFETY: Single-threaded test has exclusive writer access to `map`.
+        let removed = unsafe { map.remove(&1) };
+        assert!(matches!(removed, Some(old) if old.generation == 0));
+
+        // SAFETY: Single-threaded test has exclusive writer access to `map`.
+        unsafe { map.clear() };
+        assert!(map.is_empty());
+
+        for (key, value) in observed_before_grow {
+            value.assert_live(*key);
+        }
+        for (key, value) in observed_before {
+            value.assert_live(*key);
+        }
+    }
+
+    drop(map);
+    // Two callback passes drain both retired bucket tables and the entries cleared when those
+    // bucket tables drop.
+    rcu_run_callbacks();
+    rcu_run_callbacks();
+    assert_eq!(live_count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn test_rcu_hash_map_concurrent_updates_removes_and_iter() {
+    const NUM_READER_THREADS: usize = 4;
+    const WRITER_ITERATIONS: usize = 2_000;
+    const KEY_SPACE: usize = 64;
+    const CLEAR_INTERVAL: usize = 500;
+
+    struct SetDoneOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetDoneOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let live_count = Arc::new(AtomicUsize::new(0));
+    let map = RcuRawHashMap::<usize, TrackedValue>::with_capacity(0);
+    let done = AtomicBool::new(false);
+    let start_barrier = Barrier::new(NUM_READER_THREADS + 2);
+
+    std::thread::scope(|thread_scope| {
+        for _ in 0..NUM_READER_THREADS {
+            thread_scope.spawn(|| {
+                start_barrier.wait();
+                loop {
+                    {
+                        let scope = RcuReadScope::new();
+                        for (key, value) in map.iter(&scope) {
+                            value.assert_live(*key);
+                        }
+                        for key in map.keys(&scope) {
+                            if let Some(value) = map.get(&scope, key) {
+                                value.assert_live(*key);
+                            }
+                        }
+                        for value in map.values(&scope) {
+                            value.assert_live(value.key);
+                        }
+                    }
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        }
+
+        thread_scope.spawn(|| {
+            start_barrier.wait();
+            while !done.load(Ordering::Acquire) {
+                rcu_run_callbacks();
+                std::thread::yield_now();
+            }
+        });
+
+        start_barrier.wait();
+        let _mark_done = SetDoneOnDrop(&done);
+        for iteration in 0..WRITER_ITERATIONS {
+            let scope = RcuReadScope::new();
+            let primary_key = iteration % KEY_SPACE;
+            let update_key = (iteration + 1) % KEY_SPACE;
+            // SAFETY: This thread is the sole writer to `map`.
+            unsafe {
+                map.insert(
+                    &scope,
+                    primary_key,
+                    TrackedValue::new(primary_key, iteration, Arc::clone(&live_count)),
+                );
+                map.insert(
+                    &scope,
+                    update_key,
+                    TrackedValue::new(update_key, iteration, Arc::clone(&live_count)),
+                );
+                if iteration % 3 == 0 {
+                    let remove_key = (iteration + 7) % KEY_SPACE;
+                    let _ = map.remove(&remove_key);
+                }
+                if iteration > 0 && iteration % CLEAR_INTERVAL == 0 {
+                    map.clear();
+                }
+            }
+        }
+    });
+
+    drop(map);
+    rcu_run_callbacks();
+    rcu_run_callbacks();
+    assert_eq!(live_count.load(Ordering::SeqCst), 0);
 }

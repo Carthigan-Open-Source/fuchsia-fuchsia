@@ -198,6 +198,9 @@ struct MockRunnerInner {
     controller_control_handles: HashMap<Koid, fcrunner::ComponentControllerControlHandle>,
 
     last_checker: Option<ScopedPolicyChecker>,
+
+    #[cfg(not(feature = "src_model_tests"))]
+    connect_count: usize,
 }
 
 pub struct MockRunner {
@@ -225,6 +228,8 @@ impl MockRunner {
                 controller_abort_handles: HashMap::new(),
                 controller_control_handles: HashMap::new(),
                 last_checker: None,
+                #[cfg(not(feature = "src_model_tests"))]
+                connect_count: 0,
                 controller_response_fns: HashMap::new(),
             }),
         }
@@ -240,6 +245,12 @@ impl MockRunner {
     #[cfg(not(feature = "src_model_tests"))]
     pub fn cause_failure(&self, name: &str) {
         self.add_failing_url(&format!("test:///{}", name))
+    }
+
+    /// Returns the number of times a channel was opened to this runner.
+    #[cfg(not(feature = "src_model_tests"))]
+    pub fn connect_count(&self) -> usize {
+        self.inner.lock().connect_count
     }
 
     /// Register `function` to serve the outgoing directory of component with `url`.
@@ -437,7 +448,14 @@ impl BuiltinRunnerFactory for MockRunner {
         checker: ScopedPolicyChecker,
         open_request: OpenRequest<'_>,
     ) -> Result<(), zx::Status> {
-        self.inner.lock().last_checker = Some(checker);
+        {
+            let mut inner = self.inner.lock();
+            inner.last_checker = Some(checker);
+            #[cfg(not(feature = "src_model_tests"))]
+            {
+                inner.connect_count += 1;
+            }
+        }
         open_request.open_service(endpoint(move |scope, server_end| {
             let stream = fcrunner::ComponentRunnerRequestStream::from_channel(server_end);
             scope.spawn(self.clone().handle_stream(stream));

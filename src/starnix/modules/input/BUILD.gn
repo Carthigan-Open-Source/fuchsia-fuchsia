@@ -42,6 +42,7 @@ rustc_library("input") {
     "input_event_relay.rs",
     "input_file.rs",
     "lib.rs",
+    "lid_touch_gate.rs",
     "test_injection.rs",
     "uinput.rs",
   ]
@@ -92,6 +93,7 @@ rustc_test("input_test") {
     "input_event_relay.rs",
     "input_file.rs",
     "lib.rs",
+    "lid_touch_gate.rs",
     "test_injection.rs",
     "uinput.rs",
   ]

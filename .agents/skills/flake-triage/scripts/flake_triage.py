@@ -175,7 +175,7 @@ def check_existing_clusters(
 def generate_bug_comment(
     test_id: str,
     failure_reason: str,
-    variant: typing.Optional[dict[str, typing.Any]],
+    variant: dict[str, typing.Any] | None,
     url: str,
 ) -> str:
     """Generates the markdown description template for the Buganizer flake issue."""

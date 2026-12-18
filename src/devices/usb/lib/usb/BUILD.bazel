@@ -26,6 +26,34 @@ fx_cc_library(
     alwayslink = True,
 )
 
+fx_cc_library(
+    name = "interface-list",
+    srcs = ["interface-list.cc"],
+    hdrs = ["include/usb/interface-list.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    ],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/camera/drivers/usb_video:__subpackages__",
+        "//src/connectivity/bluetooth/hci/transport/usb:__subpackages__",
+        "//src/connectivity/ethernet/drivers:__subpackages__",
+        "//src/devices/block/drivers/usb-mass-storage:__subpackages__",
+        "//src/devices/serial/drivers:__subpackages__",
+        "//src/devices/usb:__subpackages__",
+        "//src/media/audio/drivers/usb-audio:__subpackages__",
+        "//src/ui/input/drivers/usb-hid:__subpackages__",
+    ],
+    deps = [
+        ":descriptors",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
 # Allow dependents to #include transitive public_deps headers without
 # declaring direct dependencies on them.
 # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.

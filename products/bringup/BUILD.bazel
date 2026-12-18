@@ -39,7 +39,7 @@ fuchsia_product_configuration(
         "platform": PLATFORM_CONFIG_BASE_JSON,
     },
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/products:__subpackages__"],
 )
 
 internal_product_configuration(
@@ -50,7 +50,7 @@ internal_product_configuration(
         "platform": PLATFORM_CONFIG_WITH_TEST_JSON,
     },
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/products:__subpackages__"],
 )
 
 # TRANSITIONAL: While `bootfs_test()` targets are migrated to Bazel, the BootFS
@@ -66,7 +66,7 @@ merge_bootfs_files_packages(
         ":bazel_bootfs_test_files_package",
         ":gn_bootfs_test_files_package",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/products:__subpackages__"],
 )
 
 prebuilt_package(
@@ -78,7 +78,7 @@ package_from_fuchsia_platform(
     name = "bazel_bootfs_test_files_package",
     testonly = True,
     package = "//src/bringup/tests:bootfs_tests_package",
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/products:__subpackages__"],
 )
 
 ###

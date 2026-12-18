@@ -24,7 +24,7 @@ type GpioButtonType = flexible union {
 };
 
 /// Maximum ordinal that GpioButtonId can be.
-const MAX_GPIO_BUTTON_ID_ORD uint32 = 0x0b;
+const MAX_GPIO_BUTTON_ID_ORD uint32 = 0x0c;
 
 /// All possible IDs of a button.
 type GpioButtonId = flexible enum {
@@ -39,6 +39,8 @@ type GpioButtonId = flexible enum {
     MIC_AND_CAM_MUTE = 0x08;
     FUNCTION = 0x09;
     POWER = 0x0a;
+    /// A lid switch (for example, a hall-effect sensor). Pressed while closed.
+    LID = 0x0b;
 };
 
 /// Gpio pin will trigger an interrupt when its value has changed.

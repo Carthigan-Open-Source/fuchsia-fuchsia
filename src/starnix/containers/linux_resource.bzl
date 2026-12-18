@@ -23,6 +23,7 @@ visibility([
     "//src/developer/debug/e2e_tests/inferiors/...",
     "//src/starnix/...",
     "//src/tests/microbenchmarks/...",
+    "//src/virtualization/buildtools",
     "//vendor/google/...",
 ])
 
@@ -73,7 +74,7 @@ def _target_linux_transition_impl(settings, _attr):
         _EXTRA_RUSTC_FLAGS: settings[_EXTRA_RUSTC_FLAGS],
     }
 
-_target_linux_transition = transition(
+target_linux_transition = transition(
     implementation = _target_linux_transition_impl,
     inputs = ["//command_line_option:platforms", _FEATURES, _EXTRA_RUSTC_FLAGS],
     outputs = ["//command_line_option:platforms", _FEATURES, _EXTRA_RUSTC_FLAGS],
@@ -103,7 +104,7 @@ linux_resource = rule(
             doc = "The Linux target to include in the package.",
             mandatory = True,
             allow_single_file = True,
-            cfg = _target_linux_transition,
+            cfg = target_linux_transition,
         ),
         "dest": attr.string(
             doc = "The path where this will be installed in the package.",

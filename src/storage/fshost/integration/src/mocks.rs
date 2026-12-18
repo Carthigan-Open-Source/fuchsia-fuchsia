@@ -14,7 +14,7 @@ use fuchsia_component_test::LocalComponentHandles;
 use futures::channel::mpsc::{self};
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use vfs::execution_scope::ExecutionScope;
 
 use fidl_fuchsia_boot as fboot;
@@ -31,11 +31,64 @@ use fidl_fuchsia_tee as ftee;
 use test_vmo_backed_block_server::VmoBackedServer;
 use vfs::directory::helper::DirectlyMutable;
 
+/// `TEEC_ERROR_NOT_SUPPORTED` from `tee-client-types.h`.
+pub const TEEC_ERROR_NOT_SUPPORTED: u32 = 0xFFFF_000A;
+
+#[derive(Debug, Default)]
+struct FakeTeeInner {
+    /// Incremented on each successful `RotateHardwareDerivedKey` call and mixed into the
+    /// derived key returned by `GetUserDataStorageKey`.
+    epoch: u8,
+    /// Total number of `RotateHardwareDerivedKey` calls received.
+    rotate_count: u64,
+    /// Optional TEE error code returned by `RotateHardwareDerivedKey`.
+    rotate_error: Option<u32>,
+}
+
+/// Stateful mock implementation of the legacy Keysafe TEE TA (`fuchsia.hardware.tee.Service`).
+#[derive(Clone, Debug, Default)]
+pub struct FakeTee {
+    inner: Arc<Mutex<FakeTeeInner>>,
+}
+
+impl FakeTee {
+    /// Returns how many times `RotateHardwareDerivedKey` was invoked.
+    pub fn rotate_count(&self) -> u64 {
+        self.inner.lock().unwrap().rotate_count
+    }
+
+    /// Returns the current key derivation epoch (incremented on successful rotations).
+    pub fn epoch(&self) -> u8 {
+        self.inner.lock().unwrap().epoch
+    }
+
+    /// Configures `RotateHardwareDerivedKey` to fail with `error` (or succeed if `None`).
+    pub fn set_rotate_error(&self, error: Option<u32>) {
+        self.inner.lock().unwrap().rotate_error = error;
+    }
+
+    fn derived_key(&self) -> [u8; 16] {
+        let epoch = self.inner.lock().unwrap().epoch;
+        [0x42u8.wrapping_add(epoch); 16]
+    }
+
+    fn handle_rotate(&self) -> u32 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.rotate_count += 1;
+        if let Some(error) = inner.rotate_error {
+            return error;
+        }
+        inner.epoch = inner.epoch.wrapping_add(1);
+        0
+    }
+}
+
 pub fn new_mocks(
     vmo: Option<zx::Vmo>,
     crash_reports_sink: mpsc::Sender<ffeedback::CrashReport>,
     force_fxfs_provisioner_failure: bool,
     keymint: Arc<FakeKeymint>,
+    tee: Arc<FakeTee>,
     simulated_gpt: Option<Arc<VmoBackedServer>>,
 ) -> impl Fn(LocalComponentHandles) -> BoxFuture<'static, Result<(), Error>> + Sync + Send + 'static
 {
@@ -43,6 +96,7 @@ pub fn new_mocks(
     let mock = move |handles: LocalComponentHandles| {
         let vmo_clone = vmo.clone();
         let keymint_clone = keymint.clone();
+        let tee_clone = tee.clone();
         let simulated_gpt_clone = simulated_gpt.clone();
         run_mocks(
             handles,
@@ -50,6 +104,7 @@ pub fn new_mocks(
             crash_reports_sink.clone(),
             force_fxfs_provisioner_failure,
             keymint_clone,
+            tee_clone,
             simulated_gpt_clone,
         )
         .boxed()
@@ -64,6 +119,7 @@ async fn run_mocks(
     crash_reports_sink: mpsc::Sender<ffeedback::CrashReport>,
     force_fxfs_provisioner_failure: bool,
     keymint_instance: Arc<FakeKeymint>,
+    tee_instance: Arc<FakeTee>,
     simulated_gpt: Option<Arc<VmoBackedServer>>,
 ) -> Result<(), Error> {
     let keymint_for_sealing = keymint_instance.clone();
@@ -101,7 +157,7 @@ async fn run_mocks(
         fhardware_tee::ServiceMarker::SERVICE_NAME => vfs::pseudo_directory! {
             "default" => vfs::pseudo_directory! {
                 "device_connector" => vfs::service::host(move |stream| {
-                    run_tee_device_connector(stream, tee_scope.clone())
+                    run_tee_device_connector(stream, tee_scope.clone(), tee_instance.clone())
                 }),
             },
         },
@@ -272,6 +328,7 @@ async fn run_node_bus_topology(mut stream: ftoken::NodeBusTopologyRequestStream)
 async fn run_tee_device_connector(
     mut stream: fhardware_tee::DeviceConnectorRequestStream,
     scope: ExecutionScope,
+    tee: Arc<FakeTee>,
 ) {
     while let Some(request) = stream.next().await {
         match request.unwrap() {
@@ -296,6 +353,7 @@ async fn run_tee_device_connector(
                 ..
             } => {
                 let mut app_stream = application_request.into_stream();
+                let tee = tee.clone();
                 scope.spawn(async move {
                     while let Some(Ok(req)) = app_stream.next().await {
                         match req {
@@ -317,18 +375,43 @@ async fn run_tee_device_connector(
                                 ..
                             } => {
                                 const GET_USER_DATA_STORAGE_KEY_CMD_ID: u32 = 8;
-                                assert_eq!(command_id, GET_USER_DATA_STORAGE_KEY_CMD_ID);
-                                const MOCK_DERIVED_KEY: [u8; 16] = [0x42; 16];
-                                let Some(ftee::Parameter::Buffer(buf)) = parameter_set.get_mut(3)
-                                else {
-                                    panic!("expected output buffer parameter at index 3");
+                                const ROTATE_HARDWARE_DERIVED_KEY_CMD_ID: u32 = 9;
+                                let return_code = match command_id {
+                                    GET_USER_DATA_STORAGE_KEY_CMD_ID => {
+                                        let derived_key = tee.derived_key();
+                                        let Some(ftee::Parameter::Buffer(buf)) =
+                                            parameter_set.get_mut(3)
+                                        else {
+                                            panic!("expected output buffer parameter at index 3");
+                                        };
+                                        let vmo = buf.vmo.as_ref().expect("output buffer vmo");
+                                        let offset = buf.offset.unwrap_or(0);
+                                        vmo.write(&derived_key, offset)
+                                            .expect("write mock TEE key");
+                                        buf.size = Some(derived_key.len() as u64);
+                                        0
+                                    }
+                                    ROTATE_HARDWARE_DERIVED_KEY_CMD_ID => {
+                                        let Some(ftee::Parameter::Buffer(buf)) =
+                                            parameter_set.first()
+                                        else {
+                                            panic!("expected input buffer parameter at index 0");
+                                        };
+                                        let vmo = buf.vmo.as_ref().expect("input buffer vmo");
+                                        let offset = buf.offset.unwrap_or(0);
+                                        let size = buf.size.expect("input buffer size") as usize;
+                                        let mut key_info = vec![0u8; size];
+                                        vmo.read(&mut key_info, offset)
+                                            .expect("read mock TEE key info");
+                                        let mut expected = [0u8; 32];
+                                        expected[..b"zxcrypt".len()].copy_from_slice(b"zxcrypt");
+                                        assert_eq!(key_info.as_slice(), &expected);
+                                        tee.handle_rotate()
+                                    }
+                                    other => panic!("unexpected TEE command_id: {other}"),
                                 };
-                                let vmo = buf.vmo.as_ref().expect("output buffer vmo");
-                                let offset = buf.offset.unwrap_or(0);
-                                vmo.write(&MOCK_DERIVED_KEY, offset).expect("write mock TEE key");
-                                buf.size = Some(MOCK_DERIVED_KEY.len() as u64);
                                 let _ = responder.send(ftee::OpResult {
-                                    return_code: Some(0),
+                                    return_code: Some(return_code.into()),
                                     return_origin: Some(ftee::ReturnOrigin::TrustedApplication),
                                     parameter_set: Some(parameter_set),
                                     ..Default::default()

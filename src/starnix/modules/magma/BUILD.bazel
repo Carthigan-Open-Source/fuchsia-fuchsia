@@ -46,6 +46,7 @@ rustc_library(
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
         "//src/starnix/kernel/core",
+        "//src/starnix/kernel/service_watcher",
         "//src/starnix/lib/magma",
         "//src/starnix/lib/starnix_crypto",
         "//src/starnix/lib/starnix_lifecycle",

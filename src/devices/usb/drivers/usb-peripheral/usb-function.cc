@@ -4,6 +4,7 @@
 
 #include "src/devices/usb/drivers/usb-peripheral/usb-function.h"
 
+#include <endian.h>
 #include <fidl/fuchsia.driver.framework/cpp/natural_types.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/wire.h>
 #include <lib/async/cpp/task.h>
@@ -80,7 +81,7 @@ void UsbFunction::AddChild(
     // Which also means that we need to close our connection with the function
     // interface to make sure that resources are not used after they've been
     // released.
-    self->CloseFunctionInterface();
+    self->CloseFunctionInterface(/*intentional=*/false);
     if (self->alloc_in_progress_) {
       self->alloc_in_progress_ = false;
       ++self->alloc_generation_;
@@ -178,10 +179,6 @@ void UsbFunction::AddChild(
 
 UsbFunction::~UsbFunction() {
   remove_task_.Cancel();
-  if (deconfigure_completer_.has_value()) {
-    deconfigure_completer_->Reply(fit::ok());
-    deconfigure_completer_.reset();
-  }
 
   if (outgoing_ && !name_.empty()) {
     // We explicitly remove the child node and its associated services here to ensure
@@ -505,8 +502,7 @@ void UsbFunction::Configure(ConfigureRequest& request, ConfigureCompleter::Sync&
 
   SetDescriptors(descriptors, length);
   const uint64_t bind_gen = ++bind_generation_;
-  function_intf_.Bind(std::move(request.iface()), dispatcher_,
-                      std::make_unique<FunctionEventHandler>(this, bind_gen));
+  function_intf_.Bind(std::move(request.iface()), dispatcher_, &function_event_handler_);
   state_ = FunctionState::kBound;
 
   auto async_completer = completer.ToAsync();
@@ -515,18 +511,12 @@ void UsbFunction::Configure(ConfigureRequest& request, ConfigureCompleter::Sync&
        async_completer = std::move(async_completer)](zx_status_t status) mutable {
         if (status != ZX_OK) {
           fdf::error("FunctionRegistered failed: {}", zx_status_get_string(status));
-          std::optional<DeconfigureCompleter::Async> deconf_completer;
           if (std::shared_ptr self = weak_this.lock(); self && self->bind_generation_ == bind_gen) {
             ++self->bind_generation_;
             self->function_intf_ = {};
             self->ClearDescriptors();
             self->inspect_.UpdateConfiguration(0, false);
-            deconf_completer = std::move(self->deconfigure_completer_);
-            self->deconfigure_completer_.reset();
             self->CompletePendingUnconfigures(ZX_OK);
-          }
-          if (deconf_completer.has_value()) {
-            deconf_completer->Reply(fit::ok());
           }
           async_completer.Reply(fit::as_error(status));
           return;
@@ -538,7 +528,7 @@ void UsbFunction::Configure(ConfigureRequest& request, ConfigureCompleter::Sync&
 void UsbFunction::Deconfigure(DeconfigureCompleter::Sync& completer) {
   TRACE_DURATION("usb-peripheral", __func__);
 
-  if (deconfigure_completer_.has_value()) {
+  if (deconfigure_in_progress_) {
     completer.Reply(fit::as_error(ZX_ERR_UNAVAILABLE));
     return;
   }
@@ -547,8 +537,7 @@ void UsbFunction::Deconfigure(DeconfigureCompleter::Sync& completer) {
     completer.Reply(fit::ok());
     return;
   }
-  deconfigure_completer_.emplace(completer.ToAsync());
-  function_intf_.AsyncTeardown();
+  CloseFunctionInterface(/*intentional=*/true, completer.ToAsync());
 }
 
 void UsbFunction::FunctionEventHandler::on_fidl_error(fidl::UnbindInfo info) {
@@ -557,22 +546,12 @@ void UsbFunction::FunctionEventHandler::on_fidl_error(fidl::UnbindInfo info) {
     fdf::error("Unexpected FIDL error on function interface: {}",
                zx_status_get_string(info.status()));
   }
-  if (std::shared_ptr parent = parent_.lock();
-      parent && parent->bind_generation_ == bind_generation_) {
-    parent->CloseFunctionInterface();
-  }
+  parent_->CloseFunctionInterface(/*intentional=*/false);
 }
 
 void UsbFunction::FunctionEventHandler::handle_unknown_event(
     fidl::UnknownEventMetadata<ffunction::UsbFunctionInterface> metadata) {
   fdf::error("Unknown event on function interface: {}", metadata.event_ordinal);
-}
-
-UsbFunction::FunctionEventHandler::~FunctionEventHandler() {
-  if (std::shared_ptr parent = parent_.lock();
-      parent && parent->bind_generation_ == bind_generation_) {
-    parent->CloseFunctionInterface();
-  }
 }
 
 void UsbFunction::CompletePendingUnconfigures(zx_status_t status) {
@@ -608,19 +587,24 @@ void UsbFunction::CompletePendingUnconfigures(zx_status_t status) {
   }
 
   if (pending_config.has_value()) {
-    if (status != ZX_OK || !function_intf_.is_valid()) {
-      pending_config->completer(status != ZX_OK ? status : ZX_ERR_BAD_STATE);
+    if (status != ZX_OK) {
+      pending_config->completer(status);
+    } else if (!function_intf_.is_valid()) {
+      pending_config->completer(ZX_ERR_BAD_STATE);
     } else {
       Configure(pending_config->speed, std::move(pending_config->completer));
     }
   }
 }
 
-void UsbFunction::CloseFunctionInterface() {
-  if (!function_intf_.is_valid() && !deconfigure_completer_.has_value() &&
-      !active_configure_completer_ && pending_unconfigure_completers_.empty() &&
-      !pending_configure_.has_value() &&
+void UsbFunction::CloseFunctionInterface(
+    bool intentional, std::optional<DeconfigureCompleter::Async> deconfigure_completer) {
+  if (!function_intf_.is_valid() && !active_configure_completer_ &&
+      pending_unconfigure_completers_.empty() && !pending_configure_.has_value() &&
       (state_ == FunctionState::kWaitingForBind || state_ == FunctionState::kCleared)) {
+    if (deconfigure_completer.has_value()) {
+      deconfigure_completer->Reply(fit::ok());
+    }
     return;
   }
   ++bind_generation_;
@@ -628,13 +612,18 @@ void UsbFunction::CloseFunctionInterface() {
   ClearDescriptors();
   inspect_.UpdateConfiguration(0, false);
   CompletePendingUnconfigures(ZX_OK);
-  auto completer = std::move(deconfigure_completer_);
-  deconfigure_completer_.reset();
-  peripheral_->FunctionUnregistered([completer = std::move(completer)]() mutable {
-    if (completer.has_value()) {
-      completer->Reply(fit::ok());
-    }
-  });
+  fit::callback<void()> on_complete;
+  if (deconfigure_completer.has_value()) {
+    deconfigure_in_progress_ = true;
+    on_complete = [weak_this = weak_from_this(),
+                   completer = std::move(*deconfigure_completer)] mutable {
+      if (std::shared_ptr self = weak_this.lock()) {
+        self->deconfigure_in_progress_ = false;
+      }
+      completer.Reply(fit::ok());
+    };
+  }
+  peripheral_->FunctionUnregistered(index_, intentional, std::move(on_complete));
 }
 
 void UsbFunction::RequestRemoval() {
@@ -674,7 +663,7 @@ void UsbFunction::OnNodeControllerUnbound(fidl::UnbindInfo info) {
     fdf::info("UsbFunction: Node for {} unbound (user initiated).", name_);
   }
   child_ = {};
-  CloseFunctionInterface();
+  CloseFunctionInterface(/*intentional=*/false);
   if (state_ != FunctionState::kCleared) {
     state_ = FunctionState::kCleared;
     peripheral_->DecrementActiveFunctions(config_generation());
@@ -689,12 +678,10 @@ void UsbFunction::StartUnconfigure(fdescriptor::wire::UsbSpeed fspeed) {
   fit::callback<void(zx_status_t)> canceled_active_configure =
       std::move(active_configure_completer_);
   function_intf_->SetConfigured(false, fspeed)
-      .ThenExactlyOnce([weak_this = weak_from_this(), generation](
-                           fidl::WireUnownedResult<ffunction::UsbFunctionInterface::SetConfigured>&
-                               result) mutable {
-        auto self = weak_this.lock();
-        if (!self || self->state_ != FunctionState::kUnconfiguring ||
-            self->rpc_generation_ != generation) {
+      .Then([this,
+             generation](fidl::WireUnownedResult<ffunction::UsbFunctionInterface::SetConfigured>&
+                             result) mutable {
+        if (state_ != FunctionState::kUnconfiguring || rpc_generation_ != generation) {
           return;
         }
         zx_status_t status = ZX_OK;
@@ -714,9 +701,9 @@ void UsbFunction::StartUnconfigure(fdescriptor::wire::UsbSpeed fspeed) {
           }
         }
         if (status == ZX_OK) {
-          self->inspect_.UpdateConfiguration(self->configuration_ + 1, false);
+          inspect_.UpdateConfiguration(configuration_ + 1, false);
         }
-        self->CompletePendingUnconfigures(status);
+        CompletePendingUnconfigures(status);
       });
   if (canceled_active_configure) {
     canceled_active_configure(ZX_ERR_CANCELED);
@@ -734,37 +721,44 @@ void UsbFunction::SendSetConfiguredTrue(fdescriptor::wire::UsbSpeed fspeed,
   const uint64_t generation = ++rpc_generation_;
   active_configure_completer_ = std::move(completer);
   function_intf_->SetConfigured(true, fspeed)
-      .ThenExactlyOnce([weak_this = weak_from_this(), generation](
-                           fidl::WireUnownedResult<ffunction::UsbFunctionInterface::SetConfigured>&
-                               result) mutable {
-        auto self = weak_this.lock();
-        if (!self || self->state_ != FunctionState::kConfiguring ||
-            self->rpc_generation_ != generation) {
+      .Then([this, generation, end_reason = peripheral_->ep0_session_end_reason()](
+                fidl::WireUnownedResult<ffunction::UsbFunctionInterface::SetConfigured>&
+                    result) mutable {
+        if (state_ != FunctionState::kConfiguring || rpc_generation_ != generation) {
           return;
         }
-        auto completer = std::move(self->active_configure_completer_);
+        auto completer = std::move(active_configure_completer_);
+        const bool intentional_teardown = peripheral_->IsIntentionalTeardownFor(*end_reason);
         if (!result.ok()) {
-          fdf::error("UsbFunctionInterface.SetConfigured FIDL call failed: {}",
-                     result.FormatDescription());
-          self->state_ = self->function_intf_.is_valid() ? FunctionState::kUnconfigured
-                                                         : FunctionState::kWaitingForBind;
+          const zx_status_t status = result.status();
+          if ((status == ZX_ERR_CANCELED || status == ZX_ERR_PEER_CLOSED) && intentional_teardown) {
+            fdf::debug("UsbFunctionInterface.SetConfigured canceled during intentional teardown");
+          } else {
+            fdf::error("UsbFunctionInterface.SetConfigured FIDL call failed: {}",
+                       result.FormatDescription());
+          }
+          state_ = FunctionState::kUnconfigured;
           if (completer) {
-            completer(result.status());
+            completer(status);
           }
           return;
         }
         if (result->is_error()) {
-          fdf::error("UsbFunctionInterface.SetConfigured error: {}",
-                     zx_status_get_string(result->error_value()));
-          self->state_ = self->function_intf_.is_valid() ? FunctionState::kUnconfigured
-                                                         : FunctionState::kWaitingForBind;
+          const zx_status_t status = result->error_value();
+          if (status == ZX_ERR_CANCELED && intentional_teardown) {
+            fdf::debug("UsbFunctionInterface.SetConfigured canceled during intentional teardown");
+          } else {
+            fdf::error("UsbFunctionInterface.SetConfigured error: {}",
+                       zx_status_get_string(status));
+          }
+          state_ = FunctionState::kUnconfigured;
           if (completer) {
-            completer(result->error_value());
+            completer(status);
           }
           return;
         }
-        self->state_ = FunctionState::kConfigured;
-        self->inspect_.UpdateConfiguration(self->configuration_ + 1, true);
+        state_ = FunctionState::kConfigured;
+        inspect_.UpdateConfiguration(configuration_ + 1, true);
         if (completer) {
           completer(ZX_OK);
         }
@@ -774,6 +768,11 @@ void UsbFunction::SendSetConfiguredTrue(fdescriptor::wire::UsbSpeed fspeed,
 void UsbFunction::Configure(fdescriptor::UsbSpeed speed,
                             fit::callback<void(zx_status_t)> completer) {
   TRACE_DURATION("usb-peripheral", __func__);
+  if (peripheral_->IsIntentionalTeardown()) {
+    fdf::debug("Configure rejected during intentional teardown");
+    completer(ZX_ERR_NOT_SUPPORTED);
+    return;
+  }
   if (!function_intf_.is_valid()) {
     fdf::error("Configure failed as the interface is invalid.");
     completer(ZX_ERR_BAD_STATE);
@@ -881,19 +880,31 @@ void UsbFunction::SetInterface(uint8_t interface, uint8_t alt_setting,
   }
 
   function_intf_->SetInterface(interface, alt_setting)
-      .ThenExactlyOnce([completer = std::move(completer)](
-                           fidl::WireUnownedResult<ffunction::UsbFunctionInterface::SetInterface>&
-                               result) mutable {
+      .Then([this, end_reason = peripheral_->ep0_session_end_reason(),
+             completer = std::move(completer)](
+                fidl::WireUnownedResult<ffunction::UsbFunctionInterface::SetInterface>&
+                    result) mutable {
+        const bool intentional_teardown = peripheral_->IsIntentionalTeardownFor(*end_reason);
         if (!result.ok()) {
-          fdf::error("UsbFunctionInterface.SetInterface FIDL call failed: {}",
-                     result.FormatDescription());
+          if ((result.status() == ZX_ERR_CANCELED || result.status() == ZX_ERR_PEER_CLOSED) &&
+              intentional_teardown) {
+            fdf::debug("UsbFunctionInterface.SetInterface canceled during intentional teardown: {}",
+                       result.status_string());
+          } else {
+            fdf::error("UsbFunctionInterface.SetInterface FIDL call failed: {}",
+                       result.FormatDescription());
+          }
           completer(result.status());
           return;
         }
         if (result->is_error()) {
-          fdf::error("UsbFunctionInterface.SetInterface error: {}",
-                     zx_status_get_string(result->error_value()));
-          completer(result->error_value());
+          const zx_status_t status = result->error_value();
+          if (status == ZX_ERR_CANCELED && intentional_teardown) {
+            fdf::debug("UsbFunctionInterface.SetInterface canceled during intentional teardown");
+          } else {
+            fdf::error("UsbFunctionInterface.SetInterface error: {}", zx_status_get_string(status));
+          }
+          completer(status);
           return;
         }
         completer(ZX_OK);
@@ -902,11 +913,11 @@ void UsbFunction::SetInterface(uint8_t interface, uint8_t alt_setting,
 
 void UsbFunction::Control(const fdescriptor::wire::UsbSetup& setup,
                           std::span<const uint8_t> write_buffer,
-                          fit::callback<void(zx::result<std::vector<uint8_t>>)> completer) {
+                          fit::callback<void(ControlResult)> completer) {
   TRACE_DURATION("usb-peripheral", __func__);
   if (!function_intf_.is_valid()) {
     fdf::error("Control failed as the interface is invalid.");
-    completer(zx::error(ZX_ERR_BAD_STATE));
+    completer({.result = zx::error(ZX_ERR_BAD_STATE)});
     return;
   }
 
@@ -918,38 +929,61 @@ void UsbFunction::Control(const fdescriptor::wire::UsbSetup& setup,
   size_t expected_read_size = le16toh(setup.w_length);
 
   function_intf_->Control(setup, write_data)
-      .ThenExactlyOnce(
-          [expected_read_size, completer = std::move(completer)](
-              fidl::WireUnownedResult<ffunction::UsbFunctionInterface::Control>& result) mutable {
-            if (!result.ok()) {
-              fdf::error("UsbFunctionInterface.Control FIDL call failed: {}",
-                         result.FormatDescription());
-              completer(zx::error(result.status()));
-              return;
-            }
-            if (result->is_error()) {
-              if (result->error_value() == ZX_ERR_NOT_SUPPORTED) {
-                fdf::debug("UsbFunctionInterface.Control not supported: {}",
-                           zx_status_get_string(result->error_value()));
-              } else {
-                fdf::error("UsbFunctionInterface.Control error: {}",
-                           zx_status_get_string(result->error_value()));
-              }
-              completer(zx::error(result->error_value()));
-              return;
-            }
-
-            ffunction::wire::UsbFunctionInterfaceControlResponse* response = result->value();
-            size_t actual_read = response->read.size();
-            if (actual_read > expected_read_size) {
-              fdf::error("Control read too much data: {} > {}", actual_read, expected_read_size);
-              completer(zx::error(ZX_ERR_BUFFER_TOO_SMALL));
-              return;
-            }
-
-            std::vector<uint8_t> read_data_vec(response->read.begin(), response->read.end());
-            completer(zx::ok(std::move(read_data_vec)));
+      .Then([this, setup, expected_read_size, end_reason = peripheral_->ep0_session_end_reason(),
+             completer = std::move(completer)](
+                fidl::WireUnownedResult<ffunction::UsbFunctionInterface::Control>& result) mutable {
+        const bool intentional_teardown = peripheral_->IsIntentionalTeardownFor(*end_reason);
+        if (!result.ok()) {
+          if ((result.status() == ZX_ERR_CANCELED || result.status() == ZX_ERR_PEER_CLOSED) &&
+              intentional_teardown) {
+            fdf::debug("UsbFunctionInterface.Control canceled during intentional teardown: {}",
+                       result.status_string());
+          } else {
+            fdf::error(
+                "UsbFunctionInterface.Control([type=0x{:02x} req=0x{:02x} val=0x{:04x} "
+                "idx=0x{:04x} len={}]) FIDL call failed: {}",
+                setup.bm_request_type, setup.b_request, le16toh(setup.w_value),
+                le16toh(setup.w_index), le16toh(setup.w_length), result.FormatDescription());
+          }
+          zx_status_t status = result.status();
+          if (result.is_peer_closed() && status == ZX_ERR_NOT_SUPPORTED) {
+            status = ZX_ERR_PEER_CLOSED;
+          }
+          completer({
+              .result = zx::error(status),
+              .transport_error = result.reason() != fidl::Reason::kUnknownMethod,
           });
+          return;
+        }
+        if (result->is_error()) {
+          const zx_status_t status = result->error_value();
+          if (status == ZX_ERR_CANCELED && intentional_teardown) {
+            fdf::debug("UsbFunctionInterface.Control canceled during intentional teardown");
+          } else if (status == ZX_ERR_NOT_SUPPORTED) {
+            fdf::debug("UsbFunctionInterface.Control not supported: {}",
+                       zx_status_get_string(status));
+          } else {
+            fdf::error(
+                "UsbFunctionInterface.Control([type=0x{:02x} req=0x{:02x} val=0x{:04x} "
+                "idx=0x{:04x} len={}]) error: {}",
+                setup.bm_request_type, setup.b_request, le16toh(setup.w_value),
+                le16toh(setup.w_index), le16toh(setup.w_length), zx_status_get_string(status));
+          }
+          completer({.result = zx::error(status)});
+          return;
+        }
+
+        ffunction::wire::UsbFunctionInterfaceControlResponse* response = result->value();
+        size_t actual_read = response->read.size();
+        if (actual_read > expected_read_size) {
+          fdf::error("Control read too much data: {} > {}", actual_read, expected_read_size);
+          completer({.result = zx::error(ZX_ERR_BUFFER_TOO_SMALL)});
+          return;
+        }
+
+        std::vector<uint8_t> read_data_vec(response->read.begin(), response->read.end());
+        completer({.result = zx::ok(std::move(read_data_vec))});
+      });
 }
 
 void UsbFunction::SetDescriptors(uint8_t* descriptors, size_t length) {

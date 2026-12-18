@@ -82,6 +82,7 @@ python3 - "$WORKDIR" "$TARGET_DIR" "$CHANGE_BASE" "$SCRIPT_DIR" <<'PYEOF'
 import ast
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -789,13 +790,26 @@ def check_inlined_file_lists(d, rel, text):
             )
 
 
+# Normalize an #include path to a clean workspace-relative POSIX path.
+def _normalize_cc_include(raw_inc):
+    """Collapse redundant slashes/dot segments; reject absolute or escaping paths."""
+    s = (raw_inc or "").strip()
+    if not s or s.startswith("/"):
+        return ""
+    norm = posixpath.normpath(s)
+    if norm in (".", "..") or norm.startswith(("../", "/")):
+        return ""
+    return norm
+
+
 # Find the nearest enclosing Bazel package directory for an in-tree include path
 def find_enclosing_bazel_pkg(inc):
-    cur = os.path.dirname(inc)
+    inc = _normalize_cc_include(inc)
+    cur = posixpath.dirname(inc)
     while cur:
         if os.path.isfile(os.path.join(workdir, cur, "BUILD.bazel")):
             return cur
-        parent = os.path.dirname(cur)
+        parent = posixpath.dirname(cur)
         if parent == cur:
             break
         cur = parent
@@ -907,7 +921,10 @@ def check_undeclared_upstream_cc_headers(d, rel, text):
             if not os.path.isfile(fpath):
                 continue
             with open(fpath, encoding="utf-8", errors="replace") as sf:
-                all_includes.update(inc_re.findall(sf.read()))
+                for raw_inc in inc_re.findall(sf.read()):
+                    norm_inc = _normalize_cc_include(raw_inc)
+                    if norm_inc:
+                        all_includes.add(norm_inc)
 
         name_m = re.search(r'^\s+name\s*=\s*"([^"]+)"', block, re.M)
         tname = name_m.group(1) if name_m else "?"
@@ -1018,8 +1035,9 @@ def _norm_bz_cc_dep(lab, cur_pkg):
 
 
 # Extract macro defines from a C/C++ Bazel rule block (`defines`, and optionally
-# `local_defines` / `-D` in `copts`) as `{macro: bool}` (`False` when `=0`).
-def _extract_cc_target_defines(block, transitive_only=False):
+# `local_defines` / `-D` in `copts`, plus `__Fuchsia__` inferred from platform
+# constraints / host-only or Fuchsia-only rule names) as `{macro: bool}`.
+def _extract_cc_target_defines(block, transitive_only=False, rule_name=""):
     defs = {}
     attrs = ("defines",) if transitive_only else ("defines", "local_defines")
     for attr in attrs:
@@ -1038,6 +1056,45 @@ def _extract_cc_target_defines(block, transitive_only=False):
                 defs[m_d.group(1)] = (
                     False if (val is not None and val.strip() == "0") else True
                 )
+    # Platform constraints restrict both the target itself and transitive
+    # dependents (even across implementation_deps), so propagate __Fuchsia__
+    # regardless of transitive_only.
+    tcw_m = re.search(
+        r"^\s+target_compatible_with\s*=\s*(.+?)(?:,\s*$|\n\s+\w+\s*=|\n\s*\))",
+        block,
+        re.M | re.S,
+    )
+    tcw_txt = tcw_m.group(1) if tcw_m else ""
+    if rule_name in (
+        "host_cc_test",
+        "cc_binary_host_tool",
+        "idk_cc_binary_host_tool",
+    ) or (
+        "select(" not in tcw_txt
+        and any(
+            tok in tcw_txt
+            for tok in (
+                "HOST_OS_CONSTRAINTS",
+                "HOST_CONSTRAINTS",
+                "@platforms//os:linux",
+                "@platforms//os:macos",
+            )
+        )
+    ):
+        defs.setdefault("__Fuchsia__", False)
+    elif rule_name in (
+        "cc_driver",
+        "deprecated_do_not_use_legacy_dfv1_cc_driver",
+        "fx_cc_driver",
+        "fx_cc_test_binary",
+    ) or (
+        "select(" not in tcw_txt
+        and any(
+            tok in tcw_txt
+            for tok in ("FUCHSIA_CONSTRAINTS", "@platforms//os:fuchsia")
+        )
+    ):
+        defs.setdefault("__Fuchsia__", True)
     return defs
 
 
@@ -1052,7 +1109,9 @@ _PP_TOKEN_RE = re.compile(
 _PREDEFINED_OR_BUILD_MODE_MACROS = {"NDEBUG", "DEBUG"}
 
 
-def _is_unknown_pp_macro(sym):
+def _is_unknown_pp_macro(sym, known_defines=None):
+    if known_defines is not None and sym in known_defines:
+        return False
     return sym.startswith("_") or sym in _PREDEFINED_OR_BUILD_MODE_MACROS
 
 
@@ -1071,11 +1130,12 @@ def _eval_pp_expr(expr, known_defines):
             return None
         if m.group(1) or m.group(2):
             sym = m.group(1) or m.group(2)
-            val = (
-                None
-                if _is_unknown_pp_macro(sym)
-                else (sym in known_defines)
-            )
+            if _is_unknown_pp_macro(sym, known_defines):
+                val = None
+            elif sym == "__Fuchsia__":
+                val = bool(known_defines[sym])
+            else:
+                val = sym in known_defines
             tokens.append(("VAL", val))
         elif m.group(3):
             sym = m.group(3)
@@ -1083,7 +1143,7 @@ def _eval_pp_expr(expr, known_defines):
                 return None
             val = (
                 None
-                if _is_unknown_pp_macro(sym)
+                if _is_unknown_pp_macro(sym, known_defines)
                 else known_defines.get(sym, False)
             )
             tokens.append(("VAL", val))
@@ -1194,39 +1254,60 @@ def _active_cc_includes(src_text, target_defines):
                     includes.append(im.group(1))
         elif kw == "ifdef":
             sym_m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)", rest)
-            val = (
-                None
-                if (not sym_m or _is_unknown_pp_macro(sym_m.group(1)))
-                else (sym_m.group(1) in local_defines)
-            )
+            sym = sym_m.group(1) if sym_m else ""
+            if not sym or _is_unknown_pp_macro(sym, local_defines):
+                val = None
+            elif sym == "__Fuchsia__":
+                val = bool(local_defines[sym])
+            else:
+                val = sym in local_defines
             parent_ok = all(frame[1] for frame in pp_stack)
-            pp_stack.append([val is True, parent_ok and (val is not False), False])
+            is_fx = sym == "__Fuchsia__" and "__Fuchsia__" in local_defines
+            pp_stack.append(
+                [val is True, parent_ok and (val is not False), is_fx and (val is False), is_fx]
+            )
         elif kw == "ifndef":
             sym_m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)", rest)
-            dval = (
-                None
-                if (not sym_m or _is_unknown_pp_macro(sym_m.group(1)))
-                else (sym_m.group(1) in local_defines)
-            )
+            sym = sym_m.group(1) if sym_m else ""
+            if not sym or _is_unknown_pp_macro(sym, local_defines):
+                dval = None
+            elif sym == "__Fuchsia__":
+                dval = bool(local_defines[sym])
+            else:
+                dval = sym in local_defines
             val = None if dval is None else (not dval)
             parent_ok = all(frame[1] for frame in pp_stack)
-            pp_stack.append([val is True, parent_ok and (val is not False), False])
+            is_fx = sym == "__Fuchsia__" and "__Fuchsia__" in local_defines
+            pp_stack.append(
+                [val is True, parent_ok and (val is not False), is_fx and (val is False), is_fx]
+            )
         elif kw == "if":
             val = _eval_pp_expr(rest, local_defines)
             parent_ok = all(frame[1] for frame in pp_stack)
-            lit_zero = re.sub(r"//.*|/\*.*?\*/", "", rest).strip() == "0"
+            is_fx = ("__Fuchsia__" in rest) and ("__Fuchsia__" in local_defines)
+            lit_zero = (
+                re.sub(r"//.*|/\*.*?\*/", "", rest).strip() == "0"
+                or (is_fx and val is False)
+            )
             pp_stack.append(
-                [val is True, parent_ok and (val is not False), lit_zero]
+                [val is True, parent_ok and (val is not False), lit_zero, is_fx]
             )
         elif kw == "elif" and pp_stack:
             ever_true = pp_stack[-1][0]
             parent_ok = all(frame[1] for frame in pp_stack[:-1])
+            is_fx = pp_stack[-1][3] or (
+                ("__Fuchsia__" in rest) and ("__Fuchsia__" in local_defines)
+            )
+            pp_stack[-1][3] = is_fx
             if ever_true:
                 pp_stack[-1][1] = False
-                pp_stack[-1][2] = False
+                pp_stack[-1][2] = is_fx
             else:
                 val = _eval_pp_expr(rest, local_defines)
-                lit_zero = re.sub(r"//.*|/\*.*?\*/", "", rest).strip() == "0"
+                lit_zero = (
+                    re.sub(r"//.*|/\*.*?\*/", "", rest).strip() == "0"
+                    or (is_fx and val is False)
+                )
                 pp_stack[-1][0] = val is True
                 pp_stack[-1][1] = parent_ok and (val is not False)
                 pp_stack[-1][2] = lit_zero
@@ -1234,7 +1315,7 @@ def _active_cc_includes(src_text, target_defines):
             ever_true = pp_stack[-1][0]
             parent_ok = all(frame[1] for frame in pp_stack[:-1])
             pp_stack[-1][1] = parent_ok and (not ever_true)
-            pp_stack[-1][2] = False
+            pp_stack[-1][2] = pp_stack[-1][3] and ever_true
         elif kw == "endif" and pp_stack:
             pp_stack.pop()
         elif kw == "define" and all(frame[1] for frame in pp_stack):
@@ -1252,6 +1333,45 @@ def _active_cc_includes(src_text, target_defines):
 
 # Check C/C++ #include paths owned by an in-tree BUILD.bazel C/C++ library target
 # whose target is missing from `deps` or marked `# @bazel2gn:skip` on a dual-built target.
+# Collect every GN dep label (deps/public_deps, including `+=` appends such as
+# those emitted by `# @bazel2gn:raw_attribute`) of the GN target named tname.
+# Returns None when the target is not defined in gn_txt.
+def _gn_target_dep_labels(gn_txt, tname):
+    m = re.search(r'^\w+\(\s*"' + re.escape(tname) + r'"\s*\)\s*\{', gn_txt, re.M)
+    if not m:
+        return None
+    depth = 0
+    end = len(gn_txt)
+    for i in range(m.end() - 1, len(gn_txt)):
+        if gn_txt[i] == "{":
+            depth += 1
+        elif gn_txt[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    body = gn_txt[m.end():end]
+    labels = set()
+    for lm in re.finditer(r'\b(?:public_)?deps\s*\+?=\s*\[(.*?)\]', body, re.S):
+        labels |= set(re.findall(r'"([^"]+)"', lm.group(1)))
+    return labels
+
+
+# A skipped header dep cannot newly break `gn check` when the GN target already
+# compiled the same #include at the change base and the generated GN target
+# still carries every base GN dep (e.g. a GN-only group kept via raw_attribute
+# that stands in for Bazel dynamic_deps): GN header visibility is unchanged.
+def _gn_include_preexisting(d, tname, src_rel, inc, cur_gn_txt):
+    base_gn = base_text(f"{d}/BUILD.gn")
+    base_deps = _gn_target_dep_labels(base_gn, tname) if base_gn else None
+    cur_deps = _gn_target_dep_labels(cur_gn_txt, tname)
+    if base_deps is None or cur_deps is None or not base_deps <= cur_deps:
+        return False
+    base_src = base_text(f"{d}/{src_rel}")
+    return bool(re.search(
+        r'^\s*#\s*include\s*[<"]' + re.escape(inc) + r'[>"]', base_src, re.M))
+
+
 def check_missing_or_skipped_cc_header_deps(d, rel, text):
     cc_call_re = re.compile(
         r"^((?:fx_cc_|cc_|idk_cc_)[a-z0-9_]*)\(\s*$", re.M
@@ -1274,8 +1394,15 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                 gn_txt = gf.read()
         hdr_owners = {}
         target_deps = {}
+        target_compat_deps = {}
         target_unskipped_deps = {}
         target_defines = {}
+        gn_pkg_fuchsia = None
+        if gn_txt:
+            if re.search(r"^assert\(\s*(?:is_fuchsia|!\s*is_host)\s*\)", gn_txt, re.M):
+                gn_pkg_fuchsia = True
+            elif re.search(r"^assert\(\s*(?:is_host|!\s*is_fuchsia)\s*\)", gn_txt, re.M):
+                gn_pkg_fuchsia = False
         if bz_txt and "glob(" not in bz_txt:
             private_cc_targets = set()
             for cm in cc_call_re.finditer(bz_txt):
@@ -1299,9 +1426,14 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                     _norm_bz_cc_dep(dep, pkg)
                     for dep in list_attr(cblock, "deps")
                 } - {""}
+                cimpl = {
+                    _norm_bz_cc_dep(dep, pkg)
+                    for dep in list_attr(cblock, "implementation_deps")
+                } - {""}
                 target_deps[cnorm] = cdeps
+                target_compat_deps[cnorm] = cdeps | cimpl
                 target_defines[cnorm] = _extract_cc_target_defines(
-                    cblock, transitive_only=True
+                    cblock, transitive_only=True, rule_name=cm.group(1)
                 )
                 skipped_in_block = set()
                 for ln in cblock.splitlines():
@@ -1330,6 +1462,7 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                 pre_start = max(0, am.start() - 120)
                 alias_skipped = "@bazel2gn:skip" in bz_txt[pre_start : am.end()]
                 target_deps.setdefault(anorm, set()).add(act_norm)
+                target_compat_deps.setdefault(anorm, set()).add(act_norm)
                 if not alias_skipped:
                     target_unskipped_deps.setdefault(anorm, set()).add(act_norm)
                 act_pkg, _, act_tname = act_norm[2:].partition(":")
@@ -1347,11 +1480,13 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
             target_deps,
             target_unskipped_deps,
             target_defines,
+            target_compat_deps,
+            gn_pkg_fuchsia,
         )
         pkg_info_cache[pkg] = info
         return info
 
-    _, cur_gn_txt, _, _, _, _ = _get_pkg_cc_info(d)
+    _, cur_gn_txt, _, _, _, _, _, cur_gn_fuchsia = _get_pkg_cc_info(d)
     cur_has_sentinel = "BAZEL2GN SENTINEL" in cur_gn_txt
 
     for m in cc_call_re.finditer(text):
@@ -1382,12 +1517,25 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
             next_bz = []
             for dn in frontier_bz:
                 dpkg = dn[2:].split(":", 1)[0]
-                _, _, _, t_deps, _, _ = _get_pkg_cc_info(dpkg)
+                _, _, _, t_deps, _, _, _, _ = _get_pkg_cc_info(dpkg)
                 for nxt in t_deps.get(dn, set()):
                     if nxt not in reached_bz:
                         reached_bz.add(nxt)
                         next_bz.append(nxt)
             frontier_bz = next_bz
+
+        reached_compat = set(direct_norms)
+        frontier_compat = list(reached_compat)
+        while frontier_compat:
+            next_compat = []
+            for dn in frontier_compat:
+                dpkg = dn[2:].split(":", 1)[0]
+                _, _, _, _, _, _, t_compat, _ = _get_pkg_cc_info(dpkg)
+                for nxt in t_compat.get(dn, set()):
+                    if nxt not in reached_compat:
+                        reached_compat.add(nxt)
+                        next_compat.append(nxt)
+            frontier_compat = next_compat
 
         reached_gn = set(direct_norms - set(skipped_line_by_norm))
         frontier_gn = list(reached_gn)
@@ -1395,19 +1543,33 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
             next_gn = []
             for dn in frontier_gn:
                 dpkg = dn[2:].split(":", 1)[0]
-                _, _, _, _, t_unskipped, _ = _get_pkg_cc_info(dpkg)
+                _, _, _, _, t_unskipped, _, _, _ = _get_pkg_cc_info(dpkg)
                 for nxt in t_unskipped.get(dn, set()):
                     if nxt not in reached_gn:
                         reached_gn.add(nxt)
                         next_gn.append(nxt)
             frontier_gn = next_gn
 
-        target_defines = _extract_cc_target_defines(block, transitive_only=False)
+        target_defines = _extract_cc_target_defines(
+            block, transitive_only=False, rule_name=rule_name
+        )
+        if "__Fuchsia__" not in target_defines and cur_gn_fuchsia is not None:
+            target_defines["__Fuchsia__"] = cur_gn_fuchsia
         for dn in reached_bz:
             dpkg = dn[2:].split(":", 1)[0]
-            _, _, _, _, _, t_defs = _get_pkg_cc_info(dpkg)
+            _, _, _, _, _, t_defs, _, _ = _get_pkg_cc_info(dpkg)
             for k_def, v_def in t_defs.get(dn, {}).items():
                 target_defines.setdefault(k_def, v_def)
+        if "__Fuchsia__" not in target_defines:
+            for dn in reached_compat:
+                dpkg = dn[2:].split(":", 1)[0]
+                _, _, _, _, _, t_defs, _, d_gn_fuchsia = _get_pkg_cc_info(dpkg)
+                if "__Fuchsia__" in t_defs.get(dn, {}):
+                    target_defines["__Fuchsia__"] = t_defs[dn]["__Fuchsia__"]
+                    break
+                if d_gn_fuchsia is not None:
+                    target_defines["__Fuchsia__"] = d_gn_fuchsia
+                    break
 
         own_files = set(
             list_attr(block, "srcs")
@@ -1421,8 +1583,12 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
             if not os.path.isfile(fpath):
                 continue
             with open(fpath, encoding="utf-8", errors="replace") as sf:
-                incs = _active_cc_includes(sf.read(), target_defines)
-            for inc in sorted(set(incs)):
+                incs = {
+                    norm
+                    for raw in _active_cc_includes(sf.read(), target_defines)
+                    if (norm := _normalize_cc_include(raw))
+                }
+            for inc in sorted(incs):
                 if "/" not in inc or not os.path.isfile(os.path.join(workdir, inc)):
                     continue
                 inc_pkg = find_enclosing_bazel_pkg(inc)
@@ -1435,7 +1601,7 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                 ).replace(os.sep, "/")
                 if inc_pkg == d and rel_hdr in own_files:
                     continue
-                up_bz, up_gn, hdr_owners, _, _, _ = _get_pkg_cc_info(inc_pkg)
+                up_bz, up_gn, hdr_owners, _, _, _, _, _ = _get_pkg_cc_info(inc_pkg)
                 if not up_bz or "glob(" in up_bz:
                     continue
                 owners = hdr_owners.get(rel_hdr, [])
@@ -1488,6 +1654,9 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                     and f'"{rel_hdr}"' in up_gn
                     and not (owner_norms & reached_gn)
                     and (owner_norms & set(skipped_line_by_norm))
+                    and not _gn_include_preexisting(
+                        d, tname, src_or_hdr, inc, cur_gn_txt
+                    )
                 ):
                     sk_norm = sorted(owner_norms & set(skipped_line_by_norm))[0]
                     raw_dep_str, sk_line = skipped_line_by_norm[sk_norm]
@@ -1905,6 +2074,88 @@ def _find_attr_line_in_call(bz_lines, call_idx, mapped_attrs):
     return None, None, False
 
 
+# Return 0-indexed (start_line, end_line) spans of GN-to-Bazel bridge calls
+# (e.g. bazel_test_suite, bazel_fuchsia_package, bazel_host_tool) so comments
+# inside deleted GN bridge blocks are not required in BUILD.bazel.
+def _gn_bazel_bridge_line_spans(gn_text):
+    spans = []
+    n = len(gn_text)
+    for m in re.finditer(
+        r"^[ \t]*bazel_(?:fuchsia_(?:test_)?package|test_suite|host_tool|"
+        r"ffx_tool|action|build_action|input_\w+)\s*\(",
+        gn_text,
+        re.M,
+    ):
+        start_line = gn_text[: m.start()].count("\n")
+        i = m.end()
+        paren_depth = 1
+        in_str = False
+        escape = False
+        in_comment = False
+        while i < n and paren_depth > 0:
+            ch = gn_text[i]
+            if in_comment:
+                if ch == "\n":
+                    in_comment = False
+            elif in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == "#":
+                    in_comment = True
+                elif ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    paren_depth -= 1
+            i += 1
+        while i < n:
+            if gn_text[i] in " \t\r\n":
+                i += 1
+            elif gn_text[i] == "#":
+                while i < n and gn_text[i] != "\n":
+                    i += 1
+            else:
+                break
+        if i >= n or gn_text[i] != "{":
+            continue
+        brace_depth = 1
+        i += 1
+        in_str = False
+        escape = False
+        in_comment = False
+        while i < n and brace_depth > 0:
+            ch = gn_text[i]
+            if in_comment:
+                if ch == "\n":
+                    in_comment = False
+            elif in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == "#":
+                    in_comment = True
+                elif ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    brace_depth += 1
+                elif ch == "}":
+                    brace_depth -= 1
+            i += 1
+        end_line = gn_text[:i].count("\n")
+        spans.append((start_line, end_line))
+    return spans
+
+
 # Check multi-line explanatory comments dropped or misplaced when migrating BUILD.gn.
 def check_dropped_gn_comments(d, rel, text):
     gn_rel = os.path.join(d, "BUILD.gn")
@@ -1926,9 +2177,12 @@ def check_dropped_gn_comments(d, rel, text):
         (blk, _substantive_comment_tokens(blk[3], require_multiline=False))
         for blk in _extract_comment_blocks(text)
     ]
+    bridge_spans = _gn_bazel_bridge_line_spans(base_gn)
 
     for start, end, lead_indent, raw, _, next_line in _extract_comment_blocks(base_gn):
-        if lead_indent == 0 and GN_BAZEL_BRIDGE_CALL_RE.match(next_line):
+        if GN_BAZEL_BRIDGE_CALL_RE.match(next_line):
+            continue
+        if any(b_start <= start and end <= b_end for b_start, b_end in bridge_spans):
             continue
         gn_tokens = _substantive_comment_tokens(raw, require_multiline=True)
         if not gn_tokens:
@@ -3207,12 +3461,73 @@ def _collect_pkg_cc_includes(d: str) -> set[str]:
     return includes
 
 
+# Collect module-level variable assignments in a BUILD.bazel AST.
+def _collect_bazel_var_table(tree: ast.Module) -> dict[str, ast.AST]:
+    var_table: dict[str, ast.AST] = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            var_table[stmt.targets[0].id] = stmt.value
+        elif (
+            isinstance(stmt, ast.AugAssign)
+            and isinstance(stmt.target, ast.Name)
+            and isinstance(stmt.op, ast.Add)
+            and stmt.target.id in var_table
+        ):
+            var_table[stmt.target.id] = ast.BinOp(
+                left=var_table[stmt.target.id],
+                op=ast.Add(),
+                right=stmt.value,
+            )
+    return var_table
+
+
+# Resolve a Bazel visibility list expression (including variables and `+`).
+# Returns None when the expression cannot be statically resolved (e.g., an
+# imported variable or function call) so callers can fail open.
+def _resolve_vis_entries(
+    expr: ast.AST,
+    var_table: dict[str, ast.AST],
+    seen: frozenset[str] = frozenset(),
+) -> list[str] | None:
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        out: list[str] = []
+        for elt in expr.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                out.append(elt.value)
+            elif isinstance(elt, ast.Starred):
+                sub = _resolve_vis_entries(elt.value, var_table, seen)
+                if sub is None:
+                    return None
+                out.extend(sub)
+            else:
+                return None
+        return out
+    if isinstance(expr, ast.Name):
+        if expr.id in var_table and expr.id not in seen:
+            return _resolve_vis_entries(
+                var_table[expr.id], var_table, seen | {expr.id}
+            )
+        return None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _resolve_vis_entries(expr.left, var_table, seen)
+        right = _resolve_vis_entries(expr.right, var_table, seen)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    return None
+
+
 # Parse C/C++ library targets (hdrs, alwayslink, visibility) from a BUILD.bazel string.
 def _parse_dep_cc_lib_targets(bz_src: str) -> dict[str, dict]:
     try:
         tree = ast.parse(bz_src)
     except SyntaxError:
         return {}
+    var_table = _collect_bazel_var_table(tree)
     pkg_default_vis = None
     raw_targets: dict[str, dict] = {}
     for stmt in tree.body:
@@ -3222,15 +3537,13 @@ def _parse_dep_cc_lib_targets(bz_src: str) -> dict[str, dict]:
         fn = call.func.id if isinstance(call.func, ast.Name) else ""
         if fn == "package":
             for kw in call.keywords:
-                if kw.arg == "default_visibility" and isinstance(
-                    kw.value, ast.List
-                ):
-                    pkg_default_vis = [
-                        e.value
-                        for e in kw.value.elts
-                        if isinstance(e, ast.Constant)
-                        and isinstance(e.value, str)
-                    ]
+                if kw.arg == "default_visibility":
+                    resolved = _resolve_vis_entries(kw.value, var_table)
+                    pkg_default_vis = (
+                        resolved
+                        if resolved is not None
+                        else ["__unresolved__"]
+                    )
             continue
         if not (
             fn in _CC_CALLER_RULES
@@ -3257,12 +3570,9 @@ def _parse_dep_cc_lib_targets(bz_src: str) -> dict[str, dict]:
                     and isinstance(sub.value, str)
                     and not sub.value.startswith(("//", "@", ":"))
                 ]
-            elif kw.arg == "visibility" and isinstance(kw.value, ast.List):
-                vis = [
-                    e.value
-                    for e in kw.value.elts
-                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
-                ]
+            elif kw.arg == "visibility":
+                resolved = _resolve_vis_entries(kw.value, var_table)
+                vis = resolved if resolved is not None else ["__unresolved__"]
             elif kw.arg == "alwayslink":
                 if isinstance(kw.value, ast.Constant) and kw.value.value is True:
                     alwayslink = True
@@ -3277,11 +3587,13 @@ def _parse_dep_cc_lib_targets(bz_src: str) -> dict[str, dict]:
         if tname:
             raw_targets[tname] = {
                 "hdrs": hdrs,
-                "vis": vis if vis is not None else pkg_default_vis,
+                "vis": vis,
                 "alwayslink": alwayslink,
                 "local_deps": local_deps,
             }
     for info in raw_targets.values():
+        if info["vis"] is None:
+            info["vis"] = pkg_default_vis
         combined_hdrs = list(info["hdrs"])
         for ldep in info["local_deps"]:
             if ldep in raw_targets:

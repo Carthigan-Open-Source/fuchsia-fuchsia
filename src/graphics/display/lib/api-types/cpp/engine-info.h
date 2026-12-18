@@ -30,7 +30,7 @@ class EngineInfo {
   static constexpr int kMaxAllowedMaxLayerCount = 8;
 
   // Number of connected displays supported by the display stack.
-  static constexpr int kMaxAllowedMaxConnectedDisplayCount = 1;
+  static constexpr int kMaxAllowedMaxConnectedDisplayCount = 2;
 
   // True iff `fidl_engine_info` is convertible to a valid EngineInfo.
   [[nodiscard]] static constexpr bool IsValid(

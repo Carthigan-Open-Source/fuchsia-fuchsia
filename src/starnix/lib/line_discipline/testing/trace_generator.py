@@ -21,7 +21,8 @@ import signal
 import struct
 import termios
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from collections.abc import Callable
+from typing import Any
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -88,7 +89,7 @@ INTERESTING_LFLAGS = [
 ]
 
 
-def decompose_flags(value: int, names: List[str]) -> List[str]:
+def decompose_flags(value: int, names: list[str]) -> list[str]:
     """Decomposes a flag integer into a list of symbolic names."""
     result = []
     for name in names:
@@ -99,7 +100,7 @@ def decompose_flags(value: int, names: List[str]) -> List[str]:
     return result
 
 
-def get_termios_dict(fd: int) -> Dict[str, Any]:
+def get_termios_dict(fd: int) -> dict[str, Any]:
     """Reads current termios from fd and returns a dict representation."""
     iflag, oflag, cflag, lflag, ispeed, ospeed, cc = termios.tcgetattr(fd)
 
@@ -112,7 +113,7 @@ def get_termios_dict(fd: int) -> Dict[str, Any]:
     }
 
 
-def set_termios(fd: int, config: Dict[str, Any]) -> None:
+def set_termios(fd: int, config: dict[str, Any]) -> None:
     """Sets termios on fd from a dict representation."""
     iflag = 0
     for name in config.get("c_iflag", []):
@@ -156,7 +157,7 @@ def set_termios(fd: int, config: Dict[str, Any]) -> None:
     )
 
 
-def encode_data(data: Union[str, bytes, List[int]]) -> Union[str, List[int]]:
+def encode_data(data: str | bytes | list[int]) -> str | list[int]:
     """Encodes data for JSON serialization."""
     # Try to encode as string if valid utf-8, otherwise list of ints
     if isinstance(data, str):
@@ -173,16 +174,16 @@ def encode_data(data: Union[str, bytes, List[int]]) -> Union[str, List[int]]:
 class ScenarioRunner:
     """Runs a single scenario using a PTY pair."""
 
-    def __init__(self, scenario: Dict[str, Any]):
+    def __init__(self, scenario: dict[str, Any]):
         self.scenario = scenario
-        self.master_fd: Optional[int] = None
-        self.slave_fd: Optional[int] = None
-        self.signal_child_pid: Optional[int] = None
-        self.signal_pipe_r: Optional[int] = None
-        self.last_termios: Dict[str, Any] = {}
-        self.recorded_events: List[Dict[str, Any]] = []
+        self.master_fd: int | None = None
+        self.slave_fd: int | None = None
+        self.signal_child_pid: int | None = None
+        self.signal_pipe_r: int | None = None
+        self.last_termios: dict[str, Any] = {}
+        self.recorded_events: list[dict[str, Any]] = []
 
-    def run(self) -> Dict[str, Any]:
+    def run(self) -> dict[str, Any]:
         """Runs the scenario and returns the result dict."""
         self.master_fd, self.slave_fd = os.openpty()
         try:
@@ -219,7 +220,7 @@ class ScenarioRunner:
             "final_termios": final_termios,
         }
 
-    def _get_fionread(self, fd: Optional[int]) -> int:
+    def _get_fionread(self, fd: int | None) -> int:
         if fd is None:
             return -1
         try:
@@ -228,7 +229,7 @@ class ScenarioRunner:
         except OSError:
             return -1
 
-    def _get_poll_mask(self, fd: Optional[int]) -> int:
+    def _get_poll_mask(self, fd: int | None) -> int:
         if fd is None:
             return 0
         poller = select.poll()
@@ -243,7 +244,7 @@ class ScenarioRunner:
         res = poller.poll(0)
         return res[0][1] if res else 0
 
-    def _get_pty_state(self) -> Tuple[int, int, int, int]:
+    def _get_pty_state(self) -> tuple[int, int, int, int]:
         return (
             self._get_fionread(self.master_fd),
             self._get_poll_mask(self.master_fd),
@@ -333,7 +334,7 @@ class ScenarioRunner:
             fl = fcntl.fcntl(r_pipe, fcntl.F_GETFL)
             fcntl.fcntl(r_pipe, fcntl.F_SETFL, fl | os.O_NONBLOCK)
 
-    def _drain_signals(self, expect_signal: bool) -> List[str]:
+    def _drain_signals(self, expect_signal: bool) -> list[str]:
         if self.signal_pipe_r is None:
             return []
         if expect_signal:
@@ -409,7 +410,7 @@ class ScenarioRunner:
                 raise ValueError(f"Unknown action: {action}")
             i += 1
 
-    def _handle_close(self, evt: Dict[str, Any], event_type: str) -> None:
+    def _handle_close(self, evt: dict[str, Any], event_type: str) -> None:
         side = evt["side"]
         if self.slave_fd is not None:
             try:
@@ -445,7 +446,7 @@ class ScenarioRunner:
         self.recorded_events.append({"type": event_type, "side": side})
 
     def _handle_set_packet_mode(
-        self, fd: int, evt: Dict[str, Any], event_type: str
+        self, fd: int, evt: dict[str, Any], event_type: str
     ) -> None:
         enabled = evt["enabled"]
 
@@ -455,11 +456,11 @@ class ScenarioRunner:
         self.recorded_events.append({"type": event_type, "enabled": enabled})
 
     def _handle_set_termios(
-        self, fd: int, evt: Dict[str, Any], event_type: str
+        self, fd: int, evt: dict[str, Any], event_type: str
     ) -> None:
         expect_signal = evt.get("expect_signal", False)
         set_termios(fd, evt["termios"])
-        recorded: Dict[str, Any] = {
+        recorded: dict[str, Any] = {
             "type": event_type,
             "termios": evt["termios"],
         }
@@ -469,7 +470,7 @@ class ScenarioRunner:
                 recorded["signals"] = caught
         self.recorded_events.append(recorded)
 
-    def _handle_flush(self, evt: Dict[str, Any], event_type: str) -> None:
+    def _handle_flush(self, evt: dict[str, Any], event_type: str) -> None:
         side = evt["side"]
         queue_selector_str = evt["queue_selector"]
 
@@ -499,7 +500,7 @@ class ScenarioRunner:
         )
 
     def _handle_wait_until_readable(
-        self, evt: Dict[str, Any], event_type: str
+        self, evt: dict[str, Any], event_type: str
     ) -> None:
         side = evt["side"]
         if side == "main":
@@ -517,7 +518,7 @@ class ScenarioRunner:
         self.recorded_events.append({"type": event_type, "side": side})
 
     def _handle_check_readable_size(
-        self, evt: Dict[str, Any], event_type: str
+        self, evt: dict[str, Any], event_type: str
     ) -> None:
         side = evt["side"]
         if side == "main":
@@ -533,7 +534,7 @@ class ScenarioRunner:
             {"type": event_type, "side": side, "size": size}
         )
 
-    def _handle_check_poll(self, evt: Dict[str, Any], event_type: str) -> None:
+    def _handle_check_poll(self, evt: dict[str, Any], event_type: str) -> None:
         side = evt["side"]
         if side == "main":
             fd = self.master_fd
@@ -559,7 +560,7 @@ class ScenarioRunner:
         )
 
     def _handle_write_to_master_batch(
-        self, batch: List[Dict[str, Any]]
+        self, batch: list[dict[str, Any]]
     ) -> None:
         # Pre-encode payloads and issue consecutive write_to_master syscalls
         # back-to-back before allocating recorded_events dictionaries. This
@@ -568,7 +569,7 @@ class ScenarioRunner:
         # allow Linux's unbound flush_to_ldisc workqueue to race between
         # consecutive writes before a subsequent write triggers
         # pty_flush_buffer (tty_buffer_flush).
-        prepared: List[Tuple[Dict[str, Any], bytes, Union[str, List[int]]]] = []
+        prepared: list[tuple[dict[str, Any], bytes, str | list[int]]] = []
         for evt in batch:
             data_in = evt["data"]
             data_bytes = (
@@ -604,7 +605,7 @@ class ScenarioRunner:
             )
 
         for idx, (_, _, encoded_data) in enumerate(prepared):
-            recorded: Dict[str, Any] = {
+            recorded: dict[str, Any] = {
                 "type": "write_to_master",
                 "data": encoded_data,
             }
@@ -618,7 +619,7 @@ class ScenarioRunner:
     def _handle_write(
         self,
         fd: int,
-        evt: Dict[str, Any],
+        evt: dict[str, Any],
         event_type: str,
     ) -> None:
         data_in = evt["data"]
@@ -687,7 +688,7 @@ class ScenarioRunner:
                     "write_to_master state change",
                 )
 
-        recorded: Dict[str, Any] = {
+        recorded: dict[str, Any] = {
             "type": event_type,
             "data": encode_data(data_bytes),
         }
@@ -696,7 +697,7 @@ class ScenarioRunner:
         self.recorded_events.append(recorded)
 
     def _handle_read(
-        self, fd: int, evt: Dict[str, Any], event_type: str
+        self, fd: int, evt: dict[str, Any], event_type: str
     ) -> None:
         expect_signal = evt.get("expect_signal", False)
         ready, _, _ = select.select([fd], [], [], 2.0)
@@ -719,7 +720,7 @@ class ScenarioRunner:
             raise RuntimeError(
                 f"{event_type} returned no data in scenario '{self.scenario['name']}'"
             )
-        recorded: Dict[str, Any] = {
+        recorded: dict[str, Any] = {
             "type": event_type,
             "data": encode_data(total_data),
         }
@@ -730,7 +731,7 @@ class ScenarioRunner:
         self.recorded_events.append(recorded)
 
     def _handle_read_once(
-        self, fd: int, evt: Dict[str, Any], event_type: str
+        self, fd: int, evt: dict[str, Any], event_type: str
     ) -> None:
         size = evt.get("size", 4096)
         expect_block = evt.get("expect_block", False)
@@ -757,7 +758,7 @@ class ScenarioRunner:
             )
         try:
             chunk = os.read(fd, size)
-            recorded: Dict[str, Any] = {
+            recorded: dict[str, Any] = {
                 "type": event_type,
                 "size": size,
                 "data": encode_data(chunk),

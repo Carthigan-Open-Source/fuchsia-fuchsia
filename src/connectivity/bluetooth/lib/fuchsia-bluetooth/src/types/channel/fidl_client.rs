@@ -175,6 +175,8 @@ impl Connection for FidlClientConnection {
         ConnectionBackendType::FidlClient
     }
 
+    // TODO(https://fxbug.dev/598330838): Check proxy close state and terminal_error before
+    // enqueuing writes.
     fn write(&self, bytes: &[u8]) -> Result<usize, zx::Status> {
         self.enqueue_packet(bytes.to_vec())?;
         self.ensure_flush_task_running();

@@ -256,7 +256,8 @@ void TunPair::Port::OnMacStateChanged(MacAdapter* adapter) {
   // Do nothing, TunPair doesn't care about mac state.
 }
 
-void TunPair::Port::OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status) {
+void TunPair::Port::OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status,
+                                        zx::eventpair wake_lease) {
   TunPair& parent = *parent_;
   DeviceAdapter& device = [l = left_, &parent]() -> DeviceAdapter& {
     if (l) {
@@ -265,7 +266,7 @@ void TunPair::Port::OnPortStatusChanged(PortAdapter& port, const PortStatus& new
       return *parent.right_;
     }
   }();
-  device.OnPortStatusChanged(port.id(), new_status);
+  device.OnPortStatusChanged(port.id(), new_status, std::move(wake_lease));
 }
 
 TunPair::Port::~Port() = default;

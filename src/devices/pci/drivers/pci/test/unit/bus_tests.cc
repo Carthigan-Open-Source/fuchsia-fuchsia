@@ -1109,6 +1109,7 @@ TEST_F(PciBusTests, LegacyIrqHandlerErrorAndEdgeCases) {
     fbl::AutoLock _(bus_device->dev_lock());
     EXPECT_TRUE(bus_device->irqs().legacy_disabled);
   }
+  EXPECT_STATUS(bus_device->MapInterrupt(0), ZX_ERR_BAD_HANDLE);
 
   // HandleDeviceLegacyIrqUntriggered returns early if mode is not kLegacy.
   ASSERT_OK(bus_device->SetIrqMode(fuchsia_hardware_pci::InterruptMode::kDisabled, 0));

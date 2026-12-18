@@ -84,7 +84,7 @@ fuchsia_board_input_bundle_set(
         "//boards/emulation/virtio:virtio_platform_drivers",
     ],
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 board_input_bundle_from_fuchsia_platform(

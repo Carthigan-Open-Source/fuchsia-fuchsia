@@ -90,19 +90,11 @@ class ThreadHandle {
   // handle is alive. Returns nullptr on failure. See also WaitForSuspension().
   virtual std::unique_ptr<SuspendHandle> Suspend() = 0;
 
-  // Waits for a previous suspend call to take effect up to |deadline|. Returns true immediately if
-  // the thread is already suspended or blocked on an exception (a thread in an exception cannot
-  // enter kSuspended until the exception is released). Returns false if the thread is dying/dead,
-  // terminates mid-wait, |deadline| expires, or the wait fails.
-  //
-  // Compare with WaitForSuspensionSignal(), which does not treat an exception block as settled.
+  // Waits for a previous suspend call to take effect up to |deadline|. Returns true once the
+  // thread is suspended, including while it is blocked in a non-exiting exception with an active
+  // suspend token. Returns false if the thread is dying or dead, terminates mid-wait, |deadline|
+  // expires, or the wait fails.
   virtual bool WaitForSuspension(TickTimePoint deadline) const = 0;
-
-  // Waits specifically for the kernel ZX_THREAD_SUSPENDED / kSuspended state (or thread
-  // termination) up to |deadline|, returning false while the thread remains blocked on an
-  // exception. Used after releasing ZX_EXCP_THREAD_STARTING in OnThreadStarting() so the thread
-  // settles into kSuspended rather than being treated as stopped on the transient start exception.
-  virtual bool WaitForSuspensionSignal(TickTimePoint deadline) const = 0;
 
   // Registers -------------------------------------------------------------------------------------
 

@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from time import monotonic
-from typing import Any, List
+from typing import Any
 
 import fuchsia_base_test
 from mobly import test_runner
@@ -179,7 +179,7 @@ class ProgressData:
         self.log_severity = log_severity
         self.realm = realm
         self.url = url
-        self.timestamps: List[tuple[str, float]] = []
+        self.timestamps: list[tuple[str, float]] = []
 
 
 # Progress recorder for updating the progress output file.
@@ -329,7 +329,7 @@ class EventScanner:
         self.transactions = FidlTransactions(self.pid_lookup)
         self.scan_for_fidl()
 
-    def find_test_realm_prefixes(self) -> List[str]:
+    def find_test_realm_prefixes(self) -> list[str]:
         test_runner_events = [
             event for event in self.start_events if "-test-" in event.name
         ]

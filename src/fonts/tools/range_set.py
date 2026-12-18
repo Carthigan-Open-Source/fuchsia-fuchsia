@@ -3,8 +3,8 @@
 # found in the LICENSE file.
 
 
+from collections.abc import Iterable
 from functools import reduce
-from typing import Iterable, List
 
 
 class RangeSet:
@@ -14,7 +14,7 @@ class RangeSet:
     all the ranges are [closed, open).
     """
 
-    ranges: List[range]
+    ranges: list[range]
 
     def __init__(self, ranges: Iterable[range] = None):
         """Constructs an empty RangeSet.

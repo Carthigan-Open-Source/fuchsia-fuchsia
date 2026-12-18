@@ -206,17 +206,25 @@ def _select_stage_parent(output_parent: Path) -> Path:
     return temp_root
 
 
-def _link_or_copy_file(src: str | Path, dst: str | Path) -> None:
-    """Materialize a file from `src` to `dst` using a hardlink, falling back to copy."""
+def _link_or_copy_file(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    allow_hardlink: bool,
+) -> None:
+    """Materialize a file from `src` to `dst` using a hardlink (when allowed) or copy."""
     src_path = Path(src).resolve()
     dst_path = Path(dst)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     if dst_path.exists() or dst_path.is_symlink():
         dst_path.unlink()
-    try:
-        os.link(src_path, dst_path)
-    except OSError:
-        shutil.copy2(src_path, dst_path)
+    if allow_hardlink:
+        try:
+            os.link(src_path, dst_path)
+            return
+        except OSError:
+            pass
+    shutil.copy2(src_path, dst_path)
 
 
 def _link_or_copy_resolved_file(
@@ -365,7 +373,11 @@ def _materialize_tree(
 
 
 def _materialize_directory(
-    src_dir: Path, dst_dir: Path, allowed_roots: Collection[Path]
+    src_dir: Path,
+    dst_dir: Path,
+    allowed_roots: Collection[Path],
+    *,
+    allow_hardlink: bool,
 ) -> None:
     """Materialize a directory tree from `src_dir` to `dst_dir` using hardlinks or copies."""
     src_dir_resolved = src_dir.resolve()
@@ -382,10 +394,73 @@ def _materialize_directory(
             dst_dir,
             allowed_roots,
             frozenset({src_dir_resolved}),
+            allow_hardlink=allow_hardlink,
         )
     except BaseException:
         shutil.rmtree(dst_dir, ignore_errors=True)
         raise
+
+
+def _has_in_source_prebuilt(path: Path) -> bool:
+    """Return True if `path` exists in-source with content to stage.
+
+    Empty leftover directories (or directories containing only
+    `.jiri_cache_hash`, such as from uninstalled or optional packages) are
+    treated as absent so callers fall back to `jiri fetch-package`.
+    """
+    if not path.exists():
+        return False
+    if path.is_dir():
+        try:
+            with os.scandir(path) as entries:
+                return any(
+                    entry.name != ".jiri_cache_hash" for entry in entries
+                )
+        except OSError:
+            return False
+    return True
+
+
+def _materialize_output(
+    src_path: Path,
+    output_file: Path | None,
+    output_dir: Path | None,
+    allowed_roots: Collection[Path],
+    *,
+    allow_hardlink: bool,
+) -> int:
+    """Validate and materialize `src_path` to either `output_file` or `output_dir`."""
+    try:
+        if output_file is not None:
+            if not src_path.is_file():
+                print(
+                    f"ERROR: Expected a file at {src_path}, but found a directory. "
+                    "Use `cipd_prebuilt_directory` instead of `cipd_prebuilt_file`.",
+                    file=sys.stderr,
+                )
+                return 1
+            _validate_allowed_path(src_path.resolve(), allowed_roots)
+            _link_or_copy_file(
+                src_path, output_file, allow_hardlink=allow_hardlink
+            )
+        elif output_dir is not None:
+            if not src_path.is_dir():
+                print(
+                    f"ERROR: Expected a directory at {src_path}, but found a file. "
+                    "Use `cipd_prebuilt_file` instead of `cipd_prebuilt_directory`.",
+                    file=sys.stderr,
+                )
+                return 1
+            _materialize_directory(
+                src_path,
+                output_dir,
+                allowed_roots,
+                allow_hardlink=allow_hardlink,
+            )
+    except ValueError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
@@ -452,6 +527,23 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             file=sys.stderr,
         )
         return 1
+
+    in_source_path = fuchsia_dir / norm_path
+    if _has_in_source_prebuilt(in_source_path):
+        in_source_allowed_roots = (
+            (fuchsia_dir / ".cipd").resolve(),
+            (fuchsia_dir / ".jiri_root" / "packages").resolve(),
+            (fuchsia_dir / "prebuilt").resolve(),
+        )
+        # Copy rather than hardlink so Bazel's --experimental_writable_outputs
+        # chmod does not mutate read-only checkout or CIPD store files in place.
+        return _materialize_output(
+            in_source_path,
+            args.output_file,
+            args.output_dir,
+            in_source_allowed_roots,
+            allow_hardlink=False,
+        )
 
     output_target = (
         args.output_file if args.output_file is not None else args.output_dir
@@ -528,30 +620,13 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             (fuchsia_dir / "prebuilt").resolve(),
             stage_dir.resolve(),
         )
-
-        try:
-            if args.output_file is not None:
-                if not src_path.is_file():
-                    print(
-                        f"ERROR: Expected a file at {src_path}, but found a directory. "
-                        "Use `cipd_prebuilt_directory` instead of `cipd_prebuilt_file`.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                _validate_allowed_path(src_path.resolve(), allowed_roots)
-                _link_or_copy_file(src_path, args.output_file)
-            elif args.output_dir is not None:
-                if not src_path.is_dir():
-                    print(
-                        f"ERROR: Expected a directory at {src_path}, but found a file. "
-                        "Use `cipd_prebuilt_file` instead of `cipd_prebuilt_directory`.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                _materialize_directory(src_path, args.output_dir, allowed_roots)
-        except ValueError as err:
-            print(f"ERROR: {err}", file=sys.stderr)
-            return 1
+        return _materialize_output(
+            src_path,
+            args.output_file,
+            args.output_dir,
+            allowed_roots,
+            allow_hardlink=True,
+        )
     finally:
         try:
             if prev_sigterm is not None:
@@ -560,8 +635,6 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         finally:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
-
-    return 0
 
 
 if __name__ == "__main__":

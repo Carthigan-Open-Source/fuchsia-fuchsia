@@ -41,6 +41,11 @@ bool VerifyState(const fxl::WeakPtr<ProcessLimboManager>& limbo_manager, Complet
   return true;
 }
 
+bool HasValidProcessAndThreadHandles(const ProcessException& exception) {
+  return exception.process().has_value() && exception.process()->is_valid() &&
+         exception.thread().has_value() && exception.thread()->is_valid();
+}
+
 std::vector<std::string> CreateFilterVector(const std::set<std::string>& filter_set) {
   std::vector<std::string> filters;
   filters.reserve(filter_set.size());
@@ -57,7 +62,7 @@ std::vector<std::string> CreateFilterVector(const std::set<std::string>& filter_
 ProcessLimboManager::ProcessLimboManager() : weak_factory_(this) {
   // Set the default function for getting process names.
   obtain_process_name_fn_ = [](zx_handle_t handle) -> std::string {
-    return fsl::GetObjectName(handle);
+    return handle != ZX_HANDLE_INVALID ? fsl::GetObjectName(handle) : std::string{};
   };
 }
 
@@ -122,7 +127,7 @@ std::vector<ProcessExceptionMetadata> ProcessLimboManager::ListProcessesInLimbo(
   zx_rights_t rights =
       ZX_RIGHT_READ | ZX_RIGHT_GET_PROPERTY | ZX_RIGHT_TRANSFER | ZX_RIGHT_DUPLICATE;
   for (const auto& [process_koid, limbo_exception] : limbo_) {
-    if (!limbo_exception.process().has_value() || !limbo_exception.thread().has_value()) {
+    if (!HasValidProcessAndThreadHandles(limbo_exception)) {
       FX_LOGS(WARNING) << "Skipping process " << process_koid << " without process/thread handle.";
       continue;
     }
@@ -259,7 +264,7 @@ void ProcessLimboHandler::ListProcessesWaitingOnException(
   }
   std::vector<ProcessExceptionInfo> exceptions;
   for (const auto& [process_koid, limbo_exception] : limbo_manager_->limbo()) {
-    if (!limbo_exception.process().has_value() || !limbo_exception.thread().has_value()) {
+    if (!HasValidProcessAndThreadHandles(limbo_exception)) {
       FX_LOGS(WARNING) << "Skipping process " << process_koid << " without process/thread handle.";
       continue;
     }

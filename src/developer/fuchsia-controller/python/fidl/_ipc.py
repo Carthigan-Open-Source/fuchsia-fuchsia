@@ -9,19 +9,19 @@ import socket
 import traceback
 from abc import ABC, abstractmethod
 from types import TracebackType
-from typing import Dict, Self
+from typing import Self
 
 import fuchsia_controller_py as fc
 
 logger = logging.getLogger(__name__)
 
 
-HANDLE_READY_QUEUES: Dict[int, asyncio.Queue[int]] = {}
-HANDLE_REFCOUNTS: Dict[int, int] = {}
+HANDLE_READY_QUEUES: dict[int, asyncio.Queue[int]] = {}
+HANDLE_REFCOUNTS: dict[int, int] = {}
 
 
 def enqueue_ready_zx_handle_from_fd(
-    fd: int, handle_ready_queues: Dict[int, asyncio.Queue[int]]
+    fd: int, handle_ready_queues: dict[int, asyncio.Queue[int]]
 ) -> None:
     """Reads zx_handle that is ready for reading, and enqueues it in the appropriate ready queue."""
     s = socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM)

@@ -54,6 +54,7 @@ if (is_host) {
       "//src/developer/ffx/*",
     ]
     deps = [
+      "//src/developer/ffx/lib/fastboot/plan:lib",
       "//src/lib/assembly/partitions_config",
       "//src/lib/assembly/product_bundle",
       "//third_party/rust_crates:log",
@@ -74,6 +75,7 @@ if (is_host) {
     ]
     edition = "2024"
     deps = [
+             "//src/developer/ffx/lib/fastboot/plan:lib",
              "//src/lib/assembly/partitions_config",
              "//src/lib/assembly/product_bundle",
              "//third_party/rust_crates:log",

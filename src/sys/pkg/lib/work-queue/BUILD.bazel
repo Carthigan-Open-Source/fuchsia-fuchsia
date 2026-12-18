@@ -48,13 +48,11 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "work-queue_host_test",
     binary_name = "work-queue_test",
 )
 
-# @bazel2gn:skip
 fx_unittest_component(
     name = "test-component",
     binary = ":work-queue_test",
@@ -68,7 +66,6 @@ fx_package(
     test_components = [":test-component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "work-queue-tests",
     package = ":work-queue-tests-package",

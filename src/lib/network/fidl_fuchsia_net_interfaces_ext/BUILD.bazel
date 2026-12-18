@@ -116,7 +116,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "fidl_fuchsia_net_interfaces_ext_fdomain_host_test",
     binary_name = "fidl_fuchsia_net_interfaces_ext_fdomain_test",

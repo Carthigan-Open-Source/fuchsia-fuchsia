@@ -1459,7 +1459,7 @@ class BaseSwapTest(unittest.TestCase):
         with open(full, "w") as f:
             f.write(text)
 
-    def read(self, path: str) -> T.Optional[str]:
+    def read(self, path: str) -> str | None:
         return cu.read_text(os.path.join(self.dir, path))
 
     def assert_changed_tree(self) -> None:
@@ -2824,7 +2824,7 @@ class RunDetectedTest(unittest.TestCase):
         self.write("src/snap/BUILD.bazel", BAZEL_PKG)
         self.write("src/snap/BUILD.gn", "")
         self.write("src/snap/new.txt", "added")
-        seen: list[tuple[str, T.Optional[str], bool]] = []
+        seen: list[tuple[str, str | None, bool]] = []
 
         def fake_capture(side: str, *a: T.Any, **kw: T.Any) -> T.Any:
             seen.append(
@@ -3121,7 +3121,7 @@ class RunDetectedTest(unittest.TestCase):
             "src/snap/BUILD.gn",
             'bazel_fuchsia_package("snapshot") {\n  bazel_target = ":pkg"\n}\n',
         )
-        built: list[tuple[str, T.Optional[str]]] = []
+        built: list[tuple[str, str | None]] = []
 
         def fake_capture(
             side: str, checkout: T.Any, label: str, *a: T.Any, **kw: T.Any

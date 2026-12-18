@@ -195,7 +195,7 @@ _clang_info_target = rule(
 )
 
 # buildifier: disable=unnamed-macro
-def setup_clang_repository(constants):
+def setup_clang_repository(constants, visibility = ["//visibility:public"]):
     """Create a few required targets in a Clang repository.
 
     This function should be called early from the top-level BUILD.bazel
@@ -239,12 +239,17 @@ def setup_clang_repository(constants):
       constants: The value written to generated_constants.bzl by
          a call to prepare_clang_repository() that was performed in the
          repository rule for the current Clang repository.
+      visibility: (optional) Visibility applied to externally consumed targets
+         (`clang_info` and sanitizer/CPU `config_setting` targets). Toolchain
+         helper filegroups remain package-private. Defaults to
+         `["//visibility:public"]`.
     """
 
     # Define the top-level `clang_info` target used to expose
     # the content of generated_constants.bzl to rule implementation functions.
     _clang_info_target(
         name = "clang_info",
+        visibility = visibility,
         short_version = constants.short_version,
         long_version = constants.long_version,
         builtin_include_paths = constants.builtin_include_paths,
@@ -260,6 +265,7 @@ def setup_clang_repository(constants):
 
     native.filegroup(
         name = "clang_all",
+        visibility = ["//visibility:private"],
         srcs = native.glob(
             ["**/*"],
             exclude = ["**/*.html", "**/*.pdf", "xcode/**"],
@@ -268,6 +274,7 @@ def setup_clang_repository(constants):
 
     native.filegroup(
         name = "cc-compiler-prebuilts",
+        visibility = ["//visibility:private"],
         srcs = [
             "//:bin/clang",
             "//:bin/clang++",
@@ -278,6 +285,7 @@ def setup_clang_repository(constants):
 
     native.filegroup(
         name = "cc-linker-prebuilts",
+        visibility = ["//visibility:private"],
         srcs = [
             "//:bin/clang",
             "//:bin/ld.lld",
@@ -289,31 +297,37 @@ def setup_clang_repository(constants):
 
     native.filegroup(
         name = "ar",
+        visibility = ["//visibility:private"],
         srcs = ["//:bin/llvm-ar"],
     )
 
     native.filegroup(
         name = "objcopy",
+        visibility = ["//visibility:private"],
         srcs = ["//:bin/llvm-objcopy"],
     )
 
     native.filegroup(
         name = "objdump",
+        visibility = ["//visibility:private"],
         srcs = ["//:bin/llvm-objdump"],
     )
 
     native.filegroup(
         name = "strip",
+        visibility = ["//visibility:private"],
         srcs = ["//:bin/llvm-strip"],
     )
 
     native.filegroup(
         name = "nm",
+        visibility = ["//visibility:private"],
         srcs = ["//:bin/llvm-nm"],
     )
 
     native.filegroup(
         name = "libunwind-headers",
+        visibility = ["//visibility:private"],
         srcs = [
             "include/libunwind.h",
             "include/libunwind.modulemap",
@@ -324,15 +338,13 @@ def setup_clang_repository(constants):
         ],
     )
 
-    define_clang_sanitizer_config_settings()
+    define_clang_sanitizer_config_settings(visibility = visibility)
 
 def _empty_host_cpp_toolchain_repository_impl(repo_ctx):
     _BUILD_BAZEL_CONTENT = """
 load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc/toolchains:cc_toolchain.bzl", "cc_toolchain")
 load("//common:toolchains/clang/toolchain_utils.bzl", "empty_cc_toolchain_config")
-
-package(default_visibility = ["//visibility:public"])
 
 # An empty filegroup.
 filegroup(
@@ -346,6 +358,7 @@ empty_cc_toolchain_config(
 
 cc_toolchain(
   name = "empty_cc_toolchain",
+  visibility = ["//visibility:public"],
   all_files = ":empty",
   ar_files = ":empty",
   as_files = ":empty",
@@ -361,6 +374,7 @@ cc_toolchain(
 
 toolchain(
   name = "empty_cpp_toolchain",
+  visibility = ["//visibility:public"],
   exec_compatible_with = HOST_CONSTRAINTS,
   target_compatible_with = HOST_CONSTRAINTS,
   toolchain = ":empty_cc_toolchain",

@@ -10,4 +10,4 @@ and %r0, 1
 or %r0, 2
 exit
 -- error
-register 0 is incorrect at exit time
+at PC 4: register 0 is incorrect at exit time

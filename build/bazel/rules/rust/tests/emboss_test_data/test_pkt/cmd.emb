@@ -1,0 +1,11 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import "test_pkt/common.emb" as common
+
+[$default byte_order: "LittleEndian"]
+
+struct TestCommand:
+  0 [+2]  common.TestOpcode  opcode
+  2 [+1]  UInt               length

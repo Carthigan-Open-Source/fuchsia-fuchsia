@@ -8,9 +8,14 @@ using zx;
 using fuchsia.hardware.usb.descriptor;
 using fuchsia.hardware.usb.endpoint;
 
+/// Maximum length of the data stage payload for a control transfer, calculated to fit within
+/// Zircon's 64 KiB channel message limit (`ZX_CHANNEL_MAX_MSG_BYTES`, 65,536 bytes) alongside
+/// FIDL headers and envelopes (48 bytes).
+const MAX_CONTROL_REQUEST_LEN uint64 = 65488;
+
 /// The UsbHci protocol is implemented by a USB Host Controller driver.
 @discoverable
-closed protocol UsbHci {
+open protocol UsbHci {
     /// Connects to endpoint. Returns
     ///  * ZX_ERR_NOT_FOUND: if device id and/or endpoint address does not exist.
     ///  * ZX_ERR_ALREADY_BOUND: if the endpoint is already bound.
@@ -88,6 +93,32 @@ closed protocol UsbHci {
         ep_address uint8;
     }) -> (struct {
         size uint64;
+    }) error zx.Status;
+
+    /// Performs a USB control transfer (IN or OUT) on endpoint 0 for the specified device.
+    ///
+    /// `setup.w_length` must not exceed `MAX_CONTROL_REQUEST_LEN`. For OUT transfers, `write`
+    /// carries the data stage payload, its length must match `setup.w_length` (empty if
+    /// `setup.w_length == 0`), and `read` is empty. For IN transfers, `write` must be empty and
+    /// `read` contains the bytes returned by the device, which may be shorter than
+    /// `setup.w_length`.
+    ///
+    /// * error:
+    ///     * `ZX_ERR_INVALID_ARGS` if `device_id` is invalid, `setup.w_length` exceeds
+    ///       `MAX_CONTROL_REQUEST_LEN`, `write` length does not match `setup.w_length` for an OUT
+    ///       transfer, or `write` is non-empty for an IN transfer.
+    ///     * `ZX_ERR_IO_NOT_PRESENT` if the device is not present or the controller is stopped.
+    ///     * `ZX_ERR_IO_REFUSED` if the device stalls the transfer.
+    ///     * `ZX_ERR_IO_INVALID` if the transfer fails with an endpoint/protocol error.
+    ///     * `ZX_ERR_IO` if a hardware or bus I/O error occurs.
+    ///     * `ZX_ERR_CANCELED` if the transfer was canceled.
+    ///     * `ZX_ERR_NOT_SUPPORTED` if the controller does not support this method.
+    flexible Control(struct {
+        device_id uint32;
+        setup fuchsia.hardware.usb.descriptor.UsbSetup;
+        write vector<uint8>:MAX_CONTROL_REQUEST_LEN;
+    }) -> (struct {
+        read vector<uint8>:MAX_CONTROL_REQUEST_LEN;
     }) error zx.Status;
 };
 

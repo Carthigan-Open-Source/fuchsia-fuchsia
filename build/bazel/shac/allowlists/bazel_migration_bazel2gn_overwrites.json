@@ -240,13 +240,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/sys/test_runners/starnix/BUILD.bazel",
-            "targets": [
-                "bin"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/sysmem/format_costs/arm_mali/BUILD.bazel",
             "targets": [
                 "arm_mali"
@@ -309,6 +302,13 @@
             "path": "tools/integration/fint/BUILD.bazel",
             "targets": [
                 "proto_lib"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
+            "path": "tools/virtual_device/BUILD.bazel",
+            "targets": [
+                "proto"
             ]
         },
         {

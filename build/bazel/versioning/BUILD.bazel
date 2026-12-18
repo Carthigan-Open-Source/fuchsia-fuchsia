@@ -63,6 +63,7 @@ config_setting(
         "//build/config/python/generate_python_api_symbols:__pkg__",
         "//build/tools:__subpackages__",
         "//tools:__subpackages__",
+        "//vendor/google:__subpackages__",
         "//sdk/ctf/plasa:__subpackages__",
         "//src/tests/benchmarks/fidl/benchmark_suite/gen:__pkg__",
         "//zircon/tools/zbi:__pkg__",

@@ -12,7 +12,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, List
+from typing import Any
 
 from honeydew.typing.custom_types import MacAddress
 from iperf.iperf_server import IPerfServerOverSsh
@@ -61,7 +61,7 @@ _WEP_HEX_LENGTH: list[int] = [10, 26, 32, 58]
 _WEP_STR_LENGTH: list[int] = [5, 13, 16]
 
 
-def create(configs: List[ControllerConfig]) -> List[OpenWrtAP]:
+def create(configs: list[ControllerConfig]) -> list[OpenWrtAP]:
     """Creates OpenWRT controller objects from testbed configs.
 
     Args:
@@ -75,7 +75,7 @@ def create(configs: List[ControllerConfig]) -> List[OpenWrtAP]:
     return [OpenWrtAP(config) for config in configs]
 
 
-def destroy(objects: List[OpenWrtAP]) -> None:
+def destroy(objects: list[OpenWrtAP]) -> None:
     """Destroys OpenWRT controller objects.
 
     Args:
@@ -95,7 +95,7 @@ def destroy(objects: List[OpenWrtAP]) -> None:
         ap.ssh.close()
 
 
-def get_info(objects: List[OpenWrtAP]) -> List[Json]:
+def get_info(objects: list[OpenWrtAP]) -> list[Json]:
     """Gets information from OpenWRT controller objects.
 
     Args:

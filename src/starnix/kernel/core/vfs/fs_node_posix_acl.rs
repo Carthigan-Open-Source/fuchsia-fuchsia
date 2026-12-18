@@ -401,6 +401,17 @@ impl From<&FsNodeInfo> for AccessCheckSnapshot {
     }
 }
 
+impl AccessCheckSnapshot {
+    /// Returns `true` if discretionary access for `fsuid` may depend on an extended access ACL.
+    ///
+    /// Matches Linux `acl_permission_check()` (`IS_POSIXACL && (mode & S_IRWXG)`): owners always
+    /// bypass `check_acl()`, and when `S_IRWXG` (`ACL_MASK`) is clear, Linux skips `check_acl()`
+    /// and evaluates owner, empty group, and other mode bits.
+    pub(super) fn needs_access_acl(&self, fsuid: uid_t) -> bool {
+        fsuid != self.uid && self.mode.intersects(FileMode::IRWXG)
+    }
+}
+
 impl FsNode {
     /// Returns `true` if the negative fast-path flag for `kind` is set on this node.
     ///

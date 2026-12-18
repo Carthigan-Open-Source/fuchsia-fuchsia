@@ -37,7 +37,8 @@ impl PartitionsDirectory {
         join_all(entries.into_values().map(|entry| entry.scope.cancel())).await;
     }
 
-    /// Adds an entry for a GPT partition.  Serves the "volume" and "partition" protocols.
+    /// Adds an entry for a GPT partition.  Serves the "volume", "read_only_volume", and
+    /// "partition" protocols.
     pub fn add_partition<SM: SessionManager + Send + Sync + 'static>(
         &self,
         name: &str,
@@ -50,7 +51,8 @@ impl PartitionsDirectory {
         self.entries.lock().insert(name.to_string(), entry);
     }
 
-    /// Adds an entry for a composite partition.  Serves the "volume" and "overlay" protocols.
+    /// Adds an entry for a composite partition.  Serves the "volume", "read_only_volume", and
+    /// "overlay" protocols.
     pub fn add_composite<SM: SessionManager + Send + Sync + 'static>(
         &self,
         name: &str,
@@ -77,13 +79,11 @@ impl std::fmt::Debug for PartitionsDirectoryEntry {
 }
 
 impl PartitionsDirectoryEntry {
-    fn new_partition<SM: SessionManager + Send + Sync + 'static>(
+    fn new_common<SM: SessionManager + Send + Sync + 'static>(
         block_server: Weak<BlockServer<SM>>,
-        gpt_manager: Weak<GptManager>,
-        gpt_index: usize,
+        has_mapper: bool,
     ) -> Self {
         let scope = fasync::Scope::new();
-        let has_mapper = gpt_manager.upgrade().is_some_and(|m| m.has_mapper());
         let node = vfs::directory::immutable::simple();
         let volume_server = block_server.clone();
         node.add_entry(
@@ -104,19 +104,18 @@ impl PartitionsDirectoryEntry {
             }),
         )
         .unwrap();
+        let read_only_volume_server = block_server.clone();
         node.add_entry(
-            "partition",
+            "read_only_volume",
             vfs::service::endpoint({
                 let scope = scope.to_handle();
                 move |_scope, channel| {
-                    let manager = gpt_manager.clone();
-                    let requests = fpartitions::PartitionRequestStream::from_channel(channel);
+                    let server = read_only_volume_server.clone();
+                    let requests = fblock::BlockRequestStream::from_channel(channel);
                     scope.spawn(async move {
-                        if let Some(manager) = manager.upgrade() {
-                            if let Err(err) =
-                                manager.handle_partitions_requests(gpt_index, requests).await
-                            {
-                                log::error!(err:?; "Error handling requests");
+                        if let Some(server) = server.upgrade() {
+                            if let Err(err) = server.handle_requests_read_only(requests).await {
+                                log::error!(err:?; "Error handling read-only requests");
                             }
                         }
                     });
@@ -145,8 +144,39 @@ impl PartitionsDirectoryEntry {
             )
             .unwrap();
         }
-
         Self { scope, node }
+    }
+
+    fn new_partition<SM: SessionManager + Send + Sync + 'static>(
+        block_server: Weak<BlockServer<SM>>,
+        gpt_manager: Weak<GptManager>,
+        gpt_index: usize,
+    ) -> Self {
+        let has_mapper = gpt_manager.upgrade().is_some_and(|m| m.has_mapper());
+        let entry = Self::new_common(block_server, has_mapper);
+        entry
+            .node
+            .add_entry(
+                "partition",
+                vfs::service::endpoint({
+                    let scope = entry.scope.to_handle();
+                    move |_scope, channel| {
+                        let manager = gpt_manager.clone();
+                        let requests = fpartitions::PartitionRequestStream::from_channel(channel);
+                        scope.spawn(async move {
+                            if let Some(manager) = manager.upgrade() {
+                                if let Err(err) =
+                                    manager.handle_partitions_requests(gpt_index, requests).await
+                                {
+                                    log::error!(err:?; "Error handling requests");
+                                }
+                            }
+                        });
+                    }
+                }),
+            )
+            .unwrap();
+        entry
     }
 
     fn new_composite<SM: SessionManager + Send + Sync + 'static>(
@@ -154,64 +184,26 @@ impl PartitionsDirectoryEntry {
         gpt_manager: Weak<GptManager>,
         gpt_indexes: Vec<usize>,
     ) -> Self {
-        let scope = fasync::Scope::new();
         let has_mapper = gpt_manager.upgrade().is_some_and(|m| m.has_mapper());
-        let node = vfs::directory::immutable::simple();
-        let volume_server = block_server.clone();
-        node.add_entry(
-            "volume",
-            vfs::service::endpoint({
-                let scope = scope.to_handle();
-                move |_scope, channel| {
-                    let server = volume_server.clone();
-                    let requests = fblock::BlockRequestStream::from_channel(channel);
-                    scope.spawn(async move {
-                        if let Some(server) = server.upgrade() {
-                            if let Err(err) = server.handle_requests(requests).await {
-                                log::error!(err:?; "Error handling requests");
-                            }
-                        }
-                    });
-                }
-            }),
-        )
-        .unwrap();
-        node.add_entry(
-            "overlay",
-            vfs::service::endpoint({
-                let scope = scope.to_handle();
-                move |_scope, channel| {
-                    let manager = gpt_manager.clone();
-                    let gpt_indexes = gpt_indexes.clone();
-                    let requests =
-                        fpartitions::OverlayPartitionRequestStream::from_channel(channel);
-                    scope.spawn(async move {
-                        if let Some(manager) = manager.upgrade() {
-                            if let Err(err) = manager
-                                .handle_composite_partitions_requests(gpt_indexes, requests)
-                                .await
-                            {
-                                log::error!(err:?; "Error handling requests");
-                            }
-                        }
-                    });
-                }
-            }),
-        )
-        .unwrap();
-        if has_mapper {
-            let mapper_server = block_server;
-            node.add_entry(
-                "mapper",
+        let entry = Self::new_common(block_server, has_mapper);
+        entry
+            .node
+            .add_entry(
+                "overlay",
                 vfs::service::endpoint({
-                    let scope = scope.to_handle();
+                    let scope = entry.scope.to_handle();
                     move |_scope, channel| {
-                        let server = mapper_server.clone();
-                        let requests = fblock::MapperRequestStream::from_channel(channel);
+                        let manager = gpt_manager.clone();
+                        let gpt_indexes = gpt_indexes.clone();
+                        let requests =
+                            fpartitions::OverlayPartitionRequestStream::from_channel(channel);
                         scope.spawn(async move {
-                            if let Some(server) = server.upgrade() {
-                                if let Err(err) = server.handle_mapper_requests(requests).await {
-                                    log::error!(err:?; "Error handling mapper requests");
+                            if let Some(manager) = manager.upgrade() {
+                                if let Err(err) = manager
+                                    .handle_composite_partitions_requests(gpt_indexes, requests)
+                                    .await
+                                {
+                                    log::error!(err:?; "Error handling requests");
                                 }
                             }
                         });
@@ -219,8 +211,6 @@ impl PartitionsDirectoryEntry {
                 }),
             )
             .unwrap();
-        }
-
-        Self { scope, node }
+        entry
     }
 }

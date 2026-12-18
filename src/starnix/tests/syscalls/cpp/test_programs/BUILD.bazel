@@ -80,3 +80,14 @@ fx_cc_binary(
         "@com_google_googletest//:gtest",
     ],
 )
+
+# GN target omits tool_paths.json entry.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "suid_open_file_helper",
+    testonly = True,
+    srcs = ["suid_open_file_helper.cc"],
+    exclude_toolchain_tags = ["coverage"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__subpackages__"],
+)

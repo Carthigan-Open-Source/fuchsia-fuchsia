@@ -4,14 +4,17 @@
 # found in the LICENSE file.
 """Unit tests for the perf metric publishing code."""
 
+import importlib
 import json
 import os
+import pathlib
 import random
+import sys
 import tempfile
 import unittest
 import unittest.mock as mock
-from collections.abc import Collection
-from typing import Any, Callable
+from collections.abc import Callable, Collection
+from typing import Any
 
 import perf_publish.publish as publish
 
@@ -840,6 +843,122 @@ class CatapultConverterTest(unittest.TestCase):
                     },
                 ],
             )
+
+    def test_converter_with_test_data_module_does_not_require_runtime_deps_dir(
+        self,
+    ) -> None:
+        """Test that test_data_module works without a runtime_deps directory."""
+        pkg_root = pathlib.Path(self._temp_dir.name) / "test_pkg_root"
+        pkg_dir = pkg_root / "fake_perf_test_data"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "__init__.py").write_text("")
+        (pkg_dir / _EXPECTED_METRICS_FILE).write_text(_EXPECTED_METRICS)
+
+        subprocess_check_call: mock.Mock = mock.Mock()
+        with (
+            mock.patch.object(sys, "path", [str(pkg_root), *sys.path]),
+            mock.patch.dict(sys.modules),
+            mock.patch.object(
+                publish,
+                "get_associated_runtime_deps_dir",
+                side_effect=ValueError(
+                    "Couldn't find required runtime_deps directory"
+                ),
+            ) as mock_get_runtime_deps_dir,
+        ):
+            test_data = importlib.import_module("fake_perf_test_data")
+            converter = publish.CatapultConverter.from_env(
+                [self._test_fuchsia_perf_json],
+                _EXPECTED_METRICS_FILE,
+                test_data_module=test_data,
+                env={publish.ENV_RELEASE_VERSION: "1"},
+                current_time=12345,
+                subprocess_check_call=subprocess_check_call,
+            )
+            converter.run()
+
+        mock_get_runtime_deps_dir.assert_not_called()
+        subprocess_check_call.assert_called_once()
+
+    def test_converter_with_dest_dir_does_not_require_runtime_deps_dir(
+        self,
+    ) -> None:
+        """Test that FUCHSIA_EXPECTED_METRIC_NAMES_DEST_DIR works without runtime_deps."""
+        dest_dir = pathlib.Path(self._temp_dir.name) / "dest_metrics"
+        dest_dir.mkdir()
+        subprocess_check_call: mock.Mock = mock.Mock()
+        with mock.patch.object(
+            publish,
+            "get_associated_runtime_deps_dir",
+            side_effect=ValueError(
+                "Couldn't find required runtime_deps directory"
+            ),
+        ) as mock_get_runtime_deps_dir:
+            converter = publish.CatapultConverter.from_env(
+                [self._test_fuchsia_perf_json],
+                _EXPECTED_METRICS_FILE,
+                env={
+                    publish.ENV_FUCHSIA_EXPECTED_METRIC_NAMES_DEST_DIR: str(
+                        dest_dir
+                    ),
+                },
+                current_time=12345,
+                subprocess_check_call=subprocess_check_call,
+            )
+            converter.run()
+
+        mock_get_runtime_deps_dir.assert_not_called()
+        subprocess_check_call.assert_called_once()
+        self.assertTrue((dest_dir / _EXPECTED_METRICS_FILE).is_file())
+
+    def test_converter_without_test_data_module_uses_runtime_deps_dir(
+        self,
+    ) -> None:
+        """Test fallback to get_associated_runtime_deps_dir when needed."""
+        with (
+            mock.patch.object(
+                publish,
+                "get_associated_runtime_deps_dir",
+                side_effect=ValueError(
+                    "Couldn't find required runtime_deps directory"
+                ),
+            ),
+            self.assertRaisesRegex(
+                ValueError, "Couldn't find required runtime_deps directory"
+            ),
+        ):
+            publish.CatapultConverter.from_env(
+                [self._test_fuchsia_perf_json],
+                _EXPECTED_METRICS_FILE,
+                env={},
+                current_time=12345,
+            )
+
+    def test_run_skips_chmod_when_catapult_converter_already_executable(
+        self,
+    ) -> None:
+        """Test that run() skips chmod on already-executable binaries (e.g. read-only runfiles)."""
+        subprocess_check_call: mock.Mock = mock.Mock()
+        converter = self.make_catapult_converter_for_test(
+            [self._empty_fuchsia_perf_json],
+            _EMPTY_EXPECTED_METRICS_FILE,
+            env={publish.ENV_RELEASE_VERSION: "1"},
+            subprocess_check_call=subprocess_check_call,
+        )
+
+        with (
+            mock.patch.object(os, "access", return_value=True),
+            mock.patch.object(pathlib.Path, "chmod") as mock_chmod,
+        ):
+            converter.run()
+        mock_chmod.assert_not_called()
+
+        with (
+            mock.patch.object(os, "access", return_value=False),
+            mock.patch.object(pathlib.Path, "chmod") as mock_chmod,
+        ):
+            converter.run()
+        mock_chmod.assert_called_once()
 
     def _init_file(self, filename: str, contents: str) -> str:
         file_path = os.path.join(self._temp_dir.name, filename)

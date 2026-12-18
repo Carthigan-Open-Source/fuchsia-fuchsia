@@ -8,16 +8,17 @@ Parse `ffx profile memory --debug-json` output into Python objects.
 
 import itertools
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 from dataclasses_json_lite import Undefined, config, dataclass_json
 from multidict import multidict
 
 
-def table_of(type: Any) -> Callable[[List[List[Any]]], List[Any]]:
+def table_of(type: Any) -> Callable[[list[list[Any]]], list[Any]]:
     return lambda table: [
         type.from_dict(dict(zip(table[0], row))) for row in table[1:]
     ]
@@ -59,7 +60,7 @@ class KmemStatsCompression:
     memory_pressure_page_compressions: int
     critical_memory_page_compressions: int
     pages_decompressed_unit_ns: int
-    pages_decompressed_within_log_time: List[int]
+    pages_decompressed_within_log_time: list[int]
 
 
 @dataclass_json(undefined=Undefined.RAISE)
@@ -67,16 +68,16 @@ class KmemStatsCompression:
 class Process:
     koid: int
     name: str
-    vmos_koid: List[int] = field(metadata=config(field_name="vmos"))
+    vmos_koid: list[int] = field(metadata=config(field_name="vmos"))
     # The `Capture` this object belongs to, set by `parse()`.
     _capture: "Capture" = field(init=False, repr=False, compare=False)
 
     @cached_property
-    def vmos(self) -> Tuple[VMO, ...]:
+    def vmos(self) -> tuple[VMO, ...]:
         return tuple(self._capture.vmo_by_koid[koid] for koid in self.vmos_koid)
 
     @cached_property
-    def vmos_and_their_ancestors(self) -> Tuple[VMO, ...]:
+    def vmos_and_their_ancestors(self) -> tuple[VMO, ...]:
         koids = set()
         for vmo in self.vmos:
             koids.add(vmo.koid)
@@ -92,7 +93,7 @@ class VMO:
     parent_koid: int
     committed_bytes: int
     allocated_bytes: int
-    populated_bytes: Optional[int] = None
+    populated_bytes: int | None = None
     # The `Capture` this object belongs to, set by `parse()`.
     _capture: "Capture" = field(init=False, repr=False, compare=False)
 
@@ -102,7 +103,7 @@ class VMO:
     @classmethod
     def expand_vmos_with_ancestors(
         cls, vmos: Sequence["VMO"]
-    ) -> Tuple["VMO", ...]:
+    ) -> tuple[VMO, ...]:
         koids = set()
         for vmo in vmos:
             koids.add(vmo.koid)
@@ -149,15 +150,15 @@ class VMO:
 @dataclass
 class Capture:
     time: int = field(metadata=config(field_name="Time"))
-    processes: List[Process] = field(
+    processes: list[Process] = field(
         metadata=config(field_name="Processes", decoder=table_of(Process))
     )
     kernel: Kernel = field(metadata=config(field_name="Kernel"))
-    vmo_names: List[str] = field(metadata=config(field_name="VmoNames"))
-    vmos: List[VMO] = field(
+    vmo_names: list[str] = field(metadata=config(field_name="VmoNames"))
+    vmos: list[VMO] = field(
         metadata=config(field_name="Vmos", decoder=table_of(VMO))
     )
-    kmem_stats_compression: Optional[KmemStatsCompression] = None
+    kmem_stats_compression: KmemStatsCompression | None = None
 
     @cached_property
     def vmo_by_koid(self):
@@ -184,7 +185,7 @@ class Capture:
         return multidict((vmo.name, vmo) for vmo in self.vmos)
 
     @cached_property
-    def processes_by_name(self) -> Dict[str, List[Process]]:
+    def processes_by_name(self) -> dict[str, list[Process]]:
         return multidict((process.name, process) for process in self.processes)
 
     @cached_property
@@ -209,7 +210,7 @@ class Bucket:
 @dataclass
 class ProfileMemoryDebug:
     capture: Capture = field(metadata=config(field_name="Capture"))
-    buckets: List[Bucket] = field(metadata=config(field_name="Buckets"))
+    buckets: list[Bucket] = field(metadata=config(field_name="Buckets"))
 
 
 def parse(path: Path):

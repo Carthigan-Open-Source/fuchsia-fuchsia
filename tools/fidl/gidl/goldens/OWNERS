@@ -1,1 +1,2 @@
+per-file lean_curry_golden.lean.golden = file:/tools/fidl/fidlgen_curry/OWNERS
 per-file python_golden.py.golden = file:/tools/fidl/fidlgen_python/OWNERS

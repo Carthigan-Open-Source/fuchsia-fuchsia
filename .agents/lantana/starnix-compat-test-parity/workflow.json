@@ -1,0 +1,59 @@
+{
+    "schema_version": 1,
+    "title": "Starnix Compatibility Test Parity",
+    "description": "Implement, audit, and shepherd Starnix Linux compatibility test parity fixes and expectation burndown changes with host Linux and Fuchsia GCE verification, isolated read-only review, and public Fuchsia confidentiality hygiene.",
+    "deliverable_kinds": [
+        "change"
+    ],
+    "coordinator_prompt": "coordinator.md",
+    "roles": [
+        {
+            "id": "implementer",
+            "description": "Write-capable Fuchsia DevBox Worker implementing Starnix compatibility test parity fixes, verifying on host Linux and Fuchsia GCE targets, and uploading clean Gerrit CLs.",
+            "prompt": "implement.md",
+            "read_only": false,
+            "fresh_context": false,
+            "env_profile": "fuchsia-devbox",
+            "skill_dirs": [
+                "skills/starnix-syscall-testing",
+                "skills/external-blocker-and-stacks"
+            ]
+        },
+        {
+            "id": "reviewer",
+            "description": "Isolated read-only corp-capsule auditor verifying syscall state-machine fidelity, concurrency and Rust idioms, test quality, and open-source confidentiality on uploaded Starnix compatibility test parity CLs.",
+            "prompt": "review.md",
+            "read_only": true,
+            "fresh_context": true,
+            "env_profile": "corp-capsule",
+            "skill_dirs": [
+                "skills/starnix-syscall-testing"
+            ]
+        }
+    ],
+    "stages": [
+        {
+            "id": "implement",
+            "description": "Implement or remediate a Starnix compatibility test parity change on fuchsia-devbox, verify with check_parity.py plus host Linux and Fuchsia GCE fx test runs, upload to Gerrit, and record a handoff receipt.",
+            "kind": "agent",
+            "roles": [
+                "implementer"
+            ]
+        },
+        {
+            "id": "review",
+            "description": "Run a fresh-context read-only audit of the uploaded Starnix compatibility test parity CL covering Linux UAPI semantics, concurrency and Rust idioms, syscall tests, and confidentiality, recording a structured review verdict.",
+            "kind": "agent",
+            "roles": [
+                "reviewer"
+            ],
+            "remediation_stage": "implement"
+        },
+        {
+            "id": "shepherd",
+            "description": "Drive human review, CQ, and landing of the audited Starnix compatibility test parity CL under the Intent submit_policy, routing review comments, merge conflicts, or CQ failures back to implement.",
+            "kind": "external",
+            "remediation_stage": "implement"
+        }
+    ]
+}

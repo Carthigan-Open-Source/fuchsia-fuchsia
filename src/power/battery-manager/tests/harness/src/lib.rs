@@ -20,6 +20,7 @@ pub use fidl_fuchsia_testing;
 pub use fidl_test_hardwarepowercontrol;
 pub use realm::{
     FidlRouteMode, battery_manager_moniker, setup_realm, setup_realm_with_charger,
-    setup_realm_with_config, setup_realm_with_wake_alarms,
+    setup_realm_with_charger_and_wake_alarms, setup_realm_with_config,
+    setup_realm_with_wake_alarms,
 };
 pub use wait::{wait_for_battery_info, wait_for_inspect_match, wait_for_matching_battery_info};

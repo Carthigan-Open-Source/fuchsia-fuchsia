@@ -49,6 +49,7 @@ py_library(
         "//build:__pkg__",
         "//build/bazel/scripts:__pkg__",
         "//build/scripts:__pkg__",
+        "//src/developer/ffx/lib/e2e_emu:__pkg__",
     ],
 )
 

@@ -8,7 +8,7 @@ Example usage: run this script once per ssh login.
 """
 import random
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
 # Guidelines:
 # Keep entries short, typically one or two lines.

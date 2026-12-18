@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::format_err;
+use bt_channel::{Channel, ChannelFactory};
 use bt_common::PeerId;
 use futures::channel::mpsc;
 use futures::future::{AbortHandle, BoxFuture, Fuse, FusedFuture, abortable, pending, poll_fn};
@@ -31,7 +32,6 @@ use crate::error::Error;
 use crate::frame::mux_commands::*;
 use crate::frame::{CommandResponse, Frame, FrameData, FrameParseError, UIHData, UserData};
 use crate::inspect::SessionInspect;
-use crate::transport::BrEdrChannel;
 use crate::{DLCI, Role, ServerChannel, max_packet_size_from_l2cap_mtu};
 
 /// A function used to relay an opened inbound RFCOMM channel to a local client.
@@ -143,7 +143,7 @@ enum SessionEvent {
 ///
 /// Parses and handles incoming RFCOMM frames, maintains multiplexer state and role, and
 /// multiplexes opened RFCOMM channels. Outgoing frames are sent via `outgoing_frame_sender`.
-struct SessionInner<C: BrEdrChannel, D: Diagnostics> {
+struct SessionInner<C: Channel + ChannelFactory, D: Diagnostics> {
     /// The session multiplexer that manages the current state of the session and any opened
     /// RFCOMM channels.
     multiplexer: SessionMultiplexer<C, D>,
@@ -161,7 +161,7 @@ struct SessionInner<C: BrEdrChannel, D: Diagnostics> {
     inspect: SessionInspect<D>,
 }
 
-impl<C: BrEdrChannel, D: Diagnostics> SessionInner<C, D> {
+impl<C: Channel + ChannelFactory, D: Diagnostics> SessionInner<C, D> {
     /// Creates and returns an RFCOMM `SessionInner` that represents a Session between this device
     /// and a remote peer.
     /// `max_packet_size` is the maximum RFCOMM packet size that can be sent over the underlying
@@ -1010,19 +1010,19 @@ pub type SessionRunner = Runner;
 /// which processes incoming bytes from the remote peer and forwards outgoing frames. Dropping
 /// `Session` signals its [`SessionRunner`] to abort on its next poll. The session's inner state
 /// is released once the runner resolves or is dropped.
-pub struct Session<C: BrEdrChannel, D: Diagnostics> {
+pub struct Session<C: Channel + ChannelFactory, D: Diagnostics> {
     /// Aborts the associated [`SessionRunner`] when this session is dropped.
     _runner_handle: RunnerHandle,
     inner: Arc<Mutex<SessionInner<C, D>>>,
 }
 
-impl<C: BrEdrChannel, D: Diagnostics> std::fmt::Debug for Session<C, D> {
+impl<C: Channel + ChannelFactory, D: Diagnostics> std::fmt::Debug for Session<C, D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session").finish_non_exhaustive()
     }
 }
 
-impl<C: BrEdrChannel, D: Diagnostics> Session<C, D> {
+impl<C: Channel + ChannelFactory, D: Diagnostics> Session<C, D> {
     /// Creates a new RFCOMM Session with peer over the `l2cap_channel`. Opened RFCOMM channels
     /// will be relayed using the `channel_opened_callback`.
     ///

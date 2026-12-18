@@ -48,7 +48,7 @@ success("TableFieldInlinedHandle") {
 // This tests logic checking that values are inlined in the correct situations.
 success("TableFieldInlinedReservedStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of TableFieldInlinedReservedDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     value = TableFieldInlinedStruct{
         t: TableFieldInlined{
             2: {
@@ -224,7 +224,7 @@ decode_failure("TableFieldOutOfLineBadOutlinedMarker") {
 // Tests a table in which a value is inlined into an unknown field.
 success("TableFieldUnknownInlinedStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of TableFieldUnknownInlinedDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     value = TableFieldUnknownStruct{
         t: TableFieldUnknown{
             1: {
@@ -287,7 +287,7 @@ encode_success("TableFieldUnknownInlinedDropped") {
 // Tests a table in which a handle value is inlined into an unknown field.
 success("TableFieldUnknownInlinedHandleStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of TableFieldUnknownInlinedHandleDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     handle_defs = {
         #0 = channel(),
     },
@@ -369,7 +369,7 @@ encode_success("TableFieldUnknownInlinedHandleDropped") {
 // Tests a table in which a value is stored out of line in an unknown field.
 success("TableFieldUnknownOutOfLineStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of TableFieldUnknownOutOfLineDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     value = TableFieldUnknownStruct{
         t: TableFieldUnknown{
             1: {
@@ -887,7 +887,7 @@ encode_success("ResourceTableUnknownReservedInGapDropped") {
 
 success("ValueTableUnknownReservedInGapStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of ValueTableUnknownReservedInGapDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     bytes = {
         v2 = [
             3, 0, 0, 0, 0, 0, 0, 0, // max ordinal (inside gap 2..4)
@@ -911,7 +911,7 @@ success("ValueTableUnknownReservedInGapStored") {
 
 success("ResourceTableUnknownReservedInGapStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of ResourceTableUnknownReservedInGapDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     bytes = {
         v2 = [
             3, 0, 0, 0, 0, 0, 0, 0, // max ordinal (inside gap 2..4)
@@ -1061,7 +1061,7 @@ encode_success("ResourceTableUnknownReservedDropped") {
 
 success("ValueTableUnknownReservedStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of ValueTableUnknownReservedDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     bytes = {
         v2 = [
             5, 0, 0, 0, 0, 0, 0, 0, // max ordinal
@@ -1089,7 +1089,7 @@ success("ValueTableUnknownReservedStored") {
 
 success("ResourceTableUnknownReservedStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of ResourceTableUnknownReservedDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     bytes = {
         v2 = [
             5, 0, 0, 0, 0, 0, 0, 0, // max ordinal
@@ -1247,7 +1247,7 @@ encode_success("ResourceTableUnknownTrailingDropped") {
 
 success("ValueTableUnknownTrailingStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of ValueTableUnknownTrailingDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     bytes = {
         v2 = [
             6, 0, 0, 0, 0, 0, 0, 0, // max ordinal
@@ -1276,7 +1276,7 @@ success("ValueTableUnknownTrailingStored") {
 
 success("ResourceTableUnknownTrailingStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of ResourceTableUnknownTrailingDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     bytes = {
         v2 = [
             6, 0, 0, 0, 0, 0, 0, 0, // max ordinal
@@ -1498,7 +1498,7 @@ decode_failure("ValueTableUnknownTrailingHandlesRejected") {
 
 success("ResourceTableUnknownTrailingHandlesStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of ResourceTableUnknownTrailingHandlesDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -1616,8 +1616,6 @@ decode_success("TableWithUnknown65thOrdinal") {
 }
 
 decode_success("SimpleTableMaxOrdinalInGap") {
-    // TODO(https://fxbug.dev/579582293): Fix table decoder gap loop in rust.
-    bindings_denylist = [rust],
     value = StructOfSimpleTable{
         table: SimpleTable{
             x: 42,
@@ -2149,7 +2147,7 @@ decode_success("ResourceTableUnknownHandlesWithReducedAndEmptyRightsDropped") {
 // outer-envelope byte/handle accounting across an inner discarded unknown envelope.
 decode_success("TableWithNestedUnionUnknownEnvelopeSandwiched") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),

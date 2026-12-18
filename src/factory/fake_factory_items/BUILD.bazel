@@ -60,6 +60,7 @@ fx_component_manifest(
 fx_component(
     name = "fake_factory_items_comp",
     compiled_manifest = ":fake_factory_items_manifest",
+    visibility = ["//src/factory/factory_store_providers:__pkg__"],
     deps = [":fake_factory_items_packaged_bin"],
 )
 

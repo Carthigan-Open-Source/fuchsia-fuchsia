@@ -33,11 +33,13 @@ _VENDOR_PACKAGES_ALLOWED_IN_FUCHSIA_GIT: tuple[str, ...] = (
     "//vendor",
     "//vendor/google",
     "//vendor/google/boards",
+    "//vendor/google/build",
     "//vendor/google/bundles",
     "//vendor/google/graphics",
     "//vendor/google/products",
     "//vendor/google/sdk",
     "//vendor/google/storage",
+    "//vendor/google/tests",
     "//vendor/google/tools",
     "//vendor/third_party",
     # keep-sorted end

@@ -859,6 +859,8 @@ group("experimental-libc-opt-in-tests") {
     "//src/media/sounds/soundplayer:soundplayer-tests",
     "//src/memory/attribution/monitor:memory-monitor2-tests",
     "//src/memory/attribution/monitor:memory-monitor2-trace-test-pkg",
+    "//src/microfuchsia/tee/binder-proxy:binder-proxy-tests",
+    "//src/microfuchsia/tee/binder-proxy/tests:binder-proxy-enumerate-empty-tests",
     "//src/session/bin/session_manager:session_manager_tests",
     "//src/session/tests/session_manager:package",
     "//src/starnix/kernel:starnix_kernel_bin-tests",

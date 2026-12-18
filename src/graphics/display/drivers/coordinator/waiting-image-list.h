@@ -41,16 +41,19 @@ class WaitingImageList {
     Entry() = default;
 
     // `image` must not be null. `wait_fence` may be null.
-    explicit Entry(fbl::RefPtr<Image> image, fbl::RefPtr<Fence> wait_fence);
+    explicit Entry(fbl::RefPtr<Image> image, fbl::RefPtr<Fence> wait_fence,
+                   display::ConfigStamp config_stamp = display::kInvalidConfigStamp);
 
     // Entries are move-only.
     Entry(const Entry&) = delete;
-    Entry(Entry&& entry) noexcept = default;
+    Entry(Entry&& entry) noexcept;
     Entry& operator=(const Entry&) = delete;
-    Entry& operator=(Entry&& entry) noexcept = default;
+    Entry& operator=(Entry&& entry) noexcept;
 
     const fbl::RefPtr<Image>& image() const { return image_; }
     const fbl::RefPtr<Fence>& wait_fence() const { return wait_fence_; }
+    display::ConfigStamp config_stamp() const { return config_stamp_; }
+    void set_config_stamp(display::ConfigStamp config_stamp) { config_stamp_ = config_stamp; }
 
     // Takes the image out of the entry, leaving it null afterward.
     fbl::RefPtr<Image> TakeImage();
@@ -68,6 +71,7 @@ class WaitingImageList {
 
     fbl::RefPtr<Image> image_;
     fbl::RefPtr<Fence> wait_fence_;
+    display::ConfigStamp config_stamp_ = display::kInvalidConfigStamp;
   };
 
   // Retires the oldest `count` images. `count` must be <= `size()`.
@@ -92,8 +96,9 @@ class WaitingImageList {
   // (i.e. not just the images that were waiting on `fence`).
   bool MarkFenceReady(Fence& fence);
 
-  // Finds the most recent waiting image and, if it exists, pass `stamp` to
-  // `set_latest_client_config_stamp()`. This is part of the mechanism that
+  // Associates `stamp` with the most recent waiting entry, if one exists. The
+  // stamp is stored on the entry and applied to the image when the entry
+  // becomes ready and is popped by `PopNewestReadyImage()`.
   void UpdateLatestClientConfigStamp(display::ConfigStamp stamp);
 
   // Used by tests. If there are any waiting images, returns the most recent one.

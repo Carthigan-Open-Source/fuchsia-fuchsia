@@ -107,6 +107,12 @@ host_shac_test(
 )
 
 host_shac_test(
+    name = "inclusive_language_test",
+    src = "inclusive_language_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
     name = "keep_sorted_test",
     src = "keep_sorted_test.star",
     data = [

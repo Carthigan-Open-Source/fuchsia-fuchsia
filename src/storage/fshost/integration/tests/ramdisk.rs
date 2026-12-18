@@ -108,3 +108,19 @@ async fn ramdisk_image_serves_zbi_ramdisk_contents_with_unformatted_data() {
 
     fixture.tear_down().await;
 }
+
+#[fuchsia::test]
+async fn ramdisk_image_with_tee_policy_does_not_rotate_key() {
+    let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::TeeRequired);
+    let tee = builder.tee();
+    builder.fshost().set_config_value("ramdisk_image", true);
+    builder.with_zbi_ramdisk().format_volumes(volumes_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("blob", blob_fs_type()).await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+    assert_eq!(tee.rotate_count(), 0);
+    assert_eq!(tee.epoch(), 0);
+
+    fixture.tear_down().await;
+}

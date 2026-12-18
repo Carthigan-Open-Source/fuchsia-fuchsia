@@ -926,6 +926,24 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         Ok(result)
     }
 
+    /// Returns whether this object uses a data encryption key supported by driver-paged fsverity
+    /// (unencrypted or two-key `EncryptionKey::Fxfs`), without unwrapping any keys.
+    ///
+    /// Legacy pre-v69 `FxfsSingleKey` and inline-crypto `FscryptInoLblk*` keys return `Ok(false)`.
+    pub async fn has_fxfs_two_key(&self) -> Result<bool, Error> {
+        if !self.is_encrypted {
+            return Ok(true);
+        }
+        let keys = self.store().get_keys(self.object_id).await?;
+        if let Some((_, key)) = keys.iter().find(|(id, _)| *id == FSCRYPT_KEY_ID) {
+            Ok(matches!(key, EncryptionKey::Fxfs(_)))
+        } else {
+            Ok(keys.iter().any(|(id, key)| {
+                *id == VOLUME_DATA_KEY_ID && matches!(key, EncryptionKey::Fxfs(_))
+            }))
+        }
+    }
+
     /// Unwraps the raw 64-byte two-key `Fxfs` encryption key for the object's data (`FSCRYPT_KEY_ID`
     /// if present, otherwise `VOLUME_DATA_KEY_ID`) directly via `Crypt` without caching a cipher in
     /// `KeyManager`.

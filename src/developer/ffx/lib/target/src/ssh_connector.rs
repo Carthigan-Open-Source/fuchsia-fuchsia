@@ -171,7 +171,7 @@ impl SshConnector {
             cmd.stderr.take().expect("process should have stderr"),
         );
         match ffx_ssh::parse::parse_ssh_output(&mut stdout, &mut stderr, &self.env_context).await {
-            Ok((_addr, _overnet_id)) => {
+            Ok(_addr) => {
                 let stdin = cmd.stdin.take().expect("process should have stdin");
                 let stderr = stderr.lines();
                 let (error_sender, errors_receiver) = async_channel::unbounded();

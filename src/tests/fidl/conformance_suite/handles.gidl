@@ -287,9 +287,8 @@ encode_failure("HandlesBeforeAndAfterFailureAreClosed") {
 // in the test to ensure that there are no double-closes in encoders that
 // do not exit early upon failure.
 decode_failure("HandlesBeforeAndAfterFailureAreClosed") {
-    // TODO(https://fxbug.dev/42051700) In rust, this is failing for an unknown reason.
     // TODO(https://fxbug.dev/42051715) In dart, this is failing for an unknown reason.
-    bindings_denylist = [rust, dart],
+    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -393,7 +392,7 @@ success("MultipleHandleSubtypes") {
 }
 
 decode_failure("TooManyHandles") {
-    bindings_denylist = [rust, rust_next],
+    bindings_denylist = [rust_next],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -592,7 +591,7 @@ encode_success("ChannelMaxUnknownHandlesDropped") {
 // that the unknown data is stored in the value instead of discarded
 success("ChannelMaxUnknownHandlesStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of ChannelMaxUnknownHandlesDropped.
-    bindings_allowlist = [dart],
+    bindings_allowlist = [dart, lean_curry],
     handle_defs = {
         #0 = event(), #1 = event(), #2 = event(), #3 = event(),
         #4 = event(), #5 = event(), #6 = event(), #7 = event(),
@@ -653,7 +652,7 @@ success("ChannelMaxUnknownHandlesStored") {
 }
 
 encode_success("EncodeHandleTypeAndRightsComeFromFIDL") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python, lean_curry],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -673,7 +672,7 @@ encode_success("EncodeHandleTypeAndRightsComeFromFIDL") {
 }
 
 decode_success("DecodeHandleHasExactTypeAndRights") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -693,7 +692,7 @@ decode_success("DecodeHandleHasExactTypeAndRights") {
 }
 
 decode_failure("DecodeHandleHasWrongType") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = channel(),
     },
@@ -712,8 +711,7 @@ decode_failure("DecodeHandleHasWrongType") {
 }
 
 decode_success("DecodeHandleHasExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, lean_curry],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -733,7 +731,7 @@ decode_success("DecodeHandleHasExtraRights") {
 }
 
 decode_failure("DecodeHandleHasTooFewRights") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = event(rights: basic),
     },
@@ -754,7 +752,7 @@ decode_failure("DecodeHandleHasTooFewRights") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with structs, which may have different behavior than other types.
 encode_success("EncodeArrayOfVectorOfEventInStruct") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python, lean_curry],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -777,7 +775,7 @@ encode_success("EncodeArrayOfVectorOfEventInStruct") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with structs, which may have different behavior than other types.
 encode_success("EncodeVectorOfArrayOfEventInStruct") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python, lean_curry],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -800,7 +798,7 @@ encode_success("EncodeVectorOfArrayOfEventInStruct") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with tables, which may have different behavior than other types.
 encode_success("EncodeArrayOfVectorOfEventInTable") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python, lean_curry],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -832,7 +830,7 @@ encode_success("EncodeArrayOfVectorOfEventInTable") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with tables, which may have different behavior than other types.
 encode_success("EncodeVectorOfArrayOfEventInTable") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python, lean_curry],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -864,7 +862,7 @@ encode_success("EncodeVectorOfArrayOfEventInTable") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with unions, which may have different behavior than other types.
 encode_success("EncodeArrayOfVectorOfEventInUnion") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python, lean_curry],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -894,7 +892,7 @@ encode_success("EncodeArrayOfVectorOfEventInUnion") {
 // Vector and arrays can't hold handle type information in some bindings.
 // Test this with unions, which may have different behavior than other types.
 encode_success("EncodeVectorOfArrayOfEventInUnion") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, python, lean_curry],
     handle_defs = {
         #0 = channel(rights: channel_default),
     },
@@ -927,8 +925,7 @@ encode_success("EncodeVectorOfArrayOfEventInUnion") {
 // Test whether handles in an array of a vector in a struct use the correct
 // rights by reducing the rights.
 decode_success("DecodeArrayOfVectorOfEventInStructExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, lean_curry],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -951,7 +948,7 @@ decode_success("DecodeArrayOfVectorOfEventInStructExtraRights") {
 }
 
 decode_failure("DecodeArrayOfVectorOfEventInStructHasTooFewRights") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = event(rights: basic),
     },
@@ -978,7 +975,7 @@ decode_failure("DecodeArrayOfVectorOfEventInStructHasTooFewRights") {
 // Test whether handles in an array of a vector in a struct have the type
 // checked by failing when there is a type mismatch.
 decode_failure("DecodeArrayOfVectorOfEventInStructType") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = channel(),
     },
@@ -1005,8 +1002,7 @@ decode_failure("DecodeArrayOfVectorOfEventInStructType") {
 // Test whether handles in a vector of an array in a struct use the correct
 // rights by reducing the rights.
 decode_success("DecodeVectorOfArrayOfEventInStructExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, lean_curry],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -1029,7 +1025,7 @@ decode_success("DecodeVectorOfArrayOfEventInStructExtraRights") {
 }
 
 decode_failure("DecodeVectorOfArrayOfEventInStructHasTooFewRights") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = event(rights: basic),
     },
@@ -1056,7 +1052,7 @@ decode_failure("DecodeVectorOfArrayOfEventInStructHasTooFewRights") {
 // Test whether handles in a vector of an array in a struct have the type
 // checked by failing when there is a type mismatch.
 decode_failure("DecodeVectorOfArrayOfEventInStructType") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = channel(),
     },
@@ -1083,8 +1079,7 @@ decode_failure("DecodeVectorOfArrayOfEventInStructType") {
 // Test whether handles in an array of a vector in a table use the correct
 // rights by reducing the rights.
 decode_success("DecodeArrayOfVectorOfEventInTableExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, lean_curry],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -1114,7 +1109,7 @@ decode_success("DecodeArrayOfVectorOfEventInTableExtraRights") {
 }
 
 decode_failure("DecodeArrayOfVectorOfEventInTableHasTooFewRights") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = event(rights: basic),
     },
@@ -1146,7 +1141,7 @@ decode_failure("DecodeArrayOfVectorOfEventInTableHasTooFewRights") {
 // Test whether handles in an array of a vector in a table have the type
 // checked by failing when there is a type mismatch.
 decode_failure("DecodeArrayOfVectorOfEventInTableType") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = channel(),
     },
@@ -1178,8 +1173,7 @@ decode_failure("DecodeArrayOfVectorOfEventInTableType") {
 // Test whether handles in an array of a vector in a union use the correct
 // rights by reducing the rights.
 decode_success("DecodeArrayOfVectorOfEventInUnionExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, lean_curry],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -1207,7 +1201,7 @@ decode_success("DecodeArrayOfVectorOfEventInUnionExtraRights") {
 }
 
 decode_failure("DecodeArrayOfVectorOfEventInUnionHasTooFewRights") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = event(rights: basic),
     },
@@ -1237,7 +1231,7 @@ decode_failure("DecodeArrayOfVectorOfEventInUnionHasTooFewRights") {
 // Test whether handles in an array of a vector in a union have the type
 // checked by failing when there is a type mismatch.
 decode_failure("DecodeArrayOfVectorOfEventInUnionType") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
     handle_defs = {
         #0 = channel(),
     },

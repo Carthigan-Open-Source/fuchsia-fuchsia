@@ -36,6 +36,9 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`fx_cc_static_library_zx.bzl`](./fx_cc_static_library_zx.bzl): Defines
   `fx_cc_static_library_zx()` for Zircon C++ static libraries (`zx_library()`
   in GN).
+* [`imported_symbols.bzl`](./imported_symbols.bzl): Defines
+  `extract_imported_symbols()` and `verify_imported_symbols()` for checking
+  imported dynamic symbols of shared libraries against an allowlist.
 * [`providers.bzl`](./providers.bzl): Defines C++ library providers (such as
   `PrebuiltLibraryInfo`).
 * [`shared_library.bzl`](./shared_library.bzl): Defines rules and macros for

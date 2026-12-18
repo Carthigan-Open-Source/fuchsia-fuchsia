@@ -7,8 +7,5 @@ import("//build/test.gni")
 
 group("tests") {
   testonly = true
-  deps = [
-    "basic:tests",
-    "stress:tests",
-  ]
+  deps = [ "stress:tests" ]
 }

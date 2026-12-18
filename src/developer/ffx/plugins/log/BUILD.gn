@@ -104,6 +104,17 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+_FFX_LOG_TOOL_VISIBILITY = [
+  "//src/developer/ffx/build/tests:__pkg__",
+  "//src/developer/ffx/lib/e2e_emu:__pkg__",
+  "//src/sys/pkg/tests/system-tests:__pkg__",
+  "//src/testing/end_to_end/honeydew:__pkg__",
+]
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_FFX_LOG_TOOL_VISIBILITY" ])
+
 ffx_plugin("ffx_log") {
   sources = [
     "src/condition_variable.rs",

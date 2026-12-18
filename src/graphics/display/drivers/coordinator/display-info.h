@@ -10,6 +10,7 @@
 #include <lib/zx/result.h>
 
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <queue>
 #include <string>
@@ -95,8 +96,16 @@ class DisplayInfo : public IdMappable<std::unique_ptr<DisplayInfo>, display::Dis
 
   const fbl::Vector<display::PixelFormat> pixel_formats;
 
-  // A list of all images which have been sent to display driver.
-  Image::DoublyLinkedList images;
+  struct PresentedImage {
+    fbl::RefPtr<Image> image;
+    display::DriverConfigStamp latest_driver_config_stamp = display::kInvalidDriverConfigStamp;
+  };
+
+  // All images submitted to the display engine for this display that have not
+  // yet been retired. Stored per-display (rather than via an intrusive node on
+  // `Image`) so an image used by multiple displays remains referenced until
+  // every display retires it.
+  std::list<PresentedImage> images;
 
   // TODO(https://fxbug.dev/489243434): Switch away from "applied" terminology.
 

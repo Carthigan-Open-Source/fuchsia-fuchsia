@@ -231,20 +231,34 @@ stays `Active`.
 
 ## Configuration {:#configuration}
 
-`meta/ufs-rust.shard.cml` defines the structured configuration shared by
-`ufs-rust-pdev` and `ufs-rust-pci`:
+`meta/ufs-rust.shard.cml` defines the platform structured configuration shared
+by `ufs-rust-pdev` and `ufs-rust-pci`:
 
 * `suspend_enabled` and `storage_power_management_enabled`: `driver_manager`
   supplies the Power Broker element via `power_element_args`. Runtime idle
   states (`LinkIdle`, `RuntimeSleep`) require only
   `storage_power_management_enabled` (outside QEMU); CPU dependency
   registration and system suspend require both.
-* `enable_auto_hibernate` and `auto_hibernate_timer_us`: Enable hardware
-  auto-hibernate and set its idle delay in microseconds.
-* `command_timeout_sec`: Timeout in seconds for admin SCSI commands (`START STOP
-  UNIT`, `TEST UNIT READY`), upper limit for the shorter `NOP OUT` and Query
-  timeouts, and diagnostic logging interval for overdue data slots (including
-  RPMB `SECURITY PROTOCOL` commands).
+
+`meta/ufs-rust-pdev.dml` defines optional per-controller properties under the
+`fuchsia.hardware.ufs.Config` DML `driver_config` (absent properties and PCI
+nodes use defaults):
+
+* `enable_auto_hibernate` (default `true`) and `auto_hibernate_timer_us`
+  (default `2000`): Enable hardware auto-hibernate and set its idle delay in
+  microseconds.
+* `command_timeout_sec` (default `10`): Timeout in seconds for admin SCSI
+  commands (`START STOP UNIT`, `TEST UNIT READY`), upper limit for the shorter
+  `NOP OUT` and Query timeouts, and diagnostic logging interval for overdue data
+  slots (including RPMB `SECURITY PROTOCOL` commands).
+* `io_coherent_dma` (default `false`): Host-controller DMA is hardware-coherent
+  with CPU caches.
+* `bump_host_tactivate` (default `false`): Increment local `PA_TActivate` by 1
+  `PA_Granularity` unit after link startup.
+* `post_link_startup_delay_us` (default `0`): Minimum delay in microseconds to
+  wait asynchronously after `DME_LINKSTARTUP` succeeds before issuing `NOP OUT`
+  (`0` disables). Set on host controllers that need settle time after link
+  startup to avoid first-command connection errors. Values are not clamped.
 
 ## Building and testing {:#building-and-testing}
 

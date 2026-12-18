@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_fuchsia_package.gni")
-import("//build/components.gni")
 
 # Kept in GN because end-to-end test groups (`//src/sys/pkg/tests/system-tests`,
 # `//src/tests/end_to_end/bundles`, `//src/tests/end_to_end/perf`, and
@@ -11,24 +10,6 @@ import("//build/components.gni")
 # TODO(https://fxbug.dev/416247323): Include this in a new on-device affordance support AIB.
 bazel_fuchsia_package("sl4f") {
   bazel_config = "fuchsia_platform"
-}
-
-components = [
-  "alpha",
-  "cast",
-  "misc",
-  "playready",
-  "weave",
-  "widevine",
-]
-
-foreach(comp, components) {
-  fuchsia_component("fake_${comp}") {
-    testonly = true
-    component_name = "fake_${comp}"
-    manifest = "meta/fake_${comp}_providers.cml"
-    deps = [ "//src/factory/fake_factory_store_providers:bin" ]
-  }
 }
 
 group("service-tests") {
@@ -666,6 +647,78 @@ fuchsia_test_component("sl4f-service-tests_component") {
   cm_label = ":sl4f-service-tests_manifest"
   deps = [ ":lib_test" ]
   test_type = "system"
+}
+
+fuchsia_component_manifest("fake_alpha_manifest") {
+  testonly = true
+  component_name = "fake_alpha"
+  manifest = "meta/fake_alpha_providers.cml"
+}
+
+fuchsia_component("fake_alpha") {
+  testonly = true
+  cm_label = ":fake_alpha_manifest"
+  deps = [ "//src/factory/fake_factory_store_providers:bin" ]
+}
+
+fuchsia_component_manifest("fake_cast_manifest") {
+  testonly = true
+  component_name = "fake_cast"
+  manifest = "meta/fake_cast_providers.cml"
+}
+
+fuchsia_component("fake_cast") {
+  testonly = true
+  cm_label = ":fake_cast_manifest"
+  deps = [ "//src/factory/fake_factory_store_providers:bin" ]
+}
+
+fuchsia_component_manifest("fake_misc_manifest") {
+  testonly = true
+  component_name = "fake_misc"
+  manifest = "meta/fake_misc_providers.cml"
+}
+
+fuchsia_component("fake_misc") {
+  testonly = true
+  cm_label = ":fake_misc_manifest"
+  deps = [ "//src/factory/fake_factory_store_providers:bin" ]
+}
+
+fuchsia_component_manifest("fake_playready_manifest") {
+  testonly = true
+  component_name = "fake_playready"
+  manifest = "meta/fake_playready_providers.cml"
+}
+
+fuchsia_component("fake_playready") {
+  testonly = true
+  cm_label = ":fake_playready_manifest"
+  deps = [ "//src/factory/fake_factory_store_providers:bin" ]
+}
+
+fuchsia_component_manifest("fake_weave_manifest") {
+  testonly = true
+  component_name = "fake_weave"
+  manifest = "meta/fake_weave_providers.cml"
+}
+
+fuchsia_component("fake_weave") {
+  testonly = true
+  cm_label = ":fake_weave_manifest"
+  deps = [ "//src/factory/fake_factory_store_providers:bin" ]
+}
+
+fuchsia_component_manifest("fake_widevine_manifest") {
+  testonly = true
+  component_name = "fake_widevine"
+  manifest = "meta/fake_widevine_providers.cml"
+}
+
+fuchsia_component("fake_widevine") {
+  testonly = true
+  cm_label = ":fake_widevine_manifest"
+  deps = [ "//src/factory/fake_factory_store_providers:bin" ]
 }
 
 fuchsia_test_package("sl4f-service-tests_package") {

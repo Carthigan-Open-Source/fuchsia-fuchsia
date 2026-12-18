@@ -78,8 +78,8 @@ impl FfxMain for DebugTool {
 mod test {
     use super::*;
     use fdomain_client::fidl::ServerEnd;
-    use fdomain_fuchsia_io as fio_f;
-    use fdomain_fuchsia_sys2 as fsys_f;
+    use fdomain_fuchsia_io as fio;
+    use fdomain_fuchsia_sys2 as fsys;
     use ffx_writer::TestBuffers;
     use futures::TryStreamExt;
     use vfs::execution_scope::ExecutionScope;
@@ -99,23 +99,22 @@ mod test {
                 let client = client_clone.clone();
                 let scope_handle = scope_handle.clone();
                 let mut rq_stream =
-                    ServerEnd::<fsys_f::RealmQueryMarker>::new(server_channel).into_stream();
+                    ServerEnd::<fsys::RealmQueryMarker>::new(server_channel).into_stream();
                 let scope_handle_for_task = scope_handle.clone();
                 scope_handle.spawn_local(async move {
                     let scope_handle = scope_handle_for_task;
                     while let Ok(Some(rq_req)) = rq_stream.try_next().await {
                         match rq_req {
-                            fsys_f::RealmQueryRequest::GetAllInstances { responder } => {
+                            fsys::RealmQueryRequest::GetAllInstances { responder } => {
                                 let (client_end, mut iterator_stream) =
-                                    client
-                                        .create_request_stream::<fsys_f::InstanceIteratorMarker>();
+                                    client.create_request_stream::<fsys::InstanceIteratorMarker>();
                                 scope_handle.spawn_local(async move {
-                                    if let Ok(Some(fsys_f::InstanceIteratorRequest::Next {
+                                    if let Ok(Some(fsys::InstanceIteratorRequest::Next {
                                         responder,
                                     })) = iterator_stream.try_next().await
                                     {
                                         responder
-                                            .send(&[fsys_f::Instance {
+                                            .send(&[fsys::Instance {
                                                 moniker: Some("core/test".to_string()),
                                                 url: Some(
                                                     "fuchsia-pkg://fuchsia.com/test#meta/test.cm"
@@ -125,7 +124,7 @@ mod test {
                                             }])
                                             .unwrap();
                                     }
-                                    if let Ok(Some(fsys_f::InstanceIteratorRequest::Next {
+                                    if let Ok(Some(fsys::InstanceIteratorRequest::Next {
                                         responder,
                                     })) = iterator_stream.try_next().await
                                     {
@@ -134,8 +133,8 @@ mod test {
                                 });
                                 responder.send(Ok(client_end)).unwrap();
                             }
-                            fsys_f::RealmQueryRequest::OpenDirectory { responder, .. } => {
-                                responder.send(Err(fsys_f::OpenError::NoSuchDir)).unwrap();
+                            fsys::RealmQueryRequest::OpenDirectory { responder, .. } => {
+                                responder.send(Err(fsys::OpenError::NoSuchDir)).unwrap();
                             }
                             _ => {}
                         }
@@ -193,24 +192,23 @@ mod test {
                 let client = client_clone.clone();
                 let scope_handle = scope_handle_clone.clone();
                 let mut rq_stream =
-                    ServerEnd::<fsys_f::RealmQueryMarker>::new(server_channel).into_stream();
+                    ServerEnd::<fsys::RealmQueryMarker>::new(server_channel).into_stream();
                 let scope_handle_for_task = scope_handle.clone();
                 scope_handle.spawn_local(async move {
                     let scope_handle = scope_handle_for_task;
                     let client = client.clone();
                     while let Ok(Some(rq_req)) = rq_stream.try_next().await {
                         match rq_req {
-                            fsys_f::RealmQueryRequest::GetAllInstances { responder } => {
+                            fsys::RealmQueryRequest::GetAllInstances { responder } => {
                                 let (client_end, mut iterator_stream) =
-                                    client
-                                        .create_request_stream::<fsys_f::InstanceIteratorMarker>();
+                                    client.create_request_stream::<fsys::InstanceIteratorMarker>();
                                 scope_handle.spawn_local(async move {
-                                    if let Ok(Some(fsys_f::InstanceIteratorRequest::Next {
+                                    if let Ok(Some(fsys::InstanceIteratorRequest::Next {
                                         responder,
                                     })) = iterator_stream.try_next().await
                                     {
                                         responder
-                                            .send(&[fsys_f::Instance {
+                                            .send(&[fsys::Instance {
                                                 moniker: Some("core/test".to_string()),
                                                 url: Some(
                                                     "fuchsia-pkg://fuchsia.com/test#meta/test.cm"
@@ -220,7 +218,7 @@ mod test {
                                             }])
                                             .unwrap();
                                     }
-                                    if let Ok(Some(fsys_f::InstanceIteratorRequest::Next {
+                                    if let Ok(Some(fsys::InstanceIteratorRequest::Next {
                                         responder,
                                     })) = iterator_stream.try_next().await
                                     {
@@ -229,14 +227,14 @@ mod test {
                                 });
                                 responder.send(Ok(client_end)).unwrap();
                             }
-                            fsys_f::RealmQueryRequest::OpenDirectory {
+                            fsys::RealmQueryRequest::OpenDirectory {
                                 moniker,
                                 dir_type,
                                 object,
                                 responder,
                             } => {
                                 assert_eq!(moniker, "core/test");
-                                assert_eq!(dir_type, fsys_f::OpenDirType::RuntimeDir);
+                                assert_eq!(dir_type, fsys::OpenDirType::RuntimeDir);
 
                                 let runtime_dir = vfs::pseudo_directory! {
                                     "elf" => vfs::pseudo_directory! {
@@ -245,7 +243,7 @@ mod test {
                                 };
                                 vfs::directory::serve_on(
                                     runtime_dir,
-                                    fio_f::PERM_READABLE,
+                                    fio::PERM_READABLE,
                                     ExecutionScope::new(client.clone()),
                                     object,
                                 );

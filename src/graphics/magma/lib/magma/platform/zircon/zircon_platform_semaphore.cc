@@ -88,6 +88,9 @@ std::unique_ptr<PlatformSemaphore> PlatformSemaphore::Import(uint32_t handle, ui
 }
 
 std::unique_ptr<PlatformSemaphore> PlatformSemaphore::Import(zx::handle handle, uint64_t flags) {
+  if (!handle.is_valid())
+    return DRETP(nullptr, "Invalid handle");
+
   zx_info_handle_basic_t info;
   zx_status_t status = handle.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
   if (status != ZX_OK)

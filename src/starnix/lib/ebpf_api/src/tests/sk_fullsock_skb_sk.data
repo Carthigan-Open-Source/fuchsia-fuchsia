@@ -1,0 +1,15 @@
+# Verify that the result of bpf_sk_fullsock() for `skb->sk`, which is not a releasable
+# resource, can be used and does not have to be released.
+-- asm
+# r6 = skb->sk
+ldxdw %r6, [%r1+168]
+jeq %r6, 0, +5
+# r7 = bpf_sk_fullsock(r6)
+mov %r1, %r6
+call 95
+mov %r7, %r0
+jeq %r7, 0, +1
+# r0 = r7->family
+ldxw %r0, [%r7+4]
+mov %r0, 0
+exit

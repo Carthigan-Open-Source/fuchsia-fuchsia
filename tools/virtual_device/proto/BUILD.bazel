@@ -1,0 +1,18 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/go:golden_go_proto.bzl", "golden_go_proto")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["virtual_device.pb.go"],
+    visibility = ["//tools/virtual_device:__pkg__"],
+)
+
+golden_go_proto(
+    name = "lib",
+    srcs = ["virtual_device.proto"],
+    visibility = ["//tools/virtual_device:__pkg__"],
+)

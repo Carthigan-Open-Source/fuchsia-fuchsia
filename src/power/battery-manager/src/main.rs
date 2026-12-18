@@ -45,6 +45,7 @@ pub(crate) enum BatteryInfoSource {
 
 enum IncomingService {
     BatteryManager(fpower::BatteryManagerRequestStream),
+    PowerSourceWaiter(fpower::PowerSourceWaiterRequestStream),
     BatterySimulator(spower::BatterySimulatorRequestStream),
     GovernorDebug(spower::GovernorDebugRequestStream),
 }
@@ -304,12 +305,6 @@ async fn main() -> Result<(), Error> {
         .root()
         .record_child("battery_manager_config", |node| battery_manager_config.record_inspect(node));
 
-    let recorder_config = RecorderConfig::default();
-    let battery_manager = Arc::new(BatteryManager::new_with_battery_manager_config(
-        recorder_config,
-        battery_manager_config.clone(),
-    ));
-
     let sag = if config.suspend_enabled {
         Some(
             fuchsia_component::client::connect_to_protocol::<fsystem::ActivityGovernorMarker>()
@@ -318,6 +313,13 @@ async fn main() -> Result<(), Error> {
     } else {
         None
     };
+
+    let recorder_config = RecorderConfig::default();
+    let battery_manager = Arc::new(BatteryManager::new_with_sag(
+        recorder_config,
+        battery_manager_config.clone(),
+        sag.clone(),
+    ));
 
     // Driver watch loops run as independent tasks but share the manager's cached state, so
     // they publish events here and a single consumer applies them in order.
@@ -384,6 +386,7 @@ async fn main() -> Result<(), Error> {
     let mut fs = ServiceFs::new();
     fs.dir("svc")
         .add_fidl_service(IncomingService::BatteryManager)
+        .add_fidl_service(IncomingService::PowerSourceWaiter)
         .add_fidl_service(IncomingService::BatterySimulator)
         .add_fidl_service(IncomingService::GovernorDebug);
 
@@ -406,6 +409,11 @@ async fn main() -> Result<(), Error> {
                 IncomingService::BatteryManager(stream) => {
                     if let Err(e) = battery_manager.serve(stream).await {
                         error!("BatteryManager failed {}", e);
+                    }
+                }
+                IncomingService::PowerSourceWaiter(stream) => {
+                    if let Err(e) = battery_manager.serve_power_source_waiter(stream).await {
+                        error!("PowerSourceWaiter failed {}", e);
                     }
                 }
                 IncomingService::BatterySimulator(stream) => {

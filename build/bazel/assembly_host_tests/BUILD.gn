@@ -43,12 +43,17 @@ bazel_action("assembly_host_tests") {
     "//bundles/assembly/bazel_inputs:platform_inputs",
     "//sdk:ensure_bazel_in_tree_idk_is_populated_for_bazel_action",
     "//src/developer/ffx:host_test_data_bazel_inputs($host_toolchain)",
+    "//src/storage/bin/fvm:bazel_input($host_toolchain)",
     "//zircon/public/sysroot_sdk:sysroot_for_fuchsia_platform",
+    "//zircon/tools/zbi:bazel_input($host_toolchain)",
   ]
   if (target_cpu == "x64") {
     deps += [ "//boards/x64:x64.bazel_input" ]
   } else if (target_cpu == "arm64") {
-    deps += [ "//boards/qemu-arm64:qemu-arm64.bazel_input" ]
+    deps += [
+      "//boards/arm64:arm64.bazel_input",
+      "//boards/qemu-arm64:qemu-arm64.bazel_input",
+    ]
   } else if (target_cpu == "riscv64") {
     deps += [ "//boards/riscv64:riscv64.bazel_input" ]
   }

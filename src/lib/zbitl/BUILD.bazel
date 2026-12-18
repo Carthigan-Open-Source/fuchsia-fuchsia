@@ -128,11 +128,13 @@ fx_cc_library(
     # Includes //src/sys/early_boot_instrumentation.
     # Includes //src/graphics/display/drivers/intel-display.
     # Includes //src/firmware/lib/zbi/test.
+    # Includes //src/virtualization/bin/vmm.
     visibility = [
         "//src/firmware/lib/zbi/test:__pkg__",
         "//src/graphics/display/drivers/intel-display:__pkg__",
         "//src/sys/early_boot_instrumentation:__pkg__",
         "//src/sys/early_boot_instrumentation/test:__pkg__",
+        "//src/virtualization/bin/vmm:__pkg__",
         "//vendor/google:__subpackages__",
         "//zircon/tools/zbi:__pkg__",
     ],

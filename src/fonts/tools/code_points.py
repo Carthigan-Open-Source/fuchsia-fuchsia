@@ -29,7 +29,7 @@ has length 1, so it doesn't get a plus suffix.
 import argparse
 import os
 import sys
-from typing import Dict, NamedTuple
+from typing import NamedTuple
 
 # Add fuchsia/third_party/fonttools/Lib to the path.
 font_tools_path = os.path.normpath(
@@ -68,7 +68,7 @@ class FontInfoReader:
         else:
             return ttLib.TTFont(asset.path)
 
-    def get_best_cmap(self, asset: AssetReference) -> Dict:
+    def get_best_cmap(self, asset: AssetReference) -> dict:
         """Gets the best character map table (cmap) from the font file.
 
         Cf. https://docs.microsoft.com/en-us/typography/opentype/spec/cmap

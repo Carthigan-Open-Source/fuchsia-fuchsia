@@ -11,7 +11,7 @@ import asyncio
 import logging
 import random
 import time
-from typing import Sequence
+from collections.abc import Sequence
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test

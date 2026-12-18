@@ -7,8 +7,8 @@
 import collections
 import dataclasses
 import difflib
-from collections.abc import Sequence
-from typing import Callable, TypeAlias
+from collections.abc import Callable, Sequence
+from typing import TypeAlias
 
 # A callable that takes a single flag as input, and returns a category name
 # when creating a differences report.

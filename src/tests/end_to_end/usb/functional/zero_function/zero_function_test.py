@@ -8,16 +8,18 @@ Verifies functional correctness of USB test cases across control, bulk, and
 interrupt endpoints in Source/Sink and Loopback modes.
 """
 
+import collections.abc
 import errno
 import logging
 import os
 import threading
-from typing import Callable
+from collections.abc import Callable
 
 import zero_function
 from mobly import asserts, test_runner
 from testusb import (
     TestParams,
+    TestResult,
     TestStatus,
     USBTestIoctlBackend,
     UsbTestModeSelector,
@@ -635,6 +637,93 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
             "transfer across all iterations",
         )
 
+    def _assert_interrupt_testusb_success(
+        self,
+        results: list[TestResult],
+        expected_ids: collections.abc.Sequence[int],
+        msg: str,
+    ) -> None:
+        """Asserts userspace interrupt testusb results all passed without skipping."""
+        if not results or any(
+            r.status in (TestStatus.FAIL, TestStatus.ERROR) for r in results
+        ):
+            self.assert_testusb_success(results, msg)
+        skipped = [r for r in results if r.status == TestStatus.SKIP]
+        if skipped:
+            details = "\n".join(
+                f"Test {r.test_id} ({r.test_name}): SKIP - "
+                f"{r.error_message or 'Unknown reason'}"
+                for r in skipped
+            )
+            asserts.fail(f"{msg} (unexpectedly skipped):\n{details}")
+        asserts.assert_equal(
+            tuple(r.test_id for r in results),
+            tuple(expected_ids),
+            f"{msg}: unexpected test result IDs",
+        )
+
+    def test_interrupt_queued_source_sink(self) -> None:
+        """Verifies queued async Interrupt OUT and IN URBs (Test 41)."""
+        dev_node = self.require_dev_node()
+        _LOGGER.info(
+            "Executing Queued Interrupt Source/Sink (Test 41) on %s...",
+            dev_node,
+        )
+        expected_ids = (41,)
+        results = self.execute_testusb(
+            dev_node=dev_node,
+            test_ids=expected_ids,
+            mode="sourcesink",
+            iterations=5,
+            sglen=8,
+        )
+        self._assert_interrupt_testusb_success(
+            results,
+            expected_ids,
+            "Queued Interrupt Source/Sink (Test 41) failed",
+        )
+
+    def test_interrupt_unlink_transfers(self) -> None:
+        """Verifies async Interrupt IN/OUT URB unlink and recovery (Test 42)."""
+        dev_node = self.require_dev_node()
+        _LOGGER.info(
+            "Executing Interrupt Unlink Transfers (Test 42) on %s...",
+            dev_node,
+        )
+        expected_ids = (42,)
+        results = self.execute_testusb(
+            dev_node=dev_node,
+            test_ids=expected_ids,
+            mode="sourcesink",
+            iterations=5,
+            sglen=4,
+        )
+        self._assert_interrupt_testusb_success(
+            results,
+            expected_ids,
+            "Interrupt Unlink Transfers (Test 42) failed",
+        )
+
+    def test_interrupt_endpoint_halt_and_toggle_sync(self) -> None:
+        """Verifies Interrupt OUT/IN halt, EPIPE, and toggle sync (Test 43)."""
+        dev_node = self.require_dev_node()
+        _LOGGER.info(
+            "Executing Interrupt Halt/Toggle Sync (Test 43) on %s...",
+            dev_node,
+        )
+        expected_ids = (43,)
+        results = self.execute_testusb(
+            dev_node=dev_node,
+            test_ids=expected_ids,
+            mode="sourcesink",
+            iterations=3,
+        )
+        self._assert_interrupt_testusb_success(
+            results,
+            expected_ids,
+            "Interrupt Halt/Toggle Sync (Test 43) failed",
+        )
+
     def test_loopback_interrupt_roundtrip(self) -> None:
         """Verifies userspace interrupt loopback round-trips (Tests 37-40)."""
         dev_node = self.require_dev_node()
@@ -649,29 +738,10 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
             mode="loopback",
             iterations=5,
         )
-        if any(
-            r.status in (TestStatus.FAIL, TestStatus.ERROR) for r in results
-        ):
-            self.assert_testusb_success(
-                results, "Userspace Interrupt Loopback Round-trips failed"
-            )
-        skipped = [r for r in results if r.status == TestStatus.SKIP]
-        if skipped:
-            details = "\n".join(
-                f"Test {r.test_id} ({r.test_name}): SKIP - "
-                f"{r.error_message or 'Unknown reason'}"
-                for r in skipped
-            )
-            asserts.fail(
-                f"Interrupt loopback tests unexpectedly skipped:\n{details}"
-            )
-        self.assert_testusb_success(
-            results, "Userspace Interrupt Loopback Round-trips failed"
-        )
-        asserts.assert_equal(
-            tuple(r.test_id for r in results),
+        self._assert_interrupt_testusb_success(
+            results,
             expected_ids,
-            "Unexpected interrupt loopback test result IDs",
+            "Userspace Interrupt Loopback Round-trips failed",
         )
 
     def test_interrupt_source_sink(self) -> None:

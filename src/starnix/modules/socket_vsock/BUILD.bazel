@@ -1,0 +1,95 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "socket_vsock",
+    srcs = ["lib.rs"],
+    crate_name = "starnix_modules_socket_vsock",
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//src/starnix/modules:__subpackages__"],
+    deps = [
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_uapi",
+    ],
+)
+
+rustc_test(
+    name = "socket_vsock_test",
+    crate = ":socket_vsock",
+    crate_name = "starnix_modules_socket_vsock_lib_test",
+    edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "socket_vsock_test_packaged_bin",
+    testonly = True,
+    binary = ":socket_vsock_test",
+    binary_name = "starnix_modules_socket_vsock_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix-socket-vsock-tests-manifest",
+    testonly = True,
+    component_name = "starnix-socket-vsock-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_socket_vsock_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix-socket-vsock-tests-component",
+    compiled_manifest = ":starnix-socket-vsock-tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":socket_vsock_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+    ],
+)
+
+fx_package(
+    name = "starnix-socket-vsock-tests-package",
+    package_name = "starnix-socket-vsock-tests",
+    test_components = [":starnix-socket-vsock-tests-component"],
+)
+
+fx_test(
+    name = "starnix-socket-vsock-tests",
+    package = ":starnix-socket-vsock-tests-package",
+)

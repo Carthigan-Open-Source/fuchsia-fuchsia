@@ -10,7 +10,6 @@ group("tests") {
     "netsvc:tests",
     "ptysvc:tests",
     "userboot:tests",
-    "virtcon:tests",
   ]
 }
 

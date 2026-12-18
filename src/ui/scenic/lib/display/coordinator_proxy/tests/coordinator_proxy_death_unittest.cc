@@ -187,6 +187,7 @@ TEST_F(CoordinatorProxyDeathTest, LayoutSetterWhileValidatedAborts) {
                "!has_validated_layout_");
   EXPECT_DEATH(coordinator_proxy_->SetLayerColorConfig(layer_id, kColor, kRect),
                "!has_validated_layout_");
+  EXPECT_DEATH(coordinator_proxy_->RemoveDisplay(kDisplayId), "!has_validated_layout_");
 }
 
 TEST_F(CoordinatorProxyDeathTest, DestroyDisplayedOrUnknownLayerAborts) {
@@ -199,7 +200,7 @@ TEST_F(CoordinatorProxyDeathTest, DestroyDisplayedOrUnknownLayerAborts) {
   // (b) Layer present only in the draft display list (not yet committed).
   const LayerId draft_layer = coordinator_proxy_->CreateLayer();
   coordinator_proxy_->SetDisplayLayers(kDisplayId, std::span<const LayerId>(&draft_layer, 1));
-  EXPECT_DEATH(coordinator_proxy_->DestroyLayer(draft_layer), "draft_display_layers_");
+  EXPECT_DEATH(coordinator_proxy_->DestroyLayer(draft_layer), "draft_display_layers");
 
   // Clear `draft_layer` from the draft list so we can set up case (c) cleanly.
   coordinator_proxy_->SetDisplayLayers(kDisplayId, {});
@@ -216,7 +217,27 @@ TEST_F(CoordinatorProxyDeathTest, DestroyDisplayedOrUnknownLayerAborts) {
   ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
 
   coordinator_proxy_->SetDisplayLayers(kDisplayId, {});
-  EXPECT_DEATH(coordinator_proxy_->DestroyLayer(applied_layer), "applied_display_layers_");
+  EXPECT_DEATH(coordinator_proxy_->DestroyLayer(applied_layer), "applied_display_layers");
+
+  // (d) Draft and applied layers on a second display also abort.
+  const DisplayId kSecondDisplayId(2);
+  const LayerId second_draft_layer = coordinator_proxy_->CreateLayer();
+  coordinator_proxy_->SetDisplayLayers(kSecondDisplayId,
+                                       std::span<const LayerId>(&second_draft_layer, 1));
+  EXPECT_DEATH(coordinator_proxy_->DestroyLayer(second_draft_layer), "draft_display_layers");
+
+  const LayerId second_applied_layer = coordinator_proxy_->CreateLayer();
+  const WireColor kBlack = {
+      .format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
+      .bytes = {0, 0, 0, 255},
+  };
+  coordinator_proxy_->SetLayerColorConfig(second_applied_layer, kBlack,
+                                          Rectangle({.x = 0, .y = 0, .width = 100, .height = 100}));
+  coordinator_proxy_->SetDisplayLayers(kSecondDisplayId,
+                                       std::span<const LayerId>(&second_applied_layer, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
+  coordinator_proxy_->SetDisplayLayers(kSecondDisplayId, {});
+  EXPECT_DEATH(coordinator_proxy_->DestroyLayer(second_applied_layer), "applied_display_layers");
 }
 
 TEST_F(CoordinatorProxyDeathTest, SetLayerImageWithInvalidImageIdAborts) {

@@ -4,10 +4,10 @@
 import asyncio
 import struct
 import unittest
-from typing import Any, Dict
+from typing import Any
 from unittest.mock import MagicMock, Mock
 
-import fidl_fuchsia_developer_ffx as ffx
+import fidl_fuchsia_controller_test as fc_test
 from fidl import HandleWaker
 from fidl._registry import get_method_ordinal
 from fuchsia_controller_py import Channel, FcTransportStatus
@@ -15,7 +15,7 @@ from fuchsia_controller_py import Channel, FcTransportStatus
 
 class MockWaker(HandleWaker):
     def __init__(self) -> None:
-        self.queues: Dict[int, asyncio.Queue[int]] = {}
+        self.queues: dict[int, asyncio.Queue[int]] = {}
 
     def _register(self, h: Any, *, name: str) -> None:
         h_id = h.as_int()
@@ -53,7 +53,7 @@ class FidlClientTests(unittest.IsolatedAsyncioTestCase):
         ]
         # The proxy here really doesn't matter, we're trying to access internal methods.
         waker: HandleWaker = MockWaker()
-        proxy = ffx.EchoClient(channel, channel_waker=waker)
+        proxy = fc_test.EchoClient(channel, channel_waker=waker)
         proxy.pending_txids.add(1)
         proxy.pending_txids.add(2)
         waker.post_ready(channel)
@@ -75,7 +75,7 @@ class FidlClientTests(unittest.IsolatedAsyncioTestCase):
             (bytearray([1, 0, 0, 0]), []),
         ]
         waker: HandleWaker = MockWaker()
-        proxy = ffx.EchoClient(channel, channel_waker=waker)
+        proxy = fc_test.EchoClient(channel, channel_waker=waker)
         proxy.pending_txids.add(1)
         waker.post_ready(channel)
         waker.post_ready(channel)
@@ -93,7 +93,7 @@ class FidlClientTests(unittest.IsolatedAsyncioTestCase):
             FcTransportStatus(FcTransportStatus.FC_ERR_SHOULD_WAIT),
         ]
         waker: HandleWaker = MockWaker()
-        proxy = ffx.EchoClient(channel, channel_waker=waker)
+        proxy = fc_test.EchoClient(channel, channel_waker=waker)
         proxy.pending_txids.add(1)
         waker.post_ready(channel)
         proxy.staged_messages[1] = asyncio.Queue(1)
@@ -108,7 +108,7 @@ class FidlClientTests(unittest.IsolatedAsyncioTestCase):
         channel.as_int.return_value = 0
         channel.read.side_effect = [(bytearray([1, 0, 0, 0]), ())]
         waker: HandleWaker = MockWaker()
-        proxy = ffx.EchoClient(channel, channel_waker=waker)
+        proxy = fc_test.EchoClient(channel, channel_waker=waker)
         waker.post_ready(channel)
         with self.assertRaises(RuntimeError):
             await proxy._read_and_decode(10)
@@ -117,7 +117,7 @@ class FidlClientTests(unittest.IsolatedAsyncioTestCase):
         channel = Mock()
         channel.__class__ = Channel  # type: ignore[assignment]
         channel.as_int.return_value = 0
-        proxy = ffx.EchoClient(channel)
+        proxy = fc_test.EchoClient(channel)
         proxy.pending_txids.add(1)
         proxy._stage_message(1, (bytes([1, 2, 3]), []))
         self.assertEqual(len(proxy.staged_messages), 1)
@@ -128,13 +128,13 @@ class FidlClientTests(unittest.IsolatedAsyncioTestCase):
         ordinal = get_method_ordinal("EchoEchoStringResponse")
         self.assertIsNotNone(ordinal)
 
-        response_obj = ffx.EchoEchoStringResponse(response="foo")
+        response_obj = fc_test.EchoEchoStringResponse(response="foo")
         payload, handles = response_obj.encode()
 
         header = struct.pack("<IHBBQ", 1, 0x02, 0x00, 0x01, ordinal)
         msg_bytes = header + payload
 
-        proxy._decode(1, (msg_bytes, handles), ffx.EchoEchoStringResponse)
+        proxy._decode(1, (msg_bytes, handles), fc_test.EchoEchoStringResponse)
         # Verifies state is cleaned up.
         self.assertEqual(len(proxy.staged_messages), 0)
         self.assertEqual(len(proxy.pending_txids), 0)
@@ -143,14 +143,14 @@ class FidlClientTests(unittest.IsolatedAsyncioTestCase):
         channel = Mock()
         channel.__class__ = Channel  # type: ignore[assignment]
         channel.as_int.return_value = 0
-        proxy = ffx.EchoClient(channel)
+        proxy = fc_test.EchoClient(channel)
         proxy.pending_txids.add(1)
 
         # Find ordinal from registry
         ordinal = get_method_ordinal("EchoEchoStringResponse")
         self.assertIsNotNone(ordinal)
 
-        response_obj = ffx.EchoEchoStringResponse(response="foo")
+        response_obj = fc_test.EchoEchoStringResponse(response="foo")
         payload, handles = response_obj.encode()
 
         # Create header with a different ordinal
@@ -164,6 +164,6 @@ class FidlClientTests(unittest.IsolatedAsyncioTestCase):
             proxy._decode(
                 1,
                 (msg_bytes, handles),
-                ffx.EchoEchoStringResponse,
+                fc_test.EchoEchoStringResponse,
                 expected_ordinal=ordinal,
             )

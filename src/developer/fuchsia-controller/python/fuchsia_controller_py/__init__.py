@@ -27,8 +27,8 @@ __all__ = [
 ]
 
 from abc import ABC, abstractmethod
-from collections.abc import Buffer
-from typing import Any, Callable, Self, TypeVar
+from collections.abc import Buffer, Callable
+from typing import Any, Self, TypeVar
 
 _T = TypeVar("_T")
 

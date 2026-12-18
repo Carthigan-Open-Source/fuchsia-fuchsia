@@ -9,8 +9,9 @@ reviews load the same Fuchsia skills as the hosted agent:
 
   * An entry applies to a file when its `include_filters` match: the project is
     listed (or no project is listed) and the repo-relative path fully matches
-    one of the `path_regex` values (RE2 full-match semantics), and no
-    `exclude_filters` block matches it the same way.
+    a `path_regex` value (RE2 full match; any path if omitted), and no
+    `exclude_filters` block matches it the same way. An empty filter block
+    (neither `project` nor `path_regex`) matches nothing.
   * A skill without "/" resolves to `.agents/skills/<name>/SKILL.md`; a skill
     with "/" resolves to `<repo root>/<skill>/SKILL.md`, or to
     `<repo root>/<skill>` if it already ends in `/SKILL.md`.
@@ -156,9 +157,11 @@ def filter_skipped_files(files, skip_globs):
 def _filter_matches(flt, path, project):
     """True if one include/exclude filter block matches `path`."""
     projects = flt.get("project", [])
+    regexes = flt.get("path_regex", [])
+    if not projects and not regexes:
+        return False
     if projects and project not in projects:
         return False
-    regexes = flt.get("path_regex", [])
     return not regexes or any(re.fullmatch(rx, path) for rx in regexes)
 
 

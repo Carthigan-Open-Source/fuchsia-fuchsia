@@ -13,7 +13,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any
 
 PROJECT = "turquoise"
 CONSOLE_GROUP = "wlan_e2e"
@@ -107,7 +107,7 @@ def list_wlan_e2e_builders() -> list[tuple[str, str, str]]:
 
 def fetch_recent_builds_for_builder(
     project: str, bucket: str, builder: str, now: datetime
-) -> tuple[str, list[dict[str, Any]], Optional[str]]:
+) -> tuple[str, list[dict[str, Any]], str | None]:
     """Fetches the last 3 completed builds for a builder and filters by age (<24h or <7d for weekend)."""
     is_weekend = "weekend" in builder.lower()
     cutoff = now - (timedelta(days=7) if is_weekend else timedelta(hours=24))

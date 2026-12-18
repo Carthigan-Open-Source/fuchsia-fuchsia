@@ -5,4 +5,4 @@ mov %r0, 0
 exit
 lddw %r1, map[-1]
 -- error
-lddw with invalid map index
+at PC 2: lddw with invalid map index: 4294967295

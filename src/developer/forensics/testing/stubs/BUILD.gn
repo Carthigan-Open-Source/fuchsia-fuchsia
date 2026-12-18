@@ -2,49 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-###############################################################################
-# SOURCES
-###############################################################################
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data:data_provider migrate
-source_set("data_provider") {
-  testonly = true
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "data_provider.cc",
-    "data_provider.h",
-  ]
-
-  public_deps = [
-    ":fidl_server",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//src/developer/forensics/feedback_data:data_provider",
-    "//src/lib/fxl",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/utils:vmo",
-    "//src/lib/fsl",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/exceptions/handler:lib migrate
-source_set("wake_lease") {
-  testonly = true
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "wake_lease.cc",
-    "wake_lease.h",
-  ]
-
-  public_deps = [ "//src/developer/forensics/exceptions/handler:lib" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -124,6 +81,30 @@ source_set("crash_reporter") {
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/lib/fit",
     "//src/developer/forensics/crash_reports:crash_reporter_internal",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("data_provider") {
+  testonly = true
+  sources = [ "data_provider.cc" ]
+  public = [ "data_provider.h" ]
+  deps = [
+    "//sdk/lib/fit-promise",
+    "//src/developer/forensics/utils:vmo",
+    "//src/lib/fsl",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":fidl_server",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp_testing",
+    "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/feedback_data:data_provider",
+    "//src/lib/fxl",
     "//zircon/system/ulib/zx",
   ]
 }
@@ -298,6 +279,20 @@ source_set("utc_clock_ready_watcher") {
     "//src/developer/forensics/*",
   ]
   public_deps = [ "//src/developer/forensics/utils:utc_clock_ready_watcher" ]
+}
+
+source_set("wake_lease") {
+  testonly = true
+  sources = [ "wake_lease.cc" ]
+  public = [ "wake_lease.h" ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+    "//src/developer/forensics/exceptions/handler:lib",
+  ]
 }
 
 source_set("zxdump_collector") {

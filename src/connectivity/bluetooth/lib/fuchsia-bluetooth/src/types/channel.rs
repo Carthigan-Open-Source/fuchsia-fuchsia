@@ -334,6 +334,49 @@ impl Sink<Vec<u8>> for Channel {
     }
 }
 
+impl bt_channel::Channel for Channel {
+    type ChannelError = zx::Status;
+
+    fn max_tx_packet_size(&self) -> usize {
+        self.max_tx_size()
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<(), Self::ChannelError> {
+        Channel::write(self, bytes).map(|_| ())
+    }
+
+    fn is_closed(&self) -> bool {
+        Channel::is_closed(self)
+    }
+
+    fn closed(&self) -> impl Future<Output = Result<(), Self::ChannelError>> + Send + 'static {
+        Channel::closed(self)
+    }
+}
+
+impl bt_channel::ChannelFactory for Channel {
+    type Config = ConnectionBackendType;
+
+    fn config(&self) -> Self::Config {
+        self.connection_type()
+    }
+
+    fn create_pair(config: &Self::Config, max_tx_size: u16) -> (Self, Self) {
+        match config {
+            ConnectionBackendType::Socket => {
+                Channel::create_socket_pair_with_max_tx(max_tx_size.into())
+            }
+            ConnectionBackendType::FidlClient | ConnectionBackendType::FidlServer => {
+                let (proxy, stream) =
+                    fidl::endpoints::create_proxy_and_stream::<fidl_bt::ChannelMarker>();
+                let remote = Channel::from_fidl_client(proxy, max_tx_size.into());
+                let local = Channel::from_fidl_server(stream, max_tx_size.into());
+                (local, remote)
+            }
+        }
+    }
+}
+
 impl TryFrom<Channel> for bredr::Channel {
     type Error = Error;
 
@@ -647,5 +690,133 @@ mod tests {
             ..Default::default()
         };
         assert!(Channel::try_from(fidl_empty).is_err());
+    }
+
+    #[test]
+    fn bt_channel_trait_impl_forwards_operations() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut local, mut remote) = Channel::create_socket_pair_with_max_tx(512);
+
+        assert_eq!(bt_channel::Channel::max_tx_packet_size(&local), 512);
+        assert!(!bt_channel::Channel::is_closed(&local));
+
+        let mut closed_fut = std::pin::pin!(bt_channel::Channel::closed(&local));
+        assert!(exec.run_until_stalled(&mut closed_fut).is_pending());
+
+        bt_channel::Channel::write(&local, b"ping").expect("write succeeds");
+        assert_eq!(
+            exec.run_until_stalled(&mut remote.next()),
+            Poll::Ready(Some(Ok(b"ping".to_vec())))
+        );
+
+        let mut send_fut = std::pin::pin!(futures::SinkExt::send(&mut remote, b"pong".to_vec()));
+        assert_eq!(exec.run_until_stalled(&mut send_fut), Poll::Ready(Ok(())));
+        assert_eq!(
+            exec.run_until_stalled(&mut local.next()),
+            Poll::Ready(Some(Ok(b"pong".to_vec())))
+        );
+
+        drop(remote);
+        assert!(bt_channel::Channel::is_closed(&local));
+        assert_eq!(exec.run_until_stalled(&mut closed_fut), Poll::Ready(Ok(())));
+        assert_eq!(exec.run_until_stalled(&mut local.next()), Poll::Ready(None));
+        assert!(local.is_terminated());
+    }
+
+    #[test]
+    fn bt_channel_factory_socket_and_fidl_create_pair() {
+        let mut exec = fasync::TestExecutor::new();
+        for (config, expected_local_type, expected_remote_type) in [
+            (
+                ConnectionBackendType::Socket,
+                ConnectionBackendType::Socket,
+                ConnectionBackendType::Socket,
+            ),
+            (
+                ConnectionBackendType::FidlClient,
+                ConnectionBackendType::FidlServer,
+                ConnectionBackendType::FidlClient,
+            ),
+            (
+                ConnectionBackendType::FidlServer,
+                ConnectionBackendType::FidlServer,
+                ConnectionBackendType::FidlClient,
+            ),
+        ] {
+            let (mut local, mut remote) =
+                <Channel as bt_channel::ChannelFactory>::create_pair(&config, 256);
+            assert_eq!(local.connection_type(), expected_local_type);
+            assert_eq!(remote.connection_type(), expected_remote_type);
+            assert_eq!(
+                <Channel as bt_channel::ChannelFactory>::config(&local),
+                expected_local_type
+            );
+            assert_eq!(
+                <Channel as bt_channel::ChannelFactory>::config(&remote),
+                expected_remote_type
+            );
+            assert_eq!(bt_channel::Channel::max_tx_packet_size(&local), 256);
+            assert_eq!(bt_channel::Channel::max_tx_packet_size(&remote), 256);
+
+            let mut closed_fut = std::pin::pin!(bt_channel::Channel::closed(&local));
+            assert!(exec.run_until_stalled(&mut closed_fut).is_pending());
+
+            bt_channel::Channel::write(&local, b"hi").expect("write succeeds");
+            assert_eq!(
+                exec.run_until_stalled(&mut remote.next()),
+                Poll::Ready(Some(Ok(b"hi".to_vec())))
+            );
+
+            bt_channel::Channel::write(&remote, b"hey").expect("remote write succeeds");
+            assert_eq!(
+                exec.run_until_stalled(&mut local.next()),
+                Poll::Ready(Some(Ok(b"hey".to_vec())))
+            );
+
+            let mut local_send =
+                std::pin::pin!(futures::SinkExt::send(&mut local, b"fwd".to_vec()));
+            assert_eq!(exec.run_until_stalled(&mut local_send), Poll::Ready(Ok(())));
+            assert_eq!(
+                exec.run_until_stalled(&mut remote.next()),
+                Poll::Ready(Some(Ok(b"fwd".to_vec())))
+            );
+
+            let mut remote_send =
+                std::pin::pin!(futures::SinkExt::send(&mut remote, b"bye".to_vec()));
+            assert_eq!(exec.run_until_stalled(&mut remote_send), Poll::Ready(Ok(())));
+            assert_eq!(
+                exec.run_until_stalled(&mut local.next()),
+                Poll::Ready(Some(Ok(b"bye".to_vec())))
+            );
+
+            // Dropping `remote` signals closure on `local`.
+            drop(remote);
+            assert_eq!(exec.run_until_stalled(&mut closed_fut), Poll::Ready(Ok(())));
+            assert!(bt_channel::Channel::is_closed(&local));
+            assert_eq!(exec.run_until_stalled(&mut local.next()), Poll::Ready(None));
+            assert!(local.is_terminated());
+            assert!(bt_channel::Channel::write(&local, b"after").is_err());
+            let mut send_after_close =
+                std::pin::pin!(futures::SinkExt::send(&mut local, b"after".to_vec()));
+            assert!(matches!(exec.run_until_stalled(&mut send_after_close), Poll::Ready(Err(_))));
+
+            // Dropping `local` signals closure on `remote` (covers the opposite direction on
+            // asymmetric FIDL pairs).
+            let (local2, mut remote2) =
+                <Channel as bt_channel::ChannelFactory>::create_pair(&config, 256);
+            let mut remote_closed_fut = std::pin::pin!(bt_channel::Channel::closed(&remote2));
+            assert!(exec.run_until_stalled(&mut remote_closed_fut).is_pending());
+            drop(local2);
+            assert_eq!(exec.run_until_stalled(&mut remote_closed_fut), Poll::Ready(Ok(())));
+            assert!(bt_channel::Channel::is_closed(&remote2));
+            assert_eq!(exec.run_until_stalled(&mut remote2.next()), Poll::Ready(None));
+            assert!(remote2.is_terminated());
+            let mut remote_send_after_close =
+                std::pin::pin!(futures::SinkExt::send(&mut remote2, b"after".to_vec()));
+            assert!(matches!(
+                exec.run_until_stalled(&mut remote_send_after_close),
+                Poll::Ready(Err(_))
+            ));
+        }
     }
 }

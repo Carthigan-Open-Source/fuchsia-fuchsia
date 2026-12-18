@@ -25,6 +25,7 @@ use ffx_fastboot_interface::stream::{
     RawStreamIterator, SparseStreamIterator, StreamChunkSchedule, StreamCommand, StreamOp,
 };
 use ffx_fastboot_interface::util::U32_SIZE;
+use ffx_fastboot_plan::{UploadMethod as PlanUploadMethod, UploadMethodError};
 use ffx_flash_manifest::{ManifestParams, OemFile, SSH_OEM_COMMAND};
 use futures::prelude::*;
 use futures::try_join;
@@ -47,11 +48,10 @@ use tokio::task::spawn_blocking;
 pub const MISSING_CREDENTIALS: &str = "The flash manifest is missing the credential files to unlock this device.\n\
      Please unlock the target and try again.";
 
-pub mod caching;
 pub mod crypto;
 pub mod vars;
 
-pub use caching::CachingFastboot;
+pub use ffx_fastboot_interface::caching::CachingFastboot;
 
 pub trait Partition {
     fn name(&self) -> &str;
@@ -304,21 +304,24 @@ async fn flash_basic_impl<T: FastbootInterface>(
     let megabytes = (file_size as f64) / 1_000_000.0;
     log::debug!("Estimated timeout: {}s for {}MB", timeout, megabytes);
 
-    // Get as a u32 because of fastboot protocol requirements.
-    let max_download_size: u64 =
-        get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fastboot_interface).await?.into();
-    log::info!(
-        "Fastboot device max-download-size: {} bytes ({:.2} MiB)",
-        max_download_size,
-        max_download_size as f64 / (1024.0 * 1024.0)
-    );
-    log::trace!("Override Max Download Size: {:?}", override_max_download_size);
-    log::trace!("File size: {}", file_size);
-
     let max_download_size: u64 = match override_max_download_size {
-        Some(omds) => omds.into(),
-        None => max_download_size,
+        Some(omds) => {
+            log::trace!("Override Max Download Size: {:?}", omds);
+            omds.into()
+        }
+        None => {
+            // Get as a u32 because of fastboot protocol requirements.
+            let size: u64 =
+                get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fastboot_interface).await?.into();
+            log::info!(
+                "Fastboot device max-download-size: {} bytes ({:.2} MiB)",
+                size,
+                size as f64 / (1024.0 * 1024.0)
+            );
+            size
+        }
     };
+    log::trace!("File size: {}", file_size);
 
     let gbl_async_enabled = if manage_gbl_async {
         try_enable_gbl_async_tasks(fastboot_interface).await?
@@ -1189,28 +1192,38 @@ pub async fn reboot_fastboot<F: FastbootInterface>(
     reboot_target(messenger, fastboot_interface, RebootTarget::UserspaceFastboot).await
 }
 
-/// Uploads a file using the given [UploadMethod].
-pub async fn upload_file<F: FileResolver + Sync, T: FastbootInterface>(
+fn convert_upload_method(method: &UploadMethod) -> PlanUploadMethod {
+    match method {
+        UploadMethod::Staged { command } => PlanUploadMethod::Staged { command: command.clone() },
+        UploadMethod::Inline {
+            command_prefix,
+            command_max_length,
+            init_command,
+            finalize_command,
+        } => PlanUploadMethod::Inline {
+            command_prefix: command_prefix.clone(),
+            command_max_length: *command_max_length,
+            init_command: init_command.clone(),
+            finalize_command: finalize_command.clone(),
+        },
+    }
+}
+
+/// Uploads an already-resolved host file path using [`PlanUploadMethod`].
+pub(crate) async fn upload_resolved_file<T: FastbootInterface>(
     messenger: &Sender<Event>,
-    file_resolver: &mut F,
-    resolve: bool,
-    file: &str,
-    method: &UploadMethod,
+    file_path: &str,
+    method: &PlanUploadMethod,
     fastboot_interface: &mut T,
 ) -> Result<()> {
-    let file_path = match resolve {
-        true => file_resolver.get_file(file).await?,
-        false => file.to_string(),
-    };
-
     match method {
         // Staged: stage the data then issue the command.
-        UploadMethod::Staged { command } => {
+        PlanUploadMethod::Staged { command } => {
             let (client, mut server) = mpsc::channel(1);
             try_join!(
                 async {
                     fastboot_interface
-                        .stage(&file_path, client)
+                        .stage(file_path, client)
                         .await
                         .map_err(FfxFastbootError::Interface)
                 },
@@ -1232,25 +1245,29 @@ pub async fn upload_file<F: FileResolver + Sync, T: FastbootInterface>(
             fastboot_interface.oem(command).await?;
         }
         // Inline: chunk the data into consecutive OEM commands.
-        UploadMethod::Inline {
+        PlanUploadMethod::Inline {
             command_prefix,
             command_max_length,
             init_command,
             finalize_command,
         } => {
-            let file_content = std::fs::read(&file_path).map_err(|e| {
-                FfxFastbootError::FileOpen { path: PathBuf::from(&file_path), source: e }
+            let file_content = std::fs::read(file_path).map_err(|e| {
+                FfxFastbootError::FileOpen { path: PathBuf::from(file_path), source: e }
             })?;
             let encoded = BASE64_STANDARD.encode(file_content);
 
             // Determine how much data we can fit in each command.
-            let data_len =
-                method.command_data_length(fastboot::MAX_COMMAND_LENGTH).map_err(|_| {
-                    FfxFastbootError::InlineUploadOverflow {
+            let data_len = method.command_data_length(fastboot::MAX_COMMAND_LENGTH).map_err(
+                |err| match err {
+                    UploadMethodError::PrefixOverflow { prefix, max_len } => {
+                        FfxFastbootError::InlineUploadOverflow { prefix, max_len }
+                    }
+                    UploadMethodError::NotInline => FfxFastbootError::InlineUploadOverflow {
                         prefix: command_prefix.clone(),
                         max_len: *command_max_length,
-                    }
-                })?;
+                    },
+                },
+            )?;
 
             // If the device needs an initialization command, send it first.
             if let Some(init_cmd) = init_command {
@@ -1275,6 +1292,23 @@ pub async fn upload_file<F: FileResolver + Sync, T: FastbootInterface>(
         }
     }
     Ok(())
+}
+
+/// Uploads a file using the given [UploadMethod].
+pub async fn upload_file<F: FileResolver + Sync, T: FastbootInterface>(
+    messenger: &Sender<Event>,
+    file_resolver: &mut F,
+    resolve: bool,
+    file: &str,
+    method: &UploadMethod,
+    fastboot_interface: &mut T,
+) -> Result<()> {
+    let file_path = match resolve {
+        true => file_resolver.get_file(file).await?,
+        false => file.to_string(),
+    };
+    let plan_method = convert_upload_method(method);
+    upload_resolved_file(messenger, &file_path, &plan_method, fastboot_interface).await
 }
 
 pub async fn stage_oem_files<F: FileResolver + Sync, T: FastbootInterface>(
@@ -1304,6 +1338,77 @@ pub async fn set_slot_a_active(fastboot_interface: &mut impl FastbootInterface) 
     }
     fastboot_interface.set_active("a").await?;
     Ok(())
+}
+
+pub(crate) async fn flash_resolved_partitions<'a, T: FastbootInterface>(
+    messenger: &Sender<Event>,
+    resolved_partitions: Vec<(&'a str, String)>,
+    fastboot_interface: &mut T,
+    min_timeout_secs: u64,
+    flash_timeout_rate_mb_per_second: f64,
+    streaming_flash: bool,
+    stream_max_chunk_bytes: Option<u64>,
+    override_max_download_size: Option<NonZeroU64>,
+) -> Result<()> {
+    if resolved_partitions.is_empty() {
+        return Ok(());
+    }
+
+    if streaming_flash
+        && let Some(segment_size) =
+            probe_streaming_var::<u32>(STREAM_SEGMENT_SIZE, fastboot_interface)
+                .await?
+                .map(u64::from)
+    {
+        flash_resolved_partitions_stream(
+            messenger,
+            resolved_partitions,
+            fastboot_interface,
+            segment_size,
+            FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second),
+            stream_max_chunk_bytes,
+            override_max_download_size,
+            None,
+        )
+        .await
+    } else {
+        let timeouts = FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
+        let gbl_async_enabled = try_enable_gbl_async_tasks(fastboot_interface).await?;
+        let mut attempted_bytes = 0u64;
+        let mut flash_res = Ok(());
+
+        // Flash all pre-resolved partitions
+        for (name, file_to_upload) in resolved_partitions {
+            let file_bytes = std::fs::metadata(&file_to_upload).map(|m| m.len()).unwrap_or(0);
+            attempted_bytes = attempted_bytes.saturating_add(file_bytes);
+            if let Err(err) = flash_basic_impl(
+                messenger,
+                name,
+                &file_to_upload,
+                fastboot_interface,
+                min_timeout_secs,
+                flash_timeout_rate_mb_per_second,
+                override_max_download_size,
+                false,
+            )
+            .await
+            {
+                flash_res = Err(err);
+                break;
+            }
+        }
+
+        if gbl_async_enabled {
+            finish_gbl_async_tasks(
+                fastboot_interface,
+                timeouts.for_bytes(attempted_bytes),
+                flash_res,
+            )
+            .await
+        } else {
+            flash_res
+        }
+    }
 }
 
 pub async fn flash_partitions<
@@ -1339,46 +1444,17 @@ pub async fn flash_partitions<
     } else {
         let resolved_partitions =
             resolve_partitions(partitions, file_resolver, fastboot_interface).await?;
-        if resolved_partitions.is_empty() {
-            return Ok(());
-        }
-
-        let timeouts = FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
-        let gbl_async_enabled = try_enable_gbl_async_tasks(fastboot_interface).await?;
-        let mut attempted_bytes = 0u64;
-        let mut flash_res = Ok(());
-
-        // Flash all pre-resolved partitions
-        for (name, file_to_upload) in resolved_partitions {
-            let file_bytes = std::fs::metadata(&file_to_upload).map(|m| m.len()).unwrap_or(0);
-            attempted_bytes = attempted_bytes.saturating_add(file_bytes);
-            if let Err(err) = flash_basic_impl(
-                messenger,
-                name,
-                &file_to_upload,
-                fastboot_interface,
-                min_timeout_secs,
-                flash_timeout_rate_mb_per_second,
-                None,
-                false,
-            )
-            .await
-            {
-                flash_res = Err(err);
-                break;
-            }
-        }
-
-        if gbl_async_enabled {
-            finish_gbl_async_tasks(
-                fastboot_interface,
-                timeouts.for_bytes(attempted_bytes),
-                flash_res,
-            )
-            .await
-        } else {
-            flash_res
-        }
+        flash_resolved_partitions(
+            messenger,
+            resolved_partitions,
+            fastboot_interface,
+            min_timeout_secs,
+            flash_timeout_rate_mb_per_second,
+            false,
+            stream_max_chunk_bytes,
+            None,
+        )
+        .await
     }
 }
 
@@ -1461,15 +1537,41 @@ async fn flash_partitions_stream_with_schedule<
 ) -> Result<()> {
     let resolved_partitions =
         resolve_partitions(partitions, file_resolver, fastboot_interface).await?;
+    flash_resolved_partitions_stream(
+        messenger,
+        resolved_partitions,
+        fastboot_interface,
+        stream_segment_size,
+        timeouts,
+        stream_max_chunk_bytes,
+        None,
+        schedule_override,
+    )
+    .await
+}
+
+async fn flash_resolved_partitions_stream<'a, T: FastbootInterface>(
+    messenger: &Sender<Event>,
+    resolved_partitions: Vec<(&'a str, String)>,
+    fastboot_interface: &mut T,
+    stream_segment_size: u64,
+    timeouts: FlashTimeouts,
+    stream_max_chunk_bytes: Option<u64>,
+    override_max_download_size: Option<NonZeroU64>,
+    schedule_override: Option<StreamChunkSchedule>,
+) -> Result<()> {
     if resolved_partitions.is_empty() {
         return Ok(());
     }
 
-    let max_download_bytes: u64 = NonZeroU64::new(
-        get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fastboot_interface).await?.into(),
-    )
-    .ok_or_else(|| streaming_err_helper("Max download size of 0".to_string()))?
-    .into();
+    let max_download_bytes: u64 = match override_max_download_size {
+        Some(omds) => omds.into(),
+        None => NonZeroU64::new(
+            get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fastboot_interface).await?.into(),
+        )
+        .ok_or_else(|| streaming_err_helper("Max download size of 0".to_string()))?
+        .into(),
+    };
 
     // Probe GBL async capability before spawning tasks so synchronous targets stay uncapped.
     let gbl_async_enabled = try_enable_gbl_async_tasks(fastboot_interface).await?;
@@ -1498,6 +1600,10 @@ async fn flash_partitions_stream_with_schedule<
         }
         .await;
 
+        // TODO(https://fxbug.dev/598188937): Fall back to `flash_basic_impl` when
+        // `partition-start`/`partition-size` is missing or `StreamInitError::Ineligible` occurs
+        // (matching `flash_partition_impl`), so single-partition callers migrating to
+        // `flash_target` with `FlashConfig::default()` (`streaming_flash: true`) do not fail.
         let (partition_start, partition_size) = match partition_vars {
             Ok(bounds) => bounds,
             Err(err) => {

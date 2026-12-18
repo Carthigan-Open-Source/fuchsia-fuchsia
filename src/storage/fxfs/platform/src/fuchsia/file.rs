@@ -4,13 +4,14 @@
 
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::errors::map_to_status;
-use crate::fuchsia::node::{FxNode, OpenedNode};
+use crate::fuchsia::node::{FxNode, OpenedNode, TryOpenFileResult};
 use crate::fuchsia::paged_object_handle::{BACKGROUND_FLUSH_THRESHOLD, PagedObjectHandle};
 use crate::fuchsia::pager::{
     MarkDirtyRange, PageInRange, PagerBacked, PagerPacketReceiverRegistration, create_child_vmo,
     default_page_in,
 };
-use crate::fuchsia::volume::{FxVolume, READ_AHEAD_SIZE};
+use crate::fuchsia::verity_file::FxFsVerityFile;
+use crate::fuchsia::volume::{FxVolume, PurgeAction, READ_AHEAD_SIZE};
 use anyhow::Error;
 use fidl_fuchsia_io as fio;
 use fuchsia_sync::Mutex;
@@ -61,17 +62,30 @@ enum State {
     /// This intentionally creates a strong self-reference cycle so the file remains pinned in
     /// `NodeCache` (which only holds `Weak` references) until its dirty data is dealt with.
     /// Because of this cycle, `FxFile` is not drop-safe on its own if an `FxVolume` is dropped
-    /// without explicit teardown. The cycle is broken on reopen (`increment_open_count`), clean
+    /// without explicit teardown. The cycle is broken on reopen (`try_increment_open_count`), clean
     /// close after flush (`open_count_sub_one`), unlink (`mark_to_be_purged`), or volume
     /// shutdown (`FxVolume::terminate` -> `flush_all_files(FlushType::LastChance)` ->
     /// `force_clean`).
     Dirty(#[expect(dead_code)] Arc<FxFile>),
     /// One or more open handles.
     Open { count: NonZeroU32, lifecycle: Lifecycle },
+    /// `enable_verity` is in progress. New external opens wait for the transition and retry lookup,
+    /// `DirentCache::insert` rejects this node, and `link_into` / `get_backing_memory` are
+    /// rejected. Reverts to `Open` on failure or cancellation.
+    VerityTransition { count: NonZeroU32, lifecycle: Lifecycle },
+    /// `enable_verity` committed and `NodeCache` now points to `replacement`. Holds one
+    /// `OpenedNode<FxFsVerityFile>` while remaining references to this obsolete `FxFile` drain so
+    /// an unlinked file is not tombstoned prematurely while a sibling connection is still open.
+    Replaced { count: NonZeroU32, replacement: OpenedNode<FxFsVerityFile> },
+    /// Obsolete `FxFile` whose `Replaced` open count drained to zero. Terminal state; lifecycle
+    /// ownership has already transferred to the replacement [`FxFsVerityFile`].
+    Detached,
     /// Marked for purge with zero open handles and queued for tombstoning. Terminal state: the
     /// file can never be opened again.
     Tombstoned,
 }
+
+static_assertions::const_assert_eq!(size_of::<State>(), 16);
 
 impl Debug for State {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
@@ -81,9 +95,24 @@ impl Debug for State {
             Self::Open { count, lifecycle } => {
                 f.debug_struct("Open").field("count", count).field("lifecycle", lifecycle).finish()
             }
+            Self::VerityTransition { count, lifecycle } => f
+                .debug_struct("VerityTransition")
+                .field("count", count)
+                .field("lifecycle", lifecycle)
+                .finish(),
+            Self::Replaced { count, .. } => {
+                f.debug_struct("Replaced").field("count", count).finish()
+            }
+            Self::Detached => f.write_str("Detached"),
             Self::Tombstoned => f.write_str("Tombstoned"),
         }
     }
+}
+
+#[derive(Debug)]
+enum IncrementOpenCountError {
+    WillBeTombstoned,
+    PreconditionFailed,
 }
 
 /// The type of the flush to reflect the caller intent.
@@ -209,7 +238,7 @@ impl FxFile {
     pub fn mark_as_permanent(&self) {
         let mut state = self.state.lock();
         match &mut *state {
-            State::Open { lifecycle, .. } => {
+            State::Open { lifecycle, .. } | State::VerityTransition { lifecycle, .. } => {
                 assert_eq!(*lifecycle, Lifecycle::UnnamedTemporary);
                 *lifecycle = Lifecycle::Permanent;
             }
@@ -225,10 +254,10 @@ impl FxFile {
         &self.handle
     }
 
-    /// If this instance has not been marked to be purged, returns an OpenedNode instance.
-    /// If marked for purging, returns None.
+    /// If this instance has not been marked to be purged or transitioning to verity, returns an
+    /// [`OpenedNode`] instance. Otherwise returns `None`.
     pub fn into_opened_node(self: Arc<Self>) -> Option<OpenedNode<FxFile>> {
-        self.increment_open_count().then(|| OpenedNode(self))
+        self.try_increment_open_count(false).ok().map(|()| OpenedNode(self))
     }
 
     /// Persists any unflushed data to disk.
@@ -331,9 +360,12 @@ impl FxFile {
         };
     }
 
-    // Increments the open count by 1. Returns true if successful.
-    #[must_use]
-    fn increment_open_count(&self) -> bool {
+    // Increments the open count by 1 unless the file is tombstoned (or transitioning/replaced when
+    // `allow_verity_transition` is `false`).
+    fn try_increment_open_count(
+        &self,
+        allow_verity_transition: bool,
+    ) -> Result<(), IncrementOpenCountError> {
         // Drop any replaced `State::Dirty` Arc after releasing `self.state`.
         let _old_state = {
             let mut state = self.state.lock();
@@ -346,24 +378,83 @@ impl FxFile {
                     *count = count.checked_add(1).expect("FxFile open count overflow");
                     None
                 }
-                State::Tombstoned => return false,
+                State::VerityTransition { count, .. } | State::Replaced { count, .. } => {
+                    if !allow_verity_transition {
+                        return Err(IncrementOpenCountError::PreconditionFailed);
+                    }
+                    *count = count.checked_add(1).expect("FxFile open count overflow");
+                    None
+                }
+                State::Detached => {
+                    if !allow_verity_transition {
+                        return Err(IncrementOpenCountError::PreconditionFailed);
+                    }
+                    return Err(IncrementOpenCountError::WillBeTombstoned);
+                }
+                State::Tombstoned => return Err(IncrementOpenCountError::WillBeTombstoned),
             }
         };
-        true
+        Ok(())
+    }
+
+    /// Atomically marks this `FxFile` as transitioning to fs-verity if no transition is active.
+    fn claim_verity_transition(&self) -> Result<(), Status> {
+        let mut state = self.state.lock();
+        match *state {
+            State::Open { count, lifecycle } => {
+                *state = State::VerityTransition { count, lifecycle };
+                Ok(())
+            }
+            State::VerityTransition { .. } => Err(Status::UNAVAILABLE),
+            State::Replaced { .. } | State::Detached => Err(Status::ALREADY_EXISTS),
+            ref other => panic!("unexpected state in claim_verity_transition: {other:?}"),
+        }
+    }
+
+    fn abort_verity_transition(&self) {
+        let mut state = self.state.lock();
+        match *state {
+            State::VerityTransition { count, lifecycle } => {
+                *state = State::Open { count, lifecycle };
+            }
+            ref other => panic!("unexpected state in abort_verity_transition: {other:?}"),
+        }
+    }
+
+    /// Transitions `VerityTransition -> Replaced` while holding `LockKey::object` for write inside
+    /// `enable_verity`'s commit callback, returning the transferred [`Lifecycle`].
+    fn commit_verity_transition(&self, opened_verity: &OpenedNode<FxFsVerityFile>) -> Lifecycle {
+        let mut state = self.state.lock();
+        match *state {
+            State::VerityTransition { count, lifecycle } => {
+                *state = State::Replaced { count, replacement: opened_verity.dup() };
+                lifecycle
+            }
+            ref other => panic!("unexpected state in commit_verity_transition: {other:?}"),
+        }
     }
 
     fn is_to_be_purged(&self) -> bool {
-        matches!(
-            *self.state.lock(),
-            State::Open { lifecycle: Lifecycle::UnnamedTemporary | Lifecycle::ToBePurged, .. }
-                | State::Tombstoned
-        )
+        match &*self.state.lock() {
+            State::Open {
+                lifecycle: Lifecycle::UnnamedTemporary | Lifecycle::ToBePurged, ..
+            }
+            | State::VerityTransition {
+                lifecycle: Lifecycle::UnnamedTemporary | Lifecycle::ToBePurged,
+                ..
+            }
+            | State::Tombstoned => true,
+            State::Replaced { replacement, .. } => replacement.is_purged(),
+            _ => false,
+        }
     }
 
     #[cfg(test)]
-    fn open_count(&self) -> u32 {
+    pub(crate) fn open_count(&self) -> u32 {
         match *self.state.lock() {
-            State::Open { count, .. } => count.get(),
+            State::Open { count, .. }
+            | State::VerityTransition { count, .. }
+            | State::Replaced { count, .. } => count.get(),
             _ => 0,
         }
     }
@@ -379,7 +470,7 @@ impl FxFile {
 
 impl OpenedNode<FxFile> {
     pub fn vmo(&self) -> &zx::Vmo {
-        self.0.vmo()
+        (**self).vmo()
     }
 }
 
@@ -404,17 +495,24 @@ impl FxNode for FxFile {
     }
 
     fn open_count_add_one(&self) {
-        assert!(self.increment_open_count());
+        // Must succeed even if `VerityTransition` or `Replaced` is active (e.g. `OpenedNode::dup`,
+        // `Node::will_clone`, and `create_child_vmo`).
+        self.try_increment_open_count(true).expect("Attempted to open a tombstoned FxFile");
     }
 
     fn open_count_sub_one(self: Arc<Self>) {
-        let tombstone = {
+        enum ZeroAction {
+            None,
+            Tombstone,
+            Detach(State),
+        }
+        let action = {
             let mut state = self.state.lock();
             match &mut *state {
                 State::Open { count, lifecycle } => {
                     if let Some(new_count) = NonZeroU32::new(count.get() - 1) {
                         *count = new_count;
-                        false
+                        ZeroAction::None
                     } else {
                         match lifecycle {
                             Lifecycle::Permanent => {
@@ -425,20 +523,42 @@ impl FxNode for FxFile {
                                 } else {
                                     State::Clean
                                 };
-                                false
+                                ZeroAction::None
                             }
                             Lifecycle::UnnamedTemporary | Lifecycle::ToBePurged => {
                                 *state = State::Tombstoned;
-                                true
+                                ZeroAction::Tombstone
                             }
                         }
+                    }
+                }
+                State::VerityTransition { count, .. } => {
+                    *count = NonZeroU32::new(count.get() - 1)
+                        .expect("open_count cannot reach zero during VerityTransition");
+                    ZeroAction::None
+                }
+                State::Replaced { count, .. } => {
+                    if let Some(new_count) = NonZeroU32::new(count.get() - 1) {
+                        *count = new_count;
+                        ZeroAction::None
+                    } else {
+                        // Drop the held `OpenedNode<FxFsVerityFile>` outside `self.state`.
+                        ZeroAction::Detach(std::mem::replace(&mut *state, State::Detached))
                     }
                 }
                 _ => panic!("unexpected state in open_count_sub_one: {:?}", *state),
             }
         };
-        if tombstone {
-            self.tombstone();
+        match action {
+            ZeroAction::None => {}
+            ZeroAction::Tombstone => self.tombstone(),
+            ZeroAction::Detach(old_replaced) => {
+                // This `FxFile` has already been flushed and replaced by an `FxFsVerityFile`;
+                // drop any residual dirty-page reservation (e.g. pages dirtied beyond stream size)
+                // before releasing our `OpenedNode<FxFsVerityFile>`.
+                self.handle.forget_dirty_pages();
+                drop(old_replaced);
+            }
         }
     }
 
@@ -450,7 +570,7 @@ impl FxNode for FxFile {
         self.pager_packet_receiver_registration.stop_watching_for_zero_children();
     }
 
-    fn mark_to_be_purged(self: Arc<Self>) {
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         // Drop any replaced `State::Dirty` Arc after releasing `self.state`.
         let old_state = {
             let mut state = self.state.lock();
@@ -458,15 +578,18 @@ impl FxNode for FxFile {
                 State::Clean | State::Dirty(_) => {
                     Some(std::mem::replace(&mut *state, State::Tombstoned))
                 }
-                State::Open { lifecycle, .. } => {
+                State::Open { lifecycle, .. } | State::VerityTransition { lifecycle, .. } => {
                     *lifecycle = Lifecycle::ToBePurged;
                     None
                 }
-                State::Tombstoned => None,
+                State::Replaced { .. } | State::Detached | State::Tombstoned => None,
             }
         };
         if old_state.is_some() {
-            self.tombstone();
+            self.handle.forget_dirty_pages();
+            PurgeAction::PurgeNow
+        } else {
+            PurgeAction::Defer
         }
     }
 
@@ -474,8 +597,31 @@ impl FxNode for FxFile {
         Some(self.get_vmo())
     }
 
-    fn open_as_file(self: Arc<Self>) -> Option<OpenedNode<dyn FxNode>> {
-        self.into_opened_node().map(OpenedNode::into_dyn)
+    fn is_verity_transition(&self) -> bool {
+        matches!(
+            *self.state.lock(),
+            State::VerityTransition { .. } | State::Replaced { .. } | State::Detached
+        )
+    }
+
+    fn try_open_count_add_one(&self) -> bool {
+        match self.try_increment_open_count(false) {
+            Ok(()) => true,
+            Err(IncrementOpenCountError::PreconditionFailed) => false,
+            Err(IncrementOpenCountError::WillBeTombstoned) => {
+                panic!("Attempted to open a tombstoned FxFile");
+            }
+        }
+    }
+
+    fn open_as_file(self: Arc<Self>) -> TryOpenFileResult {
+        match self.try_increment_open_count(false) {
+            Ok(()) => TryOpenFileResult::Opened(OpenedNode(self)),
+            Err(IncrementOpenCountError::PreconditionFailed) => {
+                TryOpenFileResult::VerityTransition(self)
+            }
+            Err(IncrementOpenCountError::WillBeTombstoned) => TryOpenFileResult::NotOpenable,
+        }
     }
 }
 
@@ -510,6 +656,7 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
                     return Ok(Some(fio::FscryptPolicy {
                         key_identifier: Some(fxfs_key.wrapping_key_id),
                         flags: Some(fio::FscryptPolicyFlags::PAD_16),
+                        filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
                         ..Default::default()
                     }));
                 }
@@ -520,6 +667,7 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
                             fio::FscryptPolicyFlags::PAD_16
                                 | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
                         ),
+                        filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
                         ..Default::default()
                     }));
                 }
@@ -530,11 +678,24 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
                             fio::FscryptPolicyFlags::PAD_16
                                 | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
                         ),
+                        filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
+                        ..Default::default()
+                    }));
+                }
+                EncryptionKey::FscryptInoLblk64Hctr2File { key_identifier } => {
+                    return Ok(Some(fio::FscryptPolicy {
+                        key_identifier: Some(*key_identifier),
+                        flags: Some(
+                            fio::FscryptPolicyFlags::PAD_16
+                                | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+                        ),
+                        filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Hctr2),
                         ..Default::default()
                     }));
                 }
                 EncryptionKey::FscryptInoLblk32Dir { .. }
-                | EncryptionKey::FscryptInoLblk64Dir { .. } => {
+                | EncryptionKey::FscryptInoLblk64Dir { .. }
+                | EncryptionKey::FscryptInoLblk64Hctr2Dir { .. } => {
                     error!("Unexpected key type for file: {:?}", key);
                     return Ok(None);
                 }
@@ -568,7 +729,8 @@ pub fn validate_link_into_args(
     Ok((dir, replace))
 }
 
-/// Shared implementation of `Node::link_into` for [`FxFile`] and `FxFsVerityFile`.
+/// Shared implementation of `Node::link_into` for [`FxFile`] and
+/// [`crate::fuchsia::verity_file::FxFsVerityFile`].
 ///
 /// Callers should validate `destination_dir` and `options` up front via
 /// [`validate_link_into_args`] before doing any work such as flushing dirty data.
@@ -715,7 +877,18 @@ impl vfs::node::Node for FxFile {
     }
 
     fn close(self: Arc<Self>) {
-        self.open_count_sub_one();
+        self.clone().open_count_sub_one();
+        // If only the `VMO_ZERO_CHILDREN` watch still holds an open count (e.g. the caller
+        // unmapped the file right before closing the fd), release it and the pager's strong
+        // reference now. A later unlink then sees no open connections, and an already unlinked
+        // file queues its tombstone before `File::Close` replies.
+        // Release `self.state` before calling `check_zero_children` to avoid inverting lock order
+        // with `PagerPacketReceiver::receive_signal_packet`.
+        let only_one_open =
+            matches!(*self.state.lock(), State::Open { count, .. } if count == NonZeroU32::MIN);
+        if only_one_open {
+            self.pager_packet_receiver_registration.check_zero_children();
+        }
     }
 
     async fn link_into(
@@ -728,13 +901,19 @@ impl vfs::node::Node for FxFile {
         let object_id = self.object_id();
         let wrapping_key_id = self.fscrypt_wrapping_key_id().await?;
 
-        // Fail fast before flushing if this non-temporary file is already doomed, while keeping
-        // the check inside the transaction locks below to guard against concurrent unlinks.
-        if matches!(
-            *self.state.lock(),
-            State::Open { lifecycle: Lifecycle::ToBePurged, .. } | State::Tombstoned
-        ) {
-            return Err(zx::Status::NOT_FOUND);
+        // Fail fast before flushing if this non-temporary file is already doomed or if this
+        // `FxFile` is transitioning to or replaced by an `FxFsVerityFile` (while keeping the
+        // check inside the transaction locks below to guard against concurrent unlinks/verity).
+        match *self.state.lock() {
+            State::Open { lifecycle: Lifecycle::ToBePurged, .. }
+            | State::VerityTransition { lifecycle: Lifecycle::ToBePurged, .. }
+            | State::Tombstoned => {
+                return Err(zx::Status::NOT_FOUND);
+            }
+            State::VerityTransition { .. } | State::Replaced { .. } | State::Detached => {
+                return Err(zx::Status::BAD_STATE);
+            }
+            _ => {}
         }
 
         // Flush dirty data before linking so an atomic write-and-link cannot leave a zero-length
@@ -747,6 +926,9 @@ impl vfs::node::Node for FxFile {
                 State::Open { lifecycle: Lifecycle::UnnamedTemporary, .. } => true,
                 State::Open { lifecycle: Lifecycle::ToBePurged, .. } | State::Tombstoned => {
                     return Err(zx::Status::NOT_FOUND);
+                }
+                State::VerityTransition { .. } | State::Replaced { .. } | State::Detached => {
+                    return Err(zx::Status::BAD_STATE);
                 }
                 _ => false,
             };
@@ -807,13 +989,113 @@ impl File for FxFile {
         &self,
         options: fio::VerificationOptions,
     ) -> Result<Option<ReplacementConnection>, Status> {
-        self.handle.enable_verity(options).await.map_err(map_to_status)?;
-        Ok(None)
+        if self.is_verified_file() {
+            return Err(Status::ALREADY_EXISTS);
+        }
+        // Fail fast before `claim_verity_transition()` so calling `enable_verity` on an
+        // already-mapped file does not momentarily block concurrent opens.
+        if self.handle.vmo().info()?.num_children > 0 {
+            return Err(Status::UNAVAILABLE);
+        }
+
+        let volume = self.handle.owner();
+        let object_id = self.object_id();
+
+        // Atomically set `VerityTransition` so concurrent opens wait for the transition and
+        // `DirentCache::insert` rejects this `FxFile`.
+        self.claim_verity_transition()?;
+        let committed_replacement = AtomicBool::new(false);
+        let transition = scopeguard::guard((), |()| {
+            if committed_replacement.load(Ordering::Relaxed) {
+                // Detach outside `on_commit` (off `commit_mutex` and `LockKey::object`) so
+                // `O(resident_pages)` kernel teardown does not stall concurrent transactions.
+                // `State::Replaced` already blocks new pager faults in `try_keep_open`,
+                // `is_verity_transition()` blocks concurrent `get_backing_memory`, and the caller's
+                // connection keeps `open_count >= 1` until this guard finishes.
+                self.pager().detach_vmo(self);
+            } else {
+                self.abort_verity_transition();
+            }
+            volume.notify_verity_transition();
+        });
+
+        let opened_verity = self
+            .handle
+            .enable_verity(
+                options,
+                |driver_info| async move {
+                    let size = self.handle.uncached_size();
+                    let verity_file = FxFsVerityFile::open_with_driver_info(
+                        volume.clone(),
+                        object_id,
+                        size,
+                        driver_info,
+                    )
+                    .await?;
+                    Ok(verity_file.map(OpenedNode::new))
+                },
+                |opened_verity| {
+                    if let Some(opened_verity) = opened_verity {
+                        // All fallible work has succeeded and we hold `LockKey::object` for write
+                        // inside `commit_with_callback`, so concurrent `unlink` / `rename` commit
+                        // callbacks cannot race with the handoff.
+                        match self.commit_verity_transition(opened_verity) {
+                            Lifecycle::UnnamedTemporary => {
+                                opened_verity.mark_as_unnamed_temporary();
+                            }
+                            Lifecycle::ToBePurged => {
+                                let action = (**opened_verity).clone().mark_to_be_purged();
+                                debug_assert_eq!(action, PurgeAction::Defer);
+                            }
+                            Lifecycle::Permanent => {}
+                        }
+                        // Evict from `DirentCache` before replacing `NodeCache` so a concurrent
+                        // lookup hitting `DirentCache` cannot spin on `!cache.is_cached(old)`
+                        // before removal.
+                        volume.dirent_cache().remove_by_object_id(object_id);
+                        volume
+                            .cache()
+                            .replace(self, &((**opened_verity).clone() as Arc<dyn FxNode>));
+                        committed_replacement.store(true, Ordering::Relaxed);
+                    }
+                },
+            )
+            .await
+            .map_err(map_to_status)?;
+
+        // Detach the old VMO (if replaced) or clear `VerityTransition` (if falling back to
+        // in-process verification on this verified read-only `FxFile`) and wake concurrent openers.
+        // Remaining `Arc<FxFile>` references on a replaced file stay in `State::Replaced` holding
+        // an `OpenedNode<FxFsVerityFile>` until they drain, ensuring they cannot reopen, re-cache,
+        // double-tombstone, corrupt `link_into`, or page in this `FxFile`.
+        drop(transition);
+
+        Ok(opened_verity.map(FxFsVerityFile::replacement_connection))
     }
 
     // Returns a VMO handle that supports paging.
     async fn get_backing_memory(&self, flags: fio::VmoFlags) -> Result<zx::Vmo, Status> {
-        create_child_vmo(self, flags, self.is_verified_file() || self.handle.is_read_only())
+        if self.is_verity_transition() {
+            return Err(Status::BAD_STATE);
+        }
+        let vmo = create_child_vmo(self, flags, self.is_verified_file())?;
+        // Re-check `is_verity_transition()` after creating the child VMO to close the TOCTOU
+        // window with `enable_verity` (which transitions to `State::VerityTransition` before
+        // checking `vmo.info()?.num_children > 0`). Today in Zircon, both `zx_vmo_create_child`
+        // and `zx_object_get_info` serialize on the kernel's internal `VmObject::ChildListLock`
+        // (an implementation detail rather than a syscall contract), so either `enable_verity`
+        // observes the new child and fails with `UNAVAILABLE`, or this check observes
+        // `VerityTransition`/`Replaced` and drops `vmo` before exposing a child of the
+        // soon-to-be-detached VMO. (Under a concurrent race, both may observe the other and fail
+        // spuriously with `UNAVAILABLE` / `BAD_STATE`.)
+        //
+        // We prefer this double-check over holding `self.state` (which would invert locks with
+        // `create_child_vmo` -> `watch_for_zero_children` -> `open_count_add_one`) or adding a new
+        // per-file mutex on the hot `get_backing_memory` path.
+        if self.is_verity_transition() {
+            return Err(Status::BAD_STATE);
+        }
+        Ok(vmo)
     }
 
     async fn get_size(&self) -> Result<u64, Status> {
@@ -871,7 +1153,8 @@ impl PagerBacked for FxFile {
     fn try_keep_open(self: Arc<Self>) -> Result<OpenedNode<Self>, Arc<Self>> {
         {
             let mut state = self.state.lock();
-            let State::Open { count, .. } = &mut *state else {
+            let (State::Open { count, .. } | State::VerityTransition { count, .. }) = &mut *state
+            else {
                 drop(state);
                 return Err(self);
             };
@@ -929,7 +1212,7 @@ impl PagerBacked for FxFile {
                                     // Ignore the result, the flush call already logs the errors.
                                     let _ =
                                         FxFile::flush(&opened_node, FlushType::Background).await;
-                                    let file = opened_node.0.clone();
+                                    let file = (*opened_node).clone();
                                     drop(opened_node);
                                     // If this future gets dropped before resetting this it means
                                     // the volume is shutting down anyways.
@@ -976,7 +1259,7 @@ impl GetVmo for FxFile {
 
 #[cfg(test)]
 mod tests {
-    use super::{FlushType, FxFile};
+    use super::{FlushType, FxFile, State};
     use crate::fuchsia::directory::FxDirectory;
     use crate::fuchsia::node::{FxNode, OpenedNode};
     use crate::fuchsia::paged_object_handle::{BACKGROUND_FLUSH_THRESHOLD, FLUSH_BATCH_SIZE};
@@ -988,6 +1271,7 @@ mod tests {
     };
     use crate::fuchsia::volume::READ_AHEAD_SIZE;
     use anyhow::format_err;
+    use fidl::endpoints::create_proxy;
     use fidl_fuchsia_io as fio;
     use fsverity_merkle::{FsVerityHasher, FsVerityHasherOptions};
     use fuchsia_async::epoch::Epoch;
@@ -1004,7 +1288,7 @@ mod tests {
     use fxfs::object_store::transaction::{
         LockKey, Options, TRANSACTION_MAX_JOURNAL_USAGE, lock_keys,
     };
-    use fxfs::object_store::{AttributeId, Timestamp, journal};
+    use fxfs::object_store::{AttributeId, HandleOptions, ObjectStore, Timestamp, journal};
     use fxfs_crypto::WrappingKeyId;
     use rand::{RngExt as _, rng};
     use std::pin::pin;
@@ -2271,7 +2555,8 @@ mod tests {
             .map_err(Status::err_from_raw)
             .expect("write failed");
 
-        // Obtain a writable VMO before enabling verity.
+        // Obtaining a child VMO before enabling verity must cause `enable_verity` to fail with
+        // `UNAVAILABLE` until the VMO is dropped.
         let existing_vmo = file
             .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
             .await
@@ -2285,19 +2570,19 @@ mod tests {
             ..Default::default()
         };
 
+        assert_eq!(
+            file.enable_verity(&descriptor)
+                .await
+                .expect("FIDL transport error")
+                .map_err(Status::err_from_raw),
+            Err(Status::UNAVAILABLE)
+        );
+        drop(existing_vmo);
+
         file.enable_verity(&descriptor)
             .await
             .expect("FIDL transport error")
             .expect("enable verity failed");
-
-        // Writes via an existing writable VMO obtained before enabling verity should fail at
-        // the pager level.
-        fasync::unblock(move || {
-            existing_vmo
-                .write(&[2; 8192], 0)
-                .expect_err("write via existing VMO succeeded on fsverity-enabled file");
-        })
-        .await;
 
         async fn assert_file_is_not_writable(file: &fio::FileProxy) {
             // Writes via FIDL should fail
@@ -2522,11 +2807,32 @@ mod tests {
                 .expect("FIDL transport error")
                 .expect("enable verity failed");
 
-            file.enable_verity(&descriptor)
+            // Even with an active child VMO and a second open connection, re-enabling verity on an
+            // already-verified file must return `ALREADY_EXISTS` rather than `UNAVAILABLE`.
+            let _vmo = file
+                .get_backing_memory(fio::VmoFlags::READ)
                 .await
-                .expect("FIDL transport error")
-                .expect_err("enabling verity on a verity-enabled file should fail.");
+                .expect("get_backing_memory FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_backing_memory failed");
+            let second_conn = open_file_checked(
+                &root,
+                "foo",
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
 
+            assert_eq!(
+                file.enable_verity(&descriptor)
+                    .await
+                    .expect("FIDL transport error")
+                    .map_err(Status::err_from_raw),
+                Err(Status::ALREADY_EXISTS)
+            );
+
+            close_file_checked(second_conn).await;
+            drop(_vmo);
             assert!(file.sync().await.expect("Sync failed").is_ok());
             close_file_checked(file).await;
             fixture.close().await
@@ -2542,6 +2848,19 @@ mod tests {
         let file = open_file_checked(
             &root,
             "foo",
+            fio::PERM_READABLE | fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        let _vmo = file
+            .get_backing_memory(fio::VmoFlags::READ)
+            .await
+            .expect("get_backing_memory FIDL")
+            .map_err(Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        let second_conn = open_file_checked(
+            &root,
+            "foo",
             fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
             &Default::default(),
         )
@@ -2553,11 +2872,16 @@ mod tests {
             ..Default::default()
         };
 
-        file.enable_verity(&descriptor)
-            .await
-            .expect("FIDL transport error")
-            .expect_err("enabling verity on a verity-enabled file should fail.");
+        assert_eq!(
+            file.enable_verity(&descriptor)
+                .await
+                .expect("FIDL transport error")
+                .map_err(Status::err_from_raw),
+            Err(Status::ALREADY_EXISTS)
+        );
 
+        close_file_checked(second_conn).await;
+        drop(_vmo);
         close_file_checked(file).await;
         fixture.close().await;
     }
@@ -6377,13 +6701,13 @@ mod tests {
             let object_id = attrs.id.expect("id");
             close_file_checked(file).await;
 
-            let cached = fixture
-                .volume()
-                .volume()
-                .cache()
-                .get_file(object_id)
-                .expect("cached FxFile missing");
-            let handle = cached.handle().uncached_handle();
+            let handle = ObjectStore::open_object(
+                fixture.volume().volume(),
+                object_id,
+                HandleOptions::default(),
+            )
+            .await
+            .expect("open_object failed");
             let mut merkle =
                 handle.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().expect("merkle");
             merkle[0] = merkle[0].wrapping_add(1);
@@ -6391,7 +6715,7 @@ mod tests {
                 .write_attr(AttributeId::FSVERITY_MERKLE, &*merkle)
                 .await
                 .expect("corrupt write_attr failed");
-            drop(cached);
+            drop(handle);
 
             (object_id, fixture.close().await)
         };
@@ -6449,6 +6773,82 @@ mod tests {
             .expect("FIDL call failed")
             .map_err(Status::err_from_raw)
             .expect("unlink of corrupt verity file must succeed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_unlinked_file_enable_verity_rejects_link_into_and_tombstones_after_unmap() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+
+        let file = open_file_checked(
+            &root,
+            "unlinked",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::Flags::PROTOCOL_FILE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE,
+            &fio::Options::default(),
+        )
+        .await;
+        file::write(&file, &[0x5A; 4096]).await.expect("write failed");
+
+        root.unlink("unlinked", &fio::UnlinkOptions::default())
+            .await
+            .expect("unlink FIDL")
+            .map_err(Status::err_from_raw)
+            .expect("unlink failed");
+
+        let descriptor = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![]),
+            ..Default::default()
+        };
+        file.enable_verity(&descriptor)
+            .await
+            .expect("enable_verity FIDL")
+            .map_err(Status::err_from_raw)
+            .expect("enable_verity failed");
+
+        let (_, immutable) = file
+            .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+            .await
+            .expect("get_attributes FIDL")
+            .map_err(Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(immutable.link_count, Some(0));
+
+        let token = root.get_token().await.expect("get_token FIDL").expect("get_token");
+        assert_eq!(
+            file.link_into(
+                zx::Event::from(token),
+                "resurrected",
+                &fio::LinkIntoOptions::default(),
+            )
+            .await
+            .expect("link_into FIDL")
+            .map_err(Status::err_from_raw),
+            Err(Status::NOT_FOUND)
+        );
+
+        let vmo = file
+            .get_backing_memory(fio::VmoFlags::READ)
+            .await
+            .expect("get_backing_memory FIDL")
+            .map_err(Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        close_file_checked(file).await;
+
+        let mapped_bytes = unblock(move || {
+            let bytes = vmo.read_to_vec::<u8>(0, 4096).expect("vmo read after file close failed");
+            drop(vmo);
+            bytes
+        })
+        .await;
+        assert_eq!(mapped_bytes, vec![0x5Au8; 4096]);
+
+        fixture.fs().graveyard().flush().await;
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
         fixture.close().await;
     }
 
@@ -6575,13 +6975,40 @@ mod tests {
             .expect("FIDL call failed")
             .map_err(Status::err_from_raw)
             .expect_err("read while locked must fail");
-        assert_eq!(err, Status::BAD_STATE);
+        assert_eq!(err, Status::ACCESS_DENIED);
 
-        // Unlock without reopening and read first so the pager path exercises lazy loading before
-        // `get_attributes(OPTIONS | ROOT_HASH)`.
+        let err = file
+            .get_backing_memory(fio::VmoFlags::READ)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect_err("get_backing_memory while locked must fail");
+        assert_eq!(err, Status::ACCESS_DENIED);
+
+        // Unlock while `file` is still open (keeping `FxFsVerityFile` in `NodeCache` with an
+        // uninitialized backing), then reopen via plaintext name to lazily register the driver
+        // pager and obtain a `StreamIoConnection`.
         crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).unwrap();
-        assert_eq!(file::read(&file).await.expect("read after unlock failed"), payload);
-        let (_, attrs) = file
+        let unlocked = open_file_checked(
+            &encrypted_dir,
+            "foo",
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            &fio::Options::default(),
+        )
+        .await;
+        assert_eq!(file::read(&unlocked).await.expect("read after unlock failed"), payload);
+
+        // The earlier `FidlIoConnection` opened while locked continues to reject reads rather than
+        // serving verified reads over FIDL.
+        let err = file
+            .read_at(fio::MAX_BUF, 0)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect_err("stale locked connection must still reject reads");
+        assert_eq!(err, Status::ACCESS_DENIED);
+        close_file_checked(file).await;
+        let (_, attrs) = unlocked
             .get_attributes(fio::NodeAttributesQuery::OPTIONS | fio::NodeAttributesQuery::ROOT_HASH)
             .await
             .expect("FIDL call failed")
@@ -6590,7 +7017,7 @@ mod tests {
         assert_eq!(attrs.options, Some(expected_options));
         assert_eq!(attrs.root_hash, Some(expected_root));
 
-        close_file_checked(file).await;
+        close_file_checked(unlocked).await;
         close_dir_checked(encrypted_dir).await;
         fixture.close().await;
     }
@@ -6871,5 +7298,491 @@ mod tests {
             }
         }
         reopened.close().await;
+    }
+
+    /// Parks the graveyard reaper on a placeholder object so any unlink that defers to the
+    /// graveyard cannot reclaim space asynchronously while the returned guard is held.
+    async fn park_graveyard_reaper<'a>(
+        fixture: &'a TestFixture,
+    ) -> (fio::FileProxy, fxfs::filesystem::TruncateGuard<'a>) {
+        let store_id = fixture.volume().volume().store().store_object_id();
+        let (blocker, blocker_oid) = open_rw_file_and_id(fixture.root(), "blocker").await;
+        let blocker_guard = fixture.fs().truncate_guard(store_id, blocker_oid).await;
+        fixture.fs().graveyard().queue_trim(store_id, blocker_oid);
+        (blocker, blocker_guard)
+    }
+
+    async fn unlink_and_assert_inline_purge(
+        fixture: &TestFixture,
+        name: &str,
+        oid: u64,
+        min_reclaimed: u64,
+    ) {
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+        let (_, info_before) = root.query_filesystem().await.unwrap();
+        let used_before = info_before.unwrap().used_bytes;
+
+        root.unlink(name, &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("unlink failed");
+
+        assert_eq!(store.graveyard_entry(oid).await.unwrap(), None);
+        let (_, info_after) = root.query_filesystem().await.unwrap();
+        let used_after = info_after.unwrap().used_bytes;
+        assert!(
+            used_before.saturating_sub(used_after) >= min_reclaimed,
+            "expected inline purge of {name} (before={used_before}, after={used_after})"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_close_drops_zero_children_watch_for_inline_purge() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let data = vec![0xab; 256 * 1024];
+        let (blocker, blocker_guard) = park_graveyard_reaper(&fixture).await;
+
+        let (file, oid) = open_rw_file_and_id(root, "mapped").await;
+        file::write(&file, &data).await.expect("write failed");
+        file.sync().await.expect("FIDL call failed").map_err(Status::err_from_raw).unwrap();
+
+        let vmo = file
+            .get_backing_memory(fio::VmoFlags::READ)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        let fx_file = cached_node::<FxFile>(&fixture, oid);
+
+        // Transfer the connection's open count to a direct `Node::close` call so we can run
+        // `drop(vmo)` and `Node::close` back-to-back without yielding to the async executor.
+        fx_file.open_count_add_one();
+        close_file_checked(file).await;
+        assert_eq!(fx_file.open_count(), 2);
+
+        drop(vmo);
+        vfs::node::Node::close(fx_file.clone());
+        assert_eq!(fx_file.open_count(), 0);
+        drop(fx_file);
+
+        unlink_and_assert_inline_purge(&fixture, "mapped", oid, data.len() as u64).await;
+
+        drop(blocker_guard);
+        close_file_checked(blocker).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_unlink_closed_dirty_file_purges_synchronously() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let data = vec![0xcd; 256 * 1024];
+
+        let (file, oid) = open_rw_file_and_id(root, "dirty_closed").await;
+        file::write(&file, &data).await.expect("write failed");
+        file.sync().await.expect("FIDL call failed").map_err(Status::err_from_raw).unwrap();
+
+        // Dirty the file via a writable backing VMO *after* closing the file connection so the
+        // node remains in `NodeCache` with `open_count == 0` and `State::Dirty` once the VMO drops.
+        let vmo = file
+            .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        close_file_checked(file).await;
+        unblock({
+            let vmo = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            move || vmo.write(&[0xef; 4096], 0)
+        })
+        .await
+        .expect("vmo write failed");
+        drop(vmo);
+
+        // Wait until `VMO_ZERO_CHILDREN` drops `open_count` to 0 while `State::Dirty` keeps the
+        // node cached.
+        let fx_file = cached_node::<FxFile>(&fixture, oid);
+        wait_for_open_count(&fx_file, 0).await;
+        assert!(matches!(*fx_file.state.lock(), State::Dirty(_)));
+        drop(fx_file);
+
+        let (blocker, blocker_guard) = park_graveyard_reaper(&fixture).await;
+        unlink_and_assert_inline_purge(&fixture, "dirty_closed", oid, data.len() as u64).await;
+
+        drop(blocker_guard);
+        close_file_checked(blocker).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_unnamed_temporary_file_enable_verity_link_into_and_unlinked_close() {
+        let descriptor = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![0x11; 8]),
+            ..Default::default()
+        };
+
+        let device = {
+            let fixture = TestFixture::new().await;
+            let root = fixture.root();
+
+            let tmp_linked = open_file_checked(
+                &root,
+                ".",
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            file::write(&tmp_linked, b"verified tmp").await.expect("write tmp_linked");
+            tmp_linked
+                .enable_verity(&descriptor)
+                .await
+                .expect("enable_verity FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("enable_verity tmp_linked");
+
+            let (_, immutable) = tmp_linked
+                .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            assert_eq!(immutable.link_count, Some(0));
+
+            let token = root.get_token().await.expect("get_token FIDL").expect("get_token");
+            tmp_linked
+                .link_into(zx::Event::from(token), "published", &fio::LinkIntoOptions::default())
+                .await
+                .expect("link_into FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("link_into tmp_linked");
+
+            let (_, immutable) = tmp_linked
+                .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            assert_eq!(immutable.link_count, Some(1));
+            close_file_checked(tmp_linked).await;
+
+            // Also verify an unnamed temporary verity file closed without `link_into` is
+            // tombstoned cleanly.
+            let tmp_dropped = open_file_checked(
+                &root,
+                ".",
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            file::write(&tmp_dropped, b"discarded tmp").await.expect("write tmp_dropped");
+            tmp_dropped
+                .enable_verity(&descriptor)
+                .await
+                .expect("enable_verity FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("enable_verity tmp_dropped");
+            close_file_checked(tmp_dropped).await;
+
+            fixture.fs().graveyard().flush().await;
+            fsck(fixture.fs().clone()).await.expect("fsck failed");
+            fixture.close().await
+        };
+
+        let fixture =
+            TestFixture::open(device, TestFixtureOptions { format: false, ..Default::default() })
+                .await;
+        fixture.fs().graveyard().flush().await;
+        let published = open_file_checked(
+            fixture.root(),
+            "published",
+            fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE,
+            &fio::Options::default(),
+        )
+        .await;
+        assert_eq!(file::read(&published).await.expect("read published"), b"verified tmp");
+        close_file_checked(published).await;
+        fsck(fixture.fs().clone()).await.expect("fsck after remount failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_stale_connection_link_into_after_enable_verity() {
+        let descriptor = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![0x22; 8]),
+            ..Default::default()
+        };
+
+        let device = {
+            let fixture = TestFixture::new().await;
+            let root = fixture.root();
+
+            // Case 1: unlinked before `enable_verity` with a sibling connection.
+            let first = open_file_checked(
+                &root,
+                "unlinked_before",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::Flags::PROTOCOL_FILE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            let second = open_file_checked(
+                &root,
+                "unlinked_before",
+                fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            let (_, attrs) = first
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            let first_oid = attrs.id.expect("object id");
+            file::write(&first, b"unlinked before").await.expect("write");
+            root.unlink("unlinked_before", &fio::UnlinkOptions::default())
+                .await
+                .expect("unlink FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("unlink");
+            first
+                .enable_verity(&descriptor)
+                .await
+                .expect("enable_verity FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("enable_verity");
+
+            let (_, attrs) = second
+                .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            assert_eq!(attrs.link_count, Some(0));
+
+            let token = root.get_token().await.expect("get_token FIDL").expect("get_token");
+            assert_eq!(
+                second
+                    .link_into(
+                        zx::Event::from(token),
+                        "resurrected_before",
+                        &fio::LinkIntoOptions::default(),
+                    )
+                    .await
+                    .expect("link_into FIDL")
+                    .map_err(Status::err_from_raw),
+                Err(Status::BAD_STATE)
+            );
+            close_file_checked(first).await;
+            fixture.fs().graveyard().flush().await;
+            assert!(
+                ObjectStore::open_object(
+                    fixture.volume().volume(),
+                    first_oid,
+                    HandleOptions::default(),
+                )
+                .await
+                .is_ok(),
+                "object must remain alive while stale sibling connection is still open"
+            );
+            let (_, attrs) = second
+                .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            assert_eq!(attrs.link_count, Some(0));
+            close_file_checked(second).await;
+            fixture.fs().graveyard().flush().await;
+            let err = ObjectStore::open_object(
+                fixture.volume().volume(),
+                first_oid,
+                HandleOptions::default(),
+            )
+            .await
+            .err()
+            .expect("object must be tombstoned after stale sibling connection closes");
+            assert!(FxfsError::NotFound.matches(&err), "unexpected error: {err:?}");
+
+            // Case 2: unlinked after `enable_verity` with a sibling connection still open.
+            let first = open_file_checked(
+                &root,
+                "unlinked_after",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::Flags::PROTOCOL_FILE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            let second = open_file_checked(
+                &root,
+                "unlinked_after",
+                fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            let (_, attrs) = first
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            let second_oid = attrs.id.expect("object id");
+            file::write(&first, b"unlinked after").await.expect("write");
+            first
+                .enable_verity(&descriptor)
+                .await
+                .expect("enable_verity FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("enable_verity");
+            root.unlink("unlinked_after", &fio::UnlinkOptions::default())
+                .await
+                .expect("unlink FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("unlink");
+
+            let (_, attrs) = second
+                .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            assert_eq!(attrs.link_count, Some(0));
+
+            let token = root.get_token().await.expect("get_token FIDL").expect("get_token");
+            assert_eq!(
+                second
+                    .link_into(
+                        zx::Event::from(token),
+                        "resurrected_after",
+                        &fio::LinkIntoOptions::default(),
+                    )
+                    .await
+                    .expect("link_into FIDL")
+                    .map_err(Status::err_from_raw),
+                Err(Status::BAD_STATE)
+            );
+            close_file_checked(first).await;
+            fixture.fs().graveyard().flush().await;
+            assert!(
+                ObjectStore::open_object(
+                    fixture.volume().volume(),
+                    second_oid,
+                    HandleOptions::default(),
+                )
+                .await
+                .is_ok(),
+                "object must remain alive while stale sibling connection is still open"
+            );
+            let (_, attrs) = second
+                .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            assert_eq!(attrs.link_count, Some(0));
+            close_file_checked(second).await;
+            fixture.fs().graveyard().flush().await;
+            let err = ObjectStore::open_object(
+                fixture.volume().volume(),
+                second_oid,
+                HandleOptions::default(),
+            )
+            .await
+            .err()
+            .expect("object must be tombstoned after stale sibling connection closes");
+            assert!(FxfsError::NotFound.matches(&err), "unexpected error: {err:?}");
+
+            // Case 3: cloned unnamed temporary file; stale clone's `link_into` must be rejected,
+            // while live promotion via `tmp.link_into` must succeed and keep the file alive after
+            // `tmp` closes before `tmp_clone`.
+            let tmp = open_file_checked(
+                &root,
+                ".",
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            let (tmp_clone, clone_server) = create_proxy::<fio::FileMarker>();
+            tmp.clone(clone_server.into_channel().into()).expect("clone");
+            file::write(&tmp, b"cloned tmp").await.expect("write");
+            tmp.enable_verity(&descriptor)
+                .await
+                .expect("enable_verity FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("enable_verity");
+
+            let token = root.get_token().await.expect("get_token FIDL").expect("get_token");
+            assert_eq!(
+                tmp_clone
+                    .link_into(
+                        zx::Event::from(token),
+                        "resurrected_tmp",
+                        &fio::LinkIntoOptions::default(),
+                    )
+                    .await
+                    .expect("link_into FIDL")
+                    .map_err(Status::err_from_raw),
+                Err(Status::BAD_STATE)
+            );
+            let token = root.get_token().await.expect("get_token FIDL").expect("get_token");
+            tmp.link_into(
+                zx::Event::from(token),
+                "published_tmp",
+                &fio::LinkIntoOptions::default(),
+            )
+            .await
+            .expect("link_into FIDL")
+            .map_err(Status::err_from_raw)
+            .expect("live tmp.link_into should succeed");
+            let (_, attrs) = tmp_clone
+                .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+                .await
+                .expect("get_attributes FIDL")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes");
+            assert_eq!(attrs.link_count, Some(1));
+            close_file_checked(tmp).await;
+            fixture.fs().graveyard().flush().await;
+            close_file_checked(tmp_clone).await;
+            fixture.fs().graveyard().flush().await;
+            let published = open_file_checked(
+                &root,
+                "published_tmp",
+                fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            assert_eq!(file::read(&published).await.expect("read published_tmp"), b"cloned tmp");
+            close_file_checked(published).await;
+
+            fixture.fs().graveyard().flush().await;
+            fsck(fixture.fs().clone()).await.expect("fsck failed");
+            fixture.close().await
+        };
+
+        let fixture =
+            TestFixture::open(device, TestFixtureOptions { format: false, ..Default::default() })
+                .await;
+        fixture.fs().graveyard().flush().await;
+        fsck(fixture.fs().clone()).await.expect("fsck after remount failed");
+        fixture.close().await;
     }
 }

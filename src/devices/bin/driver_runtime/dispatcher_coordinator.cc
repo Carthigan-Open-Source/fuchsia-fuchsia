@@ -347,15 +347,9 @@ zx_status_t DispatcherCoordinator::RegisterDispatcherLocked(
     fbl::RefPtr<Dispatcher> dispatcher, ThreadPool* thread_pool,
     std::unique_ptr<EventWaiter> event_waiter) {
   auto driver_state = drivers_.find(dispatcher->owner());
-  if (driver_state == drivers_.end()) {
-    auto new_driver_state = fbl::AdoptRef(new DriverState(dispatcher->owner()));
-    drivers_.insert(new_driver_state);
-    driver_state = drivers_.find(dispatcher->owner());
-  } else {
+  if (driver_state != drivers_.end() && driver_state->IsShuttingDown()) {
     // If the driver is shutting down, we should not allow creating new dispatchers.
-    if (driver_state->IsShuttingDown()) {
-      return ZX_ERR_BAD_STATE;
-    }
+    return ZX_ERR_BAD_STATE;
   }
 
   zx_status_t status = thread_pool->OnDispatcherAdded(*dispatcher);
@@ -373,6 +367,12 @@ zx_status_t DispatcherCoordinator::RegisterDispatcherLocked(
     }
     dispatcher->SetEventWaiter(nullptr);
     return status;
+  }
+
+  if (driver_state == drivers_.end()) {
+    auto new_driver_state = fbl::AdoptRef(new DriverState(dispatcher->owner()));
+    drivers_.insert(new_driver_state);
+    driver_state = drivers_.find(dispatcher->owner());
   }
 
   dispatcher->SetThreadPool(thread_pool, thread_pool->loop()->dispatcher());

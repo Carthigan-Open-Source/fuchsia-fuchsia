@@ -2,9 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//tools/cmc/build/expect_includes.gni")
-
 group("simple") {
   testonly = true
   deps = [
@@ -17,20 +14,7 @@ group("simple") {
 
 group("tests") {
   testonly = true
-  deps = [ ":simple_driver_test_realm_test-gn" ]
-}
-
-fuchsia_unittest_component("simple_driver_test_realm_test_component") {
-  component_name = "simple_driver_test_realm_test"
-  deps = [ ":test" ]
-}
-
-# Kept in GN because :simple propagates runtime components via GN deps while
-# the Bazel package explicitly bundles DRIVER_TEST_REALM_COMPONENTS and
-# DRIVER_TEST_REALM_RESOURCES.
-fuchsia_test_package("simple_driver_test_realm_test-gn") {
-  test_components = [ ":simple_driver_test_realm_test_component" ]
-  deps = [ ":simple" ]
+  deps = [ ":simple_driver_test_realm_test.package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -121,4 +105,19 @@ if (is_fuchsia) {
     testonly = true
     emit_tool_path = false
   }
+}
+
+fuchsia_unittest_component("simple_driver_test_realm_test_component") {
+  deps = [ ":test" ]
+  component_name = "simple_driver_test_realm_test"
+}
+
+fuchsia_test_package("simple_driver_test_realm_test.package") {
+  package_name = "simple_driver_test_realm_test-gn"
+  test_components = [ ":simple_driver_test_realm_test_component" ]
+  deps = [
+    ":simple_component",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/misc/drivers/test-parent",
+  ]
 }

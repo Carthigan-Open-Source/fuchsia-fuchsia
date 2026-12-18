@@ -2001,6 +2001,41 @@ class TestGceAsync(unittest.IsolatedAsyncioTestCase):
                 False,
                 None,
             ),
+            (
+                "plain_followup_matches_runtime_guest_nodename",
+                [],
+                False,
+                False,
+                {"FUCHSIA_NODENAME": "fuchsia-4201-0a80-0002"},
+                "",
+                [
+                    {
+                        "nodename": "fuchsia-4201-0a80-0002",
+                        "serial": "GC-SESSION123",
+                        "rcs_state": "Y",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                    }
+                ],
+                True,
+                "127.0.0.1",
+            ),
+            (
+                "default_rcs_down_gce_vm_defers_to_sole_active_non_gce_device",
+                [],
+                False,
+                False,
+                {},
+                "session-gce-vm\n",
+                [
+                    {
+                        "nodename": "fuchsia-emulator",
+                        "rcs_state": "Y",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 55555}],
+                    }
+                ],
+                True,
+                None,
+            ),
         ]
     )
     async def test_resolve_package_server_bind_address(
@@ -2249,6 +2284,577 @@ class TestGceAsync(unittest.IsolatedAsyncioTestCase):
                 gce.resolve_active_device_target(self.exec_env, device),
                 expected_target,
             )
+
+    @parameterized.expand(
+        [
+            ("nested_true", True, True),
+            ("nested_false", False, False),
+            ("nested_absent", None, None),
+            ("nested_invalid_type", "true", None),
+        ]
+    )
+    def test_read_active_gce_instances_nested_virtualization(
+        self,
+        _name: str,
+        raw_value: typing.Any,
+        expected: bool | None,
+    ) -> None:
+        gce_dir = os.path.join(self.temp_dir, "gce-nested")
+        os.makedirs(gce_dir)
+        payload: dict[str, typing.Any] = {
+            "instance_name": "nested-vm",
+            "pid": os.getpid(),
+            "ssh_port": 41234,
+        }
+        if raw_value is not None:
+            payload["enable_nested_virtualization"] = raw_value
+        with open(
+            os.path.join(gce_dir, "proj_zone_nested-vm.json"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(payload, f)
+
+        active = gce.read_active_gce_instances(gce_dir)
+        self.assertEqual(
+            active,
+            (
+                gce.GceInstanceMetadata(
+                    instance_name="nested-vm",
+                    pid=os.getpid(),
+                    ssh_port=41234,
+                    enable_nested_virtualization=expected,
+                ),
+            ),
+        )
+
+    @parameterized.expand(
+        [
+            ("enabled_forwards_flag", True),
+            ("disabled_overrides_ffx_config", False),
+            ("unset_defers_to_ffx_config", None),
+        ]
+    )
+    async def test_start_forwards_enable_nested_virtualization_flag(
+        self, _name: str, enable_nested: bool | None
+    ) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        async def fake_run_command(
+            *cmd_args: str, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            del kwargs
+            calls.append(cmd_args)
+            if "gce" in cmd_args and "start" in cmd_args:
+                return _cmd_out(
+                    stdout=json.dumps(
+                        {
+                            "name": "nested-vm",
+                            "sshPort": 45678,
+                            "enableNestedVirtualization": bool(enable_nested),
+                        }
+                    ),
+                    stderr="Creating GCE instance 'nested-vm' in zone 'us-central1-a'...\n",
+                )
+            return _cmd_out()
+
+        cli = [
+            "--temporary-target-backend",
+            "gce",
+            "--temporary-target-lifetime",
+            "session",
+            "--temporary-gce-name",
+            "nested-vm",
+        ]
+        if enable_nested is True:
+            cli.append("--temporary-gce-nested-virtualization")
+        elif enable_nested is False:
+            cli.append("--no-temporary-gce-nested-virtualization")
+
+        manager = gce.GceTargetManager(
+            args.parse_args(cli), self.recorder, asyncio.Event()
+        )
+        with (
+            mock.patch.object(
+                execution,
+                "run_command",
+                autospec=True,
+                side_effect=fake_run_command,
+            ),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            ok = await manager.start(
+                self.exec_env,
+                resolve_target_ip=mock.AsyncMock(return_value=None),
+            )
+
+        self.assertTrue(ok)
+        start_calls = [c for c in calls if "gce" in c and "start" in c]
+        self.assertEqual(len(start_calls), 1)
+        start_cmd = start_calls[0]
+        if enable_nested is True:
+            self.assertIn("--enable-nested-virtualization", start_cmd)
+            self.assertNotIn(
+                "gce.enable_nested_virtualization=false", start_cmd
+            )
+        elif enable_nested is False:
+            self.assertNotIn("--enable-nested-virtualization", start_cmd)
+            self.assertIn("--config", start_cmd)
+            self.assertIn("gce.enable_nested_virtualization=false", start_cmd)
+            self.assertLess(
+                start_cmd.index("gce.enable_nested_virtualization=false"),
+                start_cmd.index("gce"),
+            )
+        else:
+            self.assertNotIn("--enable-nested-virtualization", start_cmd)
+            self.assertNotIn(
+                "gce.enable_nested_virtualization=false", start_cmd
+            )
+
+    @parameterized.expand(
+        [
+            (
+                "flag_disabled_skips_guard",
+                False,
+                False,
+                "session-gce-vm",
+                "",
+                "",
+                [],
+                "true\n",
+                None,
+                None,
+            ),
+            (
+                "flag_unset_with_ffx_config_true_fails",
+                None,
+                False,
+                "session-gce-vm",
+                "",
+                "",
+                [],
+                "true\n",
+                "disabled",
+                "gce.enable_nested_virtualization",
+            ),
+            (
+                "flag_unset_with_ffx_config_string_true_fails",
+                None,
+                False,
+                "session-gce-vm",
+                "",
+                "",
+                [],
+                '"true"\n',
+                "disabled",
+                "gce.enable_nested_virtualization",
+            ),
+            (
+                "flag_unset_with_ffx_config_false_allowed",
+                None,
+                False,
+                "session-gce-vm",
+                "",
+                "",
+                [],
+                "false\n",
+                None,
+                None,
+            ),
+            (
+                "nested_true_allowed",
+                True,
+                True,
+                "session-gce-vm",
+                "",
+                "",
+                [],
+                "false\n",
+                None,
+                None,
+            ),
+            (
+                "nested_false_via_env_fails",
+                True,
+                False,
+                "127.0.0.1:41234",
+                "",
+                "",
+                [],
+                "false\n",
+                "disabled",
+                "--temporary-gce-nested-virtualization",
+            ),
+            (
+                "nested_unknown_via_default_fails",
+                True,
+                None,
+                "",
+                "",
+                "session-gce-vm",
+                [],
+                "false\n",
+                "unknown",
+                "--temporary-gce-nested-virtualization",
+            ),
+            (
+                "nested_false_via_single_active_device_fails",
+                True,
+                False,
+                "",
+                "",
+                "",
+                [
+                    {
+                        "nodename": "fuchsia-4201-0a80-0002",
+                        "serial": "GC-SESSION123",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                    }
+                ],
+                "false\n",
+                "disabled",
+                "--temporary-gce-nested-virtualization",
+            ),
+            (
+                "nested_false_via_runtime_nodename_env_fails",
+                True,
+                False,
+                "fuchsia-4201-0a80-0002",
+                "",
+                "",
+                [
+                    {
+                        "nodename": "fuchsia-4201-0a80-0002",
+                        "serial": "GC-SESSION123",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                    }
+                ],
+                "false\n",
+                "disabled",
+                "--temporary-gce-nested-virtualization",
+            ),
+            (
+                "default_absent_from_list_matches_single_active_device",
+                True,
+                False,
+                "",
+                "",
+                "direct-ip-or-stale-default",
+                [
+                    {
+                        "nodename": "fuchsia-4201-0a80-0002",
+                        "serial": "GC-SESSION123",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                    }
+                ],
+                "false\n",
+                "disabled",
+                "--temporary-gce-nested-virtualization",
+            ),
+            (
+                "fuchsia_device_addr_env_matches_single_active_device",
+                True,
+                False,
+                "",
+                "192.0.2.1:22",
+                "",
+                [
+                    {
+                        "nodename": "fuchsia-4201-0a80-0002",
+                        "serial": "GC-SESSION123",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                    }
+                ],
+                "false\n",
+                "disabled",
+                "--temporary-gce-nested-virtualization",
+            ),
+            (
+                "non_gce_default_present_in_list_allowed",
+                True,
+                False,
+                "",
+                "",
+                "reachable-non-gce",
+                [
+                    {
+                        "nodename": "reachable-non-gce",
+                        "addresses": [{"ip": "192.0.2.1", "ssh_port": 22}],
+                    },
+                    {
+                        "nodename": "fuchsia-4201-0a80-0002",
+                        "serial": "GC-SESSION123",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                    },
+                ],
+                "false\n",
+                None,
+                None,
+            ),
+            (
+                "non_gce_target_allowed",
+                True,
+                False,
+                "fuchsia-emulator",
+                "",
+                "",
+                [
+                    {
+                        "nodename": "fuchsia-emulator",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 55555}],
+                    }
+                ],
+                "false\n",
+                None,
+                None,
+            ),
+        ]
+    )
+    async def test_check_active_gce_nested_virtualization(
+        self,
+        _name: str,
+        request_nested: bool | None,
+        vm_nested: bool | None,
+        env_nodename: str,
+        env_device_addr: str,
+        default_target_stdout: str,
+        active_devices: list[dict[str, typing.Any]],
+        ffx_config_nested_stdout: str,
+        expected_error_state: str | None,
+        expected_source: str | None,
+    ) -> None:
+        state_home = os.path.join(self.temp_dir, "xdg-state-guard")
+        gce_dir = os.path.join(
+            state_home, "Fuchsia", "ffx", "shared", "gce_instances"
+        )
+        os.makedirs(gce_dir, exist_ok=True)
+        payload: dict[str, typing.Any] = {
+            "instance_name": "session-gce-vm",
+            "pid": os.getpid(),
+            "ssh_port": 41234,
+            "serial_number": "GC-SESSION123",
+        }
+        if vm_nested is not None:
+            payload["enable_nested_virtualization"] = vm_nested
+        with open(
+            os.path.join(gce_dir, "proj_zone_session-gce-vm.json"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(payload, f)
+
+        async def fake_run_command(
+            *cmd_args: str, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            del kwargs
+            if "default" in cmd_args and "get" in cmd_args:
+                return _cmd_out(stdout=default_target_stdout)
+            if (
+                "config" in cmd_args
+                and "get" in cmd_args
+                and "gce.enable_nested_virtualization" in cmd_args
+            ):
+                return _cmd_out(stdout=ffx_config_nested_stdout)
+            return _cmd_out()
+
+        if request_nested is True:
+            cli: list[str] = ["--temporary-gce-nested-virtualization"]
+        elif request_nested is False:
+            cli = ["--no-temporary-gce-nested-virtualization"]
+        else:
+            cli = []
+        patched_env = {
+            "XDG_STATE_HOME": state_home,
+            "XDG_CONFIG_HOME": os.path.join(self.temp_dir, "xdg-cfg-guard"),
+            "HOME": self.temp_dir,
+        }
+        if env_nodename:
+            patched_env["FUCHSIA_NODENAME"] = env_nodename
+        if env_device_addr:
+            patched_env["FUCHSIA_DEVICE_ADDR"] = env_device_addr
+
+        with (
+            mock.patch.object(
+                execution,
+                "run_command",
+                autospec=True,
+                side_effect=fake_run_command,
+            ),
+            mock.patch.dict(os.environ, patched_env, clear=True),
+        ):
+            err = await gce.check_active_gce_nested_virtualization(
+                self.exec_env,
+                self.recorder,
+                args.parse_args(cli),
+                get_active_devices=mock.AsyncMock(return_value=active_devices),
+            )
+
+        if expected_error_state is None:
+            self.assertIsNone(err)
+        else:
+            assert err is not None
+            assert expected_source is not None
+            self.assertIn("session-gce-vm", err)
+            self.assertIn(expected_error_state, err)
+            self.assertIn(expected_source, err)
+            self.assertIn("fx ffx gce stop session-gce-vm", err)
+            self.assertIn("fx -t <target>", err)
+
+    async def test_default_rcs_down_gce_vm_matches_sole_active_gce_vm(
+        self,
+    ) -> None:
+        """Default pointing at an RCS-down GCE VM matches the sole RCS-active GCE VM."""
+        state_home = os.path.join(self.temp_dir, "xdg-state-two-vms")
+        gce_dir = os.path.join(
+            state_home, "Fuchsia", "ffx", "shared", "gce_instances"
+        )
+        os.makedirs(gce_dir, exist_ok=True)
+        for name, port, serial, nested in (
+            ("nested-rcs-down", 41111, "GC-DOWN", True),
+            ("plain-rcs-up", 42222, "GC-UP", False),
+        ):
+            with open(
+                os.path.join(gce_dir, f"proj_zone_{name}.json"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                json.dump(
+                    {
+                        "instance_name": name,
+                        "pid": os.getpid(),
+                        "ssh_port": port,
+                        "serial_number": serial,
+                        "enable_nested_virtualization": nested,
+                    },
+                    f,
+                )
+
+        async def fake_run_command(
+            *cmd_args: str, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            del kwargs
+            if "default" in cmd_args and "get" in cmd_args:
+                return _cmd_out(stdout="nested-rcs-down\n")
+            return _cmd_out()
+
+        active_devices = [
+            {
+                "nodename": "fuchsia-4201-0a80-0009",
+                "serial": "GC-UP",
+                "addresses": [{"ip": "127.0.0.1", "ssh_port": 42222}],
+            }
+        ]
+        patched_env = {
+            "XDG_STATE_HOME": state_home,
+            "XDG_CONFIG_HOME": os.path.join(self.temp_dir, "xdg-cfg-two-vms"),
+            "HOME": self.temp_dir,
+        }
+        with (
+            mock.patch.object(
+                execution,
+                "run_command",
+                autospec=True,
+                side_effect=fake_run_command,
+            ),
+            mock.patch.dict(os.environ, patched_env, clear=True),
+        ):
+            err = await gce.check_active_gce_nested_virtualization(
+                self.exec_env,
+                self.recorder,
+                args.parse_args(["--temporary-gce-nested-virtualization"]),
+                get_active_devices=mock.AsyncMock(return_value=active_devices),
+            )
+            bind_addr = await gce.resolve_package_server_bind_address(
+                self.exec_env,
+                self.recorder,
+                args.parse_args([]),
+                get_active_devices=mock.AsyncMock(return_value=active_devices),
+            )
+
+        assert err is not None
+        self.assertIn("plain-rcs-up", err)
+        self.assertNotIn("nested-rcs-down", err)
+        self.assertEqual(bind_addr, "127.0.0.1")
+
+    @parameterized.expand(
+        [
+            ("non_gce_host_zero_subprocesses", None, False),
+            ("all_nested_host_zero_subprocesses", True, False),
+            ("default_non_nested_gce_skips_target_discovery", False, True),
+        ]
+    )
+    async def test_check_active_gce_nested_virtualization_avoids_target_discovery(
+        self,
+        _name: str,
+        vm_nested: bool | None,
+        expect_config_get: bool,
+    ) -> None:
+        state_home = os.path.join(self.temp_dir, f"xdg-state-{_name}")
+        gce_dir = os.path.join(
+            state_home, "Fuchsia", "ffx", "shared", "gce_instances"
+        )
+        os.makedirs(gce_dir, exist_ok=True)
+        if vm_nested is not None:
+            with open(
+                os.path.join(gce_dir, "proj_zone_session-gce-vm.json"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                json.dump(
+                    {
+                        "instance_name": "session-gce-vm",
+                        "pid": os.getpid(),
+                        "ssh_port": 41234,
+                        "serial_number": "GC-SESSION123",
+                        "enable_nested_virtualization": vm_nested,
+                    },
+                    f,
+                )
+
+        seen_commands: list[tuple[str, ...]] = []
+
+        async def fake_run_command(
+            *cmd_args: str, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            del kwargs
+            seen_commands.append(cmd_args)
+            if (
+                "config" in cmd_args
+                and "get" in cmd_args
+                and "gce.enable_nested_virtualization" in cmd_args
+            ):
+                return _cmd_out(stdout="false\n")
+            raise AssertionError(f"unexpected command: {cmd_args}")
+
+        mock_get_devices = mock.AsyncMock(return_value=[])
+        patched_env = {
+            "XDG_STATE_HOME": state_home,
+            "XDG_CONFIG_HOME": os.path.join(self.temp_dir, f"xdg-cfg-{_name}"),
+            "HOME": self.temp_dir,
+        }
+        with (
+            mock.patch.object(
+                execution,
+                "run_command",
+                autospec=True,
+                side_effect=fake_run_command,
+            ),
+            mock.patch.dict(os.environ, patched_env, clear=True),
+        ):
+            err = await gce.check_active_gce_nested_virtualization(
+                self.exec_env,
+                self.recorder,
+                args.parse_args([]),
+                get_active_devices=mock_get_devices,
+            )
+
+        self.assertIsNone(err)
+        mock_get_devices.assert_not_awaited()
+        if expect_config_get:
+            self.assertEqual(len(seen_commands), 1)
+            self.assertIn("gce.enable_nested_virtualization", seen_commands[0])
+        else:
+            self.assertEqual(seen_commands, [])
 
 
 if __name__ == "__main__":

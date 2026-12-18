@@ -36,6 +36,68 @@ class PlanterCheckLibTest(unittest.TestCase):
         self.assertIn("declare_args", pcl.GN_NON_TARGET_KEYWORDS)
         self.assertEqual(pcl.NOT_TARGETS, pcl.GN_NON_TARGET_KEYWORDS)
 
+    def test_parse_bazel2gn_rule_map_resolves_go_consts(self):
+        constants_go = textwrap.dedent(
+            """\
+            package bazel2gn
+
+            const noGNEquivalent = "__NO_GN_EQUIVALENT__"
+
+            var bazelRuleToGNTemplate = map[string]string{
+            \t"fx_cc_library": "static_library",
+            \t// Constant defined in sibling Go file:
+            \tccLinkStubFromIfsFileRule: "ifs_shared_library",
+            \tinternalFxTestComponentRule: "fuchsia_test_component",
+            \t"fx_test": noGNEquivalent,
+            \tbazelOnlyCustomRule: noGNEquivalent,
+            }
+            """
+        )
+        ifs_go = textwrap.dedent(
+            """\
+            package bazel2gn
+
+            const ccLinkStubFromIfsFileRule = "cc_link_stub_from_ifs_file"
+            const (
+            \tinternalFxTestComponentRule = "$fx_test_component"
+            \tbazelOnlyCustomRule = "bazel_only_custom"
+            )
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            b2gn_dir = os.path.join(tmpdir, "build", "tools", "bazel2gn")
+            os.makedirs(b2gn_dir, exist_ok=True)
+            with open(
+                os.path.join(b2gn_dir, "constants.go"), "w", encoding="utf-8"
+            ) as f:
+                f.write(constants_go)
+            with open(
+                os.path.join(b2gn_dir, "ifs_shared_library.go"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(ifs_go)
+            with open(
+                os.path.join(b2gn_dir, "ifs_shared_library_test.go"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'package bazel2gn\nconst testOnlyRule = "ignored_rule"\n'
+                )
+            combined = pcl.read_bazel2gn_go_sources(tmpdir)
+            self.assertNotIn("ignored_rule", combined)
+            rule_map = pcl.parse_bazel2gn_rule_map(combined)
+            self.assertEqual(
+                rule_map,
+                {
+                    "fx_cc_library": "static_library",
+                    "cc_link_stub_from_ifs_file": "ifs_shared_library",
+                    "fx_test": "noGNEquivalent",
+                    "bazel_only_custom": "noGNEquivalent",
+                },
+            )
+
     def test_emit_and_emit_json(self):
         findings = []
         with mock.patch.dict(os.environ, {"PLANTER_CHECK_NAME": "my_check"}):
@@ -3400,6 +3462,34 @@ class BazelTestPatternTest(unittest.TestCase):
                 ["//src/foo:t", "//vendor/google/foo:v"],
             )
 
+    def test_find_bazel_test_pattern_groups_force_tracked_ignored_dir(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            with open(os.path.join(tmpdir, ".gitignore"), "w") as f:
+                f.write("/ignored_tree/*\n")
+            tracked_dir = os.path.join(tmpdir, "ignored_tree/pkg")
+            os.makedirs(tracked_dir)
+            tracked_gn = os.path.join(tracked_dir, "BUILD.gn")
+            with open(tracked_gn, "w") as f:
+                f.write(
+                    'bazel_test_suite("s") { tests = [ "//ignored_tree/pkg/..." ] }\n'
+                )
+            subprocess.run(
+                ["git", "-C", tmpdir, "add", "-f", "ignored_tree/pkg/BUILD.gn"],
+                check=True,
+            )
+            untracked_dir = os.path.join(tmpdir, "ignored_tree/untracked")
+            os.makedirs(untracked_dir)
+            with open(os.path.join(untracked_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    'bazel_test_suite("u") { tests = [ "//ignored_tree/untracked/..." ] }\n'
+                )
+            groups = pcl.find_bazel_test_pattern_groups(tmpdir)
+            self.assertEqual(
+                sorted(g.gn_label for g in groups),
+                ["//ignored_tree/pkg:s"],
+            )
+
     def test_build_only_scope_readme_test_name_updates(self) -> None:
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         scope_sh = os.path.join(checks_dir, "build_only_scope.sh")
@@ -6549,6 +6639,257 @@ class BazelTestPatternTest(unittest.TestCase):
                         ],
                     }
                 ],
+            )
+
+    def test_find_skewed_jiri_subprojects_peels_annotated_tags(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git_in(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+
+            def init_subrepo(rel_path: str, with_tag: bool) -> tuple[str, str]:
+                sub = os.path.join(tmpdir, rel_path)
+                os.makedirs(sub, exist_ok=True)
+                git_in(sub, "init", "-q")
+                git_in(sub, "config", "user.email", "test-user")
+                git_in(sub, "config", "user.name", "Test User")
+                with open(
+                    os.path.join(sub, "README"), "w", encoding="utf-8"
+                ) as f:
+                    f.write("v1\n")
+                git_in(sub, "add", ".")
+                git_in(sub, "commit", "-q", "-m", "v1")
+                c1 = git_in(sub, "rev-parse", "HEAD")
+                if with_tag:
+                    git_in(sub, "tag", "-a", "v1.0", "-m", "annotated tag")
+                    tag_sha = git_in(sub, "rev-parse", "v1.0")
+                    self.assertNotEqual(tag_sha, c1)
+                    return tag_sha, c1
+                with open(
+                    os.path.join(sub, "README"), "w", encoding="utf-8"
+                ) as f:
+                    f.write("v2\n")
+                git_in(sub, "add", ".")
+                git_in(sub, "commit", "-q", "-m", "v2")
+                c2 = git_in(sub, "rev-parse", "HEAD")
+                return c1, c2
+
+            tag_sha, _ = init_subrepo("third_party/tagrepo/src", with_tag=True)
+            skew_exp, skew_act = init_subrepo(
+                "third_party/skewrepo/src", with_tag=False
+            )
+
+            os.makedirs(os.path.join(tmpdir, "manifests"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "manifests", "third_party"),
+                "w",
+                encoding="utf-8",
+            ) as mf:
+                mf.write(
+                    textwrap.dedent(
+                        f"""\
+                        <manifest>
+                          <projects>
+                            <project name="tagrepo"
+                                     path="third_party/tagrepo/src"
+                                     revision="{tag_sha}"/>
+                            <project name="skewrepo"
+                                     path="third_party/skewrepo/src"
+                                     revision="{skew_exp}"/>
+                          </projects>
+                        </manifest>
+                        """
+                    )
+                )
+
+            skewed = pcl.find_skewed_jiri_subprojects(tmpdir)
+            self.assertEqual(
+                skewed,
+                [("third_party/skewrepo/src", skew_act, skew_exp)],
+            )
+
+    def test_unrelated_gn_jiri_subproject_skew_call_stack_gn_code_and_nested_repo(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git_in(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+
+            git_in(tmpdir, "init", "-q")
+            git_in(tmpdir, "config", "user.email", "test-user")
+            git_in(tmpdir, "config", "user.name", "Test User")
+            with open(
+                os.path.join(tmpdir, ".gitignore"), "w", encoding="utf-8"
+            ) as f:
+                f.write("/third_party/\n/subrepos/\n")
+
+            os.makedirs(os.path.join(tmpdir, "build", "config"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "build", "config", "BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'label_tag = "v1#anchor"; import("//build/config/skew.gni")\n'
+                )
+            with open(
+                os.path.join(tmpdir, "build", "config", "skew.gni"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'label_tag = "keep#str"; import("//src/caller/defs.gni")\n'
+                    'dep_path = "//third_party/skewrepo/src/lib.gn"\n'
+                )
+            os.makedirs(os.path.join(tmpdir, "src", "caller"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "src", "caller", "defs.gni"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write("x = 1\n")
+            with open(
+                os.path.join(tmpdir, "src", "caller", "BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write('group("caller") {}\n')
+            os.makedirs(os.path.join(tmpdir, "src", "target"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "src", "target", "BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write('source_set("target") {}\n')
+            git_in(tmpdir, "add", ".")
+            git_in(tmpdir, "commit", "-q", "-m", "base")
+            root_base = git_in(tmpdir, "rev-parse", "HEAD")
+
+            sub = os.path.join(tmpdir, "third_party", "skewrepo", "src")
+            os.makedirs(sub, exist_ok=True)
+            git_in(sub, "init", "-q")
+            git_in(sub, "config", "user.email", "test-user")
+            git_in(sub, "config", "user.name", "Test User")
+            with open(
+                os.path.join(sub, "BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write('group("lib") {}\n')
+            git_in(sub, "add", ".")
+            git_in(sub, "commit", "-q", "-m", "c1")
+            exp_rev = git_in(sub, "rev-parse", "HEAD")
+            with open(
+                os.path.join(sub, "BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write('group("lib2") {}\n')
+            git_in(sub, "add", ".")
+            git_in(sub, "commit", "-q", "-m", "c2")
+
+            os.makedirs(os.path.join(tmpdir, "manifests"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "manifests", "all"),
+                "w",
+                encoding="utf-8",
+            ) as mf:
+                mf.write(
+                    f'<manifest><projects><project name="s" path="third_party/skewrepo/src" revision="{exp_rev}"/></projects></manifest>\n'
+                )
+
+            # 1. Untouched GN error referencing skewed subproject is detected.
+            skew_err = (
+                "ERROR at //build/config/BUILD.gn:1:1: Unable to load.\n"
+                "See //build/config/skew.gni:2:1: whence it was imported.\n"
+                'Unable to load "//third_party/skewrepo/src/lib.gn".\n'
+            )
+            note = pcl.unrelated_gn_jiri_subproject_skew(
+                skew_err,
+                workdir=tmpdir,
+                changed_paths={"src/target/BUILD.bazel"},
+                target_dirs=["src/target"],
+                change_base=root_base,
+            )
+            self.assertIsNotNone(note)
+            self.assertIn("third_party/skewrepo/src", note)
+            self.assertIn("//build/config/BUILD.gn", note)
+
+            # 2. `See //` line pointing at a modified BUILD.gn is NOT misclassified.
+            see_modified_err = (
+                "ERROR at //build/config/skew.gni:2:1: Bad arg.\n"
+                "See //src/caller/BUILD.gn:1:1: whence it was called.\n"
+            )
+            self.assertIsNone(
+                pcl.unrelated_gn_jiri_subproject_skew(
+                    see_modified_err,
+                    workdir=tmpdir,
+                    changed_paths={"src/caller/BUILD.gn"},
+                    target_dirs=["src/target"],
+                    change_base=root_base,
+                )
+            )
+
+            # 3. `gn_code` preserves `import(...)` after a string containing `#`
+            #    so a modified imported `.gni` is still recognized as touched.
+            self.assertIsNone(
+                pcl.unrelated_gn_jiri_subproject_skew(
+                    skew_err,
+                    workdir=tmpdir,
+                    changed_paths={"src/caller/defs.gni"},
+                    target_dirs=["src/target"],
+                    change_base=root_base,
+                )
+            )
+
+            # 4. Nested sub-repo uses nested git_root + git_pathspec_lines cleanly.
+            vrepo = os.path.join(tmpdir, "subrepos", "acme")
+            os.makedirs(os.path.join(vrepo, "pkg"), exist_ok=True)
+            git_in(vrepo, "init", "-q")
+            git_in(vrepo, "config", "user.email", "test-user")
+            git_in(vrepo, "config", "user.name", "Test User")
+            with open(
+                os.path.join(vrepo, "pkg", "BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write('source_set("pkg") {}\n')
+            git_in(vrepo, "add", ".")
+            git_in(vrepo, "commit", "-q", "-m", "vbase")
+            vbase = git_in(vrepo, "rev-parse", "HEAD")
+            with open(
+                os.path.join(vrepo, "pkg", "BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write('source_set("pkg") { testonly = true }\n')
+            v_note = pcl.unrelated_gn_jiri_subproject_skew(
+                skew_err,
+                workdir=tmpdir,
+                changed_paths={"subrepos/acme/pkg/BUILD.bazel"},
+                target_dirs=["subrepos/acme/pkg"],
+                change_base=vbase,
+                git_root=vrepo,
+                repo_prefix="subrepos/acme",
+            )
+            self.assertIsNotNone(v_note)
+            # When the failing file is in the nested sub-repo and modified in git_root,
+            # git_pathspec_lines detects it and returns None.
+            nested_err = (
+                "ERROR at //subrepos/acme/pkg/BUILD.gn:1:1: Bad.\n"
+                'Unable to load "//third_party/skewrepo/src/lib.gn".\n'
+            )
+            self.assertIsNone(
+                pcl.unrelated_gn_jiri_subproject_skew(
+                    nested_err,
+                    workdir=tmpdir,
+                    changed_paths=set(),
+                    target_dirs=["subrepos/acme/other"],
+                    change_base=vbase,
+                    git_root=vrepo,
+                    repo_prefix="subrepos/acme",
+                )
             )
 
 

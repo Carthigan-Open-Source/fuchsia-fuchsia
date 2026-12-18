@@ -1220,6 +1220,55 @@ configs: {
         }
         self.assertNotIn(fidl_style_skill, vendor_fidl_resolved)
 
+        shutdown_reason_skill = (
+            "src/developer/forensics/.agents/skills/add-shutdown-reason/"
+            "SKILL.md"
+        )
+        self.assertFalse(
+            os.path.islink(os.path.join(root, shutdown_reason_skill)),
+            msg=(
+                "CRACS skill path must not be a symlink: "
+                f"{shutdown_reason_skill}"
+            ),
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(root, shutdown_reason_skill)),
+            msg=f"missing resolved skill: {shutdown_reason_skill}",
+        )
+        shutdown_reason_files = (
+            "sdk/fidl/fuchsia.feedback/other.fidl",
+            "sdk/fidl/fuchsia.feedback/last_reboot_info.fidl",
+            "sdk/fidl/fuchsia.hardware.power.statecontrol/other.fidl",
+            "sdk/fidl/fuchsia.hardware.power.statecontrol/shutdown_reason.fidl",
+            "src/developer/forensics/other/foo.cc",
+            "src/developer/forensics/feedback/reboot_log/foo.cc",
+            "src/developer/forensics/feedback/reboot_log/tests/foo_unittest.cc",
+        )
+        shutdown_reason_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, shutdown_reason_files, root, project="fuchsia"
+            )
+        }
+        self.assertSequenceEqual(
+            shutdown_reason_resolved.get(shutdown_reason_skill, ()),
+            (
+                "sdk/fidl/fuchsia.feedback/last_reboot_info.fidl",
+                "sdk/fidl/fuchsia.hardware.power.statecontrol/"
+                "shutdown_reason.fidl",
+                "src/developer/forensics/feedback/reboot_log/foo.cc",
+                "src/developer/forensics/feedback/reboot_log/tests/"
+                "foo_unittest.cc",
+            ),
+        )
+        vendor_shutdown_reason_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, shutdown_reason_files, root, project="vendor/google"
+            )
+        }
+        self.assertNotIn(shutdown_reason_skill, vendor_shutdown_reason_resolved)
+
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
             [
@@ -1376,6 +1425,44 @@ configs: {
                     }
                 ],
             )
+
+    def test_empty_filter_matches_nothing(self):
+        self.assertFalse(
+            resolve_skills._filter_matches({}, "src/lib/foo.rs", "fuchsia")
+        )
+        empty_include_cfg = r"""
+configs: {
+  id: "empty-include"
+  skills: "rust_best_practices"
+  include_filters: {}
+}
+"""
+        self.assertEqual(
+            resolve_skills.resolve(empty_include_cfg, ["src/lib/foo.rs"], ROOT),
+            [],
+        )
+        empty_exclude_cfg = r"""
+configs: {
+  id: "empty-exclude"
+  skills: "rust_best_practices"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: ".*\\.rs"
+  }
+  exclude_filters: {}
+}
+"""
+        self.assertEqual(
+            resolve_skills.resolve(empty_exclude_cfg, ["src/lib/foo.rs"], ROOT),
+            [
+                {
+                    "skill_path": (
+                        "/repo/.agents/skills/rust_best_practices/SKILL.md"
+                    ),
+                    "files": ["src/lib/foo.rs"],
+                }
+            ],
+        )
 
 
 if __name__ == "__main__":

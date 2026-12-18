@@ -96,12 +96,20 @@ fn main() {
         info!("Component manager was started with boot defaults");
     }
 
-    #[cfg(feature = "tracing")]
-    if runtime_config.trace_provider == TraceProvider::Namespace {
-        fuchsia_trace_provider::trace_provider_create_with_fdio();
-    }
-
     let run_root_fut = async move {
+        #[cfg(feature = "tracing")]
+        let trace_provider =
+            (runtime_config.trace_provider == TraceProvider::Namespace).then(|| {
+                let scope_dispatcher = libasync_scope_dispatcher::ScopeDispatcher::builder()
+                    .serialize_callbacks(true)
+                    .build();
+                let trace_provider = fuchsia_trace_provider::SendTraceProvider::new_with_fdio(
+                    &scope_dispatcher,
+                    None,
+                );
+                (scope_dispatcher, trace_provider)
+            });
+
         let mut builtin_environment =
             match build_environment(runtime_config, bootfs_svc, userboot_payload).await {
                 Ok(environment) => environment,
@@ -117,6 +125,12 @@ fn main() {
         if let Err(error) = builtin_environment.run_root().await {
             error!(error:%; "Failed to start root component");
             process::exit(1);
+        }
+
+        #[cfg(feature = "tracing")]
+        if let Some((scope_dispatcher, trace_provider)) = trace_provider {
+            drop(trace_provider);
+            scope_dispatcher.shutdown().await;
         }
     };
 

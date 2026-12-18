@@ -7,8 +7,9 @@
 import ast
 import dataclasses
 import enum
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
-from typing import Sequence, TypedDict
+from typing import TypedDict
 
 from allowlist import Allowlist
 

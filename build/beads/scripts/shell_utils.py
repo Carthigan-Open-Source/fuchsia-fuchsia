@@ -5,7 +5,6 @@
 import dataclasses
 import os
 import shlex
-import typing as T
 from collections.abc import Sequence
 
 # Default separators to split shell commands by.
@@ -89,7 +88,7 @@ class ShellCommand:
                 result.append(ShellCommand(chunk))
         return result
 
-    def unwrap(self) -> T.Optional[ShellCommand]:
+    def unwrap(self) -> ShellCommand | None:
         """Unwraps the command by stripping the first wrapper script.
 
         Parses outer `env` trampolines (including `env -S` / `--split-string`)
@@ -322,7 +321,7 @@ class ShellCommand:
 
 def find_command_with_tool(
     commands: list[ShellCommand], tool: str
-) -> T.Optional[ShellCommand]:
+) -> ShellCommand | None:
     """
     Find the first command in the list that uses the given tool.
     Matches the basename of the tool.

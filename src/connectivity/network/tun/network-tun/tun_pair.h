@@ -75,7 +75,8 @@ class TunPair : public fbl::DoublyLinkedListable<std::unique_ptr<TunPair>>,
 
     // PortAdapterParent implementation:
     void OnHasSessionsChanged(PortAdapter& port) override;
-    void OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status) override;
+    void OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status,
+                             zx::eventpair wake_lease) override;
     void OnPortDestroyed(PortAdapter& port) override;
 
     PortAdapter& adapter() { return *adapter_; }

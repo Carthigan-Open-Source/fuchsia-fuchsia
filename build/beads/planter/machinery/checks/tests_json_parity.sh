@@ -28,8 +28,11 @@ set -uo pipefail
 #    preserved).
 # 4. Attribute Parity & Fail-Closed `fx gen`: Verifies `os`, `cpu`, normalized
 #    `environments` (dimensions/tags), `log_settings.max_severity`, and
-#    `build_only` (`false -> true` is an ERROR). Any `fx gen` failure reports
-#    `tests_json_parity_fx_gen_failed` as ERROR (never skipped as INFO).
+#    `build_only` (`false -> true` is an ERROR). `fx gen` failures report
+#    `tests_json_parity_fx_gen_failed` as ERROR unless `gn gen` succeeded and
+#    both baseline and post-change `fx gen` fail solely in `tests.json` Bazel
+#    queries on unrelated packages outside the change (reported as INFO
+#    `preexisting_failure_tests_json_parity`).
 # 5. Bijective `Renamed-Tests: <old> -> <new>` and 1:1 same-package host wrapper
 #    matching; remediation forbids waiving dropped tests via `disputed_findings`
 #    or inventing `Deleted-Tests:`.
@@ -1065,7 +1068,7 @@ def run_gen():
         raise
     if proc.returncode == 0:
         return None
-    return f"exit {proc.returncode}:\n" + "\n".join(out.splitlines()[-40:])
+    return f"exit {proc.returncode}:\n" + "\n".join(out.splitlines()[-80:])
 
 
 def run_gn_refs(lbl):
@@ -1101,6 +1104,180 @@ def merge_tests(primary_list, secondary_list):
         merged.values(),
         key=lambda r: (r["os"], r["cpu"], r["canonical_id"], r["variant"]),
     )
+
+
+# Normalize a file path from `regenerator.py` / Bazel workspace output to a
+# checkout-relative path.
+def _norm_regen_path(raw_p):
+    p = (raw_p or "").strip().replace("../../", "", 1)
+    if p.startswith(workdir + "/"):
+        p = p[len(workdir) + 1 :]
+    ws_marker = "/gen/build/bazel/workspace/"
+    if ws_marker in p:
+        p = p.split(ws_marker, 1)[1]
+    return os.path.normpath(p).strip("/")
+
+
+# Return True when `rel_dir` is an ancestor of a migrated directory whose only
+# changes since `change_base` wire child test targets into `test_suite` / `tests`.
+def _is_ancestor_test_wiring_dir(rel_dir, paths_set):
+    changed_build_dirs = {
+        os.path.dirname(p).strip("/")
+        for p in paths
+        if os.path.basename(p) in ("BUILD.bazel", "BUILD.gn")
+        and os.path.dirname(p).strip("/")
+    }
+    descendant_dirs = target_dirs or sorted(changed_build_dirs)
+    if rel_dir in target_dirs or not any(
+        td.startswith(rel_dir + "/") for td in descendant_dirs
+    ):
+        return False
+    for fn in ("BUILD.bazel", "BUILD.gn"):
+        rel_f = f"{rel_dir}/{fn}"
+        if rel_f not in paths_set:
+            continue
+        try:
+            diff_txt = git(["diff", "-U0", change_base, "--", rel_f])
+        except (OSError, subprocess.CalledProcessError):
+            return False
+        for raw_ln in diff_txt.splitlines():
+            if not raw_ln.startswith(("+", "-")) or raw_ln.startswith(
+                ("+++", "---")
+            ):
+                continue
+            s = raw_ln[1:].strip()
+            if not s or s.startswith("#") or s in ("{", "}", "]", ")", "],", "),"):
+                continue
+            if any(
+                tok in s
+                for tok in (
+                    "test_suite(",
+                    "bazel_test_suite(",
+                    'group("tests")',
+                    "deps =",
+                    "deps +=",
+                    "tests =",
+                    "tests +=",
+                    "targets =",
+                    "targets +=",
+                    "visibility =",
+                    "name =",
+                )
+            ):
+                continue
+            if s.startswith('"//') and (
+                any(
+                    s.startswith(f'"//{td}:') or s.startswith(f'"//{td}"')
+                    for td in descendant_dirs
+                )
+                or ":tests" in s
+                or ":host_tests" in s
+                or ":target_tests" in s
+            ):
+                continue
+            return False
+    return True
+
+
+# Check whether an `fx gen` failure occurred after `gn gen` succeeded solely
+# because `regenerator.py`'s `tests.json` Bazel query hit errors in unrelated
+# packages outside the change (e.g. a stacked parent commit or upstream breakage).
+def _unrelated_tests_json_fx_gen_failure(err_text):
+    if not err_text or any(
+        p.endswith((".gni", ".bzl", "MODULE.bazel")) for p in paths
+    ):
+        return None
+    if re.search(r"ERROR at //", err_text) or not re.search(
+        r"Done\.\s+Made\s+\d+\s+targets\b", err_text
+    ):
+        return None
+    if (
+        "failed to generate tests.json: Failed to run bazel query:"
+        not in err_text
+    ):
+        return None
+
+    paths_set = set(paths)
+    changed_build_dirs = {
+        os.path.dirname(p).strip("/")
+        for p in paths
+        if os.path.basename(p) in ("BUILD.bazel", "BUILD.gn")
+        and os.path.dirname(p).strip("/")
+    }
+    wiring_dirs = {
+        d for d in changed_build_dirs if _is_ancestor_test_wiring_dir(d, paths_set)
+    }
+    active_dirs = list(target_dirs) + [
+        d for d in sorted(changed_build_dirs) if d not in target_dirs and d not in wiring_dirs
+    ]
+    passthrough_re = re.compile(
+        r"Target '//([A-Za-z0-9_./+-]+):[^']+' contains an error and its "
+        r"package is in error and referenced by '//([A-Za-z0-9_./+-]+):[^']+'"
+    )
+    analysis_failed_re = re.compile(
+        r"Analysis of target '//([A-Za-z0-9_./+-]+):[^']+' failed"
+    )
+    file_path_re = re.compile(
+        r"(?:^|[\s'\"(])((?:/[^\s:'\"]+|(?:\.\./\.\./)?[\w./+-]+)"
+        r"\.(?:bazel|bzl|gn|gni))(?::|\(|,|\s)",
+        re.M,
+    )
+    pkg_label_re = re.compile(r"//([A-Za-z0-9_./+-]+)(?::([A-Za-z0-9_./+-]+))?")
+
+    def _is_active_pkg(pkg):
+        return any(pkg == d or pkg.startswith(d + "/") for d in active_dirs)
+
+    lines = err_text.splitlines()
+    raw_paths = [m.group(1) for m in re.finditer(r'File\s+"([^"]+)"', err_text)]
+    raw_paths.extend(m.group(1) for m in file_path_re.finditer(err_text))
+
+    unrelated_items = []
+    for rp in raw_paths:
+        np = _norm_regen_path(rp)
+        if not np or np.startswith(("out/", "bazel-out/", "external/")):
+            continue
+        if _is_active_pkg(np):
+            return None
+        pkg_dir = os.path.dirname(np).strip("/")
+        if np in paths_set:
+            if pkg_dir not in wiring_dirs:
+                return None
+            # Only allow an ancestor wiring file when every error line naming it
+            # is a pass-through `referenced by` diagnostic for an unrelated pkg.
+            for ln in lines:
+                if np in ln and "ERROR:" in ln:
+                    pm = passthrough_re.search(ln)
+                    if not pm or _is_active_pkg(pm.group(1).strip("/")):
+                        return None
+            continue
+        if (
+            os.path.basename(np) in ("BUILD.bazel", "BUILD.gn")
+            or np.endswith((".bzl", ".gni"))
+        ) and np not in unrelated_items:
+            unrelated_items.append(np)
+
+    for ln in lines:
+        for m in pkg_label_re.finditer(ln):
+            pkg = m.group(1).strip("/")
+            if _is_active_pkg(pkg):
+                return None
+            if pkg in wiring_dirs:
+                pm = passthrough_re.search(ln)
+                am = analysis_failed_re.search(ln)
+                is_pt = pm and pm.group(2).strip("/") == pkg and not _is_active_pkg(
+                    pm.group(1).strip("/")
+                )
+                is_af = am and am.group(1).strip("/") == pkg
+                if not (is_pt or is_af):
+                    return None
+                continue
+            lbl_pkg = f"//{pkg}"
+            if lbl_pkg not in unrelated_items:
+                unrelated_items.append(lbl_pkg)
+
+    if not unrelated_items:
+        return None
+    return ", ".join(unrelated_items[:5])
 
 
 original_args = read(args_gn_rel)
@@ -1667,6 +1844,11 @@ if baseline is None:
         save_baseline(baseline)
 
 after = None
+baseline_unrelated = (
+    _unrelated_tests_json_fx_gen_failure(baseline["error"])
+    if baseline.get("error") is not None
+    else None
+)
 if baseline.get("error") is None:
     used_size_limited_fallback = bool(
         baseline.get("used_size_limited_fallback")
@@ -1753,6 +1935,19 @@ if baseline.get("error") is None:
             {args_gn_rel: (after_product_args.encode(), "100644")},
             _compute_after,
         )
+elif baseline_unrelated:
+    # Even when baseline `fx gen` hits a pre-existing unrelated Bazel query
+    # failure, verify post-change `fx gen` does not introduce a GN or changed-
+    # package error before reporting the pre-existing failure as INFO.
+    if after_product_args == original_args:
+        after = gen_and_load()
+        ran_revert_or_custom_args = False
+    else:
+        ran_revert_or_custom_args = True
+        after = with_written_files(
+            {args_gn_rel: (after_product_args.encode(), "100644")},
+            lambda _rewrite: gen_and_load(),
+        )
 
 # Check whether a post-restore `fx gen` failure is caused solely by pre-refresh
 # `# planter-managed` test labels in `args.gn` (GN `Unresolved dependencies`
@@ -1780,12 +1975,74 @@ def is_stale_planter_managed_restore_failure(gen_err):
 restore_gen_err = run_gen() if ran_revert_or_custom_args else None
 
 if baseline.get("error") is not None:
+    if baseline_unrelated:
+        after_err = after.get("error") if after else None
+        after_unrelated = (
+            _unrelated_tests_json_fx_gen_failure(after_err) if after_err else None
+        )
+        restore_ok = (
+            restore_gen_err is None
+            or is_stale_planter_managed_restore_failure(restore_gen_err)
+            or bool(_unrelated_tests_json_fx_gen_failure(restore_gen_err))
+        )
+        if after_err is not None and not after_unrelated:
+            add(
+                "tests_json_parity_fx_gen_failed",
+                "ERROR",
+                f"`fx gen` after the change failed ({after_err}); tests.json "
+                "parity failed closed.",
+                remediation=FX_GEN_REMEDIATION,
+            )
+            finish()
+        if not restore_ok:
+            add(
+                "tests_json_parity_fx_gen_failed",
+                "ERROR",
+                f"`fx gen` after restoring the change and args.gn failed "
+                f"({restore_gen_err}).",
+                remediation=FX_GEN_REMEDIATION,
+            )
+            finish()
+        add(
+            "preexisting_failure_tests_json_parity",
+            "INFO",
+            f"`fx gen` before the change at {change_base} succeeded in GN "
+            "generation but failed in `tests.json` Bazel query solely on "
+            f"unrelated package(s) ({baseline_unrelated}) outside the change; "
+            "tests.json parity could not be diffed (post-change GN generation "
+            "succeeded).",
+        )
+        finish()
+    skew_note = (
+        pcl.unrelated_gn_jiri_subproject_skew(
+            baseline["error"],
+            workdir=workdir,
+            changed_paths=paths,
+            target_dirs=touched_dirs,
+            change_base=change_base,
+            git_root=git_root,
+            repo_prefix=repo_prefix,
+            include_bazel_note=False,
+        )
+        if pcl is not None and hasattr(pcl, "unrelated_gn_jiri_subproject_skew")
+        else None
+    )
+    baseline_rem = (
+        f"{skew_note} Sync the skewed jiri subproject(s) in the checkout "
+        "(for example with `jiri worktree sync` or `jiri update`) rather than "
+        "editing untouched GN files or the subproject(s), then re-run so "
+        "`fx gen` succeeds and `<build dir>/tests.json` can be verified "
+        "(`tests_json_parity` fails closed on `fx gen` errors and cannot be "
+        "waived via `disputed_findings`)."
+        if skew_note
+        else FX_GEN_REMEDIATION
+    )
     add(
         "tests_json_parity_fx_gen_failed",
         "ERROR",
         f"`fx gen` before the change failed ({baseline['error']}); tests.json "
         "parity failed closed.",
-        remediation=FX_GEN_REMEDIATION,
+        remediation=baseline_rem,
     )
     finish()
 

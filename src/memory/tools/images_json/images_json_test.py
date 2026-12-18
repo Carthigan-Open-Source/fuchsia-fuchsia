@@ -6,13 +6,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 import images_json
 from images_json import Blob, Contents, Image, Package, Packages
 
 
-def images_json_parse(content: List[Dict[str, Any]]) -> List[Image]:
+def images_json_parse(content: list[dict[str, Any]]) -> list[Image]:
     with tempfile.NamedTemporaryFile("wt") as tf:
         json.dump(content, tf)
         tf.flush()

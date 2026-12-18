@@ -44,6 +44,27 @@ impl ShutdownObserver {
         Box::leak(Box::new(self)) as *mut _ as *mut _
     }
 
+    /// Reclaims a pointer previously returned by [`Self::into_ptr`] when dispatcher creation
+    /// failed or was never called, or inside `Self::handler`.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must have been produced by [`Self::into_ptr`] (keeping full-`Self` provenance),
+    /// still point to a valid, unmodified `Self`, and not have been reclaimed already. Except
+    /// when called from `Self::handler` as the driver runtime's shutdown callback for `ptr`,
+    /// `ptr` must not have been passed to a successful or in-flight dispatcher-creation call
+    /// (such as [`fdf_dispatcher_create`] or [`fdf_env_dispatcher_create_with_owner`]), and
+    /// any failed call must have returned without retaining `ptr` or scheduling its handler.
+    /// No live reference to the allocation may exist, and neither `ptr` nor any other pointer
+    /// to it (except through the returned [`Box`]) may be used to access the allocation
+    /// concurrently with or after this call.
+    pub unsafe fn from_ptr(ptr: *mut fdf_dispatcher_shutdown_observer) -> Box<Self> {
+        // SAFETY: `Self` is `#[repr(C)]` with `observer` as its first field, `into_ptr`
+        // allocated it with `Box::new` and cast from the full `Box::leak` pointer, and the
+        // caller upholds the safety preconditions above.
+        unsafe { Box::from_raw(ptr as *mut Self) }
+    }
+
     /// The callback that is registered with the dispatcher that will be called when the dispatcher
     /// is shut down.
     ///
@@ -59,7 +80,7 @@ impl ShutdownObserver {
     ) {
         // SAFETY: The driver framework promises to only call this function once, so we can
         // safely take ownership of the [`Box`] and deallocate it when this function ends.
-        let observer = unsafe { Box::from_raw(observer as *mut ShutdownObserver) };
+        let observer = unsafe { Self::from_ptr(observer) };
         // SAFETY: `dispatcher` is the dispatcher being shut down, so it can't be non-null.
         let dispatcher_ref =
             unsafe { DriverDispatcherRef::from_raw(NonNull::new_unchecked(dispatcher)) };

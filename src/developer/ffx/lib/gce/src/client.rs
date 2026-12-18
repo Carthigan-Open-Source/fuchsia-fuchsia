@@ -102,6 +102,48 @@ pub fn normalize_subnetwork(zone: &str, subnetwork: &str) -> Option<String> {
     }
 }
 
+/// Extracts the short machine type name from a bare name or Compute Engine resource path.
+///
+/// Accepts a bare name (e.g., `"n2-standard-4"`) or a resource path/self-link starting with
+/// `"zones/"`, `"projects/"`, or `"https://"` containing `"/machineTypes/<name>"`. Returns
+/// `None` for empty, trailing-slash, or malformed inputs.
+pub fn machine_type_short_name(machine_type: &str) -> Option<&str> {
+    let trimmed = machine_type.trim();
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return None;
+    }
+    if trimmed.starts_with("zones/")
+        || trimmed.starts_with("projects/")
+        || trimmed.starts_with("https://")
+    {
+        let (_, name) = trimmed.rsplit_once("/machineTypes/")?;
+        (!name.is_empty() && !name.contains('/')).then_some(name)
+    } else if trimmed.contains('/') {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Normalizes a GCE machine type specification into a Compute Engine resource path.
+///
+/// Accepts a bare machine type name (resolved to `"zones/<zone>/machineTypes/<name>"`), a
+/// relative path (`"zones/<zone>/machineTypes/<name>"` or
+/// `"projects/<proj>/zones/<zone>/machineTypes/<name>"`), or a full `https://` self-link.
+/// Returns `None` for empty, trailing-slash, or malformed inputs.
+pub fn normalize_machine_type(zone: &str, machine_type: &str) -> Option<String> {
+    let short_name = machine_type_short_name(machine_type)?;
+    let trimmed = machine_type.trim();
+    if trimmed.starts_with("zones/")
+        || trimmed.starts_with("projects/")
+        || trimmed.starts_with("https://")
+    {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("zones/{zone}/machineTypes/{short_name}"))
+    }
+}
+
 /// The Google Cloud API that serves an endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Api {
@@ -1083,8 +1125,8 @@ mod tests {
     use super::{
         Api, DEFAULT_SSH_INGRESS_SOURCE_RANGE, Duration, FirewallAllowed, FirewallRule, GceClient,
         GceError, HttpClient, IAP_SSH_INGRESS_SOURCE_RANGE, Operation, OperationScope, StatusCode,
-        Url, endpoints, normalize_network, normalize_subnetwork, parse_range_header,
-        region_from_zone, upload_reader_resumable,
+        Url, endpoints, machine_type_short_name, normalize_machine_type, normalize_network,
+        normalize_subnetwork, parse_range_header, region_from_zone, upload_reader_resumable,
     };
     use std::cell::RefCell;
     use std::io::Cursor;
@@ -1364,6 +1406,75 @@ mod tests {
             .as_deref(),
             Some("projects/host-proj/regions/us-central1/subnetworks/shared-sub")
         );
+    }
+
+    #[fuchsia::test]
+    fn test_normalize_machine_type() {
+        assert_eq!(machine_type_short_name("n2-standard-4"), Some("n2-standard-4"));
+        assert_eq!(machine_type_short_name("  n2-standard-4  "), Some("n2-standard-4"));
+        assert_eq!(
+            machine_type_short_name("zones/us-central1-a/machineTypes/n2-standard-4"),
+            Some("n2-standard-4")
+        );
+        assert_eq!(
+            machine_type_short_name(
+                "projects/my-proj/zones/us-central1-a/machineTypes/n2-standard-4"
+            ),
+            Some("n2-standard-4")
+        );
+        assert_eq!(
+            machine_type_short_name(
+                "https://www.googleapis.com/compute/v1/projects/my-proj/zones/us-central1-a/machineTypes/n2-standard-4"
+            ),
+            Some("n2-standard-4")
+        );
+        assert_eq!(machine_type_short_name(""), None);
+        assert_eq!(machine_type_short_name("   "), None);
+        assert_eq!(machine_type_short_name("zones/us-central1-a/machineTypes/"), None);
+        assert_eq!(
+            machine_type_short_name("zones/us-central1-a/machineTypes/n2-standard-4/"),
+            None
+        );
+        assert_eq!(machine_type_short_name("zones/us-central1-a/other/n2-standard-4"), None);
+        assert_eq!(machine_type_short_name("foo/n2-standard-4"), None);
+
+        assert_eq!(
+            normalize_machine_type("us-central1-a", "n2-standard-4").as_deref(),
+            Some("zones/us-central1-a/machineTypes/n2-standard-4")
+        );
+        assert_eq!(
+            normalize_machine_type("us-central1-a", "zones/us-east1-b/machineTypes/n2-standard-4")
+                .as_deref(),
+            Some("zones/us-east1-b/machineTypes/n2-standard-4")
+        );
+        assert_eq!(
+            normalize_machine_type(
+                "us-central1-a",
+                "projects/my-proj/zones/us-east1-b/machineTypes/n2-standard-4"
+            )
+            .as_deref(),
+            Some("projects/my-proj/zones/us-east1-b/machineTypes/n2-standard-4")
+        );
+        assert_eq!(
+            normalize_machine_type(
+                "us-central1-a",
+                "https://www.googleapis.com/compute/v1/projects/my-proj/zones/us-east1-b/machineTypes/n2-standard-4"
+            )
+            .as_deref(),
+            Some(
+                "https://www.googleapis.com/compute/v1/projects/my-proj/zones/us-east1-b/machineTypes/n2-standard-4"
+            )
+        );
+        assert_eq!(normalize_machine_type("us-central1-a", ""), None);
+        assert_eq!(normalize_machine_type("us-central1-a", "   "), None);
+        assert_eq!(
+            normalize_machine_type(
+                "us-central1-a",
+                "zones/us-central1-a/machineTypes/n2-standard-4/"
+            ),
+            None
+        );
+        assert_eq!(normalize_machine_type("us-central1-a", "foo/n2-standard-4"), None);
     }
 
     #[fuchsia::test]

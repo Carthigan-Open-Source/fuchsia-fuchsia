@@ -76,7 +76,6 @@ fx_cc_test_binary(
 # bazel2gn does not translate fx_packaged_binary() or
 # fx_unittest_package(resources = ...); the GN test package is defined above
 # the sentinel in BUILD.gn while :effects_loader has GN callers.
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "test_effects_v1_packaged",
     testonly = True,

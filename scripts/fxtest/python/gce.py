@@ -76,6 +76,7 @@ class GceInstanceMetadata:
     pid: int
     ssh_port: int
     serial_number: str | None = None
+    enable_nested_virtualization: bool | None = None
 
 
 @dataclasses.dataclass
@@ -560,12 +561,17 @@ def read_active_gce_instances(
             if isinstance(raw_serial, str) and raw_serial.strip()
             else None
         )
+        raw_nested = data.get("enable_nested_virtualization")
+        enable_nested_virtualization = (
+            raw_nested if isinstance(raw_nested, bool) else None
+        )
         active.append(
             GceInstanceMetadata(
                 instance_name=raw_name.strip(),
                 pid=raw_pid,
                 ssh_port=raw_port,
                 serial_number=serial_number,
+                enable_nested_virtualization=enable_nested_virtualization,
             )
         )
     return tuple(active)
@@ -669,6 +675,10 @@ def _device_matches_gce_instance(
         and serial.strip() == instance.serial_number
     ):
         return True
+    if instance.serial_number is not None:
+        return False
+    if isinstance(nodename, str) and nodename.strip():
+        return False
     return _device_has_loopback_port(device, instance.ssh_port)
 
 
@@ -816,6 +826,197 @@ def find_gce_instance_dirs(
     return tuple(d for d in candidates if os.path.isdir(d))
 
 
+def _device_matches_target(
+    device: Mapping[str, typing.Any], target: str
+) -> bool:
+    """Return True if an `ffx target list` JSON entry matches `target`."""
+    nodename = device.get("nodename")
+    if isinstance(nodename, str) and nodename.strip() == target:
+        return True
+    serial = device.get("serial")
+    if isinstance(serial, str) and serial.strip() == target:
+        return True
+    addresses = device.get("addresses")
+    if isinstance(addresses, list):
+        for addr in addresses:
+            if not isinstance(addr, Mapping):
+                continue
+            ip = addr.get("ip")
+            if not isinstance(ip, str) or not ip:
+                continue
+            if target == ip:
+                return True
+            port = addr.get("ssh_port")
+            if isinstance(port, int) and not isinstance(port, bool):
+                if target in (f"{ip}:{port}", f"[{ip}]:{port}"):
+                    return True
+    return False
+
+
+def _parse_ffx_config_bool(stdout: str) -> bool:
+    """Parse stdout from `ffx config get <key>` into a boolean."""
+    text = stdout.strip()
+    if not text:
+        return False
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text.strip('"').strip().lower() == "true"
+    if isinstance(parsed, bool):
+        return parsed
+    if isinstance(parsed, str):
+        return parsed.strip().lower() == "true"
+    return False
+
+
+async def resolve_nested_virtualization_requested(
+    exec_env: environment.ExecutionEnvironment,
+    recorder: event.EventRecorder,
+    flags: args.Flags,
+) -> bool:
+    """Resolve whether nested virtualization is requested via CLI or ffx config."""
+    if flags.temporary_gce_nested_virtualization is not None:
+        return flags.temporary_gce_nested_virtualization
+
+    output = await execution.run_command(
+        *exec_env.fx_cmd_line(
+            "ffx", "config", "get", "gce.enable_nested_virtualization"
+        ),
+        recorder=recorder,
+        quiet_mode=True,
+        timeout=PROBE_TIMEOUT_SECONDS,
+    )
+    if output is None or output.return_code != 0:
+        return False
+    return _parse_ffx_config_bool(output.stdout)
+
+
+def _read_all_active_gce_instances(
+    exec_env: environment.ExecutionEnvironment,
+) -> list[GceInstanceMetadata]:
+    """Return active local GCE instances across all configured `gce.instance_dir` paths."""
+    active_instances: list[GceInstanceMetadata] = []
+    for instance_dir in find_gce_instance_dirs(exec_env):
+        active_instances.extend(read_active_gce_instances(instance_dir))
+    return active_instances
+
+
+async def _find_active_gce_instance(
+    exec_env: environment.ExecutionEnvironment,
+    recorder: event.EventRecorder,
+    *,
+    get_active_devices: Callable[
+        [], Awaitable[Sequence[Mapping[str, typing.Any]]]
+    ]
+    | None = None,
+    active_instances: Sequence[GceInstanceMetadata] | None = None,
+) -> GceInstanceMetadata | None:
+    """Return the active local GCE instance matching the selected/active target, if any."""
+    if active_instances is None:
+        active_instances = _read_all_active_gce_instances(exec_env)
+    if not active_instances:
+        return None
+
+    selected_target = os.environ.get("FUCHSIA_NODENAME", "").strip()
+    is_from_default = False
+    if not selected_target:
+        default_output = await execution.run_command(
+            *exec_env.fx_cmd_line("ffx", "target", "default", "get"),
+            recorder=recorder,
+            quiet_mode=True,
+            timeout=PROBE_TIMEOUT_SECONDS,
+        )
+        if default_output is not None and default_output.return_code == 0:
+            selected_target = default_output.stdout.strip()
+            is_from_default = bool(selected_target)
+
+    # `_bind_to_active_device()` overrides `ffx target default` and
+    # `FUCHSIA_DEVICE_ADDR` whenever `FUCHSIA_NODENAME` is unset and exactly
+    # one device is RCS-active, so check single-device binding first even if
+    # `ffx target default` names another active-tunnel GCE VM whose RCS is down.
+    active_devices: Sequence[Mapping[str, typing.Any]] | None = None
+    if (
+        not selected_target or is_from_default
+    ) and get_active_devices is not None:
+        active_devices = await get_active_devices()
+        if len(active_devices) == 1:
+            for inst in active_instances:
+                if _device_matches_gce_instance(active_devices[0], inst):
+                    return inst
+            return None
+
+    if not selected_target:
+        return None
+
+    if get_active_devices is not None:
+        if active_devices is None:
+            active_devices = await get_active_devices()
+        for device in active_devices:
+            if _device_matches_target(device, selected_target):
+                for inst in active_instances:
+                    if _device_matches_gce_instance(device, inst):
+                        return inst
+                return None
+
+    for inst in active_instances:
+        if matches_gce_instance(selected_target, inst):
+            return inst
+
+    return None
+
+
+async def check_active_gce_nested_virtualization(
+    exec_env: environment.ExecutionEnvironment,
+    recorder: event.EventRecorder,
+    flags: args.Flags,
+    *,
+    get_active_devices: Callable[
+        [], Awaitable[Sequence[Mapping[str, typing.Any]]]
+    ]
+    | None = None,
+) -> str | None:
+    """Return an error message if an active local GCE VM lacks nested virtualization."""
+    if flags.temporary_gce_nested_virtualization is False:
+        return None
+    # Check local metadata first so non-GCE and all-nested hosts spawn zero
+    # subprocesses, then check `gce.enable_nested_virtualization` before
+    # running target discovery on default non-nested GCE runs.
+    active_instances = _read_all_active_gce_instances(exec_env)
+    if not any(
+        inst.enable_nested_virtualization is not True
+        for inst in active_instances
+    ):
+        return None
+    if not await resolve_nested_virtualization_requested(
+        exec_env, recorder, flags
+    ):
+        return None
+    inst = await _find_active_gce_instance(
+        exec_env,
+        recorder,
+        get_active_devices=get_active_devices,
+        active_instances=active_instances,
+    )
+    if inst is None or inst.enable_nested_virtualization is True:
+        return None
+    state = (
+        "disabled"
+        if inst.enable_nested_virtualization is False
+        else "unknown (missing from local GCE instance metadata)"
+    )
+    source = (
+        "--temporary-gce-nested-virtualization"
+        if flags.temporary_gce_nested_virtualization is True
+        else "gce.enable_nested_virtualization"
+    )
+    return (
+        f"Active GCE instance '{inst.instance_name}' has nested virtualization "
+        f"{state}, but {source} was requested. "
+        f"Stop and recreate it with `fx ffx gce stop {inst.instance_name}` "
+        "and rerun, or target another VM with `fx -t <target>`."
+    )
+
+
 async def resolve_package_server_bind_address(
     exec_env: environment.ExecutionEnvironment,
     recorder: event.EventRecorder,
@@ -850,46 +1051,12 @@ async def resolve_package_server_bind_address(
     if started_emu_target:
         return None
 
-    active_instances: list[GceInstanceMetadata] = []
-    for instance_dir in find_gce_instance_dirs(exec_env):
-        active_instances.extend(read_active_gce_instances(instance_dir))
-    if not active_instances:
-        return None
-
-    selected_target = (
-        os.environ.get("FUCHSIA_NODENAME")
-        or os.environ.get("FUCHSIA_DEVICE_ADDR")
-        or ""
-    ).strip()
-    if not selected_target:
-        default_output = await execution.run_command(
-            *exec_env.fx_cmd_line("ffx", "target", "default", "get"),
-            recorder=recorder,
-            quiet_mode=True,
-            timeout=PROBE_TIMEOUT_SECONDS,
-        )
-        if default_output is not None and default_output.return_code == 0:
-            selected_target = default_output.stdout.strip()
-
-    if selected_target:
-        return (
-            LOOPBACK_SERVE_ADDRESS
-            if any(
-                matches_gce_instance(selected_target, inst)
-                for inst in active_instances
-            )
-            else None
-        )
-
-    if get_active_devices is not None:
-        active_devices = await get_active_devices()
-        if len(active_devices) == 1 and any(
-            _device_matches_gce_instance(active_devices[0], inst)
-            for inst in active_instances
-        ):
-            return LOOPBACK_SERVE_ADDRESS
-
-    return None
+    matched = await _find_active_gce_instance(
+        exec_env,
+        recorder,
+        get_active_devices=get_active_devices,
+    )
+    return LOOPBACK_SERVE_ADDRESS if matched is not None else None
 
 
 def is_reused_existing_stderr(stderr: str) -> bool:
@@ -1103,22 +1270,34 @@ class GceTargetManager:
                 if state is not None and not state.teardown_on_exit:
                     self._arm_invocation_teardown(state)
 
+        start_args = [
+            "ffx",
+            "--machine",
+            "json",
+            *config_args,
+        ]
+        if self._flags.temporary_gce_nested_virtualization is False:
+            start_args.extend(
+                ["--config", "gce.enable_nested_virtualization=false"]
+            )
+        start_args.extend(
+            [
+                "gce",
+                "start",
+                "--name",
+                gce_name,
+                "--reuse-image",
+            ]
+        )
+        if self._flags.temporary_gce_nested_virtualization is True:
+            start_args.append("--enable-nested-virtualization")
+
         recorder.emit_instruction_message(
             f"\nNo active device detected. Starting GCE target '{gce_name}'..."
         )
         try:
             output = await execution.run_command(
-                *exec_env.fx_cmd_line(
-                    "ffx",
-                    "--machine",
-                    "json",
-                    *config_args,
-                    "gce",
-                    "start",
-                    "--name",
-                    gce_name,
-                    "--reuse-image",
-                ),
+                *exec_env.fx_cmd_line(*start_args),
                 recorder=recorder,
                 timeout=START_TIMEOUT_SECONDS,
                 abort_signal=self._end_execution_request_event,

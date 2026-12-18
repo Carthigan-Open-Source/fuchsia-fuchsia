@@ -8,10 +8,8 @@ use fidl::endpoints::{ClientEnd, ServerEnd};
 use fidl_fuchsia_feedback as ffeedback;
 use fidl_fuchsia_hardware_power_statecontrol as fstatecontrol;
 use fidl_fuchsia_power_broker::{
-    self as fpb, ElementControlRequest, ElementControlRequestStream, LeaseControlMarker,
-    LeaseControlRequest, LeaseControlRequestStream, LeaseError, LeaseStatus, LessorRequest,
-    LessorRequestStream, StatusRequest, StatusRequestStream, TopologyRequest,
-    TopologyRequestStream,
+    self as fpb, ElementControlRequest, ElementControlRequestStream, LeaseStatus, StatusRequest,
+    StatusRequestStream, TopologyRequest, TopologyRequestStream,
 };
 use fpb::ElementSchema;
 use fuchsia_async::{MonotonicInstant, Scope, ScopeHandle, Task, Timer};
@@ -67,131 +65,6 @@ impl BrokerSvc {
             element_handlers: Rc::new(RefCell::new(HashMap::new())),
             stuck_detector,
         }
-    }
-
-    async fn run_lessor(
-        self: Rc<Self>,
-        element_id: ElementID,
-        element_name: String,
-        stream: LessorRequestStream,
-    ) -> Result<(), Error> {
-        let lease_name = format!("{element_name}_lessor_lease");
-        stream
-            .map(|result| result.context("failed request"))
-            .try_for_each(|request| async {
-                let debug_info = format!("Lessor<{}:{}>", element_name, element_id);
-                match request {
-                    LessorRequest::Lease { level, responder } => {
-                        fuchsia_trace::duration!(c"power-broker", c"Lessor::Lease");
-                        log::debug!("{debug_info}: Leasing @ {level}");
-                        let (client, server_end) =
-                            fidl::endpoints::create_endpoints::<LeaseControlMarker>();
-                        let lease_control_koid =
-                            server_end.channel().as_handle_ref().koid().unwrap();
-                        let resp = {
-                            let mut broker = self.broker.borrow_mut();
-                            let Some(level) =
-                                broker.get_level_index(element_id, &level).map(|l| l.clone())
-                            else {
-                                return responder
-                                    .send(Err(LeaseError::InvalidLevel))
-                                    .context("send failed");
-                            };
-                            broker.acquire_lease(element_id, level, lease_control_koid, &lease_name)
-                        };
-                        match resp {
-                            Ok(lease) => {
-                                log::debug!("{debug_info}: Lease granted: {lease:?}");
-                                let lease_id = lease.id;
-                                log::debug!(
-                                    "{debug_info}: Spawning lease control task for {lease_id}");
-                                Task::local({
-                                    let svc = self.clone();
-                                    async move {
-                                        if let Err(err) = svc
-                                            .run_lease_control(lease.id, server_end.into_stream())
-                                            .await
-                                        {
-                                            log::debug!("{debug_info}: run_lease_control err: {:?}", err);
-                                        }
-                                        // When the channel is closed, drop the lease if it is still
-                                        // present (it may have already been dropped if its target
-                                        // element was removed).
-                                        log::debug!(
-                                            "{debug_info}: Channel closed, dropping lease {lease_id}"
-                                        );
-                                        let mut broker = svc.broker.borrow_mut();
-                                        if let Err(err) = broker.drop_lease(lease.id) {
-                                            log::debug!("{debug_info}: drop_lease {lease_id} failed: {:?}", err);
-                                        }
-                                    }
-                                })
-                                .detach();
-                                responder.send(Ok(client)).context("send failed")
-                            }
-                            Err(err) => responder.send(Err(err.into())).context("send failed"),
-                        }
-                    }
-                    LessorRequest::_UnknownMethod { ordinal, .. } => {
-                        log::warn!("{debug_info}: received unknown LessorRequest: {ordinal}");
-                        todo!()
-                    }
-                }
-            })
-            .await
-    }
-
-    async fn run_lease_control(
-        &self,
-        lease_id: LeaseID,
-        stream: LeaseControlRequestStream,
-    ) -> Result<(), Error> {
-        stream
-            .map(|result| result.context("failed request"))
-            .try_for_each(|request| async {
-                match request {
-                    LeaseControlRequest::WatchStatus {
-                        last_status,
-                        responder,
-                    } => {
-                        fuchsia_trace::duration!(c"power-broker", c"LeaseControl::WatchStatus");
-                        log::debug!(
-                            "WatchStatus({:?}, {:?})",
-                            lease_id,
-                            last_status
-                        );
-                        let mut receiver = {
-                            let mut broker = self.broker.borrow_mut();
-                            broker.watch_lease_status(lease_id)
-                        };
-                        while let Some(next) = receiver.next().await {
-                            log::debug!(
-                                "receiver.next = {:?}, last_status = {:?}",
-                                next,
-                                last_status
-                            );
-                            let status = next.unwrap_or(LeaseStatus::Unknown);
-                            if last_status != LeaseStatus::Unknown && last_status == status {
-                                log::debug!(
-                                    "WatchStatus: status has not changed, watching for next update...",
-                                );
-                                continue;
-                            } else {
-                                log::debug!(
-                                    "WatchStatus: sending new status: {:?}", status,
-                                );
-                                return responder.send(status).context("send failed");
-                            }
-                        }
-                        Err(anyhow::anyhow!("Receiver closed, element is no longer available."))
-                    }
-                    LeaseControlRequest::_UnknownMethod { ordinal, .. } => {
-                        log::warn!("Received unknown LeaseControlRequest: {ordinal}");
-                        todo!()
-                    }
-                }
-            })
-            .await
     }
 
     fn handle_direct_lease(
@@ -436,7 +309,6 @@ impl BrokerSvc {
             u8,
             Vec<u8>,
             Vec<fpb::LevelDependency>,
-            Option<ServerEnd<fpb::LessorMarker>>,
             Option<ServerEnd<fpb::ElementControlMarker>>,
             ClientEnd<fpb::ElementRunnerMarker>,
             Option<fpb::LeaseToken>,
@@ -461,7 +333,6 @@ impl BrokerSvc {
             initial_current_level,
             valid_levels,
             level_dependencies,
-            payload.lessor_channel,
             payload.element_control,
             element_runner,
             payload.initial_lease_token,
@@ -508,7 +379,6 @@ impl BrokerSvc {
                             initial_current_level,
                             valid_levels,
                             level_dependencies,
-                            lessor_channel,
                             element_control,
                             element_runner,
                             initial_lease_token,
@@ -554,31 +424,6 @@ impl BrokerSvc {
                                                 .await
                                             {
                                                 log::debug!("run_element_control err: {:?}", err);
-                                            }
-                                        }
-                                    })
-                                    .detach();
-                                }
-                                if let Some(lessor_channel) = lessor_channel {
-                                    log::debug!("Spawning lessor task for {:?}", element_id);
-                                    let lessor_stream = lessor_channel.into_stream();
-                                    let element_name = element_name.clone();
-                                    Task::local({
-                                        let svc = self.clone();
-                                        let element_id = element_id;
-                                        async move {
-                                            if let Err(err) = svc
-                                                .run_lessor(
-                                                    element_id,
-                                                    element_name,
-                                                    lessor_stream,
-                                                )
-                                                .await
-                                            {
-                                                log::debug!(
-                                                    "run_lessor({element_id:?}) err: {:?}",
-                                                    err
-                                                );
                                             }
                                         }
                                     })

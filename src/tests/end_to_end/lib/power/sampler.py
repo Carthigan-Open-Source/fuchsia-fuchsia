@@ -9,7 +9,8 @@ import dataclasses
 import enum
 import math
 import struct
-from typing import Any, BinaryIO, Sequence
+from collections.abc import Sequence
+from typing import Any, BinaryIO
 
 # Traces use "ticks" which is a hardware dependent time duration
 TICKS_PER_NS = 0.024

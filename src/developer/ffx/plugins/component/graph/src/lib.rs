@@ -42,7 +42,7 @@ impl FfxMain for GraphTool {
 mod test {
     use super::*;
     use fdomain_client::fidl::ServerEnd;
-    use fdomain_fuchsia_sys2 as fsys_f;
+    use fdomain_fuchsia_sys2 as fsys;
     use ffx_writer::TestBuffers;
     use futures::TryStreamExt;
 
@@ -58,34 +58,34 @@ mod test {
             Box::new(move |server_channel| {
                 let client = client_clone.clone();
                 let mut rq_stream =
-                    ServerEnd::<fsys_f::RealmQueryMarker>::new(server_channel).into_stream();
+                    ServerEnd::<fsys::RealmQueryMarker>::new(server_channel).into_stream();
                 fuchsia_async::Task::local(async move {
                     while let Ok(Some(rq_req)) = rq_stream.try_next().await {
                         match rq_req {
-                            fsys_f::RealmQueryRequest::GetAllInstances { responder } => {
+                            fsys::RealmQueryRequest::GetAllInstances { responder } => {
                                 let (client_end, mut iterator_stream) =
                                     client
-                                        .create_request_stream::<fsys_f::InstanceIteratorMarker>();
+                                        .create_request_stream::<fsys::InstanceIteratorMarker>();
                                 fuchsia_async::Task::local(async move {
-                                    if let Ok(Some(fsys_f::InstanceIteratorRequest::Next {
+                                    if let Ok(Some(fsys::InstanceIteratorRequest::Next {
                                         responder,
                                     })) = iterator_stream.try_next().await
                                     {
                                         responder
                                             .send(&[
-                                                fsys_f::Instance {
+                                                fsys::Instance {
                                                     moniker: Some(".".to_string()),
                                                     url: Some("fuchsia-boot:///#meta/root.cm".to_string()),
-                                                    resolved_info: Some(fsys_f::ResolvedInfo {
+                                                    resolved_info: Some(fsys::ResolvedInfo {
                                                         resolved_url: Some("fuchsia-boot:///#meta/root.cm".to_string()),
                                                         ..Default::default()
                                                     }),
                                                     ..Default::default()
                                                 },
-                                                fsys_f::Instance {
+                                                fsys::Instance {
                                                     moniker: Some("core/test".to_string()),
                                                     url: Some("fuchsia-pkg://fuchsia.com/test#meta/test.cm".to_string()),
-                                                    resolved_info: Some(fsys_f::ResolvedInfo {
+                                                    resolved_info: Some(fsys::ResolvedInfo {
                                                         resolved_url: Some("fuchsia-pkg://fuchsia.com/test#meta/test.cm".to_string()),
                                                         ..Default::default()
                                                     }),
@@ -94,7 +94,7 @@ mod test {
                                             ])
                                             .unwrap();
                                     }
-                                    if let Ok(Some(fsys_f::InstanceIteratorRequest::Next {
+                                    if let Ok(Some(fsys::InstanceIteratorRequest::Next {
                                         responder,
                                     })) = iterator_stream.try_next().await
                                     {

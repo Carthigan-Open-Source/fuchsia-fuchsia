@@ -418,7 +418,6 @@ fx_packaged_binary(
     binary_name = "fake_factory_store_provider",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "fake_alpha_manifest",
     testonly = True,
@@ -427,16 +426,16 @@ fx_component_manifest(
     manifest = "meta/fake_alpha_providers.cml",
 )
 
-# Binary is in //src/factory/fake_factory_store_providers:bin; bazel2gn cannot map cross-package fx_packaged_binary deps.
-# @bazel2gn:skip
 fx_component(
     name = "fake_alpha",
     testonly = True,
     compiled_manifest = ":fake_alpha_manifest",
-    deps = [":fake_factory_store_provider_packaged_bin"],
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    deps = [
+        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
+    ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "fake_cast_manifest",
     testonly = True,
@@ -445,16 +444,16 @@ fx_component_manifest(
     manifest = "meta/fake_cast_providers.cml",
 )
 
-# Binary is in //src/factory/fake_factory_store_providers:bin; bazel2gn cannot map cross-package fx_packaged_binary deps.
-# @bazel2gn:skip
 fx_component(
     name = "fake_cast",
     testonly = True,
     compiled_manifest = ":fake_cast_manifest",
-    deps = [":fake_factory_store_provider_packaged_bin"],
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    deps = [
+        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
+    ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "fake_misc_manifest",
     testonly = True,
@@ -463,16 +462,16 @@ fx_component_manifest(
     manifest = "meta/fake_misc_providers.cml",
 )
 
-# Binary is in //src/factory/fake_factory_store_providers:bin; bazel2gn cannot map cross-package fx_packaged_binary deps.
-# @bazel2gn:skip
 fx_component(
     name = "fake_misc",
     testonly = True,
     compiled_manifest = ":fake_misc_manifest",
-    deps = [":fake_factory_store_provider_packaged_bin"],
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    deps = [
+        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
+    ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "fake_playready_manifest",
     testonly = True,
@@ -481,16 +480,16 @@ fx_component_manifest(
     manifest = "meta/fake_playready_providers.cml",
 )
 
-# Binary is in //src/factory/fake_factory_store_providers:bin; bazel2gn cannot map cross-package fx_packaged_binary deps.
-# @bazel2gn:skip
 fx_component(
     name = "fake_playready",
     testonly = True,
     compiled_manifest = ":fake_playready_manifest",
-    deps = [":fake_factory_store_provider_packaged_bin"],
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    deps = [
+        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
+    ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "fake_weave_manifest",
     testonly = True,
@@ -499,16 +498,16 @@ fx_component_manifest(
     manifest = "meta/fake_weave_providers.cml",
 )
 
-# Binary is in //src/factory/fake_factory_store_providers:bin; bazel2gn cannot map cross-package fx_packaged_binary deps.
-# @bazel2gn:skip
 fx_component(
     name = "fake_weave",
     testonly = True,
     compiled_manifest = ":fake_weave_manifest",
-    deps = [":fake_factory_store_provider_packaged_bin"],
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    deps = [
+        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
+    ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "fake_widevine_manifest",
     testonly = True,
@@ -517,13 +516,14 @@ fx_component_manifest(
     manifest = "meta/fake_widevine_providers.cml",
 )
 
-# Binary is in //src/factory/fake_factory_store_providers:bin; bazel2gn cannot map cross-package fx_packaged_binary deps.
-# @bazel2gn:skip
 fx_component(
     name = "fake_widevine",
     testonly = True,
     compiled_manifest = ":fake_widevine_manifest",
-    deps = [":fake_factory_store_provider_packaged_bin"],
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    deps = [
+        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
+    ],
 )
 
 fx_package(

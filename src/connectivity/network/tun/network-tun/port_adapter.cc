@@ -87,13 +87,13 @@ PortAdapter::PortAdapter(PortAdapterParent* parent, const BasePortConfig& config
           .mtu = config.mtu,
       }) {}
 
-bool PortAdapter::SetOnline(bool online) {
+bool PortAdapter::SetOnline(bool online, zx::eventpair wake_lease) {
   fbl::AutoLock lock(&state_lock_);
   if (online == port_status_.online) {
     return false;
   }
   port_status_.online = online;
-  parent_->OnPortStatusChanged(*this, port_status_);
+  parent_->OnPortStatusChanged(*this, port_status_, std::move(wake_lease));
   return true;
 }
 

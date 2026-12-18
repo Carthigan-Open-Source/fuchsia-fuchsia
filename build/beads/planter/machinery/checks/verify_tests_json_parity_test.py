@@ -48,6 +48,41 @@ def _scan_worktree(repo: pathlib.Path) -> dict[str, str]:
     return out
 
 
+def _load_gitignore_patterns(repo: pathlib.Path) -> list[str]:
+    gi = repo / ".gitignore"
+    if not gi.is_file():
+        return []
+    pats: list[str] = []
+    for raw in gi.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        pats.append(line)
+    return pats
+
+
+def _is_ignored(rel: str, patterns: list[str]) -> bool:
+    parts = rel.split("/")
+    for pat in patterns:
+        dir_only = pat.endswith("/")
+        anchored = pat.startswith("/")
+        core = pat.strip("/")
+        if not core:
+            continue
+        if dir_only:
+            if anchored or "/" in core:
+                if rel.startswith(core + "/"):
+                    return True
+            elif any(fnmatch.fnmatch(p, core) for p in parts[:-1]):
+                return True
+        elif anchored or "/" in core:
+            if fnmatch.fnmatch(rel, core) or rel.startswith(core + "/"):
+                return True
+        elif any(fnmatch.fnmatch(p, core) for p in parts):
+            return True
+    return False
+
+
 def _git_dir_path(repo: pathlib.Path) -> pathlib.Path:
     dot_git = repo / ".git"
     if dot_git.is_file():
@@ -186,22 +221,33 @@ def main() -> int:
 
     if cmd == "add":
         wt = _scan_worktree(repo)
+        ignore_pats = _load_gitignore_patterns(repo)
+        force = "-f" in sub or "--force" in sub
         raw_paths = [
             a
             for a in sub
             if a not in ("-A", "--all", "-u", "--") and not a.startswith("-")
         ]
+        prev_index = state["index"]
         if not raw_paths or "." in raw_paths or "-A" in sub or "--all" in sub:
-            state["index"] = wt
+            state["index"] = {
+                k: v
+                for k, v in wt.items()
+                if force or k in prev_index or not _is_ignored(k, ignore_pats)
+            }
         else:
-            index = dict(state["index"])
+            index = dict(prev_index)
             for p in raw_paths:
                 norm = p.strip().lstrip("./").strip("/")
                 for k in list(index):
                     if not norm or k == norm or k.startswith(norm + "/"):
                         del index[k]
                 for k, v in wt.items():
-                    if not norm or k == norm or k.startswith(norm + "/"):
+                    if (not norm or k == norm or k.startswith(norm + "/")) and (
+                        force
+                        or k in prev_index
+                        or not _is_ignored(k, ignore_pats)
+                    ):
                         index[k] = v
             state["index"] = index
         _save_state(repo, state)
@@ -286,8 +332,10 @@ def main() -> int:
             if x != " " or y != " ":
                 print(f"{x}{y} {k}")
         if show_untracked:
+            ignore_pats = _load_gitignore_patterns(repo)
             for k in sorted(set(wt) - set(index) - set(head_tree)):
-                print(f"?? {k}")
+                if not _is_ignored(k, ignore_pats):
+                    print(f"?? {k}")
         return 0
 
     if cmd == "ls-files":
@@ -309,8 +357,17 @@ def main() -> int:
             return 0
         end = "\\0" if "-z" in flags else "\\n"
         if "--others" in flags:
+            ignore_pats = (
+                _load_gitignore_patterns(repo)
+                if "--exclude-standard" in flags
+                else []
+            )
             for k in sorted(wt):
-                if k not in index and _matches_filters(k, paths):
+                if (
+                    k not in index
+                    and not _is_ignored(k, ignore_pats)
+                    and _matches_filters(k, paths)
+                ):
                     sys.stdout.write(k + end)
             return 0
         for k in sorted(index):
@@ -2865,6 +2922,15 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             subprocess.run(
                 [git_exe, "init", "-q"], cwd=ws, env=hermetic_env, check=True
             )
+            (ws / ".gitignore").write_text(
+                "/vendor/\n/out/\nfoo/bar/\n", encoding="utf-8"
+            )
+            (ws / "foo" / "bar").mkdir(parents=True)
+            (ws / "foo" / "bar" / "x").write_text("ignored\n", encoding="utf-8")
+            (ws / "sub" / "foo" / "bar").mkdir(parents=True)
+            (ws / "sub" / "foo" / "bar" / "x").write_text(
+                "tracked\n", encoding="utf-8"
+            )
             (ws / ".fx-build-dir").write_text("out/default\n", encoding="utf-8")
             (ws / "out" / "default").mkdir(parents=True)
             (ws / "out" / "default" / "args.gn").write_text(
@@ -2875,6 +2941,25 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             subprocess.run(
                 [git_exe, "add", "."], cwd=ws, env=hermetic_env, check=True
             )
+            self.assertEqual(
+                subprocess.check_output(
+                    [git_exe, "ls-files", "out/"],
+                    cwd=ws,
+                    env=hermetic_env,
+                    text=True,
+                ).strip(),
+                "",
+            )
+            tracked_ws = set(
+                subprocess.check_output(
+                    [git_exe, "ls-files"],
+                    cwd=ws,
+                    env=hermetic_env,
+                    text=True,
+                ).splitlines()
+            )
+            self.assertNotIn("foo/bar/x", tracked_ws)
+            self.assertIn("sub/foo/bar/x", tracked_ws)
             subprocess.run(
                 [git_exe, "commit", "-q", "-m", "root base"],
                 cwd=ws,
@@ -3603,6 +3688,150 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
                 if line.strip()
             ]
             self.assertTrue(all(not c["has_sl"] for c in calls_err), calls_err)
+
+    def test_27_tests_json_parity_sh_jiri_skew_fails_closed_with_remediation(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "tests_json_parity.sh"
+        base_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp) / "ws"
+            ws.mkdir()
+            self._init_git_repo(ws)
+            (ws / ".gitignore").write_text(
+                "/third_party/\n/out/\n", encoding="utf-8"
+            )
+            (ws / ".fx-build-dir").write_text("out/default\n", encoding="utf-8")
+            (ws / "out" / "default").mkdir(parents=True)
+            (ws / "out" / "default" / "args.gn").write_text(
+                'target_labels = [ "//bundles/buildbot/core" ]\n'
+                'host_labels = [ "//bundles/buildbot/host" ]\n',
+                encoding="utf-8",
+            )
+            (ws / "bundles" / "buildbot" / "core").mkdir(parents=True)
+            (ws / "bundles" / "buildbot" / "core" / "BUILD.gn").write_text(
+                'group("core") {}\n', encoding="utf-8"
+            )
+            (ws / "bundles" / "buildbot" / "host").mkdir(parents=True)
+            (ws / "bundles" / "buildbot" / "host" / "BUILD.gn").write_text(
+                'group("host") {}\n', encoding="utf-8"
+            )
+            (ws / "build" / "skew").mkdir(parents=True)
+            (ws / "build" / "skew" / "BUILD.gn").write_text(
+                'import("//third_party/skew/src/foo.gn")\n', encoding="utf-8"
+            )
+            (ws / "src" / "pkg").mkdir(parents=True)
+            (ws / "src" / "pkg" / "BUILD.gn").write_text(
+                'source_set("pkg") {}\n', encoding="utf-8"
+            )
+
+            sub = ws / "third_party" / "skew" / "src"
+            sub.mkdir(parents=True)
+            self._init_git_repo(sub)
+            (sub / "foo.gn").write_text("# v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "v1"], cwd=sub, check=True
+            )
+            exp_rev = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=sub, text=True
+            ).strip()
+            (sub / "foo.gn").write_text("# v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "v2"], cwd=sub, check=True
+            )
+
+            (ws / "manifests").mkdir()
+            (ws / "manifests" / "all").write_text(
+                f'<manifest><projects><project name="skew" path="third_party/skew/src" revision="{exp_rev}"/></projects></manifest>\n',
+                encoding="utf-8",
+            )
+
+            # Keep the fake `fx` control file outside the test git repo so
+            # baseline reversion can never reset it.
+            mode_file = pathlib.Path(tmp) / "gen_mode.txt"
+            mode_file.write_text("baseline_skew", encoding="utf-8")
+            fx_py = ws / "scripts" / "_fake_skew_fx.py"
+            fx_py.parent.mkdir(parents=True, exist_ok=True)
+            fx_py.write_text(
+                "import json, pathlib, sys\n"
+                f"ws = pathlib.Path({str(ws)!r})\n"
+                f"mode_file = pathlib.Path({str(mode_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] != ['gen']:\n"
+                "    sys.exit(0)\n"
+                "mode = mode_file.read_text(encoding='utf-8').strip()\n"
+                "has_bazel = (ws / 'src' / 'pkg' / 'BUILD.bazel').is_file()\n"
+                "if (mode == 'baseline_skew' and not has_bazel) or (mode == 'after_fail' and has_bazel):\n"
+                "    sys.stderr.write(\n"
+                "        'ERROR at //build/skew/BUILD.gn:1:1: Unable to load.\\n'\n"
+                "        'Unable to load \"//third_party/skew/src/foo.gn\".\\n'\n"
+                "    )\n"
+                "    sys.exit(1)\n"
+                "(ws / 'out' / 'default' / 'tests.json').write_text('[]', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fx_sh = ws / "scripts" / "fx"
+            fx_sh.write_text(
+                f'#!/bin/sh\nexec "{os.path.abspath(sys.executable)}" -B "{fx_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            fx_sh.chmod(0o755)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=ws, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+            ).strip()
+
+            (ws / "src" / "pkg" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "pkg")\n', encoding="utf-8"
+            )
+            run_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR="src/pkg",
+                PLANTER_CHANGE_BASE=base_sha,
+                PLANTER_BUILD_NO_REUSE="1",
+            )
+
+            # 1. Baseline skew stays fail-closed (ERROR) with jiri-sync remediation.
+            out_base = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            errs_base = [f for f in out_base if f["severity"] == "ERROR"]
+            self.assertEqual(len(errs_base), 1, out_base)
+            self.assertEqual(
+                errs_base[0]["category"], "tests_json_parity_fx_gen_failed"
+            )
+            self.assertIn("third_party/skew/src", errs_base[0]["remediation"])
+            self.assertIn("jiri worktree sync", errs_base[0]["remediation"])
+
+            # 2. When baseline passed and post-change `after` fails, standard
+            #    remediation is emitted without blaming jiri skew.
+            mode_file.write_text("after_fail", encoding="utf-8")
+            out_after = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            errs_after = [f for f in out_after if f["severity"] == "ERROR"]
+            self.assertEqual(len(errs_after), 1, out_after)
+            self.assertEqual(
+                errs_after[0]["category"], "tests_json_parity_fx_gen_failed"
+            )
+            self.assertIn(
+                "`fx gen` after the change failed", errs_after[0]["message"]
+            )
+            self.assertNotIn("jiri worktree sync", errs_after[0]["remediation"])
 
 
 def main() -> None:

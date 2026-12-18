@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use ffx_config::EnvironmentContext;
-use ffx_fastboot::common::caching::CachingFastboot;
+use ffx_fastboot_interface::caching::CachingFastboot;
 use ffx_fastboot_interface::fastboot_interface::FastbootInterface;
 use ffx_fastboot_interface::fastboot_proxy::FastbootProxy;
 use ffx_fastboot_interface::interface_factory::InterfaceFactoryBase;

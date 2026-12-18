@@ -2,16 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("components") {
-  deps = [
-    ":client_part_1",
-    ":client_part_2",
-    ":client_part_3",
-    ":client_part_4",
-    ":client_part_5",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

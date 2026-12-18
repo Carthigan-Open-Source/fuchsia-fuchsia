@@ -58,6 +58,7 @@ use linux_uapi::{
     bpf_func_id_BPF_FUNC_skb_change_head, bpf_func_id_BPF_FUNC_skb_change_proto,
     bpf_func_id_BPF_FUNC_skb_load_bytes, bpf_func_id_BPF_FUNC_skb_load_bytes_relative,
     bpf_func_id_BPF_FUNC_skb_pull_data, bpf_func_id_BPF_FUNC_skb_store_bytes,
+    bpf_func_id_BPF_FUNC_spin_lock, bpf_func_id_BPF_FUNC_spin_unlock,
     bpf_func_id_BPF_FUNC_trace_printk, bpf_map_type_BPF_MAP_TYPE_RINGBUF,
     bpf_map_type_BPF_MAP_TYPE_SK_STORAGE, bpf_prog_type_BPF_PROG_TYPE_CGROUP_DEVICE,
     bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB, bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCK,
@@ -76,8 +77,8 @@ use linux_uapi::{
     bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER, bpf_prog_type_BPF_PROG_TYPE_STRUCT_OPS,
     bpf_prog_type_BPF_PROG_TYPE_SYSCALL, bpf_prog_type_BPF_PROG_TYPE_TRACEPOINT,
     bpf_prog_type_BPF_PROG_TYPE_TRACING, bpf_prog_type_BPF_PROG_TYPE_UNSPEC,
-    bpf_prog_type_BPF_PROG_TYPE_XDP, bpf_sock, bpf_sock_addr, bpf_sockopt, bpf_user_pt_regs_t,
-    seccomp_data, xdp_md,
+    bpf_prog_type_BPF_PROG_TYPE_XDP, bpf_sock, bpf_sock_addr, bpf_sockopt, bpf_spin_lock,
+    bpf_user_pt_regs_t, seccomp_data, xdp_md,
 };
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
@@ -842,6 +843,40 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                             parameter_index: 0,
                         }))],
                         return_value: Type::UNKNOWN_SCALAR,
+                        invalidate_array_bounds: false,
+                    }
+                    .build(),
+                },
+            ),
+            (
+                BpfTypeFilter::default(),
+                HelperDefinition {
+                    index: bpf_func_id_BPF_FUNC_spin_lock,
+                    name: "spin_lock",
+                    signature: FunctionSignatureBuilder {
+                        args: vec![Type::MemoryParameter {
+                            size: MemoryParameterSize::Value(size_of::<bpf_spin_lock>() as u64),
+                            input: true,
+                            output: true,
+                        }],
+                        return_value: Type::default(),
+                        invalidate_array_bounds: false,
+                    }
+                    .build(),
+                },
+            ),
+            (
+                BpfTypeFilter::default(),
+                HelperDefinition {
+                    index: bpf_func_id_BPF_FUNC_spin_unlock,
+                    name: "spin_unlock",
+                    signature: FunctionSignatureBuilder {
+                        args: vec![Type::MemoryParameter {
+                            size: MemoryParameterSize::Value(size_of::<bpf_spin_lock>() as u64),
+                            input: true,
+                            output: true,
+                        }],
+                        return_value: Type::default(),
                         invalidate_array_bounds: false,
                     }
                     .build(),
@@ -1985,12 +2020,6 @@ pub const SOCKET_FILTER_CBPF_CONFIG: CbpfConfig = CbpfConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ebpf::{
-        BPF_ADD, BPF_ALU64, BPF_B, BPF_CALL, BPF_DW, BPF_EXIT, BPF_JA, BPF_JEQ, BPF_JMP, BPF_LDDW,
-        BPF_LDX, BPF_MEM, BPF_MOV, BPF_PSEUDO_MAP_IDX, BPF_SRC_IMM, BPF_SRC_REG, BPF_ST, BPF_W,
-        EbpfInstruction, MapFlags, NullVerifierLogger, VerifierErrorKind, verify_program,
-    };
-    use linux_uapi::bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1;
 
     #[test]
     fn test_invalid_program_type() {
@@ -2028,307 +2057,5 @@ mod tests {
     #[test]
     fn test_helper_definitions() {
         assert!(!BPF_HELPERS_DEFINITIONS.is_empty());
-    }
-
-    #[test]
-    fn test_sched_cls_and_act_verify_sk_storage_get_and_sk_field() {
-        let sk_map_schema = MapSchema {
-            map_type: bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
-            key_size: size_of::<i32>() as u32,
-            value_size: size_of::<u64>() as u32,
-            max_entries: 0,
-            flags: MapFlags::NoPrealloc,
-        };
-        let tstamp_off = offset_of!(__sk_buff, tstamp) as i16;
-        let sk_off = offset_of!(__sk_buff, __bindgen_anon_2.sk) as i16;
-        let gso_size_off = offset_of!(__sk_buff, gso_size) as i16;
-        let tstamp_type_off = offset_of!(__sk_buff, tstamp_type) as i16;
-        let family_off = offset_of!(bpf_sock, family) as i16;
-
-        let valid_prog = vec![
-            // Adjacent scalar fields before and after `sk` remain readable scalars.
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, tstamp_off, 0),
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 2, 1, gso_size_off, 0),
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_B, 2, 1, tstamp_type_off, 0),
-            // r2 = skb->sk (nullable bpf_sock*)
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, sk_off, 0),
-            // if r2 == 0 goto +6
-            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_SRC_IMM, 2, 0, 6, 0),
-            // r0 = r2->family
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 2, family_off, 0),
-            // r1 = map_idx(0) (2 insns)
-            EbpfInstruction::new(BPF_LDDW, 1, BPF_PSEUDO_MAP_IDX, 0, 0),
-            EbpfInstruction::new(0, 0, 0, 0, 0),
-            // r3 = 0, r4 = 0
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 3, 0, 0, 0),
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 4, 0, 0, 0),
-            // r0 = bpf_sk_storage_get(r1, r2, r3, r4)
-            EbpfInstruction::new(
-                BPF_JMP | BPF_CALL,
-                0,
-                0,
-                0,
-                bpf_func_id_BPF_FUNC_sk_storage_get as i32,
-            ),
-            // return 0
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 0, 0, 0, 0),
-            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-        ];
-
-        let unchecked_sk_prog = vec![
-            // Dereferencing skb->sk without a null check must be rejected.
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, sk_off, 0),
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 2, family_off, 0),
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 0, 0, 0, 0),
-            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-        ];
-
-        let unchecked_sk_storage_prog = vec![
-            // Passing skb->sk directly to bpf_sk_storage_get without a null check must be rejected.
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, sk_off, 0),
-            // r1 = map_idx(0) (2 insns)
-            EbpfInstruction::new(BPF_LDDW, 1, BPF_PSEUDO_MAP_IDX, 0, 0),
-            EbpfInstruction::new(0, 0, 0, 0, 0),
-            // r3 = 0, r4 = 0
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 3, 0, 0, 0),
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 4, 0, 0, 0),
-            // r0 = bpf_sk_storage_get(r1, r2, r3, r4)
-            EbpfInstruction::new(
-                BPF_JMP | BPF_CALL,
-                0,
-                0,
-                0,
-                bpf_func_id_BPF_FUNC_sk_storage_get as i32,
-            ),
-            // return 0
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 0, 0, 0, 0),
-            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-        ];
-
-        let tstamp_type_padding_prog = vec![
-            // Loading across the 3-byte padding hole after `tstamp_type` must be rejected.
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 1, tstamp_type_off, 0),
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 0, 0, 0, 0),
-            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-        ];
-
-        for prog_type in [ProgramType::SchedCls, ProgramType::SchedAct] {
-            let valid_ctx = prog_type
-                .create_calling_context(AttachType::Unspecified, vec![sk_map_schema])
-                .expect("create calling context");
-            verify_program(valid_prog.clone(), valid_ctx, &mut NullVerifierLogger).unwrap_or_else(
-                |e| panic!("{prog_type:?} valid program failed verification: {e:?}"),
-            );
-
-            let unchecked_ctx = prog_type
-                .create_calling_context(AttachType::Unspecified, vec![])
-                .expect("create calling context");
-            assert!(
-                verify_program(unchecked_sk_prog.clone(), unchecked_ctx, &mut NullVerifierLogger)
-                    .is_err(),
-                "{prog_type:?} unchecked skb->sk dereference should fail verification"
-            );
-
-            let unchecked_storage_ctx = prog_type
-                .create_calling_context(AttachType::Unspecified, vec![sk_map_schema])
-                .expect("create calling context");
-            assert!(
-                verify_program(
-                    unchecked_sk_storage_prog.clone(),
-                    unchecked_storage_ctx,
-                    &mut NullVerifierLogger,
-                )
-                .is_err(),
-                "{prog_type:?} unchecked skb->sk passed to bpf_sk_storage_get should fail verification"
-            );
-
-            let padding_ctx = prog_type
-                .create_calling_context(AttachType::Unspecified, vec![])
-                .expect("create calling context");
-            assert!(
-                verify_program(
-                    tstamp_type_padding_prog.clone(),
-                    padding_ctx,
-                    &mut NullVerifierLogger,
-                )
-                .is_err(),
-                "{prog_type:?} BPF_W load across tstamp_type padding hole should fail verification"
-            );
-        }
-    }
-
-    fn mov_reg(dst: u8, src: u8) -> EbpfInstruction {
-        EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_REG, dst, src, 0, 0)
-    }
-
-    fn mov_imm(dst: u8, imm: i32) -> EbpfInstruction {
-        EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, dst, 0, 0, imm)
-    }
-
-    fn call(func: u32) -> EbpfInstruction {
-        EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, func as i32)
-    }
-
-    fn jeq_zero(reg: u8, offset: usize) -> EbpfInstruction {
-        EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_SRC_IMM, reg, 0, offset as i16, 0)
-    }
-
-    /// `r0 = ((struct bpf_sock *)reg)->family`
-    fn read_sock_family(reg: u8) -> EbpfInstruction {
-        let family_off = offset_of!(bpf_sock, family) as i16;
-        EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, reg, family_off, 0)
-    }
-
-    /// `bpf_sk_release(reg)`
-    fn release_sock(reg: u8) -> [EbpfInstruction; 2] {
-        [mov_reg(1, reg), call(bpf_func_id_BPF_FUNC_sk_release)]
-    }
-
-    /// Appends `return 0`.
-    fn push_return_zero(prog: &mut Vec<EbpfInstruction>) {
-        prog.push(mov_imm(0, 0));
-        prog.push(EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
-    }
-
-    /// Returns a program that acquires a socket with `bpf_sk_lookup_tcp` into `r6`, passes it to
-    /// `bpf_sk_fullsock` and stores the result in `r7`. It then runs `non_null` if `r7` is not
-    /// null and `null` otherwise, and returns 0.
-    fn sk_fullsock_on_lookup_prog(
-        non_null: &[EbpfInstruction],
-        null: &[EbpfInstruction],
-    ) -> Vec<EbpfInstruction> {
-        let tuple_size = size_of::<bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1>() as i32;
-        let mut prog = vec![
-            // Zero-initialize a tuple on the stack: *(u64 *)(r10 - 8) = 0; *(u64 *)(r10 - 16) = 0
-            EbpfInstruction::new(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0),
-            EbpfInstruction::new(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -16, 0),
-            // r2 = r10 - 16
-            mov_reg(2, 10),
-            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_SRC_IMM, 2, 0, 0, -16),
-            // r3 = sizeof(tuple.ipv4), r4 = 0, r5 = 0
-            mov_imm(3, tuple_size),
-            mov_imm(4, 0),
-            mov_imm(5, 0),
-            // r0 = bpf_sk_lookup_tcp(skb, r2, r3, r4, r5)
-            call(bpf_func_id_BPF_FUNC_sk_lookup_tcp),
-            // if r0 == 0 goto exit (no socket was acquired)
-            jeq_zero(0, 5 + non_null.len() + 1 + null.len()),
-            // r6 = r0
-            mov_reg(6, 0),
-            // r7 = bpf_sk_fullsock(r6)
-            mov_reg(1, 6),
-            call(bpf_func_id_BPF_FUNC_sk_fullsock),
-            mov_reg(7, 0),
-            // if r7 == 0 goto null
-            jeq_zero(7, non_null.len() + 1),
-        ];
-        prog.extend_from_slice(non_null);
-        // goto exit
-        prog.push(EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, null.len() as i16, 0));
-        // null:
-        prog.extend_from_slice(null);
-        // exit:
-        push_return_zero(&mut prog);
-        prog
-    }
-
-    /// Returns a program that passes the non-releasable `skb->sk` to `bpf_sk_fullsock`, stores the
-    /// result in `r7`, runs `non_null` if `r7` is not null, and returns 0.
-    fn sk_fullsock_on_skb_sk_prog(non_null: &[EbpfInstruction]) -> Vec<EbpfInstruction> {
-        let sk_off = offset_of!(__sk_buff, __bindgen_anon_2.sk) as i16;
-        let mut prog = vec![
-            // r6 = skb->sk
-            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 1, sk_off, 0),
-            // if r6 == 0 goto exit
-            jeq_zero(6, 4 + non_null.len()),
-            // r7 = bpf_sk_fullsock(r6)
-            mov_reg(1, 6),
-            call(bpf_func_id_BPF_FUNC_sk_fullsock),
-            mov_reg(7, 0),
-            // if r7 == 0 goto exit
-            jeq_zero(7, non_null.len()),
-        ];
-        prog.extend_from_slice(non_null);
-        // exit:
-        push_return_zero(&mut prog);
-        prog
-    }
-
-    #[test]
-    fn test_verify_sk_fullsock() {
-        const SK: u8 = 6;
-        const FULLSOCK: u8 = 7;
-        let [release_sk_0, release_sk_1] = release_sock(SK);
-        let [release_fullsock_0, release_fullsock_1] = release_sock(FULLSOCK);
-
-        let cases: Vec<(&str, Vec<EbpfInstruction>, Option<VerifierErrorKind>)> = vec![
-            (
-                "release the looked-up socket on both branches",
-                sk_fullsock_on_lookup_prog(
-                    &[read_sock_family(FULLSOCK), release_sk_0, release_sk_1],
-                    &release_sock(SK),
-                ),
-                None,
-            ),
-            (
-                "release through the bpf_sk_fullsock result",
-                sk_fullsock_on_lookup_prog(
-                    &[read_sock_family(FULLSOCK), release_fullsock_0, release_fullsock_1],
-                    &release_sock(SK),
-                ),
-                None,
-            ),
-            (
-                "no release when bpf_sk_fullsock returns null",
-                sk_fullsock_on_lookup_prog(&release_sock(SK), &[]),
-                Some(VerifierErrorKind::ResourceLeak),
-            ),
-            (
-                "use of the bpf_sk_fullsock result after releasing the looked-up socket",
-                sk_fullsock_on_lookup_prog(
-                    &[release_sk_0, release_sk_1, read_sock_family(FULLSOCK)],
-                    &release_sock(SK),
-                ),
-                Some(VerifierErrorKind::UseAfterRelease),
-            ),
-            (
-                "use of the looked-up socket after releasing the bpf_sk_fullsock result",
-                sk_fullsock_on_lookup_prog(
-                    &[release_fullsock_0, release_fullsock_1, read_sock_family(SK)],
-                    &release_sock(SK),
-                ),
-                Some(VerifierErrorKind::UseAfterRelease),
-            ),
-            (
-                "release of both the looked-up socket and the bpf_sk_fullsock result",
-                sk_fullsock_on_lookup_prog(
-                    &[release_sk_0, release_sk_1, release_fullsock_0, release_fullsock_1],
-                    &release_sock(SK),
-                ),
-                Some(VerifierErrorKind::DoubleRelease),
-            ),
-            (
-                "bpf_sk_fullsock on skb->sk needs no release",
-                sk_fullsock_on_skb_sk_prog(&[read_sock_family(FULLSOCK)]),
-                None,
-            ),
-            (
-                "release of the bpf_sk_fullsock result for skb->sk",
-                sk_fullsock_on_skb_sk_prog(&release_sock(FULLSOCK)),
-                Some(VerifierErrorKind::HelperArgumentTypeMismatch(0)),
-            ),
-        ];
-
-        for prog_type in [ProgramType::CgroupSkb, ProgramType::SchedCls, ProgramType::SchedAct] {
-            for (name, prog, expected_error) in &cases {
-                let ctx = prog_type
-                    .create_calling_context(AttachType::Unspecified, vec![])
-                    .expect("create calling context");
-                let error = verify_program(prog.clone(), ctx, &mut NullVerifierLogger)
-                    .err()
-                    .map(|e| e.kind);
-                assert_eq!(&error, expected_error, "{prog_type:?}: {name}");
-            }
-        }
     }
 }

@@ -83,7 +83,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "omaha-client-fuchsia_test_packaged_bin",
     testonly = True,
@@ -91,7 +90,6 @@ fx_packaged_binary(
     binary_name = "omaha_client_fuchsia_lib_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "test-driver-manifest",
     testonly = True,
@@ -108,7 +106,6 @@ fx_component_manifest(
 )
 
 # TODO(https://fxbug.dev/574121341): Run in GN too.
-# @bazel2gn:skip
 fx_test_component(
     name = "omaha-client-fuchsia-tests-test-driver",
     compiled_manifest = ":test-driver-manifest",

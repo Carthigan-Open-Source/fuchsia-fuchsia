@@ -798,6 +798,214 @@ fuchsia_test_package("foo-tests") {
 	}
 }`,
 		},
+		{
+			name: "test package with DriverTestRealm component and resource constants",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	components = [":driver"] + DRIVER_TEST_REALM_COMPONENTS,
+	resources = DRIVER_TEST_REALM_RESOURCES,
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_component_manifest("manifest") {
+	manifest = "meta/foo.cml"
+}
+fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	deps = [
+		":driver",
+		"//sdk/lib/driver_test_realm",
+	]
+}`,
+		},
+		{
+			name: "test package with no-driver-manager and test-fshost constants",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	components = DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER + ([":driver"] + TEST_FSHOST_COMPONENTS),
+	resources = DRIVER_TEST_REALM_RESOURCES + [":data"],
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_component_manifest("manifest") {
+	manifest = "meta/foo.cml"
+}
+fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	deps = [
+		"//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager",
+		":driver",
+		"//src/storage/fshost/testing:test-fshost",
+		":data",
+	]
+}`,
+		},
+		{
+			name: "test package keeps other list variables",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	components = [":driver"] + DRIVER_TEST_REALM_COMPONENTS + OTHER_COMPONENTS,
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_component_manifest("manifest") {
+	manifest = "meta/foo.cml"
+}
+fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	deps = [
+		":driver",
+		"//sdk/lib/driver_test_realm",
+	] + OTHER_COMPONENTS
+}`,
+		},
+		{
+			name: "test package omits empty operand for variable plus DRIVER_TEST_REALM_RESOURCES",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	components = OTHER_COMPONENTS + DRIVER_TEST_REALM_COMPONENTS,
+	resources = DRIVER_TEST_REALM_RESOURCES,
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_component_manifest("manifest") {
+	manifest = "meta/foo.cml"
+}
+fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	deps = OTHER_COMPONENTS + [
+		"//sdk/lib/driver_test_realm",
+	]
+}`,
+		},
+		{
+			name: "test package falls back to driver_shared_libraries when DRIVER_TEST_REALM_RESOURCES has no component constant",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	components = [":driver"],
+	resources = DRIVER_TEST_REALM_RESOURCES,
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_component_manifest("manifest") {
+	manifest = "meta/foo.cml"
+}
+fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	deps = [
+		":driver",
+		"//src/devices/bin/driver_manager:driver_shared_libraries",
+	]
+}`,
+		},
+		{
+			name: "test package with DRIVER_TEST_REALM_RESOURCES alone",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	resources = DRIVER_TEST_REALM_RESOURCES,
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_component_manifest("manifest") {
+	manifest = "meta/foo.cml"
+}
+fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	deps = [
+		"//src/devices/bin/driver_manager:driver_shared_libraries",
+	]
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)

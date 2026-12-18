@@ -16,7 +16,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "bin",
     srcs = ["main.cc"],
-    gn_output_name = "echo_server_cpp",
     tags = ["manual"],
     deps = [
         "//examples/components/routing/fidl:echo_cpp",
@@ -73,6 +72,7 @@ fx_package(
     name = "echo_server",
     components = [":echo_server_component"],
     visibility = [
+        "//examples/components/lifecycle:__pkg__",
         "//examples/components/routing:__subpackages__",
         "//examples/components/routing_failed:__pkg__",
     ],

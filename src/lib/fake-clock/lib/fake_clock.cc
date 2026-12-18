@@ -209,7 +209,7 @@ __EXPORT zx_status_t zx_nanosleep(zx_time_t deadline) {
 // the original handle+signals, the other is the eventpair created from the fake-clock service.
 __EXPORT zx_status_t zx_object_wait_one(zx_handle_t handle, zx_signals_t signals,
                                         zx_time_t deadline, zx_signals_t* observed) {
-  if (deadline == ZX_TIME_INFINITE || deadline == 0) {
+  if (deadline == ZX_TIME_INFINITE || deadline <= 0) {
     return _zx_object_wait_one(handle, signals, deadline, observed);
   }
 
@@ -232,6 +232,9 @@ __EXPORT zx_status_t zx_object_wait_one(zx_handle_t handle, zx_signals_t signals
   if (status != ZX_OK) {
     return status;
   }
+  if ((items[1].pending & signals) != 0) {
+    return ZX_OK;
+  }
   if ((items[0].pending & ZX_EVENTPAIR_SIGNALED) != 0) {
     return ZX_ERR_TIMED_OUT;
   }
@@ -244,7 +247,7 @@ __EXPORT zx_status_t zx_object_wait_one(zx_handle_t handle, zx_signals_t signals
 // register all the wait items to it.
 __EXPORT zx_status_t zx_object_wait_many(zx_wait_item_t* items, size_t num_items,
                                          zx_time_t deadline) {
-  if (deadline == ZX_TIME_INFINITE || deadline == 0 || num_items > ZX_WAIT_MANY_MAX_ITEMS) {
+  if (deadline == ZX_TIME_INFINITE || deadline <= 0 || num_items > ZX_WAIT_MANY_MAX_ITEMS) {
     return _zx_object_wait_many(items, num_items, deadline);
   }
   if (num_items == ZX_WAIT_MANY_MAX_ITEMS) {
@@ -309,6 +312,11 @@ __EXPORT zx_status_t zx_object_wait_many(zx_wait_item_t* items, size_t num_items
   if (status != ZX_OK) {
     return status;
   }
+  for (size_t i = 0; i < num_items; i++) {
+    if ((items[i].pending & items[i].waitfor) != 0) {
+      return ZX_OK;
+    }
+  }
   if ((tmp[num_items].pending & ZX_EVENTPAIR_SIGNALED) != 0) {
     return ZX_ERR_TIMED_OUT;
   }
@@ -339,7 +347,7 @@ __EXPORT zx_status_t zx_port_queue(zx_handle_t handle, const zx_port_packet_t* p
 // ZX_TIME_INFINITE.
 __EXPORT zx_status_t zx_port_wait(zx_handle_t handle, zx_time_t deadline,
                                   zx_port_packet_t* packet) {
-  if (deadline == ZX_TIME_INFINITE) {
+  if (deadline == ZX_TIME_INFINITE || deadline <= 0) {
     zx_status_t status = _zx_port_wait(handle, deadline, packet);
     if (status == ZX_OK) {
       TranslateKeyInPacket(*packet);

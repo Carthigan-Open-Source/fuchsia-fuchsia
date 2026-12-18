@@ -42,7 +42,6 @@ rustc_test(
     edition = "2024",
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "zr_host_test",
     binary_name = "zr_test",

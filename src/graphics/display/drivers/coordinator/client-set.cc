@@ -53,7 +53,8 @@ void ClientSet::DispatchLegacyEngineVsync(display::DisplayId display_id,
         client->pending_displayed_config_stamps();
     auto pending_stamps_it =
         std::ranges::find_if(pending_stamps, [&](const Client::ConfigStampPair& pending_stamp) {
-          return pending_stamp.driver_stamp >= driver_config_stamp;
+          return pending_stamp.display_id == display_id &&
+                 pending_stamp.driver_stamp >= driver_config_stamp;
         });
     if (pending_stamps_it != pending_stamps.end() &&
         pending_stamps_it->driver_stamp == driver_config_stamp) {

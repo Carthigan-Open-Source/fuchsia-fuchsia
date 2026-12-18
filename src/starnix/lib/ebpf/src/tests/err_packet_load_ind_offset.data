@@ -13,4 +13,4 @@ exit
 -- mem
 00000000000000000000000000000000
 -- error
-access to unwritten offset
+at PC 6: access to unwritten offset

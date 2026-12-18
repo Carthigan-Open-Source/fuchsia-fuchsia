@@ -2,14 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/assembly/bootfs_files_for_assembly.gni")
-
-# Binary BootFS assembly inputs stay in GN until Bazel BootFS binary support
-# lands.
-bootfs_files_for_assembly("bootfs") {
-  deps = [ ":blktest" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -44,7 +36,9 @@ executable("blktest") {
   configs += [ "//build/config/lto:no-fat-lto-objects-linking" ]
   visibility = [
     ":*",
+    "//src/devices/block/bin:*",
     "//src/devices/block/drivers/ftl/tests:*",
+    "//src/devices/block/drivers/ufs/test/e2e:*",
     "//src/devices/block/drivers/usb-mass-storage:*",
   ]
   deps = [

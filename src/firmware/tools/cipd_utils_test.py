@@ -14,7 +14,8 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 from unittest import mock
 
 import cipd_utils

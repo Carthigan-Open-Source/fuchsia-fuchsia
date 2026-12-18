@@ -324,8 +324,6 @@ TEST_F(PowerLibTest, AddElementDescWithInitialLevel) {
 
   RunLoopUntil([&schema_received] { return schema_received.load(std::memory_order_acquire); });
   ASSERT_TRUE(received_schema.has_value());
-  // The ElementDesc overload never sends a Lessor channel (Topology.Lease replaces it).
-  EXPECT_FALSE(received_schema->lessor_channel().has_value());
   EXPECT_EQ(received_schema->initial_current_level(), static_cast<uint8_t>(2));
   ASSERT_TRUE(received_schema->initial_lease_token().has_value());
   ASSERT_TRUE(desc.initial_lease_token_client->is_valid());

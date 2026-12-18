@@ -420,12 +420,18 @@ def _process_metrics_and_get_total_time(
                     else 0.0
                 )
 
+                # Normalized work as a percentage of what this CPU could do
+                # running at its top rate (1000) for the whole wall-clock
+                # window. The denominator is wall-clock time, not the rate
+                # integrated over the window: that integral includes idle
+                # time, so it would grow whenever an idle CPU holds a higher
+                # operating point even though the work is unchanged.
                 normalized_duration = stats.normalized_duration
                 normalized_percent = (
                     normalized_duration
-                    / durations.cpu_to_total_normalized_duration[cpu]
+                    / durations.cpu_to_total_duration[cpu]
                     * 100
-                    if durations.cpu_to_total_normalized_duration[cpu] > 0
+                    if durations.cpu_to_total_duration[cpu] > 0
                     else 0.0
                 )
 
@@ -591,8 +597,6 @@ class DurationsBreakdown:
         )
         # Map of CPU to total duration used (ms).
         self.cpu_to_total_duration: dict[int, float] = {}
-        # Map of CPU to total normalized duration used (ms).
-        self.cpu_to_total_normalized_duration: dict[int, float] = {}
         self.cpu_to_skipped_duration: dict[int, float] = {}
         self.min_timestamp: float = sys.float_info.max
         self.max_timestamp: float = 0
@@ -621,21 +625,11 @@ class DurationsBreakdown:
         self.cpu_to_total_duration[cpu] = total_duration
 
         if rate_timeline:
-            virtual_slices = rate_timeline.get_virtual_slices(
-                smallest_timestamp, largest_timestamp
-            )
-            self.cpu_to_total_normalized_duration[cpu] = sum(
-                s.duration * (s.rate / _DEFAULT_PROCESSING_RATE)
-                for s in virtual_slices
-            )
             timestamps = rate_timeline._timestamps
             rate_values = rate_timeline._rate_values
             rate_strs = rate_timeline._rate_strs
             n_rates = len(timestamps)
         else:
-            self.cpu_to_total_normalized_duration[cpu] = (
-                largest_timestamp - smallest_timestamp
-            )
             timestamps = []
             rate_values = []
             rate_strs = []

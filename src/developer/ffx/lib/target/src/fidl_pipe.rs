@@ -34,7 +34,7 @@ pub struct FidlPipe {
     host_ssh_address: Option<HostAddr>,
 }
 
-pub fn create_overnet_socket(
+fn create_overnet_socket(
     node: Arc<overnet_core::Router>,
 ) -> Result<overnet_core::handle::AsyncSocket, io::Error> {
     let (local_socket, remote_socket) = overnet_core::handle::Socket::create_stream();

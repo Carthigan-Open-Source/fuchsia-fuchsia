@@ -26,7 +26,7 @@ use fidl_fuchsia_driver_metadata as fmetadata;
 use fidl_fuchsia_hardware_spi_businfo as fspi_businfo;
 use fidl_next::{Request, Responder};
 use fidl_next_fuchsia_hardware_clock::{self as fclock, ClockServerHandler};
-use fidl_next_fuchsia_hardware_gpio as fgpio;
+use fidl_next_fuchsia_hardware_gpio::{self as fgpio, GpioServerHandler};
 use fidl_next_fuchsia_hardware_platform_device as fdevice;
 use fidl_next_fuchsia_hardware_powerdomain::{self as fpowerdomain, DomainServerHandler};
 use fidl_next_fuchsia_hardware_sharedmemory as fsharedmemory;
@@ -2919,4 +2919,406 @@ async fn test_multi_fifo_transfer_zero_rx_headroom_boundary() {
     assert_eq!(read_reg(&drv.mapping, 0x2c), 0); // IMR masked on completion
 
     drv.stop().await;
+}
+
+#[fuchsia::test]
+async fn test_lock_bus() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
+    let drv = env.start().await;
+
+    // Locking the bus asserts CS low and prevents autosuspend.
+    drv.set_autosuspend_delay(Some(zx::MonotonicDuration::from_millis(1))).await;
+    drv.client.lock_bus(0).await.unwrap().unwrap();
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+    fasync::Timer::new(fasync::MonotonicInstant::after(zx::MonotonicDuration::from_millis(20)))
+        .await;
+    assert!(drv.is_powered().await, "must not autosuspend while bus is locked");
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+    assert_eq!(drv.client.lock_bus(0).await.unwrap().unwrap_err(), zx::Status::BAD_STATE);
+
+    // Transfers while the bus is locked keep the chip select asserted.
+    let txdata = vec![1u8, 2, 3, 4, 5];
+    for _ in 0..2 {
+        write_reg(&drv.mapping, 0x24, 0x0); // RXFLR
+        write_reg(&drv.mapping, 0x20, 0x0); // TXFLR
+        write_reg(&drv.mapping, 0x30, 0x01); // ISR.TXEIS
+        drv.env.irq.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger IRQ");
+
+        let exchange_future = std::pin::pin!(drv.client.exchange_vector(0, &txdata));
+        let untriggered = std::pin::pin!(fasync::OnSignals::new(
+            &drv.env.irq,
+            zx::Signals::VIRTUAL_INTERRUPT_UNTRIGGERED,
+        ));
+        let exchange_future = match future::select(exchange_future, untriggered).await {
+            Either::Left((res, _)) => panic!("exchange_vector completed prematurely: {:?}", res),
+            Either::Right((res, rem)) => {
+                res.expect("Failed to wait for untriggered signal");
+                rem
+            }
+        };
+        assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+        write_reg(&drv.mapping, 0x24, txdata.len() as u32); // RXFLR
+        write_reg(&drv.mapping, 0x30, 0x10); // ISR.RXFIS
+        drv.env.irq.trigger(zx::BootInstant::from_nanos(2)).expect("Failed to trigger RX IRQ");
+        let res = exchange_future.await.unwrap().unwrap();
+        assert_eq!(res.rxdata.len(), txdata.len());
+        assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+    }
+
+    // Transfers to another chip select (including zero-length loopback) are rejected while locked,
+    // while invalid chip selects still return NOT_FOUND.
+    assert_eq!(
+        drv.client
+            .exchange_vector(fspiimpl::LOOPBACK_CHIP_SELECT, &txdata)
+            .await
+            .unwrap()
+            .unwrap_err(),
+        zx::Status::BAD_STATE
+    );
+    assert_eq!(
+        drv.client
+            .exchange_vector(fspiimpl::LOOPBACK_CHIP_SELECT, &[] as &[u8])
+            .await
+            .unwrap()
+            .unwrap_err(),
+        zx::Status::BAD_STATE
+    );
+    assert_eq!(
+        drv.client.exchange_vector(1, &txdata).await.unwrap().unwrap_err(),
+        zx::Status::NOT_FOUND
+    );
+    assert_eq!(
+        drv.client.exchange_vector(1, &[] as &[u8]).await.unwrap().unwrap_err(),
+        zx::Status::NOT_FOUND
+    );
+
+    // Unsupported and invalid chip selects.
+    assert_eq!(
+        drv.client.lock_bus(fspiimpl::LOOPBACK_CHIP_SELECT).await.unwrap().unwrap_err(),
+        zx::Status::NOT_SUPPORTED
+    );
+    assert_eq!(drv.client.lock_bus(1).await.unwrap().unwrap_err(), zx::Status::NOT_FOUND);
+    assert_eq!(
+        drv.client.unlock_bus(fspiimpl::LOOPBACK_CHIP_SELECT).await.unwrap().unwrap_err(),
+        zx::Status::NOT_SUPPORTED
+    );
+    assert_eq!(drv.client.unlock_bus(1).await.unwrap().unwrap_err(), zx::Status::NOT_FOUND);
+
+    // Unlocking deasserts CS and re-arms autosuspend.
+    drv.client.unlock_bus(0).await.unwrap().unwrap();
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
+    assert_eq!(drv.client.unlock_bus(0).await.unwrap().unwrap_err(), zx::Status::BAD_STATE);
+
+    // Wait for autosuspend to fire now that the bus is unlocked.
+    let deadline = fasync::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(2));
+    while drv.is_powered().await {
+        assert!(fasync::MonotonicInstant::now() < deadline, "did not autosuspend after unlock");
+        fasync::Timer::new(fasync::MonotonicInstant::after(zx::MonotonicDuration::from_millis(5)))
+            .await;
+    }
+
+    // Invalid lock_bus / unlock_bus calls while runtime-suspended must fail without powering up.
+    assert_eq!(drv.client.unlock_bus(0).await.unwrap().unwrap_err(), zx::Status::BAD_STATE);
+    assert_eq!(drv.client.unlock_bus(1).await.unwrap().unwrap_err(), zx::Status::NOT_FOUND);
+    assert_eq!(
+        drv.client.unlock_bus(fspiimpl::LOOPBACK_CHIP_SELECT).await.unwrap().unwrap_err(),
+        zx::Status::NOT_SUPPORTED
+    );
+    assert_eq!(drv.client.lock_bus(1).await.unwrap().unwrap_err(), zx::Status::NOT_FOUND);
+    assert_eq!(
+        drv.client.lock_bus(fspiimpl::LOOPBACK_CHIP_SELECT).await.unwrap().unwrap_err(),
+        zx::Status::NOT_SUPPORTED
+    );
+    assert!(!drv.is_powered().await, "failed lock/unlock must not power up controller");
+
+    // Client disconnect (ReleaseRegisteredVmos) while holding the lock unlocks the bus, deasserts
+    // CS, and re-arms autosuspend.
+    drv.client.lock_bus(0).await.unwrap().unwrap();
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+    drv.client.release_registered_vmos(1).await.unwrap();
+    assert_eq!(drv.client.lock_bus(0).await.unwrap().unwrap_err(), zx::Status::BAD_STATE);
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+    drv.client.release_registered_vmos(0).await.unwrap();
+    assert_eq!(drv.client.unlock_bus(0).await.unwrap().unwrap_err(), zx::Status::BAD_STATE);
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
+    let deadline = fasync::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(2));
+    while drv.is_powered().await {
+        assert!(
+            fasync::MonotonicInstant::now() < deadline,
+            "did not autosuspend after release_registered_vmos unlocked bus"
+        );
+        fasync::Timer::new(fasync::MonotonicInstant::after(zx::MonotonicDuration::from_millis(5)))
+            .await;
+    }
+
+    // Disable autosuspend and verify normal transfers toggle CS again.
+    drv.set_autosuspend_delay(None).await;
+    drv.transfer().await;
+
+    // Suspending while locked unlocks and deasserts CS; unlock_bus after resume fails without
+    // powering up.
+    drv.client.lock_bus(0).await.unwrap().unwrap();
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+    drv.started_driver.suspend_driver().await.expect("system_suspend failed");
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
+    assert!(!drv.is_powered().await);
+    drv.started_driver.resume_driver(None).await.expect("system_resume failed");
+    assert_eq!(drv.client.unlock_bus(0).await.unwrap().unwrap_err(), zx::Status::BAD_STATE);
+    assert!(!drv.is_powered().await);
+    drv.client.lock_bus(0).await.unwrap().unwrap();
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+    drv.client.unlock_bus(0).await.unwrap().unwrap();
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
+
+    drv.stop().await;
+}
+
+#[fuchsia::test]
+async fn test_lock_bus_without_cs_gpio_not_supported() {
+    let mut service_fs = ServiceFs::new();
+    let scope = fasync::Scope::new_with_name("test_lock_bus_no_cs");
+
+    let pdev = FakePDev::new();
+    let metadata = fspi_businfo::SpiBusMetadata {
+        channels: Some(vec![fspi_businfo::SpiChannel {
+            cs: Some(0),
+            max_frequency_hz: Some(20_000_000),
+            ..Default::default()
+        }]),
+        bus_id: Some(0),
+        ..Default::default()
+    };
+    pdev.add_metadata(
+        fspi_businfo::SpiBusMetadata::SERIALIZABLE_NAME,
+        fidl::persist(&metadata).unwrap(),
+    );
+
+    let vmo = Vmo::create(0x100).unwrap();
+    vmo.set_cache_policy(zx::CachePolicy::UnCachedDevice).unwrap();
+    let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+    let mut pdev_config: fake_pdev::Config = Default::default();
+    pdev_config
+        .mmios
+        .insert(0, fdevice::natural::Mmio { offset: Some(0), size: Some(0x100), vmo: Some(dup) });
+    pdev_config.use_fake_irq = true;
+    pdev.set_config(pdev_config);
+
+    let powerdomain = FakePowerDomain::new();
+    let clock_bus = FakeClock::new();
+    clock_bus.set_rate(200_000_000);
+    let clock_regs = FakeClock::new();
+    let reset = FakeReset::new();
+
+    let mut harness = TestHarness::<DwSpiDriver>::new()
+        .add_offer(pdev.serve(&mut service_fs, scope.to_handle(), "pdev"))
+        .add_offer(powerdomain.serve(&mut service_fs, scope.to_handle(), "power-domain"))
+        .add_offer(clock_bus.serve(&mut service_fs, scope.to_handle(), "bus"))
+        .add_offer(clock_regs.serve(&mut service_fs, scope.to_handle(), "registers"))
+        .add_offer(reset.serve(&mut service_fs, scope.to_handle(), "reset"))
+        .set_driver_incoming(service_fs);
+
+    let dispatcher = fdf_fidl::FidlExecutor::from(harness.dispatcher().clone());
+    let started_driver = harness.start_driver().await.expect("Failed to start driver");
+    let spi_service: fdf_component::ServiceInstance<fspiimpl::Service> =
+        started_driver.driver_outgoing().service().connect_next().unwrap();
+    let (client_end, server_end) = fdf_fidl::create_channel();
+    spi_service.device(server_end).unwrap();
+    let client = client_end.spawn_on(&dispatcher);
+
+    assert_eq!(client.lock_bus(0).await.unwrap().unwrap_err(), zx::Status::NOT_SUPPORTED);
+    assert_eq!(client.unlock_bus(0).await.unwrap().unwrap_err(), zx::Status::NOT_SUPPORTED);
+
+    started_driver.stop_driver().await;
+}
+
+struct FailingGpioState {
+    buffer_mode: fgpio::BufferMode,
+    fail_with: Option<zx::Status>,
+}
+
+struct FailingGpio {
+    state: Arc<Mutex<FailingGpioState>>,
+}
+
+impl FailingGpio {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FailingGpioState {
+                buffer_mode: fgpio::BufferMode::Input,
+                fail_with: None,
+            })),
+        }
+    }
+
+    fn set_fail_with(&self, status: Option<zx::Status>) {
+        self.state.lock().fail_with = status;
+    }
+
+    fn buffer_mode(&self) -> fgpio::BufferMode {
+        self.state.lock().buffer_mode
+    }
+
+    fn serve<O: ServiceObjTrait>(
+        &self,
+        service_fs: &mut ServiceFs<O>,
+        scope: fasync::ScopeHandle,
+        instance_name: &str,
+    ) -> fdf_component::Offer {
+        struct Service {
+            state: Arc<Mutex<FailingGpioState>>,
+            scope: fasync::ScopeHandle,
+        }
+        impl fgpio::ServiceHandler for Service {
+            fn device(&self, server_end: fidl_next::ServerEnd<fgpio::Gpio>) {
+                server_end.spawn_on(Server { state: self.state.clone() }, &self.scope);
+            }
+        }
+        struct Server {
+            state: Arc<Mutex<FailingGpioState>>,
+        }
+        impl GpioServerHandler for Server {
+            async fn read(&mut self, responder: Responder<fgpio::gpio::Read>) {
+                let _ = responder.respond(false).await;
+            }
+
+            async fn set_buffer_mode(
+                &mut self,
+                request: Request<fgpio::gpio::SetBufferMode>,
+                responder: Responder<fgpio::gpio::SetBufferMode>,
+            ) {
+                let fail_with = {
+                    let mut state = self.state.lock();
+                    if state.fail_with.is_none() {
+                        state.buffer_mode = request.payload().mode;
+                    }
+                    state.fail_with
+                };
+                match fail_with {
+                    Some(status) => {
+                        let _ = responder.respond_err(status).await;
+                    }
+                    None => {
+                        let _ = responder.respond(()).await;
+                    }
+                }
+            }
+
+            async fn get_interrupt(
+                &mut self,
+                _request: Request<fgpio::gpio::GetInterrupt>,
+                responder: Responder<fgpio::gpio::GetInterrupt>,
+            ) {
+                let _ = responder.respond_err(zx::Status::NOT_SUPPORTED).await;
+            }
+
+            async fn configure_interrupt(
+                &mut self,
+                _request: Request<fgpio::gpio::ConfigureInterrupt>,
+                responder: Responder<fgpio::gpio::ConfigureInterrupt>,
+            ) {
+                let _ = responder.respond(()).await;
+            }
+
+            async fn release_interrupt(
+                &mut self,
+                responder: Responder<fgpio::gpio::ReleaseInterrupt>,
+            ) {
+                let _ = responder.respond(()).await;
+            }
+        }
+
+        fdf_component::ServiceOffer::<fgpio::Service>::new_next()
+            .add_default_named_next(
+                service_fs,
+                instance_name,
+                Service { state: self.state.clone(), scope },
+            )
+            .build_zircon_offer_next()
+    }
+}
+
+#[fuchsia::test]
+async fn test_lock_bus_gpio_error() {
+    let mut service_fs = ServiceFs::new();
+    let scope = fasync::Scope::new_with_name("test_lock_bus_gpio_error");
+
+    let pdev = FakePDev::new();
+    let metadata = fspi_businfo::SpiBusMetadata {
+        channels: Some(vec![fspi_businfo::SpiChannel {
+            cs: Some(0),
+            max_frequency_hz: Some(20_000_000),
+            ..Default::default()
+        }]),
+        bus_id: Some(0),
+        ..Default::default()
+    };
+    pdev.add_metadata(
+        fspi_businfo::SpiBusMetadata::SERIALIZABLE_NAME,
+        fidl::persist(&metadata).unwrap(),
+    );
+
+    let vmo = Vmo::create(0x100).unwrap();
+    vmo.set_cache_policy(zx::CachePolicy::UnCachedDevice).unwrap();
+    let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+    let mut pdev_config: fake_pdev::Config = Default::default();
+    pdev_config
+        .mmios
+        .insert(0, fdevice::natural::Mmio { offset: Some(0), size: Some(0x100), vmo: Some(dup) });
+    pdev_config.use_fake_irq = true;
+    pdev.set_config(pdev_config);
+
+    let powerdomain = FakePowerDomain::new();
+    let clock_bus = FakeClock::new();
+    clock_bus.set_rate(200_000_000);
+    let clock_regs = FakeClock::new();
+    let reset = FakeReset::new();
+    let gpio = FailingGpio::new();
+
+    let mut harness = TestHarness::<DwSpiDriver>::new()
+        .add_offer(pdev.serve(&mut service_fs, scope.to_handle(), "pdev"))
+        .add_offer(powerdomain.serve(&mut service_fs, scope.to_handle(), "power-domain"))
+        .add_offer(clock_bus.serve(&mut service_fs, scope.to_handle(), "bus"))
+        .add_offer(clock_regs.serve(&mut service_fs, scope.to_handle(), "registers"))
+        .add_offer(reset.serve(&mut service_fs, scope.to_handle(), "reset"))
+        .add_offer(gpio.serve(&mut service_fs, scope.to_handle(), "cs-0"))
+        .set_driver_incoming(service_fs);
+
+    let dispatcher = fdf_fidl::FidlExecutor::from(harness.dispatcher().clone());
+    let started_driver = harness.start_driver().await.expect("Failed to start driver");
+    let spi_service: fdf_component::ServiceInstance<fspiimpl::Service> =
+        started_driver.driver_outgoing().service().connect_next().unwrap();
+    let (client_end, server_end) = fdf_fidl::create_channel();
+    spi_service.device(server_end).unwrap();
+    let client = client_end.spawn_on(&dispatcher);
+
+    // Domain-level GPIO failure during lock_bus propagates the status and does not lock.
+    gpio.set_fail_with(Some(zx::Status::IO_REFUSED));
+    assert_eq!(client.lock_bus(0).await.unwrap().unwrap_err(), zx::Status::IO_REFUSED);
+    assert_eq!(client.unlock_bus(0).await.unwrap().unwrap_err(), zx::Status::BAD_STATE);
+
+    // Succeed locking the bus, then fail GPIO deassertion on unlock_bus: lock state must remain
+    // held so the caller can retry and other chip selects stay blocked.
+    gpio.set_fail_with(None);
+    client.lock_bus(0).await.unwrap().unwrap();
+    assert_eq!(gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+
+    gpio.set_fail_with(Some(zx::Status::IO_REFUSED));
+    assert_eq!(client.unlock_bus(0).await.unwrap().unwrap_err(), zx::Status::IO_REFUSED);
+    assert_eq!(gpio.buffer_mode(), fgpio::BufferMode::OutputLow);
+    assert_eq!(client.lock_bus(0).await.unwrap().unwrap_err(), zx::Status::BAD_STATE);
+    assert_eq!(
+        client
+            .exchange_vector(fspiimpl::LOOPBACK_CHIP_SELECT, &[] as &[u8])
+            .await
+            .unwrap()
+            .unwrap_err(),
+        zx::Status::BAD_STATE
+    );
+
+    // Retrying unlock_bus once GPIO recovers succeeds and deasserts CS.
+    gpio.set_fail_with(None);
+    client.unlock_bus(0).await.unwrap().unwrap();
+    assert_eq!(gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
+
+    started_driver.stop_driver().await;
 }

@@ -25,6 +25,7 @@ rustc_library(
         "//src/developer/ffx:__subpackages__",
     ],
     deps = [
+        "//src/developer/ffx/lib/fastboot/plan:lib",
         "//src/lib/assembly/partitions_config",
         "//src/lib/assembly/product_bundle",
         "//third_party/rust_crates/vendor:log",

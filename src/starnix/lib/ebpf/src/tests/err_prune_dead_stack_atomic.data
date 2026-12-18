@@ -9,4 +9,4 @@ lock add [%r10-8], %r2
 mov %r0, 0
 exit
 -- error
-reading unwritten value from the stack
+at PC 4: reading unwritten value from the stack

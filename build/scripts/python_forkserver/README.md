@@ -139,7 +139,7 @@ Everything else fails the action, with a message saying what to do (usually,
 how to turn the forkserver off):
 
 * the server isn't running, closes the connection, or doesn't answer within
-  2 s,
+  30 s,
 * the client's stdin, stdout, or stderr is closed, or
 * the request comes from another working directory than the one the server
   warmed up in (for example, a nested build).

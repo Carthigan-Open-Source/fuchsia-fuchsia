@@ -5206,9 +5206,17 @@ impl Crypt for UnwrapCountingCrypt {
         wrapping_key_id: WrappingKeyId,
         object_type: ObjectType,
         flags: fio::FscryptPolicyFlags,
+        filenames_mode: fio::FscryptFilenamesMode,
     ) -> Result<(EncryptionKey, UnwrappedKey), zx::Status> {
-        Crypt::create_key_with_id(self.inner.as_ref(), owner, wrapping_key_id, object_type, flags)
-            .await
+        Crypt::create_key_with_id(
+            self.inner.as_ref(),
+            owner,
+            wrapping_key_id,
+            object_type,
+            flags,
+            filenames_mode,
+        )
+        .await
     }
 
     async fn unwrap_key(

@@ -268,6 +268,9 @@ std::vector<zx_handle_disposition_t> FixHandleDisposition(zx_handle_disposition_
   // client would expect. We need to copy this because the client may intend to
   // check that the types and results match in tests.
   std::vector<zx_handle_disposition_t> filtered_handles;
+  if (handles == nullptr) {
+    return filtered_handles;
+  }
   for (uint32_t i = 0; i < num_handles; i++) {
     filtered_handles.push_back(handles[i]);
     if (fake_object::FakeHandleTable::IsValidFakeHandle(handles[i].handle)) {
@@ -280,6 +283,9 @@ std::vector<zx_handle_disposition_t> FixHandleDisposition(zx_handle_disposition_
 // Fake handles coming from the other side of a channel write will be of type ZX_OBJ_TYPE_VMO
 // and must be adjusted back into their correct fake type before being handed to the caller.
 void FixIncomingHandleTypes(zx_handle_info_t* handles, uint32_t num_handles) {
+  if (handles == nullptr) {
+    return;
+  }
   for (uint32_t i = 0; i < num_handles; i++) {
     if (fake_object::FakeHandleTable::IsValidFakeHandle(handles[i].handle)) {
       zx::result fake_object = fake_object::FakeHandleTable().Get(handles[i].handle);
@@ -295,12 +301,16 @@ zx_status_t zx_channel_write_etc(zx_handle_t handle, uint32_t options, const voi
                                  uint32_t num_bytes, zx_handle_disposition_t* handles,
                                  uint32_t num_handles) {
   auto filtered_handles = FixHandleDisposition(handles, num_handles);
+  zx_handle_disposition_t* write_handles =
+      filtered_handles.empty() ? handles : filtered_handles.data();
   zx_status_t status = REAL_SYSCALL(zx_channel_write_etc)(handle, options, bytes, num_bytes,
-                                                          filtered_handles.data(), num_handles);
+                                                          write_handles, num_handles);
   // Copy the results back from the real syscall's results since the client
   // still expects real results from valid handles.
-  for (uint32_t i = 0; i < num_handles; i++) {
-    handles[i].result = filtered_handles[i].result;
+  if (handles != nullptr && !filtered_handles.empty()) {
+    for (uint32_t i = 0; i < num_handles; i++) {
+      handles[i].result = filtered_handles[i].result;
+    }
   }
   return status;
 }
@@ -311,20 +321,26 @@ zx_status_t zx_channel_call_etc(zx_handle_t handle, uint32_t options, zx_time_t 
                                 uint32_t* actual_handles) {
   zx_channel_call_etc_args_t real_args = *args;
   auto filtered_handles = FixHandleDisposition(real_args.wr_handles, real_args.wr_num_handles);
-  real_args.wr_handles = filtered_handles.data();
+  if (!filtered_handles.empty()) {
+    real_args.wr_handles = filtered_handles.data();
+  }
   zx_status_t status = REAL_SYSCALL(zx_channel_call_etc)(handle, options, deadline, &real_args,
                                                          actual_bytes, actual_handles);
   // Copy the results back from the real syscall's results since the client
   // still expects real results from valid handles.
-  for (uint32_t i = 0; i < real_args.wr_num_handles; i++) {
-    args->wr_handles[i].result = real_args.wr_handles[i].result;
+  if (args->wr_handles != nullptr && !filtered_handles.empty()) {
+    for (uint32_t i = 0; i < real_args.wr_num_handles; i++) {
+      args->wr_handles[i].result = real_args.wr_handles[i].result;
+    }
   }
 
   if (status != ZX_OK) {
     return status;
   }
 
-  FixIncomingHandleTypes(args->rd_handles, *actual_handles);
+  if (actual_handles != nullptr) {
+    FixIncomingHandleTypes(args->rd_handles, std::min(args->rd_num_handles, *actual_handles));
+  }
   return status;
 }
 
@@ -332,13 +348,15 @@ __EXPORT
 zx_status_t zx_channel_read_etc(zx_handle_t handle, uint32_t options, void* bytes,
                                 zx_handle_info_t* handles, uint32_t num_bytes, uint32_t num_handles,
                                 uint32_t* actual_bytes, uint32_t* actual_handles) {
-  zx_status_t status = REAL_SYSCALL(zx_channel_read_etc)(handle, options, bytes, handles, num_bytes,
-                                                         num_handles, actual_bytes, actual_handles);
+  uint32_t local_actual_handles = 0;
+  uint32_t* actual_handles_out = actual_handles ? actual_handles : &local_actual_handles;
+  zx_status_t status = REAL_SYSCALL(zx_channel_read_etc)(
+      handle, options, bytes, handles, num_bytes, num_handles, actual_bytes, actual_handles_out);
   if (status != ZX_OK) {
     return status;
   }
 
-  FixIncomingHandleTypes(handles, std::min(num_handles, *actual_handles));
+  FixIncomingHandleTypes(handles, std::min(num_handles, *actual_handles_out));
   return status;
 }
 

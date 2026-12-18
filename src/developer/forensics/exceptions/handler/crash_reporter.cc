@@ -70,6 +70,9 @@ void ResetException(async_dispatcher_t* dispatcher, zx::exception exception,
 
 // Returns true if the process is terminated.
 bool IsProcessTerminated(zx::process& crashed_process) {
+  if (!crashed_process.is_valid()) {
+    return false;
+  }
   zx_info_process_t process_info;
   if (const zx_status_t status = crashed_process.get_info(ZX_INFO_PROCESS, &process_info,
                                                           sizeof(process_info), nullptr, nullptr);
@@ -180,8 +183,12 @@ void CrashReporter::Send(SendRequest& request, SendCompleter::Sync& completer) {
           ? wake_lease_->Acquire(kWakeLeaseAcquisitionTimeout)
           : fpromise::make_result_promise<LeaseToken, Error>(fpromise::ok(LeaseToken()));
 
-  const zx_koid_t thread_koid = fsl::GetKoid(request.crashed_thread().get());
-  const zx_koid_t process_koid = fsl::GetKoid(request.crashed_process().get());
+  const zx_koid_t thread_koid = request.crashed_thread().is_valid()
+                                    ? fsl::GetKoid(request.crashed_thread().get())
+                                    : ZX_KOID_INVALID;
+  const zx_koid_t process_koid = request.crashed_process().is_valid()
+                                     ? fsl::GetKoid(request.crashed_process().get())
+                                     : ZX_KOID_INVALID;
 
   auto join = fpromise::join_promises(
       std::move(wake_lease_promise),

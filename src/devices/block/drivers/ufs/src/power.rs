@@ -8127,4 +8127,89 @@ pub mod tests {
         drop(power);
         phy_task.await;
     }
+
+    #[fuchsia::test]
+    fn test_post_link_startup_delay_gates_nop_out_and_skips_when_absent() {
+        use crate::constants::REGISTER_POLL_INTERVAL;
+        use crate::testing::nop_in;
+        use crate::upiu::{NopOutUpiu, UpiuTransactionCode};
+
+        let run_case = |delay_us: u32, use_reset_hardware: bool| {
+            let mut exec = fasync::TestExecutor::new_with_fake_time();
+            let t0 = fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get());
+            exec.set_fake_time(t0);
+
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let mut uic_regs = uic_hardware(&mmio_vmo, HCS_DEVICE_PRESENT);
+            let quirks = HostQuirks::for_pdev().with_post_link_startup_delay_us(delay_us);
+            let power =
+                PowerControl::new(DeviceManager::new(quirks), Arc::clone(&processor), None, ());
+            let Poll::Ready(mut p) = exec.run_until_stalled(&mut pin!(power.lock())) else {
+                panic!("uncontended power lock stalled");
+            };
+
+            let mut bring_up_fut = pin!(async {
+                if use_reset_hardware {
+                    p.reset_hardware().await.map_err(|err| ("reset_hardware", err))
+                } else {
+                    p.reset_link_and_init_device().await
+                }
+            });
+
+            // Drive until `DME_LINKSTARTUP` is issued and waiting on `REGISTER_POLL_INTERVAL`.
+            assert!(exec.run_until_stalled(&mut bring_up_fut).is_pending());
+            assert_eq!(uic_opcode(&uic_regs), UicCommandOpcode::DmeLinkStartup as u32);
+            assert_eq!(utp.doorbell(), 0);
+
+            // Complete `DME_LINKSTARTUP` and advance past the register poll interval so
+            // `link_startup` observes `IS.UCCS`.
+            complete_uic_command(&mut uic_regs, 0, 0, |is| is.set_uic_link_startup_status(true));
+            let after_lss = t0 + REGISTER_POLL_INTERVAL.into();
+            exec.set_fake_time(after_lss);
+            assert!(exec.wake_expired_timers());
+            assert!(exec.run_until_stalled(&mut bring_up_fut).is_pending());
+
+            if delay_us > 0 {
+                // `NOP OUT` must not be issued before the configured settle delay elapses.
+                assert_eq!(utp.doorbell(), 0);
+                let delay = zx::MonotonicDuration::from_micros(i64::from(delay_us));
+                exec.set_fake_time(
+                    after_lss + (delay - zx::MonotonicDuration::from_micros(1)).into(),
+                );
+                assert!(!exec.wake_expired_timers());
+                assert!(exec.run_until_stalled(&mut bring_up_fut).is_pending());
+                assert_eq!(utp.doorbell(), 0);
+
+                // Reaching the deadline wakes the delay timer and issues `NOP OUT`.
+                exec.set_fake_time(after_lss + delay.into());
+                assert!(exec.wake_expired_timers());
+                assert!(exec.run_until_stalled(&mut bring_up_fut).is_pending());
+            }
+
+            // `NOP OUT` is now in flight on `ADMIN_SLOT`.
+            assert_eq!(utp.doorbell(), 1 << ADMIN_SLOT);
+            let req = utp.request::<NopOutUpiu>(ADMIN_SLOT);
+            assert_eq!(req.header.trans_type, UpiuTransactionCode::NopOut as u8);
+
+            // Complete `NOP OUT`, then fail the next step (`fDeviceInit`) so the future exits
+            // cleanly and releases `ADMIN_SLOT`.
+            utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
+            assert!(exec.run_until_stalled(&mut bring_up_fut).is_pending());
+            assert_eq!(utp.doorbell(), 1 << ADMIN_SLOT);
+            utp.complete(
+                ADMIN_SLOT,
+                &[],
+                OverallCommandStatus::InvalidCommandTableAttributes as u8,
+            );
+            assert!(matches!(exec.run_until_stalled(&mut bring_up_fut), Poll::Ready(Err(_))));
+        };
+
+        // Absent / 0: `NOP OUT` runs immediately after `DME_LINKSTARTUP` without waiting.
+        run_case(0, false);
+        // Non-zero delay on cold bring-up (`reset_link_and_init_device`).
+        run_case(5_000, false);
+        // Non-zero delay on reset / `PowerDown` resume (`reset_hardware`).
+        run_case(5_000, true);
+    }
 }

@@ -52,6 +52,7 @@ mod tests {
                 assert!(!s.skip_firewall_check);
                 assert!(s.label.is_empty());
                 assert_eq!(s.max_run_duration_seconds, None);
+                assert!(!s.enable_nested_virtualization);
             }
             _ => panic!("expected Start subcommand"),
         }
@@ -76,6 +77,7 @@ mod tests {
                 "env=ci",
                 "--max-run-duration-seconds",
                 "7200",
+                "--enable-nested-virtualization",
             ],
         )
         .expect("parsed start with headless options");
@@ -87,6 +89,7 @@ mod tests {
                 assert!(s.skip_firewall_check);
                 assert_eq!(s.label, vec!["managed-by=ffx".to_string(), "env=ci".to_string()]);
                 assert_eq!(s.max_run_duration_seconds, Some(7200));
+                assert!(s.enable_nested_virtualization);
             }
             _ => panic!("expected Start subcommand"),
         }

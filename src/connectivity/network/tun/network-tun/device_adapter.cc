@@ -532,14 +532,15 @@ void DeviceAdapter::ReclaimRxSpace(RxBuffer buffer) __TA_REQUIRES(rx_lock_) {
   });
 }
 
-void DeviceAdapter::OnPortStatusChanged(uint8_t port_id, const PortStatus& new_status) {
+void DeviceAdapter::OnPortStatusChanged(uint8_t port_id, const PortStatus& new_status,
+                                        zx::eventpair wake_lease) {
   port_online_status_[port_id] = new_status.online;
 
   fdf::Arena arena(0u);
   auto wire = fuchsia_hardware_network::wire::PortStatus::Builder(arena);
   new_status.AddToBuilder(wire);
   fidl::OneWayStatus status =
-      device_iface_.buffer(arena)->PortStatusChanged(port_id, wire.Build(), zx::eventpair{});
+      device_iface_.buffer(arena)->PortStatusChanged(port_id, wire.Build(), std::move(wake_lease));
   if (!status.ok()) {
     FX_PLOGST(ERROR, "tun", status.status()) << "failed to report online status change";
     parent_->RequestErrorUnbind();

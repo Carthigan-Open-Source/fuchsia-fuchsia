@@ -153,6 +153,9 @@ class Layer : public IdMappable<std::unique_ptr<Layer>, display::LayerId> {
   // "waiting" (in the context of a specific layer) when that layer appears in a committed config.
   bool HasWaitingImages() const;
 
+  // Retires all waiting images on this layer without modifying the committed image.
+  void ClearWaitingImages();
+
   const display::DriverLayer& committed_driver_layer_config() const {
     return committed_layer_config_;
   }
@@ -190,6 +193,11 @@ class Layer : public IdMappable<std::unique_ptr<Layer>, display::LayerId> {
   WaitingImageList waiting_images_;
 
   fbl::RefPtr<Image> committed_image_;
+
+  // The client config stamp associated with `committed_image_` when it was
+  // activated on this layer.
+  // Effective iff `committed_image_` is non-null.
+  display::ConfigStamp committed_image_config_stamp_ = display::kInvalidConfigStamp;
 
   // Counters used for keeping track of when the layer's images need to be dropped.
   uint64_t draft_image_config_gen_ = 0;

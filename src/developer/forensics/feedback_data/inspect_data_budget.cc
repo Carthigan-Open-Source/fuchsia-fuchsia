@@ -57,7 +57,14 @@ void InspectDataBudget::UpdateBudget(
 
   size_t previous_zip_size = 0;
   for (const auto& [name, size] : file_size_stats) {
+    // Skip opt-in zxdump so it does not shrink future inspect budgets.
+    if (name == kAttachmentStarnixZxdump) {
+      continue;
+    }
     previous_zip_size += size.compressed_bytes;
+  }
+  if (previous_zip_size == 0) {
+    return;
   }
 
   // Online algorithm; there is no guarantee the same input will give us the same output. For

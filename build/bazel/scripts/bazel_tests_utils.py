@@ -87,6 +87,25 @@ class _RuleKind(enum.StrEnum):
 _DEVICE_TEST_KINDS = (_RuleKind.DEVICE_TEST, _RuleKind.BOOTFS_TEST)
 
 
+# LINT.IfChange(test_kinds)
+@enum.unique
+class _TestKind(enum.StrEnum):
+    """The `test_kinds` values accepted by GN `bazel_test_suite()`."""
+
+    BOOTFS = "bootfs"
+    DEVICE = "device"
+    HOST = "host"
+
+
+# LINT.ThenChange(//build/bazel/bazel_test_suite.gni:test_kinds)
+
+# LINT.IfChange(default_test_kinds)
+_DEFAULT_TEST_KINDS = tuple(
+    sorted((_TestKind.BOOTFS, _TestKind.DEVICE, _TestKind.HOST))
+)
+# LINT.ThenChange(//scripts/shac/bazel_lint/checks/no_undiscovered_test_targets.py:default_test_kinds)
+
+
 # Patterns must use normalized package paths (e.g. "//foo", not "@//foo" or
 # "//foo/"), because they're compared as strings with the labels that
 # `bazel query` prints, after `normalize_label()`.
@@ -98,7 +117,7 @@ _UNQUOTED_QUERY_WORD = re.compile(r"[A-Za-z0-9_/.:@*][A-Za-z0-9_/.:@*-]*")
 
 @dataclasses.dataclass(frozen=True, order=True)
 class _GNBazelTestSuite:
-    """The `tests` and `exclude_tests` of one GN `bazel_test_suite()` target."""
+    """The `tests`, `exclude_tests`, and allowed `test_kinds` of one GN `bazel_test_suite()`."""
 
     gn_label: str
 
@@ -108,6 +127,9 @@ class _GNBazelTestSuite:
     # Patterns like `tests`, for tests that `tests` matches but that shouldn't
     # run.
     exclude_tests: tuple[str, ...] = ()
+
+    # Sorted tuple of test kinds that this suite selects.
+    test_kinds: tuple[_TestKind, ...] = _DEFAULT_TEST_KINDS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -197,6 +219,27 @@ class BazelTestsJson:
     inputs: set[Path]
 
 
+def _parse_test_kinds(
+    raw_kinds: Sequence[str] | None, gn_label: str
+) -> tuple[_TestKind, ...]:
+    """Validate and convert `test_kinds` strings into sorted `_TestKind`s."""
+    if raw_kinds is None:
+        return _DEFAULT_TEST_KINDS
+    if not raw_kinds:
+        raise RuntimeError(f"test_kinds in {gn_label} must not be empty.")
+    valid_by_value = {kind.value: kind for kind in _TestKind}
+    test_kinds = set()
+    for kind in raw_kinds:
+        parsed = valid_by_value.get(kind)
+        if parsed is None:
+            valid = ", ".join(sorted(valid_by_value))
+            raise RuntimeError(
+                f"Invalid test_kind {kind!r} in {gn_label}; expected one of: {valid}."
+            )
+        test_kinds.add(parsed)
+    return tuple(sorted(test_kinds))
+
+
 def _load_gn_bazel_test_suites(path: Path) -> Sequence[_GNBazelTestSuite]:
     """Load the `bazel_test_suite(tests = ...)` metadata that GN collected."""
     return tuple(
@@ -204,6 +247,7 @@ def _load_gn_bazel_test_suites(path: Path) -> Sequence[_GNBazelTestSuite]:
             entry["gn_label"],
             tuple(entry["tests"]),
             tuple(entry.get("exclude_tests", [])),
+            _parse_test_kinds(entry.get("test_kinds"), entry["gn_label"]),
         )
         for entry in json.loads(path.read_text())
     )
@@ -431,6 +475,18 @@ def _check_not_test_suite(
         )
 
 
+def _test_kind_of(label: str, query: _DiscoveryQueryResult) -> _TestKind:
+    """Return the `_TestKind` of a discovered test label."""
+    rule_kind = query.kind_by_label[label]
+    if rule_kind == _RuleKind.BOOTFS_TEST:
+        return _TestKind.BOOTFS
+    if rule_kind == _RuleKind.DEVICE_TEST:
+        return _TestKind.DEVICE
+    if rule_kind == _RuleKind.HOST_TEST:
+        return _TestKind.HOST
+    raise AssertionError(f"Unexpected rule kind {rule_kind!r} for {label}")
+
+
 def _resolve_suite_tests(
     suite: _GNBazelTestSuite,
     tests_by_pattern: Mapping[str, Set[str]],
@@ -442,6 +498,7 @@ def _resolve_suite_tests(
         RuntimeError: An entry is a `test_suite()` label or matches no tests.
     """
     matches_by_pattern: dict[str, set[str]] = {}
+    allowed_kinds = frozenset(suite.test_kinds)
     for pattern in suite.tests:
         _check_not_test_suite(pattern, suite.gn_label, query.kind_by_label)
         # Like `bazel test`, a recursive pattern skips "manual" tests, but
@@ -450,9 +507,15 @@ def _resolve_suite_tests(
         matches_by_pattern[pattern] = {
             label
             for label in tests_by_pattern.get(pattern, ())
-            if label not in query.manual_tests or not skip_manual
+            if (label not in query.manual_tests or not skip_manual)
+            and _test_kind_of(label, query) in allowed_kinds
         }
     candidates = set().union(*matches_by_pattern.values())
+    if suite.test_kinds != _DEFAULT_TEST_KINDS:
+        names = ", ".join(suite.test_kinds)
+        kinds_suffix = f" for test_kinds [{names}]"
+    else:
+        kinds_suffix = ""
     excluded: set[str] = set()
     for pattern in suite.exclude_tests:
         _check_not_test_suite(pattern, suite.gn_label, query.kind_by_label)
@@ -462,14 +525,15 @@ def _resolve_suite_tests(
         if not excluded_matches:
             raise RuntimeError(
                 f"Excluded Bazel test pattern '{pattern}' in "
-                f"{suite.gn_label} matched none of the suite's tests."
+                f"{suite.gn_label}{kinds_suffix} matched none of the suite's "
+                "tests."
             )
         excluded |= excluded_matches
     for pattern, matches in matches_by_pattern.items():
         if not matches - excluded:
             raise RuntimeError(
-                f"Bazel test pattern '{pattern}' in {suite.gn_label} "
-                "matched no tests."
+                f"Bazel test pattern '{pattern}' in "
+                f"{suite.gn_label}{kinds_suffix} matched no tests."
             )
     return tuple(sorted(candidates - excluded))
 
@@ -1417,13 +1481,22 @@ def _fx_test_specs(
     cquery_test: Mapping[str, T.Any],
     label: str,
     normalized_label: str,
-) -> tuple[Sequence[TestSpec], str]:
-    """Build tests.json entries and exported manifest path for an `fx_test()` target."""
+) -> tuple[Sequence[TestSpec], tuple[str, ...]]:
+    """Build tests.json entries and exported manifest paths for an `fx_test()` target."""
     # Point consumers at the copy of the package that //build/bazel/target_tests
     # exports to the Ninja build directory, rather than at the Bazel output
     # base, where a later Bazel invocation may delete its files.
     package_manifest = bazel_test_packages.export_path_for_manifest(
         cquery_test["package_manifest_execroot_path"]
+    )
+    dep_package_manifests = (
+        bazel_test_packages.export_path_for_manifest(path)
+        for path in cquery_test.get("package_dep_manifest_execroot_paths", ())
+    )
+    # `package_manifest` must stay first because `test_list_tool` reads
+    # `package_manifests[0]` to inspect the test's own `meta.far`.
+    exported_manifests = tuple(
+        dict.fromkeys((package_manifest, *dep_package_manifests))
     )
     specs: list[TestSpec] = []
     for test_component in cquery_test["test_components"]:
@@ -1439,7 +1512,7 @@ def _fx_test_specs(
             "name": package_url,
             "os": cquery_test["os"],
             "package_url": package_url,
-            "package_manifests": [package_manifest],
+            "package_manifests": list(exported_manifests),
             # TODO(https://fxbug.dev/564574581): Support overriding other test
             # spec fields.
             "log_settings": {
@@ -1463,7 +1536,7 @@ def _fx_test_specs(
         specs.append(
             _make_device_test_spec(cquery_test, test_entry, expects_ssh=True)
         )
-    return tuple(specs), package_manifest
+    return tuple(specs), exported_manifests
 
 
 def _parse_device_cquery_output(
@@ -1525,10 +1598,10 @@ def _parse_device_cquery_output(
                 cquery_test, label, normalized_label
             )
         elif build_rule == "fx_test":
-            target_tests_json, package_manifest = _fx_test_specs(
+            target_tests_json, target_package_manifests = _fx_test_specs(
                 cquery_test, label, normalized_label
             )
-            package_manifests.append(package_manifest)
+            package_manifests.extend(target_package_manifests)
         else:
             raise RuntimeError(
                 f"Unexpected build_rule {build_rule!r} for {label}"

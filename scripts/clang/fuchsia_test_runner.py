@@ -21,7 +21,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, List, Optional
+from typing import ClassVar
 
 
 def check_call_with_logging(
@@ -125,7 +125,7 @@ class TestEnvironment:
     sdk_dir: Path
     target: str
     toolchain_dir: Path
-    local_pb_path: Optional[Path]
+    local_pb_path: Path | None
     use_local_pb: bool
     verbose: bool = False
 
@@ -651,7 +651,7 @@ class TestEnvironment:
     """
 
     # TODO: Change it to LLVM Env Vars
-    TEST_ENV_VARS: ClassVar[List[str]] = [
+    TEST_ENV_VARS: ClassVar[list[str]] = [
         "GTEST_",
     ]
 

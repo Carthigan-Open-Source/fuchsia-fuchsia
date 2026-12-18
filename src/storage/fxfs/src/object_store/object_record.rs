@@ -6,10 +6,11 @@ mod legacy;
 #[cfg(test)]
 pub use legacy::{DirTypeV54, ObjectKeyDataV54, ObjectKindV54};
 pub use legacy::{
-    EncryptionKeyV56, EncryptionKeysV56, ObjectAttributesV49, ObjectItemV56, ObjectItemV59,
-    ObjectItemV62, ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectItemV68, ObjectKeyDataV63,
-    ObjectKeyV54, ObjectKeyV63, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62,
-    ObjectValueV65, ObjectValueV66, ObjectValueV68,
+    DirTypeV59, EncryptionKeyV56, EncryptionKeyV69, EncryptionKeysV56, EncryptionKeysV69,
+    FscryptDirInfoV59, ObjectAttributesV49, ObjectItemV56, ObjectItemV59, ObjectItemV62,
+    ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectItemV68, ObjectItemV69, ObjectKeyDataV63,
+    ObjectKeyV54, ObjectKeyV63, ObjectKindV59, ObjectKindV62, ObjectValueV56, ObjectValueV59,
+    ObjectValueV62, ObjectValueV65, ObjectValueV66, ObjectValueV68, ObjectValueV69,
 };
 
 // TODO(https://fxbug.dev/294069602): need validation after deserialization.
@@ -806,8 +807,8 @@ impl From<Timestamp> for std::time::Duration {
     }
 }
 
-pub type ObjectKind = ObjectKindV62;
-pub type DirType = DirTypeV59;
+pub type ObjectKind = ObjectKindV70;
+pub type DirType = DirTypeV70;
 
 /// The default fscrypt policy flags implied for legacy fscrypt-encrypted nodes in Fxfs: 16-byte
 /// filename padding (`PAD_16`).
@@ -832,6 +833,8 @@ impl FscryptPolicyFlags {
     pub const DIRECT_KEY: Self = Self(0x04);
     pub const IV_INO_LBLK_64: Self = Self(0x08);
     pub const IV_INO_LBLK_32: Self = Self(0x10);
+    pub const MODE_MASK: Self =
+        Self(Self::DIRECT_KEY.0 | Self::IV_INO_LBLK_64.0 | Self::IV_INO_LBLK_32.0);
     pub const ALL: Self = Self(
         Self::PAD_8.0
             | Self::PAD_16.0
@@ -956,27 +959,70 @@ impl TypeFingerprint for FscryptPolicyFlags {
     }
 }
 
-/// Fscrypt policy metadata persisted in `DirType` for encrypted directories.
+/// Filename encryption mode persisted in `DirType` for encrypted directories.
+pub type FscryptFilenamesMode = FscryptFilenamesModeV70;
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct FscryptDirInfo {
+pub enum FscryptFilenamesModeV70 {
+    #[default]
+    Aes256Cts,
+    Aes256Hctr2,
+}
+
+impl TryFrom<fidl_fuchsia_io::FscryptFilenamesMode> for FscryptFilenamesMode {
+    type Error = FxfsError;
+
+    fn try_from(mode: fidl_fuchsia_io::FscryptFilenamesMode) -> Result<Self, Self::Error> {
+        match mode {
+            fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts => Ok(Self::Aes256Cts),
+            fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2 => Ok(Self::Aes256Hctr2),
+            _ => Err(FxfsError::NotSupported),
+        }
+    }
+}
+
+impl From<FscryptFilenamesMode> for fidl_fuchsia_io::FscryptFilenamesMode {
+    fn from(mode: FscryptFilenamesMode) -> Self {
+        match mode {
+            FscryptFilenamesMode::Aes256Cts => fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
+            FscryptFilenamesMode::Aes256Hctr2 => fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+        }
+    }
+}
+
+/// Fscrypt policy metadata persisted in `DirType` for encrypted directories.
+pub type FscryptDirInfo = FscryptDirInfoV70;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, TypeFingerprint)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub struct FscryptDirInfoV70 {
     pub wrapping_key_id: WrappingKeyId,
     pub flags: FscryptPolicyFlags,
+    pub filenames_mode: FscryptFilenamesModeV70,
 }
 
 impl FscryptDirInfo {
     pub fn new(wrapping_key_id: WrappingKeyId, flags: impl Into<FscryptPolicyFlags>) -> Self {
-        Self { wrapping_key_id, flags: flags.into() }
+        Self {
+            wrapping_key_id,
+            flags: flags.into(),
+            filenames_mode: FscryptFilenamesMode::Aes256Cts,
+        }
     }
 }
 
 /// Prior to Fxfs v59, `DirType` only persisted the 16-byte `WrappingKeyId`, and all fscrypt
-/// directories implicitly used 16-byte filename padding (`PAD_16`). When migrating legacy records
-/// or constructing `FscryptDirInfo` from a bare `WrappingKeyId`, default to
-/// `FscryptPolicyFlags::PAD_16`.
+/// directories implicitly used 16-byte filename padding (`PAD_16`) and AES-256-CTS. When
+/// migrating legacy records or constructing `FscryptDirInfo` from a bare `WrappingKeyId`, default
+/// to `FscryptPolicyFlags::PAD_16` and `FscryptFilenamesMode::Aes256Cts`.
 impl From<WrappingKeyId> for FscryptDirInfo {
     fn from(wrapping_key_id: WrappingKeyId) -> Self {
-        Self { wrapping_key_id, flags: FscryptPolicyFlags::PAD_16 }
+        Self {
+            wrapping_key_id,
+            flags: FscryptPolicyFlags::PAD_16,
+            filenames_mode: FscryptFilenamesMode::Aes256Cts,
+        }
     }
 }
 
@@ -985,8 +1031,23 @@ impl TryFrom<&fidl_fuchsia_io::FscryptPolicy> for FscryptDirInfo {
 
     fn try_from(policy: &fidl_fuchsia_io::FscryptPolicy) -> Result<Self, Self::Error> {
         let wrapping_key_id = policy.key_identifier.ok_or(FxfsError::InvalidArgs)?;
-        let flags = policy.flags.map(FscryptPolicyFlags::from).unwrap_or_default();
-        Ok(Self { wrapping_key_id, flags })
+        let flags = match policy.flags {
+            Some(flags) => {
+                let flags =
+                    FscryptPolicyFlags::from_bits(flags.bits()).ok_or(FxfsError::NotSupported)?;
+                if (flags & FscryptPolicyFlags::MODE_MASK).bits().count_ones() > 1 {
+                    return Err(FxfsError::InvalidArgs);
+                }
+                flags
+            }
+            None => FscryptPolicyFlags::empty(),
+        };
+        let filenames_mode = policy
+            .filenames_mode
+            .map(FscryptFilenamesMode::try_from)
+            .transpose()?
+            .unwrap_or(FscryptFilenamesMode::Aes256Cts);
+        Ok(Self { wrapping_key_id, flags, filenames_mode })
     }
 }
 
@@ -995,6 +1056,7 @@ impl From<FscryptDirInfo> for fidl_fuchsia_io::FscryptPolicy {
         fidl_fuchsia_io::FscryptPolicy {
             key_identifier: Some(info.wrapping_key_id),
             flags: Some(info.flags.into()),
+            filenames_mode: Some(info.filenames_mode.into()),
             ..Default::default()
         }
     }
@@ -1002,12 +1064,12 @@ impl From<FscryptDirInfo> for fidl_fuchsia_io::FscryptPolicy {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum DirTypeV59 {
+pub enum DirTypeV70 {
     Normal,
-    Encrypted(FscryptDirInfo),
+    Encrypted(FscryptDirInfoV70),
     LegacyCasefold,
     Casefold,
-    EncryptedCasefold(FscryptDirInfo),
+    EncryptedCasefold(FscryptDirInfoV70),
 }
 
 impl DirType {
@@ -1069,7 +1131,7 @@ impl Default for DirType {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectKindV62 {
+pub enum ObjectKindV70 {
     File {
         /// The number of references to this file.
         refs: u64,
@@ -1078,7 +1140,7 @@ pub enum ObjectKindV62 {
         /// The number of sub-directories in this directory.
         sub_dirs: u64,
         /// The type of directory (encryption, casefolding, etc.)
-        dir_type: DirType,
+        dir_type: DirTypeV70,
     },
     Graveyard,
     Symlink {
@@ -1192,14 +1254,14 @@ pub enum FsverityMetadataV50 {
     F2fs(std::ops::Range<u64>),
 }
 
-pub type EncryptionKey = EncryptionKeyV69;
-pub type EncryptionKeyV69 = fxfs_crypto::EncryptionKey;
+pub type EncryptionKey = EncryptionKeyV70;
+pub type EncryptionKeyV70 = fxfs_crypto::EncryptionKey;
 
-pub type EncryptionKeys = EncryptionKeysV69;
+pub type EncryptionKeys = EncryptionKeysV70;
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct EncryptionKeysV69(pub(super) Vec<(u64, EncryptionKeyV69)>);
+pub struct EncryptionKeysV70(pub(super) Vec<(u64, EncryptionKeyV70)>);
 
 impl EncryptionKeys {
     pub fn get(&self, id: u64) -> Option<&EncryptionKey> {
@@ -1241,14 +1303,14 @@ impl std::ops::Deref for EncryptionKeys {
 /// ObjectValue is the value of an item in the object store.
 /// Note that the tree stores deltas on objects, so these values describe deltas. Unless specified
 /// otherwise, a value indicates an insert/replace mutation.
-pub type ObjectValue = ObjectValueV69;
+pub type ObjectValue = ObjectValueV70;
 impl Value for ObjectValue {
     const DELETED_MARKER: Self = Self::None;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectValueV69 {
+pub enum ObjectValueV70 {
     /// Some keys have no value (this often indicates a tombstone of some sort).  Records with this
     /// value are always filtered when a major compaction is performed, so the meaning must be the
     /// same as if the item was not present.
@@ -1258,7 +1320,7 @@ pub enum ObjectValueV69 {
     Some,
     /// The value for an ObjectKey::Object record.
     Object {
-        kind: ObjectKindV62,
+        kind: ObjectKindV70,
         attributes: ObjectAttributesV68,
         /// Legacy pre-V68 `allocated_size` carried over across 1-to-1 deserialization migration.
         /// Newly created V68+ objects set `0`; superseded whenever `ObjectKeyData::AllocatedSize`
@@ -1270,7 +1332,7 @@ pub enum ObjectValueV69 {
         legacy_allocated_size: u64,
     },
     /// Specifies encryption keys to use for an object.
-    Keys(EncryptionKeysV69),
+    Keys(EncryptionKeysV70),
     /// An attribute associated with a file object. |size| is the size of the attribute in bytes.
     Attribute { size: u64, has_overwrite_extents: bool },
     /// An extent associated with an object.
@@ -1450,9 +1512,9 @@ impl ObjectValue {
     }
 }
 
-pub type ObjectItem = ObjectItemV69;
+pub type ObjectItem = ObjectItemV70;
 
-pub type ObjectItemV69 = Item<ObjectKeyV68, ObjectValueV69>;
+pub type ObjectItemV70 = Item<ObjectKeyV68, ObjectValueV70>;
 
 impl ObjectItem {
     pub fn is_tombstone(&self) -> bool {
@@ -1586,7 +1648,7 @@ impl std::fmt::Display for AttributeId {
 mod tests {
     use super::{
         AttributeId, AttributeKey, DirType, EncryptionKey, EncryptionKeyV56, FscryptDirInfo,
-        FscryptPolicyFlags, ObjectKey, ObjectValue, PosixOwner, TimestampV49,
+        FscryptFilenamesMode, FscryptPolicyFlags, ObjectKey, ObjectValue, PosixOwner, TimestampV49,
     };
     use crate::errors::FxfsError;
     use crate::lsm_tree::types::{
@@ -2010,7 +2072,11 @@ mod tests {
             fidl_fuchsia_io::FscryptPolicy { key_identifier: Some(key_id), ..Default::default() };
         assert_eq!(
             FscryptDirInfo::try_from(&minimal).expect("minimal policy should succeed"),
-            FscryptDirInfo { wrapping_key_id: key_id, flags: FscryptPolicyFlags::empty() }
+            FscryptDirInfo {
+                wrapping_key_id: key_id,
+                flags: FscryptPolicyFlags::empty(),
+                filenames_mode: FscryptFilenamesMode::Aes256Cts,
+            }
         );
 
         let missing_key = fidl_fuchsia_io::FscryptPolicy {
@@ -2018,5 +2084,38 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(FscryptDirInfo::try_from(&missing_key), Err(FxfsError::InvalidArgs)));
+
+        let unknown_mode = fidl_fuchsia_io::FscryptPolicy {
+            key_identifier: Some(key_id),
+            flags: Some(
+                fidl_fuchsia_io::FscryptPolicyFlags::PAD_16
+                    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+            ),
+            filenames_mode: Some(
+                fidl_fuchsia_io::FscryptFilenamesMode::from_primitive_allow_unknown(99),
+            ),
+            ..Default::default()
+        };
+        assert!(matches!(FscryptDirInfo::try_from(&unknown_mode), Err(FxfsError::NotSupported)));
+
+        let unknown_flags = fidl_fuchsia_io::FscryptPolicy {
+            key_identifier: Some(key_id),
+            flags: Some(fidl_fuchsia_io::FscryptPolicyFlags::from_bits_retain(0x80)),
+            ..Default::default()
+        };
+        assert!(matches!(FscryptDirInfo::try_from(&unknown_flags), Err(FxfsError::NotSupported)));
+
+        let conflicting_flags = fidl_fuchsia_io::FscryptPolicy {
+            key_identifier: Some(key_id),
+            flags: Some(
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64
+                    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+            ),
+            ..Default::default()
+        };
+        assert!(matches!(
+            FscryptDirInfo::try_from(&conflicting_flags),
+            Err(FxfsError::InvalidArgs)
+        ));
     }
 }

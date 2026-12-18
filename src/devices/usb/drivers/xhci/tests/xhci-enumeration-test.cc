@@ -521,7 +521,7 @@ zx_status_t Interrupter::Init(uint16_t interrupter, size_t page_size, fdf::MmioB
                               uint64_t* dcbaa) {
   interrupter_ = interrupter;
   hci_ = hci;
-  return event_ring_.Init(page_size, kFakeBti, buffer, /*is_32bit=*/false, erst_max, {}, {}, {},
+  return event_ring_.Init(page_size, hci->bti(), buffer, /*is_32bit=*/false, erst_max, {}, {}, {},
                           /*cap_length=*/0, {}, /*command_ring=*/nullptr, doorbell_offset, hci,
                           hcc_params_1, dcbaa, interrupter, /*interrupter_node=*/nullptr);
 }

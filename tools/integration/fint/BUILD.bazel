@@ -8,6 +8,7 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -24,6 +25,7 @@ go_library(
     importpath = "go.fuchsia.dev/fuchsia/tools/integration/fint/proto",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        # TODO(https://fxbug.dev/597018763): Remove once Go fx-set is deleted.
         "//tools/build/fx-set:__pkg__",
         "//tools/integration/testsharder:__pkg__",
     ],
@@ -35,6 +37,7 @@ go_library(
     ],
 )
 
+# TODO(https://fxbug.dev/597018763): Delete Go fint once the Python rewrite replaces it.
 go_library(
     name = "fint_lib",
     srcs = [
@@ -76,6 +79,7 @@ go_library(
     ],
 )
 
+# TODO(https://fxbug.dev/597018763): Delete Go fint once the Python rewrite replaces it.
 # fint binary and its main package are Bazel-only.
 # @bazel2gn:skip
 go_library(
@@ -104,15 +108,17 @@ go_library(
     ],
 )
 
+# TODO(https://fxbug.dev/597018763): Delete Go fint once the Python rewrite replaces it.
 # @bazel2gn:skip
 go_binary_host_tool(
-    name = "fint",
+    name = "fint_go",
     embed = [
         ":main",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
+# TODO(https://fxbug.dev/597018763): Delete Go fint tests once the Python rewrite replaces it.
 host_go_test(
     name = "fint_lib_tests",
     srcs = [
@@ -134,6 +140,7 @@ host_go_test(
     ],
 )
 
+# TODO(https://fxbug.dev/597018763): Delete Go fint tests once the Python rewrite replaces it.
 # @bazel2gn:skip
 host_go_test(
     name = "main_tests",
@@ -149,10 +156,53 @@ host_go_test(
 # Bazel-only: no GN consumers.
 # @bazel2gn:skip
 py_library(
+    name = "protobuf_support",
+    srcs = ["protobuf_support.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "common",
+    srcs = ["common.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":protobuf_support",
+        "//tools/integration/fint/proto",
+    ],
+)
+
+host_py_test(
+    name = "common_test",
+    srcs = ["common_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":common",
+        "//tools/integration/fint/proto",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "should_build",
+    srcs = ["should_build.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":common",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
     name = "build_lib",
     srcs = ["build_lib.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
+        ":common",
+        ":protobuf_support",
         "//build/scripts:build_timeout",
         "//build/scripts:signal_utils",
         "//tools/integration/fint/proto",
@@ -165,7 +215,9 @@ py_library(
     name = "fint_build",
     srcs = ["fint_build.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":build_lib"],
+    deps = [
+        ":build_lib",
+    ],
 )
 
 host_py_test(
@@ -175,5 +227,85 @@ host_py_test(
     deps = [
         ":build_lib",
         ":fint_build",
+        ":protobuf_support",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "set_lib",
+    srcs = ["set_lib.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":common",
+        ":should_build",
+        "//build/force_clean:force_clean_if_needed",
+        "//tools/integration/fint/proto",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "fint_set",
+    srcs = ["fint_set.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":common",
+        ":set_lib",
+        "//build/scripts:signal_utils",
+        "@com_google_protobuf//:protobuf_python",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+host_test_data_files(
+    name = "fint_wrapper_test_data",
+    testonly = True,
+    srcs = ["fint"],
+    dest_dir = "test_data/tools/integration/fint",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "set_test",
+    srcs = ["set_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_data = [":fint_wrapper_test_data"],
+    deps = [
+        ":common",
+        ":fint_set",
+        ":set_lib",
+        ":should_build",
+        "//build/force_clean:force_clean_if_needed",
+        "//tools/integration/fint/proto",
+    ],
+)
+
+# TODO(https://fxbug.dev/597018763): Delete this test data target and
+# set_compat_test once Go fint is retired.
+# @bazel2gn:skip
+host_test_data_files(
+    name = "fint_go_binary_test_data",
+    testonly = True,
+    srcs = [":fint_go"],
+    dest_dir = "test_data/tools/integration/fint",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# TODO(https://fxbug.dev/597018763): Delete this Go parity test once Go fint is
+# retired.
+host_py_test(
+    name = "set_compat_test",
+    srcs = ["set_compat_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_data = [":fint_go_binary_test_data"],
+    deps = [
+        ":common",
+        ":fint_set",
+        "//build/force_clean:force_clean_if_needed",
+        "//tools/integration/fint/proto",
     ],
 )

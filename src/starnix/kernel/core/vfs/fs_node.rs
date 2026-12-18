@@ -15,7 +15,7 @@ use crate::vfs::fs_node_posix_acl::{
 use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, PipeHandle};
 use crate::vfs::rw_queue::{DynamicRwQueue, RwQueueReadGuard, RwQueueWriteGuard};
-use crate::vfs::socket::SocketHandle;
+use crate::vfs::socket::{SocketHandle, UnixSocket, UnixSocketBindReservation};
 use crate::vfs::{
     CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryHandle,
     DirEntryOps, FileObject, FileObjectState, FileOps, FileSystem, FileSystemHandle,
@@ -1623,13 +1623,39 @@ impl FsNode {
         _current_task: &CurrentTask,
         node_info: &FsNodeInfo,
     ) -> Result<(), Errno> {
+        self.unlocked_fscrypt_generation(node_info).map(|_| ())
+    }
+
+    /// Checks whether this node is unlocked and, if encrypted, returns the per-key generation
+    /// assigned when the directory's wrapping key was installed in `CryptService`.
+    ///
+    /// Returns `Ok(None)` for unencrypted nodes without touching `CryptService`, `Ok(Some(gen))`
+    /// for unlocked encrypted nodes, and `Err(ENOKEY)` if the node is encrypted and locked.
+    pub(super) fn unlocked_fscrypt_generation(
+        &self,
+        node_info: &FsNodeInfo,
+    ) -> Result<Option<u64>, Errno> {
         if let Some(policy) = node_info.encryption_policy {
             let crypt_service = self.fs().crypt_service().ok_or_else(|| errno!(ENOKEY))?;
-            if !crypt_service.contains_key(EncryptionKeyId::from(policy.key_identifier)) {
-                return error!(ENOKEY);
-            }
+            let generation = crypt_service
+                .key_generation(EncryptionKeyId::from(policy.key_identifier))
+                .ok_or_else(|| errno!(ENOKEY))?;
+            return Ok(Some(generation));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Returns true if this node was unlocked at `before` and its key has stayed present on the
+    /// same generation since.
+    pub(super) fn fscrypt_unlocked_since(
+        &self,
+        node_info: &FsNodeInfo,
+        before: &Result<Option<u64>, Errno>,
+    ) -> bool {
+        matches!(
+            before,
+            Ok(gen_before) if self.unlocked_fscrypt_generation(node_info) == Ok(*gen_before)
+        )
     }
 
     /// Returns the `FsNode`'s `FsNodeOps` as a `&T`, or `None` if the downcast fails.
@@ -1822,20 +1848,41 @@ impl FsNode {
 
     /// Creates a child socket node for `bind(2)`, applying `current_task.fs().umask()` first and
     /// then inheriting any parent default POSIX ACL on top of the umask-adjusted mode.
-    pub(super) fn create_node_for_bind(
+    ///
+    /// Reserves `unix_socket` inside the internal node-creation callback immediately before
+    /// `FsNodeOps::mknod` so directory write/permission checks run first while already-bound
+    /// sockets fail with `EINVAL` before creating a node. Returns `EADDRINUSE` immediately if
+    /// `mknod` returns a node that already has a bound socket, before privilege, POSIX ACL, or
+    /// LSM creation hooks mutate the existing node.
+    pub(super) fn create_node_for_bind<'a>(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
         name: &FsStr,
         mode: FileMode,
-    ) -> Result<FsNodeHandle, Errno> {
-        self.create_node_via_dir_ops(
+        socket: &'a SocketHandle,
+        unix_socket: &'a UnixSocket,
+    ) -> Result<(FsNodeHandle, UnixSocketBindReservation<'a>), Errno> {
+        assert!(mode.is_sock(), "create_node_for_bind requires a socket file mode");
+        if !self.is_dir() {
+            return error!(ENOTDIR);
+        }
+        self.create_node_internal(
             current_task,
             mount,
             name,
             mode,
             DeviceId::NONE,
             ChildCreationMode::UmaskThenDefaultAcl,
+            /* unlink_on_error = */ true,
+            |dir, mode, owner| {
+                let reservation = unix_socket.reserve_bind(socket)?;
+                let node = dir.ops().mknod(dir, current_task, name, mode, DeviceId::NONE, owner)?;
+                if node.bound_socket().is_some() {
+                    return error!(EADDRINUSE);
+                }
+                Ok((node, reservation))
+            },
         )
     }
 
@@ -1863,7 +1910,7 @@ impl FsNode {
         if !self.is_dir() {
             return error!(ENOTDIR);
         }
-        self.create_node_internal(
+        let (node, ()) = self.create_node_internal(
             current_task,
             mount,
             name,
@@ -1872,9 +1919,13 @@ impl FsNode {
             ChildCreationMode::Verbatim,
             /* unlink_on_error = */ false,
             |dir, mode, owner| {
-                Ok(dir.fs().create_node_and_allocate_node_id(ops, FsNodeInfo::new(mode, owner)))
+                Ok((
+                    dir.fs().create_node_and_allocate_node_id(ops, FsNodeInfo::new(mode, owner)),
+                    (),
+                ))
             },
-        )
+        )?;
+        Ok(node)
     }
 
     fn create_node_via_dir_ops(
@@ -1886,7 +1937,7 @@ impl FsNode {
         dev: DeviceId,
         creation_mode: ChildCreationMode,
     ) -> Result<FsNodeHandle, Errno> {
-        self.create_node_internal(
+        let (node, ()) = self.create_node_internal(
             current_task,
             mount,
             name,
@@ -1895,16 +1946,18 @@ impl FsNode {
             creation_mode,
             /* unlink_on_error = */ true,
             |dir, mode, owner| {
-                if mode.is_dir() {
-                    dir.ops().mkdir(dir, current_task, name, mode, owner)
+                let node = if mode.is_dir() {
+                    dir.ops().mkdir(dir, current_task, name, mode, owner)?
                 } else {
-                    dir.ops().mknod(dir, current_task, name, mode, dev, owner)
-                }
+                    dir.ops().mknod(dir, current_task, name, mode, dev, owner)?
+                };
+                Ok((node, ()))
             },
-        )
+        )?;
+        Ok(node)
     }
 
-    fn create_node_internal(
+    fn create_node_internal<R>(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
@@ -1913,8 +1966,8 @@ impl FsNode {
         dev: DeviceId,
         creation_mode: ChildCreationMode,
         unlink_on_error: bool,
-        make_node: impl FnOnce(&Self, FileMode, FsCred) -> Result<FsNodeHandle, Errno>,
-    ) -> Result<FsNodeHandle, Errno> {
+        make_node: impl FnOnce(&Self, FileMode, FsCred) -> Result<(FsNodeHandle, R), Errno>,
+    ) -> Result<(FsNodeHandle, R), Errno> {
         assert!(
             !matches!(mode.fmt(), FileMode::EMPTY | FileMode::IFLNK),
             "create_node with missing or symlink node type"
@@ -1963,7 +2016,7 @@ impl FsNode {
         let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
 
-        let new_node = make_node(self, mode, owner)?;
+        let (new_node, extra) = make_node(self, mode, owner)?;
 
         // Newly created nodes do not have pre-existing file capabilities.
         new_node.set_has_no_privileges_if_not_suid_or_sgid();
@@ -1985,7 +2038,7 @@ impl FsNode {
             return Err(err);
         }
 
-        Ok(new_node)
+        Ok((new_node, extra))
     }
 
     pub fn create_symlink(
@@ -2579,8 +2632,7 @@ impl FsNode {
         let needs_acl = |s: &AccessCheckSnapshot| {
             !permission_flags.as_access().is_empty()
                 && !matches!(reason, CheckAccessReason::ChangeTimestamps { now: false })
-                && s.mode.intersects(FileMode::IRWXG | FileMode::IRWXO)
-                && fsuid != s.uid
+                && s.needs_access_acl(fsuid)
         };
         let (snapshot, cached_acl) = self.capture_access_snapshot(&info, needs_acl);
         std::mem::drop(info);
@@ -2718,9 +2770,7 @@ impl FsNode {
         let fsuid = current_task.current_creds().fsuid;
         let needs_acl = |s: &AccessCheckSnapshot| {
             let (apply_uid, apply_gid) = apply_bits(s.mode);
-            (apply_uid || apply_gid)
-                && s.mode.intersects(FileMode::IRWXG | FileMode::IRWXO)
-                && fsuid != s.uid
+            (apply_uid || apply_gid) && s.needs_access_acl(fsuid)
         };
         let (snapshot, cached_acl) = {
             let info = self.info();
@@ -2781,9 +2831,9 @@ impl FsNode {
 
     /// Register the provided socket as the UNIX domain socket bound to this node.
     ///
-    /// It is a fatal error to call this method again if it has already been called on this node.
-    pub fn set_bound_socket(&self, socket: SocketHandle) {
-        assert!(self.ensure_rare_data().bound_socket.set(socket).is_ok());
+    /// Returns `EADDRINUSE` if a socket has already been bound to this node.
+    pub fn set_bound_socket(&self, socket: SocketHandle) -> Result<(), Errno> {
+        self.ensure_rare_data().bound_socket.set(socket).map_err(|_| errno!(EADDRINUSE))
     }
 
     pub(super) fn check_no_exec_seal(
@@ -2884,11 +2934,10 @@ impl FsNode {
     {
         const BOTH_TIMES: FsNodeAttrFlags =
             FsNodeAttrFlags::TIME_ACCESS.union(FsNodeAttrFlags::TIME_MODIFY);
-        const CURRENT_TIME_TOUCH: FsNodeAttrFlags =
-            BOTH_TIMES.union(FsNodeAttrFlags::TIMES_NOW);
+        const CURRENT_TIME_TOUCH: FsNodeAttrFlags = BOTH_TIMES.union(FsNodeAttrFlags::TIMES_NOW);
         let requires_setattr_permission = |flags: FsNodeAttrFlags| {
-            let has_explicit_time_update = flags.intersects(BOTH_TIMES)
-                && !flags.contains(CURRENT_TIME_TOUCH);
+            let has_explicit_time_update =
+                flags.intersects(BOTH_TIMES) && !flags.contains(CURRENT_TIME_TOUCH);
             flags.intersects(
                 FsNodeAttrFlags::MODE
                     | FsNodeAttrFlags::UID

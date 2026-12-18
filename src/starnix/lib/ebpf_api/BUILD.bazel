@@ -63,6 +63,7 @@ rustc_library(
 rustc_test(
     name = "ebpf_api_lib_test",
     srcs = [
+        "src/conformance.rs",
         "src/lib.rs",
         "src/program_type.rs",
     ] + select({
@@ -79,11 +80,27 @@ rustc_test(
         ],
         "//conditions:default": [],
     }),
+    compile_data = [
+        "src/tests/err_sk_fullsock_alias_use_after_release.data",
+        "src/tests/err_sk_fullsock_double_release.data",
+        "src/tests/err_sk_fullsock_leak_on_null.data",
+        "src/tests/err_sk_fullsock_skb_sk_release.data",
+        "src/tests/err_sk_fullsock_use_after_release.data",
+        "src/tests/err_skb_sk_unchecked_load.data",
+        "src/tests/err_skb_sk_unchecked_storage_get.data",
+        "src/tests/err_skb_tstamp_type_padding_load.data",
+        "src/tests/sk_fullsock_release_alias.data",
+        "src/tests/sk_fullsock_release_original.data",
+        "src/tests/sk_fullsock_skb_sk.data",
+        "src/tests/skb_sk_storage_get.data",
+    ],
     edition = "2024",
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/starnix/lib/ebpf",
+        "//src/starnix/lib/ebpf_asm",
         "//src/starnix/lib/linux_uapi",
+        "//third_party/rust_crates/vendor:test-case",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
     ] + select({
@@ -97,7 +114,6 @@ rustc_test(
             "//third_party/rust_crates/vendor:siphasher",
             "//third_party/rust_crates/vendor:smallvec",
             "//third_party/rust_crates/vendor:static_assertions",
-            "//third_party/rust_crates/vendor:test-case",
         ],
         "//conditions:default": [
             "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust_common",

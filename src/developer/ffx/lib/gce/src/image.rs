@@ -223,6 +223,38 @@ pub fn gce_vm_shape(arch: CpuArchitecture) -> Result<GceVmShape> {
     }
 }
 
+/// GCE machine family prefixes that do not support hardware nested virtualization.
+const INCOMPATIBLE_NESTED_VIRT_MACHINE_FAMILIES: &[&str] = &[
+    "e2-", "n2d-", "t2a-", "t2d-", "c2d-", "c3d-", "c4a-", "c4d-", "n4a-", "g2-", "a2-", "a3-",
+    "a4-", "m1-", "m2-", "m3-", "x4-",
+];
+
+/// Individual GCE shared-core machine types that do not support hardware nested virtualization.
+const INCOMPATIBLE_NESTED_VIRT_MACHINE_TYPES: &[&str] = &["f1-micro", "g1-small"];
+
+/// Validates that `arch` and `machine_type` support GCE hardware nested virtualization.
+pub fn validate_nested_virtualization(arch: CpuArchitecture, machine_type: &str) -> Result<()> {
+    if arch != CpuArchitecture::X64 {
+        return Err(GceError::NestedVirtualizationUnsupportedArchitecture { arch });
+    }
+    let trimmed = machine_type.trim();
+    let short_name = crate::client::machine_type_short_name(trimmed)
+        .ok_or_else(|| GceError::NestedVirtualizationUnsupportedMachineType {
+            machine_type: trimmed.to_string(),
+        })?
+        .to_ascii_lowercase();
+    if INCOMPATIBLE_NESTED_VIRT_MACHINE_TYPES.contains(&short_name.as_str())
+        || INCOMPATIBLE_NESTED_VIRT_MACHINE_FAMILIES
+            .iter()
+            .any(|prefix| short_name.starts_with(prefix))
+    {
+        return Err(GceError::NestedVirtualizationUnsupportedMachineType {
+            machine_type: trimmed.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Synthesizes a UEFI GPT full disk image from `product_bundle_path`, embeds SSH `authorized_keys`
 /// from `ctx` and a newly generated `GC-...` serial number into the ZBI, re-signs VBMeta (using
 /// `vbmeta_keys` if provided, or the public key metadata extracted from the product bundle's
@@ -339,6 +371,81 @@ mod tests {
 
         assert!(gce_vm_shape(CpuArchitecture::Riscv64).is_err());
         assert!(gce_vm_shape(CpuArchitecture::Unsupported).is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_validate_nested_virtualization() {
+        // Supported x64 machine types succeed, including normalized resource paths.
+        for mt in [
+            "n2-standard-4",
+            "n2-highmem-8",
+            "n2-custom-4-16384",
+            "n1-standard-4",
+            "c2-standard-4",
+            "c3-standard-4",
+            "c4-standard-4",
+            "n4-standard-4",
+            "zones/us-central1-a/machineTypes/n2-standard-4",
+            "projects/my-proj/zones/us-central1-a/machineTypes/n2-standard-4",
+            "https://www.googleapis.com/compute/v1/projects/my-proj/zones/us-central1-a/machineTypes/n2-standard-4",
+        ] {
+            validate_nested_virtualization(CpuArchitecture::X64, mt)
+                .unwrap_or_else(|e| panic!("expected {mt} to succeed, got: {e}"));
+        }
+
+        // Non-x64 product bundles fail fast.
+        for arch in [CpuArchitecture::Arm64, CpuArchitecture::Riscv64, CpuArchitecture::Unsupported]
+        {
+            let err = validate_nested_virtualization(arch, "n2-standard-4").unwrap_err();
+            assert!(
+                matches!(err, GceError::NestedVirtualizationUnsupportedArchitecture { .. }),
+                "unexpected error for {arch}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("x64"), "{msg}");
+            assert!(msg.contains("n2-standard-4"), "{msg}");
+        }
+
+        // Incompatible machine families fail fast and recommend n2-standard-4 / n2-*.
+        for mt in [
+            "e2-standard-4",
+            "e2-medium",
+            "E2-STANDARD-8",
+            "n2d-standard-4",
+            "zones/us-central1-a/machineTypes/n2d-standard-4",
+            "t2a-standard-4",
+            "t2d-standard-4",
+            "c2d-standard-4",
+            "c3d-standard-4",
+            "c4a-standard-4",
+            "c4d-standard-4",
+            "n4a-standard-4",
+            "g2-standard-4",
+            "a2-highgpu-1g",
+            "a3-highgpu-8g",
+            "a4-highgpu-8g",
+            "m1-ultramem-40",
+            "m2-ultramem-208",
+            "m3-ultramem-32",
+            "x4-megamem-960-metal",
+            "f1-micro",
+            "g1-small",
+            "",
+            "   ",
+            "zones/us-central1-a/machineTypes/e2-standard-4/",
+            "zones/us-central1-a/machineTypes/",
+            "zones/us-central1-a/other/n2-standard-4",
+            "foo/n2-standard-4",
+        ] {
+            let err = validate_nested_virtualization(CpuArchitecture::X64, mt).unwrap_err();
+            assert!(
+                matches!(err, GceError::NestedVirtualizationUnsupportedMachineType { .. }),
+                "unexpected error for {mt}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("n2-standard-4"), "{msg}");
+            assert!(msg.contains("n2-*"), "{msg}");
+        }
     }
 
     #[fuchsia::test]

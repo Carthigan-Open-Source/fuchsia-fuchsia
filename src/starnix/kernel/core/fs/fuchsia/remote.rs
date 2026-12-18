@@ -2900,6 +2900,17 @@ impl<I: SyncIo> FsNodeOps for RemoteSymlink<I> {
         self.node.fetch_and_refresh_info(info, flags)
     }
 
+    fn update_attributes(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        info: &FsNodeInfo,
+        has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+    ) -> Result<(), Errno> {
+        self.node.update_attributes(info, has)
+    }
+
     fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
         // Before forgetting this node, update atime if we need to.
         if info.pending_time_access_update {
@@ -7287,9 +7298,6 @@ mod test {
         }
         fn sync(&self) -> Result<(), zx::Status> {
             Ok(())
-        }
-        fn clone_proxy(&self) -> Result<Option<fio::DirectorySynchronousProxy>, zx::Status> {
-            Ok(None)
         }
     }
 

@@ -1766,7 +1766,8 @@ pub(crate) enum Effect {
 }
 
 /// Inspect-only telemetry: transitions update it but never branch on it.
-#[cfg_attr(test, derive(Clone, Copy))]
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Telemetry {
     /// Time of the last [`TypecState`] change.
     pub(crate) last_updated_time: zx::BootInstant,
@@ -1805,7 +1806,9 @@ pub(crate) struct Telemetry {
     /// `ErrorRecovery` exit or qualify-error recovery rewrites, reset-recovery rewrites, or
     /// debounce-timer detection retries.
     pub(crate) enable_failure_count: u64,
-    /// Controller register resets recovered through `recover_from_reset`.
+    /// Controller register resets recovered through `recover_from_reset` (incremented once
+    /// `FORCE_OPEN` lands when `reset_error_recovery` is enabled, or once `Unattached` detection
+    /// completes otherwise).
     pub(crate) reset_recovery_count: u64,
     /// Times `vSafe0V` did not arrive within the discharge timeout.
     pub(crate) discharge_timeout_count: u64,

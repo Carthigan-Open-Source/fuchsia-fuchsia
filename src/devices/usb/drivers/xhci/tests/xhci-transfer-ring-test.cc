@@ -4,7 +4,19 @@
 
 #include "src/devices/usb/drivers/xhci/xhci-transfer-ring.h"
 
+#include <lib/dma-buffer/buffer.h>
+#include <zircon/errors.h>
+#include <zircon/syscalls.h>
+#include <zircon/types.h>
+
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <utility>
+
 #include <fake-dma-buffer/fake-dma-buffer.h>
+#include <fbl/auto_lock.h>
+#include <fbl/intrusive_double_list.h>
 
 #include "src/devices/usb/drivers/xhci/tests/test-env.h"
 #include "src/devices/usb/drivers/xhci/xhci-event-ring.h"
@@ -80,9 +92,16 @@ zx_status_t UsbXhci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
 }
 
 // EventRing Methods
+namespace {
+std::atomic<size_t> g_remove_pressure_calls{0};
+}  // namespace
+
 zx_status_t EventRing::AddSegmentIfNone() { return ZX_OK; }
 
-void EventRing::RemovePressure() {}
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+void EventRing::RemovePressure() {
+  g_remove_pressure_calls.fetch_add(1, std::memory_order_relaxed);
+}
 
 TEST_F(TransferRingHarness, EmptyShortTransferTest) {
   auto ring = this->ring();
@@ -491,6 +510,141 @@ TEST_F(TransferRingHarness, AssignContextPreservesContextOnTokenMismatch) {
   std::unique_ptr<TRBContext> null_ctx;
   EXPECT_STATUS(ring->AssignContext(trb, null_ctx, trb), ZX_ERR_INVALID_ARGS);
   EXPECT_TRUE(ring->TakePendingTRBs().is_empty());
+}
+
+TEST_F(TransferRingHarness, TakeBuffersAndDeinitIfActiveMovesBuffersAndDeinitializesRing) {
+  auto* ring = this->ring();
+  ASSERT_TRUE(ring->active());
+  ring->set_stall(true);
+
+  // Grow the ring beyond one page so multiple ContiguousBuffer segments are
+  // owned by the ring.
+  const size_t trbs_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  for (size_t i = 0; i < trbs_per_segment + 4; ++i) {
+    TRB* trb = nullptr;
+    ASSERT_OK(ring->AllocateTRB(&trb, nullptr));
+  }
+
+  const size_t before_take = g_remove_pressure_calls.load(std::memory_order_relaxed);
+  fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>> taken;
+  ring->TakeBuffersAndDeinitIfActive(&taken);
+  EXPECT_FALSE(ring->active());
+  EXPECT_FALSE(ring->stalled());
+  ASSERT_EQ(taken.size_slow(), 2u);
+  const zx_paddr_t first_phys = taken.front().phys();
+  EXPECT_EQ(g_remove_pressure_calls.load(std::memory_order_relaxed), before_take + 1u);
+
+  // Calling again on an inactive ring is a no-op (preserving isochronous_ and
+  // existing taken buffers).
+  ring->SetIsochronous();
+  ring->TakeBuffersAndDeinitIfActive(&taken);
+  EXPECT_TRUE(ring->IsIsochronous());
+  EXPECT_EQ(taken.size_slow(), 2u);
+  EXPECT_EQ(g_remove_pressure_calls.load(std::memory_order_relaxed), before_take + 1u);
+  EXPECT_OK(ring->DeinitIfActive());
+
+  // Appending from a second active ring into non-empty `taken` preserves prior
+  // segments at the front.
+  auto second_state = driver_test().driver()->GetDeviceState(1);
+  ASSERT_TRUE(second_state);
+  TransferRing* second_ring = nullptr;
+  {
+    fbl::AutoLock _(&second_state->transaction_lock());
+    second_ring = &second_state->GetEndpoint(0).transfer_ring();
+  }
+  ASSERT_TRUE(second_ring->active());
+  second_ring->TakeBuffersAndDeinitIfActive(&taken);
+  EXPECT_FALSE(second_ring->active());
+  EXPECT_EQ(taken.size_slow(), 3u);
+  EXPECT_EQ(taken.front().phys(), first_phys);
+  EXPECT_EQ(g_remove_pressure_calls.load(std::memory_order_relaxed), before_take + 2u);
+}
+
+TEST_F(TransferRingHarness, DeinitIfActiveClearsBuffersAndIsIdempotent) {
+  auto* ring = this->ring();
+  ASSERT_TRUE(ring->active());
+  EXPECT_OK(ring->DeinitIfActive());
+  EXPECT_FALSE(ring->active());
+  // Calling DeinitIfActive() on an inactive ring returns ZX_OK, whereas
+  // Deinit() returns ZX_ERR_BAD_STATE.
+  EXPECT_OK(ring->DeinitIfActive());
+  EXPECT_STATUS(ring->Deinit(), ZX_ERR_BAD_STATE);
+
+  // Re-initializing and taking buffers yields only the newly allocated segment,
+  // confirming DeinitIfActive() cleared the previous segment.
+  ASSERT_OK(ring->Init(zx_system_get_page_size(), driver_test().driver()->bti(), &event_ring(),
+                       /*is_32bit=*/false, nullptr, driver_test().driver()));
+  fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>> taken;
+  ring->TakeBuffersAndDeinitIfActive(&taken);
+  EXPECT_EQ(taken.size_slow(), 1u);
+
+  // Deinit() succeeds on an active ring and marks it inactive.
+  ASSERT_OK(ring->Init(zx_system_get_page_size(), driver_test().driver()->bti(), &event_ring(),
+                       /*is_32bit=*/false, nullptr, driver_test().driver()));
+  EXPECT_OK(ring->Deinit());
+  EXPECT_FALSE(ring->active());
+
+  TransferRing fresh_ring;
+  EXPECT_FALSE(fresh_ring.stalled());
+  EXPECT_OK(fresh_ring.DeinitIfActive());
+  EXPECT_STATUS(
+      fresh_ring.Init(zx_system_get_page_size(), driver_test().driver()->bti(),
+                      /*ring=*/nullptr, /*is_32bit=*/false, nullptr, driver_test().driver()),
+      ZX_ERR_BAD_STATE);
+  EXPECT_FALSE(fresh_ring.active());
+}
+
+TEST_F(TransferRingHarness, DetachEventRingSkipsRemovePressureAndBlocksGrowth) {
+  auto* ring = this->ring();
+  ASSERT_TRUE(ring->active());
+
+  const size_t before_detached = g_remove_pressure_calls.load(std::memory_order_relaxed);
+  ring->DetachEventRing();
+
+  // Attempting to expand a detached ring into a new segment fails cleanly
+  // instead of dereferencing a null EventRing pointer.
+  const size_t trbs_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  zx_status_t grow_status = ZX_OK;
+  for (size_t i = 0; i < trbs_per_segment + 4; ++i) {
+    TRB* trb = nullptr;
+    grow_status = ring->AllocateTRB(&trb, nullptr);
+    if (grow_status != ZX_OK) {
+      break;
+    }
+  }
+  EXPECT_STATUS(grow_status, ZX_ERR_BAD_STATE);
+
+  EXPECT_OK(ring->DeinitIfActive());
+  EXPECT_FALSE(ring->active());
+  EXPECT_EQ(g_remove_pressure_calls.load(std::memory_order_relaxed), before_detached);
+
+  // Control: an un-detached active ring still decrements EventRing pressure on
+  // DeinitIfActive().
+  auto control_state = driver_test().driver()->GetDeviceState(1);
+  ASSERT_TRUE(control_state);
+  TransferRing* control_ring = nullptr;
+  {
+    fbl::AutoLock _(&control_state->transaction_lock());
+    control_ring = &control_state->GetEndpoint(0).transfer_ring();
+  }
+  ASSERT_TRUE(control_ring->active());
+  const size_t before_control = g_remove_pressure_calls.load(std::memory_order_relaxed);
+  EXPECT_OK(control_ring->DeinitIfActive());
+  EXPECT_EQ(g_remove_pressure_calls.load(std::memory_order_relaxed), before_control + 1u);
+}
+
+TEST_F(TransferRingHarness, DestructorWithPendingTRBReleasesSlabContextSafely) {
+  // Destroy TransferRing while pending_trbs_ still holds a slab-allocated
+  // TRBContext; pending_trbs_ must destruct before trb_context_allocator_
+  // (enforced by SlabAllocator's ZX_DEBUG_ASSERT and ASan).
+  {
+    TransferRing local_ring;
+    ASSERT_OK(local_ring.Init(zx_system_get_page_size(), driver_test().driver()->bti(),
+                              &event_ring(), /*is_32bit=*/false, nullptr, driver_test().driver()));
+    auto context = local_ring.AllocateContext();
+    ASSERT_TRUE(context);
+    ASSERT_OK(local_ring.AddTRB(TRB(), std::move(context)));
+  }
 }
 
 }  // namespace

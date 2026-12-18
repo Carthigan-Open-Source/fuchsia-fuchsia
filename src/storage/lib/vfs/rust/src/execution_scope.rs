@@ -108,7 +108,10 @@ impl ExecutionScope {
     /// This way `ExecutionScope` can actually also implement [`futures::task::Spawn`] - it just was
     /// not necessary for now.
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
-        self.executor.scope().spawn(task)
+        // Clone the scope handle and release the mutex before spawning so a task rejected during
+        // shutdown is not dropped while the scope mutex is held.
+        let scope = self.executor.scope().clone();
+        scope.spawn(task)
     }
 
     /// Sends a `task` to be executed in this execution scope on the current thread.
@@ -118,7 +121,8 @@ impl ExecutionScope {
     ///
     /// Panics if this execution scope is run on a multi-threaded executor (`SendExecutor`).
     pub fn spawn_local(&self, task: impl Future<Output = ()> + 'static) -> JoinHandle<()> {
-        self.executor.scope().spawn_local(task)
+        let scope = self.executor.scope().clone();
+        scope.spawn_local(task)
     }
 
     /// Returns a task that can be spawned later.  The task can also be polled before spawning.
@@ -224,7 +228,8 @@ impl WeakExecutionScope {
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let executor = self.executor.upgrade();
         if let Some(executor) = executor {
-            _ = executor.scope().spawn(task)
+            let scope = executor.scope().clone();
+            _ = scope.spawn(task);
         }
     }
 
@@ -294,7 +299,8 @@ pub struct Task(Arc<Executor>, SpawnableFuture<'static, ()>);
 impl Task {
     /// Spawns the task on the scope.
     pub fn spawn(self) {
-        self.0.scope().spawn(self.1);
+        let scope = self.0.scope().clone();
+        scope.spawn(self.1);
     }
 }
 

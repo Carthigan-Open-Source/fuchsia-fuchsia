@@ -97,6 +97,13 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // next_target_presentation_time_)`, and reposts `frame_render_task_`.
   void OnHardwareVsyncEdge(zx::time edge_time);
 
+  // Switches the active VSync timing source (and optionally `SchedulingMode`) used for frame
+  // scheduling (e.g. when switching the active display on a foldable device).
+  // Preconditions: must be called after `Initialize()`, on the main thread, with
+  // `vsync_timing != nullptr`.
+  void SetVsyncTiming(std::shared_ptr<const VsyncTiming> vsync_timing,
+                      std::optional<SchedulingMode> scheduling_mode = std::nullopt);
+
   // `FrameScheduler`
   void SetRenderContinuously(bool render_continuously) override;
 
@@ -157,6 +164,10 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // Check if there are pending updates across updatable sessions, and if so request a frame for
   // whichever session's next update requires the earliest wakeup.
   void HandleNextFrameRequest();
+
+  // Re-arms `frame_render_task_` for any pending session updates, `force_render_next_frame_`,
+  // `deferred_render_`, or `render_continuously_`.
+  void ReschedulePendingWakeup();
 
   // Update the global scene and then draw it... maybe.  There are multiple reasons why this might
   // not happen.  For example, the swapchain might apply back-pressure if we can't hit our target
@@ -274,6 +285,8 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // Moved into `scheduling_policy_` when `Initialize()` selects fixed-rate vs. VRR scheduling.
   std::unique_ptr<FramePredictor> frame_predictor_;
   std::unique_ptr<FrameSchedulingPolicy> scheduling_policy_;
+  SchedulingMode scheduling_mode_ = SchedulingMode::kFixedRate;
+  std::optional<zx::time> in_flight_target_presentation_time_;
 
   // The async task that wakes up to start rendering.
   async::TaskMethod<DefaultFrameScheduler, &DefaultFrameScheduler::MaybeRenderFrame>

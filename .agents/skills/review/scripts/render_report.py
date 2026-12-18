@@ -284,6 +284,8 @@ def validate(payload):
                 raise ReportError(
                     f"findings[{index}].revision must not contain backticks"
                 )
+        if "rule_link" in finding:
+            _clean_optional_str(finding, "rule_link", index, single_line=True)
         confidence = finding.get("confidence")
         if confidence is not None:
             if (
@@ -406,19 +408,25 @@ def _short_location_link(finding, workspace_root, short_paths):
         if revision is not None:
             return f"`{label}` @ `{revision[:_SHORT_REVISION_LEN]}`"
         return f"`{label}`"
-    target = _file_uri(path, workspace_root)
     parts = tuple(part for part in path.split("/") if part)
     short_path = short_paths.get(parts, path) if parts else path
     label, anchor = _format_location_label(short_path, finding)
+    if not workspace_root:
+        return f"`{label}`"
+    target = _file_uri(path, workspace_root)
     if anchor is None:
         return f"[{label}]({target})"
     return f"[{label}]({target}#{anchor})"
 
 
-def _render_rule(finding):
+def _render_rule(finding, workspace_root):
     reference = finding.get("rule_reference")
     link = finding.get("rule_link")
-    if reference and link:
+    if (
+        reference
+        and link
+        and (workspace_root or not link.lower().startswith("file:"))
+    ):
         return f" ([**{reference}**]({link}))"
     if reference:
         return f" (*{reference}*)"
@@ -483,7 +491,7 @@ def _render_finding(finding, workspace_root, short_paths):
         if finding.get("confidence") is not None
         else ""
     )
-    provenance = f"{badge}{pre}{conf}{_render_rule(finding)}"
+    provenance = f"{badge}{pre}{conf}{_render_rule(finding, workspace_root)}"
     loc = (
         _short_location_link(finding, workspace_root, short_paths)
         if finding.get("file_path") is not None
@@ -543,7 +551,7 @@ def _render_finding(finding, workspace_root, short_paths):
 
 
 def _recompute_decision(current_decision, findings):
-    if current_decision == "not_applicable":
+    if current_decision == "not_applicable" and not findings:
         return current_decision
     if any(f["severity"] == "blocking" for f in findings):
         return "changes_requested"

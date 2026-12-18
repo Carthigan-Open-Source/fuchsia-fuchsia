@@ -8,8 +8,8 @@ import importlib.resources
 import io
 import json
 import unittest
+from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
-from typing import Sequence
 
 from perf_analyze import main
 from plugins import AnalyzePlugin, PluginArgumentError, SectionResult

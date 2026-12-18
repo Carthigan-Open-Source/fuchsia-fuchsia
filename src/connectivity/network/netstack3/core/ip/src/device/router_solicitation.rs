@@ -14,9 +14,9 @@ use derivative::Derivative;
 use net_types::UnicastAddr;
 use net_types::ip::{Ipv6, Ipv6Addr};
 use netstack3_base::{
-    AnyDevice, CoreTimerContext, DeviceIdContext, HandleableTimer, MonotonicTimer,
-    NetworkPartialSerializer, NetworkSerializer, RngContext, StrongDeviceIdentifier as _,
-    TimerBindingsTypes, TimerContext, TimerHandler, WeakDeviceIdentifier,
+    AnyDevice, CoreTimerContext, DeviceIdContext, HandleableTimer, NetworkPartialSerializer,
+    NetworkSerializer, RngContext, StrongDeviceIdentifier as _, TimerBindingsTypes, TimerContext,
+    TimerHandler, WakeTimer, WeakDeviceIdentifier,
 };
 use packet::{EitherSerializer, EmptyBuf, InnerPacketBuilder as _};
 use packet_formats::icmp::IcmpPacket;
@@ -74,7 +74,7 @@ impl<D: WeakDeviceIdentifier> RsTimerId<D> {
 pub struct RsState<BT: RsBindingsTypes> {
     solicitations_sent: u8,
     received_valid_ra: bool,
-    timer: Option<BT::Timer<MonotonicTimer>>,
+    timer: Option<BT::Timer<WakeTimer>>,
 }
 
 /// The execution context for router solicitation.
@@ -127,8 +127,8 @@ pub trait RsBindingsTypes: TimerBindingsTypes {}
 impl<BT> RsBindingsTypes for BT where BT: TimerBindingsTypes {}
 
 /// The bindings execution context for router solicitation.
-pub trait RsBindingsContext: RngContext + TimerContext<MonotonicTimer> {}
-impl<BC> RsBindingsContext for BC where BC: RngContext + TimerContext<MonotonicTimer> {}
+pub trait RsBindingsContext: RngContext + TimerContext<WakeTimer> {}
+impl<BC> RsBindingsContext for BC where BC: RngContext + TimerContext<WakeTimer> {}
 
 /// An implementation of Router Solicitation.
 pub trait RsHandler<BC: RsBindingsTypes>:
@@ -186,7 +186,7 @@ impl<BC: RsBindingsContext, CC: RsContext<BC>> RsHandler<BC> for CC {
         self.with_rs_state_mut(device_id, |state| {
             // Get rid of the installed timer if we're stopping solicitations.
             if let Some(mut timer) = state.timer.take() {
-                let _: Option<BC::Instant> = bindings_ctx.cancel_timer(&mut timer);
+                let _: Option<BC::BootInstant> = bindings_ctx.cancel_timer(&mut timer);
             }
         });
     }
@@ -216,7 +216,7 @@ impl<BC: RsBindingsContext, CC: RsContext<BC>> RsHandler<BC> for CC {
                 if *solicitations_sent > 0
                     && let Some(mut timer) = timer.take()
                 {
-                    let _: Option<BC::Instant> = bindings_ctx.cancel_timer(&mut timer);
+                    let _: Option<BC::BootInstant> = bindings_ctx.cancel_timer(&mut timer);
                 }
             },
         );
@@ -319,7 +319,8 @@ mod tests {
     use net_declare::net_ip_v6;
     use net_types::Witness as _;
     use netstack3_base::testutil::{
-        FakeBindingsCtx, FakeCoreCtx, FakeDeviceId, FakeTimerCtxExt as _, FakeWeakDeviceId,
+        FakeBindingsCtx, FakeCoreCtx, FakeDeviceId, FakeTimerCtxExt as _, FakeTimerType,
+        FakeWeakDeviceId,
     };
     use netstack3_base::{
         CtxPair, InstantContext as _, NetworkSerializationContext, SendFrameContext as _,
@@ -744,5 +745,21 @@ mod tests {
         RsHandler::start_router_solicitation(&mut core_ctx, &mut bindings_ctx, &FakeDeviceId);
         do_router_solicitation(&mut core_ctx, &mut bindings_ctx, &FakeDeviceId, timer_id);
         assert_eq!(core_ctx.frames(), &[][..]);
+    }
+
+    #[test]
+    fn router_solicitation_uses_wake_timer() {
+        let CtxPair { mut core_ctx, mut bindings_ctx } =
+            CtxPair::with_core_ctx(FakeCoreCtxImpl::with_state(FakeRsContext {
+                max_router_solicitations: NonZeroU8::new(2),
+                rs_state: Default::default(),
+                source_address: None,
+                link_layer_bytes: None,
+            }));
+        RsHandler::start_router_solicitation(&mut core_ctx, &mut bindings_ctx, &FakeDeviceId);
+        let timers = bindings_ctx.timers.timers_with_type();
+        assert_eq!(timers.len(), 1);
+        assert_eq!(timers[0].1, RS_TIMER_ID);
+        assert_eq!(timers[0].2, FakeTimerType::Wake);
     }
 }

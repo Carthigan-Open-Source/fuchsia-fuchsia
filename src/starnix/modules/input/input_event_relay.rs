@@ -5,6 +5,7 @@
 use crate::direct_input::{
     DirectInputManager, RelayActiveState, SharedRelayLease, SharedSourceDevices,
 };
+use crate::lid_touch_gate::{LidTouchGate, LidTouchGateConfig, SharedLidState};
 use crate::{
     InputDevice, InputDeviceInfo, InputDeviceInfoHandle, InputDeviceStatus, InputFile, uinput,
 };
@@ -94,7 +95,7 @@ use starnix_sync::{
     InputEventRelayOpenedFilesLock, InputRelayDeviceInfosLock, InputRelayDisplaySizeLock,
     LockDepMutex,
 };
-use starnix_types::time::duration_from_timeval;
+use starnix_types::time::{duration_from_timeval, timeval_from_time};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{error, uapi};
 use std::collections::{HashSet, VecDeque};
@@ -450,6 +451,9 @@ pub fn new_input_relay() -> (InputEventsRelay, Arc<InputEventsRelayHandle>) {
         display_size,
         direct_input_manager: None,
         shared_source_devices: None,
+        lid: SharedLidState::default(),
+        lid_gate_config: Arc::new(LidTouchGateConfig::default()),
+        lid_gates: SortedVecMap::new(),
     };
     (relay, handle)
 }
@@ -555,11 +559,19 @@ pub struct InputEventsRelay {
     direct_input_manager: Option<Arc<DirectInputManager>>,
     /// Cached after `start_relays()` moves `direct_input_manager` into the relay task.
     shared_source_devices: Option<Arc<SharedSourceDevices>>,
+    /// Shared lid switch state updated by direct-input switch devices.
+    lid: SharedLidState,
+    /// Lid-based touch gating configuration shared with `direct_input_manager`.
+    lid_gate_config: Arc<LidTouchGateConfig>,
+    /// Lid touch gates for touch devices matched by `lid_gate_config`, keyed by device ID.
+    lid_gates: SortedVecMap<DeviceId, LidTouchGate>,
 }
 
 impl InputEventsRelay {
     /// Builder pattern setting `DirectInputManager`.
     pub fn with_direct_input_manager(mut self, manager: Arc<DirectInputManager>) -> Self {
+        self.lid = manager.lid_state();
+        self.lid_gate_config = manager.lid_gate_config();
         self.shared_source_devices = Some(manager.shared_source_devices());
         self.direct_input_manager = Some(manager);
         self
@@ -1216,6 +1228,8 @@ impl InputEventsRelay {
         for (device_id, mut events) in events_by_device {
             fuchsia_trace::duration_begin!("input", "starnix_process_per_device_touch_event");
 
+            let lid_gated = self.lid_gates.get(&device_id).is_some_and(|g| g.drops_touches());
+
             // TODO(https://fxbug.dev/502662433): Default devices are no longer needed because
             // existing devices are enumerated via the DeviceIterator before start_relays().
             // Remove them in a follow-up change.
@@ -1231,6 +1245,18 @@ impl InputEventsRelay {
                     .fetch_add(events.len() as u64, Ordering::Relaxed);
                 continue;
             };
+
+            if lid_gated {
+                // Dropping the events also drops their wake leases.
+                let num_gated_events = events.len() as u64;
+                lift_lid_gated_touches(dev, expected_resume_gen);
+                if let Some(dev_inspect_status) = &dev.inspect_status {
+                    dev_inspect_status.count_total_received_events(num_gated_events);
+                    dev_inspect_status.count_total_ignored_events(num_gated_events);
+                }
+                fuchsia_trace::duration_end!("input", "starnix_process_per_device_touch_event");
+                continue;
+            }
 
             let mut num_converted_events: u64 = 0;
             let mut num_unexpected_events: u64 = 0;
@@ -1513,6 +1539,7 @@ impl InputEventsRelay {
                             return;
                         };
                         self.device_infos.lock().remove(&device_id);
+                        self.lid_gates.remove(&device_id);
                         self.remove_device(current_task, device_id);
                     }
                     action => {
@@ -2193,6 +2220,18 @@ fn register_and_add_device(
 ) -> Result<(), Errno> {
     let kernel = current_task.kernel();
 
+    let lid_gate = descriptor
+        .touch
+        .as_ref()
+        .map(|_| {
+            LidTouchGate::for_relay_touchscreen(
+                descriptor.device_information.as_ref().and_then(|i| i.product_name.as_deref()),
+                devices_relay.lid.clone(),
+                &devices_relay.lid_gate_config,
+            )
+        })
+        .filter(|gate| gate.is_gated_touchscreen());
+
     // Composite devices are registered under their primary function only
     // (priority: touch > keyboard/consumer control > mouse).
     let (default_name, default_input_id, device_type) = if let Some(_touch) = &descriptor.touch {
@@ -2301,7 +2340,72 @@ fn register_and_add_device(
     };
     devices_relay.devices.insert(device_id, device_state);
     devices_relay.update_num_devices();
+    match lid_gate {
+        Some(lid_gate) => {
+            devices_relay.lid_gates.insert(device_id, lid_gate);
+        }
+        None => {
+            devices_relay.lid_gates.remove(&device_id);
+        }
+    }
     Ok(())
+}
+
+/// Lifts active contacts on a touch device whose touches are currently dropped by [`LidTouchGate`],
+/// and resets its converter so subsequent touches start cleanly once the gate opens.
+fn lift_lid_gated_touches(dev: &mut DeviceState, expected_resume_gen: u64) {
+    dev.device_type = InputDeviceType::Touch(FuchsiaTouchEventToLinuxTouchEventConverter::create());
+    if dev.active_touch_slots.is_empty() {
+        return;
+    }
+    let time = timeval_from_time(zx::MonotonicInstant::get());
+    let mut events = Vec::new();
+    for slot in dev.active_touch_slots.drain() {
+        events.push(uapi::input_event {
+            time,
+            type_: uapi::EV_ABS as u16,
+            code: uapi::ABS_MT_SLOT as u16,
+            value: slot,
+        });
+        events.push(uapi::input_event {
+            time,
+            type_: uapi::EV_ABS as u16,
+            code: uapi::ABS_MT_TRACKING_ID as u16,
+            value: -1,
+        });
+    }
+    events.push(uapi::input_event {
+        time,
+        type_: uapi::EV_KEY as u16,
+        code: uapi::BTN_TOUCH as u16,
+        value: 0,
+    });
+    events.push(uapi::input_event {
+        time,
+        type_: uapi::EV_SYN as u16,
+        code: uapi::SYN_REPORT as u16,
+        value: 0,
+    });
+    let dispatch_lift = || {
+        dev.open_files.lock().retain(|f| {
+            let Some(file) = f.upgrade() else {
+                return false;
+            };
+            file.add_events(events.clone());
+            true
+        });
+    };
+    if let Some(lease) = &dev.shared_lease {
+        lease.sync_and_dispatch_if_relay_active(
+            expected_resume_gen,
+            |relay_state| {
+                relay_state.touch_slots.clear();
+            },
+            dispatch_lift,
+        );
+    } else {
+        dispatch_lift();
+    }
 }
 
 fn setup_mouse_relay(

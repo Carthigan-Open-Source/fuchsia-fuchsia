@@ -599,6 +599,14 @@ impl InputFileConfig {
                             config.supported_keys.set(key);
                             has_buttons = true;
                         }
+                        if let Some(switch) =
+                            starnix_modules_input_report_event_conversion::consumer_control_button_to_linux_switch(
+                                *button,
+                            )
+                        {
+                            config.supported_event_types.set(uapi::EV_SW);
+                            config.supported_switches.set(switch);
+                        }
                     }
                 }
             }
@@ -1047,8 +1055,11 @@ impl FileOps for InputFile {
                 }
 
                 // Helper to copy a bitset slice to user memory.
-                // Note: Linux evdev's bits_to_user returns the number of bytes copied, whereas
-                // existing Starnix ioctl handlers and tests expect 0 (SUCCESS).
+                //
+                // Like Linux evdev's `bits_to_user`, this returns the number of bitmap bytes
+                // copied, `min(bits.len(), buffer_bytes_count)`. Userspace (libevdev, getevent)
+                // uses the return value as the number of valid bytes. The rest of the user
+                // buffer is zero-filled.
                 let write_bits = |bits: &[u8]| -> Result<SyscallResult, Errno> {
                     if buffer_bytes_count == 0 {
                         return Ok(SUCCESS);
@@ -1059,7 +1070,7 @@ impl FileOps for InputFile {
                     }
                     let to_copy = std::cmp::min(bits.len(), buffer_bytes_count);
                     current_task.write_memory(user_addr, &bits[..to_copy])?;
-                    Ok(SUCCESS)
+                    Ok(to_copy.into())
                 };
 
                 // Helper to copy a NUL-terminated string to user memory and return bytes written
@@ -1107,15 +1118,22 @@ impl FileOps for InputFile {
                         // Linux returns -ENOENT when no uniq string is set.
                         error!(ENOENT)
                     }
-                    EVIOCGKEY_BASE | EVIOCGLED_BASE | EVIOCGSND_BASE | EVIOCGSW_BASE => {
+                    EVIOCGSW_BASE => {
+                        // Current-state query for switches (e.g. `SW_LID`), which, unlike
+                        // keys, report a lasting state that readers opening the device later
+                        // need to know.
+                        let switch_state = self.info.lock().switch_state;
+                        write_bits(&switch_state.to_le_bytes()[..min_bytes(SW_CNT)])
+                    }
+                    EVIOCGKEY_BASE | EVIOCGLED_BASE | EVIOCGSND_BASE => {
                         // Current-state queries: which keys are held down, which LEDs are
-                        // lit, which sounds are playing, and which switches are toggled.
+                        // lit, and which sounds are playing.
                         // These are distinct from the EVIOCGBIT capability queries above,
                         // which report what the device *can* do rather than what it is
                         // doing right now.
                         //
                         // Starnix does not track any of this per-device state, so report
-                        // all-zeros: nothing held, lit, playing, or toggled. That is an
+                        // all-zeros: nothing held, lit, or playing. That is an
                         // honest answer for these devices rather than a fabrication, but
                         // it is still an approximation, hence the stub.
                         //
@@ -1123,6 +1141,8 @@ impl FileOps for InputFile {
                         // all four unconditionally during PreInit and treats any failure as
                         // fatal, so returning an error here prevents X11 from bringing up
                         // the keyboard, mouse, and touchscreen entirely.
+                        //
+                        // Passing an empty bitset zero-fills the buffer and returns 0.
                         track_stub!(
                             TODO("https://fxbug.dev/322873200"),
                             "evdev current-state query",
@@ -2206,6 +2226,36 @@ mod tests {
         assert!(file.config.supported_keys.get(uapi::KEY_VOLUMEUP));
         assert!(file.config.supported_keys.get(uapi::KEY_VOLUMEDOWN));
         assert!(!file.config.supported_keys.get(uapi::KEY_PAUSE));
+    }
+
+    #[::fuchsia::test]
+    fn test_input_file_from_consumer_control_descriptor_with_lid() {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let descriptor = fidl_fuchsia_input_report::DeviceDescriptor {
+            consumer_control: Some(fidl_fuchsia_input_report::ConsumerControlDescriptor {
+                input: Some(fidl_fuchsia_input_report::ConsumerControlInputDescriptor {
+                    buttons: Some(vec![
+                        fidl_fuchsia_input_report::ConsumerControlButton::Power,
+                        fidl_fuchsia_input_report::ConsumerControlButton::Lid,
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let info = InputDeviceInfo::new(
+            uapi::input_id { bustype: 3, vendor: 1, product: 2, version: 3 },
+            "test_buttons_lid".to_string(),
+        );
+        let file = InputFile::from_device_descriptor(info, &descriptor, inspector.root());
+
+        assert!(file.config.supported_event_types.get(uapi::EV_KEY));
+        assert!(file.config.supported_keys.get(uapi::KEY_POWER));
+        assert!(!file.config.supported_keys.get(uapi::KEY_VOLUMEUP));
+        assert!(file.config.supported_event_types.get(uapi::EV_SW));
+        assert!(file.config.supported_switches.get(uapi::SW_LID));
     }
 
     fn create_test_input_file(current_task: &CurrentTask) -> (Arc<InputFile>, FileHandle) {

@@ -85,6 +85,15 @@ gidl(
     type = "conformance",
 )
 
+gidl(
+    name = "lean_curry_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "lean_curry",
+    output = "lean_curry_golden.lean",
+    type = "conformance",
+)
+
 verify_golden_files(
     name = "gidl_golden_tests",
     testonly = True,
@@ -97,6 +106,7 @@ verify_golden_files(
         ":dynfidl_goldens",
         ":rust_codec_goldens",
         ":rust_next_goldens",
+        ":lean_curry_goldens",
     ],
     golden_files = [
         "goldens/cpp_golden.cc.golden",
@@ -107,6 +117,7 @@ verify_golden_files(
         "goldens/dynfidl_golden.rs.golden",
         "goldens/rust_codec_golden.rs.golden",
         "goldens/rust_next_golden.rs.golden",
+        "goldens/lean_curry_golden.lean.golden",
     ],
     visibility = [
         "//build/bazel/rules/tests:__pkg__",

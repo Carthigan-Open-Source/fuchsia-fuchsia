@@ -20,10 +20,10 @@
 #   test groups make it reachable from builders.
 #
 # Args:
-#   tests (required): A string list of Bazel host and device tests, in any mix of:
+#   tests (required): A string list of Bazel tests, in any mix of:
 #       - Recursive patterns, like "//src/foo/...", which match every
-#         `host_test()` and `fx_test()` in and below a directory, except those
-#         tagged "manual".
+#         `host_test()`, `fx_test()`, and `fx_bootfs_test()` in and below a
+#         directory, except those tagged "manual".
 #       - Test labels, like "//src/foo:bar_test". These must not be
 #         `test_suite()`s.
 #       `fx gen` fails if any entry matches no tests. Every entry must be in
@@ -31,9 +31,19 @@
 #       suite in its own directory or a parent directory.
 #
 #   exclude_tests: A string list of recursive patterns and test labels, like
-#       in `tests`, for tests that `tests` matches but that shouldn't run.
+#       in `tests`, for tests that `tests` matches (and `test_kinds` selects)
+#       but that shouldn't run.
 #       `fx gen` fails if any entry matches no tests.
 #       Like `tests`, every entry must be in or below this target's directory.
+#
+#   test_kinds: Optional list of test kinds to select from `tests`, chosen
+#       from:
+#       - "bootfs": `fx_bootfs_test()` targets
+#       - "device": packaged device test targets such as `fx_test()` and
+#         `fx_unittest_package()` (excludes bootfs tests)
+#       - "host": `host_test()` targets (and wrappers such as
+#         `host_rustc_test()`, `host_go_test()`, etc.)
+#       Defaults to all test kinds when omitted. Must be non-empty if specified.
 #
 #   visibility: Usual meaning.
 #
@@ -59,6 +69,18 @@ template("bazel_test_suite") {
            "$_dir:$target_name: exclude_tests may only list tests in or " +
                "below $_dir, but lists $_outside")
   }
+  if (defined(invoker.test_kinds)) {
+    assert(invoker.test_kinds != [], "test_kinds must not be empty")
+
+    # LINT.IfChange(test_kinds)
+    foreach(_kind, invoker.test_kinds) {
+      assert(_kind == "bootfs" || _kind == "device" || _kind == "host",
+             "$_dir:$target_name: invalid test_kind '$_kind'; " +
+                 "expected one of: bootfs, device, host")
+    }
+
+    # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:test_kinds)
+  }
 
   group(target_name) {
     forward_variables_from(invoker, [ "visibility" ])
@@ -75,6 +97,9 @@ template("bazel_test_suite") {
           exclude_tests = []
           if (defined(invoker.exclude_tests)) {
             exclude_tests = invoker.exclude_tests
+          }
+          if (defined(invoker.test_kinds)) {
+            test_kinds = invoker.test_kinds
           }
         },
       ]

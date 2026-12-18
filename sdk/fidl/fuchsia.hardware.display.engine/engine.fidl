@@ -300,7 +300,10 @@ const MAX_ALLOWED_MAX_LAYER_COUNT uint16 = 8;
 /// reflects design assumptions in the display stack. The value will be
 /// increased in the future, when the display stack supports multi-display
 /// systems.
-const MAX_ALLOWED_MAX_CONNECTED_DISPLAY_COUNT uint16 = 1;
+// TODO(https://fxbug.dev/597904421): The display stack is not yet fully ready for supporting two
+// displays, though we extend the limit to 2 to provide experimental support to
+// dual-display devices.
+const MAX_ALLOWED_MAX_CONNECTED_DISPLAY_COUNT uint16 = 2;
 
 /// Static description of the hardware managed by a display engine driver.
 ///

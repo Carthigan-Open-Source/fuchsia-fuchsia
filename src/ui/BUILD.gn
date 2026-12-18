@@ -19,16 +19,6 @@ group("ui") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/ui/..." ]
-
-  # TODO(https://fxbug.dev/570694755):
-  # //third_party/Vulkan-ValidationLayers:VkLayer_khronos_validation OOMs
-  # during remote CppCompile under HWASan.
-  if (is_hwasan) {
-    exclude_tests = [
-      "//src/ui/examples/flatland-rainbow/...",
-      "//src/ui/lib/diagnostic_overlay:diagnostic_overlay_vulkan_tests",
-    ]
-  }
 }
 
 group("tests") {

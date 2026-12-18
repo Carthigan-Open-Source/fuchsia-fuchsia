@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -81,6 +80,7 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "1.0.28",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor/serde_core-1.0.229:serde_core",
     ],

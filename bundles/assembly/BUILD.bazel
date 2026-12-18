@@ -387,7 +387,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-zero-function:package",
+            "package_target": "//src/devices/usb/drivers/usb-zero-function:package",
             "driver_components": ["meta/usb-zero-function.cm"],
         },
     ],
@@ -1207,7 +1207,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "virtcon",
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/virtcon:package",
+        "//src/bringup/bin/virtcon:package",
     ],
     bootstrap_shards = [
         "//src/bringup/bin/virtcon:meta/virtual-console.shard.cml",
@@ -1441,8 +1441,6 @@ assembly_input_bundle(
     base_packages = [
         # Software Delivery.
         "//src/sys/pkg/bin/pkg-resolver",
-        # Build-Information
-        "//src/developer/build_info:build-info-service",
         # Developer.
         "//bundles/assembly/bazel_inputs/src/developer/forensics:pkg",
     ],
@@ -1552,6 +1550,46 @@ assembly_input_bundle(
     core_shards = [
         "//src/sys/core:meta/heapdump.core_shard.cml",
     ],
+)
+
+# Default C++ build-info service providing `fuchsia.buildinfo.Provider`.
+# Mutually exclusive with `build_info_vx`; selected by `BuildInfoSubsystem`
+# for all `standard` and `utility` assemblies (matching `core_realm`).
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "build_info",
+    allowed_in = [
+        "standard",
+        "utility",
+    ],
+    scrutiny_required = [
+        "standard::user",
+        "standard::userdebug",
+        "utility::user",
+        "utility::userdebug",
+    ],
+    base_packages = [
+        "//src/developer/build_info:build-info-service",
+    ],
+)
+
+# Experimental VX `#![no_std]` static-PIE build-info service (arm64-only).
+# Mutually exclusive with `build_info`; selected by `BuildInfoSubsystem` when
+# `USE_VX` is enabled in
+# `//src/lib/assembly/platform_configuration/src/subsystems/build_info.rs`.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "build_info_vx",
+    allowed_in = [
+        "standard::eng",
+        "utility::eng",
+    ],
+    base_packages = select({
+        "//build/bazel/platforms:is_fuchsia_arm64": [
+            "//src/developer/build_info/vx:build-info-service",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # core_realm_networking
@@ -2806,7 +2844,7 @@ assembly_input_bundle(
         "eng",
     ],
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server",
+        "//src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/testing/bt-affordances:meta/bt-affordances-server.core_shard.cml",
@@ -3367,6 +3405,7 @@ assembly_input_bundle(
             "package": "block_tools",
             "components": [
                 "biotime",
+                "blktest",
                 "gpt",
                 "iochk",
                 "iotime",
@@ -4036,7 +4075,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlansoftmac:wlansoftmac",
+            "package_target": "//src/connectivity/wlan/drivers/wlansoftmac:wlansoftmac",
             "driver_components": ["meta/wlansoftmac.cm"],
         },
     ],
@@ -4122,7 +4161,7 @@ assembly_input_bundle(
         "standard::eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/media/audio/services/ffxdaemon:audio_ffx_daemon",
+        "//src/media/audio/services/ffxdaemon:audio_ffx_daemon",
     ],
     core_shards = [
         "//src/media/audio/services/ffxdaemon:meta/audio_ffx_daemon.core_shard.cml",

@@ -43,11 +43,9 @@ use fuchsia_async::{self as fasync, TimeoutExt as _};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use futures::future::{Either, select};
-use starnix_core::device::service_watcher::{
-    ScopedSubscriber, ServiceBindingScope, ServiceWatcher,
-};
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_logging::log_warn;
+use starnix_service_watcher::{ScopedSubscriber, ServiceBindingScope, ServiceWatcher};
 use starnix_sync::{
     LockDepMutex, LockGuarded, PowerStatsRegistryLock, PowerStatsSnapshotCacheLock,
     PowerStatsSubscriberLock,

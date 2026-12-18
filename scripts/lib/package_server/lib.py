@@ -12,8 +12,8 @@ import os
 import shlex
 import signal
 import time
-from collections.abc import Collection, Sequence, Set
-from typing import AsyncGenerator, Callable, Literal, Protocol
+from collections.abc import AsyncGenerator, Callable, Collection, Sequence, Set
+from typing import Literal, Protocol
 
 import build_dir
 from async_utils.command import AsyncCommand, AsyncCommandError, CommandOutput

@@ -33,6 +33,8 @@ static uint32_t GetVmarHandle(uint64_t size) {
 
 #endif
 
+namespace {
+
 class TestPlatformBuffer {
  public:
   static void Basic(uint64_t size) {
@@ -641,4 +643,11 @@ TEST(PlatformBuffer, Resizable) {
   ASSERT_FALSE(magma::PlatformBuffer::Import(vmo.release()));
 }
 
+TEST(PlatformBuffer, ImportInvalidHandle) {
+  EXPECT_EQ(nullptr, magma::PlatformBuffer::Import(zx::vmo()));
+  EXPECT_EQ(nullptr, magma::PlatformBuffer::Import(ZX_HANDLE_INVALID));
+}
+
 #endif
+
+}  // namespace

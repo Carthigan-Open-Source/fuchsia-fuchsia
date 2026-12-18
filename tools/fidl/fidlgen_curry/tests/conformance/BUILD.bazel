@@ -1,0 +1,82 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Standard `//tools/fidl/gidl` conformance tests for `fidlgen_curry`."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:fidl_curry_library.bzl", "fidl_curry_schema")
+load("//build/vx:lean_binary.bzl", "lean_test")
+load("//build/vx:lean_library.bzl", "lean_library")
+load(
+    "//src/tests/fidl/conformance_suite:gidl_conformance_suite.bzl",
+    "CONFORMANCE_SUITE_FIDL_TARGET",
+    "CONFORMANCE_SUITE_GIDL_FILES",
+)
+load("//tools/fidl/gidl:gidl.bzl", "gidl")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Full unpruned conformance schema exercised by `lean_gidl_conformance_test`,
+# with `emit_ir_conformance = True` generating the kernel-checked
+# `conformance_schema_ir_conformance_test` and
+# `conformance_schema_ir_json_verify_test` across all 2 protocols, 395 structs,
+# 48 tables, and 54 unions (24 enums, 14 bits).
+fidl_curry_schema(
+    name = "conformance_schema",
+    testonly = True,
+    emit_ir_conformance = True,
+    fidl_json = CONFORMANCE_SUITE_FIDL_TARGET,
+    namespace = "FidlGen.GidlConformance",
+    role = "test",
+)
+
+lean_library(
+    name = "harness",
+    testonly = True,
+    src = "Harness.lean",
+    role = "test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/vx/specs/fidl:encoder",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+    ],
+)
+
+gidl(
+    name = "lean_conformance_gen",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GIDL_FILES,
+    language = "lean_curry",
+    output = "Generated.lean",
+    type = "conformance",
+)
+
+lean_library(
+    name = "generated_tests",
+    testonly = True,
+    src = ":Generated.lean",
+    role = "test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":harness",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+    ],
+)
+
+lean_test(
+    name = "lean_gidl_conformance_test",
+    size = "small",
+    testonly = True,
+    src = "Main.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":conformance_schema",
+        ":generated_tests",
+        ":harness",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+    ],
+)

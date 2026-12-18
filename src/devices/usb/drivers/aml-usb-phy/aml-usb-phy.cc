@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.hardware.usb.phy/cpp/common_types_format.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <zircon/assert.h>
 
 #include <soc/aml-common/aml-registers.h>
 
@@ -154,6 +155,71 @@ zx_status_t AmlUsbPhy::InitPhy3() {
   return ZX_OK;
 }
 
+const UsbPhy2* AmlUsbPhy::FindOtgPortPhy() const {
+  const UsbPhy2* fallback = nullptr;
+  for (const auto& phy : usbphy2_) {
+    if (phy.is_otg_capable()) {
+      return &phy;
+    }
+    if (fallback == nullptr && phy.dr_mode() != fuchsia_hardware_usb_phy::Mode::kHost) {
+      fallback = &phy;
+    }
+  }
+  return fallback;
+}
+
+void AmlUsbPhy::SetDwc2Connected(bool connected) {
+  if (connected) {
+    // Ignore stale ConnectStatusChanged(true) notifications arriving while the OTG/peripheral PHY
+    // is not settled in peripheral mode (e.g., during asynchronous dwc2 teardown).
+    if (pending_otg_transitions_ > 0) {
+      return;
+    }
+    const UsbPhy2* otg_phy = FindOtgPortPhy();
+    if (otg_phy == nullptr || otg_phy->phy_mode() != fuchsia_hardware_usb_phy::Mode::kPeripheral) {
+      return;
+    }
+  }
+  if (dwc2_connected_ == connected) {
+    return;
+  }
+  dwc2_connected_ = connected;
+  controller_->NotifyRolesChanged();
+}
+
+fuchsia_hardware_usb_connector::DataRole AmlUsbPhy::ActiveHostPortRole() const {
+  for (const auto& phy : usbphy2_) {
+    if (phy.dr_mode() == fuchsia_hardware_usb_phy::Mode::kHost && !phy.is_otg_capable() &&
+        phy.phy_mode() == fuchsia_hardware_usb_phy::Mode::kHost) {
+      return fuchsia_hardware_usb_connector::DataRole::kHost;
+    }
+  }
+  for (const auto& phy : usbphy3_) {
+    if (phy.dr_mode() == fuchsia_hardware_usb_phy::Mode::kHost && !phy.is_otg_capable() &&
+        phy.phy_mode() == fuchsia_hardware_usb_phy::Mode::kHost) {
+      return fuchsia_hardware_usb_connector::DataRole::kHost;
+    }
+  }
+  return fuchsia_hardware_usb_connector::DataRole::kNone;
+}
+
+fuchsia_hardware_usb_connector::DataRole AmlUsbPhy::ActiveOtgPortRole() const {
+  if (pending_otg_transitions_ > 0) {
+    return fuchsia_hardware_usb_connector::DataRole::kNone;
+  }
+  const UsbPhy2* otg_phy = FindOtgPortPhy();
+  if (otg_phy == nullptr) {
+    return fuchsia_hardware_usb_connector::DataRole::kNone;
+  }
+  if (otg_phy->phy_mode() == fuchsia_hardware_usb_phy::Mode::kHost) {
+    return fuchsia_hardware_usb_connector::DataRole::kHost;
+  }
+  if (otg_phy->phy_mode() == fuchsia_hardware_usb_phy::Mode::kPeripheral && dwc2_connected_) {
+    return fuchsia_hardware_usb_connector::DataRole::kDevice;
+  }
+  return fuchsia_hardware_usb_connector::DataRole::kNone;
+}
+
 void AmlUsbPhy::ChangeMode(UsbPhyBase& phy, fuchsia_hardware_usb_phy::Mode new_mode,
                            fit::callback<void(zx::result<>)> completer) {
   auto old_mode = phy.phy_mode();
@@ -161,6 +227,11 @@ void AmlUsbPhy::ChangeMode(UsbPhyBase& phy, fuchsia_hardware_usb_phy::Mode new_m
     fdf::info("{}: ChangeMode: already in mode {}, skipping", phy.name(), new_mode);
     completer(zx::ok());
     return;
+  }
+
+  if (old_mode == fuchsia_hardware_usb_phy::Mode::kPeripheral ||
+      new_mode == fuchsia_hardware_usb_phy::Mode::kPeripheral) {
+    dwc2_connected_ = false;
   }
 
   phy.SetMode(new_mode, usbctrl_mmio_);
@@ -179,13 +250,28 @@ void AmlUsbPhy::ChangeMode(UsbPhyBase& phy, fuchsia_hardware_usb_phy::Mode new_m
     }
   }
 
+  const bool tracked_transition = old_mode != fuchsia_hardware_usb_phy::Mode::kUnknown;
+  if (tracked_transition) {
+    // Only OTG PHYs change mode after initial startup.
+    ZX_DEBUG_ASSERT(phy.dr_mode() == fuchsia_hardware_usb_phy::Mode::kOtg);
+    ++pending_otg_transitions_;
+    controller_->NotifyRolesChanged();
+  }
+
   std::string phy_name = phy.name();
-  auto handle_publish = [publish_child, completer = std::move(completer), new_mode,
-                         phy_name]() mutable {
+  AmlUsbPhyDevice* controller = controller_;
+  auto handle_publish = [publish_child, completer = std::move(completer), new_mode, phy_name,
+                         controller, tracked_transition]() mutable {
     zx::result publish_res = publish_child->Publish();
     if (publish_res.is_error()) {
       fdf::error("{}: Failed to publish {}: {}", phy_name, publish_child->name(),
                  publish_res.status_string());
+    }
+    if (controller->device()) {
+      if (tracked_transition && controller->device()->pending_otg_transitions_ > 0) {
+        --controller->device()->pending_otg_transitions_;
+      }
+      controller->NotifyRolesChanged();
     }
     completer(publish_res);
     fdf::info("{}: Mode changed to {} successfully.", phy_name, new_mode);

@@ -39,6 +39,7 @@ load(
 load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:prebuilt_package.bzl", "prebuilt_package")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_dylib", "rustc_library", "rustc_test")
 load(
     "//build/bazel/rules/testing:defs.bzl",
@@ -57,6 +58,7 @@ load(
     "fx_test_environment_variant",
 )
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//build/bazel/rules/testing:prebuilt_test_package.bzl", "prebuilt_test_package")
 load("//build/testing/environments:device_types.bzl", "device_types")
 load(
     ":disable_instrumentation_test.bzl",
@@ -81,10 +83,13 @@ load(
 )
 load(
     ":rules.bzl",
+    "extract_package_far",
     "verify_fx_package_resources",
     "verify_fx_package_subpackages",
+    "verify_fx_test_package_deps",
     "verify_fx_test_subpackage_files",
     "verify_names_in_fx_package",
+    "verify_prebuilt_package_info",
     "verify_target_compatible_with",
 )
 
@@ -790,6 +795,13 @@ filegroup(
         ":example_missing_required_package_component_test_failure_test",
         ":example_multi_component_test",
         ":example_multi_unittest_package",
+        ":example_prebuilt_package_invalid_component_failure_test",
+        ":example_prebuilt_package_invalid_ext_failure_test",
+        ":example_prebuilt_package_meta_prefix",
+        ":example_prebuilt_package_no_test_components",
+        ":example_prebuilt_package_non_testonly_failure_test",
+        ":example_prebuilt_test_package",
+        ":example_prebuilt_test_package_default_name",
         ":example_required_package_component_alias_package",
         ":example_required_package_component_in_subpackage_failure_test",
         ":example_required_package_component_package",
@@ -848,12 +860,18 @@ filegroup(
         ":verify_example_multi_unittest_package_unstripped_binaries",
         ":verify_example_package_with_manifest_resources",
         ":verify_example_package_with_structured_config_manifest_barrier",
+        ":verify_example_prebuilt_package_meta_prefix",
+        ":verify_example_prebuilt_package_no_test_components",
+        ":verify_example_prebuilt_test_package_default_name_info",
+        ":verify_example_prebuilt_test_package_deps",
+        ":verify_example_prebuilt_test_package_info",
         ":verify_example_rust_data_shared_lib_unittest_package_unstripped_binaries",
         ":verify_example_rust_indirect_shared_lib_unittest_package_unstripped_binaries",
         ":verify_example_rust_runner_shard",
         ":verify_example_rust_shared_lib_dep_unittest_package_unstripped_binaries",
         ":verify_example_rust_unittest_package_unstripped_binaries",
         ":verify_example_select_compatible_package_target_compatible_with",
+        ":verify_example_self_dep_test_package_deps",
         ":verify_example_shared_name_package_a",
         ":verify_example_shared_name_package_b",
         ":verify_example_test_default_realm",
@@ -2654,4 +2672,177 @@ mixed_instrumentation_package_default_test(
 mixed_instrumentation_package_asan_test(
     name = "mixed_instrumentation_package_asan_test",
     target_under_test = ":example_mixed_instrumentation_package",
+)
+
+# Tests `prebuilt_package()`, `prebuilt_test_package()`, and `fx_test(package_deps = ...)`.
+extract_package_far(
+    name = "example_test_package_far",
+    testonly = True,
+    package = ":example_test_package",
+    tags = ["manual"],
+)
+
+prebuilt_package(
+    name = "example_prebuilt_package_meta_prefix",
+    package_name = "fx-test-package-example",
+    testonly = True,
+    archive = ":example_test_package_far",
+    tags = ["manual"],
+    test_components = ["meta/example_test.cm"],
+)
+
+verify_prebuilt_package_info(
+    name = "verify_example_prebuilt_package_meta_prefix",
+    testonly = True,
+    expected_dests = ["meta/example_test.cm"],
+    expected_package_name = "fx-test-package-example",
+    package = ":example_prebuilt_package_meta_prefix",
+)
+
+prebuilt_package(
+    name = "example_prebuilt_package_no_test_components",
+    testonly = True,
+    archive = ":example_test_package_far",
+    tags = ["manual"],
+)
+
+verify_prebuilt_package_info(
+    name = "verify_example_prebuilt_package_no_test_components",
+    testonly = True,
+    expect_unset_package_name = True,
+    package = ":example_prebuilt_package_no_test_components",
+)
+
+prebuilt_package(
+    name = "example_prebuilt_package_non_testonly",
+    testonly = False,
+    archive = "example_test.cc",
+    tags = ["manual"],
+    test_components = ["example_test.cm"],
+)
+
+analysis_failure_test(
+    name = "example_prebuilt_package_non_testonly_failure_test",
+    expected_message = "must set `testonly = True`",
+    target_under_test = ":example_prebuilt_package_non_testonly",
+)
+
+prebuilt_package(
+    name = "example_prebuilt_package_invalid_component",
+    testonly = True,
+    archive = ":example_test_package_far",
+    tags = ["manual"],
+    test_components = ["sub/example_test.cm"],
+)
+
+analysis_failure_test(
+    name = "example_prebuilt_package_invalid_component_failure_test",
+    expected_message = "must be a bare '.cm' filename or start with 'meta/'",
+    target_under_test = ":example_prebuilt_package_invalid_component",
+)
+
+prebuilt_package(
+    name = "example_prebuilt_package_invalid_ext",
+    testonly = True,
+    archive = ":example_test_package_far",
+    tags = ["manual"],
+    test_components = ["example_test.cml"],
+)
+
+analysis_failure_test(
+    name = "example_prebuilt_package_invalid_ext_failure_test",
+    expected_message = "must end with '.cm'",
+    target_under_test = ":example_prebuilt_package_invalid_ext",
+)
+
+alias(
+    name = "example_subpackage_alias",
+    testonly = True,
+    actual = ":example_subpackage",
+    tags = ["manual"],
+)
+
+prebuilt_test_package(
+    name = "example_prebuilt_test_package",
+    package_name = "fx-test-package-example",
+    archive = select({
+        "//conditions:default": ":example_test_package_far",
+    }),
+    max_log_severity = "ERROR",
+    package_deps = [
+        ":example_subpackage",
+        ":example_leaf_subpackage",
+        ":example_subpackage_alias",
+    ],
+    tags = ["manual"],
+    test_components = ["example_test.cm"],
+)
+
+verify_prebuilt_package_info(
+    name = "verify_example_prebuilt_test_package_info",
+    testonly = True,
+    expected_package_name = "fx-test-package-example",
+    expected_package_urls = ["fuchsia-pkg://fuchsia.com/fx-test-package-example#meta/example_test.cm"],
+    test = ":example_prebuilt_test_package",
+)
+
+verify_fx_test_package_deps(
+    name = "verify_example_prebuilt_test_package_deps",
+    testonly = True,
+    package_deps = [
+        ":example_subpackage",
+        ":example_leaf_subpackage",
+    ],
+    test = ":example_prebuilt_test_package",
+)
+
+fx_package(
+    name = "example_prebuilt_test_package_default_name_src",
+    package_name = "example_prebuilt_test_package_default_name",
+    tags = ["manual"],
+    test_components = [":example_test_component"],
+)
+
+extract_package_far(
+    name = "example_prebuilt_test_package_default_name_far",
+    testonly = True,
+    package = ":example_prebuilt_test_package_default_name_src",
+    tags = ["manual"],
+)
+
+prebuilt_test_package(
+    name = "example_prebuilt_test_package_default_name",
+    archive = ":example_prebuilt_test_package_default_name_far",
+    tags = ["manual"],
+    test_components = ["meta/example_test.cm"],
+)
+
+verify_prebuilt_package_info(
+    name = "verify_example_prebuilt_test_package_default_name_info",
+    testonly = True,
+    expected_package_name = "example_prebuilt_test_package_default_name",
+    expected_package_urls = [
+        "fuchsia-pkg://fuchsia.com/example_prebuilt_test_package_default_name#meta/example_test.cm",
+    ],
+    test = ":example_prebuilt_test_package_default_name",
+)
+
+fx_package(
+    name = "example_self_dep_package",
+    tags = ["manual"],
+    test_components = [":example_test_component"],
+)
+
+fx_test(
+    name = "example_self_dep_test",
+    package = ":example_self_dep_package",
+    package_deps = [":example_self_dep_package"],
+    tags = ["manual"],
+)
+
+verify_fx_test_package_deps(
+    name = "verify_example_self_dep_test_package_deps",
+    testonly = True,
+    package_deps = [],
+    test = ":example_self_dep_test",
 )

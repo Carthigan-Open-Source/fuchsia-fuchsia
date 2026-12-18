@@ -152,6 +152,10 @@ void StreamFileConnection::WriteAt(WriteAtRequestView request, WriteAtCompleter:
 
 void StreamFileConnection::Seek(SeekRequestView request, SeekCompleter::Sync& completer) {
   FS_PRETTY_TRACE_DEBUG("[FileSeek] rights: ", rights());
+  if (!(rights() & (fuchsia_io::Rights::kReadBytes | fuchsia_io::Rights::kWriteBytes))) {
+    completer.ReplyError(ZX_ERR_BAD_HANDLE);
+    return;
+  }
   zx_off_t seek = 0u;
   zx_status_t status =
       stream_.seek(static_cast<zx_stream_seek_origin_t>(request->origin), request->offset, &seek);

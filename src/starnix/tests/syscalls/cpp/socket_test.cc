@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -28,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -5135,6 +5137,155 @@ TEST(UnixSocket, StreamZeroLengthSendValidatesErrors) {
   sockets[1].reset();
   EXPECT_THAT(SendFdMsgRaw(sockets[0].get(), pipe.WriteSide().get(), nullptr, 0, MSG_NOSIGNAL),
               SyscallFailsWithErrno(EPIPE));
+}
+
+TEST(UnixSocket, DatagramConnectTypeMismatchUsesPeerAddress) {
+  test_helper::ScopedTempDir temp_dir;
+  auto make_path_addr = [](const std::string& path, struct sockaddr_un* addr) -> socklen_t {
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    EXPECT_LT(path.size(), sizeof(addr->sun_path));
+    size_t copy_len = std::min(path.size(), sizeof(addr->sun_path) - 1);
+    memcpy(addr->sun_path, path.data(), copy_len);
+    return static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + copy_len + 1);
+  };
+
+  for (bool listen_server : {false, true}) {
+    SCOPED_TRACE(listen_server ? "listening_server" : "bound_server");
+
+    fbl::unique_fd abstract_stream(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_THAT(abstract_stream.get(), SyscallSucceeds());
+    struct sockaddr_un abstract_srv_addr = {};
+    socklen_t abstract_srv_len = MakeAbstractUnixAddr(
+        fxl::StringPrintf("starnix_dgram_mismatch_srv_%d_%d", getpid(), listen_server ? 1 : 0),
+        &abstract_srv_addr);
+    ASSERT_THAT(bind(abstract_stream.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                     abstract_srv_len),
+                SyscallSucceeds());
+
+    fbl::unique_fd path_stream(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_THAT(path_stream.get(), SyscallSucceeds());
+    struct sockaddr_un path_srv_addr = {};
+    std::string srv_path =
+        fxl::StringPrintf("%s/stream_%d", temp_dir.path().c_str(), listen_server ? 1 : 0);
+    socklen_t path_srv_len = make_path_addr(srv_path, &path_srv_addr);
+    ASSERT_THAT(
+        bind(path_stream.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr), path_srv_len),
+        SyscallSucceeds());
+
+    if (listen_server) {
+      ASSERT_THAT(listen(abstract_stream.get(), 1), SyscallSucceeds());
+      ASSERT_THAT(listen(path_stream.get(), 1), SyscallSucceeds());
+    }
+
+    // Unbound datagram client: abstract stream peer -> ECONNREFUSED, path stream peer ->
+    // EPROTOTYPE.
+    fbl::unique_fd unbound_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(unbound_dgram.get(), SyscallSucceeds());
+    EXPECT_THAT(connect(unbound_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                        abstract_srv_len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+    EXPECT_THAT(connect(unbound_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr),
+                        path_srv_len),
+                SyscallFailsWithErrno(EPROTOTYPE));
+
+    // Abstract-bound datagram client connecting to a path-bound stream peer must still return
+    // EPROTOTYPE (determined by the peer's address, not the client's).
+    fbl::unique_fd abstract_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(abstract_dgram.get(), SyscallSucceeds());
+    struct sockaddr_un abstract_cli_addr = {};
+    socklen_t abstract_cli_len = MakeAbstractUnixAddr(
+        fxl::StringPrintf("starnix_dgram_mismatch_cli_%d_%d", getpid(), listen_server ? 1 : 0),
+        &abstract_cli_addr);
+    ASSERT_THAT(bind(abstract_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_cli_addr),
+                     abstract_cli_len),
+                SyscallSucceeds());
+    EXPECT_THAT(connect(abstract_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr),
+                        path_srv_len),
+                SyscallFailsWithErrno(EPROTOTYPE));
+
+    // Path-bound datagram client connecting to an abstract stream peer must still return
+    // ECONNREFUSED (determined by the peer's address, not the client's).
+    fbl::unique_fd path_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(path_dgram.get(), SyscallSucceeds());
+    struct sockaddr_un path_cli_addr = {};
+    std::string cli_path =
+        fxl::StringPrintf("%s/dgram_%d", temp_dir.path().c_str(), listen_server ? 1 : 0);
+    socklen_t path_cli_len = make_path_addr(cli_path, &path_cli_addr);
+    ASSERT_THAT(
+        bind(path_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_cli_addr), path_cli_len),
+        SyscallSucceeds());
+    EXPECT_THAT(connect(path_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                        abstract_srv_len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+  }
+}
+
+TEST(UnixSocket, RebindAlreadyBoundSocketDoesNotCreateNode) {
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
+
+  const std::string initial_path = temp_dir.path() + "/initial_sock";
+  const std::string empty_dir = temp_dir.path() + "/empty_dir";
+  ASSERT_THAT(mkdir(empty_dir.c_str(), 0755), SyscallSucceeds());
+  const std::string second_path = empty_dir + "/second_sock";
+
+  auto make_unix_addr = [](const std::string& path, struct sockaddr_un* addr, socklen_t* addr_len) {
+    ASSERT_LT(path.size(), sizeof(addr->sun_path));
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    memcpy(addr->sun_path, path.c_str(), path.size() + 1);
+    *addr_len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path.size() + 1);
+  };
+
+  struct sockaddr_un initial_addr = {};
+  socklen_t initial_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(initial_path, &initial_addr, &initial_len));
+
+  struct sockaddr_un second_addr = {};
+  socklen_t second_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(second_path, &second_addr, &second_len));
+
+  fbl::unique_fd sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+  ASSERT_THAT(
+      bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&initial_addr), initial_len),
+      SyscallSucceeds());
+
+  // Rebinding an already-bound socket to a new path fails with EINVAL without creating a node or
+  // preventing rmdir() on the enclosing directory.
+  EXPECT_THAT(bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&second_addr), second_len),
+              SyscallFailsWithErrno(EINVAL));
+  struct stat st = {};
+  EXPECT_THAT(stat(second_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(rmdir(empty_dir.c_str()), SyscallSucceeds());
+
+  // Rebinding an already-bound socket into a non-writable directory without CAP_DAC_OVERRIDE
+  // fails with EACCES rather than EINVAL (after directory permission checks).
+  const std::string ro_dir = temp_dir.path() + "/ro_dir";
+  ASSERT_THAT(mkdir(ro_dir.c_str(), 0555), SyscallSucceeds());
+  ASSERT_THAT(chmod(ro_dir.c_str(), 0555), SyscallSucceeds());
+  const std::string ro_path = ro_dir + "/ro_sock";
+  struct sockaddr_un ro_addr = {};
+  socklen_t ro_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(ro_path, &ro_addr, &ro_len));
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&] {
+    if (test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE)) {
+      test_helper::DropAllCapabilities();
+    }
+    EXPECT_THAT(bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&ro_addr), ro_len),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(stat(ro_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+  EXPECT_THAT(rmdir(ro_dir.c_str()), SyscallSucceeds());
+
+  // Targeting an existing path with an already-bound socket still fails with EADDRINUSE.
+  EXPECT_THAT(
+      bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&initial_addr), initial_len),
+      SyscallFailsWithErrno(EADDRINUSE));
 }
 
 }  // namespace

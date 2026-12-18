@@ -30,6 +30,9 @@ zx::result<zx::vmo> PciAllocation::CreateVmo(size_t length) const {
   if (length > size()) {
     return zx::error(ZX_ERR_OUT_OF_RANGE);
   }
+  if (!resource().is_valid()) {
+    return zx::error(ZX_ERR_BAD_HANDLE);
+  }
 
   zx::vmo vmo;
   const size_t rounded_size = fbl::round_up<size_t>(length, zx_system_get_page_size());
@@ -42,6 +45,9 @@ zx::result<zx::vmo> PciAllocation::CreateVmo(size_t length) const {
 }
 
 zx::result<zx::resource> PciAllocation::CreateResource() const {
+  if (!resource_.is_valid()) {
+    return zx::error(ZX_ERR_BAD_HANDLE);
+  }
   zx::resource resource;
   // A BAR allocation will already be sized to the BAR, so we can simply
   // duplicate the resource rather than creating a sub-resource.
@@ -126,6 +132,9 @@ zx::result<std::unique_ptr<PciAllocation>> PciRegionAllocator::Allocate(
     return zx::error(status);
   }
 
+  if (!parent_alloc_->resource().is_valid()) {
+    return zx::error(ZX_ERR_BAD_HANDLE);
+  }
   zx::resource out_resource = {};
   // TODO(https://fxbug.dev/42108122): When the resource subset CL lands, make this a smaller
   // resource.

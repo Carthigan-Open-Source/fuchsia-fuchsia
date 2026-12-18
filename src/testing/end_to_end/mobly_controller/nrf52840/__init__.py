@@ -13,6 +13,7 @@ from nrf52840.nrf52840_device import (
     DEFAULT_BAUDRATE,
     DEFAULT_TIMEOUT_SEC,
     Nrf52840Device,
+    ThreadDeviceMode,
 )
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -90,6 +91,7 @@ def get_info(devices: Sequence[Nrf52840Device]) -> list[dict[str, Any]]:
 __all__ = [
     "MOBLY_CONTROLLER_CONFIG_NAME",
     "Nrf52840Device",
+    "ThreadDeviceMode",
     "create",
     "destroy",
     "get_info",

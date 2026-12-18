@@ -79,9 +79,11 @@ class DataProvider : public fidl::Server<fuchsia_feedback::DataProvider>,
 
  private:
   ::fpromise::promise<feedback::Annotations> GetAnnotations(const zx::duration timeout);
-  ::fpromise::promise<feedback::Attachments> GetAttachments(const zx::duration timeout);
+  ::fpromise::promise<feedback::Attachments> GetAttachments(
+      const zx::duration timeout, const feedback::AttachmentKeys& opt_in_attachments = {});
   void GetSnapshotInternal(zx::duration timeout, const std::string& uuid,
-                           fit::callback<void(feedback::Annotations, fsl::SizedVmo)> callback);
+                           fit::callback<void(feedback::Annotations, fsl::SizedVmo)> callback,
+                           const feedback::AttachmentKeys& opt_in_attachments = {});
 
   bool ServeArchive(fsl::SizedVmo archive, fidl::ServerEnd<fuchsia_io::File> file_server);
 

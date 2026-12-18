@@ -17,7 +17,6 @@ import os
 import re
 import subprocess
 import sys
-from typing import Dict, List
 
 
 def run_command(command):
@@ -46,7 +45,7 @@ def get_common_gn_args():
     return [get_out_dir()]
 
 
-def gn_find_refs(files: List[str], raise_if_no_match: bool = True) -> List[str]:
+def gn_find_refs(files: list[str], raise_if_no_match: bool = True) -> list[str]:
     """Wrapper around `fx gn refs`.
 
     Returns the targets referencing any of the files in `error_files`.
@@ -69,8 +68,8 @@ def gn_find_refs(files: List[str], raise_if_no_match: bool = True) -> List[str]:
 
 
 def gn_find_refs_complete(
-    path: str, sources_that_include_header: Dict[str, List[str]]
-) -> List[str]:
+    path: str, sources_that_include_header: dict[str, list[str]]
+) -> list[str]:
     """Returns the targets referencing a path.
     If no targets refer to that path and the path is a header,
     fallback to looking for the targets that reference the source files which

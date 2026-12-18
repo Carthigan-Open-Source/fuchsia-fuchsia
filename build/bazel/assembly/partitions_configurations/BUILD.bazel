@@ -158,7 +158,7 @@ fuchsia_partitions_configuration(
     ],
     visibility = [
         "//boards/x64:__pkg__",
-        "//vendor/google:__subpackages__",
+        "//vendor/google/build:__subpackages__",
     ],
 )
 

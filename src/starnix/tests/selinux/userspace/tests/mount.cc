@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <lib/stdcompat/string_view.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -517,6 +519,98 @@ TEST(MountTest, RemotefsFallsBackToExt4WhenUnspecified) {
               SyscallSucceeds());
   EXPECT_TRUE(cpp23::contains(MountOptionsFor(mount_dir.path()), "seclabel"));
   EXPECT_THAT(GetLabel(mount_dir.path()), SyscallResultIsOk("system_u:file_r:file_t:s0"));
+}
+
+// Verifies that `rootcontext=` overrides the in-memory root label of a read-only `remotefs` mount
+// without attempting to write an on-disk xattr.
+TEST(MountTest, RemotefsRootContextOnReadOnlyMount) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "remotefs is Starnix-specific";
+  }
+
+  test_helper::ScopedTempDir mount_dir;
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  auto mounted =
+      test_helper::ScopedMount::Mount("/pkg/data/bin", mount_dir.path(), "remotefs", MS_RDONLY,
+                                      "rootcontext=system_u:object_r:unconfined_t:s0");
+  ASSERT_THAT(mounted, SyscallResultIsOk());
+
+  EXPECT_THAT(GetLabel(mount_dir.path()), SyscallResultIsOk("system_u:object_r:unconfined_t:s0"));
+}
+
+// Verifies that `rootcontext=` on a writable Fxfs `remotefs` mount overrides the in-memory root
+// label without writing or overwriting the on-disk `security.selinux` xattr.
+TEST(MountTest, RemotefsRootContextOnWritableMountDoesNotWriteXattr) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "remotefs is Starnix-specific";
+  }
+
+  // Create an unlabeled subdirectory under `/fxfs_data` by mounting `/fxfs_data` with `context=`
+  // (which suppresses on-disk `security.selinux` xattr writes on creation), then unmount
+  // `/fxfs_data` before mounting the subdirectory (Starnix rejects overlapping `remotefs` mounts
+  // with `EBUSY`).
+  std::string subdir_name;
+  {
+    test_helper::ScopedTempDir fxfs_root;
+    auto fxfs_mount = test_helper::ScopedMount::Mount("/fxfs_data", fxfs_root.path(), "remotefs",
+                                                      /* mountflags = */ 0,
+                                                      "context=system_u:object_r:unconfined_t:s0");
+    ASSERT_THAT(fxfs_mount, SyscallResultIsOk());
+    std::string tmpl = fxfs_root.path() + "/rootcontextXXXXXX";
+    ASSERT_NE(mkdtemp(tmpl.data()), nullptr) << strerror(errno);
+    subdir_name = tmpl.substr(fxfs_root.path().size() + 1);
+  }
+  auto cleanup_subdir = fit::defer([subdir_name] {
+    test_helper::ScopedTempDir fxfs_root;
+    auto fxfs_mount = test_helper::ScopedMount::Mount("/fxfs_data", fxfs_root.path(), "remotefs");
+    EXPECT_THAT(fxfs_mount, SyscallResultIsOk());
+    if (fxfs_mount.is_ok()) {
+      EXPECT_THAT(rmdir((fxfs_root.path() + "/" + subdir_name).c_str()), SyscallSucceeds());
+    }
+  });
+  std::string source = "/fxfs_data/" + subdir_name;
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Mounting a blank directory with `rootcontext=` overrides only the in-memory label.
+  {
+    test_helper::ScopedTempDir mount_dir;
+    auto mounted = test_helper::ScopedMount::Mount(source, mount_dir.path(), "remotefs",
+                                                   /* mountflags = */ 0,
+                                                   "rootcontext=system_u:object_r:unconfined_t:s0");
+    ASSERT_THAT(mounted, SyscallResultIsOk());
+    EXPECT_THAT(GetLabel(mount_dir.path()), SyscallResultIsOk("system_u:object_r:unconfined_t:s0"));
+  }
+
+  // Remounting without `rootcontext=` sees the unlabeled `file` initial SID, proving no xattr was
+  // written to disk. Then explicitly set an on-disk xattr.
+  {
+    test_helper::ScopedTempDir mount_dir;
+    auto mounted = test_helper::ScopedMount::Mount(source, mount_dir.path(), "remotefs");
+    ASSERT_THAT(mounted, SyscallResultIsOk());
+    EXPECT_THAT(GetLabel(mount_dir.path()), SyscallResultIsOk("system_u:file_r:file_t:s0"));
+    ASSERT_THAT(SetLabel(mount_dir.path(), "system_u:object_r:unconfined_t:s0"),
+                SyscallResultIsOk());
+  }
+
+  // Mounting the already-labeled directory with a different `rootcontext=` overrides the in-memory
+  // label without overwriting the on-disk xattr.
+  {
+    test_helper::ScopedTempDir mount_dir;
+    auto mounted =
+        test_helper::ScopedMount::Mount(source, mount_dir.path(), "remotefs", /* mountflags = */ 0,
+                                        "rootcontext=unconfined_u:object_r:unconfined_t:s0");
+    ASSERT_THAT(mounted, SyscallResultIsOk());
+    EXPECT_THAT(GetLabel(mount_dir.path()),
+                SyscallResultIsOk("unconfined_u:object_r:unconfined_t:s0"));
+  }
+  {
+    test_helper::ScopedTempDir mount_dir;
+    auto mounted = test_helper::ScopedMount::Mount(source, mount_dir.path(), "remotefs");
+    ASSERT_THAT(mounted, SyscallResultIsOk());
+    EXPECT_THAT(GetLabel(mount_dir.path()), SyscallResultIsOk("system_u:object_r:unconfined_t:s0"));
+  }
 }
 
 }  // namespace

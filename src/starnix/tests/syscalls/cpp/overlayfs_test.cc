@@ -15,16 +15,22 @@
 #include <sys/personality.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
+#include <optional>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -3126,20 +3132,98 @@ class OverlayFsPosixAclTest : public OverlayFsTest {
     overlay_mounted_ = true;
   }
 
+  void UnmountOverlay() {
+    if (overlay_mounted_) {
+      ASSERT_THAT(umount(overlay_.c_str()), SyscallSucceeds());
+      overlay_mounted_ = false;
+    }
+  }
+
   template <typename Fn>
-  void RunAsUser(uid_t uid, gid_t gid, Fn&& fn) {
+  void MountOverlayAsMounter(Fn&& setup_mounter_creds) {
     test_helper::ForkHelper helper;
-    helper.RunInForkedProcess([&] {
-      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(uid, gid, /*keep_caps=*/false));
-      fn();
-    });
+    ASSERT_GT(helper.RunInForkedProcess([&] {
+      ASSERT_NO_FATAL_FAILURE(setup_mounter_creds());
+      if (::testing::Test::HasFailure()) {
+        return;
+      }
+      ASSERT_NO_FATAL_FAILURE(Mount());
+    }),
+              0);
     ASSERT_TRUE(helper.WaitForChildren());
+    overlay_mounted_ = true;
+  }
+
+  void ExpectOverlayAndUpperMode(const std::string& rel_path, mode_t expected_mode) {
+    for (const std::string& base : {overlay_, upper_}) {
+      const std::string path = base + rel_path;
+      SCOPED_TRACE(path);
+      struct stat st{};
+      ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_mode & 07777u, expected_mode);
+    }
+  }
+
+  void ExpectOverlayAndUpperAccessAcl(
+      const std::string& rel_path,
+      const std::optional<std::vector<posix_acl_helper::AclEntry>>& expected_acl) {
+    for (const std::string& base : {overlay_, upper_}) {
+      const std::string path = base + rel_path;
+      SCOPED_TRACE(path);
+      if (expected_acl.has_value()) {
+        EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                    SyscallResultIsOk(*expected_acl));
+      } else {
+        EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                    SyscallResultIsErrno(ENODATA));
+      }
+    }
+  }
+
+  template <typename Fn>
+  void RunAsUser(uid_t uid, gid_t gid, Fn&& fn, const std::vector<gid_t>& groups = {}) {
+    test_helper::ForkHelper helper;
+    ASSERT_GT(helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(uid, gid, /*keep_caps=*/false, groups));
+      fn();
+    }),
+              0);
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  static void RequireUidSwitchingAndCapabilities(
+      std::initializer_list<std::pair<int, std::string_view>> caps) {
+    bool satisfied = test_helper::CanSwitchUids();
+    for (const auto& [cap, _] : caps) {
+      satisfied = satisfied && test_helper::HasCapabilityEffective(cap);
+    }
+    if (satisfied) {
+      return;
+    }
+    std::string requirements = "multi-UID switching";
+    bool first = true;
+    for (const auto& [_, name] : caps) {
+      if (first) {
+        requirements += " and ";
+        first = false;
+      } else {
+        requirements += '/';
+      }
+      requirements += name;
+    }
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support " << requirements << ".";
+    GTEST_SKIP() << "Requires " << requirements << ".";
   }
 
   static constexpr uid_t kGrantedUid = 65530;
   static constexpr gid_t kGrantedGid = 65530;
   static constexpr uid_t kDeniedUid = 65531;
   static constexpr gid_t kDeniedGid = 65531;
+  static constexpr uid_t kOwnerUid = 65532;
+  static constexpr gid_t kOwnerGid = 65532;
+  static constexpr gid_t kFileGid = 65533;
+  static constexpr gid_t kNamedAclGid = 65534;
 
  private:
   bool lower_mounted_ = false;
@@ -3950,6 +4034,1163 @@ TEST_F(OverlayFsPosixAclTest, ReadOnlyUpperMountRejectsAclMutationsWithoutCopyUp
               SyscallResultIsOk(dir_default_acl));
   EXPECT_THAT(posix_acl_helper::GetAcl(overlay_upper_acl, posix_acl_helper::kAccessXattr),
               SyscallResultIsOk(file_acl));
+}
+
+TEST_F(OverlayFsPosixAclTest, ChmodMaskSyncAndChownAcrossLayers) {
+  ASSERT_NO_FATAL_FAILURE(RequireUidSwitchingAndCapabilities({
+      {CAP_CHOWN, "CAP_CHOWN"},
+      {CAP_DAC_OVERRIDE, "CAP_DAC_OVERRIDE"},
+      {CAP_FOWNER, "CAP_FOWNER"},
+  }));
+  if (IsSkipped()) {
+    return;
+  }
+
+  const std::string lower_chmod = lower_ + "/lower_chmod";
+  ASSERT_TRUE(files::WriteFile(lower_chmod, "chmod"));
+  const std::vector<posix_acl_helper::AclEntry> rw_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_chmod, posix_acl_helper::kAccessXattr, rw_acl),
+              SyscallSucceeds());
+
+  const std::string lower_chown = lower_ + "/lower_chown";
+  ASSERT_TRUE(files::WriteFile(lower_chown, "chown"));
+  const std::vector<posix_acl_helper::AclEntry> ro_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRead),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRead),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_chown, posix_acl_helper::kAccessXattr, ro_acl),
+              SyscallSucceeds());
+  ASSERT_THAT(chown(lower_chown.c_str(), kOwnerUid, kOwnerGid), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  const std::string overlay_chmod = overlay_ + "/lower_chmod";
+
+  // `chmod(0600)` on a lower-only file copies up and masks out `kGrantedUid`, leaving lower intact.
+  ASSERT_THAT(chmod(overlay_chmod.c_str(), 0600), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/lower_chmod", 0600u));
+  const std::vector<posix_acl_helper::AclEntry> masked_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermNone),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ExpectOverlayAndUpperAccessAcl("/lower_chmod", masked_acl);
+  EXPECT_THAT(posix_acl_helper::GetAcl(lower_chmod, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(rw_acl));
+
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    EXPECT_THAT(open(overlay_chmod.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  }));
+
+  // `chmod(0404)` updates `ACL_USER_OBJ` (read-only) and `ACL_OTHER` (read-only) alongside
+  // `ACL_MASK` (none) across both `overlay_` and `upper_`, while leaving lower intact. Because
+  // `S_IRWXG` (`ACL_MASK`) is zero, Linux skips ACL evaluation and falls back to `Other` (`04`),
+  // so `kGrantedUid` also opens `O_RDONLY` cleanly and fails `O_WRONLY` with `EACCES`.
+  ASSERT_THAT(chmod(overlay_chmod.c_str(), 0404), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/lower_chmod", 0404u));
+  const std::vector<posix_acl_helper::AclEntry> owner_other_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRead),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermNone),
+      posix_acl_helper::Other(posix_acl_helper::kPermRead),
+  };
+  ExpectOverlayAndUpperAccessAcl("/lower_chmod", owner_other_acl);
+  EXPECT_THAT(posix_acl_helper::GetAcl(lower_chmod, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(rw_acl));
+  for (const auto& [uid, gid] : std::array<std::pair<uid_t, gid_t>, 2>{
+           {{kDeniedUid, kDeniedGid}, {kGrantedUid, kGrantedGid}},
+       }) {
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(uid, gid, [&] {
+      fbl::unique_fd rfd(open(overlay_chmod.c_str(), O_RDONLY));
+      EXPECT_THAT(rfd.get(), SyscallSucceeds());
+      EXPECT_THAT(open(overlay_chmod.c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
+    }));
+  }
+
+  // `chmod(0660)` restores `ACL_USER_OBJ`, `ACL_MASK`, and `ACL_OTHER` so `kGrantedUid` regains
+  // read/write access and `kDeniedUid` loses read access.
+  ASSERT_THAT(chmod(overlay_chmod.c_str(), 0660), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/lower_chmod", 0660u));
+  ExpectOverlayAndUpperAccessAcl("/lower_chmod", rw_acl);
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    fbl::unique_fd fd(open(overlay_chmod.c_str(), O_RDWR));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+    EXPECT_THAT(open(overlay_chmod.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  }));
+
+  // `chown` on a lower-only file copies up and re-binds `ACL_USER_OBJ` and `ACL_GROUP_OBJ` to
+  // the new owner and group while preserving the named user's ACL entry and leaving lower intact.
+  const std::string overlay_chown = overlay_ + "/lower_chown";
+  const std::string upper_chown = upper_ + "/lower_chown";
+  ASSERT_THAT(chown(overlay_chown.c_str(), kDeniedUid, kFileGid), SyscallSucceeds());
+  for (const std::string& path : {overlay_chown, upper_chown}) {
+    SCOPED_TRACE(path);
+    struct stat st{};
+    ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & 07777u, 0640u);
+    EXPECT_EQ(st.st_uid, kDeniedUid);
+    EXPECT_EQ(st.st_gid, kFileGid);
+    EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(ro_acl));
+  }
+  {
+    struct stat lower_st{};
+    ASSERT_THAT(stat(lower_chown.c_str(), &lower_st), SyscallSucceeds());
+    EXPECT_EQ(lower_st.st_mode & 07777u, 0640u);
+    EXPECT_EQ(lower_st.st_uid, kOwnerUid);
+    EXPECT_EQ(lower_st.st_gid, kOwnerGid);
+    EXPECT_THAT(posix_acl_helper::GetAcl(lower_chown, posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(ro_acl));
+  }
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+    fbl::unique_fd fd(open(overlay_chown.c_str(), O_RDWR));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+    EXPECT_THAT(open(overlay_chown.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  }));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kFileGid, [&] {
+    fbl::unique_fd rfd(open(overlay_chown.c_str(), O_RDONLY));
+    EXPECT_THAT(rfd.get(), SyscallSucceeds());
+    EXPECT_THAT(open(overlay_chown.c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
+  }));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    fbl::unique_fd rfd(open(overlay_chown.c_str(), O_RDONLY));
+    EXPECT_THAT(rfd.get(), SyscallSucceeds());
+    EXPECT_THAT(open(overlay_chown.c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+TEST_F(OverlayFsPosixAclTest, SetAclSgidClearingChecksCallerCreds) {
+  ASSERT_NO_FATAL_FAILURE(RequireUidSwitchingAndCapabilities({
+      {CAP_CHOWN, "CAP_CHOWN"},
+      {CAP_DAC_OVERRIDE, "CAP_DAC_OVERRIDE"},
+      {CAP_FOWNER, "CAP_FOWNER"},
+      {CAP_FSETID, "CAP_FSETID"},
+  }));
+  if (IsSkipped()) {
+    return;
+  }
+
+  const std::string lower_clear = lower_ + "/clear_sgid";
+  const std::string lower_clear_minimal = lower_ + "/clear_sgid_minimal";
+  const std::string lower_keep = lower_ + "/keep_sgid";
+  for (const std::string& path : {lower_clear, lower_clear_minimal, lower_keep}) {
+    ASSERT_TRUE(files::WriteFile(path, "sgid"));
+    ASSERT_THAT(chown(path.c_str(), kOwnerUid, kFileGid), SyscallSucceeds());
+    ASSERT_THAT(chmod(path.c_str(), S_ISGID | 0610), SyscallSucceeds());
+  }
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  const std::vector<posix_acl_helper::AclEntry> new_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+
+  // Case 1: Root mounter holds CAP_FSETID, but unprivileged owner is not in `kFileGid` and lacks
+  // CAP_FSETID -> `SetAcl` updates permission bits (`02610 -> 0650`) and clears S_ISGID on both
+  // overlay and upper.
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+    ASSERT_THAT(
+        posix_acl_helper::SetAcl(overlay_ + "/clear_sgid", posix_acl_helper::kAccessXattr, new_acl),
+        SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/clear_sgid", 0650u));
+  ExpectOverlayAndUpperAccessAcl("/clear_sgid", new_acl);
+
+  // Case 2: Both caller (unprivileged owner in `kFileGid`) and mounter (holds CAP_FSETID) satisfy
+  // the check -> `SetAcl` updates permission bits (`02610 -> 02650`) while preserving S_ISGID on
+  // both overlay and upper.
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kFileGid, [&] {
+    ASSERT_THAT(
+        posix_acl_helper::SetAcl(overlay_ + "/keep_sgid", posix_acl_helper::kAccessXattr, new_acl),
+        SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectOverlayAndUpperMode("/keep_sgid", static_cast<mode_t>(S_ISGID | 0650)));
+  ExpectOverlayAndUpperAccessAcl("/keep_sgid", new_acl);
+
+  // Case 3: Setting a minimal 3-entry access ACL as an unprivileged owner outside `kFileGid`
+  // still copies up the lower-only file, clears S_ISGID (`02610 -> 0650`) on both overlay and
+  // upper, and leaves `system.posix_acl_access` absent (`ENODATA`).
+  const std::vector<posix_acl_helper::AclEntry> minimal_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+    ASSERT_THAT(posix_acl_helper::SetAcl(overlay_ + "/clear_sgid_minimal",
+                                         posix_acl_helper::kAccessXattr, minimal_acl),
+                SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/clear_sgid_minimal", 0650u));
+  ExpectOverlayAndUpperAccessAcl("/clear_sgid_minimal", std::nullopt);
+}
+
+TEST_F(OverlayFsPosixAclTest, SetAclSgidClearingWhenMounterLacksCapFsetid) {
+  ASSERT_NO_FATAL_FAILURE(RequireUidSwitchingAndCapabilities({
+      {CAP_CHOWN, "CAP_CHOWN"},
+      {CAP_DAC_OVERRIDE, "CAP_DAC_OVERRIDE"},
+      {CAP_FSETID, "CAP_FSETID"},
+  }));
+  if (IsSkipped()) {
+    return;
+  }
+
+  // Case 1: Mounter lacks CAP_FSETID and is not in `kFileGid`, while caller holds CAP_FSETID ->
+  // S_ISGID must be cleared on both overlay and upper.
+  const std::string lower_clear = lower_ + "/mounter_no_fsetid_clear";
+  ASSERT_TRUE(files::WriteFile(lower_clear, "sgid"));
+  ASSERT_THAT(chown(lower_clear.c_str(), geteuid(), kFileGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(lower_clear.c_str(), S_ISGID | 0610), SyscallSucceeds());
+
+  // Case 2: Mounter lacks CAP_FSETID but belongs to `kGrantedGid` via supplementary groups, and
+  // caller holds CAP_FSETID -> `SetAcl` updates permission bits (`02610 -> 02650`) while
+  // preserving S_ISGID on both overlay and upper.
+  const std::string lower_keep = lower_ + "/mounter_no_fsetid_keep_supp_group";
+  ASSERT_TRUE(files::WriteFile(lower_keep, "sgid"));
+  ASSERT_THAT(chown(lower_keep.c_str(), geteuid(), kGrantedGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(lower_keep.c_str(), S_ISGID | 0610), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlayAsMounter([&] {
+    const gid_t mounter_group = kGrantedGid;
+    ASSERT_THAT(setgroups(1, &mounter_group), SyscallSucceeds());
+    test_helper::UnsetCapabilityEffective(CAP_FSETID);
+  }));
+
+  const std::vector<posix_acl_helper::AclEntry> new_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ASSERT_THAT(posix_acl_helper::SetAcl(overlay_ + "/mounter_no_fsetid_clear",
+                                       posix_acl_helper::kAccessXattr, new_acl),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/mounter_no_fsetid_clear", 0650u));
+  ExpectOverlayAndUpperAccessAcl("/mounter_no_fsetid_clear", new_acl);
+
+  ASSERT_THAT(posix_acl_helper::SetAcl(overlay_ + "/mounter_no_fsetid_keep_supp_group",
+                                       posix_acl_helper::kAccessXattr, new_acl),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/mounter_no_fsetid_keep_supp_group",
+                                                    static_cast<mode_t>(S_ISGID | 0650)));
+  ExpectOverlayAndUpperAccessAcl("/mounter_no_fsetid_keep_supp_group", new_acl);
+}
+
+TEST_F(OverlayFsPosixAclTest, MounterWithoutCapFownerDeniesAclMutation) {
+  ASSERT_NO_FATAL_FAILURE(RequireUidSwitchingAndCapabilities({
+      {CAP_CHOWN, "CAP_CHOWN"},
+      {CAP_DAC_OVERRIDE, "CAP_DAC_OVERRIDE"},
+      {CAP_FOWNER, "CAP_FOWNER"},
+  }));
+  if (IsSkipped()) {
+    return;
+  }
+
+  // Mounter without CAP_FOWNER: SetAcl and removexattr on upper-backed and unpromoted lower-only
+  // files owned by an unprivileged user fail with EPERM even when the caller is the file owner or
+  // holds CAP_FOWNER (matching Linux `ovl_set_or_remove_acl`, copy-up promotes lower-only files
+  // with their existing owner, mode, and ACL preserved before the mounter ownership/CAP_FOWNER
+  // check rejects the mutation, while removing an absent ACL on a lower-only file returns ENODATA
+  // without copy-up). A mounter-owned file still succeeds as a positive control.
+  const std::vector<posix_acl_helper::AclEntry> initial_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRead),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> updated_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+
+  auto stage_file = [&](const std::string& path, const std::string& contents,
+                        const std::optional<std::vector<posix_acl_helper::AclEntry>>& acl,
+                        uid_t uid, gid_t gid) {
+    ASSERT_TRUE(files::WriteFile(path, contents));
+    if (acl.has_value()) {
+      ASSERT_THAT(posix_acl_helper::SetAcl(path, posix_acl_helper::kAccessXattr, *acl),
+                  SyscallSucceeds());
+    }
+    ASSERT_THAT(chown(path.c_str(), uid, gid), SyscallSucceeds());
+  };
+
+  const std::string upper_file = upper_ + "/owned_file";
+  ASSERT_NO_FATAL_FAILURE(stage_file(upper_file, "upper", initial_acl, kOwnerUid, kOwnerGid));
+
+  const std::string lower_owned_file = lower_ + "/lower_owned_file";
+  ASSERT_NO_FATAL_FAILURE(stage_file(lower_owned_file, "lower", initial_acl, kOwnerUid, kOwnerGid));
+
+  const std::string lower_owned_remove_file = lower_ + "/lower_owned_remove_file";
+  ASSERT_NO_FATAL_FAILURE(
+      stage_file(lower_owned_remove_file, "lower_remove", initial_acl, kOwnerUid, kOwnerGid));
+
+  const std::string lower_owned_no_acl_file = lower_ + "/lower_owned_no_acl_file";
+  ASSERT_NO_FATAL_FAILURE(
+      stage_file(lower_owned_no_acl_file, "lower_no_acl", std::nullopt, kOwnerUid, kOwnerGid));
+
+  const std::string lower_mounter_file = lower_ + "/mounter_owned_file";
+  ASSERT_NO_FATAL_FAILURE(
+      stage_file(lower_mounter_file, "mounter", initial_acl, geteuid(), getegid()));
+
+  ASSERT_NO_FATAL_FAILURE(
+      MountOverlayAsMounter([&] { test_helper::UnsetCapabilityEffective(CAP_FOWNER); }));
+
+  const std::string overlay_file = overlay_ + "/owned_file";
+  const std::string overlay_lower_owned = overlay_ + "/lower_owned_file";
+  const std::string upper_lower_owned = upper_ + "/lower_owned_file";
+  for (const std::string& path : {overlay_file, overlay_lower_owned}) {
+    SCOPED_TRACE(path);
+    EXPECT_THAT(posix_acl_helper::SetAcl(path, posix_acl_helper::kAccessXattr, updated_acl),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr(path.c_str(), posix_acl_helper::kAccessXattr),
+                SyscallFailsWithErrno(EPERM));
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+      EXPECT_THAT(posix_acl_helper::SetAcl(path, posix_acl_helper::kAccessXattr, updated_acl),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(removexattr(path.c_str(), posix_acl_helper::kAccessXattr),
+                  SyscallFailsWithErrno(EPERM));
+    }));
+  }
+
+  // Test `removexattr` first on an unpromoted lower-only file carrying `initial_acl` so
+  // `removexattr` itself exercises copy-up before mounter `EPERM`.
+  const std::string overlay_lower_owned_remove = overlay_ + "/lower_owned_remove_file";
+  const std::string upper_lower_owned_remove = upper_ + "/lower_owned_remove_file";
+  EXPECT_THAT(removexattr(overlay_lower_owned_remove.c_str(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(EPERM));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+    EXPECT_THAT(removexattr(overlay_lower_owned_remove.c_str(), posix_acl_helper::kAccessXattr),
+                SyscallFailsWithErrno(EPERM));
+  }));
+
+  for (const std::string& upper_path : {upper_lower_owned, upper_lower_owned_remove}) {
+    SCOPED_TRACE(upper_path);
+    struct stat st{};
+    ASSERT_THAT(lstat(upper_path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kOwnerUid);
+    EXPECT_EQ(st.st_gid, kOwnerGid);
+    EXPECT_EQ(st.st_mode & 07777u, 0640u);
+  }
+  for (const std::string& path : {
+           overlay_file,
+           upper_file,
+           overlay_lower_owned,
+           upper_lower_owned,
+           lower_owned_file,
+           overlay_lower_owned_remove,
+           upper_lower_owned_remove,
+           lower_owned_remove_file,
+       }) {
+    SCOPED_TRACE(path);
+    EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(initial_acl));
+  }
+
+  // Removing an absent ACL on an unpromoted lower-only file returns ENODATA without copy-up even
+  // when the mounter lacks CAP_FOWNER.
+  const std::string overlay_lower_owned_no_acl = overlay_ + "/lower_owned_no_acl_file";
+  const std::string upper_lower_owned_no_acl = upper_ + "/lower_owned_no_acl_file";
+  EXPECT_THAT(removexattr(overlay_lower_owned_no_acl.c_str(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(ENODATA));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+    EXPECT_THAT(removexattr(overlay_lower_owned_no_acl.c_str(), posix_acl_helper::kAccessXattr),
+                SyscallFailsWithErrno(ENODATA));
+  }));
+  {
+    struct stat st{};
+    EXPECT_THAT(lstat(upper_lower_owned_no_acl.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  }
+  for (const std::string& path : {overlay_lower_owned_no_acl, lower_owned_no_acl_file}) {
+    SCOPED_TRACE(path);
+    EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                SyscallResultIsErrno(ENODATA));
+  }
+
+  // Positive control: mounter owns `mounter_owned_file`, so `SetAcl` (copying up) and
+  // `removexattr` succeed without CAP_FOWNER.
+  const std::string overlay_mounter_file = overlay_ + "/mounter_owned_file";
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(overlay_mounter_file, posix_acl_helper::kAccessXattr, updated_acl),
+      SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/mounter_owned_file", 0660u));
+  ExpectOverlayAndUpperAccessAcl("/mounter_owned_file", updated_acl);
+  ASSERT_THAT(removexattr(overlay_mounter_file.c_str(), posix_acl_helper::kAccessXattr),
+              SyscallSucceeds());
+  ExpectOverlayAndUpperAccessAcl("/mounter_owned_file", std::nullopt);
+  EXPECT_THAT(posix_acl_helper::GetAcl(lower_mounter_file, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(initial_acl));
+}
+
+TEST_F(OverlayFsPosixAclTest, GroupAclEnforcementAndMaskSyncAcrossCopyUp) {
+  ASSERT_NO_FATAL_FAILURE(RequireUidSwitchingAndCapabilities({
+      {CAP_CHOWN, "CAP_CHOWN"},
+      {CAP_DAC_OVERRIDE, "CAP_DAC_OVERRIDE"},
+      {CAP_FOWNER, "CAP_FOWNER"},
+  }));
+  if (IsSkipped()) {
+    return;
+  }
+
+  // GroupObj / named Group ACL enforcement across copy-up (including supplementary groups).
+  const std::vector<posix_acl_helper::AclEntry> group_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRead),
+      posix_acl_helper::Group(kNamedAclGid, posix_acl_helper::kPermRW),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::string lower_group_file = lower_ + "/group_acl_file";
+  ASSERT_TRUE(files::WriteFile(lower_group_file, "lower"));
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_group_file, posix_acl_helper::kAccessXattr, group_acl),
+              SyscallSucceeds());
+  ASSERT_THAT(chown(lower_group_file.c_str(), kOwnerUid, kFileGid), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  const std::string overlay_group_file = overlay_ + "/group_acl_file";
+  const std::string upper_group_file = upper_ + "/group_acl_file";
+
+  auto verify_group_enforcement = [&](bool expect_group_read, bool expect_rw_via_named_group,
+                                      bool test_open_rdwr) {
+    // Primary GID matching GroupObj grants read-only access when unmasked (always denies write).
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kFileGid, [&] {
+      if (expect_group_read) {
+        fbl::unique_fd rfd(open(overlay_group_file.c_str(), O_RDONLY));
+        EXPECT_THAT(rfd.get(), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(access(overlay_group_file.c_str(), R_OK), SyscallFailsWithErrno(EACCES));
+        EXPECT_THAT(open(overlay_group_file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+      }
+      EXPECT_THAT(open(overlay_group_file.c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
+    }));
+
+    // Supplementary GID matching named Group grants read (and write when unmasked).
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(
+        kDeniedUid, kDeniedGid,
+        [&] {
+          if (expect_group_read) {
+            fbl::unique_fd rfd(open(overlay_group_file.c_str(), O_RDONLY));
+            EXPECT_THAT(rfd.get(), SyscallSucceeds());
+          } else {
+            EXPECT_THAT(open(overlay_group_file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+          }
+          if (!expect_rw_via_named_group) {
+            EXPECT_THAT(access(overlay_group_file.c_str(), R_OK | W_OK),
+                        SyscallFailsWithErrno(EACCES));
+            EXPECT_THAT(open(overlay_group_file.c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
+          } else {
+            EXPECT_THAT(access(overlay_group_file.c_str(), R_OK | W_OK), SyscallSucceeds());
+            if (test_open_rdwr) {
+              fbl::unique_fd rwfd(open(overlay_group_file.c_str(), O_RDWR));
+              EXPECT_THAT(rwfd.get(), SyscallSucceeds());
+            }
+          }
+        },
+        {kNamedAclGid}));
+
+    // Unrelated GID hits Other(None) and is denied.
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+      EXPECT_THAT(open(overlay_group_file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+    }));
+  };
+
+  // Pre-copy-up enforcement leaves the file unpromoted in `upper_`.
+  ASSERT_NO_FATAL_FAILURE(verify_group_enforcement(
+      /*expect_group_read=*/true, /*expect_rw_via_named_group=*/true, /*test_open_rdwr=*/false));
+  {
+    struct stat st{};
+    EXPECT_THAT(lstat(upper_group_file.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  }
+
+  // Caller in both GroupObj (R) and supplementary named Group (RW) triggers copy-up on O_RDWR.
+  ASSERT_NO_FATAL_FAILURE(
+      RunAsUser(kDeniedUid, kDeniedGid,
+                [&] {
+                  fbl::unique_fd fd(open(overlay_group_file.c_str(), O_RDWR | O_TRUNC));
+                  ASSERT_THAT(fd.get(), SyscallSucceeds());
+                  ASSERT_THAT(write(fd.get(), "upper", 5), SyscallSucceedsWithValue(5));
+                },
+                {kFileGid, kNamedAclGid}));
+
+  EXPECT_EQ(ReadFileContent(lower_group_file), "lower");
+  EXPECT_EQ(ReadFileContent(upper_group_file), "upper");
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/group_acl_file", 0660u));
+  ExpectOverlayAndUpperAccessAcl("/group_acl_file", group_acl);
+
+  // Post-copy-up enforcement preserves GroupObj, named Group, and Other semantics.
+  ASSERT_NO_FATAL_FAILURE(verify_group_enforcement(
+      /*expect_group_read=*/true, /*expect_rw_via_named_group=*/true, /*test_open_rdwr=*/true));
+
+  // `chmod(0640)` by the owner restricts the ACL mask to read-only, revoking write for the named
+  // Group while preserving its entry and keeping GroupObj read access intact.
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+    ASSERT_THAT(chmod(overlay_group_file.c_str(), 0640), SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/group_acl_file", 0640u));
+  const std::vector<posix_acl_helper::AclEntry> masked_read_group_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRead),
+      posix_acl_helper::Group(kNamedAclGid, posix_acl_helper::kPermRW),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRead),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ExpectOverlayAndUpperAccessAcl("/group_acl_file", masked_read_group_acl);
+  ASSERT_NO_FATAL_FAILURE(verify_group_enforcement(
+      /*expect_group_read=*/true, /*expect_rw_via_named_group=*/false, /*test_open_rdwr=*/false));
+
+  // `chmod(0600)` lowers `ACL_MASK` to none, restricting both `ACL_GROUP_OBJ` and named `ACL_GROUP`
+  // read/write access while preserving their entries.
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+    ASSERT_THAT(chmod(overlay_group_file.c_str(), 0600), SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/group_acl_file", 0600u));
+  const std::vector<posix_acl_helper::AclEntry> masked_none_group_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRead),
+      posix_acl_helper::Group(kNamedAclGid, posix_acl_helper::kPermRW),
+      posix_acl_helper::Mask(posix_acl_helper::kPermNone),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ExpectOverlayAndUpperAccessAcl("/group_acl_file", masked_none_group_acl);
+  ASSERT_NO_FATAL_FAILURE(verify_group_enforcement(
+      /*expect_group_read=*/false, /*expect_rw_via_named_group=*/false, /*test_open_rdwr=*/false));
+
+  // Re-widening via `chmod(0660)` restores `ACL_MASK` to RW and restores GroupObj read and named
+  // Group write access.
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kOwnerUid, kOwnerGid, [&] {
+    ASSERT_THAT(chmod(overlay_group_file.c_str(), 0660), SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/group_acl_file", 0660u));
+  ExpectOverlayAndUpperAccessAcl("/group_acl_file", group_acl);
+  ASSERT_NO_FATAL_FAILURE(verify_group_enforcement(
+      /*expect_group_read=*/true, /*expect_rw_via_named_group=*/true, /*test_open_rdwr=*/true));
+}
+
+TEST_F(OverlayFsPosixAclTest, DefaultAclInheritanceAcrossLayersAndBind) {
+  if (!test_helper::CanSwitchUids()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+    GTEST_SKIP() << "Multi-UID switching unavailable";
+  }
+
+  // Give `default_acl` `Other(kPermExec)` so created regular files (`0666`) and sockets (`0700`)
+  // still inherit `Other(kPermNone)` while subdirectories (`0777`) inherit mode `0771`, allowing
+  // `kDeniedUid` to traverse `sub` and exercise `grandchild`'s own inherited ACL directly.
+  const std::vector<posix_acl_helper::AclEntry> default_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRWX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRWX),
+      posix_acl_helper::Other(posix_acl_helper::kPermExec),
+  };
+  const std::vector<posix_acl_helper::AclEntry> minimal_default_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<std::string> lower_dir_names = {
+      "lower_dir_reg", "lower_dir_link", "lower_dir_sub", "lower_dir_fifo", "lower_dir_sock",
+  };
+  auto create_default_acl_dir = [&](const std::string& path,
+                                    const std::vector<posix_acl_helper::AclEntry>& acl) {
+    SCOPED_TRACE(path);
+    ASSERT_THAT(mkdir(path.c_str(), 0755), SyscallSucceeds());
+    ASSERT_THAT(chmod(path.c_str(), 0755), SyscallSucceeds());
+    ASSERT_THAT(posix_acl_helper::SetAcl(path, posix_acl_helper::kDefaultXattr, acl),
+                SyscallSucceeds());
+  };
+  for (const std::string& name : lower_dir_names) {
+    ASSERT_NO_FATAL_FAILURE(create_default_acl_dir(lower_ + "/" + name, default_acl));
+  }
+  const std::string lower_dir_minimal_name = "lower_dir_minimal";
+  ASSERT_NO_FATAL_FAILURE(
+      create_default_acl_dir(lower_ + "/" + lower_dir_minimal_name, minimal_default_acl));
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  const std::string upper_dir_name = "upper_dir";
+  ASSERT_NO_FATAL_FAILURE(create_default_acl_dir(overlay_ + "/" + upper_dir_name, default_acl));
+
+  const std::vector<posix_acl_helper::AclEntry> expected_file_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRWX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> expected_dir_access_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRWX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRWX),
+      posix_acl_helper::Other(posix_acl_helper::kPermExec),
+  };
+  const std::vector<posix_acl_helper::AclEntry> expected_sock_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRWX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermNone),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+
+  auto expect_inheritance =
+      [&](const std::string& rel_path, mode_t expected_mode,
+          const std::optional<std::vector<posix_acl_helper::AclEntry>>& expected_access,
+          const std::optional<std::vector<posix_acl_helper::AclEntry>>& expected_default) {
+        for (const std::string& path : {overlay_ + "/" + rel_path, upper_ + "/" + rel_path}) {
+          SCOPED_TRACE(path);
+          struct stat st{};
+          ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+          EXPECT_EQ(st.st_mode & 07777u, expected_mode);
+          if (expected_access.has_value()) {
+            EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                        SyscallResultIsOk(expected_access.value()));
+          } else {
+            EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                        SyscallResultIsErrno(ENODATA));
+          }
+          if (expected_default.has_value()) {
+            EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kDefaultXattr),
+                        SyscallResultIsOk(expected_default.value()));
+          } else {
+            EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kDefaultXattr),
+                        SyscallResultIsErrno(ENODATA));
+          }
+        }
+      };
+
+  auto expect_symlink_no_acl = [&](const std::string& rel_path) {
+    for (const std::string& path : {overlay_ + "/" + rel_path, upper_ + "/" + rel_path}) {
+      SCOPED_TRACE(path);
+      struct stat st{};
+      ASSERT_THAT(lstat(path.c_str(), &st), SyscallSucceeds());
+      EXPECT_TRUE(S_ISLNK(st.st_mode));
+      EXPECT_EQ(st.st_mode & 07777u, 0777u);
+      EXPECT_THAT(lgetxattr(path.c_str(), posix_acl_helper::kAccessXattr, nullptr, 0),
+                  SyscallFailsWithErrno(EOPNOTSUPP));
+      EXPECT_THAT(lgetxattr(path.c_str(), posix_acl_helper::kDefaultXattr, nullptr, 0),
+                  SyscallFailsWithErrno(EOPNOTSUPP));
+      EXPECT_THAT(test_helper::LListXattrs(path),
+                  SyscallResultIsOk(AllOf(Not(Contains(posix_acl_helper::kAccessXattr)),
+                                          Not(Contains(posix_acl_helper::kDefaultXattr)))));
+    }
+  };
+
+  auto verify_children = [&](const std::string& reg_parent, const std::string& link_parent,
+                             const std::string& sub_parent, const std::string& fifo_parent,
+                             const std::string& sock_parent, bool expect_initially_unpromoted) {
+    if (expect_initially_unpromoted) {
+      for (const std::string& dir_name :
+           {reg_parent, link_parent, sub_parent, fifo_parent, sock_parent}) {
+        struct stat st{};
+        EXPECT_THAT(lstat((upper_ + "/" + dir_name).c_str(), &st), SyscallFailsWithErrno(ENOENT))
+            << dir_name;
+      }
+    }
+
+    const std::string reg_rel = reg_parent + "/reg";
+    const std::string link_rel = link_parent + "/link";
+    const std::string sub_rel = sub_parent + "/sub";
+    const std::string grandchild_rel = sub_rel + "/grandchild";
+    const std::string fifo_rel = fifo_parent + "/fifo";
+    const std::string sock_rel = sock_parent + "/sock";
+
+    {
+      test_helper::ScopedUmask umask_guard(0077);
+      {
+        fbl::unique_fd fd(open((overlay_ + "/" + reg_rel).c_str(), O_CREAT | O_RDWR, 0666));
+        ASSERT_THAT(fd.get(), SyscallSucceeds());
+      }
+      ASSERT_THAT(symlink("reg", (overlay_ + "/" + link_rel).c_str()), SyscallSucceeds());
+      ASSERT_THAT(mkdir((overlay_ + "/" + sub_rel).c_str(), 0777), SyscallSucceeds());
+      {
+        fbl::unique_fd gc_fd(
+            open((overlay_ + "/" + grandchild_rel).c_str(), O_CREAT | O_RDWR, 0666));
+        ASSERT_THAT(gc_fd.get(), SyscallSucceeds());
+      }
+      ASSERT_THAT(mkfifo((overlay_ + "/" + fifo_rel).c_str(), 0666), SyscallSucceeds());
+
+      // Isolate `chdir` for relative `bind(AF_UNIX)` in a forked child (inheriting umask 0077).
+      test_helper::ForkHelper bind_helper;
+      bind_helper.RunInForkedProcess([&] {
+        ASSERT_THAT(chdir((overlay_ + "/" + sock_parent).c_str()), SyscallSucceeds());
+        fbl::unique_fd sock(socket(AF_UNIX, SOCK_STREAM, 0));
+        ASSERT_THAT(sock.get(), SyscallSucceeds());
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        constexpr char kSockName[] = "sock";
+        static_assert(sizeof(kSockName) <= sizeof(addr.sun_path));
+        std::memcpy(addr.sun_path, kSockName, sizeof(kSockName));
+        ASSERT_THAT(bind(sock.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)),
+                    SyscallSucceeds());
+      });
+      ASSERT_TRUE(bind_helper.WaitForChildren());
+    }
+
+    // Verify copied-up / upper parent directories persisted their default ACL on `upper_`.
+    for (const std::string& dir_name :
+         {reg_parent, link_parent, sub_parent, fifo_parent, sock_parent}) {
+      SCOPED_TRACE(dir_name);
+      EXPECT_THAT(
+          posix_acl_helper::GetAcl(upper_ + "/" + dir_name, posix_acl_helper::kDefaultXattr),
+          SyscallResultIsOk(default_acl));
+    }
+
+    // Regular file, FIFO, and grandchild suppress umask and inherit access ACL (no default ACL)
+    // on both `overlay_` and `upper_`.
+    ASSERT_NO_FATAL_FAILURE(expect_inheritance(reg_rel, 0660u, expected_file_acl, std::nullopt));
+    ASSERT_NO_FATAL_FAILURE(expect_inheritance(fifo_rel, 0660u, expected_file_acl, std::nullopt));
+    ASSERT_NO_FATAL_FAILURE(
+        expect_inheritance(grandchild_rel, 0660u, expected_file_acl, std::nullopt));
+
+    // Symlinks created in a default-ACL directory do not inherit ACLs.
+    ASSERT_NO_FATAL_FAILURE(expect_symlink_no_acl(link_rel));
+
+    // Subdirectory suppresses umask and inherits both access (`0771`, `Other(Exec)`) and default
+    // ACLs on `overlay_` and `upper_`.
+    ASSERT_NO_FATAL_FAILURE(
+        expect_inheritance(sub_rel, 0771u, expected_dir_access_acl, default_acl));
+
+    // `bind(AF_UNIX)` applies umask (0077) first, then intersects with default ACL on both
+    // `overlay_` and `upper_`.
+    ASSERT_NO_FATAL_FAILURE(expect_inheritance(sock_rel, 0700u, expected_sock_acl, std::nullopt));
+
+    // Verify `kDeniedUid` can traverse `sub` (`Other(Exec)`) but cannot read it (`EACCES`).
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+      const std::string sub_path = overlay_ + "/" + sub_rel;
+      EXPECT_THAT(access(sub_path.c_str(), X_OK), SyscallSucceeds());
+      EXPECT_THAT(access(sub_path.c_str(), R_OK), SyscallFailsWithErrno(EACCES));
+    }));
+
+    // Verify enforcement on both the newly inherited regular file and grandchild (reaching
+    // `grandchild`'s own inherited `Other(kPermNone)` ACL through traversable `sub`).
+    for (const std::string& rel : {reg_rel, grandchild_rel}) {
+      const std::string path = overlay_ + "/" + rel;
+      SCOPED_TRACE(path);
+      ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+        fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+        EXPECT_THAT(fd.get(), SyscallSucceeds());
+      }));
+      ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+        EXPECT_THAT(open(path.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+      }));
+    }
+  };
+
+  // Exercise each creation path (`open`, `symlink`, `mkdir`, `mkfifo`, `bind`) against its own
+  // unpromoted lower directory so every operation covers directory copy-up + default ACL
+  // inheritance.
+  ASSERT_NO_FATAL_FAILURE(verify_children("lower_dir_reg", "lower_dir_link", "lower_dir_sub",
+                                          "lower_dir_fifo", "lower_dir_sock",
+                                          /*expect_initially_unpromoted=*/true));
+
+  // Exercise the same creation paths in an already-upper directory.
+  ASSERT_NO_FATAL_FAILURE(verify_children(upper_dir_name, upper_dir_name, upper_dir_name,
+                                          upper_dir_name, upper_dir_name,
+                                          /*expect_initially_unpromoted=*/false));
+
+  // Minimal (3-entry) default ACL under `umask(0077)`: files inherit mode bits (`0660`,
+  // suppressing `umask`) without storing `system.posix_acl_access` (`ENODATA`), subdirectories
+  // get `0770` with no access ACL while inheriting the minimal 3-entry default ACL, and symlinks
+  // do not inherit ACLs.
+  {
+    struct stat st{};
+    EXPECT_THAT(lstat((upper_ + "/" + lower_dir_minimal_name).c_str(), &st),
+                SyscallFailsWithErrno(ENOENT));
+  }
+  const std::string min_reg_rel = lower_dir_minimal_name + "/reg";
+  const std::string min_sub_rel = lower_dir_minimal_name + "/sub";
+  const std::string min_link_rel = lower_dir_minimal_name + "/link";
+  {
+    test_helper::ScopedUmask umask_guard(0077);
+    {
+      fbl::unique_fd fd(open((overlay_ + "/" + min_reg_rel).c_str(), O_CREAT | O_RDWR, 0666));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+    }
+    ASSERT_THAT(mkdir((overlay_ + "/" + min_sub_rel).c_str(), 0777), SyscallSucceeds());
+    ASSERT_THAT(symlink("reg", (overlay_ + "/" + min_link_rel).c_str()), SyscallSucceeds());
+  }
+  EXPECT_THAT(posix_acl_helper::GetAcl(upper_ + "/" + lower_dir_minimal_name,
+                                       posix_acl_helper::kDefaultXattr),
+              SyscallResultIsOk(minimal_default_acl));
+  ASSERT_NO_FATAL_FAILURE(expect_inheritance(min_reg_rel, 0660u, std::nullopt, std::nullopt));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_inheritance(min_sub_rel, 0770u, std::nullopt, minimal_default_acl));
+  ASSERT_NO_FATAL_FAILURE(expect_symlink_no_acl(min_link_rel));
+}
+
+TEST_F(OverlayFsPosixAclTest, UpperShadowingAcls) {
+  if (!test_helper::CanSwitchUids()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+    GTEST_SKIP() << "Multi-UID switching unavailable";
+  }
+
+  // Upper-layer entries shadow lower-layer ACLs on the same path (both when upper has a distinct
+  // ACL and when upper has no ACL), including merged directories.
+  const std::vector<posix_acl_helper::AclEntry> lower_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kDeniedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> upper_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> lower_dir_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRWX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRWX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ASSERT_TRUE(files::WriteFile(lower_ + "/shadowed", "lower"));
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(lower_ + "/shadowed", posix_acl_helper::kAccessXattr, lower_acl),
+      SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(upper_ + "/shadowed", "upper"));
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(upper_ + "/shadowed", posix_acl_helper::kAccessXattr, upper_acl),
+      SyscallSucceeds());
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/shadowed_no_acl", "lower"));
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_ + "/shadowed_no_acl", posix_acl_helper::kAccessXattr,
+                                       lower_acl),
+              SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(upper_ + "/shadowed_no_acl", "upper"));
+  // Use non-zero group bits (`0640`) so permission checks for non-owner, non-group users still
+  // exercise `get_posix_acl` rather than bypassing it on an empty `IRWXG | IRWXO` fast path.
+  ASSERT_THAT(chmod((upper_ + "/shadowed_no_acl").c_str(), 0640), SyscallSucceeds());
+
+  // Pre-create a merged directory with access and default ACLs in `lower_` and mode `0750` with
+  // no ACLs in `upper_` so both `lower` and `upper` are attached to the `OverlayNode` while
+  // non-zero group bits force the permission-check `get_posix_acl` path.
+  const std::string lower_merged = lower_ + "/merged_dir";
+  const std::string upper_merged = upper_ + "/merged_dir";
+  ASSERT_THAT(mkdir(lower_merged.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_merged, posix_acl_helper::kAccessXattr, lower_dir_acl),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(lower_merged, posix_acl_helper::kDefaultXattr, lower_dir_acl),
+      SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(lower_merged + "/lower_child", "lower"));
+  ASSERT_THAT(mkdir(upper_merged.c_str(), 0750), SyscallSucceeds());
+  ASSERT_THAT(chmod(upper_merged.c_str(), 0750), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  // Verify upper entries shadow lower ACLs for `getxattr`, `listxattr`, and permission checks.
+  const std::string shadowed = overlay_ + "/shadowed";
+  const std::string shadowed_no_acl = overlay_ + "/shadowed_no_acl";
+  EXPECT_THAT(posix_acl_helper::GetAcl(shadowed, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(upper_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(shadowed_no_acl, posix_acl_helper::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(test_helper::ListXattrs(shadowed_no_acl),
+              SyscallResultIsOk(AllOf(Not(Contains(posix_acl_helper::kAccessXattr)),
+                                      Not(Contains(posix_acl_helper::kDefaultXattr)))));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    fbl::unique_fd fd(open(shadowed.c_str(), O_RDWR));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+    EXPECT_THAT(open(shadowed.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(open(shadowed_no_acl.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  }));
+
+  // Verify a merged directory shadows lower access and default ACLs while still exposing lower
+  // directory entries.
+  const std::string merged_dir = overlay_ + "/merged_dir";
+  {
+    struct stat merged_st{};
+    ASSERT_THAT(stat(merged_dir.c_str(), &merged_st), SyscallSucceeds());
+    EXPECT_EQ(merged_st.st_mode & 07777u, 0750u);
+  }
+  EXPECT_THAT(access((merged_dir + "/lower_child").c_str(), F_OK), SyscallSucceeds());
+  EXPECT_THAT(posix_acl_helper::GetAcl(merged_dir, posix_acl_helper::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(posix_acl_helper::GetAcl(merged_dir, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(test_helper::ListXattrs(merged_dir),
+              SyscallResultIsOk(AllOf(Not(Contains(posix_acl_helper::kAccessXattr)),
+                                      Not(Contains(posix_acl_helper::kDefaultXattr)))));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    EXPECT_THAT(access(merged_dir.c_str(), X_OK), SyscallFailsWithErrno(EACCES));
+  }));
+  {
+    test_helper::ScopedUmask umask_guard(0077);
+    fbl::unique_fd child_fd(open((merged_dir + "/upper_child").c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_THAT(child_fd.get(), SyscallSucceeds());
+    struct stat child_st{};
+    ASSERT_THAT(fstat(child_fd.get(), &child_st), SyscallSucceeds());
+    EXPECT_EQ(child_st.st_mode & 07777u, 0600u);
+  }
+  EXPECT_THAT(posix_acl_helper::GetAcl(merged_dir + "/upper_child", posix_acl_helper::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+}
+
+TEST_F(OverlayFsPosixAclTest, HardlinkCopyUpSharesAcls) {
+  if (!test_helper::CanSwitchUids()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+    GTEST_SKIP() << "Multi-UID switching unavailable";
+  }
+
+  const std::vector<posix_acl_helper::AclEntry> initial_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ASSERT_TRUE(files::WriteFile(lower_ + "/hl_src", "hl"));
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(lower_ + "/hl_src", posix_acl_helper::kAccessXattr, initial_acl),
+      SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  // Verify `link(2)` copies up the lower ACL and shares subsequent ACL/mode updates across links.
+  const std::string hl_a = overlay_ + "/hl_src";
+  const std::string hl_b = overlay_ + "/hl_dst";
+  ASSERT_THAT(link(hl_a.c_str(), hl_b.c_str()), SyscallSucceeds());
+  for (const std::string& path : {hl_a, hl_b, upper_ + "/hl_src"}) {
+    SCOPED_TRACE(path);
+    EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(initial_acl));
+  }
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    fbl::unique_fd fd(open(hl_b.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+
+  // `chmod(0600)` on `hl_a` revokes `kGrantedUid` access through sibling `hl_b`; verify cold
+  // enforcement and `OverlayNodeCache` deduplication across both links after remount BEFORE
+  // calling `stat()` or `GetAcl()`.
+  ASSERT_THAT(chmod(hl_a.c_str(), 0600), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(UnmountOverlay());
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+  const std::vector<posix_acl_helper::AclEntry> updated_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRead),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  {
+    // Pin `hl_a` and `hl_b` with `O_PATH` descriptors so both stay concurrently resident in
+    // `OverlayNodeCache` under `CacheMode::Uncached` across the `SetAcl(hl_b)` -> `open(hl_a)`
+    // live propagation check, closing them before `UnmountOverlay()`.
+    fbl::unique_fd hl_a_pin(open(hl_a.c_str(), O_PATH));
+    ASSERT_THAT(hl_a_pin.get(), SyscallSucceeds());
+    fbl::unique_fd hl_b_pin(open(hl_b.c_str(), O_PATH));
+    ASSERT_THAT(hl_b_pin.get(), SyscallSucceeds());
+
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+      EXPECT_THAT(open(hl_b.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(open(hl_a.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+    }));
+    ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/hl_dst", 0600u));
+    const std::vector<posix_acl_helper::AclEntry> masked_acl = {
+        posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+        posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+        posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+        posix_acl_helper::Mask(posix_acl_helper::kPermNone),
+        posix_acl_helper::Other(posix_acl_helper::kPermNone),
+    };
+    ExpectOverlayAndUpperAccessAcl("/hl_dst", masked_acl);
+    EXPECT_THAT(posix_acl_helper::GetAcl(lower_ + "/hl_src", posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(initial_acl));
+
+    // `SetAcl` on `hl_b` updates `kGrantedUid` access live through cached sibling `hl_a` BEFORE
+    // calling `stat(hl_a)` or remounting, and persists across a subsequent cold remount while
+    // leaving `lower_` untouched.
+    ASSERT_THAT(posix_acl_helper::SetAcl(hl_b, posix_acl_helper::kAccessXattr, updated_acl),
+                SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+      fbl::unique_fd fd(open(hl_a.c_str(), O_RDONLY));
+      EXPECT_THAT(fd.get(), SyscallSucceeds());
+      EXPECT_THAT(open(hl_a.c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
+    }));
+    ASSERT_NO_FATAL_FAILURE(ExpectOverlayAndUpperMode("/hl_src", 0640u));
+    ExpectOverlayAndUpperAccessAcl("/hl_src", updated_acl);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(UnmountOverlay());
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    fbl::unique_fd fd(open(hl_a.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(open(hl_a.c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_THAT(posix_acl_helper::GetAcl(hl_a, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(updated_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(lower_ + "/hl_src", posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(initial_acl));
+}
+
+TEST_F(OverlayFsPosixAclTest, OpaqueDirReplacesLowerAcls) {
+  if (!test_helper::CanSwitchUids()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+    GTEST_SKIP() << "Multi-UID switching unavailable";
+  }
+
+  // Lower-layer directory with a child entry and both access and default ACLs to be removed and
+  // replaced by an opaque upper dir.
+  const std::vector<posix_acl_helper::AclEntry> lower_dir_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRWX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRWX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::string lower_opaque = lower_ + "/opaque_dir";
+  ASSERT_THAT(mkdir(lower_opaque.c_str(), 0777), SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(lower_opaque + "/lower_child", "lower"));
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_opaque, posix_acl_helper::kAccessXattr, lower_dir_acl),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(lower_opaque, posix_acl_helper::kDefaultXattr, lower_dir_acl),
+      SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  // Verify removing and recreating a lower dir yields an opaque upper dir that hides lower
+  // children and drops the old access and default ACLs (using `0750` so non-zero group bits force
+  // permission-check `get_posix_acl` lookups).
+  const std::string overlay_opaque = overlay_ + "/opaque_dir";
+  ASSERT_THAT(unlink((overlay_opaque + "/lower_child").c_str()), SyscallSucceeds());
+  ASSERT_THAT(rmdir(overlay_opaque.c_str()), SyscallSucceeds());
+  ASSERT_THAT(mkdir(overlay_opaque.c_str(), 0750), SyscallSucceeds());
+  ASSERT_THAT(chmod(overlay_opaque.c_str(), 0750), SyscallSucceeds());
+  // Unmount and remount `overlay_` so subsequent lookups go through `OverlayNodeOps::lookup` and
+  // honor `trusted.overlay.opaque` rather than hitting the `DirEntry` cached by `mkdir`.
+  ASSERT_NO_FATAL_FAILURE(UnmountOverlay());
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+  {
+    struct stat opaque_st{};
+    ASSERT_THAT(stat(overlay_opaque.c_str(), &opaque_st), SyscallSucceeds());
+    EXPECT_EQ(opaque_st.st_mode & 07777u, 0750u);
+  }
+  EXPECT_THAT(access((overlay_opaque + "/lower_child").c_str(), F_OK),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_opaque, posix_acl_helper::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_opaque, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(test_helper::ListXattrs(overlay_opaque),
+              SyscallResultIsOk(AllOf(Not(Contains(posix_acl_helper::kAccessXattr)),
+                                      Not(Contains(posix_acl_helper::kDefaultXattr)))));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    EXPECT_THAT(access(overlay_opaque.c_str(), X_OK), SyscallFailsWithErrno(EACCES));
+  }));
+  {
+    test_helper::ScopedUmask umask_guard(0077);
+    fbl::unique_fd child_fd(open((overlay_opaque + "/child").c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_THAT(child_fd.get(), SyscallSucceeds());
+    struct stat child_st{};
+    ASSERT_THAT(fstat(child_fd.get(), &child_st), SyscallSucceeds());
+    EXPECT_EQ(child_st.st_mode & 07777u, 0600u);
+  }
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_opaque + "/child", posix_acl_helper::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+}
+
+TEST_F(OverlayFsTest, UnixSocketBindAndConnect) {
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  auto make_unix_addr = [](const std::string& path, struct sockaddr_un* addr, socklen_t* addr_len) {
+    ASSERT_LT(path.size(), sizeof(addr->sun_path));
+    std::memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    std::memcpy(addr->sun_path, path.c_str(), path.size() + 1);
+    *addr_len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path.size() + 1);
+  };
+
+  const std::string overlay_sock = overlay_ + "/unix_sock";
+  const std::string upper_sock = upper_ + "/unix_sock";
+  const std::string lower_sock = lower_ + "/unix_sock";
+  const std::string rebind_sock = overlay_ + "/rebind_sock";
+
+  struct sockaddr_un sock_addr = {};
+  socklen_t sock_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(overlay_sock, &sock_addr, &sock_len));
+
+  struct sockaddr_un rebind_addr = {};
+  socklen_t rebind_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(rebind_sock, &rebind_addr, &rebind_len));
+
+  fbl::unique_fd server(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(server.is_valid()) << strerror(errno);
+  ASSERT_THAT(bind(server.get(), reinterpret_cast<const struct sockaddr*>(&sock_addr), sock_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(server.get(), 1), SyscallSucceeds());
+
+  struct stat st = {};
+  ASSERT_THAT(lstat(overlay_sock.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st.st_mode));
+  ASSERT_THAT(lstat(upper_sock.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st.st_mode));
+  EXPECT_THAT(lstat(lower_sock.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  // Rebinding an already-bound socket on OverlayFS fails with EINVAL without creating a node.
+  EXPECT_THAT(
+      bind(server.get(), reinterpret_cast<const struct sockaddr*>(&rebind_addr), rebind_len),
+      SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lstat(rebind_sock.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  // Binding another socket to the existing socket path fails with EADDRINUSE.
+  fbl::unique_fd other(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(other.is_valid()) << strerror(errno);
+  EXPECT_THAT(bind(other.get(), reinterpret_cast<const struct sockaddr*>(&sock_addr), sock_len),
+              SyscallFailsWithErrno(EADDRINUSE));
+
+  fbl::unique_fd client(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(client.is_valid()) << strerror(errno);
+  ASSERT_THAT(connect(client.get(), reinterpret_cast<const struct sockaddr*>(&sock_addr), sock_len),
+              SyscallSucceeds());
+
+  fbl::unique_fd accepted(accept(server.get(), nullptr, nullptr));
+  ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+
+  const char kPayload[] = "ping";
+  ASSERT_THAT(send(client.get(), kPayload, sizeof(kPayload), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload))));
+  char buf[sizeof(kPayload)] = {};
+  ASSERT_THAT(recv(accepted.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload))));
+  EXPECT_STREQ(buf, kPayload);
 }
 
 }  // namespace

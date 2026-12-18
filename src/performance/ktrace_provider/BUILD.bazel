@@ -25,7 +25,6 @@ fx_cc_binary(
         "log_importer.h",
         "main.cc",
     ],
-    gn_output_name = "ktrace_provider",
     deps = [
         "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",

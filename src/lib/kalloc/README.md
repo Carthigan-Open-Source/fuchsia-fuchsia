@@ -63,6 +63,12 @@ if let Ok(b) = Box::<[u32]>::try_new_uninit_slice(10) {
 }
 ```
 
+Assume a `Box` is non-aliasing (unique): for `T: Unpin`, moving or passing it
+asserts unique access to its contents (`T: !Unpin` suppresses unique retags on
+move, as required for pinned self-referential types), and nothing may write
+through the pointer from `Box::as_ptr` except inside an `UnsafeCell`. Writers
+use `Box::as_mut_ptr`.
+
 ### `Allocator` Trait
 
 The crate defines an `Allocator` trait that allows customization of the

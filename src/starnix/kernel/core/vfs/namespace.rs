@@ -183,10 +183,11 @@ impl Namespace {
         if put_old_mount.is_detached(&mounts_guard) {
             return error!(EINVAL);
         }
-        // Reject attaching `current_root_mount` to a removed directory before mutating any mounts.
-        if put_old.entry.is_dead() {
-            return error!(ENOENT);
-        }
+        // Reserve `put_old.entry` before mutating any mounts so attaching `current_root_mount` to
+        // a removed or evicted directory fails with `ENOENT`, and a concurrent removal or eviction
+        // observes `HAS_MOUNTS` and waits for `mounts_guard`.
+        let _put_old_reservation =
+            kernel.mounts.try_reserve_mount(&mounts_guard, &put_old.entry)?;
 
         let current_root_mountpoint = mounts_guard.defer_drop(
             current_root_mount.mountpoint_locked(&mounts_guard).ok_or_else(|| errno!(EINVAL))?,
@@ -226,6 +227,11 @@ impl Namespace {
         mounts_guard.retain(new_root_mount);
         mounts_guard.retain(put_old_mount);
         mounts_guard.retain(&put_old.entry);
+
+        // Also reserve `current_root_mountpoint.entry` before detaching either mount so
+        // `new_root_mount` is not attached to a mountpoint whose removal or eviction is in flight.
+        let _current_root_reservation =
+            kernel.mounts.try_reserve_mount(&mounts_guard, &current_root_mountpoint.entry)?;
 
         // 1. Detach new_root_mount from its parent.
         new_root_parent
@@ -1026,10 +1032,10 @@ impl Mount {
         if source_mount.is_detached(&mounts_guard) || target_mount.is_detached(&mounts_guard) {
             return error!(EINVAL);
         }
-        // Reject moving a mount onto a removed entry before detaching `source_mount`.
-        if target_dir.is_dead() {
-            return error!(ENOENT);
-        }
+        // Reserve `target_dir` before detaching `source_mount` so moving onto a removed or evicted
+        // entry fails with `ENOENT`, and a concurrent removal or eviction observes `HAS_MOUNTS`
+        // and waits for `mounts_guard`.
+        let _target_reservation = kernel.mounts.try_reserve_mount(&mounts_guard, target_dir)?;
 
         let source_mountpoint =
             source_mount.mountpoint_locked(&mounts_guard).ok_or_else(|| errno!(EIO))?;
@@ -2147,14 +2153,18 @@ impl NamespaceNode {
         socket_address: SocketAddress,
         mode: FileMode,
     ) -> Result<NamespaceNode, Errno> {
+        let unix_socket = socket.downcast_socket::<UnixSocket>().ok_or_else(|| errno!(ENOTSUP))?;
         let dir_entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                let node = dir.create_node_for_bind(current_task, mount, name, mode)?;
-                if let Some(unix_socket) = socket.downcast_socket::<UnixSocket>() {
-                    unix_socket.bind_socket_to_node(&socket, socket_address, &node)?;
-                } else {
-                    return error!(ENOTSUP);
-                }
+                let (node, reservation) = dir.create_node_for_bind(
+                    current_task,
+                    mount,
+                    name,
+                    mode,
+                    &socket,
+                    unix_socket,
+                )?;
+                reservation.bind_to_node(socket_address, &node)?;
                 Ok(node)
             })?;
         Ok(self.with_new_entry(dir_entry))
@@ -2520,12 +2530,10 @@ impl NamespaceNode {
     /// Traverses stacked mounts passively under `mounts_lock.read_seq` and pins only the final
     /// target mount before `read_seq` validates its sequence number.
     pub fn enter_mount(self) -> NamespaceNode {
-        // `Mounts::register_mount()` sets `HAS_MOUNTS` before a submount is published and
-        // `Mounts::unregister_mount()` clears it only after the last mount on this `DirEntry` is
-        // removed, so we can skip the slow path when it is clear. `DirEntry::destroy()` and
-        // `DirEntry::evict()` also lower `HAS_MOUNTS` before `Mounts::unmount()` detaches any
-        // remaining submounts, which is harmless here because the entry has already been removed
-        // from its parent's children.
+        // `Mounts::try_reserve_mount()` and `Mounts::register_mount()` set `HAS_MOUNTS` before a
+        // submount is published, and `Mounts` clears it only after the last mount (and any
+        // in-flight mount reservation) on this `DirEntry` is removed (including via
+        // `Mounts::unmount()`), so we can skip the slow path when it is clear.
         if !self.entry.has_mounts() {
             return self;
         }
@@ -2646,10 +2654,10 @@ impl NamespaceNode {
         if mountpoint.mount.is_detached(&mounts_guard) {
             return error!(EINVAL);
         }
-        // Reject mounting onto a removed entry so mounts cannot anchor to dead directories.
-        if mountpoint.entry.is_dead() {
-            return error!(ENOENT);
-        }
+        // Reserve `mountpoint.entry` before checking type compatibility (so `ENOENT` takes
+        // precedence over `ENOTDIR`) and before calling `create_submount` (so a concurrent removal
+        // or eviction observes `HAS_MOUNTS` and waits for `mounts_guard`).
+        let _reservation = kernel.mounts.try_reserve_mount(&mounts_guard, &mountpoint.entry)?;
         // The source and target need to both be identical types. In other words, if attempting to
         // mount a source file onto a target directory (or vice versa), we should err.
         if source_is_dir != mountpoint.entry.node.is_dir() {
@@ -2893,43 +2901,101 @@ impl Drop for FileMapping {
     }
 }
 
+#[derive(Default)]
+struct MountsState {
+    mounts: HashMap<PtrKey<DirEntry>, Vec<Weak<Mount>>>,
+    /// Mountpoints reserved by in-flight mount operations holding `Kernel::mounts_lock`.
+    ///
+    /// Stored as a multiset so operations reserving multiple targets (such as `pivot_root`) may
+    /// reserve the same `DirEntry` more than once. `HAS_MOUNTS` remains set on a `DirEntry`
+    /// whenever it appears in either `mounts` or `reserved`.
+    reserved: SmallVec<[PtrKey<DirEntry>; 2]>,
+}
+
+/// Scoped reservation keeping `HAS_MOUNTS` set on a mountpoint while a mount operation holds
+/// `Kernel::mounts_lock`.
+#[must_use]
+struct MountReservation<'a> {
+    mounts: &'a Mounts,
+    dir_entry: &'a DirEntry,
+    _guard: &'a MountsWriteToken,
+}
+
+impl Drop for MountReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.mounts.state.lock();
+        let key = PtrKey::from(self.dir_entry);
+        let index = state
+            .reserved
+            .iter()
+            .position(|entry| *entry == key)
+            .expect("reserved mountpoint missing from MountsState");
+        state.reserved.swap_remove(index);
+        if !state.mounts.contains_key(&key) && !state.reserved.contains(&key) {
+            self.dir_entry.set_has_mounts(false);
+        }
+    }
+}
+
 /// Tracks all mounts, keyed by mount point.
 pub struct Mounts {
-    mounts: LockDepMutex<HashMap<PtrKey<DirEntry>, Vec<Weak<Mount>>>, MountsLock>,
+    state: LockDepMutex<MountsState, MountsLock>,
 }
 
 impl Mounts {
     pub fn new() -> Self {
-        Mounts { mounts: LockDepMutex::default() }
+        Mounts { state: LockDepMutex::default() }
+    }
+
+    /// Reserves `dir_entry` as a mount target while holding `Kernel::mounts_lock`.
+    ///
+    /// Returns `Err(ENOENT)` if `dir_entry` is dead or evicted. While the returned reservation is
+    /// held, `HAS_MOUNTS` stays set even if another thread concurrently unregisters the last
+    /// previously attached mount on `dir_entry`, ensuring any concurrent removal or eviction sees
+    /// `HAS_MOUNTS` and waits for `Kernel::mounts_lock` in [`Self::unmount`].
+    fn try_reserve_mount<'a>(
+        &'a self,
+        guard: &'a MountsWriteToken,
+        dir_entry: &'a DirEntry,
+    ) -> Result<MountReservation<'a>, Errno> {
+        let mut state = self.state.lock();
+        dir_entry.try_set_has_mounts()?;
+        state.reserved.push(PtrKey::from(dir_entry));
+        Ok(MountReservation { mounts: self, dir_entry, _guard: guard })
     }
 
     /// Registers the mount in the global mounts map.
     fn register_mount(&self, dir_entry: &DirEntryHandle, mount: MountHandle) -> Submount {
-        let mut mounts = self.mounts.lock();
-        if let Some(vec) = mounts.get_mut(&PtrKey::from(dir_entry)) {
+        let mut state = self.state.lock();
+        if let Some(vec) = state.mounts.get_mut(&PtrKey::from(dir_entry)) {
             vec.push(Arc::downgrade(&mount));
         } else {
             dir_entry.set_has_mounts(true);
-            mounts.insert(PtrKey::from(dir_entry), vec![Arc::downgrade(&mount)]);
+            state.mounts.insert(PtrKey::from(dir_entry), vec![Arc::downgrade(&mount)]);
         }
         Submount { dir: dir_entry.clone(), mount }
     }
 
     /// Unregisters the mount. This is called by `Submount::drop`.
     fn unregister_mount(&self, dir_entry: &DirEntryHandle, mount: &MountHandle) {
-        let mut mounts = self.mounts.lock();
+        let mut state = self.state.lock();
         let key = PtrKey::from(dir_entry);
         let mount_ptr = Arc::as_ptr(mount);
-        let remove_entry = if let Some(vec) = mounts.get_mut(&key) {
-            let index = vec.iter().position(|e| e.as_ptr() == mount_ptr).unwrap();
-            vec.swap_remove(index);
+        let remove_entry = if let Some(vec) = state.mounts.get_mut(&key) {
+            // `Mounts::unmount` may have removed `key` (and another mount may have re-inserted it)
+            // before this deferred `Submount::drop` ran.
+            if let Some(index) = vec.iter().position(|e| e.as_ptr() == mount_ptr) {
+                vec.swap_remove(index);
+            }
             vec.is_empty()
         } else {
             false
         };
         if remove_entry {
-            mounts.remove(&key);
-            dir_entry.set_has_mounts(false);
+            state.mounts.remove(&key);
+            if !state.reserved.contains(&key) {
+                dir_entry.set_has_mounts(false);
+            }
         }
     }
 
@@ -2941,13 +3007,34 @@ impl Mounts {
             return;
         };
         let mounts_guard = kernel.mounts_lock();
-        let mounts = self.mounts.lock().remove(&PtrKey::from(dir_entry));
+        let mounts = {
+            let mut state = self.state.lock();
+            debug_assert!(state.reserved.is_empty());
+            let mounts = state.mounts.remove(&PtrKey::from(dir_entry));
+            if mounts.is_some() {
+                dir_entry.set_has_mounts(false);
+            }
+            mounts
+        };
         if let Some(mounts) = mounts {
             let upgraded: Vec<_> = mounts.iter().filter_map(Weak::upgrade).collect();
             let mounts = mounts_guard.defer_drop(upgraded);
+            let dir_ptr = dir_entry as *const DirEntry;
             for mount in &*mounts {
-                // Ignore errors.
-                let _ = mount.unmount(&mounts_guard, UnmountFlags::DETACH);
+                // Skip mounts whose deferred `Submount::drop` has not yet run after being moved or
+                // detached from `dir_entry`.
+                let still_attached = {
+                    let scope = RcuReadScope::new();
+                    matches!(
+                        mount.relations.mountpoint(&scope),
+                        MountpointState::Attached { entry, .. }
+                            if std::ptr::eq(entry.as_ptr(), dir_ptr)
+                    )
+                };
+                if still_attached {
+                    // Ignore errors.
+                    let _ = mount.unmount(&mounts_guard, UnmountFlags::DETACH);
+                }
             }
         }
     }
@@ -2956,7 +3043,7 @@ impl Mounts {
     // TODO(https://fxbug.dev/295073633): Graceful shutdown should try to first unmount the mounts
     // and only force a FileSystem unmount on failure.
     pub fn clear(&self) {
-        let drained = std::mem::take(&mut *self.mounts.lock());
+        let drained = std::mem::take(&mut self.state.lock().mounts);
         for (_dir_entry, mounts) in drained {
             for mount in mounts {
                 if let Some(mount) = mount.upgrade() {
@@ -2971,7 +3058,8 @@ impl Mounts {
     fn unique_filesystems(&self) -> HashSet<ArcKey<FileSystem>> {
         let mut filesystems = HashSet::new();
         let mut queue = Vec::new();
-        let mounts: Vec<Weak<Mount>> = self.mounts.lock().values().flatten().cloned().collect();
+        let mounts: Vec<Weak<Mount>> =
+            self.state.lock().mounts.values().flatten().cloned().collect();
         for m in mounts {
             if let Some(mount) = m.upgrade() {
                 if filesystems.insert(ArcKey(mount.fs.clone())) {
@@ -3112,38 +3200,46 @@ impl Drop for Submount {
 
 #[cfg(test)]
 mod test {
-    use super::{for_each_visible_mount, fstorage_cache};
+    use super::{WhatSubmount, for_each_visible_mount, fstorage_cache};
     use crate::fs::tmpfs::TmpFs;
     use crate::mm::PAGE_SIZE;
     use crate::task::CurrentTask;
-    use crate::testing::spawn_kernel_and_run;
+    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use crate::testing::{
+        create_fs_node_for_testing, create_namespace_node_for_testing, create_testfs,
+        spawn_kernel_and_run,
+    };
     use crate::vfs::eventfd::{EventFdType, new_eventfd};
     use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::namespace::DeviceId;
     use crate::vfs::pipe::new_pipe;
     use crate::vfs::pseudo::simple_file::SimpleFileNode;
-    use crate::vfs::socket::{SocketDomain, SocketFile, SocketProtocol, SocketType};
+    use crate::vfs::socket::{
+        Socket, SocketAddress, SocketDomain, SocketFile, SocketPeer, SocketProtocol, SocketType,
+        UnixSocket,
+    };
     use crate::vfs::{
         CacheConfig, CacheMode, CallbackSymlinkNode, CloseFreeSafe, DirEntry, DirectoryMode,
         FileHandle, FileMapping, FileObject, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
-        FileWriteGuardMode, FsContext, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
-        FsString, LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode,
+        FileWriteGuardMode, FsContext, FsLockDepType, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps,
+        FsStr, FsString, LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode,
         PathWithReachability, RenameFlags, SymlinkMode, SymlinkTarget, UnlinkKind, WeakFileHandle,
-        WhatToMount, fileops_impl_noop_sync, fs_node_impl_dir_readonly, new_memfd,
+        WhatToMount, fileops_impl_noop_sync, fs_node_impl_dir_readonly, fs_node_impl_not_dir,
+        new_memfd,
     };
     use futures::TryStreamExt as _;
     use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::arc_key::PtrKey;
-    use starnix_uapi::auth::FsCred;
+    use starnix_uapi::auth::{Credentials, FsCred};
     use starnix_uapi::errors::Errno;
     use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags, MountpointFlags};
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::unmount_flags::UnmountFlags;
     use starnix_uapi::{errno, error, mode, statfs};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Weak};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Weak};
 
     fn lookup(current_task: &CurrentTask, parent: &NamespaceNode, path: &str) -> NamespaceNode {
         let components: Vec<&FsStr> = path.split('/').map(Into::into).collect();
@@ -3838,7 +3934,7 @@ mod test {
                     .is_ok()
             );
             assert_eq!(
-                kernel.mounts.mounts.lock().get(&PtrKey::from(&foo_dir.entry)).unwrap().len(),
+                kernel.mounts.state.lock().mounts.get(&PtrKey::from(&foo_dir.entry)).unwrap().len(),
                 1
             );
         })
@@ -5233,5 +5329,835 @@ mod test {
             escape(special, super::ProcMountFieldKind::SourceOrType),
             b"/a\\040b\\011c\\012d\\134e\\043f\xff\\040(deleted)"
         );
+    }
+
+    #[::fuchsia::test]
+    async fn test_pivot_root_rejects_dead_current_root_mountpoint() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let ns = Namespace::new(TmpFs::new_fs(&kernel));
+            let root = ns.root();
+
+            let cur_mp = root.entry.create_dir(&current_task, "cur".into()).expect("create cur");
+            let cur_root = mount_tmpfs(&current_task, &root, "cur");
+            let new_mp =
+                cur_root.entry.create_dir(&current_task, "new".into()).expect("create new");
+            let new_root = mount_tmpfs(&current_task, &cur_root, "new");
+            new_root.entry.create_dir(&current_task, "old".into()).expect("create old");
+            let put_old = lookup(&current_task, &new_root, "old");
+
+            // Simulate `current_root`'s mountpoint being marked dead before `Mounts::unmount`
+            // detaches it: `pivot_root` fails with `ENOENT`, keeps both mounts attached, preserves
+            // `cur_mp`'s existing `HAS_MOUNTS`, and clears `HAS_MOUNTS` on `put_old`.
+            cur_mp.mark_dead_for_testing();
+            assert_eq!(ns.pivot_root(&cur_root, &new_root, &put_old), error!(ENOENT));
+            assert!(cur_mp.has_mounts());
+            assert!(!put_old.entry.has_mounts());
+            assert!(ns.root_mount.has_submount(&cur_mp));
+            assert!(cur_root.mount_if_root().unwrap().has_submount(&new_mp));
+            kernel.mounts.unmount(&cur_mp);
+            assert!(!cur_mp.has_mounts());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mount_reservation_clears_or_preserves_has_mounts() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let ns = Namespace::new(TmpFs::new_fs(&kernel));
+            let root = ns.root();
+
+            let unmounted = root
+                .create_node(&current_task, "unmounted".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create unmounted");
+            let file = root
+                .create_node(&current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create file");
+
+            // A failing mount on an unmounted entry clears `HAS_MOUNTS`.
+            assert_eq!(
+                unmounted.mount(WhatToMount::Bind(file), MountpointFlags::empty()),
+                error!(ENOTDIR)
+            );
+            assert!(!unmounted.entry.has_mounts());
+
+            // `IS_DEAD_DIR` on the underlying node (with `DirEntryFlags::IS_DEAD` and `IS_EVICTED`
+            // clear) fails with `ENOENT`, clearing `HAS_MOUNTS` when unmounted and preserving it
+            // when a mount is already registered.
+            let mounted =
+                root.entry.create_dir(&current_task, "mounted".into()).expect("create mounted");
+            let _mounted_root = mount_tmpfs(&current_task, &root, "mounted");
+            unmounted.entry.node.mark_dead_dir();
+            mounted.node.mark_dead_dir();
+            {
+                let mounts_guard = kernel.mounts_lock();
+                assert_eq!(
+                    kernel.mounts.try_reserve_mount(&mounts_guard, &unmounted.entry).err(),
+                    Some(errno!(ENOENT))
+                );
+                assert_eq!(
+                    kernel.mounts.try_reserve_mount(&mounts_guard, &mounted).err(),
+                    Some(errno!(ENOENT))
+                );
+            }
+            assert!(!unmounted.entry.has_mounts());
+            assert!(mounted.has_mounts());
+            kernel.mounts.unmount(&mounted);
+            assert!(!mounted.has_mounts());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mount_reservation_survives_unregister_and_overlap() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let ns1 = Namespace::new(Arc::clone(&root_fs));
+            let ns2 = Namespace::new(root_fs);
+
+            let dir = ns1.root().entry.create_dir(&current_task, "dir".into()).expect("create dir");
+
+            // Deferred `Submount::drop` running while a reservation is held keeps `HAS_MOUNTS` set
+            // until the reservation drops, then clears it unless a replacement mount was added.
+            for register_replacement in [false, true] {
+                let _ = mount_tmpfs(&current_task, &ns1.root(), "dir");
+                let mut replacement_fs = register_replacement.then(|| TmpFs::new_fs(&kernel));
+                {
+                    let mounts_guard = kernel.mounts_lock();
+                    let removed = ns1
+                        .root_mount
+                        .relations
+                        .remove_submount(&mounts_guard, &PtrKey::from(&dir))
+                        .expect("remove submount");
+                    // Retain `mount` and `dir` so dropping `removed` only runs `unregister_mount`.
+                    let _retained_mount = mounts_guard.retain(&removed.mount);
+                    let _retained_dir = mounts_guard.retain(&removed.dir);
+                    let reservation =
+                        kernel.mounts.try_reserve_mount(&mounts_guard, &dir).expect("reserve dir");
+                    drop(removed);
+                    assert!(!kernel.mounts.state.lock().mounts.contains_key(&PtrKey::from(&dir)));
+                    assert!(dir.has_mounts());
+                    if let Some(fs) = replacement_fs.take() {
+                        ns2.root_mount
+                            .create_submount(
+                                &mounts_guard,
+                                &dir,
+                                WhatSubmount::New(WhatToMount::Fs(fs), MountpointFlags::empty()),
+                            )
+                            .expect("register replacement");
+                    }
+                    drop(reservation);
+                    assert_eq!(dir.has_mounts(), register_replacement);
+                }
+                if register_replacement {
+                    lookup(&current_task, &ns2.root(), "dir")
+                        .unmount(UnmountFlags::empty())
+                        .expect("unmount replacement");
+                    assert!(!dir.has_mounts());
+                }
+            }
+
+            // Overlapping reservations on the same entry keep `HAS_MOUNTS` set until the last drops.
+            let mounts_guard = kernel.mounts_lock();
+            let first = kernel.mounts.try_reserve_mount(&mounts_guard, &dir).expect("first");
+            let second = kernel.mounts.try_reserve_mount(&mounts_guard, &dir).expect("second");
+            drop(first);
+            assert!(dir.has_mounts());
+            drop(second);
+            assert!(!dir.has_mounts());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_concurrent_removal_or_eviction_waits_for_reserved_mount() {
+        #[derive(Clone, Copy)]
+        enum RemovalKind {
+            Unlink,
+            Evict,
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            for (kind, register_submount) in [
+                (RemovalKind::Unlink, /* register_submount = */ true),
+                (RemovalKind::Unlink, /* register_submount = */ false),
+                (RemovalKind::Evict, /* register_submount = */ true),
+            ] {
+                let ns = Namespace::new(TmpFs::new_fs(&kernel));
+                let root = ns.root();
+                root.entry.create_dir(&current_task, "parent".into()).expect("create parent");
+                let parent_fs = TmpFs::new_fs(&kernel);
+                let parent = mount_at(
+                    &current_task,
+                    &root,
+                    "parent",
+                    WhatToMount::Fs(Arc::clone(&parent_fs)),
+                );
+                let parent_mount = Arc::clone(parent.mount.as_ref().expect("parent mount"));
+                let dir_entry =
+                    parent.entry.create_dir(&current_task, "target".into()).expect("create target");
+
+                let other_parent = Namespace::new(parent_fs).root();
+                let parent_entry = Arc::clone(&parent.entry);
+                let worker_entry = Arc::clone(&dir_entry);
+                let ready = Arc::new(Barrier::new(2));
+                let finished = Arc::new(AtomicBool::new(false));
+                let (thread_tx, thread_rx) = std::sync::mpsc::sync_channel(1);
+                let ready_worker = Arc::clone(&ready);
+                let finished_worker = Arc::clone(&finished);
+
+                let (done, req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |task: &CurrentTask| {
+                        let worker_thread = fuchsia_runtime::with_thread_self(|thread| {
+                            thread.duplicate_handle(zx::Rights::INSPECT)
+                        })
+                        .expect("duplicate worker thread");
+                        thread_tx.send(worker_thread).expect("send worker thread");
+                        ready_worker.wait();
+                        match kind {
+                            RemovalKind::Unlink => other_parent
+                                .unlink(
+                                    task,
+                                    "target".into(),
+                                    UnlinkKind::Directory,
+                                    DirectoryMode::AllowAny,
+                                )
+                                .expect("concurrent unlink"),
+                            RemovalKind::Evict => parent_entry.evict_matching_child(
+                                "target".into(),
+                                worker_entry,
+                                &task.kernel().mounts,
+                            ),
+                        }
+                        finished_worker.store(true, Ordering::Release);
+                    })
+                    .build_with_sync_result();
+                kernel.kthreads.spawner().spawn_from_request(req);
+
+                let worker_thread = thread_rx.recv().expect("receive worker thread");
+                let mut maybe_sub_fs = register_submount.then(|| TmpFs::new_fs(&kernel));
+                let weak_sub_fs = maybe_sub_fs.as_ref().map(Arc::downgrade);
+                {
+                    let mounts_guard = kernel.mounts_lock();
+                    let reservation = kernel
+                        .mounts
+                        .try_reserve_mount(&mounts_guard, &dir_entry)
+                        .expect("reserve target");
+                    assert!(dir_entry.has_mounts());
+                    ready.wait();
+
+                    // Wait until the worker raises `IS_DEAD` or `IS_EVICTED` first (so the poll
+                    // cannot observe the barrier's own futex), then wait until it blocks on
+                    // `mounts_lock` or finishes.
+                    while !match kind {
+                        RemovalKind::Unlink => dir_entry.is_dead(),
+                        RemovalKind::Evict => dir_entry.is_evicted(),
+                    } {
+                        assert!(
+                            !finished.load(Ordering::Acquire),
+                            "removal completed while reservation held mounts_lock"
+                        );
+                        std::thread::yield_now();
+                    }
+                    while !finished.load(Ordering::Acquire)
+                        && worker_thread.info().expect("worker thread info").state
+                            != zx::ThreadState::Blocked(zx::ThreadBlockType::Futex)
+                    {
+                        std::thread::yield_now();
+                    }
+                    assert!(
+                        !finished.load(Ordering::Acquire),
+                        "removal completed while reservation held mounts_lock"
+                    );
+
+                    if let Some(fs) = maybe_sub_fs.take() {
+                        parent_mount
+                            .create_submount(
+                                &mounts_guard,
+                                &dir_entry,
+                                WhatSubmount::New(WhatToMount::Fs(fs), MountpointFlags::empty()),
+                            )
+                            .expect("create submount");
+                    }
+                    assert!(
+                        !finished.load(Ordering::Acquire),
+                        "removal bypassed mounts_lock before mount finished"
+                    );
+                    drop(reservation);
+                }
+
+                done().expect("removal worker task");
+                assert!(!dir_entry.has_mounts());
+                assert!(!parent_mount.has_submount(&dir_entry));
+                assert!(!kernel.mounts.state.lock().mounts.contains_key(&PtrKey::from(&dir_entry)));
+                assert!(kernel.mounts.state.lock().reserved.is_empty());
+                drop(dir_entry);
+                current_task.trigger_delayed_releaser();
+                assert!(weak_sub_fs.is_none_or(|weak| weak.upgrade().is_none()));
+                assert_eq!(parent.unmount(UnmountFlags::empty()), Ok(()));
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mounts_unmount_skips_remounted_stale_entry() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let ns = Namespace::new(TmpFs::new_fs(&kernel));
+            let root = ns.root();
+            let src = root.entry.create_dir(&current_task, "src".into()).expect("create src");
+            let dst = root.entry.create_dir(&current_task, "dst".into()).expect("create dst");
+            let _ = mount_tmpfs(&current_task, &root, "src");
+
+            // Keep `old_submount` alive past `mounts_guard` drop to simulate a deferred
+            // `Submount::drop` after moving the mount from `src` to `dst`.
+            let old_submount = {
+                let mounts_guard = kernel.mounts_lock();
+                let old_submount = ns
+                    .root_mount
+                    .relations
+                    .remove_submount(&mounts_guard, &PtrKey::from(&src))
+                    .expect("remove submount");
+                ns.root_mount.add_submount_internal(
+                    &mounts_guard,
+                    &dst,
+                    Arc::clone(&old_submount.mount),
+                );
+                old_submount
+            };
+
+            kernel.mounts.unmount(&src);
+            assert!(!src.has_mounts());
+            assert!(ns.root_mount.has_submount(&dst));
+            assert!(dst.has_mounts());
+
+            drop(old_submount);
+            assert!(ns.root_mount.has_submount(&dst));
+            assert!(dst.has_mounts());
+            lookup(&current_task, &root, "dst")
+                .unmount(UnmountFlags::empty())
+                .expect("unmount dst");
+            assert!(!dst.has_mounts());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_deferred_submount_unregister_ignores_missing_entry() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let ns = Namespace::new(TmpFs::new_fs(&kernel));
+            let root = ns.root();
+            let dir = root.entry.create_dir(&current_task, "dir".into()).expect("create dir");
+            let _ = mount_tmpfs(&current_task, &root, "dir");
+            let replacement_ns = Namespace::new(TmpFs::new_fs(&kernel));
+
+            let old_submount = {
+                let mounts_guard = kernel.mounts_lock();
+                ns.root_mount
+                    .relations
+                    .remove_submount(&mounts_guard, &PtrKey::from(&dir))
+                    .expect("remove submount")
+            };
+
+            // Remove `dir`'s mount-table entry and register another mount before `old_submount`
+            // drops and calls `unregister_mount` for the original mount pointer.
+            kernel.mounts.unmount(&dir);
+            let new_submount =
+                kernel.mounts.register_mount(&dir, Arc::clone(&replacement_ns.root_mount));
+            drop(old_submount);
+            assert!(dir.has_mounts());
+            assert_eq!(
+                kernel
+                    .mounts
+                    .state
+                    .lock()
+                    .mounts
+                    .get(&PtrKey::from(&dir))
+                    .expect("dir mount entry")
+                    .len(),
+                1
+            );
+
+            drop(new_submount);
+            assert!(!dir.has_mounts());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_bind_socket_rejects_invalid_sockets_without_creating_nodes() {
+        struct CountingMknodDirNode {
+            mknod_count: Arc<AtomicUsize>,
+        }
+
+        impl FsNodeOps for CountingMknodDirNode {
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn lookup(
+                &self,
+                _entry: &DirEntry,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOENT)
+            }
+
+            fn mknod(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _mode: super::FileMode,
+                _dev: DeviceId,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                self.mknod_count.fetch_add(1, Ordering::SeqCst);
+                error!(ENOSYS)
+            }
+
+            fn mkdir(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _mode: super::FileMode,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn create_symlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _target: &FsStr,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn unlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _child: &FsNodeHandle,
+            ) -> Result<(), Errno> {
+                error!(ENOSYS)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let mknod_count = Arc::new(AtomicUsize::new(0));
+            let counting_fs = create_testfs(current_task.kernel());
+            let counting_dir = create_namespace_node_for_testing(
+                &counting_fs,
+                CountingMknodDirNode { mknod_count: mknod_count.clone() },
+            );
+
+            let tmp_fs = TmpFs::new_fs(current_task.kernel());
+            tmp_fs
+                .root()
+                .create_dir(&current_task, "bind_validation_dir".into())
+                .expect("create tmp subdir");
+            let tmp_ns = Namespace::new(tmp_fs);
+            let tmp_root = tmp_ns.root();
+            let tmp_subdir = lookup(&current_task, &tmp_root, "bind_validation_dir");
+
+            let non_unix_socket = Socket::new(
+                &current_task,
+                SocketDomain::Netlink,
+                SocketType::Datagram,
+                SocketProtocol::from_raw(starnix_uapi::NETLINK_KOBJECT_UEVENT),
+                /* kernel_private = */ false,
+            )
+            .expect("create netlink socket");
+
+            let already_bound_socket = Socket::new(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create bound unix socket");
+            let _bound = tmp_root
+                .bind_socket(
+                    &current_task,
+                    "already_bound_sock".into(),
+                    already_bound_socket.clone(),
+                    SocketAddress::Unix("already_bound_sock".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("initial bind should succeed");
+
+            let unbound_socket = Socket::new(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create unbound unix socket");
+
+            let failure_cases = [
+                // Non-UNIX sockets are rejected with ENOTSUP before lookup/mknod, even when the
+                // target path already exists.
+                (&counting_dir, "non_unix", &non_unix_socket, errno!(ENOTSUP)),
+                (&tmp_subdir, "non_unix", &non_unix_socket, errno!(ENOTSUP)),
+                (&tmp_root, "already_bound_sock", &non_unix_socket, errno!(ENOTSUP)),
+                // Already-bound UNIX sockets are rejected with EINVAL before mknod on missing
+                // paths, while still returning EEXIST when targeting an existing path.
+                (&counting_dir, "rebind", &already_bound_socket, errno!(EINVAL)),
+                (&tmp_subdir, "rebind", &already_bound_socket, errno!(EINVAL)),
+                (&tmp_root, "already_bound_sock", &already_bound_socket, errno!(EEXIST)),
+                // Binding an unbound UNIX socket to an existing path fails with EEXIST and leaves
+                // it unbound for later binds.
+                (&tmp_root, "already_bound_sock", &unbound_socket, errno!(EEXIST)),
+            ];
+            for (dir, name, socket, expected_errno) in failure_cases {
+                assert_eq!(
+                    dir.bind_socket(
+                        &current_task,
+                        name.into(),
+                        socket.clone(),
+                        SocketAddress::Unix(name.into()),
+                        mode!(IFSOCK, 0o777),
+                    )
+                    .expect_err("bind_socket should fail"),
+                    expected_errno,
+                    "unexpected errno for {name}"
+                );
+            }
+
+            assert_eq!(mknod_count.load(Ordering::SeqCst), 0);
+            for name in ["non_unix", "rebind"] {
+                assert_eq!(
+                    counting_dir
+                        .lookup_child(&current_task, &mut LookupContext::default(), name.into())
+                        .expect_err("counting dir should remain empty"),
+                    errno!(ENOENT)
+                );
+                assert_eq!(
+                    tmp_subdir
+                        .lookup_child(&current_task, &mut LookupContext::default(), name.into())
+                        .expect_err("tmp subdir should remain empty"),
+                    errno!(ENOENT)
+                );
+            }
+
+            // While an active bind reservation is held, concurrent `bind_socket` calls on the same
+            // socket fail with EINVAL without calling `mknod`, and dropping the reservation lets
+            // the socket proceed.
+            let unbound_unix = unbound_socket.downcast_socket::<UnixSocket>().expect("unix socket");
+            let reservation =
+                unbound_unix.reserve_bind(&unbound_socket).expect("reserve should succeed");
+            assert_eq!(
+                counting_dir
+                    .bind_socket(
+                        &current_task,
+                        "during_reservation".into(),
+                        unbound_socket.clone(),
+                        SocketAddress::Unix("during_reservation".into()),
+                        mode!(IFSOCK, 0o777),
+                    )
+                    .expect_err("concurrent bind_socket during reservation should fail"),
+                errno!(EINVAL)
+            );
+            assert_eq!(mknod_count.load(Ordering::SeqCst), 0);
+            std::mem::drop(reservation);
+
+            // A `mknod` failure after acquiring the reservation also releases it so subsequent valid
+            // binds still succeed.
+            assert_eq!(
+                counting_dir
+                    .bind_socket(
+                        &current_task,
+                        "mknod_fails".into(),
+                        unbound_socket.clone(),
+                        SocketAddress::Unix("mknod_fails".into()),
+                        mode!(IFSOCK, 0o777),
+                    )
+                    .expect_err("mknod failure should propagate"),
+                errno!(ENOSYS)
+            );
+            assert_eq!(mknod_count.load(Ordering::SeqCst), 1);
+
+            // Confirm permission checks precede the already-bound EINVAL check without calling
+            // `mknod` (returns EACCES for an unprivileged caller on a 0o555 directory).
+            let ro_counting_root_node = create_fs_node_for_testing(
+                &counting_fs,
+                CountingMknodDirNode { mknod_count: mknod_count.clone() },
+            );
+            ro_counting_root_node.update_info(|info| info.mode = mode!(IFDIR, 0o555));
+            let ro_counting_dir =
+                NamespaceNode::new_anonymous(DirEntry::new_unrooted(ro_counting_root_node));
+            let tmp_ro_subdir = tmp_root
+                .create_node(
+                    &current_task,
+                    "ro_bind_dir".into(),
+                    mode!(IFDIR, 0o555),
+                    DeviceId::NONE,
+                )
+                .expect("create read-only tmp subdir");
+            tmp_ro_subdir.entry.node.update_info(|info| info.mode = mode!(IFDIR, 0o555));
+
+            let unprivileged_creds = Credentials::with_ids(1000, 1000).into();
+            current_task.override_creds(unprivileged_creds, || {
+                for (dir, name, socket) in [
+                    (&ro_counting_dir, "ro_rebind", &already_bound_socket),
+                    (&tmp_ro_subdir, "ro_rebind", &already_bound_socket),
+                    (&ro_counting_dir, "ro_unbound", &unbound_socket),
+                    (&tmp_ro_subdir, "ro_unbound", &unbound_socket),
+                ] {
+                    assert_eq!(
+                        dir.bind_socket(
+                            &current_task,
+                            name.into(),
+                            socket.clone(),
+                            SocketAddress::Unix(name.into()),
+                            mode!(IFSOCK, 0o777),
+                        )
+                        .expect_err("bind into read-only directory should fail"),
+                        errno!(EACCES),
+                        "unexpected errno for read-only {name}"
+                    );
+                }
+            });
+            assert_eq!(mknod_count.load(Ordering::SeqCst), 1);
+
+            // Confirm TmpFs directory child count remained zero so `rmdir` succeeds.
+            std::mem::drop(tmp_subdir);
+            std::mem::drop(tmp_ro_subdir);
+            for dir_name in ["bind_validation_dir", "ro_bind_dir"] {
+                tmp_root
+                    .unlink(
+                        &current_task,
+                        dir_name.into(),
+                        UnlinkKind::Directory,
+                        DirectoryMode::AllowAny,
+                    )
+                    .expect("empty tmp subdir should be removable with rmdir");
+            }
+
+            let fresh_bound = tmp_root
+                .bind_socket(
+                    &current_task,
+                    "fresh_after_failed_binds".into(),
+                    unbound_socket.clone(),
+                    SocketAddress::Unix("fresh_after_failed_binds".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("unbound socket should bind after failed binds");
+            assert!(Arc::ptr_eq(
+                fresh_bound.entry.node.bound_socket().expect("fresh node should be bound"),
+                &unbound_socket,
+            ));
+
+            non_unix_socket.close(&current_task);
+            already_bound_socket.close(&current_task);
+            unbound_socket.close(&current_task);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_bind_socket_recursive_fs_lock_ordering() {
+        struct RecursiveSocketFs;
+        impl FileSystemOps for RecursiveSocketFs {
+            fn statfs(
+                &self,
+                _fs: &FileSystem,
+                _current_task: &CurrentTask,
+            ) -> Result<statfs, Errno> {
+                Ok(default_statfs(0))
+            }
+
+            fn name(&self) -> &'static FsStr {
+                "recursive_socket_fs".into()
+            }
+
+            fn fs_lockdep_type(&self) -> FsLockDepType {
+                FsLockDepType::Recursive
+            }
+        }
+
+        struct RecursiveSocketNode;
+        impl FsNodeOps for RecursiveSocketNode {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENXIO)
+            }
+        }
+
+        struct RecursiveDirNode;
+        impl FsNodeOps for RecursiveDirNode {
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn lookup(
+                &self,
+                _entry: &DirEntry,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOENT)
+            }
+
+            fn mknod(
+                &self,
+                node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                mode: super::FileMode,
+                _dev: DeviceId,
+                owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                Ok(node.fs().create_node_and_allocate_node_id(
+                    RecursiveSocketNode,
+                    FsNodeInfo::new(mode, owner),
+                ))
+            }
+
+            fn mkdir(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _mode: super::FileMode,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn create_symlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _target: &FsStr,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn unlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _child: &FsNodeHandle,
+            ) -> Result<(), Errno> {
+                Ok(())
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                RecursiveSocketFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create recursive socket fs");
+            let root_node = fs.create_node_and_allocate_node_id(
+                RecursiveDirNode,
+                FsNodeInfo::new(mode!(IFDIR, 0o777), FsCred::root()),
+            );
+            let root_dir = NamespaceNode::new_anonymous(DirEntry::new(root_node, None, "".into()));
+
+            let server_socket = Socket::new(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create server unix socket");
+            let client_file = SocketFile::new_socket(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                OpenFlags::RDWR,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create client unix socket");
+
+            // Binding on an `FsLockDepType::Recursive` filesystem acquires `UnixSocketInnerLock`
+            // while holding `DirEntryChildrenRecursiveLevel`.
+            let bound_node = root_dir
+                .bind_socket(
+                    &current_task,
+                    "recursive_sock".into(),
+                    server_socket.clone(),
+                    SocketAddress::Unix("recursive_sock".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("bind on recursive fs should succeed");
+            assert!(Arc::ptr_eq(
+                bound_node.entry.node.bound_socket().expect("recursive node should be bound"),
+                &server_socket,
+            ));
+
+            // Rebinding an already-bound socket on the recursive filesystem also exercises
+            // `DirEntryChildrenRecursiveLevel => UnixSocketInnerLock` on the rejection path.
+            assert_eq!(
+                root_dir
+                    .bind_socket(
+                        &current_task,
+                        "rebind_sock".into(),
+                        server_socket.clone(),
+                        SocketAddress::Unix("rebind_sock".into()),
+                        mode!(IFSOCK, 0o777),
+                    )
+                    .expect_err("rebind on recursive fs must fail"),
+                errno!(EINVAL)
+            );
+
+            server_socket.listen(&current_task, 1).expect("listen on recursive socket");
+            let looked_up = root_dir
+                .lookup_child(&current_task, &mut LookupContext::default(), "recursive_sock".into())
+                .expect("lookup bound recursive socket");
+            let target_socket =
+                looked_up.entry.node.bound_socket().expect("looked up node bound").clone();
+            client_file
+                .downcast_file::<SocketFile>()
+                .expect("client socket file")
+                .connect(&current_task, SocketPeer::Handle(target_socket))
+                .expect("connect to bound socket on recursive fs");
+            let accepted =
+                server_socket.accept(&current_task).expect("accept recursive client connection");
+
+            accepted.close(&current_task);
+            std::mem::drop(client_file);
+            server_socket.close(&current_task);
+        })
+        .await;
     }
 }

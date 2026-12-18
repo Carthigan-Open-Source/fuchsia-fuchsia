@@ -12,9 +12,12 @@
 #include <poll.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
@@ -22,6 +25,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
+#include <linux/fs.h>
 #include <linux/input.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -591,6 +595,67 @@ TEST_F(IoctlTest, FIONREAD_StreamSocket_DataAvailable) {
   int available = -1;
   ASSERT_EQ(ioctl(fds[1].get(), FIONREAD, &available), 0) << strerror(errno);
   EXPECT_EQ(available, static_cast<int>(sizeof(data)));
+}
+
+class FigetbszTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(temp_file_);
+    dir_fd_ = fbl::unique_fd(open(temp_dir_.path().c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_TRUE(dir_fd_) << strerror(errno);
+  }
+
+  int file_fd() const { return temp_file_.fd(); }
+  int dir_fd() const { return dir_fd_.get(); }
+
+  static void ExpectValidBlockSize(int block_size) {
+    ASSERT_GT(block_size, 0);
+    const auto unsigned_size = static_cast<unsigned int>(block_size);
+    EXPECT_EQ(unsigned_size & (unsigned_size - 1), 0u) << "block_size=" << block_size;
+  }
+
+ private:
+  test_helper::ScopedTempFD temp_file_;
+  test_helper::ScopedTempDir temp_dir_;
+  fbl::unique_fd dir_fd_;
+};
+
+TEST_F(FigetbszTest, WritesExactlyFourBytes) {
+  struct GuardedInt {
+    int block_size;
+    uint32_t canary;
+  };
+  static_assert(sizeof(GuardedInt) == 8);
+  static_assert(offsetof(GuardedInt, block_size) == 0);
+  static_assert(offsetof(GuardedInt, canary) == 4);
+  constexpr uint32_t kCanary = 0xDEADBEEFu;
+
+  for (int target_fd : {file_fd(), dir_fd()}) {
+    GuardedInt buf = {.block_size = -1, .canary = kCanary};
+    ASSERT_THAT(ioctl(target_fd, FIGETBSZ, &buf.block_size), SyscallSucceeds());
+    ExpectValidBlockSize(buf.block_size);
+    EXPECT_EQ(buf.canary, kCanary);
+  }
+}
+
+TEST_F(FigetbszTest, PageBoundaryBeforeGuardPage) {
+  const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
+
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_READ | PROT_WRITE));
+  void* guard_page = mapping.at(page_size);
+  ASSERT_NE(guard_page, nullptr);
+  ASSERT_THAT(mprotect(guard_page, page_size, PROT_NONE), SyscallSucceeds());
+
+  int* end_of_page_int = mapping.at<int>(page_size - sizeof(int));
+  ASSERT_NE(end_of_page_int, nullptr);
+
+  for (int target_fd : {file_fd(), dir_fd()}) {
+    *end_of_page_int = -1;
+    ASSERT_THAT(ioctl(target_fd, FIGETBSZ, end_of_page_int), SyscallSucceeds());
+    ExpectValidBlockSize(*end_of_page_int);
+    EXPECT_THAT(ioctl(target_fd, FIGETBSZ, guard_page), SyscallFailsWithErrno(EFAULT));
+  }
 }
 
 }  // namespace

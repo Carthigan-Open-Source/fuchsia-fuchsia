@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/fit/defer.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -583,6 +584,90 @@ TEST_F(CgroupFreezerTest, ConcurrentForkAndFreeze) {
         EXPECT_TRUE(child_helper.WaitForChildren());
         return true;
       });
+}
+
+TEST_F(CgroupFreezerTest, MigrateOutOfFrozenCgroupDuringClone) {
+  std::string frozen_cg = test_cgroup_path() + "/frozen";
+  std::string unfrozen_cg = test_cgroup_path() + "/unfrozen";
+  ASSERT_TRUE(CreateCgroup(frozen_cg));
+  ASSERT_TRUE(CreateCgroup(unfrozen_cg));
+  FreezeCgroup(frozen_cg);
+
+  // Declare pipes before `fork_helper` and `thaw_on_exit` after it so early-return teardown thaws
+  // `frozen_cg`, kills and reaps the worker, and only then closes the pipes.
+  test_helper::ScopedPipe ping_pipe;
+  test_helper::ScopedPipe pong_pipe;
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.KillChildrenOnDestroy();
+
+  auto thaw_on_exit = fit::defer([&] { ThawCgroup(frozen_cg); });
+
+  pid_t worker_pid = fork_helper.RunInForkedProcess([&] {
+    ping_pipe.WriteSide().reset();
+    pong_pipe.ReadSide().reset();
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> threads_joined{0};
+
+    std::thread spawner([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        std::thread t([] { syscall(SYS_getpid); });
+        t.join();
+        threads_joined.fetch_add(1, std::memory_order_release);
+      }
+    });
+    auto join_spawner = fit::defer([&] {
+      stop.store(true, std::memory_order_release);
+      spawner.join();
+    });
+
+    char byte = 0;
+    while (HANDLE_EINTR(read(ping_pipe.ReadSide().get(), &byte, 1)) == 1) {
+      if (byte == 'q') {
+        break;
+      }
+      // Require a full thread spawn+join cycle to complete so a newly cloned thread stuck on a
+      // stale freeze signal will block this response.
+      uint64_t before = threads_joined.load(std::memory_order_acquire);
+      while (threads_joined.load(std::memory_order_acquire) == before) {
+        syscall(SYS_getpid);
+        sched_yield();
+      }
+      ASSERT_EQ(HANDLE_EINTR(write(pong_pipe.WriteSide().get(), &byte, 1)), 1);
+    }
+  });
+  ASSERT_THAT(worker_pid, SyscallSucceeds());
+
+  ping_pipe.ReadSide().reset();
+  pong_pipe.WriteSide().reset();
+
+  AddProcToCgroup(worker_pid, unfrozen_cg);
+
+  // Rapidly move the process into the permanently frozen cgroup and immediately back to the
+  // unfrozen cgroup without thawing `frozen_cg`. Any task that kept a pending Freeze signal from
+  // `frozen_cg` will freeze permanently and fail to answer the ping.
+  constexpr int kIterations = 50;
+  for (int i = 0; i < kIterations; ++i) {
+    AddProcToCgroup(worker_pid, frozen_cg);
+    AddProcToCgroup(worker_pid, unfrozen_cg);
+
+    char ping = 'p';
+    ASSERT_EQ(HANDLE_EINTR(write(ping_pipe.WriteSide().get(), &ping, 1)), 1);
+
+    struct pollfd pfd = {.fd = pong_pipe.ReadSide().get(), .events = POLLIN};
+    int ready = HANDLE_EINTR(poll(&pfd, 1, 5000));
+    ASSERT_GT(ready, 0) << "Task remained frozen after migrating out of frozen cgroup (iteration "
+                        << i << ")";
+    char pong = 0;
+    ASSERT_EQ(HANDLE_EINTR(read(pong_pipe.ReadSide().get(), &pong, 1)), 1);
+    ASSERT_EQ(pong, 'p');
+  }
+
+  char quit = 'q';
+  ASSERT_EQ(HANDLE_EINTR(write(ping_pipe.WriteSide().get(), &quit, 1)), 1);
+  EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
 }  // namespace

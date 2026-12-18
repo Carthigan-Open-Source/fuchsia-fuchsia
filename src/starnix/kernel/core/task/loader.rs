@@ -734,7 +734,6 @@ pub fn load_executable(
         MappingOptions::DONT_SPLIT | MappingOptions::DONT_EXPAND,
         MappingName::Vdso,
     )?;
-    mm.set_vdso_base(vdso_base_address);
 
     let auxv = {
         let creds = current_task.current_creds();

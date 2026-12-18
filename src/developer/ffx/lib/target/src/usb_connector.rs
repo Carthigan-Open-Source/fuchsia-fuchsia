@@ -67,24 +67,6 @@ impl From<ConnectError> for TargetConnectionError {
     }
 }
 
-impl UsbConnector {
-    async fn connect_fdomain(
-        &self,
-        driver: &Driver,
-    ) -> Result<FDomainConnection, TargetConnectionError> {
-        let conn = driver.connect(self.cid, FDOMAIN_VSOCK_PORT).await?;
-        let (output, input) = conn.into_split();
-        let output = BufReader::with_capacity(BUFFER_SIZE, output);
-        let (_sender, errors) = async_channel::unbounded();
-        Ok(FDomainConnection {
-            output: Box::new(output),
-            input: Box::new(input),
-            errors,
-            main_task: None,
-        })
-    }
-}
-
 impl TryFromEnvContext for UsbConnector {
     fn try_from_env_context<'a>(
         env: &'a EnvironmentContext,
@@ -114,7 +96,16 @@ impl TransportConnector for UsbConnector {
             }
             Err(e) => return Err(e.into()),
         };
-        self.connect_fdomain(&driver).await.map(TargetConnection::FDomain)
+        let conn = driver.connect(self.cid, FDOMAIN_VSOCK_PORT).await?;
+        let (output, input) = conn.into_split();
+        let output = BufReader::with_capacity(BUFFER_SIZE, output);
+        let (_sender, errors) = async_channel::unbounded();
+        Ok(TargetConnection::FDomain(FDomainConnection {
+            output: Box::new(output),
+            input: Box::new(input),
+            errors,
+            main_task: None,
+        }))
     }
 }
 

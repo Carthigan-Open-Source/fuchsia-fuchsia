@@ -66,6 +66,29 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "data_provider",
+    testonly = True,
+    srcs = ["data_provider.cc"],
+    hdrs = ["data_provider.h"],
+    implementation_deps = [
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/utils:vmo",
+        "//src/lib/fsl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp_testing",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:data_provider",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "device_id_provider",
     testonly = True,
     srcs = ["device_id_provider.cc"],
@@ -224,6 +247,19 @@ fx_cc_library(
     hdrs = ["utc_clock_ready_watcher.h"],
     visibility = ["//src/developer/forensics:__subpackages__"],
     deps = ["//src/developer/forensics/utils:utc_clock_ready_watcher"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "wake_lease",
+    testonly = True,
+    srcs = ["wake_lease.cc"],
+    hdrs = ["wake_lease.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//src/developer/forensics/exceptions/handler:lib",
+    ],
     alwayslink = True,
 )
 

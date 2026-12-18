@@ -2619,10 +2619,19 @@ async fn inspect_counters(name: &str) {
     // Debug print the tree to make debugging easier in case of failures.
     println!("Got inspect data: {:#?}", data);
     diagnostics_assertions::assert_data_tree!(data, "root": contains {
+        "Power": {
+            "WakeGroups": {},
+        },
         "Counters": {
             "Bindings": {
                 "Power": {
+                    DelegatedRxLeases: 0u64,
                     DroppedRxLeases: 0u64,
+                    "WakeGroups": {
+                        RxLeasesRetained: 0u64,
+                        DataWakeups: 0u64,
+                        SpontaneousWakeups: 0u64,
+                    },
                 },
                 "MulticastAdmin": {
                     "V4": {

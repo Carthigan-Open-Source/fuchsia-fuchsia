@@ -92,9 +92,6 @@ fx_unittest_component(
 
 # TODO(https://fxbug.dev/552000162) Re-enable after tests are based on power
 # elements instead of `fuchsia.power.system/SuspendBlocker`.
-# DRIVER_TEST_REALM_COMPONENTS and DRIVER_TEST_REALM_RESOURCES are Bazel-only
-# constants that bazel2gn cannot translate.
-# @bazel2gn:skip
 fx_package(
     name = "realm-test-pkg",
     package_name = "power-rust-driver-realm-test",

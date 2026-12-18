@@ -30,6 +30,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_rust",
         "//src/starnix/kernel/core",
         "//src/starnix/kernel/power_stats",
+        "//src/starnix/kernel/service_watcher",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_uapi",
     ],

@@ -13,7 +13,9 @@ use starnix_sync::{FutexTableStateLock, InterruptibleEvent, LockDepMutex, ordere
 use starnix_types::futex_address::FutexAddress;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::user_address::UserAddress;
-use starnix_uapi::{FUTEX_BITSET_MATCH_ANY, FUTEX_TID_MASK, FUTEX_WAITERS, errno, error};
+use starnix_uapi::{
+    FUTEX_BITSET_MATCH_ANY, FUTEX_TID_MASK, FUTEX_WAITERS, errno, error, from_status_like_fdio,
+};
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomPinned;
@@ -167,9 +169,7 @@ impl FutexTable {
         node.waiter()
             .wake_on_zircon_signals(&timer, zx::Signals::TIMER_SIGNALED, signal_handler)
             .expect("wait can only fail in OOM conditions");
-        timer
-            .set(deadline, timer_slack)
-            .expect("timer set cannot fail with valid handles and slack");
+        timer.set(deadline, timer_slack).map_err(|status| from_status_like_fdio!(status))?;
 
         let mut bucket = self.buckets[b].lock();
         // As the bucket is locked, no wake can happen before the waiter is registered.
@@ -1494,6 +1494,8 @@ impl Drop for StackWaiterGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm::{DesiredAddress, MappingName, MappingOptions, PAGE_SIZE};
+    use crate::testing::spawn_kernel_and_run;
     use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_BASE;
     use starnix_uapi::user_address::UserAddress;
 
@@ -2487,6 +2489,45 @@ mod tests {
                 error!(EAGAIN)
             );
             assert!(futex_table.buckets[b].lock().waiters.is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_wait_boot_negative_timer_slack_returns_error_without_queuing() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mm = current_task.mm().unwrap();
+            let addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    Arc::new(MemoryObject::from(zx::Vmo::create(*PAGE_SIZE).unwrap())),
+                    0,
+                    *PAGE_SIZE as usize,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::empty(),
+                    MappingName::None,
+                )
+                .expect("map failed");
+
+            let futex_table = FutexTable::default();
+            let key = PrivateFutexKey::get(&mm, FutexAddress::try_from(addr).unwrap()).unwrap();
+            let b = FutexTable::bucket_index(&key);
+            let deadline = zx::BootInstant::after(zx::BootDuration::from_seconds(60));
+
+            for slack_ns in [-1, i64::MIN] {
+                assert_eq!(
+                    futex_table.wait_boot::<PrivateFutexKey>(
+                        current_task,
+                        addr,
+                        0,
+                        FUTEX_BITSET_MATCH_ANY,
+                        deadline,
+                        zx::BootDuration::from_nanos(slack_ns),
+                    ),
+                    error!(EINVAL),
+                );
+                assert!(futex_table.buckets[b].lock().waiters.is_empty());
+            }
         })
         .await;
     }

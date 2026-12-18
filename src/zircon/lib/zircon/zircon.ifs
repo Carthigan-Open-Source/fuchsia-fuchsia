@@ -102,7 +102,6 @@ Symbols:
   - { Name: _zx_pager_query_vmo_stats, Type: Func }
   - { Name: _zx_pager_supply_pages, Type: Func }
   - { Name: _zx_pmt_unpin, Type: Func }
-  - { Name: _zx_port_cancel, Type: Func }
   - { Name: _zx_port_cancel_key, Type: Func }
   - { Name: _zx_port_create, Type: Func }
   - { Name: _zx_port_queue, Type: Func }
@@ -324,7 +323,6 @@ Symbols:
   - { Name: zx_pager_query_vmo_stats, Type: Func, Weak: true }
   - { Name: zx_pager_supply_pages, Type: Func, Weak: true }
   - { Name: zx_pmt_unpin, Type: Func, Weak: true }
-  - { Name: zx_port_cancel, Type: Func, Weak: true }
   - { Name: zx_port_cancel_key, Type: Func, Weak: true }
   - { Name: zx_port_create, Type: Func, Weak: true }
   - { Name: zx_port_queue, Type: Func, Weak: true }

@@ -18,6 +18,7 @@ group("tests") {
 fuchsia_package("block_tools") {
   deps = [
     "biotime",
+    "blktest",
     "gpt",
     "iochk",
     "iotime",

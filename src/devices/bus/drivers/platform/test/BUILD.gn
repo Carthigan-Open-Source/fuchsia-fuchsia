@@ -27,24 +27,6 @@
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-_DRIVER_TEST_REALM_COMPONENTS = [
-  "//sdk/lib/driver_test_realm:driver_manager_test",
-  "//sdk/lib/driver_test_realm:driver_test_realm_component",
-  "//sdk/lib/driver_test_realm:dtr_support_component",
-  "//sdk/lib/driver_test_realm:fake_resolver",
-  "//sdk/lib/driver_test_realm:manifest_provider",
-  "//src/devices/bin/devfs:component-for-test",
-  "//src/devices/bin/driver-host:component",
-  "//src/devices/bin/driver-host:next_component",
-  "//src/devices/bin/driver-index:component",
-  "//src/devices/bin/driver_manager/devfs:component",
-  "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-]
-
-# To avoid "Assignment had no effect" from GN.
-# It's possible this variable is only used in if conditions (e.g. is_host).
-not_needed([ "_DRIVER_TEST_REALM_COMPONENTS" ])
-
 cc_test_executable("platform-bus") {
   sources = [ "main.cc" ]
   output_name = "platform-bus-test"
@@ -502,22 +484,22 @@ fuchsia_test_package("platform-bus-test") {
   package_name = "platform-bus-test-gn"
   test_components = [ ":platform-bus-test_component" ]
   deps = [
-           ":test-board",
-           ":test-child-1",
-           ":test-child-2",
-           ":test-child-3",
-           ":test-composite-node-spec",
-           ":test-gpio",
-           ":test-interrupt-controller",
-           ":test-parent",
-           ":test-power",
-           ":test-spi",
-           "//src/devices/bus/drivers/platform",
-           "//src/devices/gpio/drivers/gpio",
-           "//src/devices/power/drivers/power",
-           "//src/devices/spi/drivers/spi",
-         ] + _DRIVER_TEST_REALM_COMPONENTS +
-         [ "//src/devices/bin/driver_manager:driver_shared_libraries" ]
+    ":test-board",
+    ":test-child-1",
+    ":test-child-2",
+    ":test-child-3",
+    ":test-composite-node-spec",
+    ":test-gpio",
+    ":test-interrupt-controller",
+    ":test-parent",
+    ":test-power",
+    ":test-spi",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/bus/drivers/platform",
+    "//src/devices/gpio/drivers/gpio",
+    "//src/devices/power/drivers/power",
+    "//src/devices/spi/drivers/spi",
+  ]
   visibility = [
     ":*",
     "//src/devices/bus/drivers/platform:*",
@@ -652,11 +634,11 @@ fuchsia_test_package("platform-bus-bti-test") {
   package_name = "platform-bus-bti-test-gn"
   test_components = [ ":platform-bus-bti-test_component" ]
   deps = [
-           ":test-bti",
-           ":test-bti-board",
-           "//src/devices/bus/drivers/platform",
-         ] + _DRIVER_TEST_REALM_COMPONENTS +
-         [ "//src/devices/bin/driver_manager:driver_shared_libraries" ]
+    ":test-bti",
+    ":test-bti-board",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/bus/drivers/platform",
+  ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"

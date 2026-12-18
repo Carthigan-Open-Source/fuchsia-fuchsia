@@ -57,7 +57,6 @@ rustc_test(
     deps = ["//third_party/rust_crates/vendor:rand"],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "delivery_blob_host_test",
     binary_name = "delivery_blob_test",

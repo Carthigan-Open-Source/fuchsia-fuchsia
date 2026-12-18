@@ -20,7 +20,8 @@ import pathlib
 import sys
 import textwrap
 import typing
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 type JSONObject = dict[str, JSONValue]
 type JSONValue = JSONObject | str | int | float | list[JSONValue]

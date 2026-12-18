@@ -2,8 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::input_device::{DeviceInfo, InputDevice};
+use crate::input_device::{DeviceInfo, InputDevice, InputDeviceInfo, InputDeviceInfoHandle};
 use crate::input_event_relay::{INPUT_RELAY_ROLE_NAME, OpenedFiles};
+use crate::lid_touch_gate::{LidTouchGate, LidTouchGateConfig, SharedLidState};
 use fidl::endpoints::{ClientEnd, Proxy};
 use fidl_fuchsia_input_report as fir;
 use fidl_fuchsia_ui_input_internal as fuii;
@@ -15,7 +16,9 @@ use starnix_core::device::kobject::Device;
 use starnix_core::task::Kernel;
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use starnix_logging::{log_debug, log_warn};
-use starnix_modules_input_report_event_conversion::InputReportConverter;
+use starnix_modules_input_report_event_conversion::{
+    InputReportConverter, descriptor_has_switches,
+};
 use starnix_sync::{
     DirectInputConverterLock, DirectInputReservedMinorsLock, DirectInputSharedSourceDevicesLock,
     DirectInputStateLock, LockDepMutex, LockGuarded,
@@ -487,8 +490,14 @@ pub(crate) struct DirectInputDevice {
     pub(crate) backing: DirectInputDeviceBacking,
     pub(crate) instance_name: String,
     pub(crate) open_files: OpenedFiles,
+    pub(crate) device_info: Option<InputDeviceInfoHandle>,
     pub(crate) device_proxy: fir::InputDeviceProxy,
     pub(crate) converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+    /// Whether the device reports switches (e.g. the lid). The reader of such a device keeps
+    /// running while direct input is paused, to keep reporting the state of its switches.
+    pub(crate) has_switches: bool,
+    /// Lid-based touch gating for this device.
+    pub(crate) lid_gate: LidTouchGate,
 }
 
 impl DirectInputDevice {
@@ -517,6 +526,7 @@ pub(crate) struct DirectInputDeviceSnapshot {
     pub(crate) input_device: Option<InputDevice>,
     pub(crate) starnix_device: Option<Device>,
     pub(crate) converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+    pub(crate) has_switches: bool,
 }
 
 #[cfg(test)]
@@ -535,6 +545,7 @@ impl From<&DirectInputDevice> for DirectInputDeviceSnapshot {
             input_device,
             starnix_device,
             converter: device.converter.clone(),
+            has_switches: device.has_switches,
         }
     }
 }
@@ -643,6 +654,10 @@ pub struct DirectInputManager {
     executor_thread: std::thread::ThreadId,
     _scope_guard: Option<fasync::Scope>,
     _shutdown_tx: Option<futures::channel::oneshot::Sender<()>>,
+    /// Shared lid switch state observed by switch-reporting devices, used by [`LidTouchGate`].
+    lid: SharedLidState,
+    /// Configuration specifying which touchscreens are gated in each lid state.
+    lid_gate_config: Arc<LidTouchGateConfig>,
 }
 
 impl std::fmt::Debug for DirectInputManager {
@@ -713,6 +728,7 @@ impl DirectInputManager {
         executor_thread: std::thread::ThreadId,
         scope_guard: Option<fasync::Scope>,
         shutdown_tx: Option<futures::channel::oneshot::Sender<()>>,
+        lid_gate_config: LidTouchGateConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             kernel,
@@ -735,6 +751,8 @@ impl DirectInputManager {
             executor_thread,
             _scope_guard: scope_guard,
             _shutdown_tx: shutdown_tx,
+            lid: SharedLidState::default(),
+            lid_gate_config: Arc::new(lid_gate_config),
         })
     }
 
@@ -779,6 +797,7 @@ impl DirectInputManager {
             std::thread::current().id(),
             Some(scope),
             None,
+            LidTouchGateConfig::default(),
         );
 
         if let Some(event) = ownership_event {
@@ -820,6 +839,7 @@ impl DirectInputManager {
             std::thread::current().id(),
             Some(scope),
             None,
+            LidTouchGateConfig::default(),
         );
 
         if let (Some(proxy), Some(view_ref)) = (ownership_proxy, view_ref) {
@@ -866,6 +886,7 @@ impl DirectInputManager {
         kernel: Weak<Kernel>,
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         view_ref: Option<fuiviews::ViewRef>,
+        lid_gate_config: LidTouchGateConfig,
         connect_ownership: F,
     ) -> Arc<Self>
     where
@@ -916,6 +937,7 @@ impl DirectInputManager {
             executor_thread,
             None,
             Some(shutdown_tx),
+            lid_gate_config,
         );
         if let Some(view_ref) = view_ref {
             let this = Arc::downgrade(&manager);
@@ -934,7 +956,8 @@ impl DirectInputManager {
     ///
     /// Direct input devices are registered as they are discovered, even while paused, so that
     /// device nodes are enumerated ahead of time. Their reader loops remain paused until direct
-    /// input ownership is acquired.
+    /// input ownership is acquired, except for devices reporting switches (e.g. the lid), which
+    /// keep reporting only their switches while paused.
     ///
     /// If connecting to `InputOwnership` fails or `view_ref` is `None`, ownership remains inactive,
     /// falling back to the legacy app protocol.
@@ -943,9 +966,25 @@ impl DirectInputManager {
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         view_ref: Option<fuiviews::ViewRef>,
     ) -> Arc<Self> {
-        let manager = Self::start_on_kthread(kernel, shortcut_handler, view_ref, || {
-            fuchsia_component::client::connect_to_protocol::<fuii::InputOwnershipMarker>().ok()
-        });
+        Self::connect_and_start_with_lid_gate(
+            kernel,
+            shortcut_handler,
+            view_ref,
+            LidTouchGateConfig::default(),
+        )
+    }
+
+    /// Like [`Self::connect_and_start`], configuring lid-switch-based touch gating.
+    pub fn connect_and_start_with_lid_gate(
+        kernel: Weak<Kernel>,
+        shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
+        view_ref: Option<fuiviews::ViewRef>,
+        lid_gate_config: LidTouchGateConfig,
+    ) -> Arc<Self> {
+        let manager =
+            Self::start_on_kthread(kernel, shortcut_handler, view_ref, lid_gate_config, || {
+                fuchsia_component::client::connect_to_protocol::<fuii::InputOwnershipMarker>().ok()
+            });
         manager.spawn_service_watcher();
         manager
     }
@@ -957,9 +996,13 @@ impl DirectInputManager {
         ownership_client_end: Option<ClientEnd<fuii::InputOwnershipMarker>>,
         view_ref: Option<fuiviews::ViewRef>,
     ) -> Arc<Self> {
-        Self::start_on_kthread(kernel, shortcut_handler, view_ref, move || {
-            ownership_client_end.map(ClientEnd::into_proxy)
-        })
+        Self::start_on_kthread(
+            kernel,
+            shortcut_handler,
+            view_ref,
+            LidTouchGateConfig::default(),
+            move || ownership_client_end.map(ClientEnd::into_proxy),
+        )
     }
 
     /// Spawns the driver service watcher on the manager's spawner.
@@ -1066,6 +1109,17 @@ impl DirectInputManager {
         !self.state.lock().devices.is_empty()
     }
 
+    /// Returns the shared lid switch state kept up to date by switch-reporting readers.
+    pub(crate) fn lid_state(&self) -> SharedLidState {
+        self.lid.clone()
+    }
+
+    /// Returns the lid touch gate configuration for touchscreens managed by this instance and any
+    /// attached input relay.
+    pub(crate) fn lid_gate_config(&self) -> Arc<LidTouchGateConfig> {
+        self.lid_gate_config.clone()
+    }
+
     /// Pauses all direct reader loops, flushes synthetic release events for any active
     /// touches/buttons, and then marks direct input ownership inactive.
     pub(crate) fn pause(&self) {
@@ -1074,9 +1128,16 @@ impl DirectInputManager {
             return;
         }
         state.is_paused = true;
-        for (_, handle) in state.abort_handles.drain() {
-            handle.abort();
-        }
+        // Readers of devices with switches keep running, reporting only switches while paused.
+        let DirectInputState { devices, abort_handles, .. } = &mut *state;
+        abort_handles.retain(|device_id, handle| {
+            if devices.get(device_id).is_some_and(|device| device.has_switches) {
+                true
+            } else {
+                handle.abort();
+                false
+            }
+        });
 
         // Flush releases for all registered direct input devices to avoid stuck contacts/buttons
         // before clearing `ownership_active` so `InputEventsRelay` cannot inject UI presses ahead
@@ -1117,7 +1178,9 @@ impl DirectInputManager {
             u32,
             fir::InputDeviceProxy,
             OpenedFiles,
+            Option<InputDeviceInfoHandle>,
             Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+            LidTouchGate,
             Option<(Arc<SharedSourceDevices>, u64)>,
         )> = state
             .devices
@@ -1128,18 +1191,31 @@ impl DirectInputManager {
                     *id,
                     dev.device_proxy.clone(),
                     dev.open_files.clone(),
+                    dev.device_info.clone(),
                     dev.converter.clone(),
+                    dev.lid_gate.clone(),
                     dev.source_device_id().map(|_| (self.shared_source_devices.clone(), 0)),
                 )
             })
             .collect();
 
-        for (device_id, device_proxy, open_files, converter, correlated_display_sync) in to_spawn {
+        for (
+            device_id,
+            device_proxy,
+            open_files,
+            device_info,
+            converter,
+            lid_gate,
+            correlated_display_sync,
+        ) in to_spawn
+        {
             let handle = self.spawn_reader_task(
                 device_id,
                 device_proxy,
                 open_files,
+                device_info,
                 converter,
+                lid_gate,
                 correlated_display_sync,
             );
             state.abort_handles.insert(device_id, handle);
@@ -1293,7 +1369,9 @@ impl DirectInputManager {
         let device_id = self.next_device_id.fetch_add(1, Ordering::Relaxed);
         let name = options.instance_name.unwrap_or_else(|| format!("direct_input_{device_id}"));
 
-        let (backing, open_files) = if let Some(source_device_id) = options.source_device_id {
+        let (backing, open_files, device_info) = if let Some(source_device_id) =
+            options.source_device_id
+        {
             if !self.shared_source_devices.is_device_listener_active() {
                 log_warn!(
                     "Registering correlated synthetic device {:?} (source_device_id={}) without an active InputEventsRelay DeviceListener; no /dev/input/eventX node will be created by the relay",
@@ -1307,7 +1385,7 @@ impl DirectInputManager {
             // character device.
             let lease = self.shared_source_devices.acquire_for_direct(source_device_id);
             let open_files = lease.open_files().clone();
-            (DirectInputDeviceBacking::Correlated(lease), open_files)
+            (DirectInputDeviceBacking::Correlated(lease), open_files, None)
         } else {
             self.register_kernel_input_device(
                 &kernel,
@@ -1340,6 +1418,8 @@ impl DirectInputManager {
         let correlated_display_sync = options
             .source_device_id
             .map(|_| (self.shared_source_devices.clone(), display_size_seq));
+        let has_switches = descriptor_has_switches(&descriptor);
+        let lid_gate = LidTouchGate::new(&descriptor, self.lid.clone(), &self.lid_gate_config);
         {
             let mut state = self.state.lock();
             conv.paused = state.is_paused;
@@ -1350,19 +1430,25 @@ impl DirectInputManager {
                 backing,
                 instance_name: name,
                 open_files: open_files.clone(),
+                device_info: device_info.clone(),
                 device_proxy: device_proxy.clone(),
                 converter: converter.clone(),
+                has_switches,
+                lid_gate: lid_gate.clone(),
             };
 
             state.devices.insert(device_id, direct_device);
             state.watcher_abort_handles.insert(device_id, watcher_abort_handle);
 
-            if !state.is_paused {
+            // Switches (e.g. the lid) are reported even while paused, see `process_switch_report`.
+            if !state.is_paused || has_switches {
                 let handle = self.spawn_reader_task(
                     device_id,
                     device_proxy,
                     open_files,
+                    device_info,
                     converter,
+                    lid_gate,
                     correlated_display_sync,
                 );
                 state.abort_handles.insert(device_id, handle);
@@ -1383,7 +1469,7 @@ impl DirectInputManager {
         name: &str,
         physical_location: Option<String>,
         bus_type: Option<u16>,
-    ) -> Result<(DirectInputDeviceBacking, OpenedFiles), Errno> {
+    ) -> Result<(DirectInputDeviceBacking, OpenedFiles, Option<InputDeviceInfoHandle>), Errno> {
         let inspect_node = kernel.inspect_node.clone_weak();
         let device_info = bus_type
             .filter(|&bus| bus != 0)
@@ -1448,7 +1534,7 @@ impl DirectInputManager {
         };
         #[cfg(not(test))]
         let backing = DirectInputDeviceBacking::Standalone { minor, starnix_device };
-        Ok((backing, input_device.open_files))
+        Ok((backing, input_device.open_files, Some(input_device.info)))
     }
 
     /// Spawns an asynchronous report reader task for the given device.
@@ -1457,7 +1543,9 @@ impl DirectInputManager {
         device_id: u32,
         device_proxy: fir::InputDeviceProxy,
         open_files: OpenedFiles,
+        device_info: Option<InputDeviceInfoHandle>,
         converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+        lid_gate: LidTouchGate,
         correlated_display_sync: Option<(Arc<SharedSourceDevices>, u64)>,
     ) -> AbortHandle {
         let this_weak = Arc::downgrade(self);
@@ -1481,7 +1569,9 @@ impl DirectInputManager {
                     Self::run_reports_reader_v2(
                         reader_proxy,
                         open_files,
+                        device_info,
                         converter,
+                        lid_gate,
                         ownership_active,
                         shortcut_handler,
                         spawner,
@@ -1516,7 +1606,9 @@ impl DirectInputManager {
     async fn run_reports_reader_v2(
         reader_proxy: fir::InputReportsReaderV2Proxy,
         open_files: OpenedFiles,
+        device_info: Option<InputDeviceInfoHandle>,
         converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+        lid_gate: LidTouchGate,
         ownership_active: Arc<LockGuarded<AtomicBool, DirectInputState>>,
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         spawner: TaskSpawner,
@@ -1532,6 +1624,9 @@ impl DirectInputManager {
                     reports,
                     last_report_stamp,
                 }) => {
+                    for report in &reports {
+                        lid_gate.observe(report);
+                    }
                     if ownership_active.load(Ordering::SeqCst) {
                         fuchsia_trace::duration!("input", "input-device-process-reports");
                         if let Some((shared, last_seq)) = correlated_display_sync.as_mut() {
@@ -1549,12 +1644,25 @@ impl DirectInputManager {
                             if let Some(trace_id) = report.trace_id {
                                 fuchsia_trace::flow_end!("input", "input_report", trace_id.into());
                             }
+                            let gated = lid_gate.gate(report);
                             process_input_report(
+                                gated.as_ref().unwrap_or(report),
+                                &converter,
+                                &open_files,
+                                device_info.as_ref(),
+                                shortcut_handler.as_ref(),
+                                &spawner,
+                            );
+                        }
+                    } else {
+                        // Without ownership, other input is delivered through the UI pipeline,
+                        // which has no notion of switches: keep reporting them here.
+                        for report in &reports {
+                            process_switch_report(
                                 report,
                                 &converter,
                                 &open_files,
-                                shortcut_handler.as_ref(),
-                                &spawner,
+                                device_info.as_ref(),
                             );
                         }
                     }
@@ -1801,6 +1909,7 @@ fn process_input_report(
     report: &fir::InputReport,
     converter: &LockDepMutex<InputReportConverter, DirectInputConverterLock>,
     open_files: &OpenedFiles,
+    device_info: Option<&InputDeviceInfoHandle>,
     shortcut_handler: Option<&Arc<dyn ButtonShortcutProcessor>>,
     spawner: &TaskSpawner,
 ) {
@@ -1826,8 +1935,31 @@ fn process_input_report(
     if !conv.paused {
         let events = conv.handle_report(report);
         if !events.is_empty() {
+            if let Some(info) = device_info {
+                InputDeviceInfo::update_switch_state(info, &events);
+            }
             let _ = open_files.lock().dispatch_events(&events);
         }
+    }
+}
+
+/// Converts and dispatches only the switch state (e.g. the lid) carried by `report`.
+///
+/// Used while Starnix does not own direct input: buttons, touches, etc. then reach Starnix through
+/// the UI pipeline, which does not carry switches.
+fn process_switch_report(
+    report: &fir::InputReport,
+    converter: &LockDepMutex<InputReportConverter, DirectInputConverterLock>,
+    open_files: &OpenedFiles,
+    device_info: Option<&InputDeviceInfoHandle>,
+) {
+    let mut conv = converter.lock();
+    let events = conv.handle_switches_only(report);
+    if !events.is_empty() {
+        if let Some(info) = device_info {
+            InputDeviceInfo::update_switch_state(info, &events);
+        }
+        let _ = open_files.lock().dispatch_events(&events);
     }
 }
 
@@ -4799,5 +4931,102 @@ mod tests {
         );
         assert_eq!(dispatched_count.load(Ordering::Relaxed), 1);
         assert!(shared.relay_state(SOURCE_ID).unwrap().touch_slots.contains(&0));
+    }
+
+    #[::fuchsia::test]
+    async fn test_switches_reported_while_paused() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            // No ownership event: direct input stays paused.
+            let manager = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            assert!(!manager.is_ownership_active());
+            let mut _tasks = Vec::new();
+
+            let (device_client, device_server) =
+                endpoints::create_endpoints::<fir::InputDeviceMarker>();
+            let (reader_sender, mut reader_receiver) =
+                futures::channel::mpsc::unbounded::<ServerEnd<fir::InputReportsReaderV2Marker>>();
+
+            _tasks.push(fasync::Task::local(async move {
+                let mut stream = device_server.into_stream();
+                while let Some(request) = stream.next().await {
+                    match request.unwrap() {
+                        fir::InputDeviceRequest::GetDescriptor { responder } => {
+                            let mut descriptor = make_consumer_control_descriptor();
+                            descriptor
+                                .consumer_control
+                                .as_mut()
+                                .and_then(|cc| cc.input.as_mut())
+                                .and_then(|input| input.buttons.as_mut())
+                                .unwrap()
+                                .push(fir::ConsumerControlButton::Lid);
+                            responder.send(&descriptor).unwrap();
+                        }
+                        fir::InputDeviceRequest::GetInputReportsReaderV2 {
+                            reader,
+                            responder,
+                            ..
+                        } => {
+                            let _ = reader_sender.unbounded_send(reader);
+                            responder.send(MAX_UNACKNOWLEDGED_REPORTS_LIMIT).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }));
+
+            let device_proxy = device_client.into_proxy();
+            let device_id =
+                manager.add_device(device_proxy, Some("buttons0".to_string())).await.unwrap();
+            let dev = manager.device(device_id).expect("device added");
+            assert!(dev.has_switches);
+            let input_device = dev.input_device.as_ref().expect("standalone input device");
+            let file_handle = input_device.open_test(&current_task).expect("open input device");
+
+            // The reader runs even though direct input is paused.
+            let reader_server = reader_receiver.next().await.unwrap();
+            let (_, reader_control) = reader_server.into_stream_and_control_handle();
+
+            // Close the lid while pressing power: only the lid is reported, as power reaches
+            // Starnix through the UI pipeline while paused.
+            let report = fir::InputReport {
+                event_time: Some(100_000_000),
+                consumer_control: Some(fir::ConsumerControlInputReport {
+                    pressed_buttons: Some(vec![
+                        fir::ConsumerControlButton::Lid,
+                        fir::ConsumerControlButton::Power,
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![report], 1).expect("send report");
+
+            let mut events = Vec::new();
+            for _ in 0..100 {
+                events = read_uapi_events(&file_handle, &current_task);
+                if !events.is_empty() {
+                    break;
+                }
+                fasync::Timer::new(fasync::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(5),
+                ))
+                .await;
+            }
+            let summary: Vec<_> = events.iter().map(|e| (e.type_, e.code, e.value)).collect();
+            assert_eq!(
+                summary,
+                vec![
+                    (starnix_uapi::EV_SW as u16, starnix_uapi::SW_LID as u16, 1),
+                    (starnix_uapi::EV_SYN as u16, starnix_uapi::SYN_REPORT as u16, 0),
+                ]
+            );
+
+            // Losing ownership again keeps the reader of a device with switches.
+            manager.resume();
+            manager.pause();
+            assert!(manager.state.lock().abort_handles.contains_key(&device_id));
+        })
+        .await;
     }
 }

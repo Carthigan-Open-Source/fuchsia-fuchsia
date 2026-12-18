@@ -9,6 +9,9 @@
 namespace magma {
 
 bool PlatformObject::IdFromHandle(uint32_t handle, uint64_t* id_out) {
+  if (handle == ZX_HANDLE_INVALID)
+    return DRETF(false, "Invalid handle");
+
   zx_info_handle_basic_t info;
   zx_status_t status =
       zx_object_get_info(handle, ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);

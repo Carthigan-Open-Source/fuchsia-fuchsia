@@ -12,7 +12,7 @@ use crate::cache::{
 };
 use crate::polisher::{LevelChecker, Polisher};
 use anyhow::{Context as _, Error, anyhow};
-use fidl::endpoints::Proxy;
+use fidl::endpoints::{ControlHandle as _, Proxy, Responder as _};
 use fidl_fuchsia_hardware_power_battery as fbattery;
 use fidl_fuchsia_hardware_power_charger as fcharger;
 use fidl_fuchsia_power_battery as fpower;
@@ -21,7 +21,8 @@ use fuchsia_async as fasync;
 use futures::channel::mpsc;
 use futures::{StreamExt, TryStreamExt, stream};
 use log::{debug, error, info, warn};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use zx;
 
@@ -521,6 +522,194 @@ struct AppliedDriverState {
     charger: AppliedDriver<fcharger::Status>,
 }
 
+/// Whether `info` indicates that the device is connected to an external power source.
+fn is_on_charger(info: &fpower::BatteryInfo) -> bool {
+    matches!(
+        info.charge_source,
+        Some(
+            fpower::ChargeSource::AcAdapter
+                | fpower::ChargeSource::Usb
+                | fpower::ChargeSource::Wireless
+        )
+    )
+}
+
+async fn acquire_unmonitored_wake_lease(
+    sag: Option<&fsystem::ActivityGovernorProxy>,
+    name: &str,
+) -> Result<Option<fsystem::LeaseToken>, fpower::WaitError> {
+    let Some(sag) = sag else {
+        return Ok(None);
+    };
+    match sag.acquire_unmonitored_wake_lease(name).await {
+        Ok(Ok(token)) => Ok(Some(token)),
+        Ok(Err(e)) => {
+            error!("Failed to acquire unmonitored wake lease for {name}: {e:?}");
+            Err(fpower::WaitError::WakeLeaseUnavailable)
+        }
+        Err(e) => {
+            error!("FIDL error acquiring unmonitored wake lease for {name}: {e:?}");
+            Err(fpower::WaitError::WakeLeaseUnavailable)
+        }
+    }
+}
+
+/// Prepares the `WaitForPowerSource` response (acquiring an unmonitored SAG wake lease when on
+/// charger), clears the connection's `Completing` slot (`conn_id`) from `power_source_watchers`
+/// so the client can immediately issue its next wait, and sends the FIDL reply.
+async fn complete_power_source_waiter(
+    power_source_watchers: &RefCell<BTreeMap<u64, PowerSourceEntry>>,
+    sag: Option<&fsystem::ActivityGovernorProxy>,
+    conn_id: u64,
+    waiter: PowerSourceWaiter,
+) {
+    let response = if waiter.target_on_charger {
+        match acquire_unmonitored_wake_lease(sag, &waiter.name).await {
+            Ok(wake_lease) => Ok(fpower::PowerSourceWaiterWaitForPowerSourceResponse {
+                wake_lease,
+                ..Default::default()
+            }),
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(fpower::PowerSourceWaiterWaitForPowerSourceResponse::default())
+    };
+    power_source_watchers.borrow_mut().remove(&conn_id);
+    if let Err(e) = waiter.responder.send(response) {
+        warn!("failed to send power source response to {}: {e:?}", waiter.name);
+    }
+}
+
+fn spawn_deadline_timer(
+    sender: &mpsc::UnboundedSender<PowerSourceEvent>,
+    conn_id: u64,
+    request_id: u64,
+    deadline: fasync::BootInstant,
+) -> fasync::Task<()> {
+    let sender = sender.clone();
+    fasync::Task::local(async move {
+        fasync::Timer::new(deadline).await;
+        let _ = sender.unbounded_send(PowerSourceEvent::EvaluateWaiter { conn_id, request_id });
+    })
+}
+
+enum EntryEvaluation {
+    Keep,
+    Remove,
+    Ready(PowerSourceWaiter),
+}
+
+/// Evaluates one `PowerSourceEntry` against `(on_charger, now)`:
+/// - Returns `Remove` for closed connections.
+/// - Cancels the timer while the current power source does not match.
+/// - Arms a non-waking boot timer when the condition matches and `deadline > now` (reusing any
+///   already-armed timer).
+/// - Transitions matching waiters whose deadline has elapsed (or was omitted) to `Completing` and
+///   returns `Ready(waiter)`.
+fn evaluate_power_source_entry(
+    conn_id: u64,
+    entry: &mut PowerSourceEntry,
+    sender: &mpsc::UnboundedSender<PowerSourceEvent>,
+    on_charger: bool,
+    now: fasync::BootInstant,
+) -> EntryEvaluation {
+    let PowerSourceEntry::Waiting(client) = entry else {
+        return EntryEvaluation::Keep;
+    };
+    if client.responder.control_handle().is_closed() {
+        return EntryEvaluation::Remove;
+    }
+    if client.target_on_charger != on_charger {
+        client.timer_task = None;
+        return EntryEvaluation::Keep;
+    }
+    match client.deadline {
+        Some(deadline) if deadline > now => {
+            if client.timer_task.is_none() {
+                client.timer_task =
+                    Some(spawn_deadline_timer(sender, conn_id, client.request_id, deadline));
+            }
+            EntryEvaluation::Keep
+        }
+        _ => {
+            client.timer_task = None;
+            match entry.take_ready() {
+                Some(waiter) => EntryEvaluation::Ready(waiter),
+                None => EntryEvaluation::Keep,
+            }
+        }
+    }
+}
+
+/// Evaluates all pending `PowerSourceWaiter` entries against `(on_charger, now)`.
+fn evaluate_power_source_watchers(
+    power_source_watchers: &RefCell<BTreeMap<u64, PowerSourceEntry>>,
+    sender: &mpsc::UnboundedSender<PowerSourceEvent>,
+    on_charger: bool,
+) -> Vec<(u64, PowerSourceWaiter)> {
+    let now = fasync::BootInstant::now();
+    let mut guard = power_source_watchers.borrow_mut();
+    let mut to_send = Vec::new();
+    guard.retain(|&conn_id, entry| {
+        match evaluate_power_source_entry(conn_id, entry, sender, on_charger, now) {
+            EntryEvaluation::Keep => true,
+            EntryEvaluation::Remove => false,
+            EntryEvaluation::Ready(waiter) => {
+                to_send.push((conn_id, waiter));
+                true
+            }
+        }
+    });
+    to_send
+}
+
+/// Per-connection pending request state for `PowerSourceWaiter.WaitForPowerSource`.
+struct PowerSourceWaiter {
+    request_id: u64,
+    name: String,
+    /// Target external power source state (`true` = `EXTERNAL_POWER`, `false` = `BATTERY`).
+    target_on_charger: bool,
+    /// Optional boot-timeline instant before which the call will not complete.
+    deadline: Option<fasync::BootInstant>,
+    responder: fpower::PowerSourceWaiterWaitForPowerSourceResponder,
+    /// Active non-waking boot timer armed only while `on_charger == target_on_charger` with
+    /// `deadline > now`.
+    timer_task: Option<fasync::Task<()>>,
+}
+
+enum PowerSourceEntry {
+    Waiting(PowerSourceWaiter),
+    /// A reply is being finalized (for example, acquiring a wake lease) before sending.
+    Completing,
+}
+
+impl PowerSourceEntry {
+    /// Moves the ready waiter out and leaves `Completing` in its slot so concurrent calls still
+    /// see `ALREADY_WAITING` and later events cannot complete the same waiter twice while awaiting.
+    fn take_ready(&mut self) -> Option<PowerSourceWaiter> {
+        match std::mem::replace(self, PowerSourceEntry::Completing) {
+            PowerSourceEntry::Waiting(waiter) => Some(waiter),
+            PowerSourceEntry::Completing => None,
+        }
+    }
+}
+
+struct PowerSourceConnGuard {
+    watchers: Rc<RefCell<BTreeMap<u64, PowerSourceEntry>>>,
+    conn_id: u64,
+}
+
+impl Drop for PowerSourceConnGuard {
+    fn drop(&mut self) {
+        self.watchers.borrow_mut().remove(&self.conn_id);
+    }
+}
+
+enum PowerSourceEvent {
+    ChargerState { on_charger: bool, wake_lease: Option<zx::EventPair> },
+    EvaluateWaiter { conn_id: u64, request_id: u64 },
+}
+
 /// Core component for the battery manager system.
 ///
 /// BatteryManager maintains the current state info for the battery system
@@ -534,6 +723,9 @@ pub struct BatteryManager {
     /// - Maintain state across simulation mode toggles.
     cached_battery_info: RefCell<fpower::BatteryInfo>,
     watchers: Rc<RefCell<Vec<fpower::BatteryInfoWatcherProxy>>>,
+    power_source_watchers: Rc<RefCell<BTreeMap<u64, PowerSourceEntry>>>,
+    next_power_source_conn_id: Cell<u64>,
+    next_power_source_request_id: Cell<u64>,
     /// Per-field overrides set via `fuchsia.power.battery.test.BatterySimulator` while
     /// simulating (`Some`), or `None` when connected to the real battery.
     ///
@@ -552,7 +744,9 @@ pub struct BatteryManager {
     last_applied_driver_state: RefCell<AppliedDriverState>,
 
     update_sender: mpsc::Sender<(fpower::BatteryInfo, Option<zx::EventPair>)>,
+    power_source_sender: mpsc::UnboundedSender<PowerSourceEvent>,
     _worker_task: fasync::Task<()>,
+    _power_source_worker_task: fasync::Task<()>,
 }
 
 #[inline]
@@ -569,33 +763,55 @@ impl BatteryManager {
         )
     }
 
+    #[cfg(test)]
     pub fn new_with_battery_manager_config(
         recorder_config: RecorderConfig,
         battery_manager_config: crate::BatteryManagerConfig,
     ) -> BatteryManager {
+        Self::new_with_sag(recorder_config, battery_manager_config, None)
+    }
+
+    pub(crate) fn new_with_sag(
+        recorder_config: RecorderConfig,
+        battery_manager_config: crate::BatteryManagerConfig,
+        sag: Option<fsystem::ActivityGovernorProxy>,
+    ) -> BatteryManager {
+        let cached_battery_info = RefCell::new(fpower::BatteryInfo {
+            status: Some(fpower::BatteryStatus::NotAvailable),
+            charge_status: Some(fpower::ChargeStatus::Unknown),
+            charge_source: Some(fpower::ChargeSource::Unknown),
+            level_percent: None,
+            level_status: Some(fpower::LevelStatus::Unknown),
+            health: Some(fpower::HealthStatus::Unknown),
+            time_remaining: Some(fpower::TimeRemaining::Indeterminate(0)),
+            timestamp: Some(get_current_time()),
+            ..Default::default()
+        });
+        let simulated_overrides = RefCell::new(None);
         let watchers_rc = Rc::new(RefCell::new(Vec::new()));
         // For now the size is arbitrary chosen. Will log error and catch in CQ.
         let (sender, receiver) = futures::channel::mpsc::channel(10);
         let worker_task = Self::start_watcher_worker(watchers_rc.clone(), receiver);
+        let power_source_watchers_rc = Rc::new(RefCell::new(BTreeMap::new()));
+        let (power_source_sender, power_source_receiver) = futures::channel::mpsc::unbounded();
+        let power_source_worker_task = Self::start_power_source_worker(
+            power_source_watchers_rc.clone(),
+            sag,
+            power_source_sender.clone(),
+            power_source_receiver,
+        );
         let cache = Rc::new(Cache::new(
             Subscription::from_battery_driver(None, Some(battery_watch_options())),
             Subscription::from_charger_driver(None, Some(charger_watch_options())),
         ));
 
         BatteryManager {
-            cached_battery_info: RefCell::new(fpower::BatteryInfo {
-                status: Some(fpower::BatteryStatus::NotAvailable),
-                charge_status: Some(fpower::ChargeStatus::Unknown),
-                charge_source: Some(fpower::ChargeSource::Unknown),
-                level_percent: None,
-                level_status: Some(fpower::LevelStatus::Unknown),
-                health: Some(fpower::HealthStatus::Unknown),
-                time_remaining: Some(fpower::TimeRemaining::Indeterminate(0)),
-                timestamp: Some(get_current_time()),
-                ..Default::default()
-            }),
+            cached_battery_info,
             watchers: watchers_rc,
-            simulated_overrides: RefCell::new(None),
+            power_source_watchers: power_source_watchers_rc,
+            next_power_source_conn_id: Cell::new(0),
+            next_power_source_request_id: Cell::new(0),
+            simulated_overrides,
             data_polisher: RefCell::new(Polisher::new_with_battery_manager_config(
                 battery_manager_config,
             )),
@@ -604,7 +820,9 @@ impl BatteryManager {
             cache,
             last_applied_driver_state: RefCell::new(AppliedDriverState::default()),
             update_sender: sender,
+            power_source_sender,
             _worker_task: worker_task,
+            _power_source_worker_task: power_source_worker_task,
         }
     }
 
@@ -640,6 +858,88 @@ impl BatteryManager {
         })
     }
 
+    /// Dedicated worker task for `PowerSourceWaiter`, isolated from `BatteryInfoWatcher` acks so a
+    /// slow telemetry watcher cannot delay `PowerSourceWaiter` notifications.
+    fn start_power_source_worker(
+        power_source_watchers_rc: Rc<RefCell<BTreeMap<u64, PowerSourceEntry>>>,
+        sag: Option<fsystem::ActivityGovernorProxy>,
+        sender: mpsc::UnboundedSender<PowerSourceEvent>,
+        mut receiver: mpsc::UnboundedReceiver<PowerSourceEvent>,
+    ) -> fasync::Task<()> {
+        fasync::Task::local(async move {
+            let mut on_charger = false;
+            while let Some(event) = receiver.next().await {
+                match event {
+                    PowerSourceEvent::ChargerState { on_charger: new_on_charger, wake_lease } => {
+                        on_charger = new_on_charger;
+                        let power_watchers_to_send = evaluate_power_source_watchers(
+                            power_source_watchers_rc.as_ref(),
+                            &sender,
+                            on_charger,
+                        );
+                        let sag_ref = sag.as_ref();
+                        let power_watchers_ref = power_source_watchers_rc.as_ref();
+                        stream::iter(power_watchers_to_send)
+                            .for_each_concurrent(None, |(conn_id, waiter)| {
+                                complete_power_source_waiter(
+                                    power_watchers_ref,
+                                    sag_ref,
+                                    conn_id,
+                                    waiter,
+                                )
+                            })
+                            .await;
+                        drop(wake_lease);
+                    }
+                    PowerSourceEvent::EvaluateWaiter { conn_id, request_id } => {
+                        // Interim-API trade-off: `EvaluateWaiter` runs against the last
+                        // `ChargerState` delivered by `Charger.Watch` and without holding a
+                        // wake-lease baton across the SAG call. If a boot timer expires during
+                        // suspend and the wakeup is an unplug, a waiter may briefly receive
+                        // `EXTERNAL_POWER` with a wake lease before the unplug update resolves
+                        // its follow-up `BATTERY` wait; conversely, a rapid re-suspend on a brief
+                        // wakeup can defer the queued SAG request until a later wakeup. Both are
+                        // acceptable for periodic background maintenance and avoid coupling
+                        // `PowerSourceWaiter` to `SuspendBlocker` and `Charger.GetStatus`.
+                        let waiter_to_notify = {
+                            let now = fasync::BootInstant::now();
+                            let mut guard = power_source_watchers_rc.borrow_mut();
+                            let Some(entry) = guard.get_mut(&conn_id) else {
+                                continue;
+                            };
+                            if !matches!(
+                                entry,
+                                PowerSourceEntry::Waiting(client) if client.request_id == request_id
+                            ) {
+                                continue;
+                            }
+                            match evaluate_power_source_entry(
+                                conn_id, entry, &sender, on_charger, now,
+                            ) {
+                                EntryEvaluation::Keep => None,
+                                EntryEvaluation::Remove => {
+                                    guard.remove(&conn_id);
+                                    None
+                                }
+                                EntryEvaluation::Ready(waiter) => Some(waiter),
+                            }
+                        };
+
+                        if let Some(waiter) = waiter_to_notify {
+                            complete_power_source_waiter(
+                                power_source_watchers_rc.as_ref(),
+                                sag.as_ref(),
+                                conn_id,
+                                waiter,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     /// Returns the cache that holds raw battery and charger status and serves governors.
     pub(crate) fn cache(&self) -> Rc<Cache> {
         self.cache.clone()
@@ -650,6 +950,68 @@ impl BatteryManager {
         let mut watchers = self.watchers.borrow_mut();
         debug!("::manager:: adding watcher: {:?} [{:?}]", watcher, watchers.len());
         watchers.push(watcher)
+    }
+
+    /// Registers a connection-scoped `PowerSourceWaiter.WaitForPowerSource` request that waits
+    /// until `payload.deadline` (if provided) has elapsed and the external power source state
+    /// matches `payload.condition`.
+    fn wait_for_power_source(
+        &self,
+        conn_id: u64,
+        payload: fpower::PowerSourceWaiterWaitForPowerSourceRequest,
+        responder: fpower::PowerSourceWaiterWaitForPowerSourceResponder,
+    ) {
+        let Some(name) = payload.name.filter(|n| !n.is_empty()) else {
+            warn!("::manager:: WaitForPowerSource called with missing or empty name");
+            let _ = responder.send(Err(fpower::WaitError::InvalidArgs));
+            return;
+        };
+        let target_on_charger = match payload.condition {
+            Some(fpower::PowerSourceCondition::ExternalPower) => true,
+            Some(fpower::PowerSourceCondition::Battery) => false,
+            other => {
+                warn!("::manager:: WaitForPowerSource called with invalid condition: {other:?}");
+                let _ = responder.send(Err(fpower::WaitError::InvalidArgs));
+                return;
+            }
+        };
+
+        if self.power_source_watchers.borrow().contains_key(&conn_id) {
+            warn!(
+                conn_id,
+                name:?;
+                "::manager:: WaitForPowerSource called while another wait is already pending"
+            );
+            let _ = responder.send(Err(fpower::WaitError::AlreadyWaiting));
+            return;
+        }
+
+        let request_id = self.next_power_source_request_id.get();
+        self.next_power_source_request_id.set(request_id + 1);
+        let deadline = payload.deadline.map(fasync::BootInstant::from_zx);
+
+        debug!(
+            conn_id,
+            name:?,
+            target_on_charger,
+            deadline:?;
+            "::manager:: wait_for_power_source"
+        );
+        self.power_source_watchers.borrow_mut().insert(
+            conn_id,
+            PowerSourceEntry::Waiting(PowerSourceWaiter {
+                request_id,
+                name,
+                target_on_charger,
+                deadline,
+                responder,
+                timer_task: None,
+            }),
+        );
+
+        let _ = self
+            .power_source_sender
+            .unbounded_send(PowerSourceEvent::EvaluateWaiter { conn_id, request_id });
     }
 
     // Updates the real cached battery info and notifies watchers.
@@ -670,6 +1032,12 @@ impl BatteryManager {
         wake_lease: Option<zx::EventPair>,
     ) {
         debug!("::manager:: update watchers...");
+        if let Err(e) = self.power_source_sender.unbounded_send(PowerSourceEvent::ChargerState {
+            on_charger: is_on_charger(&info),
+            wake_lease: duplicate_lease(wake_lease.as_ref()),
+        }) {
+            log::error!("Failed to send power source update: {:?}", e);
+        }
         if let Err(e) = self.update_sender.clone().try_send((info, wake_lease)) {
             self.info_recorders.record_watcher_send_error();
             log::error!("Failed to send watcher update: {:?}", e);
@@ -1220,31 +1588,64 @@ impl BatteryManager {
         stream: fpower::BatteryManagerRequestStream,
     ) -> Result<(), Error> {
         stream
-            .try_for_each_concurrent(None, move |request| {
-                async move {
-                    match request {
-                        fpower::BatteryManagerRequest::GetBatteryInfo { responder, .. } => {
-                            let info = self.read_battery_info().await;
-                            debug!(
-                                info:?;
-                                "::battery_manager_request:: handle GetBatteryInfo request"
-                            );
-                            responder.send(&info)?;
-                        }
-                        fpower::BatteryManagerRequest::Watch { watcher, .. } => {
-                            let watcher = watcher.into_proxy();
-                            debug!("::battery_manager_request:: handle Watch request");
-                            self.add_watcher(watcher.clone());
-
-                            // Make sure watcher has current battery info.
-                            // But there is no copy of the wake lease.
-                            let info = self.get_battery_info_copy();
-                            debug!(info:?; "::battery_manager_request:: callback on new watcher");
-                            watcher.on_change_battery_info(&info, None).await?;
-                        }
+            .try_for_each_concurrent(None, move |request| async move {
+                match request {
+                    fpower::BatteryManagerRequest::GetBatteryInfo { responder, .. } => {
+                        let info = self.read_battery_info().await;
+                        debug!(
+                            info:?;
+                            "::battery_manager_request:: handle GetBatteryInfo request"
+                        );
+                        responder.send(&info)?;
                     }
-                    Ok(())
+                    fpower::BatteryManagerRequest::Watch { watcher, .. } => {
+                        let watcher = watcher.into_proxy();
+                        debug!("::battery_manager_request:: handle Watch request");
+                        self.add_watcher(watcher.clone());
+
+                        // Make sure watcher has current battery info.
+                        // But there is no copy of the wake lease.
+                        let info = self.get_battery_info_copy();
+                        debug!(info:?; "::battery_manager_request:: callback on new watcher");
+                        watcher.on_change_battery_info(&info, None).await?;
+                    }
                 }
+                Ok(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    pub(crate) async fn serve_power_source_waiter(
+        &self,
+        stream: fpower::PowerSourceWaiterRequestStream,
+    ) -> Result<(), Error> {
+        let conn_id = self.next_power_source_conn_id.get();
+        self.next_power_source_conn_id.set(conn_id + 1);
+        let _conn_guard =
+            PowerSourceConnGuard { watchers: self.power_source_watchers.clone(), conn_id };
+
+        stream
+            .try_for_each_concurrent(None, move |request| async move {
+                match request {
+                    fpower::PowerSourceWaiterRequest::WaitForPowerSource { payload, responder } => {
+                        debug!(
+                            conn_id,
+                            payload:?;
+                            "::power_source_waiter_request:: handle WaitForPowerSource request"
+                        );
+                        self.wait_for_power_source(conn_id, payload, responder);
+                    }
+                    fpower::PowerSourceWaiterRequest::_UnknownMethod { ordinal, .. } => {
+                        warn!(
+                            conn_id,
+                            ordinal;
+                            "::power_source_waiter_request:: ignoring unknown method"
+                        );
+                    }
+                }
+                Ok(())
             })
             .await?;
 
@@ -5258,5 +5659,460 @@ mod tests {
                 },
             }
         });
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_wait_for_power_source_arms_timer_only_while_matching_and_cancels_on_mismatch() {
+        let recorder_config = RecorderConfig { persistence_dirs: None };
+        let scope = fasync::Scope::new();
+        let battery_manager = Rc::new(BatteryManager::new_with_sag(
+            recorder_config,
+            crate::BatteryManagerConfig::default(),
+            None,
+        ));
+        let (waiter_proxy, waiter_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::PowerSourceWaiterMarker>();
+        let bm_for_serve = battery_manager.clone();
+        scope.spawn_local(async move {
+            let _ = bm_for_serve.serve_power_source_waiter(waiter_stream).await;
+        });
+
+        let has_active_timer = || {
+            battery_manager.power_source_watchers.borrow().values().any(|entry| {
+                matches!(entry, PowerSourceEntry::Waiting(client) if client.timer_task.is_some())
+            })
+        };
+
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        let deadline_1h = fasync::BootInstant::now().into_zx() + zx::BootDuration::from_hours(1);
+
+        // 1. Starts off charger: no software timer should be armed.
+        let mut wait_fut = waiter_proxy.wait_for_power_source(
+            &fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+                name: Some("fxfs-trim".to_string()),
+                condition: Some(fpower::PowerSourceCondition::ExternalPower),
+                deadline: Some(deadline_1h),
+                ..Default::default()
+            },
+        );
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_fut).await.is_pending());
+        assert!(!has_active_timer(), "timer must not run while off charger");
+
+        // 2. Plugging in before the deadline arms the software timer for the remaining time.
+        fasync::TestExecutor::advance_to(
+            fasync::MonotonicInstant::now() + zx::MonotonicDuration::from_minutes(30),
+        )
+        .await;
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                charge_source: Some(fpower::ChargeSource::Usb),
+                level_percent: Some(50.0),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_fut).await.is_pending());
+        assert!(has_active_timer(), "timer must be armed once on charger before deadline");
+
+        // 3. Unplugging before the deadline cancels the software timer.
+        fasync::TestExecutor::advance_to(
+            fasync::MonotonicInstant::now() + zx::MonotonicDuration::from_minutes(10),
+        )
+        .await;
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Discharging),
+                charge_source: Some(fpower::ChargeSource::None),
+                level_percent: Some(50.0),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_fut).await.is_pending());
+        assert!(!has_active_timer(), "timer must be canceled upon unplug");
+
+        // 4. Passing the deadline while off charger keeps the request pending with no timer;
+        //    replugging afterward resolves immediately.
+        fasync::TestExecutor::advance_to(
+            fasync::MonotonicInstant::now() + zx::MonotonicDuration::from_hours(1),
+        )
+        .await;
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_fut).await.is_pending());
+        assert!(!has_active_timer());
+
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                charge_source: Some(fpower::ChargeSource::AcAdapter),
+                level_percent: Some(50.0),
+                ..Default::default()
+            },
+            None,
+        );
+        let resp = wait_fut
+            .await
+            .expect("FIDL call should succeed")
+            .expect("overdue request must resolve immediately on charger reconnect");
+        assert!(resp.wake_lease.is_none());
+        assert!(battery_manager.power_source_watchers.borrow().is_empty());
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_wait_for_power_source_on_charger_timer_fires_and_acquires_lease() {
+        let recorder_config = RecorderConfig { persistence_dirs: None };
+        let scope = fasync::Scope::new();
+        let (sag_proxy, mut sag_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fsystem::ActivityGovernorMarker>();
+        let acquired_names = Rc::new(RefCell::new(Vec::new()));
+        let acquired_names_for_sag = acquired_names.clone();
+        scope.spawn_local(async move {
+            while let Some(Ok(request)) = sag_stream.next().await {
+                match request {
+                    fsystem::ActivityGovernorRequest::AcquireUnmonitoredWakeLease {
+                        name,
+                        responder,
+                    } => {
+                        acquired_names_for_sag.borrow_mut().push(name);
+                        let (_local, remote) = zx::EventPair::create();
+                        let _ = responder.send(Ok(remote));
+                    }
+                    other => panic!("Unexpected SAG request: {other:?}"),
+                }
+            }
+        });
+
+        let battery_manager = Rc::new(BatteryManager::new_with_sag(
+            recorder_config,
+            crate::BatteryManagerConfig::default(),
+            Some(sag_proxy),
+        ));
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                charge_source: Some(fpower::ChargeSource::Usb),
+                level_percent: Some(80.0),
+                ..Default::default()
+            },
+            None,
+        );
+
+        let (waiter_proxy, waiter_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::PowerSourceWaiterMarker>();
+        let bm_for_serve = battery_manager.clone();
+        scope.spawn_local(async move {
+            let _ = bm_for_serve.serve_power_source_waiter(waiter_stream).await;
+        });
+
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        let deadline_1h = fasync::BootInstant::now().into_zx() + zx::BootDuration::from_hours(1);
+
+        let mut wait_fut = waiter_proxy.wait_for_power_source(
+            &fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+                name: Some("fxfs-trim".to_string()),
+                condition: Some(fpower::PowerSourceCondition::ExternalPower),
+                deadline: Some(deadline_1h),
+                ..Default::default()
+            },
+        );
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_fut).await.is_pending());
+        assert!(acquired_names.borrow().is_empty());
+
+        // Advance to the deadline: the non-waking boot timer fires and acquires `"fxfs-trim"`.
+        fasync::TestExecutor::advance_to(
+            fasync::MonotonicInstant::now() + zx::MonotonicDuration::from_hours(1),
+        )
+        .await;
+        let resp = wait_fut
+            .await
+            .expect("FIDL call should succeed")
+            .expect("on-charger timer should resolve with attributed wake lease");
+        assert!(resp.wake_lease.is_some());
+        assert_eq!(*acquired_names.borrow(), vec!["fxfs-trim".to_string()]);
+        assert!(battery_manager.power_source_watchers.borrow().is_empty());
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_wait_for_power_source_pruning_closed_waiter_drops_timer() {
+        let recorder_config = RecorderConfig { persistence_dirs: None };
+        let battery_manager = Rc::new(BatteryManager::new_with_sag(
+            recorder_config,
+            crate::BatteryManagerConfig::default(),
+            None,
+        ));
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                charge_source: Some(fpower::ChargeSource::Usb),
+                level_percent: Some(50.0),
+                ..Default::default()
+            },
+            None,
+        );
+
+        let (waiter_proxy, mut waiter_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::PowerSourceWaiterMarker>();
+
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        let deadline_1h = fasync::BootInstant::now().into_zx() + zx::BootDuration::from_hours(1);
+
+        let wait_fut = waiter_proxy.wait_for_power_source(
+            &fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+                name: Some("fxfs-trim".to_string()),
+                condition: Some(fpower::PowerSourceCondition::ExternalPower),
+                deadline: Some(deadline_1h),
+                ..Default::default()
+            },
+        );
+
+        // Calling `wait_for_power_source` directly (without `serve_power_source_waiter`'s
+        // `PowerSourceConnGuard`) reproduces the race where a charger-state update prunes a closed
+        // waiter before `serve_power_source_waiter` notices channel closure.
+        match waiter_stream.next().await {
+            Some(Ok(fpower::PowerSourceWaiterRequest::WaitForPowerSource {
+                payload,
+                responder,
+            })) => {
+                battery_manager.wait_for_power_source(0, payload, responder);
+            }
+            other => panic!("Unexpected request: {other:?}"),
+        }
+
+        let _ =
+            fasync::TestExecutor::poll_until_stalled(&mut futures::future::pending::<()>()).await;
+        assert!(battery_manager.power_source_watchers.borrow().values().any(|entry| {
+            matches!(entry, PowerSourceEntry::Waiting(client) if client.timer_task.is_some())
+        }));
+
+        // Drop the client proxy so `control_handle().is_closed()` becomes true immediately, then
+        // push a battery update to prune the closed waiter and drop its timer task.
+        drop(wait_fut);
+        drop(waiter_proxy);
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                charge_source: Some(fpower::ChargeSource::Usb),
+                level_percent: Some(51.0),
+                ..Default::default()
+            },
+            None,
+        );
+
+        let _ =
+            fasync::TestExecutor::poll_until_stalled(&mut futures::future::pending::<()>()).await;
+        assert!(battery_manager.power_source_watchers.borrow().is_empty());
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_wait_for_power_source_not_blocked_by_slow_battery_info_watcher() {
+        let recorder_config = RecorderConfig { persistence_dirs: None };
+        let scope = fasync::Scope::new();
+        let battery_manager = Rc::new(BatteryManager::new_with_sag(
+            recorder_config,
+            crate::BatteryManagerConfig::default(),
+            None,
+        ));
+
+        // Register a `BatteryInfoWatcher` whose request stream is never polled, stalling
+        // `start_watcher_worker` on the first two-way `OnChangeBatteryInfo` push.
+        let (slow_watcher_client, _slow_watcher_stream) =
+            fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(slow_watcher_client.into_proxy());
+
+        let (waiter_proxy, waiter_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::PowerSourceWaiterMarker>();
+        let bm_for_serve = battery_manager.clone();
+        scope.spawn_local(async move {
+            let _ = bm_for_serve.serve_power_source_waiter(waiter_stream).await;
+        });
+
+        // Push on-charger state (which blocks `start_watcher_worker` awaiting `_slow_watcher_stream`),
+        // then wait for `BATTERY` and push off-charger state.
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                charge_source: Some(fpower::ChargeSource::Usb),
+                level_percent: Some(50.0),
+                ..Default::default()
+            },
+            None,
+        );
+        let mut wait_battery = waiter_proxy.wait_for_power_source(
+            &fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+                name: Some("fxfs-trim".to_string()),
+                condition: Some(fpower::PowerSourceCondition::Battery),
+                ..Default::default()
+            },
+        );
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_battery).await.is_pending());
+
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Discharging),
+                charge_source: Some(fpower::ChargeSource::None),
+                level_percent: Some(50.0),
+                ..Default::default()
+            },
+            None,
+        );
+        let resp = wait_battery
+            .await
+            .expect("FIDL call should succeed")
+            .expect("BATTERY wait must not stall behind a slow BatteryInfoWatcher");
+        assert!(resp.wake_lease.is_none());
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_wait_for_power_source_sag_failure_returns_wake_lease_unavailable() {
+        let recorder_config = RecorderConfig { persistence_dirs: None };
+        let scope = fasync::Scope::new();
+        let (sag_proxy, mut sag_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fsystem::ActivityGovernorMarker>();
+        scope.spawn_local(async move {
+            while let Some(Ok(request)) = sag_stream.next().await {
+                match request {
+                    fsystem::ActivityGovernorRequest::AcquireUnmonitoredWakeLease {
+                        responder,
+                        ..
+                    } => {
+                        let _ = responder.send(Err(fsystem::AcquireWakeLeaseError::Internal));
+                    }
+                    other => panic!("Unexpected SAG request: {other:?}"),
+                }
+            }
+        });
+
+        let battery_manager = Rc::new(BatteryManager::new_with_sag(
+            recorder_config,
+            crate::BatteryManagerConfig::default(),
+            Some(sag_proxy),
+        ));
+        let (waiter_proxy, waiter_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::PowerSourceWaiterMarker>();
+        let bm_for_serve = battery_manager.clone();
+        scope.spawn_local(async move {
+            let _ = bm_for_serve.serve_power_source_waiter(waiter_stream).await;
+        });
+
+        // 1. Transition path (`ChargerState`): starts unplugged, waits for `ExternalPower`, then
+        //    plugs in while SAG rejects `AcquireUnmonitoredWakeLease`.
+        let mut wait_fut = waiter_proxy.wait_for_power_source(
+            &fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+                name: Some("fxfs-trim".to_string()),
+                condition: Some(fpower::PowerSourceCondition::ExternalPower),
+                ..Default::default()
+            },
+        );
+        let _ = fasync::TestExecutor::poll_until_stalled(&mut wait_fut).await;
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                charge_source: Some(fpower::ChargeSource::Usb),
+                level_percent: Some(50.0),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(
+            wait_fut.await.expect("FIDL call should succeed"),
+            Err(fpower::WaitError::WakeLeaseUnavailable)
+        );
+        assert!(battery_manager.power_source_watchers.borrow().is_empty());
+
+        // 2. Immediate path (`EvaluateWaiter`): already on external power, SAG fails.
+        let immediate_res = waiter_proxy
+            .wait_for_power_source(&fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+                name: Some("fxfs-trim".to_string()),
+                condition: Some(fpower::PowerSourceCondition::ExternalPower),
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call should succeed");
+        assert_eq!(immediate_res, Err(fpower::WaitError::WakeLeaseUnavailable));
+        assert!(battery_manager.power_source_watchers.borrow().is_empty());
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_wait_for_power_source_holds_charger_wake_lease_baton_until_reply() {
+        let recorder_config = RecorderConfig { persistence_dirs: None };
+        let scope = fasync::Scope::new();
+        let (sag_proxy, mut sag_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fsystem::ActivityGovernorMarker>();
+
+        // No `BatteryInfoWatcher` is registered, so `start_watcher_worker` drops its `wake_lease`
+        // handle immediately upon draining `update_sender`.
+        let battery_manager = Rc::new(BatteryManager::new_with_sag(
+            recorder_config,
+            crate::BatteryManagerConfig::default(),
+            Some(sag_proxy),
+        ));
+        let (waiter_proxy, waiter_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::PowerSourceWaiterMarker>();
+        let bm_for_serve = battery_manager.clone();
+        scope.spawn_local(async move {
+            let _ = bm_for_serve.serve_power_source_waiter(waiter_stream).await;
+        });
+
+        let mut wait_fut = waiter_proxy.wait_for_power_source(
+            &fpower::PowerSourceWaiterWaitForPowerSourceRequest {
+                name: Some("fxfs-trim".to_string()),
+                condition: Some(fpower::PowerSourceCondition::ExternalPower),
+                ..Default::default()
+            },
+        );
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_fut).await.is_pending());
+
+        let (baton_peer, baton_lease) = zx::EventPair::create();
+        battery_manager.update_cached_battery_info(
+            fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(fpower::ChargeStatus::Charging),
+                charge_source: Some(fpower::ChargeSource::Usb),
+                level_percent: Some(50.0),
+                ..Default::default()
+            },
+            Some(baton_lease),
+        );
+
+        let (lease_name, sag_responder) = match sag_stream.next().await {
+            Some(Ok(fsystem::ActivityGovernorRequest::AcquireUnmonitoredWakeLease {
+                name,
+                responder,
+            })) => (name, responder),
+            other => panic!("Expected AcquireUnmonitoredWakeLease, got {other:?}"),
+        };
+        assert_eq!(lease_name, "fxfs-trim");
+
+        // Drain all ready tasks (including `start_watcher_worker`) while SAG lease acquisition is
+        // still in flight; the duplicated baton must remain held until the reply is sent.
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_fut).await.is_pending());
+        assert!(
+            !is_released(&baton_peer),
+            "Charger wake-lease baton must remain held while PowerSourceWaiter acquires SAG lease"
+        );
+
+        let (_sag_local, sag_remote) = zx::EventPair::create();
+        sag_responder.send(Ok(sag_remote)).expect("SAG reply should succeed");
+
+        let resp = wait_fut
+            .await
+            .expect("FIDL call should succeed")
+            .expect("WaitForPowerSource should succeed");
+        assert!(resp.wake_lease.is_some());
+
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        assert!(
+            is_released(&baton_peer),
+            "Charger wake-lease baton should be dropped once PowerSourceWaiter reply completes"
+        );
     }
 }

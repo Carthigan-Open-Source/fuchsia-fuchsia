@@ -18,9 +18,9 @@ open Sdk.Vx.Tcb.Zircon.Types
 
 theorem schema_syscall_table_invariants :
     libraryName = "zx" ∧
-    syscallCount = 51 ∧
-    syscallAbis.length = 51 ∧
-    syscallNames.length = 51 ∧
+    syscallCount = 50 ∧
+    syscallAbis.length = 50 ∧
+    syscallNames.length = 50 ∧
     structAbis.any (fun s =>
       s.rustName = "ZxHandleInfo" ∧ s.size = 16 ∧ s.alignment = 4 ∧
       s.fields.length = 4 ∧ s.fields.all (fun f => f.size = 4)) = true ∧
@@ -39,7 +39,7 @@ theorem schema_syscall_table_invariants :
     abi_zx_system_get_page_size.params = [] ∧
     abi_zx_vmar_map.params.length = 7 ∧
     abi_zx_channel_read_etc.params.length = 8 ∧
-    abi_zx_port_cancel_key.slot = 48 := by
+    abi_zx_port_cancel_key.slot = 47 := by
   decide
 
 theorem schema_status_and_struct_sizes :

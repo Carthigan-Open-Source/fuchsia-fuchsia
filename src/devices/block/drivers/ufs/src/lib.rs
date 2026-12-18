@@ -136,11 +136,12 @@ mod transfer_request_processor;
 use crate::block_device::{BlockServerCompleter, LunBlockServer, UfsBlockDevice};
 use crate::bootslot::{UfsBootSlotServer, enabled_boot_lun_mask};
 use crate::constants::{
-    AUTO_HIBERNATE_TIMER_US, BOOT_ENABLE, BOOT_ENABLE_PERMANENT, COMMAND_TIMEOUT,
-    INTERCONNECT_AVG_BANDWIDTH_BPS, INTERCONNECT_INSTANCE, INTERCONNECT_PEAK_BANDWIDTH_BPS,
-    INTERCONNECT_TAG_UFS, IRQ_SCHEDULER_ROLE, LINK_IDLE_AHIT_MULTIPLIER, LINK_IDLE_TIMEOUT,
-    LU_ENABLED, MIN_MMIO_SIZE, PCI_INSTANCE, PDEV_INSTANCE, PHY_INSTANCE, POWER_LEVEL_ON, RPMB_LUN,
-    RUNTIME_SLEEP_TIMEOUT, WORKER_SCHEDULER_ROLE,
+    AUTO_HIBERNATE_MAX_TIMER_SCALE, AUTO_HIBERNATE_MAX_TIMER_VALUE, AUTO_HIBERNATE_TIMER_US,
+    BOOT_ENABLE, BOOT_ENABLE_PERMANENT, COMMAND_TIMEOUT, INTERCONNECT_AVG_BANDWIDTH_BPS,
+    INTERCONNECT_INSTANCE, INTERCONNECT_PEAK_BANDWIDTH_BPS, INTERCONNECT_TAG_UFS,
+    IRQ_SCHEDULER_ROLE, LINK_IDLE_AHIT_MULTIPLIER, LINK_IDLE_TIMEOUT, LU_ENABLED, MIN_MMIO_SIZE,
+    PCI_INSTANCE, PDEV_INSTANCE, PHY_INSTANCE, POWER_LEVEL_ON, RPMB_LUN, RUNTIME_SLEEP_TIMEOUT,
+    WORKER_SCHEDULER_ROLE,
 };
 use crate::controller::{RegisterAccess, UfsController};
 use crate::device_manager::{DeviceManager, DiscoveredUnit};
@@ -291,6 +292,56 @@ pub struct UfsDriver {
     power: Arc<PowerControl<DriverMmio, PlatformPower<DriverMmio>>>,
 }
 
+/// Per-controller settings from `fuchsia.hardware.ufs.Config` DML `driver_config`, falling back
+/// to defaults when a property or the metadata is absent (including on PCI nodes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ControllerConfig {
+    enable_auto_hibernate: bool,
+    auto_hibernate_timer_us: u32,
+    command_timeout_sec: u32,
+}
+
+impl Default for ControllerConfig {
+    fn default() -> Self {
+        Self {
+            enable_auto_hibernate: true,
+            auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
+            command_timeout_sec: COMMAND_TIMEOUT.into_seconds() as u32,
+        }
+    }
+}
+
+impl ControllerConfig {
+    fn from_pdev_config(config: &ufs_rust_pdev_metadata::Config) -> Self {
+        let defaults = Self::default();
+        Self {
+            enable_auto_hibernate: config
+                .enable_auto_hibernate
+                .unwrap_or(defaults.enable_auto_hibernate),
+            auto_hibernate_timer_us: config
+                .auto_hibernate_timer_us
+                .unwrap_or(defaults.auto_hibernate_timer_us),
+            command_timeout_sec: config.command_timeout_sec.unwrap_or(defaults.command_timeout_sec),
+        }
+    }
+
+    /// Returns the Auto-Hibernate idle timer to program, or `0` when Auto-Hibernate is disabled.
+    ///
+    /// Clamps to the largest timer that `AHIT` can encode (`1023 * 10^5` us), so `LinkIdle`
+    /// sizing matches the programmed register. Inspect keeps the raw configured value.
+    fn effective_auto_hibernate_timer_us(&self) -> u32 {
+        const MAX_TIMER_US: u32 =
+            AUTO_HIBERNATE_MAX_TIMER_VALUE * 10u32.pow(AUTO_HIBERNATE_MAX_TIMER_SCALE);
+        if self.enable_auto_hibernate { self.auto_hibernate_timer_us.min(MAX_TIMER_US) } else { 0 }
+    }
+
+    fn record_inspect(&self, node: &InspectNode) {
+        node.record_bool("enable_auto_hibernate", self.enable_auto_hibernate);
+        node.record_uint("auto_hibernate_timer_us", u64::from(self.auto_hibernate_timer_us));
+        node.record_uint("command_timeout_sec", u64::from(self.command_timeout_sec));
+    }
+}
+
 /// Hardware resources acquired from either a Platform Device (SoC) or PCI parent node.
 struct HardwareResources {
     mmio: DriverMmio,
@@ -301,8 +352,7 @@ struct HardwareResources {
     bus: Bus,
     quirks: HostQuirks,
     io_coherent_dma: bool,
-    /// Board value for `enable_auto_hibernate`. `Some(false)` turns Auto-Hibernate off.
-    enable_auto_hibernate: Option<bool>,
+    controller_config: ControllerConfig,
 }
 
 /// Forwards every `Connect` request on a devfs connector `stream` to `connect_cb`.
@@ -507,6 +557,7 @@ impl UfsDriver {
         let pdev_config = Self::read_pdev_config(&pdev).await?;
         let io_coherent_dma = pdev_config.io_coherent_dma.unwrap_or(false);
         let bump_host_tactivate = pdev_config.bump_host_tactivate.unwrap_or(false);
+        let post_link_startup_delay_us = pdev_config.post_link_startup_delay_us.unwrap_or(0);
 
         let phy_service = context
             .incoming
@@ -530,9 +581,11 @@ impl UfsDriver {
             phy_proxy,
             inline_crypto,
             bus: Bus::Pdev { interconnect_path },
-            quirks: HostQuirks::for_pdev().with_bump_host_tactivate(bump_host_tactivate),
+            quirks: HostQuirks::for_pdev()
+                .with_bump_host_tactivate(bump_host_tactivate)
+                .with_post_link_startup_delay_us(post_link_startup_delay_us),
             io_coherent_dma,
-            enable_auto_hibernate: pdev_config.enable_auto_hibernate,
+            controller_config: ControllerConfig::from_pdev_config(&pdev_config),
         }))
     }
 
@@ -656,7 +709,7 @@ impl UfsDriver {
             bus: Bus::Pci { device: pci },
             quirks,
             io_coherent_dma: false,
-            enable_auto_hibernate: None,
+            controller_config: ControllerConfig::default(),
         })
     }
 
@@ -1109,9 +1162,6 @@ impl UfsDriver {
                 ufs_rust_config::Config {
                     suspend_enabled: false,
                     storage_power_management_enabled: false,
-                    enable_auto_hibernate: true,
-                    auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
-                    command_timeout_sec: COMMAND_TIMEOUT.into_seconds() as u32,
                 }
             }
         }
@@ -1119,7 +1169,7 @@ impl UfsDriver {
 
     fn apply_timeout_config<M: Mmio>(
         processor: &TransferRequestProcessor<M>,
-        config: &ufs_rust_config::Config,
+        config: &ControllerConfig,
     ) {
         if config.command_timeout_sec > 0 {
             processor.set_timeout(zx::MonotonicDuration::from_seconds(i64::from(
@@ -1128,38 +1178,12 @@ impl UfsDriver {
         }
     }
 
-    /// Combines the product structured config value with the board driver config value.
-    ///
-    /// The board value describes the controller, so it can only turn Auto-Hibernate off. Setting
-    /// it to `true` when the product disables Auto-Hibernate is a configuration conflict and fails
-    /// driver start instead of silently following one of the two.
-    fn resolve_enable_auto_hibernate(
-        product: bool,
-        board: Option<bool>,
-    ) -> Result<bool, zx::Status> {
-        match (product, board) {
-            (_, None) => Ok(product),
-            (_, Some(false)) => {
-                info!("Board driver config disables Auto-Hibernate");
-                Ok(false)
-            }
-            (true, Some(true)) => Ok(true),
-            (false, Some(true)) => {
-                error!(
-                    "Board driver config enables Auto-Hibernate, but \
-                     fuchsia.storage.ufs.EnableAutoHibernate disables it"
-                );
-                Err(zx::Status::INVALID_ARGS)
-            }
-        }
-    }
-
     /// Brings up the controller, link and device, then registers the child nodes. Stops the
     /// controller on failure.
     async fn initialize_with_resources(
         context: &mut DriverContext,
         resources: HardwareResources,
-        mut config: ufs_rust_config::Config,
+        config: ufs_rust_config::Config,
         runtime_pm_enabled: bool,
         system_suspend_enabled: bool,
     ) -> Result<Self, DriverError> {
@@ -1173,17 +1197,8 @@ impl UfsDriver {
             bus,
             quirks,
             io_coherent_dma,
-            enable_auto_hibernate,
+            controller_config,
         } = resources;
-        // Structured config holds one value for the whole product. Some host controllers miss
-        // transfer completion interrupts in single-doorbell mode while Auto-Hibernate is active,
-        // so the board can turn Auto-Hibernate off for this controller.
-        // TODO(https://fxbug.dev/595385127): Remove the structured config value once
-        // per-controller hardware settings have moved to the per-node driver config.
-        config.enable_auto_hibernate = Self::resolve_enable_auto_hibernate(
-            config.enable_auto_hibernate,
-            enable_auto_hibernate,
-        )?;
         let scope = fasync::Scope::new();
 
         let controller = Arc::new(UfsController::new(mmio));
@@ -1197,7 +1212,7 @@ impl UfsDriver {
                 }
             };
         let device_manager = DeviceManager::new(quirks);
-        Self::apply_timeout_config(&processor, &config);
+        Self::apply_timeout_config(&processor, &controller_config);
         let power = Arc::new(PowerControl::new(
             device_manager,
             Arc::clone(&processor),
@@ -1216,7 +1231,14 @@ impl UfsDriver {
         {
             warn!(status:%; "Failed to publish UFS Inspect tree");
         }
-        ufs_node.record_child("config", |node| config.record_inspect(node));
+        ufs_node.record_child("config", |node| {
+            config.record_inspect(node);
+            controller_config.record_inspect(node);
+            node.record_uint(
+                "post_link_startup_delay_us",
+                u64::from(guard.quirks.post_link_startup_delay_us),
+            );
+        });
         processor.record_inspect(&ufs_node);
         guard.auto_hibernate_timer_us = 0;
         guard.init_inspect(&ufs_node);
@@ -1262,7 +1284,7 @@ impl UfsDriver {
                 &power,
                 &mut guard,
                 units,
-                &config,
+                &controller_config,
                 inline_crypto,
                 &processor,
                 &scope,
@@ -1287,7 +1309,7 @@ impl UfsDriver {
         drop(guard);
 
         let power_worker = runtime_pm_enabled.then(|| {
-            let link_idle_timeout = Self::link_idle_timeout_for_config(&config);
+            let link_idle_timeout = Self::link_idle_timeout_for_config(&controller_config);
             PowerWorker::spawn(
                 &scope,
                 PowerWorkerParams {
@@ -1319,13 +1341,10 @@ impl UfsDriver {
     ///
     /// Uses at least [`LINK_IDLE_AHIT_MULTIPLIER`] * `auto_hibernate_timer_us` when enabled so
     /// the link hibernates before the worker reads `HCS`.
-    fn link_idle_timeout_for_config(config: &ufs_rust_config::Config) -> zx::MonotonicDuration {
-        let ahit_based = if config.enable_auto_hibernate {
-            zx::MonotonicDuration::from_micros(i64::from(config.auto_hibernate_timer_us))
-                * LINK_IDLE_AHIT_MULTIPLIER
-        } else {
-            zx::MonotonicDuration::ZERO
-        };
+    fn link_idle_timeout_for_config(config: &ControllerConfig) -> zx::MonotonicDuration {
+        let ahit_based = zx::MonotonicDuration::from_micros(i64::from(
+            config.effective_auto_hibernate_timer_us(),
+        )) * LINK_IDLE_AHIT_MULTIPLIER;
         LINK_IDLE_TIMEOUT.max(ahit_based)
     }
 
@@ -1359,7 +1378,7 @@ impl UfsDriver {
         power_ctrl: &Arc<PowerControl<DriverMmio, PlatformPower<DriverMmio>>>,
         power: &mut PowerGuard<'_, DriverMmio, PlatformPower<DriverMmio>>,
         units: Vec<DiscoveredUnit>,
-        config: &ufs_rust_config::Config,
+        controller_config: &ControllerConfig,
         inline_crypto_proxy: Option<finlineencryption::ControllerProxy>,
         processor: &Arc<TransferRequestProcessor<DriverMmio>>,
         scope: &fasync::Scope,
@@ -1367,12 +1386,14 @@ impl UfsDriver {
         ufs_node: InspectNode,
     ) -> Result<BoundDevice, DriverError> {
         let quirks = power.quirks;
-        let ah8_timer_us =
-            if config.enable_auto_hibernate { config.auto_hibernate_timer_us } else { 0 };
+        let ah8_timer_us = controller_config.effective_auto_hibernate_timer_us();
         Self::configure_post_bring_up(power, processor, &units).await?;
         let inline_crypto_proxy =
             Self::enable_inline_crypto(processor.controller(), inline_crypto_proxy, quirks).await;
         if !quirks.qemu {
+            if ah8_timer_us == 0 {
+                info!("UFS Auto-Hibernate (AH8) disabled by driver config");
+            }
             let _ = power.configure_auto_hibernate(ah8_timer_us);
         }
 
@@ -2896,20 +2917,14 @@ mod tests {
         let (_mmio_vmo, processor) = create_test_processor();
         assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
 
-        let custom = ufs_rust_config::Config {
-            suspend_enabled: false,
-            storage_power_management_enabled: false,
-            enable_auto_hibernate: true,
-            auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
-            command_timeout_sec: 15,
-        };
+        let custom = ControllerConfig { command_timeout_sec: 15, ..ControllerConfig::default() };
         UfsDriver::apply_timeout_config(&processor, &custom);
         let fifteen_sec = zx::MonotonicDuration::from_seconds(15);
         assert_eq!(processor.command_timeout(), fifteen_sec);
 
         // A zero `command_timeout_sec` preserves the existing timeout rather than arming a 0s
         // deadline.
-        let zero_sec = ufs_rust_config::Config { command_timeout_sec: 0, ..custom };
+        let zero_sec = ControllerConfig { command_timeout_sec: 0, ..custom };
         UfsDriver::apply_timeout_config(&processor, &zero_sec);
         assert_eq!(processor.command_timeout(), fifteen_sec);
     }
@@ -3975,9 +3990,9 @@ mod tests {
             async fn stop(self) {}
         }
 
-        for (metadata, expected_bump, expected_coherent) in [
-            (Err(zx::Status::NOT_FOUND), false, false),
-            (Ok(encode_pdev_config(vec![])), false, false),
+        for (metadata, expected_bump, expected_coherent, expected_delay_us) in [
+            (Err(zx::Status::NOT_FOUND), false, false, 0),
+            (Ok(encode_pdev_config(vec![])), false, false, 0),
             (
                 Ok(encode_pdev_config(vec![(
                     "bump_host_tactivate",
@@ -3985,6 +4000,7 @@ mod tests {
                 )])),
                 false,
                 false,
+                0,
             ),
             (
                 Ok(encode_pdev_config(vec![(
@@ -3993,14 +4009,26 @@ mod tests {
                 )])),
                 true,
                 false,
+                0,
             ),
             (
                 Ok(encode_pdev_config(vec![
                     ("io_coherent_dma", fdr::DictionaryValue::Boolean(true)),
                     ("bump_host_tactivate", fdr::DictionaryValue::Boolean(true)),
+                    ("post_link_startup_delay_us", fdr::DictionaryValue::Int64(5_000)),
                 ])),
                 true,
                 true,
+                5_000,
+            ),
+            (
+                Ok(encode_pdev_config(vec![(
+                    "post_link_startup_delay_us",
+                    fdr::DictionaryValue::Int64(0),
+                )])),
+                false,
+                false,
+                0,
             ),
         ] {
             let mmio_vmo = Arc::new(zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap());
@@ -4056,6 +4084,7 @@ mod tests {
             let (quirks, io_coherent_dma) =
                 dut.run_on_driver(async |probe| (probe.quirks, probe.io_coherent_dma)).await;
             assert_eq!(quirks.increment_host_pa_tactivate, expected_bump);
+            assert_eq!(quirks.post_link_startup_delay_us, expected_delay_us);
             assert_eq!(io_coherent_dma, expected_coherent);
 
             dut.stop_driver().await;
@@ -4064,39 +4093,83 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_resolve_enable_auto_hibernate() {
-        for (product, board, expected) in [
-            (true, None, Ok(true)),
-            (false, None, Ok(false)),
-            (true, Some(false), Ok(false)),
-            (false, Some(false), Ok(false)),
-            (true, Some(true), Ok(true)),
-            (false, Some(true), Err(zx::Status::INVALID_ARGS)),
-        ] {
-            assert_eq!(
-                UfsDriver::resolve_enable_auto_hibernate(product, board),
-                expected,
-                "product={product}, board={board:?}"
-            );
-        }
+    fn test_controller_config_defaults_and_overrides() {
+        let defaults = ControllerConfig::default();
+        assert_eq!(
+            defaults,
+            ControllerConfig {
+                enable_auto_hibernate: true,
+                auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
+                command_timeout_sec: COMMAND_TIMEOUT.into_seconds() as u32,
+            }
+        );
+        assert_eq!(defaults.effective_auto_hibernate_timer_us(), AUTO_HIBERNATE_TIMER_US);
+
+        let empty = ufs_rust_pdev_metadata::Config::default();
+        assert_eq!(ControllerConfig::from_pdev_config(&empty), defaults);
+
+        let disabled = ControllerConfig::from_pdev_config(&ufs_rust_pdev_metadata::Config {
+            enable_auto_hibernate: Some(false),
+            auto_hibernate_timer_us: Some(5_000),
+            command_timeout_sec: Some(25),
+            ..Default::default()
+        });
+        assert_eq!(
+            disabled,
+            ControllerConfig {
+                enable_auto_hibernate: false,
+                auto_hibernate_timer_us: 5_000,
+                command_timeout_sec: 25,
+            }
+        );
+        assert_eq!(disabled.effective_auto_hibernate_timer_us(), 0);
+
+        let custom_timer = ControllerConfig::from_pdev_config(&ufs_rust_pdev_metadata::Config {
+            enable_auto_hibernate: Some(true),
+            auto_hibernate_timer_us: Some(7_500),
+            ..Default::default()
+        });
+        assert_eq!(custom_timer.effective_auto_hibernate_timer_us(), 7_500);
+        assert_eq!(custom_timer.command_timeout_sec, defaults.command_timeout_sec);
+
+        // Timers above the `AHIT` maximum (`1023 * 10^5` us) clamp for `AHIT` and `LinkIdle`
+        // sizing, while the raw configured value stays in the config (and Inspect).
+        let oversized_timer = ControllerConfig::from_pdev_config(&ufs_rust_pdev_metadata::Config {
+            enable_auto_hibernate: Some(true),
+            auto_hibernate_timer_us: Some(u32::MAX),
+            ..Default::default()
+        });
+        assert_eq!(oversized_timer.auto_hibernate_timer_us, u32::MAX);
+        assert_eq!(oversized_timer.effective_auto_hibernate_timer_us(), 102_300_000);
+        assert_eq!(
+            UfsDriver::link_idle_timeout_for_config(&oversized_timer),
+            zx::MonotonicDuration::from_micros(102_300_000) * LINK_IDLE_AHIT_MULTIPLIER
+        );
     }
 
     #[fuchsia::test]
-    async fn test_start_pdev_driver_config_enable_auto_hibernate() {
+    async fn test_start_pdev_driver_config_controller_settings() {
         use fdf_component::testing::harness::TestHarness;
         use fidl_fuchsia_driver_metadata as fdr;
         use fidl_fuchsia_inspect as finspect;
 
-        // The harness passes no structured config, so `take_config` falls back to
-        // `enable_auto_hibernate: true`.
-        for (metadata, expected) in [
-            (Err(zx::Status::NOT_FOUND), true),
+        let defaults = ControllerConfig::default();
+        for (metadata, expected, expected_delay_us) in [
+            (Err(zx::Status::NOT_FOUND), defaults, 0u32),
+            (Ok(encode_pdev_config(vec![])), defaults, 0u32),
             (
-                Ok(encode_pdev_config(vec![(
-                    "enable_auto_hibernate",
-                    fdr::DictionaryValue::Boolean(false),
-                )])),
-                false,
+                Ok(encode_pdev_config(vec![
+                    ("enable_auto_hibernate", fdr::DictionaryValue::Boolean(false)),
+                    ("auto_hibernate_timer_us", fdr::DictionaryValue::Int64(5_000)),
+                    ("command_timeout_sec", fdr::DictionaryValue::Int64(25)),
+                    ("post_link_startup_delay_us", fdr::DictionaryValue::Int64(500)),
+                ])),
+                ControllerConfig {
+                    enable_auto_hibernate: false,
+                    auto_hibernate_timer_us: 5_000,
+                    command_timeout_sec: 25,
+                },
+                500u32,
             ),
         ] {
             let metadata = metadata.map_err(zx::Status::into_raw);
@@ -4209,7 +4282,10 @@ mod tests {
             diagnostics_assertions::assert_data_tree!(hierarchy, root: contains {
                 ufs: contains {
                     config: contains {
-                        enable_auto_hibernate: expected,
+                        enable_auto_hibernate: expected.enable_auto_hibernate,
+                        auto_hibernate_timer_us: u64::from(expected.auto_hibernate_timer_us),
+                        command_timeout_sec: u64::from(expected.command_timeout_sec),
+                        post_link_startup_delay_us: u64::from(expected_delay_us),
                     },
                 },
             });
@@ -4491,12 +4567,10 @@ mod tests {
 
     #[fuchsia::test]
     fn test_link_idle_timeout_respects_ahit_floor() {
-        let mut config = ufs_rust_config::Config {
+        let mut config = ControllerConfig {
             auto_hibernate_timer_us: 10_000,
             command_timeout_sec: 10,
             enable_auto_hibernate: false,
-            storage_power_management_enabled: true,
-            suspend_enabled: true,
         };
         assert_eq!(UfsDriver::link_idle_timeout_for_config(&config), LINK_IDLE_TIMEOUT);
 

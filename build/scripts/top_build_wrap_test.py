@@ -14,7 +14,8 @@ import pathlib
 import sys
 import tempfile
 import unittest
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 from unittest import mock
 
 from build.resultstore import rsclient

@@ -287,9 +287,9 @@ impl<K: Copy + Ord> UsageTracker<K> {
 fn dir_wrapping_key_id(key: &WrappedKey) -> Option<WrappingKeyId> {
     match key {
         WrappedKey::Fxfs(key) | WrappedKey::FxfsSingleKey(key) => Some(key.wrapping_key_id),
-        WrappedKey::FscryptInoLblk32Dir(key) | WrappedKey::FscryptInoLblk64Dir(key) => {
-            Some(key.key_identifier)
-        }
+        WrappedKey::FscryptInoLblk32Dir(key)
+        | WrappedKey::FscryptInoLblk64Dir(key)
+        | WrappedKey::FscryptInoLblk64Hctr2Dir(key) => Some(key.key_identifier),
         _ => None,
     }
 }
@@ -605,7 +605,9 @@ impl<'a> ScannedStore<'a> {
                                 ))?;
                             }
                             match key_type {
-                                KeyType::FscryptInoLblk32File | KeyType::FscryptInoLblk64File => {
+                                KeyType::FscryptInoLblk32File
+                                | KeyType::FscryptInoLblk64File
+                                | KeyType::FscryptInoLblk64Hctr2File => {
                                     if matches!(
                                         self.objects.get(&current_file.object_id),
                                         Some(
@@ -618,7 +620,9 @@ impl<'a> ScannedStore<'a> {
                                         ))?;
                                     }
                                 }
-                                KeyType::FscryptInoLblk32Dir | KeyType::FscryptInoLblk64Dir => {
+                                KeyType::FscryptInoLblk32Dir
+                                | KeyType::FscryptInoLblk64Dir
+                                | KeyType::FscryptInoLblk64Hctr2Dir => {
                                     if !matches!(
                                         self.objects.get(&current_file.object_id),
                                         Some(
@@ -825,7 +829,8 @@ impl<'a> ScannedStore<'a> {
                                     }
                                     Some(
                                         KeyType::FscryptInoLblk32File
-                                        | KeyType::FscryptInoLblk64File,
+                                        | KeyType::FscryptInoLblk64File
+                                        | KeyType::FscryptInoLblk64Hctr2File,
                                     ) if attribute_id != AttributeId::DATA
                                         && attribute_id != AttributeId::FSVERITY_MERKLE =>
                                     {
@@ -2127,6 +2132,13 @@ mod tests {
         );
         assert_eq!(
             dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::FscryptInoLblk64Dir {
+                key_identifier: id,
+                nonce,
+            })),
+            Some(id),
+        );
+        assert_eq!(
+            dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::FscryptInoLblk64Hctr2Dir {
                 key_identifier: id,
                 nonce,
             })),

@@ -15,7 +15,7 @@ use chunked_ringbuf::RingBuffer;
 use fidl::Peered as _;
 use fidl::endpoints::{DiscoverableProtocolMarker as _, RequestStream as _};
 use futures::TryStreamExt as _;
-use log::{debug, error, info, warn};
+use log::{error, info, trace, warn};
 use net_types::ethernet::Mac;
 use net_types::ip::IpVersion;
 use netstack3_core::CoreTxMetadata;
@@ -375,7 +375,7 @@ impl BindingData {
         if let Some(group) = wake_group
             && notifier_is_some
         {
-            debug!("attaching socket {id:?} to wake group {group:?}");
+            trace!("attaching socket {id:?} to wake group {group:?}");
         }
 
         BindingData { peer_event, id }

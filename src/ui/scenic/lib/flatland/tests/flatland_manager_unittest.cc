@@ -1367,6 +1367,123 @@ TEST_F(FlatlandManagerTest, OnFramePresentedWithVerboseLogging) {
 #endif
 }
 
+TEST_F(FlatlandManagerTest, MultiDisplayCreateLookupOrderingAndErrors) {
+  auto display1 =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = 10}, 1080, 2342, 2);
+  auto display2 =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = 20}, 2152, 2076, 2);
+  auto display3 =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = 30}, 800, 600, 2);
+  std::shared_ptr<display::Display> default_display = display1;
+
+  // Before SetDisplayLookup(), primary_display_ (DisplayId 1) fallback works and unknown IDs fail.
+  {
+    auto [c_unknown, s_unknown] =
+        fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(999), std::move(s_unknown)),
+              ZX_ERR_NOT_FOUND);
+
+    auto [c_primary, s_primary] =
+        fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(1), std::move(s_primary)), ZX_OK);
+    ASSERT_NE(manager_->GetFlatlandDisplayForRendering(display::DisplayId(1)), nullptr);
+    EXPECT_EQ(manager_->GetFlatlandDisplayForRendering(display::DisplayId(999)), nullptr);
+
+    // Already claimed returns ZX_ERR_ALREADY_BOUND.
+    auto [c_dup, s_dup] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(1), std::move(s_dup)),
+              ZX_ERR_ALREADY_BOUND);
+
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(AtLeast(1));
+    manager_->OnDisplayRemoved(display::DisplayId(1));
+    EXPECT_EQ(manager_->GetFlatlandDisplayForRendering(display::DisplayId(1)), nullptr);
+    RunLoopUntil([this] { return manager_->GetAliveSessionCount() == 0; });
+  }
+
+  // With null primary_display_ (just removed) and no lookup, one-arg CreateFlatlandDisplay() is a
+  // safe no-op.
+  {
+    auto [c_noop, s_noop] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    manager_->CreateFlatlandDisplay(std::move(s_noop));
+    EXPECT_TRUE(manager_->GetFlatlandDisplaysForRendering().empty());
+  }
+
+  // Register multi-display lookup and bind display 30 then display 20 (reverse order).
+  std::unordered_map<uint64_t, std::shared_ptr<display::Display>> displays = {
+      {10, display1},
+      {20, display2},
+      {30, display3},
+  };
+  manager_->SetDisplayLookup(
+      [&](display::DisplayId id) -> std::shared_ptr<display::Display> {
+        auto it = displays.find(id.value());
+        return it == displays.end() ? nullptr : it->second;
+      },
+      [&]() { return default_display; });
+
+  auto [c30, s30] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(30), std::move(s30)), ZX_OK);
+  auto [c20, s20] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(20), std::move(s20)), ZX_OK);
+
+  // GetFlatlandDisplaysForRendering() is deterministically sorted by DisplayId.
+  {
+    auto ordered = manager_->GetFlatlandDisplaysForRendering();
+    ASSERT_EQ(ordered.size(), 2u);
+    EXPECT_EQ(ordered[0]->display()->display_id(), display::DisplayId(20));
+    EXPECT_EQ(ordered[1]->display()->display_id(), display::DisplayId(30));
+  }
+
+  // Default display (10) is unbound -> GetPrimaryFlatlandDisplayForRendering() falls back to the
+  // lowest bound DisplayId (20).
+  {
+    auto primary_fallback = manager_->GetPrimaryFlatlandDisplayForRendering();
+    ASSERT_NE(primary_fallback, nullptr);
+    EXPECT_EQ(primary_fallback->display()->display_id(), display::DisplayId(20));
+  }
+
+  // One-arg CreateFlatlandDisplay() binds default_display (10), which then wins primary lookup.
+  auto [c10, s10] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  manager_->CreateFlatlandDisplay(std::move(s10));
+  {
+    auto primary_bound = manager_->GetPrimaryFlatlandDisplayForRendering();
+    ASSERT_NE(primary_bound, nullptr);
+    EXPECT_EQ(primary_bound->display()->display_id(), display::DisplayId(10));
+  }
+
+  // Remove unknown ID is a no-op.
+  manager_->OnDisplayRemoved(display::DisplayId(999));
+  EXPECT_EQ(manager_->GetFlatlandDisplaysForRendering().size(), 3u);
+
+  // Removing display 10 unclaims only display 10 and promotes default_display to 20.
+  EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(AtLeast(3));
+  displays.erase(10);
+  default_display = display2;
+  manager_->OnDisplayRemoved(display::DisplayId(10));
+  EXPECT_FALSE(display1->is_claimed());
+  EXPECT_TRUE(display2->is_claimed());
+  EXPECT_TRUE(display3->is_claimed());
+  EXPECT_EQ(manager_->GetFlatlandDisplayForRendering(display::DisplayId(10)), nullptr);
+  EXPECT_EQ(manager_->GetPrimaryFlatlandDisplayForRendering()->display()->display_id(),
+            display::DisplayId(20));
+
+  // Removing display 20 and promoting display 30 lets one-arg CreateFlatlandDisplay() bind a newly
+  // promoted default display after unclaiming it.
+  manager_->OnDisplayRemoved(display::DisplayId(20));
+  manager_->OnDisplayRemoved(display::DisplayId(30));
+  EXPECT_FALSE(display3->is_claimed());
+  default_display = display3;
+  auto [c30_rebind, s30_rebind] =
+      fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  manager_->CreateFlatlandDisplay(std::move(s30_rebind));
+  ASSERT_NE(manager_->GetFlatlandDisplayForRendering(display::DisplayId(30)), nullptr);
+
+  // Concurrent peer close + OnDisplayRemoved() must not trip FX_DCHECK(found) or double-remove.
+  c30_rebind.reset();
+  manager_->OnDisplayRemoved(display::DisplayId(30));
+  RunLoopUntil([this] { return manager_->GetAliveSessionCount() == 0; });
+}
+
 #undef PRESENT
 
 }  // namespace flatland::test

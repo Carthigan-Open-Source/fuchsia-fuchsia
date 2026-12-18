@@ -848,45 +848,6 @@
             ]
         },
         {
-            "path": "third_party/pigweed/backends/pw_function/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "config"
-            ]
-        },
-        {
-            "path": "third_party/pigweed/backends/pw_log/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "impl",
-                "log_sink",
-                "printf",
-                "pw_log",
-                "syslog"
-            ]
-        },
-        {
-            "path": "third_party/pigweed/bazel/freertos/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "freertos"
-            ]
-        },
-        {
-            "path": "third_party/pigweed/bazel/hal_driver/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "hal_driver"
-            ]
-        },
-        {
-            "path": "third_party/pigweed/bazel/pico-sdk/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "pico-sdk"
-            ]
-        },
-        {
             "path_prefix": "third_party/rust_crates/ask2patch/",
             "bug": "https://fxbug.dev/590197976",
             "comment": "Update `fx update-rustc-third-party` to use Fuchsia Rust wrappers (also https://fxbug.dev/587131950)."

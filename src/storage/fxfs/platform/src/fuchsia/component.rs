@@ -728,6 +728,7 @@ impl Component {
 #[cfg(test)]
 mod tests {
     use super::{Component, new_block_client};
+    use crate::fuchsia::remote_crypt::RemoteCrypt;
     use fidl::endpoints::{ClientEnd, Proxy};
     use fidl_fuchsia_fs::AdminMarker;
     use fidl_fuchsia_fs_startup::{
@@ -738,18 +739,22 @@ mod tests {
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_process_lifecycle::{LifecycleMarker, LifecycleProxy};
     use fuchsia_async as fasync;
-    use fuchsia_component_client::connect_to_protocol_at_dir_svc;
-    use fuchsia_fs::directory::readdir;
+    use fuchsia_component_client::{
+        connect_to_named_protocol_at_dir_root, connect_to_protocol_at_dir_svc,
+    };
+    use fuchsia_fs::directory::{open_directory, open_file, readdir};
     use futures::future::{BoxFuture, FusedFuture, FutureExt};
     use futures::{pin_mut, select};
     use fxfs::filesystem::FxFilesystem;
     use fxfs::object_store::transaction::{Options, lock_keys};
     use fxfs::object_store::volume::root_volume;
-    use fxfs::object_store::{NewChildStoreOptions, StoreOptions};
+    use fxfs::object_store::{HandleOptions, NewChildStoreOptions, ObjectStore, StoreOptions};
+    use fxfs_crypt::{CryptService, Services};
     use std::pin::Pin;
     use std::sync::Arc;
     use storage_device::DeviceHolder;
     use storage_device::block_device::BlockDevice;
+    use test_case::test_case;
     use test_vmo_backed_block_server::VmoBackedServer;
 
     async fn run_test(
@@ -1656,5 +1661,323 @@ mod tests {
         }
 
         check_filesystem(&block_server).await;
+    }
+
+    #[test_case(false; "unencrypted")]
+    #[test_case(true; "encrypted")]
+    #[fuchsia::test(threads = 2)]
+    async fn test_fsverity_driver_paging(encrypted: bool) {
+        const BLOCK_SIZE: u32 = 512;
+        const BLOCK_COUNT: u64 = 32768;
+        let backing_vmo = zx::Vmo::create(BLOCK_COUNT * BLOCK_SIZE as u64).unwrap();
+        let block_server = Arc::new(
+            VmoBackedServer::from_vmo(
+                BLOCK_SIZE,
+                backing_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            )
+            .expect("Failed to create VmoBackedServer"),
+        );
+
+        {
+            let fs = FxFilesystem::new_empty(DeviceHolder::new(
+                BlockDevice::new(
+                    new_block_client(block_server.connect())
+                        .await
+                        .expect("Unable to create block client"),
+                    false,
+                )
+                .await
+                .unwrap(),
+            ))
+            .await
+            .expect("FxFilesystem::new_empty failed");
+            fs.close().await.expect("close failed");
+        }
+
+        let crypt_scope = fasync::Scope::new();
+        let crypt_service = Arc::new(CryptService::new());
+        crypt_service.add_wrapping_key(0, vec![1u8; 32]).unwrap();
+        crypt_service.add_wrapping_key(1, vec![2u8; 32]).unwrap();
+        crypt_service.set_active_key(KeyPurpose::Data, 0).unwrap();
+        crypt_service.set_active_key(KeyPurpose::Metadata, 1).unwrap();
+        let make_crypt_client = || -> Option<ClientEnd<CryptMarker>> {
+            if !encrypted {
+                return None;
+            }
+            let (client, server) = fidl::endpoints::create_endpoints::<CryptMarker>();
+            let svc = crypt_service.clone();
+            crypt_scope.spawn(async move {
+                let _ = svc.handle_request(Services::Crypt(server.into_stream())).await;
+            });
+            Some(client)
+        };
+
+        let expected_a: Vec<u8> = (0..5000).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let expected_b: Vec<u8> = (0..5000).map(|i| ((i * 13 + 9) % 251) as u8).collect();
+        let salt_a = vec![0xAA; 8];
+
+        async fn run_with_component<F, Fut, R>(block_server: &Arc<VmoBackedServer>, body: F) -> R
+        where
+            F: FnOnce(fio::DirectoryProxy) -> Fut,
+            Fut: std::future::Future<Output = R>,
+        {
+            let (client_end, server_end) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            let mut component_task = Box::pin(
+                async {
+                    Component::new()
+                        .run(server_end.into_channel(), None)
+                        .await
+                        .expect("Failed to run component");
+                }
+                .fuse(),
+            );
+
+            let result = {
+                let startup_proxy = connect_to_protocol_at_dir_svc::<StartupMarker>(&client_end)
+                    .expect("Unable to connect to Startup");
+                let fs_admin_proxy = connect_to_protocol_at_dir_svc::<AdminMarker>(&client_end)
+                    .expect("Unable to connect to Admin");
+                let block_conn = block_server.connect();
+
+                let test_task = async move {
+                    startup_proxy
+                        .start(block_conn, &StartOptions::default())
+                        .await
+                        .expect("Start FIDL failed")
+                        .expect("Start failed");
+                    let res = body(client_end).await;
+                    fs_admin_proxy.shutdown().await.expect("shutdown failed");
+                    res
+                }
+                .fuse();
+                pin_mut!(test_task);
+                loop {
+                    select! {
+                        () = component_task => {},
+                        res = test_task => break res,
+                    }
+                }
+            };
+            component_task.await;
+            result
+        }
+
+        // Phase 1: Create verified files, test post-enable_verity transition (both immediate and
+        // deferred while a pre-verity child VMO is alive), CoW clones, xattrs, and attribute sync.
+        let mount_crypt = make_crypt_client();
+        let expected_a_ref = &expected_a;
+        let expected_b_ref = &expected_b;
+        let salt_a_ref = &salt_a;
+        let (expected_root_hash_a, file_b_object_id) =
+            run_with_component(&block_server, |client_end| async move {
+                let volumes_proxy = connect_to_protocol_at_dir_svc::<VolumesMarker>(&client_end)
+                    .expect("Unable to connect to Volumes");
+                drop(client_end);
+
+                let (vol_out_dir, vol_server) =
+                    fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                volumes_proxy
+                    .create(
+                        "verity_vol",
+                        vol_server,
+                        CreateOptions::default(),
+                        MountOptions { crypt: mount_crypt, ..Default::default() },
+                    )
+                    .await
+                    .expect("Create volume FIDL failed")
+                    .expect("Create volume failed");
+
+                let root_dir =
+                    open_directory(&vol_out_dir, "root", fio::PERM_READABLE | fio::PERM_WRITABLE)
+                        .await
+                        .expect("open root failed");
+
+                // Scenario A: Enable verity with no active child VMOs, then reopen RW.
+                let file_a = open_file(
+                    &root_dir,
+                    "file_a",
+                    fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+                )
+                .await
+                .expect("create file_a failed");
+                fuchsia_fs::file::write(&file_a, expected_a_ref).await.expect("write file_a");
+                file_a
+                    .enable_verity(&fio::VerificationOptions {
+                        hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                        salt: Some(salt_a_ref.clone()),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("enable_verity FIDL")
+                    .expect("enable_verity file_a");
+                let (_, immutable_attrs) = file_a
+                    .get_attributes(fio::NodeAttributesQuery::ROOT_HASH)
+                    .await
+                    .expect("get_attributes FIDL")
+                    .expect("get_attributes");
+                let root_hash_a = immutable_attrs.root_hash.expect("expected root_hash");
+                fuchsia_fs::file::close(file_a).await.expect("close file_a");
+
+                let file_b = open_file(
+                    &root_dir,
+                    "file_b",
+                    fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+                )
+                .await
+                .expect("create file_b failed");
+                fuchsia_fs::file::write(&file_b, expected_b_ref).await.expect("write file_b");
+                file_b
+                    .enable_verity(&fio::VerificationOptions {
+                        hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                        salt: Some(vec![]),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("enable_verity file_b FIDL")
+                    .expect("enable_verity file_b");
+                let (_, attrs_b) = file_b
+                    .get_attributes(fio::NodeAttributesQuery::ID)
+                    .await
+                    .expect("get_attributes file_b FIDL")
+                    .expect("get_attributes file_b");
+                let file_b_id = attrs_b.id.expect("expected object id");
+                fuchsia_fs::file::close(file_b).await.expect("close file_b");
+
+                (root_hash_a, file_b_id)
+            })
+            .await;
+
+        // Locate `file_b`'s first physical data block and corrupt 1 byte on disk in `backing_vmo`.
+        {
+            let fs = FxFilesystem::open(DeviceHolder::new(
+                BlockDevice::new(
+                    new_block_client(block_server.connect())
+                        .await
+                        .expect("Unable to create block client"),
+                    false,
+                )
+                .await
+                .unwrap(),
+            ))
+            .await
+            .expect("FxFilesystem::open failed");
+            let dev_offset = {
+                let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+                let store_crypt = make_crypt_client()
+                    .map(|c| Arc::new(RemoteCrypt::new(c)) as Arc<dyn fxfs_crypto::Crypt>);
+                let vol = root_vol
+                    .volume(
+                        "verity_vol",
+                        StoreOptions { crypt: store_crypt, ..StoreOptions::default() },
+                    )
+                    .await
+                    .expect("open verity_vol failed");
+                let handle =
+                    ObjectStore::open_object(&vol, file_b_object_id, HandleOptions::default())
+                        .await
+                        .expect("open_object file_b failed");
+                let extents = handle.device_extents().await.expect("device_extents failed");
+
+                // Compact the journal before corrupting `file_b`'s data block on disk so journal
+                // replay on remount does not treat the checksum mismatch as a torn write in the
+                // active journal tail and roll back `enable_verity`.
+                fs.journal().force_compact().await.expect("force_compact failed");
+                extents[0].device_range().start
+            };
+            fs.close().await.expect("fs.close failed");
+
+            let mut byte = [0u8; 1];
+            backing_vmo.read(&mut byte, dev_offset).expect("backing_vmo.read");
+            byte[0] ^= 0xFF;
+            backing_vmo.write(&byte, dev_offset).expect("backing_vmo.write");
+        }
+
+        // Phase 2: Remount `Component` from disk (`FxVolume::get_or_load_node`), verify fresh
+        // driver paging on `file_a` + lazy `get_attributes`, and verify `IO_DATA_INTEGRITY` on
+        // corrupted `file_b`.
+        let mount_crypt = make_crypt_client();
+        let expected_hash_ref = &expected_root_hash_a;
+        run_with_component(&block_server, |client_end| async move {
+            let volume_proxy = connect_to_named_protocol_at_dir_root::<VolumeMarker>(
+                &client_end,
+                "volumes/verity_vol",
+            )
+            .expect("connect VolumeMarker");
+            drop(client_end);
+            let (vol_out_dir, vol_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            volume_proxy
+                .mount(vol_server, MountOptions { crypt: mount_crypt, ..Default::default() })
+                .await
+                .expect("Mount FIDL failed")
+                .expect("Mount failed");
+
+            let root_dir =
+                open_directory(&vol_out_dir, "root", fio::PERM_READABLE | fio::PERM_WRITABLE)
+                    .await
+                    .expect("open root failed");
+
+            // `file_a` loaded fresh from disk must immediately use `"fxfs-verity-file"`.
+            let file_a = open_file(&root_dir, "file_a", fio::PERM_READABLE | fio::PERM_WRITABLE)
+                .await
+                .expect("open file_a after remount");
+            let vmo_a = file_a
+                .get_backing_memory(fio::VmoFlags::READ)
+                .await
+                .expect("get_backing_memory FIDL")
+                .map_err(zx::Status::err_from_raw)
+                .expect("get_backing_memory file_a after remount");
+            assert_eq!(vmo_a.get_name().unwrap().as_bstr(), "fxfs-verity-file");
+            let expected_a_len = expected_a_ref.len();
+            let read_a = fasync::unblock(move || {
+                let mut read_a = vec![0u8; expected_a_len];
+                vmo_a.read(&mut read_a, 0).expect("vmo_a.read after remount");
+                read_a
+            })
+            .await;
+            assert_eq!(read_a, *expected_a_ref);
+
+            let (_, immutable_attrs) = file_a
+                .get_attributes(
+                    fio::NodeAttributesQuery::VERITY_ENABLED
+                        | fio::NodeAttributesQuery::OPTIONS
+                        | fio::NodeAttributesQuery::ROOT_HASH,
+                )
+                .await
+                .expect("get_attributes FIDL")
+                .expect("get_attributes after remount");
+            assert_eq!(immutable_attrs.verity_enabled, Some(true));
+            assert_eq!(immutable_attrs.options.and_then(|o| o.salt), Some(salt_a_ref.clone()));
+            assert_eq!(immutable_attrs.root_hash.as_ref(), Some(expected_hash_ref));
+            fuchsia_fs::file::close(file_a).await.expect("close file_a");
+
+            // Corrupted `file_b` must report `ZX_ERR_IO_DATA_INTEGRITY` on both VMO page-in and
+            // FIDL stream reads.
+            let file_b = open_file(&root_dir, "file_b", fio::PERM_READABLE)
+                .await
+                .expect("open corrupted file_b");
+            let vmo_b = file_b
+                .get_backing_memory(fio::VmoFlags::READ)
+                .await
+                .expect("get_backing_memory file_b FIDL")
+                .map_err(zx::Status::err_from_raw)
+                .expect("get_backing_memory file_b");
+            assert_eq!(vmo_b.get_name().unwrap().as_bstr(), "fxfs-verity-file");
+            let vmo_b_res = fasync::unblock(move || {
+                let mut buf = [0u8; 64];
+                vmo_b.read(&mut buf, 0)
+            })
+            .await;
+            assert_eq!(vmo_b_res, Err(zx::Status::IO_DATA_INTEGRITY));
+
+            let stream_err = file_b
+                .read(64)
+                .await
+                .expect("file_b.read FIDL")
+                .map_err(zx::Status::err_from_raw)
+                .expect_err("corrupted stream read should fail");
+            assert_eq!(stream_err, zx::Status::IO_DATA_INTEGRITY);
+            fuchsia_fs::file::close(file_b).await.expect("close file_b");
+        })
+        .await;
     }
 }

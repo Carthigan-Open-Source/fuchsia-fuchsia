@@ -5,7 +5,8 @@
 #![recursion_limit = "512"]
 
 use anyhow::{Context, Error, bail};
-use fidl_fuchsia_power_cpu_manager::BoostMarker;
+use fidl_fuchsia_power_cpu as fcpu;
+use fidl_fuchsia_power_cpu_manager::{BoostMarker, BoostProxy};
 use fidl_fuchsia_sys2 as fsys;
 use fuchsia_inspect::Property;
 use starnix_core::device::DeviceOps;
@@ -28,6 +29,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+/// Parses `boot_notifier` module arguments.
+///
+/// `cpu_boost_secs=N` holds a `fuchsia.power.cpu.manager/Boost` for N seconds after boot, then
+/// releases cpu-manager's boot-time minimum frequency floor on every domain via
+/// `fuchsia.power.cpu/DomainController.ClearBootMinFrequency`. Without it, the boot floor is
+/// never released by Starnix.
 fn parse_args(args: &[&str]) -> Result<Option<zx::MonotonicDuration>, Error> {
     let mut cpu_boost_secs: Option<u32> = None;
     for &arg in args {
@@ -93,6 +100,53 @@ impl BootNotifier for SystemBootNotifier {
     }
 }
 
+async fn release_boot_min_frequency(domain_controller: &fcpu::DomainControllerProxy) {
+    let domains = match domain_controller.list_domains().await {
+        Ok(domains) => domains,
+        Err(e) => {
+            log_warn!(e:?; "Failed to list CPU domains while clearing boot min frequency");
+            return;
+        }
+    };
+    for domain_id in domains.into_iter().filter_map(|d| d.id) {
+        match domain_controller.clear_boot_min_frequency(domain_id).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                log_warn!(e:?; "Failed to clear boot min frequency for domain {domain_id}");
+            }
+            Err(e) => {
+                log_warn!(e:?; "FIDL error clearing boot min frequency for domain {domain_id}");
+            }
+        }
+    }
+}
+
+async fn run_boot_cpu_boost(
+    booster: Option<BoostProxy>,
+    connect_domain_controller: impl FnOnce() -> Option<fcpu::DomainControllerProxy>,
+    duration: zx::MonotonicDuration,
+) {
+    let token = match booster {
+        Some(booster) => match booster.boost().await {
+            Ok(Ok(token)) => Some(token),
+            e => {
+                log_warn!(e:?; "Failed to enable boot-time CPU boost");
+                None
+            }
+        },
+        None => None,
+    };
+    fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(duration)).await;
+    if let Some(domain_controller) = connect_domain_controller() {
+        log_info!("Clearing boot minimum CPU frequency");
+        release_boot_min_frequency(&domain_controller).await;
+    }
+    if let Some(token) = token {
+        log_info!("Disabling boot-time CPU boost");
+        drop(token);
+    }
+}
+
 impl BootedDevice {
     pub fn new(
         kernel: &Kernel,
@@ -101,30 +155,40 @@ impl BootedDevice {
         cpu_boost_duration: Option<zx::MonotonicDuration>,
     ) -> Result<Self, anyhow::Error> {
         if let Some(duration) = cpu_boost_duration {
-            match kernel.connect_to_protocol_at_container_svc::<BoostMarker>() {
+            let booster_client = match kernel.connect_to_protocol_at_container_svc::<BoostMarker>()
+            {
                 Ok(client_end) => {
                     log_info!("Enabling boot-time CPU boost");
-                    let booster = client_end.into_proxy();
-                    kernel.kthreads.spawn_future(
-                        move || async move {
-                            let token = match booster.boost().await {
-                                Ok(Ok(token)) => token,
-                                e => {
-                                    log_warn!(e:?; "Failed to enable boot-time CPU boost");
-                                    return;
-                                }
-                            };
-                            fuchsia_async::Timer::new(zx::MonotonicInstant::after(duration)).await;
-                            log_info!("Disabling boot-time CPU boost");
-                            drop(token);
-                        },
-                        "boot_cpu_boost",
-                    );
+                    Some(client_end)
                 }
                 Err(e) => {
                     log_warn!(e:?; "Failed to connect to cpu boost protocol");
+                    None
                 }
-            }
+            };
+            // Convert ClientEnd inside the spawned task so async channels bind to kernel.kthreads'
+            // executor, and connect to DomainController lazily once the timer expires so the
+            // channel does not remain open across the boot window.
+            kernel.kthreads.spawn_future(
+                move || async move {
+                    let booster = booster_client.map(|c| c.into_proxy());
+                    run_boot_cpu_boost(
+                        booster,
+                        || match fuchsia_component::client::connect_to_protocol::<
+                            fcpu::DomainControllerMarker,
+                        >() {
+                            Ok(proxy) => Some(proxy),
+                            Err(e) => {
+                                log_warn!(e:?; "Failed to connect to DomainController protocol");
+                                None
+                            }
+                        },
+                        duration,
+                    )
+                    .await;
+                },
+                "boot_cpu_boost",
+            );
         }
 
         Ok(Self { inner: Arc::new(Inner::new(booted_sender, inspect_node, SystemBootNotifier)) })
@@ -319,6 +383,9 @@ impl DeviceOps for BootedDevice {
 mod tests {
     use super::*;
     use diagnostics_assertions::{AnyProperty, assert_data_tree};
+    use fidl::Peered;
+    use fidl_fuchsia_power_cpu_manager::{BoostError, BoostRequest, BoostRequestStream};
+    use futures::TryStreamExt;
     use starnix_uapi::errno;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -516,5 +583,321 @@ mod tests {
         let overflow = b"overflow_phase; Exceeds MAX_BOOT_PHASES";
         assert_eq!(inner.file.write_phase(overflow), Err(errno!(ENOSPC)));
         assert!(receiver.try_recv().is_err());
+    }
+
+    async fn serve_fake_domain_controller(
+        mut stream: fcpu::DomainControllerRequestStream,
+        domains: Vec<fcpu::DomainInfo>,
+        mut on_clear: impl FnMut(u64) -> Result<(), fcpu::DomainControllerError>,
+    ) -> Vec<u64> {
+        let mut cleared_domains = Vec::new();
+        while let Some(req) = stream.try_next().await.unwrap() {
+            match req {
+                fcpu::DomainControllerRequest::ListDomains { responder } => {
+                    let _ = responder.send(&domains);
+                }
+                fcpu::DomainControllerRequest::ClearBootMinFrequency { domain_id, responder } => {
+                    cleared_domains.push(domain_id);
+                    let _ = responder.send(on_clear(domain_id));
+                }
+                other => panic!("unexpected domain controller request: {other:?}"),
+            }
+        }
+        cleared_domains
+    }
+
+    async fn serve_fake_boost(
+        mut stream: BoostRequestStream,
+        mut response: impl FnMut() -> Result<zx::EventPair, BoostError>,
+    ) -> usize {
+        let mut calls = 0;
+        while let Some(req) = stream.try_next().await.unwrap() {
+            match req {
+                BoostRequest::Boost { responder } => {
+                    calls += 1;
+                    let _ = responder.send(response());
+                }
+                other => panic!("unexpected boost request: {other:?}"),
+            }
+        }
+        calls
+    }
+
+    #[::fuchsia::test]
+    async fn test_release_boot_min_frequency_clears_all_domains() {
+        let (proxy, stream) =
+            fidl::endpoints::create_proxy_and_stream::<fcpu::DomainControllerMarker>();
+        let domains = vec![
+            fcpu::DomainInfo { id: Some(0), ..Default::default() },
+            fcpu::DomainInfo { id: None, ..Default::default() },
+            fcpu::DomainInfo { id: Some(1), ..Default::default() },
+        ];
+        // Ensure a per-domain failure does not skip clearing remaining domains.
+        let server = serve_fake_domain_controller(stream, domains, |domain_id| {
+            if domain_id == 0 { Err(fcpu::DomainControllerError::Internal) } else { Ok(()) }
+        });
+
+        let ((), cleared_domains) = futures::future::join(
+            async move {
+                release_boot_min_frequency(&proxy).await;
+            },
+            server,
+        )
+        .await;
+        assert_eq!(cleared_domains, vec![0, 1]);
+    }
+
+    #[::fuchsia::test]
+    fn test_run_boot_cpu_boost_clears_min_freq_before_dropping_token() {
+        let mut exec = fuchsia_async::TestExecutor::new_with_fake_time();
+        let (boost_proxy, boost_stream) = fidl::endpoints::create_proxy_and_stream::<BoostMarker>();
+        let (domain_proxy, domain_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fcpu::DomainControllerMarker>();
+
+        let (client_token, server_token) = zx::EventPair::create();
+        let mut client_token = Some(client_token);
+        let boost_seen = AtomicUsize::new(0);
+        let boost_server = serve_fake_boost(boost_stream, || {
+            boost_seen.fetch_add(1, Ordering::Relaxed);
+            Ok(client_token.take().unwrap())
+        });
+
+        let domains = vec![
+            fcpu::DomainInfo { id: Some(0), ..Default::default() },
+            fcpu::DomainInfo { id: Some(1), ..Default::default() },
+        ];
+        let connect_seen = AtomicUsize::new(0);
+        let clear_seen = AtomicUsize::new(0);
+        let domain_server = serve_fake_domain_controller(domain_stream, domains, |_| {
+            clear_seen.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                !server_token.is_closed().unwrap(),
+                "boot boost token dropped before ClearBootMinFrequency"
+            );
+            Ok(())
+        });
+
+        let duration = zx::MonotonicDuration::from_seconds(30);
+        let mut fut = std::pin::pin!(futures::future::join3(
+            run_boot_cpu_boost(
+                Some(boost_proxy),
+                || {
+                    connect_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(domain_proxy)
+                },
+                duration,
+            ),
+            boost_server,
+            domain_server,
+        ));
+
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(boost_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+        assert_eq!(clear_seen.load(Ordering::Relaxed), 0);
+        assert!(!server_token.is_closed().unwrap());
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(29));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+        assert_eq!(clear_seen.load(Ordering::Relaxed), 0);
+        assert!(!server_token.is_closed().unwrap());
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(1));
+        assert!(exec.wake_expired_timers());
+        let std::task::Poll::Ready(((), boost_calls, cleared_domains)) =
+            exec.run_until_stalled(&mut fut)
+        else {
+            panic!("run_boot_cpu_boost did not complete after duration elapsed");
+        };
+        assert_eq!(boost_calls, 1);
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(clear_seen.load(Ordering::Relaxed), 2);
+        assert_eq!(cleared_domains, vec![0, 1]);
+        assert!(server_token.is_closed().unwrap());
+    }
+
+    #[::fuchsia::test]
+    fn test_run_boot_cpu_boost_clears_min_freq_when_boost_unavailable() {
+        let mut exec = fuchsia_async::TestExecutor::new_with_fake_time();
+        let (boost_proxy, boost_stream) = fidl::endpoints::create_proxy_and_stream::<BoostMarker>();
+        let (domain_proxy, domain_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fcpu::DomainControllerMarker>();
+
+        let boost_seen = AtomicUsize::new(0);
+        let boost_server = serve_fake_boost(boost_stream, || {
+            boost_seen.fetch_add(1, Ordering::Relaxed);
+            Err(BoostError::NotSupported)
+        });
+        let domains = vec![fcpu::DomainInfo { id: Some(0), ..Default::default() }];
+        let connect_seen = AtomicUsize::new(0);
+        let domain_server = serve_fake_domain_controller(domain_stream, domains, |_| Ok(()));
+
+        let duration = zx::MonotonicDuration::from_seconds(30);
+        let mut fut = std::pin::pin!(futures::future::join3(
+            run_boot_cpu_boost(
+                Some(boost_proxy),
+                || {
+                    connect_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(domain_proxy)
+                },
+                duration,
+            ),
+            boost_server,
+            domain_server,
+        ));
+
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(boost_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(29));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(1));
+        assert!(exec.wake_expired_timers());
+        let std::task::Poll::Ready(((), boost_calls, cleared_domains)) =
+            exec.run_until_stalled(&mut fut)
+        else {
+            panic!("run_boot_cpu_boost did not complete after duration elapsed");
+        };
+        assert_eq!(boost_calls, 1);
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(cleared_domains, vec![0]);
+    }
+
+    #[::fuchsia::test]
+    fn test_run_boot_cpu_boost_without_boost_proxy_waits_and_clears_domains() {
+        let mut exec = fuchsia_async::TestExecutor::new_with_fake_time();
+        let (domain_proxy, domain_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fcpu::DomainControllerMarker>();
+
+        let domains = vec![fcpu::DomainInfo { id: Some(0), ..Default::default() }];
+        let connect_seen = AtomicUsize::new(0);
+        let domain_server = serve_fake_domain_controller(domain_stream, domains, |_| Ok(()));
+
+        let duration = zx::MonotonicDuration::from_seconds(30);
+        let mut fut = std::pin::pin!(futures::future::join(
+            run_boot_cpu_boost(
+                None,
+                || {
+                    connect_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(domain_proxy)
+                },
+                duration,
+            ),
+            domain_server,
+        ));
+
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(29));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(1));
+        assert!(exec.wake_expired_timers());
+        let std::task::Poll::Ready(((), cleared_domains)) = exec.run_until_stalled(&mut fut) else {
+            panic!("run_boot_cpu_boost did not complete after duration elapsed");
+        };
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(cleared_domains, vec![0]);
+    }
+
+    #[::fuchsia::test]
+    fn test_run_boot_cpu_boost_drops_token_when_domain_controller_closed() {
+        let mut exec = fuchsia_async::TestExecutor::new_with_fake_time();
+        let (boost_proxy, boost_stream) = fidl::endpoints::create_proxy_and_stream::<BoostMarker>();
+        let (domain_proxy, domain_server_end) =
+            fidl::endpoints::create_proxy::<fcpu::DomainControllerMarker>();
+        drop(domain_server_end);
+
+        let (client_token, server_token) = zx::EventPair::create();
+        let mut client_token = Some(client_token);
+        let boost_seen = AtomicUsize::new(0);
+        let boost_server = serve_fake_boost(boost_stream, || {
+            boost_seen.fetch_add(1, Ordering::Relaxed);
+            Ok(client_token.take().unwrap())
+        });
+        let connect_seen = AtomicUsize::new(0);
+
+        let duration = zx::MonotonicDuration::from_seconds(30);
+        let mut fut = std::pin::pin!(futures::future::join(
+            run_boot_cpu_boost(
+                Some(boost_proxy),
+                || {
+                    connect_seen.fetch_add(1, Ordering::Relaxed);
+                    Some(domain_proxy)
+                },
+                duration,
+            ),
+            boost_server,
+        ));
+
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(boost_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+        assert!(!server_token.is_closed().unwrap());
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(30));
+        assert!(exec.wake_expired_timers());
+        let std::task::Poll::Ready(((), boost_calls)) = exec.run_until_stalled(&mut fut) else {
+            panic!("run_boot_cpu_boost did not complete after duration elapsed");
+        };
+        assert_eq!(boost_calls, 1);
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 1);
+        assert!(server_token.is_closed().unwrap());
+    }
+
+    #[::fuchsia::test]
+    fn test_run_boot_cpu_boost_drops_token_when_domain_controller_unavailable() {
+        let mut exec = fuchsia_async::TestExecutor::new_with_fake_time();
+        let (boost_proxy, boost_stream) = fidl::endpoints::create_proxy_and_stream::<BoostMarker>();
+        let (client_token, server_token) = zx::EventPair::create();
+        let mut client_token = Some(client_token);
+        let boost_seen = AtomicUsize::new(0);
+        let boost_server = serve_fake_boost(boost_stream, || {
+            boost_seen.fetch_add(1, Ordering::Relaxed);
+            Ok(client_token.take().unwrap())
+        });
+        let connect_seen = AtomicUsize::new(0);
+
+        let duration = zx::MonotonicDuration::from_seconds(30);
+        let mut fut = std::pin::pin!(futures::future::join(
+            run_boot_cpu_boost(
+                Some(boost_proxy),
+                || {
+                    connect_seen.fetch_add(1, Ordering::Relaxed);
+                    None
+                },
+                duration,
+            ),
+            boost_server,
+        ));
+
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(boost_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+        assert!(!server_token.is_closed().unwrap());
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(29));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 0);
+        assert!(!server_token.is_closed().unwrap());
+
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_seconds(1));
+        assert!(exec.wake_expired_timers());
+        let std::task::Poll::Ready(((), boost_calls)) = exec.run_until_stalled(&mut fut) else {
+            panic!("run_boot_cpu_boost did not complete after duration elapsed");
+        };
+        assert_eq!(boost_calls, 1);
+        assert_eq!(connect_seen.load(Ordering::Relaxed), 1);
+        assert!(server_token.is_closed().unwrap());
     }
 }

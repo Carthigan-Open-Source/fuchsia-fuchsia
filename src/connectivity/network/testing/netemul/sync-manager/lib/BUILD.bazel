@@ -21,8 +21,7 @@ fx_cc_library(
         "counter_barrier.h",
         "sync_manager.h",
     ],
-    # Preserve unrestricted visibility from the original BUILD.gn target.
-    visibility = ["//:__subpackages__"],
+    visibility = ["//src/connectivity/network/testing/netemul/sync-manager:__pkg__"],
     deps = [
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-default",
@@ -42,10 +41,7 @@ fx_cc_test_binary(
         "barrier_unittest.cc",
         "bus_unittest.cc",
     ],
-    gn_output_name = "sync_test",
     tags = ["manual"],
-    # Preserve unrestricted visibility from the original BUILD.gn target.
-    visibility = ["//:__subpackages__"],
     deps = [
         ":sync_service",
         "//src/lib/fxl/test:gtest_main",

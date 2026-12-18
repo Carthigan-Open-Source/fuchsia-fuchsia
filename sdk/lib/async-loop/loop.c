@@ -35,10 +35,10 @@
 //   with the trap. These cannot be canceled.
 // * Bound interrupt handlers use the address of the `async_irq_t` object instance associated
 //   with the interrupt. These can be canceled and use `zx_interrupt_bind` with the option
-//   ZX_INTERRUPT_UNBIND - they do not use zx_port_cancel().
+//   ZX_INTERRUPT_UNBIND - they do not use zx_port_cancel_key().
 // * Paged VMO handlers use the address of the `async_paged_vmo_t` object instance associated
 //   with the VMO. These can be canceled and use `zx_pager_detach_vmo` - they do not use
-//   zx_port_cancel().
+//   zx_port_cancel_key().
 
 // The port wait key associated with the dispatcher's control messages for the port itself.
 #define KEY_PORT_CONTROL (0x0000F00000000001ull)
@@ -68,23 +68,21 @@ static zx_status_t async_loop_detach_paged_vmo(async_dispatcher_t* dispatcher,
 
 static const async_ops_t async_loop_ops = {
     .version = ASYNC_OPS_V2,
-    .v1 =
-        {
-            .now = async_loop_now,
-            .begin_wait = async_loop_begin_wait,
-            .cancel_wait = async_loop_cancel_wait,
-            .post_task = async_loop_post_task,
-            .cancel_task = async_loop_cancel_task,
-            .queue_packet = async_loop_queue_packet,
-            .set_guest_bell_trap = async_loop_set_guest_bell_trap,
-        },
-    .v2 =
-        {
-            .bind_irq = async_loop_bind_irq,
-            .unbind_irq = async_loop_unbind_irq,
-            .create_paged_vmo = async_loop_create_paged_vmo,
-            .detach_paged_vmo = async_loop_detach_paged_vmo,
-        },
+    .v1 = {
+        .now = async_loop_now,
+        .begin_wait = async_loop_begin_wait,
+        .cancel_wait = async_loop_cancel_wait,
+        .post_task = async_loop_post_task,
+        .cancel_task = async_loop_cancel_task,
+        .queue_packet = async_loop_queue_packet,
+        .set_guest_bell_trap = async_loop_set_guest_bell_trap,
+    },
+    .v2 = {
+        .bind_irq = async_loop_bind_irq,
+        .unbind_irq = async_loop_unbind_irq,
+        .create_paged_vmo = async_loop_create_paged_vmo,
+        .detach_paged_vmo = async_loop_detach_paged_vmo,
+    },
 };
 
 typedef struct thread_record {

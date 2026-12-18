@@ -20,8 +20,8 @@ import re
 import shutil
 import tempfile
 import types
-from collections.abc import Collection, Coroutine, Mapping, Sequence
-from typing import Any, Callable, Self, TypeVar
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
+from typing import Any, Self, TypeVar
 
 import bazel_labels
 import environment

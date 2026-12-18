@@ -8,7 +8,7 @@
 //! to a control group (for the duration of their lifetime).
 
 use crate::signals::{SignalInfo, send_freeze_signal};
-use crate::task::{Kernel, Pid, Task, TaskFlags, ThreadGroup, WaitQueue, Waiter};
+use crate::task::{Kernel, Pid, Task, TaskFlags, ThreadGroup};
 use crate::vfs::{FsStr, FsString, PathBuilder};
 use starnix_logging::{CATEGORY_STARNIX, log_warn, track_stub};
 use starnix_sync::{
@@ -810,9 +810,6 @@ struct CgroupState {
     /// If true, can no longer add children or tasks.
     deleted: bool,
 
-    /// Wait queue to thaw all blocked tasks in this cgroup.
-    wait_queue: WaitQueue,
-
     /// Controllers enabled in the parent's `cgroup.subtree_control` and available to this cgroup
     /// in `cgroup.controllers`.
     available_controllers: BTreeSet<ControllerType>,
@@ -850,14 +847,6 @@ impl CgroupState {
         }
     }
 
-    /// Creates a new Waiter that subscribes to the Cgroup's freezer WaitQueue. This `Waiter` can be
-    /// sent as a part of a `KernelSignal::Freeze` to freeze a `Task`.
-    fn create_freeze_waiter(&self) -> Waiter {
-        let waiter = Waiter::new();
-        self.wait_queue.wait_async(&waiter);
-        waiter
-    }
-
     // Goes through `processes` and remove processes that are no longer alive.
     fn update_processes(&mut self) {
         self.processes.retain(|pid| {
@@ -874,8 +863,7 @@ impl CgroupState {
             .into_iter()
             .filter(|task| task.is_running() && !task.flags().contains(TaskFlags::EXITED))
         {
-            send_freeze_signal(&task, self.create_freeze_waiter())
-                .expect("sending freeze signal should not fail");
+            send_freeze_signal(&task).expect("sending freeze signal should not fail");
         }
     }
 
@@ -883,15 +871,12 @@ impl CgroupState {
         if self.get_effective_freezer_state() != FreezerState::Frozen {
             return;
         }
-        // Create the waiter before locking `child` so we don't nest `WaitQueueImplLock` inside
-        // `TaskMutableStateLock`.
-        let waiter = self.create_freeze_waiter();
         let mut child_state = child.write();
         // Check `has_pending_freeze()` too: for `clone_thread`, the child is already in the
         // thread group, so a concurrent `freeze_thread_group` may have already enqueued one.
         debug_assert!(child.is_running() && !child_state.is_frozen());
         if !child.flags().contains(TaskFlags::EXITED) && !child_state.has_pending_freeze() {
-            child_state.enqueue_kernel_signal(KernelSignal::Freeze(waiter));
+            child_state.enqueue_kernel_signal(KernelSignal::Freeze);
         }
     }
 
@@ -902,7 +887,6 @@ impl CgroupState {
             .filter(|task| task.is_running() && !task.flags().contains(TaskFlags::EXITED))
         {
             task.write().thaw();
-            task.interrupt();
         }
     }
 
@@ -988,7 +972,12 @@ impl CgroupState {
                 freezer.refresh_frozen_duration();
                 freezer.frozen_start_time = None;
             }
-            self.wait_queue.notify_all();
+            for pid in self.processes.iter() {
+                let Ok(thread_group) = pid.get_thread_group() else {
+                    continue;
+                };
+                self.thaw_thread_group(&thread_group);
+            }
             for child in self.children.get_children() {
                 // This allow_subclass is safe because the lock is being acquired
                 // in a strictly top-down traversal of the Cgroup tree (from parent
@@ -1091,7 +1080,6 @@ impl Cgroup {
                 children: Default::default(),
                 processes: Default::default(),
                 deleted: false,
-                wait_queue: Default::default(),
                 available_controllers: Default::default(),
                 controllers,
             }),
@@ -1456,7 +1444,7 @@ mod test {
             assert!(thread.should_check_for_pending_signals());
             let thread_state = thread.read();
             let kernel_signals = thread_state.kernel_signals_for_test();
-            assert_matches!(kernel_signals.front(), Some(KernelSignal::Freeze(_)));
+            assert_matches!(kernel_signals.front(), Some(KernelSignal::Freeze));
         })
         .await;
     }
@@ -1546,11 +1534,55 @@ mod test {
             cgroup.freeze();
             assert_matches!(
                 leader.read().kernel_signals_for_test().front(),
-                Some(KernelSignal::Freeze(_))
+                Some(KernelSignal::Freeze)
             );
             assert!(exited_worker.read().kernel_signals_for_test().is_empty());
 
             cgroup.thaw();
+            assert!(leader.read().kernel_signals_for_test().is_empty());
+            assert!(!leader.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn cgroup_thaw_drains_pending_freeze_signals() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root = &kernel.cgroups.cgroup2;
+            let parent = root.new_child("parent".into()).expect("create parent cgroup");
+            let child = parent.new_child("child".into()).expect("create child cgroup");
+
+            let parent_proc = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_proc = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            parent.add_process(parent_proc.thread_group()).expect("add parent_proc");
+            child.add_process(child_proc.thread_group()).expect("add child_proc");
+
+            parent.freeze();
+            assert_eq!(parent_proc.read().kernel_signals_for_test().len(), 1);
+            assert_eq!(child_proc.read().kernel_signals_for_test().len(), 1);
+
+            // Thawing the parent drains pending freeze signals in both the parent and child.
+            parent.thaw();
+            assert!(parent_proc.read().kernel_signals_for_test().is_empty());
+            assert!(!parent_proc.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+            assert!(child_proc.read().kernel_signals_for_test().is_empty());
+            assert!(!child_proc.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+
+            // Re-freezing enqueues a single fresh freeze signal rather than stacking behind a
+            // stale one, and thawing the parent does not drain a self-frozen child.
+            parent.freeze();
+            child.freeze();
+            assert_eq!(parent_proc.read().kernel_signals_for_test().len(), 1);
+            assert_eq!(child_proc.read().kernel_signals_for_test().len(), 1);
+
+            parent.thaw();
+            assert!(parent_proc.read().kernel_signals_for_test().is_empty());
+            assert_eq!(child_proc.read().kernel_signals_for_test().len(), 1);
+
+            child.thaw();
+            assert!(child_proc.read().kernel_signals_for_test().is_empty());
+            assert!(!child_proc.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
         })
         .await;
     }

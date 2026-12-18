@@ -46,3 +46,11 @@ expect_includes("client_includes") {
     "//src/devices/tests/v2/dictionary-offers:*",
   ]
 }
+
+expect_includes("client_includes_no_driver_manager") {
+  includes = [ "client.shard.cml" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
+  ]
+}

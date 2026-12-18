@@ -14,8 +14,7 @@ import re
 import shlex
 import zipfile
 import zlib
-from collections.abc import Collection, Sequence
-from typing import Callable
+from collections.abc import Callable, Collection, Sequence
 
 import test_list_file
 

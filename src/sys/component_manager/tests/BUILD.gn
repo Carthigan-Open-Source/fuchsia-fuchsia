@@ -16,9 +16,7 @@ group("hermetic_tests") {
   testonly = true
   deps = [
     "attributed_logging:attributed-logging-test",
-    "boot:tests",
     "crash_introspect:tests",
-    "diagnostics:tests",
     "realm:tests",
     "rights:tests",
     "structured_config/client_integration/cpp_driver",

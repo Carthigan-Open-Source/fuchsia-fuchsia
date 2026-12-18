@@ -5,7 +5,7 @@
 import collections.abc
 import json
 import typing
-from typing import Iterable
+from collections.abc import Iterable
 
 Any = typing.Any
 

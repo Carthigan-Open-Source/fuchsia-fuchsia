@@ -285,6 +285,11 @@ zr::static_assert!(core::mem::align_of::<PortedStruct>() == 8);
 - Use `try_grow(&mut slice, new_len)` and `unsafe { try_shrink(&mut slice,
   new_len) }` for resizing slices.
 - Allocation fails with `kalloc::AllocError`; map it to `Status::NO_MEMORY`.
+- Assume a `kalloc::Box` is non-aliasing (unique): for `T: Unpin`, moving or
+  passing it asserts unique access (`T: !Unpin` suppresses unique retags on
+  move, as required for pinned self-referential types), and nothing writes
+  through the pointer from `Box::as_ptr` except inside an `UnsafeCell`. Writers
+  use `Box::as_mut_ptr`.
 
 ```rust
 let my_box = kalloc::Box::try_new(42u32).map_err(|_| Status::NO_MEMORY)?;
@@ -952,7 +957,9 @@ Reviewers and Coders must audit code against this checklist:
 52.  [ ] **Read-Only Provenance on Mutable Raw Pointers**: Mutable raw pointers
      (`*mut T`) are derived from `&mut T`, `UnsafeCell::get()`, `addr_of_mut!`,
      or existing `*mut T` pointers rather than cast from shared references
-     (`&T as *const T as *mut T`).
+     (`&T as *const T as *mut T`), and nothing is written through a
+     `kalloc::Box`'s `Box::as_ptr` pointer outside an `UnsafeCell` (writers use
+     `Box::as_mut_ptr`).
 53.  [ ] **Plain `//` Comments Above Item Declarations**: Declaration comments
      above functions, types, fields, and constants (including `pub(crate)` and
      private items not covered by `missing_docs`) use `///` doc comments rather

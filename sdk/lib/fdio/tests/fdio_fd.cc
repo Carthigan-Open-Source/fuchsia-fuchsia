@@ -14,6 +14,8 @@
 #include <unistd.h>
 #include <zircon/syscalls.h>
 
+#include <limits>
+
 #include <fbl/unique_fd.h>
 #include <zxtest/zxtest.h>
 
@@ -285,4 +287,34 @@ TEST(FileDescriptorTest, DupToSameFdSucceeds) {
   ssize_t length = strlen(message);
   ASSERT_EQ(length, write(fd, message, length));
   close(fd);
+}
+
+TEST(FileDescriptorTest, LseekHugeVmoOverflow) {
+  constexpr off_t kMaxOff = std::numeric_limits<off_t>::max();
+  const size_t page_size = zx_system_get_page_size();
+  const size_t huge_size = static_cast<size_t>(kMaxOff) + 1 + page_size;
+
+  zx::vmo huge_vmo;
+  ASSERT_OK(zx::vmo::create(huge_size, 0, &huge_vmo));
+  fbl::unique_fd huge_fd;
+  ASSERT_OK(fdio_fd_create(huge_vmo.release(), huge_fd.reset_and_get_address()));
+  ASSERT_TRUE(huge_fd.is_valid());
+
+  // Seeking to the end of a VMO larger than off_t::max() returns EINVAL.
+  errno = 0;
+  EXPECT_EQ(-1, lseek(huge_fd.get(), 0, SEEK_END));
+  EXPECT_ERRNO(EINVAL);
+
+  // Querying the current offset while past off_t::max() also returns EINVAL.
+  errno = 0;
+  EXPECT_EQ(-1, lseek(huge_fd.get(), 0, SEEK_CUR));
+  EXPECT_ERRNO(EINVAL);
+
+  // Landing on UINT64_MAX (which casts to -1 as off_t) must set errno to EINVAL.
+  errno = 0;
+  EXPECT_EQ(-1, lseek(huge_fd.get(), kMaxOff - static_cast<off_t>(page_size), SEEK_END));
+  EXPECT_ERRNO(EINVAL);
+
+  // SEEK_SET repositions cleanly after an overflow.
+  EXPECT_EQ(0, lseek(huge_fd.get(), 0, SEEK_SET));
 }

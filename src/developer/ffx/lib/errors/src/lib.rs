@@ -34,15 +34,6 @@ pub enum FfxError {
         target: Option<String>,
         exit_code: i32,
     },
-    #[cfg(not(target_os = "fuchsia"))]
-    #[error("{}", .err)]
-    #[trace(opaque)]
-    TargetConnectionError {
-        #[source]
-        err: Box<dyn std::error::Error + Send + Sync>,
-        target: Option<String>,
-        logs: Option<String>,
-    },
 }
 
 /// Constructs a user-facing `FfxError` containing an error string, with a default exit status code of 1.
@@ -156,8 +147,6 @@ impl IntoExitCode for FfxError {
             FfxError::TestingError => 254,
             #[cfg(not(target_os = "fuchsia"))]
             FfxError::OpenTargetError { exit_code, .. } => *exit_code,
-            #[cfg(not(target_os = "fuchsia"))]
-            FfxError::TargetConnectionError { .. } => 1,
         }
     }
 }

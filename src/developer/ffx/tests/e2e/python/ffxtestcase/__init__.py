@@ -6,7 +6,6 @@
 
 import logging
 import subprocess
-from typing import Tuple
 
 import fuchsia_base_test
 from honeydew.fuchsia_device import fuchsia_device
@@ -71,7 +70,7 @@ class FfxTestCase(fuchsia_base_test.FuchsiaBaseTest):
             _LOGGER.warning("FFX cmd failed. Stderr: %s", proc.stderr.decode())
             raise
 
-    def run_ffx_unchecked(self, args: list[str]) -> Tuple[int, str, str]:
+    def run_ffx_unchecked(self, args: list[str]) -> tuple[int, str, str]:
         """Run ffx in the specific way we need, not the standard Honeydew way.
         Also does not check for errors"""
         config = self.dut.ffx.config

@@ -198,11 +198,17 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
         mut stream: fblock::SessionRequestStream,
         offset_map: OffsetMap,
         block_size: u32,
+        read_only: bool,
     ) -> Result<(), Error> {
         let sm: &SessionManager<I> = orchestrator.as_ref().borrow();
         let max_blocks = sm.get_info().max_transfer_blocks();
-        let (helper, fifo) =
-            SessionHelper::new(orchestrator.clone(), offset_map, max_blocks, block_size)?;
+        let (helper, fifo) = SessionHelper::new(
+            orchestrator.clone(),
+            offset_map,
+            max_blocks,
+            block_size,
+            read_only,
+        )?;
         let (abort_handle, registration) = AbortHandle::new_pair();
         let (dropped_tx, dropped_rx) = async_oneshot::channel();
         let session = Arc::new(Session {
@@ -2327,6 +2333,7 @@ mod tests {
             fifo_stream,
             OffsetMap::empty(),
             BLOCK_SIZE,
+            false,
         )
         .await;
         assert_eq!(
@@ -2611,6 +2618,7 @@ mod tests {
             fifo_stream,
             OffsetMap::empty(),
             BLOCK_SIZE,
+            false,
         )
         .await;
         assert_eq!(
@@ -2724,6 +2732,103 @@ mod tests {
         .unwrap();
         assert!(signals.contains(zx::Signals::FIFO_PEER_CLOSED));
 
+        scope.cancel().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_requests_read_only_rejects_write_and_trim() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+        let server = Arc::new(crate::BlockServer::new(BLOCK_SIZE, session_manager.clone()));
+
+        let (proxy, stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+        let scope = fasync::Scope::new();
+        let server_clone = server.clone();
+        scope.spawn(async move {
+            let _ = server_clone.handle_requests_read_only(stream).await;
+        });
+
+        let info = proxy.get_info().await.unwrap().unwrap();
+        assert!(info.flags.contains(fblock::DeviceFlag::READONLY));
+
+        let (session_proxy, session_server) = create_proxy::<fblock::SessionMarker>();
+        proxy.open_session(session_server).unwrap();
+        let fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+            zx::Fifo::from(session_proxy.get_fifo().await.unwrap().unwrap());
+        let vmo = zx::Vmo::create(BLOCK_SIZE as u64).unwrap();
+        let vmo_id = session_proxy
+            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let requests = [
+            BlockFifoRequest {
+                command: BlockFifoCommand {
+                    opcode: fblock::BlockOpcode::Write.into_primitive(),
+                    ..Default::default()
+                },
+                reqid: 1,
+                vmoid: vmo_id.id,
+                length: 1,
+                dev_offset: 0,
+                ..Default::default()
+            },
+            BlockFifoRequest {
+                command: BlockFifoCommand {
+                    opcode: fblock::BlockOpcode::Trim.into_primitive(),
+                    ..Default::default()
+                },
+                reqid: 2,
+                vmoid: vmo_id.id,
+                length: 1,
+                dev_offset: 0,
+                ..Default::default()
+            },
+        ];
+        fifo.write(&requests).unwrap();
+
+        let mut responses = [BlockFifoResponse::default(); 2];
+        let mut received = 0;
+        while received < 2 {
+            fifo.wait_one(zx::Signals::FIFO_READABLE, zx::MonotonicInstant::INFINITE)
+                .to_result()
+                .unwrap();
+            received += fifo.read(&mut responses[received..]).unwrap().get();
+        }
+        assert_eq!(zx::Status::ok(responses[0].status), Err(zx::Status::ACCESS_DENIED));
+        assert_eq!(zx::Status::ok(responses[1].status), Err(zx::Status::ACCESS_DENIED));
+        assert!(rx.try_recv().is_err(), "write/trim should not reach callback interface");
+
+        // Reads must still be dispatched to the interface.
+        let read_req = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Read.into_primitive(),
+                ..Default::default()
+            },
+            reqid: 3,
+            vmoid: vmo_id.id,
+            length: 1,
+            dev_offset: 0,
+            ..Default::default()
+        };
+        fifo.write(&[read_req]).unwrap();
+        let dispatched = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(dispatched.operation, Operation::Read { device_block_offset: 0, .. }));
+        session_manager.complete_request(dispatched.request_id, Ok(()));
+        fifo.wait_one(zx::Signals::FIFO_READABLE, zx::MonotonicInstant::INFINITE)
+            .to_result()
+            .unwrap();
+        let mut read_resp = BlockFifoResponse::default();
+        assert_eq!(fifo.read(std::slice::from_mut(&mut read_resp)).unwrap().get(), 1);
+        assert_eq!(read_resp.reqid, 3);
+        assert_eq!(zx::Status::ok(read_resp.status), Ok(()));
+
+        drop(proxy);
+        drop(session_proxy);
+        let sm_for_term = session_manager.clone();
+        fasync::unblock(move || sm_for_term.terminate()).await;
         scope.cancel().await;
     }
 }

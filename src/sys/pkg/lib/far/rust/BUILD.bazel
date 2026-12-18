@@ -60,7 +60,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "fuchsia-archive_host_test",
     binary_name = "fuchsia-archive_test",
@@ -80,14 +79,12 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 fx_unittest_component(
     name = "unit-test-component",
     binary = ":fuchsia-archive_test",
     component_name = "fuchsia-archive-lib-test",
 )
 
-# @bazel2gn:skip
 fx_unittest_component(
     name = "invalid-fars-test-component",
     binary = ":reject-invalid-fars-test",
@@ -105,7 +102,6 @@ fx_package(
     ],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "fuchsia-archive-tests",
     package = ":fuchsia-archive-tests-package",

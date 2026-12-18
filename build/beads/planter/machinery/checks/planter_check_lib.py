@@ -30,6 +30,7 @@ EXCLUDED_GLOBAL_DIRS = {
 BAZEL_TEST_RULES = {
     "cc_test",
     "driver_bind_bytecode_test",
+    "fuzzer_package",
     "fx_bootfs_test",
     "fx_cc_test_binary",
     "fx_test",
@@ -54,7 +55,7 @@ BAZEL_TEST_RULES = {
 # `host_test` rule kinds, which `fx gen` discovers from `bazel_test_suite()`
 # patterns.
 DEVICE_TEST_RULES = frozenset(
-    {"fx_bootfs_test", "fx_test", "fx_unittest_package"}
+    {"fuzzer_package", "fx_bootfs_test", "fx_test", "fx_unittest_package"}
 )
 HOST_TEST_RULES = {
     "define_and_wrap_host_rust_test",
@@ -74,6 +75,7 @@ HOST_TEST_RULES = {
 # host_rustc_test, host_go_test, host_cc_test) need an `exclude_tests` entry instead.
 MANUAL_TAG_FORWARDING_TEST_RULES = {
     "driver_bind_bytecode_test",
+    "fuzzer_package",
     "fx_bootfs_test",
     "fx_test",
     "fx_unittest_package",
@@ -558,6 +560,18 @@ def git_ws_lines(git_root, args, repo_prefix="", timeout=None):
     )
 
 
+def git_pathspec_lines(
+    git_root, prefix_args, ws_path, repo_prefix="", timeout=None
+):
+    """Runs a pathspec-scoped `git` command in `git_root` for `ws_path`."""
+    spec = to_repo_pathspec(ws_path, repo_prefix)
+    if spec is None:
+        return []
+    return git_lines(
+        git_root, list(prefix_args) + ["--", spec], timeout=timeout
+    )
+
+
 def git_show(git_root, ref, ws_path, repo_prefix="", default="", timeout=None):
     """Reads `ws_path` at `ref` from `git_root`, translating `ws_path` via `repo_prefix`."""
     if not git_root or not ref:
@@ -846,6 +860,7 @@ def has_uncommitted_worktree_edits(workdir, target_dirs=None):
         path = to_workspace_path(raw_path, repo_prefix)
         if (
             path.startswith("third_party/bazel_vendor/")
+            or path.startswith("build/info/jiri_generated/")
             or "/__pycache__/" in path
             or path.startswith("__pycache__/")
             or path.endswith(".pyc")
@@ -1998,6 +2013,35 @@ def blank_comments(text):
     return strip_comments(text, blank=True)
 
 
+def gn_code(text):
+    """Blanks out GN `#` comments outside double-quoted strings, preserving offsets."""
+    if not text:
+        return ""
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            if c == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            in_str = c != '"'
+        elif c == '"':
+            in_str = True
+        elif c == "#":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 # Allow //docs/ `{% includecode %}` repoints that follow a BUILD.gn region tag into
 # BUILD.bazel. migration_sanity's includecode_region_tag_removed blocks removing a
 # doc-referenced `# [START x]` / `# [END x]` region from BUILD.gn, so a migration that moves
@@ -2567,34 +2611,47 @@ def find_bazel_test_pattern_groups(workdir):
         repo_dir = os.path.join(wdir, repo_rel) if repo_rel else wdir
         if repo_rel and not os.path.exists(os.path.join(repo_dir, ".git")):
             continue
-        try:
-            out = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    repo_dir,
-                    "grep",
-                    # A migration may add a new BUILD.gn with the area suite.
-                    "--untracked",
-                    "-l",
-                    "-E",
-                    r"\bbazel_test_suite\(",
-                    "--",
-                    "*.gn",
-                    "*.gni",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=300,
-                check=False,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            out = ""
+        # Query tracked files separately from untracked files: `git grep
+        # --untracked` prunes `.gitignore`-matched directories and silently
+        # omits force-tracked (`git add -f`) files inside them. Listing
+        # untracked non-ignored `.gn`/`.gni` files via `git ls-files` still
+        # discovers newly added area BUILD.gn files without grepping the
+        # tracked tree twice.
+        matched = set()
+        for git_args in (
+            [
+                "grep",
+                "-l",
+                "-E",
+                r"\bbazel_test_suite\(",
+                "--",
+                "*.gn",
+                "*.gni",
+            ],
+            [
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "*.gn",
+                "*.gni",
+            ],
+        ):
+            try:
+                out = subprocess.run(
+                    ["git", "-C", repo_dir, *git_args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                ).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = ""
+            matched.update(r.strip() for r in out.splitlines() if r.strip())
         rels += [
-            os.path.join(repo_rel, r.strip()) if repo_rel else r.strip()
-            for r in out.splitlines()
-            if r.strip()
+            os.path.join(repo_rel, r) if repo_rel else r
+            for r in sorted(matched)
         ]
     groups = []
     for rel in rels:
@@ -4972,3 +5029,360 @@ def is_host_test_data_consumed_via_rust_deps(
             ) and _matches_any_rust_callable(caller_clean, hop2_syms):
                 return True
     return False
+
+
+_MANIFEST_PROJECT_RE = re.compile(r"<project\b([^>]*)/?>", re.S)
+_MANIFEST_ATTR_RE = re.compile(r'\b(path|revision)\s*=\s*"([^"]+)"')
+_GN_ERROR_AT_RE = re.compile(r"(?:ERROR\s+at|See)\s+//([^\s:]+):\d+:\d+")
+_GN_PRIMARY_ERROR_AT_RE = re.compile(r"ERROR\s+at\s+//([^\s:]+):\d+:\d+")
+_GN_IMPORT_RE = re.compile(r'\bimport\(\s*"([^"$]+)"\s*\)')
+
+
+def find_skewed_jiri_subprojects(workdir):
+    """Collects nested jiri git subprojects whose HEAD differs from `manifests/`."""
+    if not workdir:
+        return []
+    manifests_dir = os.path.join(workdir, "manifests")
+    if not os.path.isdir(manifests_dir):
+        return []
+    pinned = {}
+    for root, dirnames, filenames in os.walk(manifests_dir):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        for fn in filenames:
+            if fn.endswith((".lock", ".json", ".md", ".py")):
+                continue
+            fpath = os.path.join(root, fn)
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as mf:
+                    txt = mf.read()
+            except OSError:
+                continue
+            if "<project" not in txt:
+                continue
+            txt = re.sub(r"<!--[\s\S]*?-->", "", txt)
+            for m_proj in _MANIFEST_PROJECT_RE.finditer(txt):
+                attrs = dict(_MANIFEST_ATTR_RE.findall(m_proj.group(1)))
+                sub_p = (attrs.get("path") or "").strip("/")
+                rev = (attrs.get("revision") or "").strip()
+                if (
+                    sub_p
+                    and sub_p != "."
+                    and re.fullmatch(r"[0-9a-f]{40}", rev)
+                ):
+                    pinned[sub_p] = rev
+    skewed = []
+    for sub_p, exp_rev in sorted(pinned.items()):
+        sub_abs = os.path.join(workdir, sub_p)
+        if not os.path.exists(os.path.join(sub_abs, ".git")):
+            continue
+        act_rev = git_output(
+            sub_abs, ["rev-parse", "HEAD"], default="", strip=True, timeout=5
+        )
+        if re.fullmatch(r"[0-9a-f]{40}", act_rev) and act_rev != exp_rev:
+            peeled_exp = git_output(
+                sub_abs,
+                ["rev-parse", "--verify", f"{exp_rev}^{{commit}}"],
+                default="",
+                strip=True,
+                timeout=5,
+            )
+            if peeled_exp != act_rev:
+                skewed.append((sub_p, act_rev, exp_rev))
+    return skewed
+
+
+def _collect_gn_and_imported_texts(workdir, gn_files, max_depth=2):
+    """Resolves literal GN `import(...)` targets up to `max_depth` hops from `gn_files`."""
+    seen = set()
+    frontier = [os.path.normpath(p).strip("/") for p in gn_files if p]
+    texts = []
+    touched_files = []
+    for _ in range(max_depth + 1):
+        next_frontier = []
+        for rel_p in frontier:
+            if not rel_p or rel_p in seen or rel_p.startswith(".."):
+                continue
+            seen.add(rel_p)
+            touched_files.append(rel_p)
+            try:
+                with open(
+                    os.path.join(workdir, rel_p),
+                    encoding="utf-8",
+                    errors="replace",
+                ) as gf:
+                    content = gf.read()
+            except OSError:
+                continue
+            if not content:
+                continue
+            texts.append(content)
+            cur_dir = os.path.dirname(rel_p)
+            for imp in _GN_IMPORT_RE.findall(gn_code(content)):
+                if imp.startswith("//"):
+                    imp_rel = os.path.normpath(imp[2:]).strip("/")
+                else:
+                    imp_rel = os.path.normpath(
+                        os.path.join(cur_dir, imp)
+                    ).strip("/")
+                if imp_rel not in seen and not imp_rel.startswith(".."):
+                    next_frontier.append(imp_rel)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return touched_files, "\n".join(texts)
+
+
+def unrelated_gn_jiri_subproject_skew(
+    output,
+    workdir,
+    changed_paths=(),
+    target_dirs=(),
+    change_base="HEAD",
+    git_root=None,
+    repo_prefix=None,
+    include_bazel_note=True,
+):
+    """Detects pre-existing `fx gen` failures in untouched GN files due to jiri skew."""
+    if not output or not workdir:
+        return None
+    primary_files = [
+        os.path.normpath(m.group(1)).strip("/")
+        for m in _GN_PRIMARY_ERROR_AT_RE.finditer(output)
+    ]
+    if not primary_files:
+        return None
+    if changed_paths is None:
+        raw_changed = changed_files(
+            workdir, change_base=change_base, target_dirs=target_dirs or None
+        )
+    else:
+        raw_changed = changed_paths
+    changed_set = {os.path.normpath(p).strip("/") for p in raw_changed if p}
+    if any(p == "manifests" or p.startswith("manifests/") for p in changed_set):
+        return None
+    if git_pathspec_lines(
+        workdir, ["diff", "--name-only", "HEAD"], "manifests"
+    ):
+        return None
+    tdirs = [os.path.normpath(d).strip("/") for d in (target_dirs or ()) if d]
+    if git_root is None or repo_prefix is None:
+        res_root, res_pref = resolve_git_context(
+            workdir, target_dirs=tdirs or None
+        )
+        if git_root is None:
+            git_root = res_root
+        if repo_prefix is None:
+            repo_prefix = res_pref
+    trace_files = list(
+        dict.fromkeys(
+            os.path.normpath(m.group(1)).strip("/")
+            for m in _GN_ERROR_AT_RE.finditer(output)
+        )
+    )
+    touched_files, combined_gn_txt = _collect_gn_and_imported_texts(
+        workdir, trace_files
+    )
+    same_git_root = bool(
+        git_root and os.path.realpath(git_root) == os.path.realpath(workdir)
+    )
+    for rel_f in touched_files:
+        if rel_f in changed_set:
+            return None
+        if git_pathspec_lines(
+            git_root,
+            ["diff", "--name-only", change_base],
+            rel_f,
+            repo_prefix=repo_prefix,
+        ):
+            return None
+        if (
+            not same_git_root
+            and to_repo_path(rel_f, repo_prefix) is None
+            and git_pathspec_lines(
+                workdir, ["diff", "--name-only", "HEAD"], rel_f
+            )
+        ):
+            return None
+        if any(rel_f == d or rel_f.startswith(d + "/") for d in tdirs):
+            return None
+    skewed = find_skewed_jiri_subprojects(workdir)
+    if not skewed:
+        return None
+    search_blob = output + "\n" + combined_gn_txt
+    matched = [
+        (sub_p, act_rev, exp_rev)
+        for sub_p, act_rev, exp_rev in skewed
+        if sub_p in search_blob
+    ]
+    if not matched:
+        return None
+    shown = ", ".join(
+        f"`{sp}` (at {act[:12]}, manifest pins {exp[:12]})"
+        for sp, act, exp in matched[:4]
+    )
+    base_msg = (
+        f"`fx gen` failed in untouched `//{primary_files[0]}` because jiri subproject(s) "
+        f"({shown}) do not match `manifests/` at `HEAD` (pre-existing workspace jiri skew)."
+    )
+    if not include_bazel_note:
+        return base_msg
+    return (
+        f"{base_msg} Do not edit `//{primary_files[0]}` or the subproject(s); "
+        "the changed packages are still verified by `shac_check` and the Bazel build steps."
+    )
+
+
+# Strip Go line and block comments outside string and raw-string literals.
+_GO_COMMENT_OR_STR_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|`[^`]*`)|//[^\n]*|/\*.*?\*/',
+    re.S,
+)
+
+
+def _strip_go_comments(go_src):
+    if not go_src:
+        return ""
+
+    def _repl(match):
+        if match.group(1) is not None:
+            return match.group(1)
+        return "\n" if "\n" in match.group(0) else " "
+
+    return _GO_COMMENT_OR_STR_RE.sub(_repl, go_src)
+
+
+def _unquote_go_string(lit):
+    if len(lit) >= 2 and (
+        (lit[0] == "`" and lit[-1] == "`") or (lit[0] == '"' and lit[-1] == '"')
+    ):
+        return lit[1:-1]
+    return lit
+
+
+# Extract top-level Go string `const` bindings (`ident -> value`) from Go source text.
+def extract_go_string_consts(go_src):
+    clean = _strip_go_comments(go_src)
+    if not clean:
+        return {}
+    consts = {}
+    single_re = re.compile(
+        r'\bconst\s+([A-Za-z_]\w*)(?:\s+string)?\s*=\s*("(?:\\.|[^"\\])*"|`[^`]*`)'
+    )
+    for m in single_re.finditer(clean):
+        consts[m.group(1)] = _unquote_go_string(m.group(2))
+    block_re = re.compile(
+        r'\bconst\s*\(((?:"(?:\\.|[^"\\])*"|`[^`]*`|[^)])*)\)',
+        re.S,
+    )
+    entry_re = re.compile(
+        r'(?m)^\s*([A-Za-z_]\w*)(?:\s+string)?\s*=\s*("(?:\\.|[^"\\])*"|`[^`]*`)'
+    )
+    for bm in block_re.finditer(clean):
+        for em in entry_re.finditer(bm.group(1)):
+            consts[em.group(1)] = _unquote_go_string(em.group(2))
+    return consts
+
+
+# Parse `bazelRuleToGNTemplate` from `build/tools/bazel2gn` Go sources, resolving Go
+# string `const` identifiers declared across the `bazel2gn` package.
+def parse_bazel2gn_rule_map(go_src):
+    clean = _strip_go_comments(go_src)
+    if not clean:
+        return {}
+    consts = extract_go_string_consts(clean)
+    m = re.search(
+        r"\bvar\s+(?:bazelRuleToGNTemplate|knownRules)\s*=\s*"
+        r'map\[string\][A-Za-z0-9_]+\s*\{((?:"(?:\\.|[^"\\])*"|`[^`]*`|[^}])*)\}',
+        clean,
+        re.S,
+    )
+    if m:
+        body = m.group(1)
+    elif not re.search(r"\b(?:package|func|var)\b", clean):
+        body = clean
+    else:
+        return {}
+    entry_re = re.compile(
+        r'(?:^|[{,])\s*(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))\s*:\s*'
+        r'(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))',
+        re.M,
+    )
+    out = {}
+    for em in entry_re.finditer(body):
+        lit_key, ident_key, lit_val, ident_val = em.groups()
+        rule_name = (
+            lit_key if lit_key is not None else consts.get(ident_key, "")
+        )
+        if not rule_name or not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*", rule_name
+        ):
+            continue
+        if lit_val is not None:
+            gn_tmpl = lit_val
+        elif (
+            ident_val == "noGNEquivalent"
+            or consts.get(ident_val) == "__NO_GN_EQUIVALENT__"
+        ):
+            gn_tmpl = "noGNEquivalent"
+        else:
+            gn_tmpl = consts.get(ident_val, ident_val)
+        out[rule_name] = gn_tmpl
+    return out
+
+
+# Read concatenated non-test `.go` sources from `build/tools/bazel2gn` in the worktree
+# or at `git_rev` so rule maps and cross-file Go constants resolve consistently.
+def read_bazel2gn_go_sources(workdir, git_rev=None):
+    rel_dir = "build/tools/bazel2gn"
+    if git_rev:
+        try:
+            ls_out = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    workdir,
+                    "ls-tree",
+                    "--name-only",
+                    git_rev,
+                    f"{rel_dir}/",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        specs = [
+            f"{git_rev}:{p.strip()}"
+            for p in ls_out.splitlines()
+            if p.strip().endswith(".go") and not p.strip().endswith("_test.go")
+        ]
+        if not specs:
+            return ""
+        try:
+            return subprocess.run(
+                ["git", "-C", workdir, "show", *specs],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    b2gn_dir = os.path.join(workdir, "build", "tools", "bazel2gn")
+    try:
+        names = sorted(os.listdir(b2gn_dir))
+    except OSError:
+        return ""
+    chunks = []
+    for fn in names:
+        if fn.endswith(".go") and not fn.endswith("_test.go"):
+            try:
+                with open(os.path.join(b2gn_dir, fn), encoding="utf-8") as gf:
+                    chunks.append(gf.read())
+            except OSError:
+                pass
+    return "\n".join(chunks)

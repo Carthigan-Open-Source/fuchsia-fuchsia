@@ -18,6 +18,8 @@ binary is not produced, if that's needed, it should be produced in a separate
 action, and this rule used with the resultant stripped binary.
 """
 
+load("@fuchsia_build_info//:args.bzl", "build_info_version")
+
 def _ffx_apply_version_impl(ctx):
     unversioned = ctx.file.unversioned_binary
     output_name = ctx.attr.output_name or ctx.attr.name
@@ -33,11 +35,20 @@ def _ffx_apply_version_impl(ctx):
     args.add(unversioned)
     args.add(versioned)
 
+    # When build_info_version is set (e.g. to the unique Buildbucket build ID on
+    # CI/CQ), build_version.bin changes on every build, making FfxApplyVersion a
+    # guaranteed remote cache miss. Run locally in that case to avoid shipping
+    # large ffx binaries to/from RBE for a fast llvm-objcopy section update,
+    # while keeping RBE enabled when build_info_version is empty (e.g. default
+    # developer builds where remote cache hits and remote stripping still help).
+    execution_requirements = {"no-remote": "1"} if build_info_version != "" else None
+
     ctx.actions.run(
         executable = ctx.executable._llvm_objcopy,
         arguments = [args],
         inputs = [unversioned, ctx.file._version_info, ctx.file._build_version],
         outputs = [versioned],
+        execution_requirements = execution_requirements,
         mnemonic = "FfxApplyVersion",
         progress_message = "Applying version to %s" % ctx.label,
     )

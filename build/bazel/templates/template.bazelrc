@@ -223,10 +223,12 @@ build --host_per_file_copt=external/googletest.*/.*@-Wno-undef,-Wno-character-co
 # third_party/android/platform/bootable/libbootloader/src,
 # third_party/android/platform/system/tools/mkbootimg/src,
 # third_party/boringssl/src, third_party/gflags/src, third_party/gfxstream/src,
-# third_party/github.com/ARM-software/HWCPipe/src, third_party/perfetto/src and
+# third_party/github.com/ARM-software/HWCPipe/src,
+# third_party/github.com/google/experimental-emboss-rust/src (and its compiler
+# and experimental Rust runtime subpackages), third_party/perfetto/src and
 # third_party/re2/src so that Fuchsia BUILD.bazel files can reference upstream
 # sources directly without crossing subpackage boundaries.
-common --deleted_packages=third_party/android/platform/bootable/libbootloader/src,third_party/android/platform/bootable/libbootloader/src/gbl,third_party/android/platform/bootable/libbootloader/src/gbl/libabr,third_party/android/platform/system/tools/mkbootimg/src,third_party/boringssl/src,third_party/boringssl/src/rust/bssl-macros,third_party/boringssl/src/rust/bssl-sys,third_party/gflags/src,third_party/gfxstream/src,third_party/gfxstream/src/host,third_party/github.com/ARM-software/HWCPipe/src,third_party/perfetto/src,third_party/perfetto/src/python,third_party/re2/src
+common --deleted_packages=third_party/android/platform/bootable/libbootloader/src,third_party/android/platform/bootable/libbootloader/src/gbl,third_party/android/platform/bootable/libbootloader/src/gbl/libabr,third_party/android/platform/system/tools/mkbootimg/src,third_party/boringssl/src,third_party/boringssl/src/rust/bssl-macros,third_party/boringssl/src/rust/bssl-sys,third_party/gflags/src,third_party/gfxstream/src,third_party/gfxstream/src/host,third_party/github.com/ARM-software/HWCPipe/src,third_party/github.com/google/experimental-emboss-rust/src,third_party/github.com/google/experimental-emboss-rust/src/compiler/back_end/cpp,third_party/github.com/google/experimental-emboss-rust/src/compiler/back_end/experimental/rust,third_party/github.com/google/experimental-emboss-rust/src/compiler/back_end/util,third_party/github.com/google/experimental-emboss-rust/src/compiler/front_end,third_party/github.com/google/experimental-emboss-rust/src/compiler/util,third_party/github.com/google/experimental-emboss-rust/src/runtime/experimental/rust,third_party/perfetto/src,third_party/perfetto/src/python,third_party/re2/src
 
 # Temporarily disable Starlark type syntax, which Bazel 8.9.0 enables by
 # default (`--experimental_starlark_type_syntax=true`). When enabled, the

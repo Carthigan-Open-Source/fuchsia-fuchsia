@@ -7,7 +7,7 @@
 
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::node::FxNode;
-use crate::fuchsia::volume::FxVolume;
+use crate::fuchsia::volume::{FxVolume, PurgeAction};
 use anyhow::{Error, anyhow, bail, ensure};
 use fuchsia_merkle::Hash;
 use fxfs::blob_metadata::{BlobMetadata, FxfsBlobMetadataExt};
@@ -220,17 +220,10 @@ impl FxNode for FxBlob {
 
     fn terminate(&self) {}
 
-    fn mark_to_be_purged(self: Arc<Self>) {
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         let old = self.open_count.fetch_or(PURGED, Ordering::Relaxed);
         assert!(old & PURGED == 0);
-        if old == 0 {
-            let store = self.handle.store();
-            store
-                .filesystem()
-                .ensure_local()
-                .graveyard()
-                .queue_tombstone_object(store.store_object_id(), self.object_id());
-        }
+        if old == 0 { PurgeAction::PurgeNow } else { PurgeAction::Defer }
     }
 }
 

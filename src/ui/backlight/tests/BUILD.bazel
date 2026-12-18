@@ -20,7 +20,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "backlight-test-bin",
     srcs = ["backlight-test.cc"],
-    gn_output_name = "backlight-test",
     tags = ["manual"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.backlight:fuchsia.hardware.backlight_cpp",

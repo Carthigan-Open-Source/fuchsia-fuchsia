@@ -591,4 +591,134 @@ TEST(InputOwnershipEvaluatorTest, ZeroAreaAndInvalidKoidGuards) {
   EXPECT_FALSE(evaluator.OnNewViewTreeSnapshot(invalid_root));
 }
 
+TEST(InputOwnershipEvaluatorTest, MultiDisplayForestRootDirectInputEligibility) {
+  // Synthetic MultiDisplayForestRoot (kRoot1A, 0x0 bounds) joining:
+  // - Display 1: kNode2 (1080x2342) -> kNode3 (1080x2342, registered Starnix view)
+  // - Display 2: kRoot4B (2152x2076) -> kNode5 (2152x2076)
+  auto make_forest_snapshot = []() {
+    Snapshot snapshot;
+    snapshot.root = kRoot1A;
+    snapshot.view_tree[kRoot1A] = ViewNode{
+        .parent = ZX_KOID_INVALID,
+        .children = {kNode2, kRoot4B},
+        .bounding_box = {.min = {0.f, 0.f}, .max = {0.f, 0.f}},
+        .is_focusable = true,
+        .is_multi_display_forest_root = true,
+        .view_ref = std::make_shared<const types::ViewRef>(fuchsia_ui_views::ViewRef{}),
+    };
+    snapshot.view_tree[kNode2] = NewViewNodeWithBounds(kRoot1A, {kNode3}, 1080.f, 2342.f);
+    snapshot.view_tree[kNode3] = NewViewNodeWithBounds(kNode2, {}, 1080.f, 2342.f);
+    snapshot.view_tree[kRoot4B] = NewViewNodeWithBounds(kRoot1A, {kNode5}, 2152.f, 2076.f);
+    snapshot.view_tree[kNode5] = NewViewNodeWithBounds(kRoot4B, {}, 2152.f, 2076.f);
+    return snapshot;
+  };
+
+  InputOwnershipEvaluator evaluator;
+  evaluator.RegisterViewRef(kNode3);
+  zx::event event = CreateEvent(static_cast<uint32_t>(InputOwnershipSignal::kDisplayPlatformOwned |
+                                                      InputOwnershipSignal::kInputPlatformOwned));
+  evaluator.SetOwnershipEvent(event);
+
+  // Eligible: kNode3 is fullscreen on Display 1 and Display 2 has an unbranched scene chain.
+  Snapshot eligible = make_forest_snapshot();
+  EXPECT_TRUE(evaluator.OnNewViewTreeSnapshot(eligible));
+  ExpectSignals(event, static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned),
+                static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned));
+
+  // Platform overlay added on Display 2 revokes direct client ownership.
+  Snapshot display2_overlay = make_forest_snapshot();
+  display2_overlay.view_tree[kRoot4B].children.insert(kNode7);
+  display2_overlay.view_tree[kNode7] = NewViewNodeWithBounds(kRoot4B, {}, 400.f, 400.f);
+  EXPECT_FALSE(evaluator.OnNewViewTreeSnapshot(display2_overlay));
+  ExpectSignals(event, static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned),
+                static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned));
+
+  // Overlay removed -> ownership returns to client.
+  EXPECT_TRUE(evaluator.OnNewViewTreeSnapshot(eligible));
+  ExpectSignals(event, static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned),
+                static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned));
+
+  // Non-fullscreen target on Display 1 revokes ownership.
+  Snapshot non_fullscreen = make_forest_snapshot();
+  non_fullscreen.view_tree[kNode3] = NewViewNodeWithBounds(kNode2, {}, 500.f, 500.f);
+  EXPECT_FALSE(evaluator.OnNewViewTreeSnapshot(non_fullscreen));
+  ExpectSignals(event, static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned),
+                static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned));
+
+  // Registering the synthetic forest root itself is never eligible, even if it has non-zero
+  // bounds and no children (directly reaching the `is_forest_root` guard).
+  {
+    Snapshot single_forest_root;
+    single_forest_root.root = kRoot1A;
+    single_forest_root.view_tree[kRoot1A] = ViewNode{
+        .parent = ZX_KOID_INVALID,
+        .children = {},
+        .bounding_box = {.min = {0.f, 0.f}, .max = {1080.f, 2342.f}},
+        .is_focusable = true,
+        .is_multi_display_forest_root = true,
+        .view_ref = std::make_shared<const types::ViewRef>(fuchsia_ui_views::ViewRef{}),
+    };
+    InputOwnershipEvaluator root_evaluator;
+    root_evaluator.RegisterViewRef(kRoot1A);
+    EXPECT_FALSE(root_evaluator.OnNewViewTreeSnapshot(single_forest_root));
+  }
+
+  // Forest snapshot where the registered target is Display 1's sole leaf view
+  // (`target_koid == display_root_koid`).
+  {
+    Snapshot display_root_target = make_forest_snapshot();
+    display_root_target.view_tree.erase(kNode3);
+    display_root_target.view_tree[kNode2].children.clear();
+
+    InputOwnershipEvaluator leaf_root_evaluator;
+    zx::event leaf_event = CreateEvent(static_cast<uint32_t>(
+        InputOwnershipSignal::kDisplayPlatformOwned | InputOwnershipSignal::kInputPlatformOwned));
+    leaf_root_evaluator.SetOwnershipEvent(leaf_event);
+    leaf_root_evaluator.RegisterViewRef(kNode2);
+    EXPECT_TRUE(leaf_root_evaluator.OnNewViewTreeSnapshot(display_root_target));
+    ExpectSignals(leaf_event, static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned),
+                  static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned));
+  }
+
+  // Three-level Display 1 chain (`kRoot1A -> kNode2 -> kNode8 -> kNode3`): unclipped is eligible,
+  // while an intermediate ancestor clipping Display 1's bounds revokes ownership.
+  {
+    Snapshot three_level = make_forest_snapshot();
+    three_level.view_tree[kNode2] = NewViewNodeWithBounds(kRoot1A, {kNode8}, 1080.f, 2342.f);
+    three_level.view_tree[kNode8] = NewViewNodeWithBounds(kNode2, {kNode3}, 1080.f, 2342.f);
+    three_level.view_tree[kNode3] = NewViewNodeWithBounds(kNode8, {}, 1080.f, 2342.f);
+    EXPECT_TRUE(evaluator.OnNewViewTreeSnapshot(three_level));
+    ExpectSignals(event, static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned),
+                  static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned));
+
+    Snapshot clipped_intermediate = three_level;
+    clipped_intermediate.view_tree[kNode8] = NewViewNodeWithBounds(kNode2, {kNode3}, 900.f, 2342.f);
+    EXPECT_FALSE(evaluator.OnNewViewTreeSnapshot(clipped_intermediate));
+    ExpectSignals(event, static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned),
+                  static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned));
+  }
+
+  // Overlay added on Display 1 revokes ownership.
+  {
+    Snapshot display1_overlay = make_forest_snapshot();
+    display1_overlay.view_tree[kNode2].children.insert(kNode9);
+    display1_overlay.view_tree[kNode9] = NewViewNodeWithBounds(kNode2, {}, 400.f, 400.f);
+    EXPECT_FALSE(evaluator.OnNewViewTreeSnapshot(display1_overlay));
+    ExpectSignals(event, static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned),
+                  static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned));
+  }
+
+  // Deeper overlay attached under `kNode5` on Display 2 revokes ownership.
+  {
+    EXPECT_TRUE(evaluator.OnNewViewTreeSnapshot(eligible));
+    Snapshot deeper_display2_overlay = make_forest_snapshot();
+    deeper_display2_overlay.view_tree[kNode5].children = {kNode10, kNode11};
+    deeper_display2_overlay.view_tree[kNode10] = NewViewNodeWithBounds(kNode5, {}, 2152.f, 2076.f);
+    deeper_display2_overlay.view_tree[kNode11] = NewViewNodeWithBounds(kNode5, {}, 400.f, 400.f);
+    EXPECT_FALSE(evaluator.OnNewViewTreeSnapshot(deeper_display2_overlay));
+    ExpectSignals(event, static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned),
+                  static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned));
+  }
+}
+
 }  // namespace view_tree::test

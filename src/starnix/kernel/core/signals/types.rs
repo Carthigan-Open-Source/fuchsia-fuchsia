@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::mm::{MemoryAccessor, MemoryAccessorExt};
-use crate::task::{CurrentTask, Pid, Task, ThreadGroupReadGuard, WaitQueue, Waiter};
+use crate::task::{CurrentTask, Pid, Task, ThreadGroupReadGuard, WaitQueue};
 use crate::time::IntervalTimerHandle;
 use fuchsia_rcu::RcuDroppable;
 use fuchsia_trace::{TraceCategoryContext, trace_site_t};
@@ -37,19 +37,19 @@ pub const SI_DETAIL_SIZE: usize = SI_MAX_SIZE_AS_USIZE - SI_HEADER_SIZE;
 /// Internal signal that cannot be masked, blocked or ignored.
 #[derive(Debug)]
 pub enum KernelSignal {
-    Freeze(Waiter),
+    Freeze,
 }
 
 /// Signal info wrapper around user and internal signals.
 pub enum KernelSignalInfo {
     User(SignalInfo),
-    Freeze(Waiter),
+    Freeze,
 }
 
 impl From<KernelSignal> for KernelSignalInfo {
     fn from(value: KernelSignal) -> Self {
         match value {
-            KernelSignal::Freeze(waiter) => KernelSignalInfo::Freeze(waiter),
+            KernelSignal::Freeze => KernelSignalInfo::Freeze,
         }
     }
 }

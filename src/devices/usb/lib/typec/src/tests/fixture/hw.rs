@@ -295,6 +295,7 @@ pub(in crate::tests) enum CallbackEvent {
 /// [`super::FakeTcpc`].
 pub(in crate::tests) struct HwState {
     pub(in crate::tests) raw_cc: CcStatus,
+    pub(in crate::tests) reset_role: RoleControl,
     pub(in crate::tests) presented_role: RoleControl,
     pub(in crate::tests) toggling: bool,
     pub(in crate::tests) vbus: FakeVbus,
@@ -320,16 +321,19 @@ pub(in crate::tests) struct HwState {
     pub(in crate::tests) clear_attached_attempts: usize,
     pub(in crate::tests) source_enabled_at_attach: Option<bool>,
     pub(in crate::tests) source_enabled_at_detach: Option<bool>,
+    pub(in crate::tests) last_attach_info: Option<crate::AttachInfo>,
+    pub(in crate::tests) last_reset_disabled: Option<bool>,
     pub(in crate::tests) reentrant_query_in_callbacks: bool,
     pub(in crate::tests) yield_in_callbacks: bool,
 }
 
 impl HwState {
-    pub(super) fn new(initial_cc: CcStatus, initial_role: RoleControl) -> Self {
+    pub(super) fn new(initial_cc: CcStatus, reset_role: RoleControl) -> Self {
         Self {
             raw_cc: initial_cc,
-            presented_role: initial_role,
-            toggling: initial_role.drp,
+            reset_role,
+            presented_role: reset_role,
+            toggling: reset_role.drp,
             vbus: FakeVbus::new(),
             faults: Faults::default(),
             discharge_mode: PowerRailMode::Normal,
@@ -353,6 +357,8 @@ impl HwState {
             clear_attached_attempts: 0,
             source_enabled_at_attach: None,
             source_enabled_at_detach: None,
+            last_attach_info: None,
+            last_reset_disabled: None,
             reentrant_query_in_callbacks: false,
             yield_in_callbacks: false,
         }
@@ -364,6 +370,7 @@ impl HwState {
     }
 
     pub(super) fn reset_hw(&mut self, role: RoleControl) {
+        self.reset_role = role;
         self.presented_role = role;
         self.toggling = role.drp;
         self.vbus.local_sourced = false;
@@ -385,6 +392,8 @@ impl HwState {
         self.discharge_write_attempts = 0;
         self.configure_attached_attempts = 0;
         self.clear_attached_attempts = 0;
+        self.last_attach_info = None;
+        self.last_reset_disabled = None;
     }
 }
 
@@ -400,9 +409,9 @@ pub(super) struct FakeTcpcHw {
 }
 
 impl FakeTcpcHw {
-    pub(super) fn new(initial_cc: CcStatus, initial_role: RoleControl) -> Self {
+    pub(super) fn new(initial_cc: CcStatus, reset_role: RoleControl) -> Self {
         Self {
-            state: Mutex::new(HwState::new(initial_cc, initial_role)),
+            state: Mutex::new(HwState::new(initial_cc, reset_role)),
             hooks: Mutex::new(HwHooks::default()),
             active_callbacks: Arc::new(AtomicUsize::new(0)),
             cc_read: Gate::new(),

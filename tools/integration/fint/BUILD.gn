@@ -48,14 +48,17 @@ if (is_host) {
     generate_pyi = true
   }
 
+  # TODO(https://fxbug.dev/597018763): Delete once Go fint is retired.
   bazel_host_tool("fint") {
-    bazel_target = ":fint"
-    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/fint_/fint"
+    bazel_target = ":fint_go"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/fint_go_/fint_go"
   }
 }
 
 group("tests") {
   testonly = true
+
+  # TODO(https://fxbug.dev/597018763): Remove once Go fint is retired.
   deps = [ ":fint_lib_tests($host_toolchain)" ]
 }
 

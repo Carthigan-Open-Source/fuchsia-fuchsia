@@ -210,7 +210,7 @@ class CompareCommandsQuery:
     gn: str = ""
     bazel: None | ConfiguredBazelLabel = None
     action_type: str = ACTION_RUSTC
-    source: T.Optional[str] = None
+    source: str | None = None
     allow_differences: bool = False
 
     def __post_init__(self) -> None:
@@ -368,9 +368,9 @@ def _matches_compile_action(
 def _matches_action_type(
     cmd: str,
     action_type: str,
-    source_file: T.Optional[str] = None,
-    expected_outputs: T.Optional[list[str]] = None,
-    tokens: T.Optional[list[str]] = None,
+    source_file: str | None = None,
+    expected_outputs: list[str] | None = None,
+    tokens: list[str] | None = None,
 ) -> bool:
     """Check whether a command matches the specified action type and criteria.
 

@@ -21,7 +21,7 @@ from honeydew.affordances.connectivity.thread.errors import (
 from honeydew.affordances.connectivity.thread.types import ThreadRole
 from honeydew.utils import serial_utils
 from nrf52840 import nrf52840_device
-from nrf52840.nrf52840_device import Nrf52840Device
+from nrf52840.nrf52840_device import Nrf52840Device, ThreadDeviceMode
 
 
 class _FakeAbortSignal(Exception):
@@ -507,7 +507,7 @@ class Nrf52840DeviceTests(unittest.TestCase):
             self.device.send_ot_cli_command("state", timeout=0.05)
 
     def test_join_and_leave_network(self) -> None:
-        self.mock_serial.readline.side_effect = [b"Done\r\n"] * 6
+        self.mock_serial.readline.side_effect = [b"Done\r\n"] * 7
         self.device.join_network("0e080000000000010000")
         self.device.leave_network()
         written_cmds = [
@@ -518,6 +518,7 @@ class Nrf52840DeviceTests(unittest.TestCase):
             written_cmds,
             [
                 "dataset set active 0e080000000000010000",
+                "mode rn",
                 "ifconfig up",
                 "thread start",
                 "thread stop",
@@ -525,6 +526,29 @@ class Nrf52840DeviceTests(unittest.TestCase):
                 "dataset clear",
             ],
         )
+
+    def test_join_network_explicit_modes(self) -> None:
+        for mode, expected_cmd in (
+            (ThreadDeviceMode.SED, "mode -"),
+            (ThreadDeviceMode.FTD, "mode rdn"),
+        ):
+            with self.subTest(mode=mode):
+                self.mock_serial.write.reset_mock()
+                self.mock_serial.readline.side_effect = [b"Done\r\n"] * 4
+                self.device.join_network("0e080000000000010000", mode=mode)
+                written_cmds = [
+                    call.args[0].decode("utf-8").strip()
+                    for call in self.mock_serial.write.call_args_list
+                ]
+                self.assertEqual(
+                    written_cmds,
+                    [
+                        "dataset set active 0e080000000000010000",
+                        expected_cmd,
+                        "ifconfig up",
+                        "thread start",
+                    ],
+                )
 
     def test_get_ipaddrs(self) -> None:
         self.mock_serial.readline.side_effect = [

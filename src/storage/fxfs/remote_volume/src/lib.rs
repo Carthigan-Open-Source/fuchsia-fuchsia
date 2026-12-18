@@ -871,11 +871,6 @@ impl SyncIoDirectory for LocalFxIoDirectory {
         // writes.
         Ok(())
     }
-
-    fn clone_proxy(&self) -> Result<Option<fio::DirectorySynchronousProxy>, zx::Status> {
-        // This directory is not backed by a FIDL connection.
-        Ok(None)
-    }
 }
 
 #[cfg(test)]
@@ -1911,6 +1906,7 @@ mod tests {
         let expected_encrypted = fio::FscryptPolicy {
             key_identifier: Some(WRAPPING_KEY_ID),
             flags: Some(fio::FscryptPolicyFlags::PAD_16),
+            filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
             ..Default::default()
         };
         let dir = root
@@ -1929,6 +1925,7 @@ mod tests {
         let expected_casefold = fio::FscryptPolicy {
             key_identifier: Some(CASEFOLD_WRAPPING_KEY_ID),
             flags: Some(CASEFOLD_FLAGS),
+            filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
             ..Default::default()
         };
         let casefold_dir = root
@@ -3119,12 +3116,11 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn directory_sync_and_clone_proxy() {
+    fn directory_sync() {
         let test_volume = TestVolume::new();
         let root = test_volume.volume().root();
         let dir = root.open_directory().expect("open_directory failed");
         assert_eq!(dir.sync(), Ok(()));
-        assert!(dir.clone_proxy().expect("clone_proxy failed").is_none());
     }
 
     /// Verifies that `op` blocks while a write lock is held on `object_id`, and completes once the

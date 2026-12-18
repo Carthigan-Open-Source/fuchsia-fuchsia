@@ -5,15 +5,21 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
+#include <lib/fdf/cpp/env.h>
+#include <lib/fdf/env.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/syslog/cpp/log_settings.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <limits>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -604,6 +610,169 @@ TEST_F(NetworkDeviceTest, InitFailsAfterTxQueueStarted) {
   impl_.info().rx_depth = 0;
   impl_.info().rx_threshold = 0;
   ASSERT_STATUS(CreateDevice(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(NetworkDeviceTest, CreateDoesNotLowerQueueThreadLimits) {
+  // Another device in the same driver host, created concurrently, may already have raised the
+  // limits of the queue threads' scheduler roles. Creating this device must not lower them, or the
+  // other device's queues could fail to get a dispatcher.
+  constexpr std::string_view kRoles[] = {
+      "fuchsia.devices.network.core.rx",
+      "fuchsia.devices.network.core.tx",
+  };
+  // Above the runtime's default limit, so that it is a raised limit.
+  constexpr uint32_t kRaisedLimit = 25;
+  for (std::string_view role : kRoles) {
+    ASSERT_OK(fdf_env_set_thread_limit(role.data(), role.size(), kRaisedLimit));
+  }
+  ASSERT_OK(CreateDevice());
+  for (std::string_view role : kRoles) {
+    EXPECT_GE(fdf_env_get_thread_limit(role.data(), role.size()), kRaisedLimit) << role;
+  }
+}
+
+TEST_F(NetworkDeviceTest, CreateRaisesQueueThreadLimits) {
+  constexpr std::string_view kRoles[] = {
+      "fuchsia.devices.network.core.rx",
+      "fuchsia.devices.network.core.tx",
+  };
+  for (std::string_view role : kRoles) {
+    ASSERT_OK(fdf_env_set_thread_limit(role.data(), role.size(), 1));
+  }
+  ASSERT_OK(CreateDevice());
+  for (std::string_view role : kRoles) {
+    EXPECT_EQ(fdf_env_get_thread_limit(role.data(), role.size()), 1u) << role;
+  }
+
+  FakeNetworkDeviceImpl second_impl;
+  zx::result second_device = second_impl.CreateChild(
+      DeviceInterfaceDispatchers(impl_dispatcher_, ifc_dispatcher_, port_dispatcher_));
+  ASSERT_OK(second_device);
+  for (std::string_view role : kRoles) {
+    EXPECT_EQ(fdf_env_get_thread_limit(role.data(), role.size()), 2u) << role;
+  }
+
+  libsync::Completion teardown;
+  second_device.value()->Teardown([&teardown] { teardown.Signal(); });
+  ASSERT_OK(teardown.Wait(TEST_DEADLINE));
+  second_impl.WaitReleased();
+}
+
+TEST_F(NetworkDeviceTest, CreateUncountsQueueWhenDispatcherFails) {
+  constexpr std::string_view kRoles[] = {
+      "fuchsia.devices.network.core.tx",
+      "fuchsia.devices.network.core.rx",
+  };
+  for (std::string_view role : kRoles) {
+    ASSERT_OK(fdf_env_set_scheduler_role_opts(role.data(), role.size(),
+                                              FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
+    ASSERT_STATUS(CreateDevice(), ZX_ERR_NOT_SUPPORTED) << role;
+    ASSERT_OK(fdf_env_set_scheduler_role_opts(role.data(), role.size(), 0));
+  }
+
+  // If either failed queue remained in num_instances_, creating one device would see instances > 1
+  // and raise the limit above 1.
+  for (std::string_view role : kRoles) {
+    ASSERT_OK(fdf_env_set_thread_limit(role.data(), role.size(), 1));
+  }
+  ASSERT_OK(CreateDevice());
+  for (std::string_view role : kRoles) {
+    EXPECT_EQ(fdf_env_get_thread_limit(role.data(), role.size()), 1u) << role;
+  }
+}
+
+TEST_F(NetworkDeviceTest, CreateDoesNotFailWithSiblingSyncDispatcher) {
+  // Deterministically reproduces the ZX_ERR_NO_RESOURCES failure (https://fxbug.dev/592668406):
+  // A racing queue creation that counted 2 instances raises the role's thread limit to 2 and
+  // registers its kAllowSyncCalls dispatcher (leaving num_threads_ == 1 and
+  // allow_sync_call_dispatchers_ == 1). Another creation that counted 1 must not lower the limit
+  // back to 1, or its own kAllowSyncCalls dispatcher creation fails with ZX_ERR_NO_RESOURCES.
+  constexpr std::string_view kRoles[] = {
+      "fuchsia.devices.network.core.tx",
+      "fuchsia.devices.network.core.rx",
+  };
+  for (std::string_view role : kRoles) {
+    int fake_owner = 0;
+    ASSERT_OK(fdf_env_set_thread_limit(role.data(), role.size(), 2));
+    fdf_env_add_allowed_scheduler_role_for_driver(&fake_owner, role.data(), role.size());
+    zx::result sibling_dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+        &fake_owner, fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "sibling-queue",
+        [](fdf_dispatcher_t*) {}, role);
+    ASSERT_OK(sibling_dispatcher) << role;
+
+    auto cleanup_sibling = fit::defer([&] {
+      libsync::Completion shutdown_done;
+      fdf_env::DriverShutdown shutdown;
+      ASSERT_OK(
+          shutdown.Begin(&fake_owner, [&shutdown_done](const void*) { shutdown_done.Signal(); }));
+      shutdown_done.Wait();
+      sibling_dispatcher->reset();
+    });
+
+    EXPECT_OK(CreateDevice()) << role;
+    if (device_) {
+      libsync::Completion teardown;
+      device_->Teardown([&teardown] { teardown.Signal(); });
+      ASSERT_OK(teardown.Wait(TEST_DEADLINE));
+      impl_.WaitReleased();
+      device_ = nullptr;
+    }
+  }
+}
+
+TEST_F(NetworkDeviceTest, ConcurrentCreateDevices) {
+  // Exercises concurrent multi-device creation (such as a multi-port NIC binding several
+  // network-device instances in one driver host) across fresh scheduler-role thread pools.
+  constexpr size_t kNumDevices = 3;
+  constexpr size_t kRounds = 30;
+
+  for (size_t round = 0; round < kRounds; ++round) {
+    std::array<std::unique_ptr<OwnedDeviceInterfaceDispatchers>, kNumDevices> dispatchers;
+    std::array<std::unique_ptr<FakeNetworkDeviceImpl>, kNumDevices> impls;
+    std::array<zx::result<std::unique_ptr<NetworkDeviceInterface>>, kNumDevices> results = {
+        zx::error(ZX_ERR_INTERNAL),
+        zx::error(ZX_ERR_INTERNAL),
+        zx::error(ZX_ERR_INTERNAL),
+    };
+    for (size_t i = 0; i < kNumDevices; ++i) {
+      zx::result d = OwnedDeviceInterfaceDispatchers::Create();
+      ASSERT_OK(d);
+      dispatchers[i] = std::move(d.value());
+      impls[i] = std::make_unique<FakeNetworkDeviceImpl>();
+    }
+
+    std::atomic<size_t> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kNumDevices);
+    for (size_t i = 0; i < kNumDevices; ++i) {
+      threads.emplace_back([&, i] {
+        ready.fetch_add(1, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        results[i] = impls[i]->CreateChild(dispatchers[i]->Unowned());
+      });
+    }
+    while (ready.load(std::memory_order_acquire) < kNumDevices) {
+      std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (std::thread& t : threads) {
+      t.join();
+    }
+
+    for (size_t i = 0; i < kNumDevices; ++i) {
+      EXPECT_OK(results[i]) << "round=" << round << " device=" << i;
+      if (results[i].is_ok()) {
+        libsync::Completion teardown;
+        results[i].value()->Teardown([&teardown] { teardown.Signal(); });
+        ASSERT_OK(teardown.Wait(TEST_DEADLINE));
+        impls[i]->WaitReleased();
+        results[i].value().reset();
+      }
+      dispatchers[i]->ShutdownSync();
+    }
+  }
 }
 
 class PrepareVmoCallbackParamTest : public NetworkDeviceTest,

@@ -11,7 +11,7 @@ This tool provides CLI commands to query diagnostic plugins and analyze performa
 import argparse
 import logging
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
 import result_formatter
 from app_launch import AppLaunchPlugin

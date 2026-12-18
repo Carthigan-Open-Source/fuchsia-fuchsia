@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 import("//build/python/python_library.gni")
+import("//build/python/python_mobly_test.gni")
+import("//build/testing/environments.gni")
 
 if (is_host) {
   python_library("thread_border_router_base_test") {
@@ -18,9 +20,18 @@ if (is_host) {
       "//third_party/mobly",
     ]
   }
+
+  python_mobly_test("border_routing_test") {
+    main_source = "border_routing_test.py"
+    libraries = [
+      ":thread_border_router_base_test",
+      "//src/testing/end_to_end/honeydew",
+    ]
+    environments = [ thread_sherlock_ap_env ]
+  }
 }
 
 group("tests_for_fyi") {
   testonly = true
-  public_deps = []
+  public_deps = [ ":border_routing_test($host_toolchain)" ]
 }

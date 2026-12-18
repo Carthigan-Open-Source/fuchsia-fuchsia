@@ -11,6 +11,7 @@
 #include <lib/zx/time.h>
 
 #include <functional>
+#include <memory>
 
 #include "src/ui/scenic/lib/display/display_manager.h"
 
@@ -23,8 +24,11 @@ class VsyncSource : public fidl::Server<fuchsia_ui_display_singleton::VsyncSourc
  public:
   VsyncSource(async_dispatcher_t* dispatcher, DisplayManager& display_manager,
               fidl::ServerEnd<fuchsia_ui_display_singleton::VsyncSource> server_end,
-              std::function<void(fidl::UnbindInfo unbind_info)> close_handler);
+              std::function<void(fidl::UnbindInfo unbind_info)> close_handler,
+              std::optional<DisplayId> target_display_id = std::nullopt);
   ~VsyncSource() override;
+
+  std::optional<DisplayId> target_display_id() const { return target_display_id_; }
 
  private:
   // `fuchsia_ui_display_singleton::VsyncSource`
@@ -36,11 +40,14 @@ class VsyncSource : public fidl::Server<fuchsia_ui_display_singleton::VsyncSourc
   void OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                display::WireConfigStamp displayed_config_stamp);
 
+  std::shared_ptr<Display> ResolveDisplay() const;
   void UpdateVsyncCallbackRegistration(bool enabled);
   bool vsync_enabled() const;
 
   fidl::ServerBinding<fuchsia_ui_display_singleton::VsyncSource> binding_;
   DisplayManager& display_manager_;
+  const std::optional<DisplayId> target_display_id_;
+  std::weak_ptr<Display> registered_display_;
   std::optional<Display::VsyncCallbackId> callback_id_;
 };
 

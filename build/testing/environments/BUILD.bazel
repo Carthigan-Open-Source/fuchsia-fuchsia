@@ -14,6 +14,7 @@ There are no targets for the environment lists in environments.gni:
 """
 
 load("@fuchsia_build_info//:args.bzl", "target_cpu")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load(
     "//build/bazel/rules/testing:fx_test_environment.bzl",
     "fx_test_environment",
@@ -325,6 +326,22 @@ fx_test_environment(
         "host_device_type": host_device_types.gcp_c4a_highmem_96_bm,
     },
     visibility = ["//bundles/buildbot:__subpackages__"],
+)
+
+fx_test_environment(
+    name = "linux_env",
+    dimensions = select({
+        "@platforms//cpu:arm64": {
+            "cpu": "arm64",
+            "os": "Linux",
+        },
+        "@platforms//cpu:x86_64": {
+            "cpu": "x64",
+            "os": "Linux",
+        },
+    }),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fx_test_environment(

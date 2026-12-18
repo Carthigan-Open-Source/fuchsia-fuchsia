@@ -1,0 +1,20 @@
+{
+    "gn_imports": [
+        "//third_party/github.com/google/experimental-emboss-rust/build_defs.gni"
+    ],
+    "rules": {
+        "emboss_rust_library": {
+            "gn_template": "emboss_rust_library",
+            "attr_map": {
+                "srcs": "sources",
+                "rustc_flags": "rustflags"
+            },
+            "attr_transformers": {
+                "srcs": "file_paths",
+                "imports": "file_paths",
+                "deps": "deps",
+                "visibility": "visibility"
+            }
+        }
+    }
+}

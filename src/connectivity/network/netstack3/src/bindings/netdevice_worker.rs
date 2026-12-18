@@ -229,7 +229,7 @@ impl NetdeviceWorker {
                     let lease = match r {
                         Ok(l) => l,
                         Err(e) => {
-                            error!("error watching rx leases: {e:?}");
+                            error!("stopped watching rx leases due to error: {e:?}");
                             return;
                         }
                     };

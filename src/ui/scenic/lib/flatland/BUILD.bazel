@@ -7,6 +7,93 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 package(default_applicable_licenses = ["//:license"])
 
 fx_cc_library(
+    name = "flatland",
+    srcs = [
+        "flatland.cc",
+        "flatland_display.cc",
+        "flatland_factory.cc",
+        "flatland_manager.cc",
+        "flatland_presenter_impl.cc",
+        "flatland_session_types.cc",
+        "global_matrix_data.cc",
+        "global_resolved_layers.cc",
+        "global_topology_data.cc",
+        "link_system.cc",
+        "scene_dumper.cc",
+        "transform_graph.cc",
+        "transform_handle.cc",
+        "trusted_flatland_factory.cc",
+        "uber_struct_system.cc",
+    ],
+    hdrs = [
+        "flatland.h",
+        "flatland_config.h",
+        "flatland_display.h",
+        "flatland_factory.h",
+        "flatland_manager.h",
+        "flatland_presenter.h",
+        "flatland_presenter_impl.h",
+        "flatland_session_types.h",
+        "global_matrix_data.h",
+        "global_resolved_layers.h",
+        "global_topology_data.h",
+        "hanging_get_helper.h",
+        "link_system.h",
+        "scene_dumper.h",
+        "transform_graph.h",
+        "transform_handle.h",
+        "trusted_flatland_factory.h",
+        "uber_struct.h",
+        "uber_struct_system.h",
+    ],
+    build_flags = ["//src/ui/scenic/lib/utils:pmr_stack_arena_config"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # flatland_presenter_impl.cc and trusted_flatland_factory.cc lack a trailing
+    # newline and //src/ui/lib/escher does not propagate -Wno-newline-eof in
+    # Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = [
+        "//sdk/lib/scheduler/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fsl",
+    ],
+    # TODO(https://fxbug.dev/446717362): Scenic also has a display:: namespace.
+    tags = ["assert_no_deps=//src/graphics/display/lib:__subpackages__"],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/flatland/engine:__pkg__",
+        "//src/ui/scenic/lib/flatland/tests:__pkg__",
+    ],
+    deps = [
+        ":flatland_types",
+        "//:glm",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.color:fuchsia.ui.display.color_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/fit",
+        "//src/lib/containers/cpp",
+        "//src/lib/fxl",
+        # TODO(https://fxbug.dev/42134663): this dependency should be broken down into smaller libraries,
+        # since it is currently only used for escher::FenceQueue.
+        "//src/ui/lib/escher",
+        "//src/ui/scenic/lib/display",
+        "//src/ui/scenic/lib/flatland/buffers",
+        "//src/ui/scenic/lib/flatland/image_import",
+        "//src/ui/scenic/lib/scenic/util",
+        "//src/ui/scenic/lib/scheduling:frame_scheduler_interface",
+        "//src/ui/scenic/lib/scheduling:present_helpers",
+        "//src/ui/scenic/lib/types",
+        "//src/ui/scenic/lib/utils",
+        "//src/ui/scenic/lib/view_tree:view_tree_snapshot",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "image_formats",
     srcs = ["image_formats.cc"],
     hdrs = ["image_formats.h"],

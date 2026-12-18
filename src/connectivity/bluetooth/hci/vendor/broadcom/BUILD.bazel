@@ -12,5 +12,5 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/bt-hci-broadcom.cm",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )

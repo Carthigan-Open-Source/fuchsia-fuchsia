@@ -227,5 +227,18 @@ TEST(PciAllocationTest, RegionTypeNone) {
   EXPECT_EQ(allocator.type(), type);
 }
 
+TEST(PciAllocationTest, InvalidResourceReturnsBadHandle) {
+  fdf_testing::ScopedGlobalLogger logger;
+  const size_t page_size = zx_system_get_page_size();
+  auto allocation = std::make_unique<FakeAllocation>(
+      fuchsia_hardware_pci_root::AddressSpace::kMemory, 0, page_size, zx::resource());
+  EXPECT_STATUS(allocation->PciAllocation::CreateVmo(page_size), ZX_ERR_BAD_HANDLE);
+  EXPECT_STATUS(allocation->PciAllocation::CreateResource(), ZX_ERR_BAD_HANDLE);
+
+  PciRegionAllocator allocator;
+  ASSERT_OK(allocator.SetParentAllocation(std::move(allocation)));
+  EXPECT_STATUS(allocator.Allocate(std::nullopt, page_size), ZX_ERR_BAD_HANDLE);
+}
+
 }  // namespace
 }  // namespace pci

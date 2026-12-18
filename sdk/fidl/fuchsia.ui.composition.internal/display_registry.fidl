@@ -1,0 +1,56 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fuchsia.ui.composition.internal;
+
+using fuchsia.hardware.display.types;
+using fuchsia.ui.composition;
+using fuchsia.ui.display.singleton;
+using zx;
+
+const MAX_DISPLAYS uint32 = 16;
+
+/// Metadata describing a single hardware display exposed by Scenic.
+@available(added=HEAD)
+type DisplayDescriptor = table {
+    1: display_id fuchsia.hardware.display.types.DisplayId;
+    2: metrics fuchsia.ui.display.singleton.Metrics;
+    3: is_primary bool;
+    4: power_mode fuchsia.ui.display.singleton.PowerMode;
+};
+
+/// Multi-display discovery, power control, VSync binding, and FlatlandDisplay
+/// creation for trusted platform clients (e.g. SceneManager, HWC3).
+@discoverable
+@available(added=HEAD)
+open protocol DisplayRegistry {
+    /// Hanging-get returning the current list of connected displays on the
+    /// initial call and whenever displays are added, removed, or change
+    /// power mode.
+    ///
+    /// Note: `WatchDisplays()` does not wake when a display's
+    /// `recommended_device_pixel_ratio` changes (e.g. via
+    /// `FlatlandDisplay.SetDevicePixelRatio()`); watchers will observe the
+    /// updated DPR on the next topology or power-mode event.
+    flexible WatchDisplays() -> (table {
+        1: displays vector<DisplayDescriptor>:MAX_DISPLAYS;
+    });
+
+    /// Controls the power state of a specific display.
+    flexible SetPowerMode(struct {
+        display_id fuchsia.hardware.display.types.DisplayId;
+        power_mode fuchsia.ui.display.singleton.PowerMode;
+    }) -> () error zx.Status;
+
+    /// Binds a `VsyncSource` channel to a specific hardware display.
+    flexible CreateVsyncSource(resource struct {
+        display_id fuchsia.hardware.display.types.DisplayId;
+        server_end server_end:fuchsia.ui.display.singleton.VsyncSource;
+    }) -> () error zx.Status;
+
+    /// Creates a `FlatlandDisplay` bound to a specific hardware display.
+    flexible CreateFlatlandDisplay(resource struct {
+        display_id fuchsia.hardware.display.types.DisplayId;
+        server_end server_end:fuchsia.ui.composition.FlatlandDisplay;
+    }) -> () error zx.Status;
+};

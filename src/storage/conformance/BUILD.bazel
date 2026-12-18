@@ -64,6 +64,7 @@ rustc_test(
         "tests/file/link_into.rs",
         "tests/file/read.rs",
         "tests/file/resize.rs",
+        "tests/file/seek.rs",
         "tests/file/write.rs",
         "tests/flags.rs",
         "tests/node.rs",

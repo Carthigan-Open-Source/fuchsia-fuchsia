@@ -3674,6 +3674,34 @@ TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
   EXPECT_THAT(unlink(mounted.c_str()), SyscallSucceeds());
 }
 
+TEST_F(MountTest, FailedMountPreservesSiblingMount) {
+  ASSERT_SUCCESS(MakeOwnMount("sibling_a"));
+  ASSERT_SUCCESS(MakeDir("sibling_a/mp"));
+  ASSERT_SUCCESS(MakeDir("sibling_b"));
+  ASSERT_SUCCESS(Mount("sibling_a", "sibling_b", MS_BIND));
+  ASSERT_THAT(mount("none", TestPath("sibling_a/mp").c_str(), "tmpfs", 0, nullptr),
+              SyscallSucceeds());
+  ASSERT_SUCCESS(MakeOwnMount("shared_parent"));
+  ASSERT_SUCCESS(Mount(nullptr, "shared_parent", MS_SHARED));
+  ASSERT_SUCCESS(MakeDir("shared_parent/src"));
+  ASSERT_THAT(mount("none", TestPath("shared_parent/src").c_str(), "tmpfs", 0, nullptr),
+              SyscallSucceeds());
+
+  ASSERT_TRUE(files::WriteFile(TestPath("sibling_a/mp/marker"), "present"));
+  ASSERT_THAT(MakeFile("file").get(), SyscallSucceeds());
+
+  // Failing mounts against the shared target entry through a sibling bind mount must not hide the
+  // existing submount attached on `sibling_a/mp`.
+  EXPECT_THAT(Mount("file", "sibling_b/mp", MS_BIND), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(Mount("shared_parent/src", "sibling_b/mp", MS_MOVE), SyscallFailsWithErrno(EINVAL));
+
+  std::string content;
+  ASSERT_TRUE(files::ReadFileToString(TestPath("sibling_a/mp/marker"), &content));
+  EXPECT_EQ(content, "present");
+  EXPECT_FALSE(FileExists("sibling_b/mp/marker"));
+  EXPECT_THAT(Unmount("sibling_a/mp", 0), SyscallSucceeds());
+}
+
 TEST_F(MountTest, ProcMountsSnapshotOnOpen) {
   if (!test_helper::IsStarnix() &&
       (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT))) {

@@ -68,8 +68,9 @@ const gnEnvironmentLabelPrefix = "//build/testing/environments:"
 //
 // This must run before `resolveComponentTargets()`, which handles the
 // manifests and `fx_packaged_binary()` deps of the marked components.
-func resolveTestPackages(f *syntax.File) error {
+func resolveTestPackages(f *syntax.File, loadBearingSkips map[syntax.Stmt]bool) error {
 	fxTests := map[string][]*syntax.CallExpr{}
+	skippedFxTests := map[string][]syntax.Stmt{}
 	for _, stmt := range f.Stmts {
 		call, ok := callOfStmt(stmt)
 		if !ok {
@@ -82,14 +83,15 @@ func resolveTestPackages(f *syntax.File) error {
 		if err != nil {
 			return err
 		}
-		if skip {
-			continue
-		}
 		pkg, attrSkip, ok := callLocalLabelAttr(call, "package")
 		if !ok || attrSkip {
 			continue
 		}
 		name := strings.TrimPrefix(pkg, ":")
+		if skip {
+			skippedFxTests[name] = append(skippedFxTests[name], stmt)
+			continue
+		}
 		fxTests[name] = append(fxTests[name], call)
 	}
 
@@ -117,6 +119,13 @@ func resolveTestPackages(f *syntax.File) error {
 			return err
 		}
 		if skip {
+			// A skipped fx_package is load-bearing if removing the skip would
+			// either convert test_components or fail unskippedTestComponents.
+			if fn.Name == "fx_package" {
+				if components, err := unskippedTestComponents(call); err != nil || len(components) > 0 {
+					loadBearingSkips[stmt] = true
+				}
+			}
 			continue
 		}
 		components, err := unskippedTestComponents(call)
@@ -151,6 +160,9 @@ func resolveTestPackages(f *syntax.File) error {
 		// `fx_test(test_type = ...)` is set on each test component instead.
 		var testType string
 		call.Fn.(*syntax.Ident).Name = internalFxTestPackageRule
+		for _, testStmt := range skippedFxTests[name] {
+			loadBearingSkips[testStmt] = true
+		}
 		if len(tests) == 1 {
 			call.Args = append(call.Args, &syntax.BinaryExpr{
 				X:  &syntax.Ident{Name: fxTestArg},
@@ -365,26 +377,20 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		packageName = name
 	}
 
-	var depsArg *syntax.BinaryExpr
+	// Bazel-only list constants in `components` and `resources` become their
+	// GN dependencies.
+	var depsExpr syntax.Expr
 	switch {
 	case components != nil && resources != nil:
-		cList, cOk := unwrapParenExpr(components.Y).(*syntax.ListExpr)
-		rList, rOk := unwrapParenExpr(resources.Y).(*syntax.ListExpr)
-		if cOk && rOk {
-			depsArg = attrExpr("deps", &syntax.ListExpr{
-				List: append(slices.Clone(cList.List), rList.List...),
-			})
-		} else {
-			depsArg = attrExpr("deps", &syntax.BinaryExpr{
-				X:  components.Y,
-				Op: syntax.PLUS,
-				Y:  resources.Y,
-			})
-		}
+		depsExpr = &syntax.BinaryExpr{X: components.Y, Op: syntax.PLUS, Y: resources.Y}
 	case components != nil:
-		depsArg = components
+		depsExpr = components.Y
 	case resources != nil:
-		depsArg = resources
+		depsExpr = resources.Y
+	}
+	var depsArg *syntax.BinaryExpr
+	if depsExpr != nil {
+		depsArg = attrExpr("deps", expandPackageListVars(depsExpr))
 	}
 
 	body := []string{fmt.Sprintf("package_name = %s", strconv.Quote(packageName+gnTestPackageNameSuffix))}

@@ -14,6 +14,7 @@ group("tests") {
     ":lib_test",
     "./connection_factory:tests",
     "./flash_manifest:tests",
+    "./plan:tests",
     "./transport/factory:tests",
     "./transport/interface:tests",
   ]
@@ -48,7 +49,6 @@ if (is_host) {
   rustc_library("lib") {
     sources = [
       "src/boot/mod.rs",
-      "src/common/caching.rs",
       "src/common/crypto.rs",
       "src/common/mod.rs",
       "src/common/vars.rs",
@@ -64,6 +64,7 @@ if (is_host) {
       "src/manifest/v2.rs",
       "src/manifest/v3.rs",
       "src/manifest/v4.rs",
+      "src/plan_executor.rs",
       "src/unlock/mod.rs",
       "src/util.rs",
     ]
@@ -72,7 +73,6 @@ if (is_host) {
     visibility = [
       ":*",
       "//src/developer/ffx/lib/diagnostics/checks:*",
-      "//src/developer/ffx/lib/fastboot/connection_factory:*",
       "//src/developer/ffx/plugins/product/create:*",
       "//src/developer/ffx/plugins/target/bootloader:*",
       "//src/developer/ffx/plugins/target/fastboot:*",
@@ -83,7 +83,7 @@ if (is_host) {
       "//src/developer/ffx/config:lib",
       "//src/developer/ffx/lib/fastboot/flash_manifest:lib",
       "//src/developer/ffx/lib/fastboot/interface:lib",
-      "//src/developer/ffx/lib/futures:lib",
+      "//src/developer/ffx/lib/fastboot/plan:lib",
       "//src/developer/ffx/lib/pbms:lib",
       "//src/developer/ffx/lib/safe_string:lib",
       "//src/developer/ffx/lib/sdk:lib",
@@ -113,7 +113,6 @@ if (is_host) {
   rustc_test("lib_test") {
     sources = [
       "src/boot/mod.rs",
-      "src/common/caching.rs",
       "src/common/crypto.rs",
       "src/common/mod.rs",
       "src/common/vars.rs",
@@ -129,6 +128,7 @@ if (is_host) {
       "src/manifest/v2.rs",
       "src/manifest/v3.rs",
       "src/manifest/v4.rs",
+      "src/plan_executor.rs",
       "src/unlock/mod.rs",
       "src/util.rs",
     ]
@@ -138,7 +138,7 @@ if (is_host) {
              "//src/developer/ffx/config:lib",
              "//src/developer/ffx/lib/fastboot/flash_manifest:lib",
              "//src/developer/ffx/lib/fastboot/interface:lib",
-             "//src/developer/ffx/lib/futures:lib",
+             "//src/developer/ffx/lib/fastboot/plan:lib",
              "//src/developer/ffx/lib/pbms:lib",
              "//src/developer/ffx/lib/safe_string:lib",
              "//src/developer/ffx/lib/sdk:lib",

@@ -67,6 +67,7 @@
                 "fuchsia.scenic.DisplayComposition",
                 "fuchsia.scenic.DisplayCompositionEnableHeuristics",
                 "fuchsia.scenic.DisplayRotation",
+                "fuchsia.scenic.EnableMultiDisplay",
                 "fuchsia.scenic.FrameCounterOverlay",
                 "fuchsia.scenic.FramePredictionMarginInUs",
                 "fuchsia.scenic.FrameSchedulerMinPredictedFrameDurationInUs",

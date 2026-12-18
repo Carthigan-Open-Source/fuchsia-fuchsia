@@ -226,9 +226,10 @@ mod tests {
             x => panic!("expected get_properties to be ready ok: {x:?}"),
         };
         assert_eq!(props2.needs_cache_flush_or_invalidate, Some(false));
-        assert!(props2.driver_transfer_bytes.unwrap() > 0);
+        assert_eq!(props2.driver_transfer_bytes, Some((BYTES_PER_SECOND / 10) as u32));
 
         const TWO_SEC_FRAMES: u32 = 44100 * 2;
+        const EXPECTED_TRANSFER_FRAMES: u32 = 4410;
 
         let result = exec.run_until_stalled(&mut ring_buffer.get_vmo(TWO_SEC_FRAMES, 0)); // 2 seconds.
         assert!(result.is_ready());
@@ -236,13 +237,11 @@ mod tests {
             Poll::Ready(Ok(Ok(v))) => v,
             _ => panic!("ring buffer get vmo error"),
         };
+        assert_eq!(reply.0, TWO_SEC_FRAMES + EXPECTED_TRANSFER_FRAMES);
         let audio_vmo = reply.1;
 
-        // Frames * bytes per sample * channels per sample.
-        let bytes_per_two_seconds: usize = BYTES_PER_SECOND * 2;
-        assert!(
-            bytes_per_two_seconds <= audio_vmo.get_size().expect("should always exist after getbuffer") as usize
-        );
+        let vmo_size = audio_vmo.get_size().expect("should always exist after getbuffer") as usize;
+        assert!(vmo_size >= (reply.0 as usize) * 4);
 
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(42));
         let _ = exec.wake_expired_timers();

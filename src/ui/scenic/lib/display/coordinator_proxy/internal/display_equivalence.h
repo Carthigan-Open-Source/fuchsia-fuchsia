@@ -5,7 +5,11 @@
 #ifndef SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_INTERNAL_DISPLAY_EQUIVALENCE_H_
 #define SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_INTERNAL_DISPLAY_EQUIVALENCE_H_
 
+#include <utility>
+#include <vector>
+
 #include "src/ui/scenic/lib/display/coordinator_proxy/internal/layer_equivalence.h"
+#include "src/ui/scenic/lib/display/fidl_id_types.h"
 #include "src/ui/scenic/lib/types/display_mode.h"
 
 namespace display::internal {
@@ -40,6 +44,16 @@ struct DisplayEquivalence {
 
 std::ostream& operator<<(std::ostream& str, const DisplayEquivalence& e);
 
+// Aggregates per-display equivalence specs in ascending `DisplayId` order for multi-display
+// `CheckConfig()` caching.
+struct ConfigEquivalence {
+  std::vector<std::pair<DisplayId, DisplayEquivalence>> displays;
+
+  bool operator==(const ConfigEquivalence& other) const = default;
+};
+
+std::ostream& operator<<(std::ostream& str, const ConfigEquivalence& e);
+
 }  // namespace display::internal
 
 namespace std {
@@ -68,6 +82,18 @@ struct hash<display::internal::DisplayEquivalence> {
       seed ^= hasher(val) + kGoldenRatio + (seed << 6) + (seed >> 2);
     }
 
+    return seed;
+  }
+};
+
+template <>
+struct hash<display::internal::ConfigEquivalence> {
+  std::size_t operator()(const display::internal::ConfigEquivalence& spec) const {
+    std::size_t seed = 0x2c9e7d4b1f8a3e61;
+    for (const auto& [display_id, display_equiv] : spec.displays) {
+      types::hash_combine(seed, display_id.value());
+      types::hash_combine(seed, display_equiv);
+    }
     return seed;
   }
 };

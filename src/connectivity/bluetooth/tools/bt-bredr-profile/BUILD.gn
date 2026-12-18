@@ -2,10 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package("bt-bredr-profile") {
-  deps = [ ":bin" ]
+# Bridged in GN because `//src/connectivity/bluetooth/tools:core` still depends
+# on `:bt-bredr-profile`, and `bazel2gn` ignores non-test `fx_package()`.
+bazel_fuchsia_package("bt-bredr-profile") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {

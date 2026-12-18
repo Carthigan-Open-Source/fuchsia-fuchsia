@@ -2,18 +2,113 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
-
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "fuchsia_package_resource_collection",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
 )
 
-fuchsia_prebuilt_package(
-    name = "package",
-    applicable_licenses = ["@gn_targets//src/graphics/drivers/msd-arm-mali-csf:msd-arm-mali-csf.license"],
-    archive = "@gn_targets//src/graphics/drivers/msd-arm-mali-csf:msd-arm-mali-csf",
-    drivers = [
-        "meta/msd_arm_mali_csf.cm",
+package(default_applicable_licenses = ["//:license"])
+
+# Edit this target locally to include firmware resources for local development.
+# Skipped by bazel2gn so BUILD.gn can document the intentionally empty group.
+# @bazel2gn:skip
+fuchsia_package_resource_collection(
+    name = "firmware",
+    resources = [],
+)
+
+dml_outputs(
+    name = "msd_arm_mali_csf-dml",
+    dml = "meta/msd_arm_mali_csf.dml",
+    driver_name = "msd_arm_mali_csf",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    dml = ":msd_arm_mali_csf-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+rust_driver(
+    name = "driver",
+    srcs = [
+        "src/address_space.rs",
+        "src/barriers.rs",
+        "src/context.rs",
+        "src/device.rs",
+        "src/device_task.rs",
+        "src/firmware.rs",
+        "src/hardware.rs",
+        "src/interfaces.rs",
+        "src/lib.rs",
+        "src/mem.rs",
+        "src/regs.rs",
+        "src/utils.rs",
     ],
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/driver/platform-device/rust:pdev",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "component",
+    dml = ":msd_arm_mali_csf-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "msd-arm-mali-csf",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    resources = [":firmware"],
+)
+
+rustc_test(
+    name = "driver_test",
+    crate = ":driver_cdylib",
+    # Disambiguate the GN output_name in ${root_out_dir} from generic `driver_test`.
+    crate_name = "msd_arm_mali_csf_driver_test",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/driver/mock-mmio/rust:mock-mmio",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:mockall",
+    ],
+)
+
+fx_unittest_package(
+    name = "msd-arm-mali-csf-unittests",
+    resources = [":firmware"],
+    unit_tests = [":driver_test"],
 )

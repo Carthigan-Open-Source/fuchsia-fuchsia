@@ -901,9 +901,9 @@ host_test(
 	binary = ":foo_bin",
 )
 
-host_test_data_files(
-	name = "foo_test_data",
-	srcs = ["testdata/foo.json"],
+host_test_data_product_bundle(
+	name = "foo_pb_data",
+	product_bundle = ":pb",
 )
 
 python_mobly_test(
@@ -3550,19 +3550,11 @@ func TestUnsupportedTestAttributes(t *testing.T) {
 		bazel string
 	}{
 		{
-			name: "host_go_test with test_data",
+			name: "host_go_test with data",
 			bazel: `host_go_test(
 	name = "foo_test",
 	srcs = ["foo_test.go"],
-	test_data = [":testdata"],
-)`,
-		},
-		{
-			name: "host_rustc_test with test_data",
-			bazel: `host_rustc_test(
-	name = "foo_test",
-	srcs = ["src/lib.rs"],
-	test_data = [":testdata"],
+	data = [":testdata"],
 )`,
 		},
 		{
@@ -5952,6 +5944,226 @@ fx_cc_binary(
 			}
 			if diff := cmp.Diff(tc.wantGN, gotGN); diff != "" {
 				t.Errorf("Mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRedundantSkipAnnotations(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bazel   string
+		wantErr string
+	}{
+		{
+			name: "redundant skip on load",
+			bazel: `# @bazel2gn:skip
+load("//build/bazel/rules:foo.bzl", "foo")`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "redundant skip on package",
+			bazel: `# @bazel2gn:skip
+package(default_visibility = ["//visibility:public"])`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "redundant skip on noGNEquivalent rule",
+			bazel: `# @bazel2gn:skip
+test_suite(
+	name = "tests",
+	tests = [":foo_test"],
+)`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "redundant skip on fx_packaged_binary",
+			bazel: `fx_cc_binary(
+	name = "foo",
+	srcs = ["foo.cc"],
+)
+
+# @bazel2gn:skip
+fx_packaged_binary(
+	name = "foo_bin",
+	binary = ":foo",
+)`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "redundant skip on non-test fx_package",
+			bazel: `# @bazel2gn:skip
+fx_package(
+	name = "foo_pkg",
+	components = [":foo_comp"],
+)`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "redundant skip on standalone fx_test",
+			bazel: `# @bazel2gn:skip
+fx_test(
+	name = "foo_test",
+	package = ":foo_pkg",
+)`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "redundant skip on fx_test with skipped test fx_package",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "comp",
+	compiled_manifest = ":manifest",
+)
+
+# @bazel2gn:skip
+fx_package(
+	name = "foo_pkg",
+	test_components = [":comp"],
+)
+
+# @bazel2gn:skip
+fx_test(
+	name = "foo_test",
+	package = ":foo_pkg",
+)`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "redundant skip on fx_component_manifest referenced only by skipped component",
+			bazel: `# @bazel2gn:skip
+fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+	name = "comp",
+	compiled_manifest = ":manifest",
+)`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "allowed skip on normal rule",
+			bazel: `# @bazel2gn:skip
+fx_cc_binary(
+	name = "foo",
+	srcs = ["foo.cc"],
+)`,
+		},
+		{
+			name: "allowed skip on test fx_package",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "comp",
+	compiled_manifest = ":manifest",
+)
+
+# @bazel2gn:skip
+fx_package(
+	name = "foo_pkg",
+	test_components = [":comp"],
+)`,
+		},
+		{
+			name: "allowed skip on fx_test paired with converted test fx_package",
+			bazel: `fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+fx_test_component(
+	name = "comp",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo_pkg",
+	test_components = [":comp"],
+)
+
+# @bazel2gn:skip
+fx_test(
+	name = "foo_test",
+	package = ":foo_pkg",
+)`,
+		},
+		{
+			name: "allowed skip on standalone fx_component_manifest",
+			bazel: `# @bazel2gn:skip
+fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)`,
+		},
+		{
+			name: "allowed skip on fx_component_manifest referenced by both skipped and converted components",
+			bazel: `# @bazel2gn:skip
+fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/foo.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+	name = "skipped_comp",
+	compiled_manifest = ":manifest",
+)
+
+fx_component(
+	name = "converted_comp",
+	compiled_manifest = ":manifest",
+)`,
+		},
+		{
+			name: "allowed skip on fx_package with non-literal test_components",
+			bazel: `# @bazel2gn:skip
+fx_package(
+	name = "foo_pkg",
+	test_components = COMPONENTS,
+)`,
+		},
+		{
+			name: "redundant skip on conforming cml_shard",
+			bazel: `# @bazel2gn:skip
+cml_shard(
+	name = "foo.shard",
+	shard = "foo.shard.cml",
+)`,
+			wantErr: "redundant `# @bazel2gn:skip`",
+		},
+		{
+			name: "allowed skip on non-conforming cml_shard",
+			bazel: `# @bazel2gn:skip
+cml_shard(
+	name = "foo_shard",
+	shard = "meta/foo.shard.cml",
+)`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			_, err := bazel2gn.FileToGN(f)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("FileToGN() succeeded, want error containing %q", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("FileToGN() error = %q, want substring %q", err.Error(), tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("FileToGN() unexpected error: %s", err)
 			}
 		})
 	}

@@ -39,10 +39,10 @@ use crate::UfsError;
 use crate::constants::{
     ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DRAIN_POLL_INTERVAL, DWORD_ALIGN_MASK,
     INLINE_DATA_OFFSET, INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, NOP_OUT_TIMEOUT,
-    OCS_OFFSET, OCS_RETRIES, QUERY_TIMEOUT, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
-    SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM, SENSE_FILEMARK,
-    SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI, SENSE_RESPONSE_CODE_MASK,
-    SMALL_TRANSFER_PAGES,
+    OCS_OFFSET, OCS_RETRIES, QUERY_RESPONSE_INVALID_INDEX, QUERY_TIMEOUT, SCSI_RETRIES,
+    SCSI_RETRY_DELAY, SDB_SLOTS, SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED,
+    SENSE_EOM, SENSE_FILEMARK, SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI,
+    SENSE_RESPONSE_CODE_MASK, SMALL_TRANSFER_PAGES,
 };
 use crate::controller::UfsController;
 use crate::dma_buffer::ContiguousDmaBuffer;
@@ -71,7 +71,7 @@ use futures::channel::oneshot;
 use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use futures::task::AtomicWaker;
 use futures::{FutureExt, select_biased};
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use mmio::{Mmio, ReadableRegister, Register, WritableRegister};
 use std::fmt;
 use std::future::poll_fn;
@@ -772,7 +772,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 
     /// Returns the smaller of `timeout` and `self.command_timeout()`.
     ///
-    /// A lower `command_timeout_sec` (structured config) or `set_timeout` (tests) shortens
+    /// A lower `command_timeout_sec` (driver config) or `set_timeout` (tests) shortens
     /// admin-slot waits. Raising `command_timeout_sec` above 10 s does not lengthen the shorter
     /// per-command defaults.
     fn effective_admin_timeout(&self, timeout: zx::MonotonicDuration) -> zx::MonotonicDuration {
@@ -1650,7 +1650,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         cache_intent: CacheIntent,
     ) -> ScsiOutcome {
         let (tx, rx) = oneshot::channel();
-        let completion = SlotCompletion { lun, completion: IoCompletion::Oneshot(tx), io_op: None };
+        let completion = SlotCompletion {
+            lun,
+            completion: IoCompletion::Oneshot(tx),
+            io_op: None,
+            allow_qemu_query_reject: false,
+        };
         self.schedule_slot(
             reserved,
             scsi_opcode,
@@ -1708,7 +1713,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
             _ => None,
         };
-        let completion = SlotCompletion { lun, completion, io_op };
+        let completion = SlotCompletion { lun, completion, io_op, allow_qemu_query_reject: false };
         if let Some(ref transfer) = data
             && let Err(e) = self.validate_transfer(transfer)
         {
@@ -1752,14 +1757,14 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     pub fn reject_io(&self, lun: u8, completion: IoCompletion, status: zx::Status) {
         debug_assert_ne!(status.into_raw(), zx::sys::ZX_OK, "reject_io requires an error status");
         self.complete_io(
-            SlotCompletion { lun, completion, io_op: None },
+            SlotCompletion { lun, completion, io_op: None, allow_qemu_query_reject: false },
             ScsiOutcome::Rejected(status),
         );
     }
 
     /// Delivers `outcome` to `completion`, recording its block I/O stats on completion.
     fn complete_io(&self, completion: SlotCompletion, outcome: ScsiOutcome) {
-        let SlotCompletion { lun, completion, io_op } = completion;
+        let SlotCompletion { lun, completion, io_op, allow_qemu_query_reject: _ } = completion;
         match outcome {
             ScsiOutcome::Good => self.io_stats.record(io_op),
             ScsiOutcome::Retry { .. } | ScsiOutcome::Fail(_) => self.io_stats.record_error(io_op),
@@ -1988,23 +1993,30 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         request: &[u8],
         expected_response: UpiuTransactionCode,
         timeout: zx::MonotonicDuration,
+        allow_qemu_query_reject: bool,
     ) -> Result<R, UfsError> {
         debug_assert_eq!(size_of::<R>(), layout.response_length());
+        debug_assert!(!allow_qemu_query_reject || layout == CommandDescriptorLayout::QUERY);
         let AdminSlotGuard { slot: reserved, _lock: admin_lock } = admin;
         let slot = reserved.slot();
-        match self
-            .submit(
-                reserved,
-                0,
-                0,
-                layout,
-                request,
-                None,
-                self.effective_admin_timeout(timeout),
-                CacheIntent::None,
-            )
-            .await
-        {
+        let (tx, rx) = oneshot::channel();
+        let completion = SlotCompletion {
+            lun: 0,
+            completion: IoCompletion::Oneshot(tx),
+            io_op: None,
+            allow_qemu_query_reject,
+        };
+        self.schedule_slot(
+            reserved,
+            0,
+            layout,
+            request,
+            None,
+            completion,
+            self.effective_admin_timeout(timeout),
+            CacheIntent::None,
+        );
+        match rx.await.unwrap_or(ScsiOutcome::Fail(UfsError::IoError)) {
             ScsiOutcome::Good => {}
             ScsiOutcome::Retry { error, .. } | ScsiOutcome::Fail(error) => return Err(error),
             ScsiOutcome::Rejected(_) => return Err(UfsError::IoError),
@@ -2117,6 +2129,20 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         deferred.push(read_back, pmt, Some(completion), outcome);
     }
 
+    /// Returns true if `request_slot`'s UCD holds a `QUERY RESPONSE` for `slot` with
+    /// `Query Response == Invalid INDEX` (`0xFC`).
+    fn has_rejected_query_response(request_slot: &RequestSlot, slot: u8) -> bool {
+        let Ok(header) = request_slot
+            .command_descriptor_io
+            .read_struct::<UpiuHeader>(CommandDescriptorLayout::QUERY.response_offset())
+        else {
+            return false;
+        };
+        header.trans_code() == UpiuTransactionCode::QueryResponse as u8
+            && header.task_tag == slot
+            && header.response == QUERY_RESPONSE_INVALID_INDEX
+    }
+
     /// Completes `slot` if `Scheduled` with a clear `doorbell` bit, or reclaims its slot and
     /// retained `zx::Pmt` if `Timeout` and `doorbell` later cleared.
     fn process_sdb_slot_locked(
@@ -2134,6 +2160,25 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 let ocs = self.read_ocs(list, slot);
                 let result = match OverallCommandStatus::from_raw(ocs) {
                     Some(OverallCommandStatus::Success) => Ok(()),
+                    // QEMU's hw/ufs writes Query Response = Invalid INDEX (0xFC) for unpopulated
+                    // LUNs, then sets OCS = 1 instead of OCS = 0. Still fail if the UCD lacks a
+                    // matching Invalid INDEX QUERY RESPONSE so genuine command-table errors and
+                    // other query failures stay fatal.
+                    Some(OverallCommandStatus::InvalidCommandTableAttributes)
+                        if slot == ADMIN_SLOT
+                            && request_slot
+                                .completion
+                                .as_ref()
+                                .is_some_and(|c| c.allow_qemu_query_reject)
+                            && Self::has_rejected_query_response(request_slot, slot) =>
+                    {
+                        debug!(
+                            slot,
+                            response = QUERY_RESPONSE_INVALID_INDEX;
+                            "Accepting QEMU OCS=1 for Invalid INDEX query response"
+                        );
+                        Ok(())
+                    }
                     Some(OverallCommandStatus::Invalid) => {
                         error!(slot; "Slot doorbell cleared with OCS still Invalid (0x0F)");
                         Err(UfsError::IoError)
@@ -2229,6 +2274,29 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         query_request: &QueryUpiu,
         timeout: zx::MonotonicDuration,
     ) -> Result<QueryUpiu, UfsError> {
+        self.send_query_upiu_inner(query_request, timeout, false).await
+    }
+
+    /// Sends a QUERY REQUEST UPIU on the admin slot, also returning an `Invalid INDEX` (`0xFC`)
+    /// QUERY RESPONSE when QEMU completes it with `OCS == InvalidCommandTableAttributes`.
+    ///
+    /// QEMU's `hw/ufs` sets `OCS = 1` instead of `OCS = 0` alongside `Query Response = 0xFC` for
+    /// unpopulated LUNs. Gate calls on [`HostQuirks::qemu`](crate::quirks::HostQuirks::qemu) during
+    /// Unit Descriptor discovery so real hardware, other query errors, and other queries keep
+    /// failing on `OCS = 1`.
+    pub async fn send_query_upiu_allow_qemu_reject(
+        &self,
+        query_request: &QueryUpiu,
+    ) -> Result<QueryUpiu, UfsError> {
+        self.send_query_upiu_inner(query_request, QUERY_TIMEOUT, true).await
+    }
+
+    async fn send_query_upiu_inner(
+        &self,
+        query_request: &QueryUpiu,
+        timeout: zx::MonotonicDuration,
+        allow_qemu_query_reject: bool,
+    ) -> Result<QueryUpiu, UfsError> {
         let admin = self.reserve_admin_slot().await?;
         let mut request = *query_request;
         request.header.task_tag = admin.slot.slot();
@@ -2238,6 +2306,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             request.as_bytes(),
             UpiuTransactionCode::QueryResponse,
             timeout,
+            allow_qemu_query_reject,
         )
         .await
     }
@@ -2267,6 +2336,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 nop.as_bytes(),
                 UpiuTransactionCode::NopIn,
                 NOP_OUT_TIMEOUT,
+                false,
             )
             .await?;
         if response.header.response != 0 {
@@ -4170,7 +4240,7 @@ mod tests {
             CommandDescriptorLayout::SCSI_COMMAND,
             command.as_bytes(),
             None,
-            SlotCompletion { lun: 0, completion, io_op: None },
+            SlotCompletion { lun: 0, completion, io_op: None, allow_qemu_query_reject: false },
             COMMAND_TIMEOUT,
             CacheIntent::None,
         );

@@ -9,8 +9,9 @@ import asyncio
 import logging
 import struct
 import time
+from collections.abc import Iterator
 from datetime import timedelta
-from typing import Any, Iterator
+from typing import Any
 
 import fuchsia_wlan_base_test
 import wlanix_testing

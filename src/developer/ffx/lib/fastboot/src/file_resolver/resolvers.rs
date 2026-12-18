@@ -7,12 +7,10 @@ use crate::file_resolver::FileResolver;
 type Result<T> = std::result::Result<T, FfxFastbootError>;
 
 use flate2::read::GzDecoder;
-use std::fs::{File, create_dir_all};
-use std::io::copy;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use tar::Archive;
 use tempfile::{TempDir, tempdir};
-use zip::read::ZipArchive;
 
 /// EmptyResolver resolves paths directly from the host environment / CWD.
 ///
@@ -94,45 +92,6 @@ impl FileResolver for Resolver {
     }
 }
 
-#[derive(Debug)]
-pub struct ZipArchiveResolver {
-    temp_dir: TempDir,
-    archive: ZipArchive<File>,
-}
-
-impl ZipArchiveResolver {
-    pub fn new(path: PathBuf) -> Result<Self> {
-        let temp_dir = tempdir()?;
-        let file = File::open(path.clone())
-            .map_err(|e| FfxFastbootError::FileOpen { path: path.clone(), source: e })?;
-        let archive = ZipArchive::new(file).map_err(FfxFastbootError::ZipArchiveOpen)?;
-
-        Ok(Self { temp_dir, archive })
-    }
-}
-
-impl FileResolver for ZipArchiveResolver {
-    async fn get_file(&mut self, file: &str) -> Result<String> {
-        let mut file = self
-            .archive
-            .by_name(file)
-            .map_err(|_| FfxFastbootError::FileNotFoundInArchive { file: file.to_string() })?;
-
-        let mut outpath = PathBuf::new();
-        outpath.push(self.temp_dir.path());
-        outpath.push(file.mangled_name().map_err(FfxFastbootError::ZipArchiveRead)?);
-        if let Some(p) = outpath.parent() {
-            if !p.exists() {
-                create_dir_all(&p)?;
-            }
-        }
-        log::debug!("Extracting to {}", self.temp_dir.path().display());
-        let mut outfile = File::create(&outpath)?;
-        copy(&mut file, &mut outfile)?;
-        Ok(outpath.to_str().ok_or_else(|| FfxFastbootError::InvalidTempFileName)?.to_owned())
-    }
-}
-
 pub struct TarResolver {
     temp_dir: TempDir,
     canonical_root: PathBuf,
@@ -200,10 +159,6 @@ impl FileResolver for TarResolver {
 mod test {
     use super::*;
     type Result<T> = std::result::Result<T, anyhow::Error>;
-    use std::io::{Read, Write};
-    use std::str::FromStr;
-    use zip::CompressionMethod;
-    use zip::write::{SimpleFileOptions as FileOptions, ZipWriter};
 
     ////////////////////////////////////////////////////////////////////////////////
     // EmptyResolver
@@ -336,72 +291,6 @@ mod test {
         let gz_path = tmpdir.path().join("test.gz");
         File::create(&gz_path)?;
         assert!(TarResolver::new(gz_path).is_err());
-        Ok(())
-    }
-
-    ////////////////////////////////////////////////////////////////////////////////
-    // ZipArchiveResolver
-
-    #[test]
-    fn zip_archive_resolver_new_errors() -> Result<()> {
-        let non_existant_path = PathBuf::from_str("./not-exists.zip")?;
-        assert!(ZipArchiveResolver::new(non_existant_path).is_err());
-        Ok(())
-    }
-
-    #[fuchsia::test]
-    async fn zip_archive_resolver_get_file() -> Result<()> {
-        // Make a temporary zip file
-        let tmpdir = tempdir()?;
-
-        let mut pbuff = PathBuf::new();
-        pbuff.push(tmpdir.path());
-        pbuff.push("test_zip.zip");
-
-        let file = File::create(pbuff.as_path())?;
-
-        // We use a buffer here, though you'd normally use a `File`
-        let mut zip = ZipWriter::new(file);
-        let options = FileOptions::default().compression_method(CompressionMethod::Stored);
-
-        zip.start_file("hello_world.txt", options)?;
-        let _ = zip.write(b"Hello, World!")?;
-        zip.start_file("foo/hello_world.txt", options)?;
-        let _ = zip.write(b"Hello, nested World!")?;
-
-        zip.flush()?;
-        zip.finish()?;
-
-        let mut resolver = ZipArchiveResolver::new(pbuff)?;
-
-        // Test standard file
-        {
-            let file_path = resolver.get_file("hello_world.txt").await?;
-            let mut hello_file = File::open(file_path)?;
-            let mut hello_buf = vec![];
-            hello_file.read_to_end(&mut hello_buf)?;
-            assert_eq!(hello_buf, b"Hello, World!");
-        }
-
-        // Test nested file
-        {
-            let file_path = resolver.get_file("foo/hello_world.txt").await?;
-            let mut hello_file = File::open(file_path)?;
-            let mut hello_buf = vec![];
-            hello_file.read_to_end(&mut hello_buf)?;
-            assert_eq!(hello_buf, b"Hello, nested World!");
-        }
-
-        // Test standard file with leading slash
-        {
-            assert!(resolver.get_file("/hello_world.txt").await.is_err());
-        }
-
-        // Test non-existent file
-        {
-            assert!(resolver.get_file("this-shouldnt-exist.txt").await.is_err());
-        }
-
         Ok(())
     }
 }

@@ -9,7 +9,6 @@ from typing import Any
 
 import fidl_fuchsia_controller_othertest as fc_othertest
 import fidl_fuchsia_controller_test as fc_test
-import fidl_fuchsia_developer_ffx as ffx
 import fidl_fuchsia_io as f_io
 from fidl import (
     DomainError,
@@ -77,50 +76,50 @@ def implement_missing_abstract_methods(cls: type[T]) -> type[T]:
 
 
 # [START echo_server_impl]
-class TestEchoer(ffx.EchoServer):
+class TestEchoer(fc_test.EchoServer):
     def echo_string(
-        self, request: ffx.EchoEchoStringRequest
-    ) -> ffx.EchoEchoStringResponse:
-        return ffx.EchoEchoStringResponse(response=request.value)
+        self, request: fc_test.EchoEchoStringRequest
+    ) -> fc_test.EchoEchoStringResponse:
+        return fc_test.EchoEchoStringResponse(response=request.value)
 
 
 # [END echo_server_impl]
 
 
-class AsyncEchoer(ffx.EchoServer):
+class AsyncEchoer(fc_test.EchoServer):
     async def echo_string(
-        self, request: ffx.EchoEchoStringRequest
-    ) -> ffx.EchoEchoStringResponse:
+        self, request: fc_test.EchoEchoStringRequest
+    ) -> fc_test.EchoEchoStringResponse:
         await asyncio.sleep(0)  # This isn't necessary, but it is fun.
-        return ffx.EchoEchoStringResponse(response=request.value)
+        return fc_test.EchoEchoStringResponse(response=request.value)
 
 
-class TargetCollectionReaderImpl(ffx.TargetCollectionReaderServer):
+class ItemCollectionReaderImpl(fc_test.ItemCollectionReaderServer):
     def __init__(
-        self, channel: Channel, target_list: list[ffx.TargetInfo]
+        self, channel: Channel, item_list: list[fc_test.ItemInfo]
     ) -> None:
         super().__init__(channel)
-        self.target_list = target_list
+        self.item_list = item_list
 
-    def next_(self, request: ffx.TargetCollectionReaderNextRequest) -> None:
+    def next_(self, request: fc_test.ItemCollectionReaderNextRequest) -> None:
         if request.entry:
-            self.target_list.extend(request.entry)
+            self.item_list.extend(request.entry)
 
 
-class TargetCollectionImpl(ffx.TargetCollectionServer):
-    async def list_targets(
-        self, request: ffx.TargetCollectionListTargetsRequest
+class ItemCollectionImpl(fc_test.ItemCollectionServer):
+    async def list_items(
+        self, request: fc_test.ItemCollectionListItemsRequest
     ) -> None:
-        reader = ffx.TargetCollectionReaderClient(request.reader)
+        reader = fc_test.ItemCollectionReaderClient(request.reader)
         await reader.next_(
             entry=[
-                ffx.TargetInfo(nodename="foo"),
-                ffx.TargetInfo(nodename="bar"),
+                fc_test.ItemInfo(name="foo"),
+                fc_test.ItemInfo(name="bar"),
             ]
         )
         await reader.next_(
             entry=[
-                ffx.TargetInfo(nodename="baz"),
+                fc_test.ItemInfo(name="baz"),
             ]
         )
         await reader.next_(entry=[])
@@ -203,7 +202,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         (tx, rx) = ctx.channel_create()
         server = TestEchoer(rx)
-        client = ffx.EchoClient(tx)
+        client = fc_test.EchoClient(tx)
         server_task = asyncio.create_task(server.serve())
         res = await client.echo_string(value="foobar")
         self.assertEqual(res.response, "foobar")
@@ -213,7 +212,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_epitaph_propagation(self) -> None:
         ctx = Context()
         (tx, rx) = ctx.channel_create()
-        client = ffx.EchoClient(tx)
+        client = fc_test.EchoClient(tx)
         coro1 = client.echo_string(value="foobar")
         # Creating a task here so at least one task is awaiting on a staged
         # message/notification.
@@ -252,7 +251,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         (tx, rx) = ctx.channel_create()
         server = AsyncEchoer(rx)
-        client = ffx.EchoClient(tx)
+        client = fc_test.EchoClient(tx)
         server_task = asyncio.create_task(server.serve())
         res = await client.echo_string(value="foobar")
         self.assertEqual(res.response, "foobar")
@@ -265,38 +264,38 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         (tx, rx) = ctx.channel_create()
         server = AsyncEchoer(rx)
-        client = ffx.EchoClient(tx)
+        client = fc_test.EchoClient(tx)
         server_task = asyncio.create_task(server.serve())
         for _ in range(12):
             res = await client.echo_string(value="foobar")
             self.assertEqual(res.response, "foobar")
         server_task.cancel()
 
-    async def test_target_iterator(self) -> None:
+    async def test_item_iterator(self) -> None:
         ctx = Context()
         (reader_client_channel, reader_server_channel) = ctx.channel_create()
-        target_list: typing.List[typing.Any] = []
-        server = TargetCollectionReaderImpl(reader_server_channel, target_list)
-        (tc_client_channel, tc_server_channel) = ctx.channel_create()
-        target_collection_server = TargetCollectionImpl(tc_server_channel)
+        item_list: list[typing.Any] = []
+        server = ItemCollectionReaderImpl(reader_server_channel, item_list)
+        (ic_client_channel, ic_server_channel) = ctx.channel_create()
+        item_collection_server = ItemCollectionImpl(ic_server_channel)
         reader_task = asyncio.create_task(server.serve())
-        tc_task = asyncio.create_task(target_collection_server.serve())
-        tc_client = ffx.TargetCollectionClient(tc_client_channel)
-        tc_client.list_targets(
-            query=ffx.TargetQuery(), reader=reader_client_channel.take()
+        ic_task = asyncio.create_task(item_collection_server.serve())
+        ic_client = fc_test.ItemCollectionClient(ic_client_channel)
+        ic_client.list_items(
+            query=fc_test.ItemQuery(), reader=reader_client_channel.take()
         )
         # Wait for the reader to finish processing all messages
         await asyncio.wait_for(reader_task, timeout=5.0)
 
         # Clean up the server task which is still waiting for more requests
-        tc_task.cancel()
-        self.assertEqual(len(target_list), 3)
-        foo_targets = [x for x in target_list if x.nodename == "foo"]
-        self.assertEqual(len(foo_targets), 1)
-        bar_targets = [x for x in target_list if x.nodename == "bar"]
-        self.assertEqual(len(bar_targets), 1)
-        baz_targets = [x for x in target_list if x.nodename == "baz"]
-        self.assertEqual(len(baz_targets), 1)
+        ic_task.cancel()
+        self.assertEqual(len(item_list), 3)
+        foo_items = [x for x in item_list if x.name == "foo"]
+        self.assertEqual(len(foo_items), 1)
+        bar_items = [x for x in item_list if x.name == "bar"]
+        self.assertEqual(len(bar_items), 1)
+        baz_items = [x for x in item_list if x.name == "baz"]
+        self.assertEqual(len(baz_items), 1)
 
     async def test_file_server(self) -> None:
         # This handles the kind of case where a method has a signature of `-> (data) error Error;`

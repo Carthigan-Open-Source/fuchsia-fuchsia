@@ -7,4 +7,4 @@ lock cmpxchg [%r10-8], %r9
 mov %r0, 0
 exit
 -- error
-cannot store a pointer or an uninitialized value to memory
+at PC 3: cannot store a pointer or an uninitialized value to memory

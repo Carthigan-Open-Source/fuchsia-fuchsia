@@ -1032,7 +1032,7 @@ pub(in crate::security) fn set_procattr(
 
 /// Sets the sid of `fs_node` to be that of `task`.
 pub(in crate::security) fn fs_node_init_with_task(task: &Task, fs_node: NonPrivateFsNode<'_>) {
-    fs_node_ensure_class(fs_node).unwrap();
+    fs_node_ensure_class(fs_node);
     fs_node.selinux_state().set_from_task(&task.persistent_info);
 }
 

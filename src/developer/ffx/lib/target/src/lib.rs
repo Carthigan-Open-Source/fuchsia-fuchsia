@@ -7,13 +7,12 @@ use discovery::{DiscoverySources, TargetHandle};
 use ffx_config::keys::TARGET_DEFAULT_KEY;
 
 use ffx_config::{ConfigLevel, EnvironmentContext};
-use fidl_fuchsia_developer_ffx_common as ffx;
 use fuchsia_async::Timer;
 use futures::Future;
 use futures::future::{Either, pending};
 use log::{debug, info};
 use std::time::Duration;
-use target_errors::{FfxTargetError, TargetSource, target_string};
+use target_errors::{FfxTargetError, OpenTargetError, TargetSource, target_string};
 use thiserror::Error;
 
 #[cfg(test)]
@@ -46,7 +45,7 @@ pub use connection::{Connection, ConnectionError, OvernetToolboxError};
 pub use discovery::desc::{Description, FastbootInterface};
 pub use discovery::query::TargetInfoQuery;
 pub use error::FfxTargetCrateError;
-pub use fidl_pipe::{FidlPipe, create_overnet_socket};
+pub use fidl_pipe::FidlPipe;
 pub use info::TargetInfo;
 pub use list::list_targets;
 pub use registry::{
@@ -283,7 +282,7 @@ async fn wait_for_discovered_state(
                         );
                     }
                     Err(FfxTargetError::OpenTargetError {
-                        err: ffx::OpenTargetError::TargetNotFound,
+                        err: OpenTargetError::TargetNotFound,
                         ..
                     }) => {
                         log::debug!("Target not found yet, continuing to wait...");
@@ -494,8 +493,7 @@ pub(crate) async fn knock_target_impl(
             match e {
                 // When knocking, it's not critical if we have not yet found the target. The caller should just retry
                 FfxTargetError::OpenTargetError {
-                    err: ffx::OpenTargetError::TargetNotFound,
-                    ..
+                    err: OpenTargetError::TargetNotFound, ..
                 } => KnockError::NonCritical(KnockNonCriticalError::TargetNotFound {
                     target: format!("{:?}", target_spec),
                 }),
@@ -516,7 +514,7 @@ pub(crate) async fn knock_target_impl(
                 }
             })?;
             log::debug!("knock connection established");
-            let _ = conn.rcs_proxy_fdomain().await.map_err(|e| {
+            let _ = conn.rcs_proxy().await.map_err(|e| {
                 KnockError::NonCritical(KnockNonCriticalError::Custom(format!("{:?}", e)))
             })?;
         }

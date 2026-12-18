@@ -223,6 +223,18 @@ type FscryptPolicyFlags = flexible bits : uint8 {
     IV_INO_LBLK_32 = 0x10;
 };
 
+/// Filename encryption mode for an fscrypt encryption policy.
+///
+/// These values are byte-compatible with the Linux fscrypt UAPI (`FSCRYPT_MODE_*` constants in
+/// `<linux/fscrypt.h>`).
+@available(added=HEAD)
+type FscryptFilenamesMode = flexible enum : uint8 {
+    /// AES-256-CBC with ciphertext stealing (`FSCRYPT_MODE_AES_256_CTS`).
+    AES_256_CTS = 4;
+    /// AES-256-HCTR2 (`FSCRYPT_MODE_AES_256_HCTR2`).
+    AES_256_HCTR2 = 10;
+};
+
 /// Fscrypt encryption policy associated with an encrypted directory or file.
 @available(added=HEAD)
 type FscryptPolicy = table {
@@ -233,6 +245,10 @@ type FscryptPolicy = table {
     /// The policy flags (corresponding to `fscrypt_policy_v2.flags`).
     /// If omitted when setting a policy, defaults to empty flags.
     2: flags FscryptPolicyFlags;
+    /// The filenames encryption mode (corresponding to
+    /// `fscrypt_policy_v2.filenames_encryption_mode`).
+    /// If omitted when setting a policy, defaults to `AES_256_CTS`.
+    3: filenames_mode FscryptFilenamesMode;
 };
 
 type NodeAttributes2 = struct {

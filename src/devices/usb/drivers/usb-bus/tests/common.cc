@@ -325,4 +325,12 @@ void FakeHci::GetMaxTransferSize(GetMaxTransferSizeRequest& request,
   completer.Reply(zx::ok(UsbHciGetMaxTransferSize(request.device_id(), request.ep_address())));
 }
 
+void FakeHci::Control(ControlRequest& request, ControlCompleter::Sync& completer) {
+  completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+}
+
+void FakeHci::handle_unknown_method(
+    fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+    fidl::UnknownMethodCompleter::Sync& completer) {}
+
 }  // namespace usb_bus

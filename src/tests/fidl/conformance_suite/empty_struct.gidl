@@ -114,7 +114,7 @@ success("EmptyStructsInVectorInStruct") {
 
 // Bindings that use iovec with vectors may have special handling.
 decode_failure("EmptyStructsInVectorInStructNonZeroBytes") {
-    bindings_denylist = [cpp_wire, hlcpp],
+    bindings_denylist = [cpp_wire],
     type = EmptyStructsInVectorInStruct,
     bytes = {
         v2 = [
@@ -213,8 +213,6 @@ decode_failure("OptionalEmptyStructInvalidPresenceIndicatorWithOutOfLineBytes") 
 }
 
 decode_failure("OptionalEmptyStructNonZeroBytes") {
-    // TODO(https://fxbug.dev/579595791): Validate empty struct zero byte in cpp_wire and hlcpp.
-    bindings_denylist = [cpp_wire, hlcpp],
     bytes = {
         v2 = [
             repeat(0xff):8,
@@ -226,8 +224,6 @@ decode_failure("OptionalEmptyStructNonZeroBytes") {
 }
 
 decode_failure("TableWithEmptyStructNonZeroBytes") {
-    // TODO(https://fxbug.dev/579595791): Validate empty struct zero byte in cpp_wire and hlcpp.
-    bindings_denylist = [cpp_wire, hlcpp],
     type = StructOfTableWithEmptyStruct,
     bytes = {
         v2 = [
@@ -240,8 +236,6 @@ decode_failure("TableWithEmptyStructNonZeroBytes") {
 }
 
 decode_failure("UnionWithEmptyStructNonZeroBytes") {
-    // TODO(https://fxbug.dev/579595791): Validate empty struct zero byte in cpp_wire and hlcpp.
-    bindings_denylist = [cpp_wire, hlcpp],
     type = Uint8UnionStruct,
     bytes = {
         v2 = [

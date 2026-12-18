@@ -5,10 +5,14 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_XHCI_XHCI_TRANSFER_RING_H_
 #define SRC_DEVICES_USB_DRIVERS_XHCI_XHCI_TRANSFER_RING_H_
 
+#include <lib/dma-buffer/buffer.h>
 #include <lib/stdcompat/span.h>
 #include <lib/zx/result.h>
 
 #include <map>
+#include <memory>
+
+#include <fbl/intrusive_double_list.h>
 
 #include "src/devices/usb/drivers/xhci/xhci-context.h"
 #include "src/devices/usb/drivers/xhci/xhci-event-ring.h"
@@ -92,7 +96,16 @@ class TransferRing {
   void RestoreLocked(const State& state) __TA_REQUIRES(mutex_);
   zx_status_t Init(size_t page_size, const zx::bti& bti, EventRing* ring, bool is_32bit,
                    fdf::MmioBuffer* mmio, UsbXhci* hci);
+  // Detaches the non-owning EventRing pointer so any later deinit never calls
+  // RemovePressure() after ~UsbXhci() destroys interrupters_. Call only during
+  // teardown once no further transfers run.
+  void DetachEventRing();
   zx_status_t DeinitIfActive();
+  // If active, appends all underlying ring segment buffers to |out| (when
+  // non-null) before deinitializing so callers can quarantine DMA memory
+  // instead of unpinning it immediately.
+  void TakeBuffersAndDeinitIfActive(
+      fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>>* out);
   zx_status_t Deinit();
   bool active() {
     fbl::AutoLock l(&mutex_);
@@ -128,8 +141,13 @@ class TransferRing {
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBs();
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBsUntil(TRB* end);
 
+  // Allocates a TRBContext stamped with token_, or returns nullptr on slab
+  // allocation failure.
   std::unique_ptr<TRBContext> AllocateContext() {
     fbl::AutoLock _(&mutex_);
+    if (fail_allocate_context_for_testing_) {
+      return nullptr;
+    }
     auto ctx = trb_context_allocator_.New();
     if (ctx) {
       ctx->token = token_;
@@ -137,14 +155,19 @@ class TransferRing {
     return ctx;
   }
 
+  void SetFailAllocateContextForTesting(bool fail) {
+    fbl::AutoLock _(&mutex_);
+    fail_allocate_context_for_testing_ = fail;
+  }
+
   TRBPromise AddressDeviceCommand(uint8_t slot_id, uint8_t port_id, std::optional<HubInfo> hub_info,
                                   bool bsr);
 
  private:
-  zx_status_t DeinitLocked() __TA_REQUIRES(mutex_);
+  void DeinitLocked(fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>>* out =
+                        nullptr) __TA_REQUIRES(mutex_);
   bool AvailableSlots(size_t count) __TA_REQUIRES(mutex_);
   zx_status_t AllocInternal(Control control) __TA_REQUIRES(mutex_);
-  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> pending_trbs_ __TA_GUARDED(mutex_);
   // Allocates and initializes a buffer (transfer ring segment)
   // and increases the size of the ERST if necessary.
   // Each buffer can fit 1 page of TRBs
@@ -166,6 +189,9 @@ class TransferRing {
   fbl::Mutex mutex_;
   uint64_t token_ __TA_GUARDED(mutex_) = 0;
   AllocatorType trb_context_allocator_ __TA_GUARDED(mutex_);
+  // Declare after trb_context_allocator_ so ~TransferRing() destroys queued
+  // TRBContext nodes before tearing down their backing slab allocator.
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> pending_trbs_ __TA_GUARDED(mutex_);
   fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>> buffers_
       __TA_GUARDED(mutex_);
   std::map<zx_vaddr_t, dma_buffer::ContiguousBuffer*> virt_to_buffer_ __TA_GUARDED(mutex_);
@@ -181,16 +207,18 @@ class TransferRing {
   size_t capacity_ __TA_GUARDED(mutex_) = 0;
   size_t page_size_ __TA_GUARDED(mutex_);
   const zx::bti* bti_ __TA_GUARDED(mutex_);
-  EventRing* ring_ __TA_GUARDED(mutex_);
+  EventRing* ring_ __TA_GUARDED(mutex_) = nullptr;
   bool is_32_bit_ __TA_GUARDED(mutex_);
   fdf::MmioBuffer* mmio_ __TA_GUARDED(mutex_);
   // Whether or not this transfer ring is stalled.
   // When a transfer ring is stalled, TRBs added to it
   // will not be processed by the controller until a ResetEndpoint
   // command TRB is placed on the command ring and the command ring doorbell is rang.
-  bool stalled_ __TA_GUARDED(mutex_);
+  bool stalled_ __TA_GUARDED(mutex_) = false;
   // Not guarded by a mutex since this is synchronized by the event ring.
   bool isochronous_ = false;
+  // Fault-injection flag kept inline so AllocateContext() stays inline.
+  bool fail_allocate_context_for_testing_ __TA_GUARDED(mutex_) = false;
   const UsbXhci* hci_;
 };
 

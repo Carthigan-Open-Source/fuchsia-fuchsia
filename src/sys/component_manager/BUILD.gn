@@ -599,6 +599,7 @@ rustc_binary("bin_with_tracing") {
   ]
   deps = _COMPONENT_MANAGER_DEPS + [
            "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+           "//sdk/lib/async/rust/scope_dispatcher",
            "//src/lib/trace/rust:trace-provider",
          ]
 }

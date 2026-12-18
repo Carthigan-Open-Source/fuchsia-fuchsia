@@ -125,6 +125,31 @@ class CcHeaderDepsAndAnnotationsTest(unittest.TestCase):
             cats = [f["category"] for f in findings]
             self.assertIn("missing_cc_header_dep", cats, findings)
 
+    def test_double_slash_include_path_normalized_for_dep_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/up/pkg/foo.h": "#pragma once\n",
+                    "src/up/pkg/BUILD.bazel": HEADER
+                    + 'package(default_applicable_licenses = ["//:license"])\n'
+                    + 'cc_library(\n    name = "common",\n    hdrs = ["foo.h"],\n)\n',
+                    "src/leaf/main.cc": '#include "src/up//pkg/foo.h"\n',
+                    "src/leaf/other.cc": '#include "src/up/pkg/./foo.h"\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/leaf/BUILD.bazel",
+                HEADER
+                + 'package(default_applicable_licenses = ["//:license"])\n'
+                + 'cc_library(\n    name = "leaf",\n    srcs = ["main.cc", "other.cc"],\n    deps = ["//src/up/pkg:common"],\n)\n',
+            )
+            findings = _run_check(tmpdir, base, "src/leaf")
+            cats = [f["category"] for f in findings]
+            self.assertNotIn("missing_cc_header_dep", cats, findings)
+            self.assertNotIn("undeclared_upstream_cc_header", cats, findings)
+
 
 if __name__ == "__main__":
     unittest.main()

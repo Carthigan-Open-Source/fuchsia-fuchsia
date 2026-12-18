@@ -92,10 +92,12 @@ pub struct InodeCompact {
     pub size: LEU32,
     /// Reserved section.
     pub reserved_1: [u8; 4],
-    /// Inode data union - the exact meaning of this field is dependent on the inode format field.
-    /// For uncompressed data layouts (FlatPlain, FlatInline), this is the raw block address. For
-    /// compressed data layouts (CompressedFull, CompressedCompact), this is the compressed block
-    /// count.
+    /// Inode data union - the exact meaning of this field depends on the inode mode and format.
+    /// For character and block devices (`S_IFCHR`, `S_IFBLK`), this stores the 32-bit Linux
+    /// `new_encode_dev` device number (`rdev`). For FIFOs and sockets (`S_IFIFO`, `S_IFSOCK`), it
+    /// is unused (zero). For other inodes, it is the raw block address for uncompressed data
+    /// layouts (FlatPlain, FlatInline) or the compressed block count for compressed data layouts
+    /// (CompressedFull, CompressedCompact).
     pub i_u: [u8; 4],
     /// Inode number for stat compatibility.
     pub ino: LEU32,
@@ -126,10 +128,12 @@ pub struct InodeExtended {
     pub reserved_1: [u8; 2],
     /// File size in bytes.
     pub size: LEU64,
-    /// Inode data union - the exact meaning of this field is dependent on the inode format field.
-    /// For uncompressed data layouts (FlatPlain, FlatInline), this is the raw block address. For
-    /// compressed data layouts (CompressedFull, CompressedCompact), this is the compressed block
-    /// count.
+    /// Inode data union - the exact meaning of this field depends on the inode mode and format.
+    /// For character and block devices (`S_IFCHR`, `S_IFBLK`), this stores the 32-bit Linux
+    /// `new_encode_dev` device number (`rdev`). For FIFOs and sockets (`S_IFIFO`, `S_IFSOCK`), it
+    /// is unused (zero). For other inodes, it is the raw block address for uncompressed data
+    /// layouts (FlatPlain, FlatInline) or the compressed block count for compressed data layouts
+    /// (CompressedFull, CompressedCompact).
     pub i_u: [u8; 4],
     /// Inode number for stat compatibility.
     pub ino: LEU32,

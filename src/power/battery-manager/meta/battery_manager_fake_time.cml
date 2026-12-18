@@ -18,6 +18,7 @@
         {
             protocol: [
                 "fuchsia.power.battery.BatteryManager",
+                "fuchsia.power.battery.PowerSourceWaiter",
                 "fuchsia.power.battery.test.BatterySimulator",
                 "fuchsia.power.battery.test.GovernorDebug",
             ],
@@ -83,7 +84,10 @@
     ],
     expose: [
         {
-            protocol: "fuchsia.power.battery.BatteryManager",
+            protocol: [
+                "fuchsia.power.battery.BatteryManager",
+                "fuchsia.power.battery.PowerSourceWaiter",
+            ],
             from: "self",
         },
         {

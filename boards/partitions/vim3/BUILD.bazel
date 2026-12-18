@@ -101,6 +101,6 @@ fuchsia_partitions_configuration(
     visibility = [
         "//boards/vim3:__pkg__",
         "//build/bazel/assembly/partitions_configurations:__pkg__",
-        "//vendor/google:__subpackages__",
+        "//vendor/google/boards:__subpackages__",
     ],
 )

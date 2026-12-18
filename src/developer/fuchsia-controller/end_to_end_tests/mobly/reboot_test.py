@@ -4,7 +4,6 @@
 
 
 import logging
-import typing
 
 import fidl_fuchsia_hardware_power_statecontrol as power_statecontrol
 import fuchsia_async_extension
@@ -17,7 +16,7 @@ _LOGGER = logging.getLogger("reboot_test")
 
 class FuchsiaControllerTests(fuchsia_async_extension.AsyncBaseTestClass):
     async def setup_class(self) -> None:
-        self.fuchsia_devices: typing.List[
+        self.fuchsia_devices: list[
             fuchsia_device.FuchsiaDevice
         ] = await self.register_controller(fuchsia_device)
         self.device = self.fuchsia_devices[0]

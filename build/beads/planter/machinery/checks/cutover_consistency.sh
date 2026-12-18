@@ -45,8 +45,10 @@ set -uo pipefail
 # otherwise INFO): cutover_diff_<kind> (a difference the uploader
 # approves in Planter's cutover review, separately from disputes; matched by
 # its key and `fingerprint`), cutover_summary (one per cutover),
-# cutover_info_<kind> (coverage and status notes). Every cutover that was not
-# compared gets cutover_info_phase1_missing or cutover_info_not_compared.
+# cutover_info_<kind> (coverage and status notes). This wrapper escalates
+# `cutover_info_phase1_missing` (and build-failure `cutover_info_not_compared`
+# when builds are enabled) to ERROR so unverified cutovers cannot pass checks
+# or be uploaded without a phase-1 record.
 #
 # This check builds, so it is in SERIAL_BUILD_CHECKS in tools/run_checks.sh
 # and takes the workdir build lock. PLANTER_SKIP_BUILD=1 reuses existing
@@ -129,10 +131,11 @@ fi
 # invoking verify_package_cutover.py (which currently runs git against outer
 # workdir only).
 changed_file=""
+out_file="$(mktemp)"
+trap 'rm -f ${changed_file:+"$changed_file"} "$out_file"' EXIT
 raw_changed_env="${PLANTER_CHANGED_FILES:-}"
 if [[ -n "${raw_changed_env//[[:space:]]/}" ]]; then
   changed_file="$(mktemp)"
-  trap 'rm -f "$changed_file"' EXIT
 fi
 nested_check_out="$(python3 - "$WORKDIR" "$SCRIPT_DIR" "$TARGET_DIRS" "$changed_file" <<'PYEOF'
 import json, os, sys
@@ -223,4 +226,84 @@ fi
 if [[ -n "$changed_file" && -s "$changed_file" ]]; then
   args+=(--changed-files "$changed_file")
 fi
-cd "$WORKDIR" && "$PYTHON" "$CLI" "${args[@]}"
+cli_rc=0
+(cd "$WORKDIR" && "$PYTHON" "$CLI" "${args[@]}") > "$out_file" || cli_rc=$?
+if [[ "$cli_rc" -ne 0 ]]; then
+  cat "$out_file"
+  exit "$cli_rc"
+fi
+
+# Escalate unverified cutover findings (`cutover_info_phase1_missing` and
+# build-failure `cutover_info_not_compared`) from INFO to ERROR so cutovers
+# without a valid Phase 1 comparison cannot pass checks or be uploaded.
+python3 - "$out_file" <<'PYEOF'
+import json
+import os
+import sys
+
+PHASE1_MISSING_REMEDIATION = (
+    "A package cutover must not be finalized or uploaded without a Phase 1 comparison "
+    "record (`not compared: no phase-1 record`). Keep (or temporarily restore from the "
+    "change base if already deleted in the working tree or committed at `HEAD`) the "
+    "original GN package definition and any removed assembly/`bazel_inputs` wiring "
+    "alongside the new Bazel `fx_package`, build both GN and Bazel packages, "
+    "optionally preview `PLANTER_CUTOVER_PHASE=parallel run_checks.sh --only "
+    "cutover_consistency`, and stop (skipping final `run_checks.sh`) with "
+    "`\"cutover_phase\": \"parallel\"` in `CoderReport` (amending `HEAD` first if it "
+    "holds this task's `TAG: planter` commit)."
+)
+
+PHASE1_BUILD_FAILED_REMEDIATION = (
+    "Phase 1 package comparison failed to build one of the paired packages, so no "
+    "phase-1 record was written. Fix the GN or Bazel build error (or verify the "
+    "workspace environment/tools) and re-run Phase 1 (`\"cutover_phase\": \"parallel\"`) "
+    "before proceeding to Phase 2."
+)
+
+
+def escalate_unverified_cutover_findings(findings, skip_build):
+    """Upgrade unverified cutover INFO findings to ERROR with recovery steps."""
+    updated = []
+    for item in findings:
+        if not isinstance(item, dict):
+            updated.append(item)
+            continue
+        cat = item.get("category", "")
+        msg = item.get("message", "")
+        if cat == "cutover_info_phase1_missing":
+            item = dict(item, severity="ERROR")
+            if not item.get("remediation"):
+                item["remediation"] = PHASE1_MISSING_REMEDIATION
+        elif (
+            cat == "cutover_info_not_compared"
+            and not skip_build
+            and ("did not build" in msg or "No package_manifest.json" in msg)
+        ):
+            item = dict(item, severity="ERROR")
+            if not item.get("remediation"):
+                item["remediation"] = PHASE1_BUILD_FAILED_REMEDIATION
+        updated.append(item)
+    return updated
+
+
+out_path = sys.argv[1]
+with open(out_path, encoding="utf-8", errors="replace") as f:
+    raw = f.read().strip()
+
+if not raw:
+    print("[]")
+    sys.exit(0)
+
+try:
+    parsed = json.loads(raw)
+except ValueError:
+    print(raw)
+    sys.exit(1)
+
+if not isinstance(parsed, list):
+    print(raw)
+    sys.exit(0)
+
+skip_build = os.environ.get("PLANTER_SKIP_BUILD", "").strip() not in ("", "0")
+print(json.dumps(escalate_unverified_cutover_findings(parsed, skip_build), indent=2))
+PYEOF

@@ -1,0 +1,3 @@
+[no-summarize-metrics]
+fuchsia.wlan.test_fw_power_mode_off: Power
+fuchsia.wlan.test_fw_power_mode_off: TotalEnergy

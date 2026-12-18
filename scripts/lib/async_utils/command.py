@@ -155,7 +155,7 @@ class AsyncCommand:
 
     @classmethod
     async def create(
-        cls: typing.Type[AsyncCommand],
+        cls: type[AsyncCommand],
         program: str,
         *args: str,
         symbolizer_args: list[str] | None = None,
@@ -353,7 +353,7 @@ class AsyncCommand:
 
         async def read_stream(
             input_stream: asyncio.StreamReader,
-            event_type: typing.Type[typing.Union[StderrEvent, StdoutEvent]],
+            event_type: type[StderrEvent | StdoutEvent],
         ) -> None:
             """Wrap reading from a stream and emitting a specific type of event.
 

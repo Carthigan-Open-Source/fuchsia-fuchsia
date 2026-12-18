@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -73,6 +72,7 @@ rust_proc_macro(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "0.1.0",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor/proc-macro2-1.0.107:proc_macro2",
         "//third_party/rust_crates/vendor/quote-1.0.47:quote",

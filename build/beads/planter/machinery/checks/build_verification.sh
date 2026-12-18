@@ -567,7 +567,11 @@ def _canon_bazel_non_collateral(src):
 # targets beyond collateral `visibility`, `exports_files`, `test_suite`, or
 # `HOST_CONSTRAINTS` -> `HOST_OS_CONSTRAINTS` edits.
 def _has_substantive_bazel_target_change(d):
-    if d in target_dirs:
+    # Only treat a target_dir as substantively changed when files under it were
+    # actually modified; otherwise an untouched pre-existing BUILD.bazel (e.g. a
+    # prebuilt-package wrapper left unmodified when a migration is blocked) is
+    # compared against change_base rather than built as if edited.
+    if d in target_dirs and any(p == d or p.startswith(d + "/") for p in changed):
         return True
     base_src = git_show_text(change_base, f"{d}/BUILD.bazel")
     if base_src is None:
@@ -1974,12 +1978,13 @@ if has_local_commit and not worktree_dirty_vs_head:
             bz_test_re = (
                 r"\b(?:fx_unittest_package|fx_unittest_component|fx_test|fx_test_package|"
                 r"host_rustc_test|wrap_host_rust_test|host_go_test|host_py_test|host_test|"
-                r"host_cc_test|host_shac_test|golden_test|rustc_test|go_test|cc_test|test_suite)\s*\("
+                r"host_cc_test|host_shac_test|golden_test|python_mobly_test|"
+                r"rustc_test|go_test|cc_test|test_suite)\s*\("
             )
             gn_test_re = (
                 r"\b(?:fuchsia_unittest_package|fuchsia_test_package|fuchsia_test|"
                 r"fuchsia_unittest_component|fuchsia_test_component|rustc_test|go_test|"
-                r"test|python_host_test|host_test)\s*\("
+                r"test|python_host_test|python_mobly_test|host_test)\s*\("
             )
             if not sep:
                 return bool(
@@ -2063,6 +2068,43 @@ if has_local_commit and not worktree_dirty_vs_head:
                 or any(t == lbl or (not sep and t.startswith(lbl + ":")) for t in tj_targets)
             )
 
+        def is_e2e_mobly_label(lbl):
+            pkg_d, sep, t_name = lbl[2:].partition(":")
+            pkg_d = pkg_d.strip("/")
+            if not sep:
+                t_name = os.path.basename(pkg_d)
+            bz_src = read(f"{pkg_d}/BUILD.bazel") or ""
+            try:
+                bz_tree = ast.parse(bz_src)
+            except SyntaxError:
+                bz_tree = None
+            if bz_tree is not None:
+                for stmt in bz_tree.body:
+                    if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                        continue
+                    call = stmt.value
+                    rule_fn = (
+                        call.func.id
+                        if isinstance(call.func, ast.Name)
+                        else (call.func.attr if isinstance(call.func, ast.Attribute) else "")
+                    )
+                    if rule_fn != "python_mobly_test":
+                        continue
+                    for kw in call.keywords:
+                        if (
+                            kw.arg == "name"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value == t_name
+                        ):
+                            return True
+            gn_txt = gn_code(read(f"{pkg_d}/BUILD.gn") or "")
+            return bool(
+                re.search(
+                    r'\bpython_mobly_test\(\s*"' + re.escape(t_name) + r'"\s*\)',
+                    gn_txt,
+                )
+            )
+
         if re.search(r"\bfx\s+(?:-t\s+\S+\s+)?test\b", test_cmd):
             missing_tool = missing_fx_test_tool()
             if missing_tool is not None:
@@ -2093,6 +2135,29 @@ if has_local_commit and not worktree_dirty_vs_head:
                 re.sub(r"^@@?//", "//", lbl).split("(", 1)[0]
                 for lbl in re.findall(r"(?<![:\w])@?//[^\s,;\"'`]+", test_cmd)
             ]
+            has_e2e_flag = bool(re.search(r"(?:^|\s)--e2e(?:\s|$)", test_cmd))
+            e2e_lbls = [lbl for lbl in fx_test_lbls if is_e2e_mobly_label(lbl)]
+            if has_e2e_flag or e2e_lbls:
+                findings.append({
+                    "source": "build_verification",
+                    "category": "e2e_fx_test_footer_unsupported",
+                    "severity": "ERROR",
+                    "file": "COMMIT_MSG",
+                    "line": 0,
+                    "message": (
+                        f"Commit `Test:` footer `{m_line.strip()}` runs `fx test` on an E2E "
+                        "test (`python_mobly_test` / `--e2e`), but Planter's `test_verifier` "
+                        "invokes `fx test --dry` without `--e2e` and fails with "
+                        "`missing_fx_test_target`."
+                    ),
+                    "remediation": (
+                        "Remove `Test: fx test ...` from the commit message and "
+                        "`CoderReport.test_footers` and use `Test: fx bazel build --config=host "
+                        "@//<dir>:<test>` instead (verifying the build with `fx bazel build "
+                        "--config=host @//<dir>:<test>`)."
+                    ),
+                })
+                continue
             non_test_lbls = [
                 lbl for lbl in fx_test_lbls if not is_structural_fx_test_label(lbl)
             ]
@@ -2429,6 +2494,7 @@ reuse_path = None
 reuse_key = None
 reused = None
 reused_time = 0
+reused_verified_test_footers = {}
 if (
     not dry_run
     and not skip_build
@@ -2562,6 +2628,11 @@ if (
             if isinstance(cached, list) and not any(c.get("severity") in STEP_BLOCKING for c in cached):
                 reused = cached
                 reused_time = entry.get("time", 0)
+                cached_verified = entry.get("verified_test_footers")
+                if isinstance(cached_verified, list):
+                    reused_verified_test_footers = {
+                        c: True for c in cached_verified if isinstance(c, str)
+                    }
     except (OSError, ValueError, subprocess.CalledProcessError):
         pass
 
@@ -2578,8 +2649,118 @@ if reused is not None or (skip_build and not dry_run):
             "message": unconf_note,
         })
 
-# Check that commit Test: footers do not run a Bazel config blocked by an external repo failure.
-def check_ext_repo_failed_test_footers(step_items, footer_lines, target_pkg_dirs):
+# Check whether a Test: footer line references any package in pkg_dirs (matching package
+# boundaries or recursive ancestor wildcards rather than prefix collisions like //a vs //ab).
+def _footer_mentions_pkg_dir(m_line, pkg_dirs):
+    for d in pkg_dirs:
+        if re.search(
+            r"(?<![A-Za-z0-9_./:-])(?:@@?)?//"
+            + re.escape(d)
+            + r"(?::|/\.\.\.|\s|['\"`;,]|$)",
+            m_line,
+        ):
+            return True
+    for m_rec in re.finditer(
+        r"(?<![A-Za-z0-9_./:-])(?:@@?)?//([A-Za-z0-9_./+-]*)/\.\.\.(?=\s|['\"`;,]|$)",
+        m_line,
+    ):
+        prefix = m_rec.group(1).strip("/")
+        if not prefix or any(d == prefix or d.startswith(prefix + "/") for d in pkg_dirs):
+            return True
+    if re.search(r"(?<![A-Za-z0-9_./:-])(?:@@?)?//\.\.\.(?=\s|['\"`;,]|$)", m_line):
+        return True
+    return False
+
+
+# Parse a single-command `Test: fx bazel build|test ...` footer into argv tokens,
+# returning None for compound shell commands or non-Bazel commands.
+def _parse_simple_bazel_test_footer(m_line):
+    tm = re.match(r"^\s*Test\s*:\s*(.+)$", m_line, re.I)
+    if not tm:
+        return None
+    test_cmd = tm.group(1).strip()
+    if re.search(r"&&|\|\||[;|<>`]|\$\(|\n", test_cmd):
+        return None
+    try:
+        tokens = shlex.split(test_cmd)
+    except ValueError:
+        return None
+    if (
+        len(tokens) < 3
+        or tokens[0] != "fx"
+        or tokens[1] != "bazel"
+        or tokens[2] not in ("build", "test")
+    ):
+        return None
+    return tokens
+
+
+# Check whether a parsed `fx bazel` command uses an unexcluded wildcard (`:all`, `:*`, `/...`)
+# covering the single target package whose `:all` or test step already failed.
+def _footer_uses_wildcard_for_pkgs(tokens, pkg_dirs):
+    if len(pkg_dirs) != 1:
+        return False
+    pkg_set = set(pkg_dirs)
+    after_ddash = False
+    has_wildcard = False
+    for tok in tokens[3:]:
+        if tok == "--":
+            after_ddash = True
+            continue
+        if not after_ddash and tok.startswith("-"):
+            continue
+        if tok.startswith("-"):
+            # Negative exclusion after `--` (e.g. `-//pkg:broken`) narrows the wildcard.
+            return False
+        clean = re.sub(r"^@@?//", "//", tok)
+        if not clean.startswith("//"):
+            continue
+        if clean.endswith((":all", ":*", ":all-targets")):
+            pkg = clean[2:].split(":", 1)[0].strip("/")
+            if pkg in pkg_set:
+                has_wildcard = True
+        elif clean.endswith("/...") or clean == "//...":
+            prefix = clean[2:-4].strip("/") if clean.endswith("/...") else ""
+            if not prefix or any(d == prefix or d.startswith(prefix + "/") for d in pkg_set):
+                has_wildcard = True
+    return has_wildcard
+
+
+# Probe a specific-target `Test: fx bazel build|test` footer to verify whether it exits 0
+# despite a package-wide `:all` pre-existing failure (for example, when only a test package
+# target hits a missing prebuilt/external repo while library and test binary targets pass).
+def _bazel_test_footer_passes(m_line, target_pkg_dirs, verified_cache=None):
+    tokens = _parse_simple_bazel_test_footer(m_line)
+    if not tokens or _footer_uses_wildcard_for_pkgs(tokens, target_pkg_dirs):
+        return False
+    cache_key = shlex.join(["fx"] + tokens[1:])
+    if verified_cache is not None and cache_key in verified_cache:
+        return bool(verified_cache[cache_key])
+    if skip_build or dry_run:
+        return False
+    probe_cmd = [fx] + tokens[1:]
+    try:
+        proc = subprocess.run(
+            probe_cmd,
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=min(timeout, 900),
+        )
+        passed = proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        passed = False
+    if verified_cache is not None:
+        verified_cache[cache_key] = passed
+    return passed
+
+
+# Check that commit Test: footers do not run a Bazel command that fails due to a
+# pre-existing external-repo, upstream, or missing-input build failure.
+def check_ext_repo_failed_test_footers(
+    step_items, footer_lines, target_pkg_dirs, verified_cache=None
+):
     ext_cfgs = {}
     for item in step_items or []:
         if not isinstance(item, dict):
@@ -2597,30 +2778,72 @@ def check_ext_repo_failed_test_footers(step_items, footer_lines, target_pkg_dirs
         for cfg, cmd_re in sorted(ext_cfgs.items()):
             if f"--config={cfg}" not in m_line or not re.search(cmd_re, m_line):
                 continue
-            if any(f"//{d}" in m_line for d in target_pkg_dirs):
-                findings.append({
-                    "source": "build_verification",
-                    "category": "test_footer_external_repo_failure",
-                    "severity": "ERROR",
-                    "file": "COMMIT_MSG",
-                    "line": 0,
-                    "message": (
-                        f"Commit `Test:` footer `{m_line}` runs `fx bazel` with "
-                        f"`--config={cfg}`, which exits non-zero due to a pre-existing "
-                        "upstream or stacked parent build failure and causes "
-                        "`test_verifier` to fail with `test_footer_command_failed`."
-                    ),
-                    "remediation": (
-                        f"Amend the commit message and `CoderReport.test_footers` to "
-                        f"replace `{m_line}` with runnable verification command(s) that "
-                        "exit 0 (such as `Test: fx build //<dir>:tests`, "
-                        "`Test: fx lint`, or "
-                        "`Test: fx bazel build --config=host` for host-compatible "
-                        "targets), note the pre-existing upstream/prerequisite build "
-                        "limitation in the commit body, and report with "
-                        "`disputed_findings: []`."
-                    ),
-                })
+            if not _footer_mentions_pkg_dir(m_line, target_pkg_dirs):
+                continue
+            if _bazel_test_footer_passes(m_line, target_pkg_dirs, verified_cache):
+                break
+            findings.append({
+                "source": "build_verification",
+                "category": "test_footer_external_repo_failure",
+                "severity": "ERROR",
+                "file": "COMMIT_MSG",
+                "line": 0,
+                "message": (
+                    f"Commit `Test:` footer `{m_line}` runs `fx bazel` with "
+                    f"`--config={cfg}`, which exits non-zero due to a pre-existing "
+                    "upstream or stacked parent build failure and causes "
+                    "`test_verifier` to fail with `test_footer_command_failed`."
+                ),
+                "remediation": (
+                    f"Amend the commit message and `CoderReport.test_footers` to "
+                    f"replace `{m_line}` with runnable verification command(s) that "
+                    "exit 0 (such as narrowing to specific unaffected target(s) "
+                    f"`Test: fx bazel build --config={cfg} @//<dir>:<target>`, "
+                    "`Test: fx build //<dir>:tests`, `Test: fx lint`, or "
+                    "`Test: fx bazel build --config=host` for host-compatible "
+                    "targets), note the pre-existing upstream/prerequisite build "
+                    "limitation in the commit body, and report with "
+                    "`disputed_findings: []`."
+                ),
+            })
+            break
+
+
+# Check that commit Test: footers do not invoke GN (`fx build`/`fx test`) when `fx gen` fails on jiri skew.
+def check_gn_skew_failed_test_footers(step_items, footer_lines):
+    if not footer_lines:
+        return
+    is_gn_skewed = any(
+        isinstance(item, dict)
+        and item.get("category") == "preexisting_failure_gn_build"
+        and "pre-existing workspace jiri skew" in (item.get("message") or "")
+        for item in (step_items or [])
+    )
+    if not is_gn_skewed:
+        return
+    for m_line in footer_lines:
+        if not re.search(r"\bfx\s+(?:(?:--dir|-t)\s+\S+\s+)*(?:build|test)\b", m_line):
+            continue
+        findings.append({
+            "source": "build_verification",
+            "category": "test_footer_gn_gen_skew",
+            "severity": "ERROR",
+            "file": "COMMIT_MSG",
+            "line": 0,
+            "message": (
+                f"Commit `Test:` footer `{m_line}` invokes GN (`fx build`/`fx test`), "
+                "which fails because `fx gen` is blocked by pre-existing workspace jiri "
+                "subproject skew and causes Planter's `test_verifier` (`fx gn desc` / "
+                "`fx test --dry`) to fail."
+            ),
+            "remediation": (
+                f"Amend the commit message and `CoderReport.test_footers` to replace "
+                f"`{m_line}` with exit-0 verification command(s) that do not run `fx gen` "
+                "(such as `Test: fx bazel build --config=fuchsia_platform @//<dir>[:<target>]` "
+                "or `Test: fx bazel test --config=host @//<dir>:<test>`, plus `Test: fx lint`), "
+                "and report with `disputed_findings: []`."
+            ),
+        })
 
 
 # Emit a single workspace_write_error finding when the checkout/build mount rejects writes.
@@ -2650,7 +2873,13 @@ if reused is not None:
                    f"({time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(reused_time))}); "
                    "set PLANTER_BUILD_NO_REUSE=1 to rebuild.",
     })
-    check_ext_repo_failed_test_footers(reused, locals().get("test_footer_lines", []), dirs)
+    check_ext_repo_failed_test_footers(
+        reused,
+        locals().get("test_footer_lines", []),
+        dirs,
+        verified_cache=reused_verified_test_footers,
+    )
+    check_gn_skew_failed_test_footers(reused, locals().get("test_footer_lines", []))
     print(json.dumps(findings, indent=2))
     sys.exit(0)
 
@@ -4943,6 +5172,7 @@ step_findings_start = len(findings)
 gn_build_scoped = False
 ran_gn_dependents = False
 ran_bazel_step = False
+gn_gen_skewed = False
 rbe_auth_failed = False
 _swap_stale_planter_args_gn()
 for name, cmd in steps:
@@ -4959,7 +5189,7 @@ for name, cmd in steps:
                     {"source": "build_verification", "category": "dependents_note", "severity": "INFO", "message": n} for n in notes
                 )
     if name == "gn_build_dependents":
-        if "gn_build" in failed or gn_build_scoped:
+        if "gn_build" in failed or gn_build_scoped or gn_gen_skewed:
             continue
         labels, notes = dependent_labels()
         findings.extend(
@@ -4978,7 +5208,7 @@ for name, cmd in steps:
                            + " ".join(exported_tests["device"] + exported_tests["host"]),
             })
             continue
-        if "gn_build" in failed:
+        if "gn_build" in failed or gn_gen_skewed:
             continue
         findings.extend(
             {"source": "build_verification", "category": "bazel_tests_note", "severity": "INFO", "message": n}
@@ -5165,8 +5395,25 @@ for name, cmd in steps:
             })
             continue
     if name in ("gn_build", "gn_build_dependents"):
-        note = unrelated_bazel_failure(output) or preexisting_unmodified_gn_failure(
-            name, code, output
+        skew_note = (
+            _pcl.unrelated_gn_jiri_subproject_skew(
+                output,
+                workdir=workdir,
+                changed_paths=changed_set,
+                target_dirs=dirs,
+                change_base=change_base,
+                git_root=git_root,
+                repo_prefix=repo_prefix,
+            )
+            if _pcl is not None and hasattr(_pcl, "unrelated_gn_jiri_subproject_skew")
+            else None
+        )
+        if skew_note and name == "gn_build":
+            gn_gen_skewed = True
+        note = (
+            unrelated_bazel_failure(output)
+            or skew_note
+            or preexisting_unmodified_gn_failure(name, code, output)
         )
         if note:
             text, file, line = summarize(output, LOCATION)
@@ -5240,7 +5487,10 @@ has_unverified_preexisting_gn_build = (
     and not ran_gn_dependents
 )
 if has_unverified_preexisting_gn_build:
-    old_tail = "the changed packages and their GN dependents are still verified by the remaining steps."
+    old_tails = (
+        "the changed packages and their GN dependents are still verified by the remaining steps.",
+        "the changed packages are still verified by `shac_check` and the Bazel build steps.",
+    )
     new_tail = (
         "no Bazel build steps or GN dependent targets ran locally "
         "(only `shac_check` verified the change); rely on presubmit "
@@ -5252,8 +5502,9 @@ if has_unverified_preexisting_gn_build:
             and f.get("category") == "preexisting_failure_gn_build"
         ):
             msg = f.get("message") or ""
-            if old_tail in msg:
-                f["message"] = msg.replace(old_tail, new_tail)
+            matched_tail = next((t for t in old_tails if t in msg), None)
+            if matched_tail is not None:
+                f["message"] = msg.replace(matched_tail, new_tail)
             elif "only `shac_check` verified the change" not in msg:
                 f["message"] = (
                     msg
@@ -5261,7 +5512,14 @@ if has_unverified_preexisting_gn_build:
                     "(only `shac_check` verified the change); rely on presubmit "
                     "or sync the checkout to verify compilation."
                 )
-check_ext_repo_failed_test_footers(step_findings, locals().get("test_footer_lines", []), dirs)
+verified_test_footers = {}
+check_ext_repo_failed_test_footers(
+    step_findings,
+    locals().get("test_footer_lines", []),
+    dirs,
+    verified_cache=verified_test_footers,
+)
+check_gn_skew_failed_test_footers(step_findings, locals().get("test_footer_lines", []))
 if (
     reuse_key
     and not has_unverified_preexisting_gn_build
@@ -5285,6 +5543,9 @@ if (
         jiri_digest = _file_digest(
             os.path.join(workdir, ".jiri_root", "update_history", "latest")
         )
+        passing_test_footers = sorted(
+            cmd_k for cmd_k, ok in verified_test_footers.items() if ok
+        )
         entry_record = {
             "time": now,
             "findings": step_findings,
@@ -5292,6 +5553,8 @@ if (
             "dirs": sorted(dirs),
             "jiri": jiri_digest,
         }
+        if passing_test_footers:
+            entry_record["verified_test_footers"] = passing_test_footers
         entries[reuse_key] = entry_record
         if len(entries) > 20:
             newest = sorted(entries.items(), key=lambda kv: kv[1].get("time", 0), reverse=True)[:20]
@@ -5306,6 +5569,7 @@ if (
                     "tree": tree_sha,
                     "dirs": sorted(dirs),
                     "jiri": jiri_digest,
+                    "verified_test_footers": passing_test_footers,
                     "entries": entries,
                 },
                 f,

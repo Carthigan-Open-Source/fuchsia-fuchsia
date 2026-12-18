@@ -1242,7 +1242,7 @@ mod tests {
     use super::*;
     use starnix_core::ptrace::StopState;
     use starnix_core::signals::{KernelSignal, SignalInfo};
-    use starnix_core::task::{ExitStatus, TaskFlags, Waiter};
+    use starnix_core::task::{ExitStatus, TaskFlags};
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::{FdFlags, InputBuffer, OutputBuffer, fileops_impl_seekless};
     use starnix_uapi::signals::{SIGUSR1, SigSet};
@@ -1417,7 +1417,7 @@ mod tests {
 
             // 3. Pending kernel signal (e.g., cgroup freeze): breaks after forward progress.
             queue_nops(4);
-            current_task.write().enqueue_kernel_signal(KernelSignal::Freeze(Waiter::new()));
+            current_task.write().enqueue_kernel_signal(KernelSignal::Freeze);
             assert_eq!(iouring.enter(current_task, 4, 0, 0), Ok(1));
             assert!(current_task.write().take_kernel_signal().is_some());
             assert_eq!(iouring.enter(current_task, 3, 0, 0), Ok(3));

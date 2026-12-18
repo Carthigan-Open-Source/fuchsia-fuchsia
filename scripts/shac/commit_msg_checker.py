@@ -16,7 +16,7 @@ import json
 import re
 import subprocess
 import sys
-from typing import List, Literal, Optional, TypedDict
+from typing import Literal, TypedDict
 
 SUBJECT_REC_MAX_LEN = 50
 SUBJECT_WARN_MAX_LEN = 65
@@ -27,7 +27,7 @@ URL_REGEX = re.compile(r"https?://[^\s]+")
 # footers that stay on a single line (e.g. for `hasfooter:` queries), so
 # footers whose values are labels or commands must not be wrapped.
 FOOTER_REGEX = re.compile(
-    r"^(Bug|Fixed|Fixes|Test|Bazel-Migration-Target|Build-Only|Deleted-Tests|Renamed-Tests|Skipped-Dual-Tests|Skip-Fx-Migration-Check|Skip-Readme-Check|Change-Id|Cq-Include-Trybots|Fuchsia-Auto-Submit|Multiply|No-Test-Exoneration|Depends-on|Run-All-Tests|Exempt|No-Tree-Checks|No-Presubmit|No-Try|TAG|CONV)[:=]"
+    r"^(Bug|Fixed|Fixes|Test|Bazel-Migration-Target|Build-Only|Deleted-Tests|Renamed-Tests|Skipped-Dual-Tests|Skip-Fx-Migration-Check|Skip-Readme-Check|Change-Id|Cq-Include-Trybots|Fuchsia-Auto-Submit|Intent|Multiply|No-Test-Exoneration|Depends-on|Run-All-Tests|Exempt|No-Tree-Checks|No-Presubmit|No-Try|TAG|CONV)[:=]"
 )
 # Line prefixes (in addition to footers) that are exempt from line length
 # checks. Gerrit's IfThisThenThat check (`IfThisThenAnalyzer`) requires
@@ -83,8 +83,8 @@ class CommitInfo(TypedDict):
 
 def check_commit_message(
     message: str, filepath: str = ".git/COMMIT_MSG"
-) -> List[Finding]:
-    findings: List[Finding] = []
+) -> list[Finding]:
+    findings: list[Finding] = []
     lines = message.splitlines()
     if not lines:
         return findings
@@ -169,8 +169,8 @@ def check_commit_message(
 
 
 def get_git_commit_messages(
-    rev: str, cwd: Optional[str] = None
-) -> List[CommitInfo]:
+    rev: str, cwd: str | None = None
+) -> list[CommitInfo]:
     """Returns a list of commit messages for the specified git revision range."""
     cmd = ["git", "log", "--format=%H%x00%B%x00", rev]
     try:
@@ -187,7 +187,7 @@ def get_git_commit_messages(
         return []
 
     output = proc.stdout
-    commits: List[CommitInfo] = []
+    commits: list[CommitInfo] = []
     parts = output.split("\x00")
     for i in range(0, len(parts) - 1, 2):
         commits.append(CommitInfo(hash=parts[i].strip(), message=parts[i + 1]))
@@ -219,7 +219,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    findings: List[Finding] = []
+    findings: list[Finding] = []
 
     if args.message is not None:
         findings.extend(check_commit_message(args.message))

@@ -21,8 +21,6 @@ load(
 )
 load(":generated_constants.bzl", "constants")
 
-package(default_visibility = ["//visibility:public"])
-
 exports_files(
     glob(
         include = ["**/*"],
@@ -31,6 +29,17 @@ exports_files(
         # xcode/MacSDK/usr/share/man/mann/ttk::combobox.ntcl
         exclude = ["xcode/**"],
     ),
+    visibility = [
+        "@//build/bazel/debug_symbols/tests:__pkg__",
+        "@//build/bazel/rules:__subpackages__",
+        "@//build/config/python:__pkg__",
+        "@//build/config/sanitizers/tests:__pkg__",
+        "@//sdk/lib/fdio/tests/constructors:__pkg__",
+        "@//src/developer/ffx/lib/version/build:__pkg__",
+        "@//src/memory/stacktrack/instrumentation:__pkg__",
+        "@//src/virtualization/buildtools:__pkg__",
+        "@//src/zircon/tests/restricted-mode-shared/basic/restricted-blob:__pkg__",
+    ],
 )
 
 setup_clang_repository(constants)

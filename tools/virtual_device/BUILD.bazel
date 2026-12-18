@@ -41,7 +41,12 @@ host_go_test(
 # @bazel2gn:raw_attribute:non_go_deps = [ "proto:lib" ]
 go_library(
     name = "proto",
-    srcs = ["proto/virtual_device.pb.go"],
+    srcs = [
+        # Bazel references the subpackage export; GN go_library expects a path
+        # relative to source_dir.
+        "//tools/virtual_device/proto:virtual_device.pb.go",  # @bazel2gn:path_overwrite:proto/virtual_device.pb.go
+    ],
+    data = ["//tools/virtual_device/proto:lib"],  # @bazel2gn:skip
     importpath = "go.fuchsia.dev/fuchsia/tools/virtual_device/proto",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [

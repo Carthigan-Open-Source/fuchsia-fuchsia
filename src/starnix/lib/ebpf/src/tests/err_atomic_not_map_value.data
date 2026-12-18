@@ -9,4 +9,4 @@ exit
 -- mem
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 -- error
-atomic access is allowed only to the stack and map values
+at PC 1: atomic access is allowed only to the stack and map values

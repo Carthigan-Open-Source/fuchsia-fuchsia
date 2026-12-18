@@ -39,6 +39,7 @@ if (is_host) {
       ":*",
       "//src/connectivity/network/testing/conformance/ffx:*",
       "//tools/*",
+      "//vendor/google/*",
     ]
   }
 }

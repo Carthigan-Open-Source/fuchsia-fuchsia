@@ -5,4 +5,4 @@ sub %r1, 8
 call 101
 exit
 -- error
-out of bound read at pc 2
+at PC 2: reading unwritten value from the stack

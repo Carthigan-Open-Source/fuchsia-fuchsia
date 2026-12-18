@@ -119,6 +119,23 @@ TEST_F(FakeClockTest, object_wait_one_signal) {
   ASSERT_EQ(signals, ZX_EVENT_SIGNALED);
 }
 
+TEST_F(FakeClockTest, ObjectWaitOnePastDeadlineAlreadySignaled) {
+  zx::event te;
+  ASSERT_OK(zx::event::create(0, &te));
+
+  zx_signals_t signals = ZX_SIGNAL_NONE;
+  ASSERT_EQ(te.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), &signals), ZX_ERR_TIMED_OUT);
+  ASSERT_EQ(signals, ZX_SIGNAL_NONE);
+
+  ASSERT_OK(te.signal(0, ZX_EVENT_SIGNALED));
+  ASSERT_EQ(te.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), &signals), ZX_OK);
+  ASSERT_EQ(signals, ZX_EVENT_SIGNALED);
+
+  signals = ZX_SIGNAL_NONE;
+  ASSERT_EQ(te.wait_one(ZX_EVENT_SIGNALED, zx::clock::get_monotonic(), &signals), ZX_OK);
+  ASSERT_EQ(signals, ZX_EVENT_SIGNALED);
+}
+
 TEST_F(FakeClockTest, object_wait_many_timeout_small) {
   zx_status_t status;
 
@@ -158,6 +175,31 @@ TEST_F(FakeClockTest, object_wait_many_signal_small) {
       [&status, deadline, &wait]() { status = zx_object_wait_many(wait, 2, deadline.get()); });
   thread.join();
   ASSERT_EQ(status, ZX_OK);
+  ASSERT_EQ(wait[0].pending, ZX_EVENT_SIGNALED);
+  ASSERT_EQ(wait[1].pending, ZX_SIGNAL_NONE);
+}
+
+TEST_F(FakeClockTest, ObjectWaitManyPastDeadlineAlreadySignaled) {
+  zx::event e1, e2;
+  ASSERT_OK(zx::event::create(0, &e1));
+  ASSERT_OK(zx::event::create(0, &e2));
+  zx_wait_item_t wait[] = {
+      {.handle = e1.get(), .waitfor = ZX_EVENT_SIGNALED, .pending = 0},
+      {.handle = e2.get(), .waitfor = ZX_EVENT_SIGNALED, .pending = 0},
+  };
+
+  ASSERT_EQ(zx_object_wait_many(wait, 2, ZX_TIME_INFINITE_PAST), ZX_ERR_TIMED_OUT);
+  ASSERT_EQ(wait[0].pending, ZX_SIGNAL_NONE);
+  ASSERT_EQ(wait[1].pending, ZX_SIGNAL_NONE);
+
+  ASSERT_OK(e1.signal(0, ZX_EVENT_SIGNALED));
+  ASSERT_EQ(zx_object_wait_many(wait, 2, ZX_TIME_INFINITE_PAST), ZX_OK);
+  ASSERT_EQ(wait[0].pending, ZX_EVENT_SIGNALED);
+  ASSERT_EQ(wait[1].pending, ZX_SIGNAL_NONE);
+
+  wait[0].pending = 0;
+  wait[1].pending = 0;
+  ASSERT_EQ(zx_object_wait_many(wait, 2, zx_clock_get_monotonic()), ZX_OK);
   ASSERT_EQ(wait[0].pending, ZX_EVENT_SIGNALED);
   ASSERT_EQ(wait[1].pending, ZX_SIGNAL_NONE);
 }
@@ -253,6 +295,26 @@ TEST_F(FakeClockTest, port_wait_packet) {
   Advance(zx::msec(500));
   // ensure that we won't see the old injected port event.
   ASSERT_EQ(port.wait(deadline, &packet), ZX_ERR_TIMED_OUT);
+}
+
+TEST_F(FakeClockTest, PortWaitPastDeadlineQueuedPacket) {
+  zx::port port;
+  ASSERT_OK(zx::port::create(0, &port));
+
+  zx_port_packet_t packet;
+  ASSERT_EQ(port.wait(zx::time::infinite_past(), &packet), ZX_ERR_TIMED_OUT);
+
+  zx_port_packet_t snd = {};
+  snd.type = ZX_PKT_TYPE_USER;
+  snd.key = 0xCCDD;
+  snd.user.u64[0] = 0x4242;
+  ASSERT_OK(port.queue(&snd));
+
+  ASSERT_EQ(port.wait(zx::time::infinite_past(), &packet), ZX_OK);
+  ASSERT_EQ(packet.type, ZX_PKT_TYPE_USER);
+  ASSERT_EQ(packet.key, snd.key);
+  ASSERT_EQ(packet.user.u64[0], snd.user.u64[0]);
+  ASSERT_EQ(port.wait(zx::time::infinite_past(), &packet), ZX_ERR_TIMED_OUT);
 }
 
 TEST_F(FakeClockTest, timer_fire) {

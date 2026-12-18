@@ -70,6 +70,7 @@ _gidl = rule(
                 "hlcpp",
                 "cpp_wire",
                 "dynfidl",
+                "lean_curry",
                 "rust",
                 "rust_codec",
                 "rust_next",

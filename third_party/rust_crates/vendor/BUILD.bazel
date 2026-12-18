@@ -236,18 +236,6 @@ alias(
 )
 
 alias(
-    name = "async-ringbuf-0.4.0",
-    actual = "//third_party/rust_crates/vendor/async-ringbuf-0.4.0:async_ringbuf",
-    tags = ["manual"],
-)
-
-alias(
-    name = "async-ringbuf",
-    actual = "//third_party/rust_crates/vendor/async-ringbuf-0.4.0:async_ringbuf",
-    tags = ["manual"],
-)
-
-alias(
     name = "async-stream-0.3.6",
     actual = "//third_party/rust_crates/vendor/async-stream-0.3.6:async_stream",
     tags = ["manual"],
@@ -2550,14 +2538,14 @@ alias(
 )
 
 alias(
-    name = "rustls-0.23.46",
-    actual = "//third_party/rust_crates/vendor/rustls-0.23.46:rustls",
+    name = "rustls-0.23.47",
+    actual = "//third_party/rust_crates/vendor/rustls-0.23.47:rustls",
     tags = ["manual"],
 )
 
 alias(
     name = "rustls",
-    actual = "//third_party/rust_crates/vendor/rustls-0.23.46:rustls",
+    actual = "//third_party/rust_crates/vendor/rustls-0.23.47:rustls",
     tags = ["manual"],
 )
 

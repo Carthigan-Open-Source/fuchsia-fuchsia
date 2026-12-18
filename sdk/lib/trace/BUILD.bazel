@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -60,6 +61,14 @@ cml_shard(
         ":use.shard",
     ],
     shard = "client.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+# Require dependent components to include tracing capabilities in their
+# component manifests.
+expect_includes(
+    name = "client_includes",
+    includes = [":client.shard"],
     visibility = ["//:__subpackages__"],
 )
 

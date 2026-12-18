@@ -2,46 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/config/sanitizers/sanitizer_default_options.gni")
 import("//build/zircon/migrated_targets.gni")
-
-# This provides no-op `operator delete` and `operator delete[]` functions with
-# the signatures that are usually provided by the standard C++ library to call
-# the libc allocator or the like.  If instead the only allocators available are
-# from the trivial-allocator library, but pointers from the uses of `new` made
-# possible by <lib/trivial-allocator/new.h> can be passed to `delete`, such as
-# via std::unique_ptr or similar "smart pointer" types, then it's necessary to
-# provide no-op deallocation functions.  Unlike those special `new` forms,
-# there is no way to `delete` and indicate a specific allocator object.  So
-# using this library is a catch-all hammer that prevents `delete` from doing
-# any real deallocation regardless of what kind of `new` created the pointer.
-#
-# Note also: even without use of `delete`, C++ classes with virtual functions
-# can produce implicit references in dead code that need to be satisfied.
-#
-# This library has no associated header since <new> already declares all the
-# `operator delete` functions; even without that `delete` is always available.
-# It's only provided to satisfy any link-time references with the no-op calls.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/lib/trivial-allocator:suppress-lsan-for-stub-delete migrate
-static_library("stub-delete") {
-  sources = [ "stub-delete.cc" ]
-  public_deps = [ ":suppress-lsan-for-stub-delete" ]
-
-  if (is_kernel) {
-    deps = [
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-    ]
-  }
-}
-
-# Everything is leaked when `delete` is a no-op.
-sanitizer_extra_options("suppress-lsan-for-stub-delete") {
-  visibility = [ ":*" ]
-  args = [ "detect_leaks=0" ]
-  sanitizer = "lsan"
-  tags = [ "lsan" ]
-}
 
 if (!is_kernel) {
   import("//build/components.gni")
@@ -62,7 +23,7 @@ if (!is_kernel) {
   # This test is isolated since it no-op's out the `delete` usage done by the
   # test harness itself.  For the same reason it's not really possible to have a
   # test for panic-delete.
-  # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/lib/trivial-allocator:stub-delete, //src/lib/trivial-allocator:suppress-lsan-for-stub-delete migrate
+  # TODO(https://fxbug.dev/592360908): partial migration: kept in GN (uses experimental_libc_deps and toolchain_variant.tags replaces-allocator check)
   test("stub-delete-unittests") {
     deps = [
              ":trivial-allocator",
@@ -77,7 +38,7 @@ if (!is_kernel) {
     }
   }
 
-  # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/lib/trivial-allocator:stub-delete, //src/lib/trivial-allocator:stub-delete-unittests, //src/lib/trivial-allocator:suppress-lsan-for-stub-delete migrate
+  # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/lib/trivial-allocator:stub-delete-unittests migrate
   fuchsia_unittest_package("stub-delete-tests") {
     forward_variables_from(experimental_libc_package_args, "*")
     deps = [ ":stub-delete-unittests" ]
@@ -148,6 +109,28 @@ zx_library("trivial-allocator") {
       "//zircon/kernel/lib/libc",
     ]
   }
+}
+
+static_library("stub-delete") {
+  sources = [ "stub-delete.cc" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/ld:*",
+  ]
+  public_deps = [ ":suppress-lsan-for-stub-delete" ]
+  if (is_kernel) {
+    deps = [
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+    ]
+  }
+}
+
+sanitizer_extra_options("suppress-lsan-for-stub-delete") {
+  args = [ "detect_leaks=0" ]
+  sanitizer = "lsan"
+  tags = [ "lsan" ]
+  visibility = [ ":*" ]
 }
 
 static_library("panic-delete") {

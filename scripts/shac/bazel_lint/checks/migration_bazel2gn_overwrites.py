@@ -162,10 +162,7 @@ def _is_known_unresolved_overwrite(
 
     # 1. Visibility overwrites in idk_*() and fidl_library()
     # TODO(https://fxbug.dev/584854632): Remove once idk and fidl_library visibility is resolved.
-    if directive == "raw_overwrite" and (
-        '[ "//*" ]' in comment
-        or '[ "//zircon/system/ulib/ldmsg/*" ]' in comment
-    ):
+    if directive == "raw_overwrite" and '[ "//*" ]' in comment:
         call_name = ""
         for call in fc.calls:
             if (call.target_name and call.target_name in ann.targets) or (

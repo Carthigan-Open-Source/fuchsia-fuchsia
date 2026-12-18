@@ -2,9 +2,29 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["meta/sysinfo.shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["sysinfo-test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_bootfs_test(
+    name = "sysinfo-bootfs-test",
+    binary = ":test",
+    test_name = "sysinfo-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

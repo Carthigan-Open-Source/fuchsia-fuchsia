@@ -12,12 +12,14 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/pci/cpp/pci.h>
 #include <lib/fit/defer.h>
+#include <lib/fit/function.h>
 #include <lib/fpromise/promise.h>
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/interrupt.h>
+#include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,11 +37,14 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <fbl/alloc_checker.h>
+#include <fbl/intrusive_double_list.h>
 #include <usb/usb-request.h>
 
 #include "src/devices/usb/drivers/xhci/registers.h"
@@ -465,53 +470,92 @@ fpromise::promise<OwnedRequest, void> UsbXhci::UsbHciRequestQueue(OwnedRequest u
   return bridge.consumer.promise().box();
 }
 
+TRBPromise UsbXhci::SubmitEp0ContextCommand(
+    std::string_view caller, uint8_t slot_id,
+    fit::function<zx_status_t(TransferRing& ep0_ring, InputControlContext* control,
+                              EndpointContext* endpoint_context, usb_xhci::AddressDeviceStruct* cmd,
+                              TRBContext* context)>
+        setup) {
+  fbl::RefPtr<DeviceState> state = GetDeviceState(SlotIdToDeviceId(slot_id));
+  if (!state) {
+    fdf::error("{} expects that slot is in use. state should not be nullptr", caller);
+    return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
+  }
+  // Hold transaction_lock() across TrySubmitCommand() (matching
+  // DeviceState::AddressDeviceCommand(); lock order: transaction_lock_ ->
+  // command_ring_.mutex_) so DisableSlotCommand() cannot mark the slot
+  // disconnecting and enqueue Disable Slot ahead of command submission.
+  fbl::AutoLock _(&state->transaction_lock());
+  if (state->IsDisconnecting() || IsHaltedOrStopping() || !state->GetInputContext()) {
+    return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
+  }
+  auto context = command_ring_.AllocateContext();
+  if (!context) {
+    fdf::error("No memory.");
+    return fpromise::make_error_promise(ZX_ERR_NO_MEMORY);
+  }
+  const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+  const InputControlContext prev_control = ReadInputControlContext(input_context);
+  const EndpointContext prev_endpoint_context =
+      ReadEndpointContext(input_context, slot_size_bytes_, 0);
+
+  InputControlContext control = prev_control;
+  EndpointContext endpoint_context = prev_endpoint_context;
+  usb_xhci::AddressDeviceStruct cmd;
+  zx_status_t status =
+      setup(state->GetEndpoint().transfer_ring(), &control, &endpoint_context, &cmd, context.get());
+  if (status != ZX_OK) {
+    return fpromise::make_error_promise(status);
+  }
+
+  WriteInputControlContext(input_context, control);
+  WriteEndpointContext(input_context, slot_size_bytes_, 0, endpoint_context);
+  auto restore_input_context = fit::defer([&] {
+    WriteInputControlContext(input_context, prev_control);
+    WriteEndpointContext(input_context, slot_size_bytes_, 0, prev_endpoint_context);
+    // Order uncached InputContext rollback before releasing
+    // state->transaction_lock().
+    DataMemoryBarrier();
+  });
+
+  cmd.ptr = input_context.phys()[0];
+  // Order uncached InputContext writes before publishing the command TRB
+  // (mirrors sibling command paths; TransferRing::AddTRB() also barriers).
+  DataMemoryBarrier();
+  zx::result<TRBPromise> submit_result = TrySubmitCommand(cmd, std::move(context));
+  if (submit_result.is_error()) {
+    return fpromise::make_error_promise(submit_result.error_value());
+  }
+  restore_input_context.cancel();
+  return std::move(submit_result.value());
+}
+
 TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id) {
   if (!IsValidSlotId(slot_id)) {
     return fpromise::make_error_promise(ZX_ERR_INVALID_ARGS);
   }
-  fbl::RefPtr<DeviceState> state = GetDeviceState(SlotIdToDeviceId(slot_id));
-  if (!state) {
-    fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
-    return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
-  }
-  usb_xhci::AddressDeviceStruct cmd;
-  {
-    fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting() || !state->GetInputContext()) {
-      return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
-    }
-    // Per Intel xHCI 1.2 Specification Sections 4.3.4, 4.6.5, 6.2.5.1, and 6.4.3.4
-    // (https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
-    // Address Device requires Drop Context Flags (drop_flags) = 0 and Add Context Flags
-    // (add_flags) = 0x3 (Slot Context A0 and Endpoint 0 Context A1). Because BSR=1 enumeration
-    // already ran control transfers on EP0 while in the Default state, resynchronize EP0's TR
-    // Dequeue Pointer/DCS to the current software transfer ring position while preserving
-    // MAX_PACKET_SIZE.
-    zx::result<CRCR> trb_phys =
-        state->GetEndpoint().transfer_ring().PeekCommandRingControlRegister(cap_length_);
-    if (trb_phys.is_error()) {
-      return fpromise::make_error_promise(trb_phys.error_value());
-    }
-    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
-    EndpointContext endpoint_context = ReadEndpointContext(input_context, slot_size_bytes_, 0);
-    endpoint_context.Init(EndpointContext::Control, trb_phys.value(),
-                          static_cast<uint16_t>(endpoint_context.MAX_PACKET_SIZE()));
-    WriteInputControlContext(input_context, {.drop_flags = 0, .add_flags = 0x3});
-    WriteEndpointContext(input_context, slot_size_bytes_, 0, endpoint_context);
-    cmd.ptr = input_context.phys()[0];
-  }
-  cmd.set_BSR(0);
-  cmd.set_SlotID(slot_id);
-  auto slot_context = command_ring_.AllocateContext();
-  if (!slot_context) {
-    fdf::error("No memory.");
-    return fpromise::make_result_promise(
-               fpromise::result<TRB*, zx_status_t>(fpromise::error(ZX_ERR_NO_MEMORY)))
-        .box();
-  }
-  slot_context->port_number = port_id;
-  DataMemoryBarrier();
-  return SubmitCommand(cmd, std::move(slot_context));
+  return SubmitEp0ContextCommand(
+      __func__, slot_id,
+      [this, slot_id, port_id](
+          TransferRing& ep0_ring, InputControlContext* control, EndpointContext* endpoint_context,
+          usb_xhci::AddressDeviceStruct* cmd, TRBContext* context) -> zx_status_t {
+        zx::result<CRCR> trb_phys = ep0_ring.PeekCommandRingControlRegister(cap_length_);
+        if (trb_phys.is_error()) {
+          return trb_phys.error_value();
+        }
+        // Per xHCI 1.2 §§4.3.4, 4.6.5, 6.2.5.1, and 6.4.3.4, Address Device
+        // requires Drop Context Flags = 0 and Add Context Flags = 0x3 (Slot
+        // A0 and EP0 A1). Resynchronize EP0 TR Dequeue Pointer/DCS after
+        // BSR=1 control transfers while preserving MAX_PACKET_SIZE.
+        control->drop_flags = 0;
+        control->add_flags = 0x3;
+        endpoint_context->Init(EndpointContext::Control, trb_phys.value(),
+                               static_cast<uint16_t>(endpoint_context->MAX_PACKET_SIZE()));
+        cmd->set_BSR(0);
+        cmd->set_SlotID(slot_id);
+        context->port_number = port_id;
+        return ZX_OK;
+      });
 }
 
 std::optional<usb_speed_t> UsbXhci::GetDeviceSpeed(uint8_t slot) {
@@ -592,34 +636,22 @@ TRBPromise UsbXhci::SetMaxPacketSizeCommand(uint8_t slot_id, uint8_t bMaxPacketS
   if (!IsValidSlotId(slot_id) || !IsValidFullSpeedEndpoint0MaxPacketSize(bMaxPacketSize0)) {
     return fpromise::make_error_promise(ZX_ERR_INVALID_ARGS);
   }
-  fbl::RefPtr<DeviceState> state = GetDeviceState(SlotIdToDeviceId(slot_id));
-  if (!state) {
-    fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
-    return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
-  }
-  usb_xhci::AddressDeviceStruct cmd;
-  {
-    fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting() || !state->GetInputContext()) {
-      return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
-    }
-    // Per Intel xHCI 1.2 Specification Sections 4.6.7, 6.2.3.3, 6.2.5.1, and 6.4.3.6
-    // (https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
-    // Evaluate Context requires all Drop Context Flags (drop_flags = 0) and Add Context Flag A1
-    // (add_flags = 0x2) set so the xHC re-evaluates only Endpoint 0's Max Packet Size without
-    // picking up stale flags from prior InputContext commands.
-    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
-    EndpointContext endpoint_context = ReadEndpointContext(input_context, slot_size_bytes_, 0);
-    endpoint_context.set_MAX_PACKET_SIZE(bMaxPacketSize0);
-    WriteInputControlContext(input_context, {.drop_flags = 0, .add_flags = 0x2});
-    WriteEndpointContext(input_context, slot_size_bytes_, 0, endpoint_context);
-    Control::Get().FromValue(0).set_Type(Control::EvaluateContextCommand).ToTrb(&cmd);
-    cmd.set_SlotID(slot_id);
-
-    cmd.ptr = input_context.phys()[0];
-  }
-  auto context = command_ring_.AllocateContext();
-  return SubmitCommand(cmd, std::move(context));
+  return SubmitEp0ContextCommand(
+      __func__, slot_id,
+      [slot_id, bMaxPacketSize0](TransferRing& /*ep0_ring*/, InputControlContext* control,
+                                 EndpointContext* endpoint_context,
+                                 usb_xhci::AddressDeviceStruct* cmd,
+                                 TRBContext* /*context*/) -> zx_status_t {
+        // Per xHCI 1.2 §§4.6.7, 6.2.3.3, 6.2.5.1, and 6.4.3.6, Evaluate
+        // Context requires Drop Context Flags = 0 and Add Context Flag A1
+        // (0x2) so the xHC re-evaluates only Endpoint 0 MAX_PACKET_SIZE.
+        control->drop_flags = 0;
+        control->add_flags = 0x2;
+        endpoint_context->set_MAX_PACKET_SIZE(bMaxPacketSize0);
+        Control::Get().FromValue(0).set_Type(Control::EvaluateContextCommand).ToTrb(cmd);
+        cmd->set_SlotID(slot_id);
+        return ZX_OK;
+      });
 }
 
 zx_status_t UsbXhci::DeviceOnline(uint32_t slot, uint16_t port, usb_speed_t speed) {
@@ -1892,65 +1924,96 @@ zx_status_t UsbXhci::UsbHciResetEndpoint(uint32_t device_id, uint8_t ep_address)
   return RunSynchronously(kPrimaryInterrupter, UsbHciResetEndpointAsync(device_id, ep_address));
 }
 
-fpromise::promise<void, zx_status_t> UsbXhci::UsbHciResetEndpointAsync(uint32_t device_id,
-                                                                       uint8_t ep_address) {
+fpromise::promise<void, zx_status_t> UsbXhci::UsbHciResetEndpointAsync(
+    uint32_t device_id, uint8_t ep_address, const fbl::RefPtr<DeviceState>& expected_state) {
   if (!IsValidDeviceId(device_id) || !IsValidEndpointAddress(ep_address)) {
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
   }
   auto state = GetDeviceState(device_id);
-  if (!state) {
-    fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
+  if (expected_state && state.get() != expected_state.get()) {
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
   }
-  struct ResetEndpoint reset_command;
+  if (!state) {
+    fdf::warn("{} expects that slot is in use. state should not be nullptr", __func__);
+    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+  }
+  TransferRing* ring = nullptr;
+  uint64_t ring_token = 0;
+  TRBPromise reset_promise;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting()) {
+    if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
+        !state->GetSlot()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
-    reset_command.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
-    reset_command.set_SLOT(state->GetSlot());
-  }
-  auto context = command_ring_.AllocateContext();
-  if (!context) {
-    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
-  }
-
-  TransferRing* ring;
-  {
-    fbl::AutoLock l(&state->transaction_lock());
     if (ep_address == 0) {
       ring = &state->GetEndpoint().transfer_ring();
     } else {
-      ring = &state->GetEndpoint(XhciEndpointIndex(ep_address) - 1).transfer_ring();
+      Endpoint* ep = state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1);
+      if (!ep) {
+        return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+      }
+      ring = &ep->transfer_ring();
+    }
+    if (!ring->active()) {
+      return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
     if (!ring->stalled()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
     }
+    if (IsHaltedOrStopping()) {
+      return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+    }
+    ring_token = ring->token();
+    struct ResetEndpoint reset_command;
+    reset_command.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
+    reset_command.set_SLOT(state->GetSlot());
+    auto context = command_ring_.AllocateContext();
+    if (!context) {
+      return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
+    }
+    // Hold transaction_lock_ across SubmitCommand() (lock order:
+    // transaction_lock_ -> command_ring_.mutex_) so commands cannot race
+    // behind a concurrent DisableSlotCommand().
+    reset_promise = SubmitCommand(reset_command, std::move(context));
   }
-  return SubmitCommand(reset_command, std::move(context))
-      .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
-                -> fpromise::promise<void, zx_status_t> {
-        if (result.is_error()) {
-          return fpromise::make_error_promise<zx_status_t>(result.error());
-        }
-        CommandCompletionEvent* evt = static_cast<CommandCompletionEvent*>(result.value());
-        if (evt->CompletionCode() != CommandCompletionEvent::Success) {
-          return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO);
-        }
+  return reset_promise
+      .then(
+          [this, device_id, ep_address, state, ring, ring_token](
+              fpromise::result<TRB*, zx_status_t>& result) -> fpromise::promise<void, zx_status_t> {
+            if (result.is_error()) {
+              return fpromise::make_error_promise<zx_status_t>(result.error());
+            }
+            CommandCompletionEvent* evt = static_cast<CommandCompletionEvent*>(result.value());
+            if (evt->CompletionCode() != CommandCompletionEvent::Success) {
+              return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO);
+            }
 
-        SetTRDequeuePointer cmd;
-        cmd.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
-        cmd.set_SLOT(state->GetSlot());
-        auto res = ring->PeekCommandRingControlRegister(CapLength());
-        if (res.is_error()) {
-          return fpromise::make_error_promise<zx_status_t>(res.error_value());
-        }
-        cmd.SetPtr(res.value());
-        auto context = command_ring_.AllocateContext();
-        return SubmitCommand(cmd, std::move(context))
-            .then([=](fpromise::result<TRB*, zx_status_t>& result)
-                      -> fpromise::result<void, zx_status_t> {
+            TRBPromise dequeue_promise;
+            {
+              fbl::AutoLock _(&state->transaction_lock());
+              if (IsHaltedOrStopping() || !IsDeviceStateInstalled(device_id, state.get()) ||
+                  state->IsDisconnecting() || !state->GetSlot() || !ring->active() ||
+                  ring->token() != ring_token) {
+                return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+              }
+              auto context = command_ring_.AllocateContext();
+              if (!context) {
+                return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
+              }
+              auto res = ring->PeekCommandRingControlRegister(CapLength());
+              if (res.is_error()) {
+                return fpromise::make_error_promise<zx_status_t>(res.error_value());
+              }
+              SetTRDequeuePointer cmd;
+              cmd.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
+              cmd.set_SLOT(state->GetSlot());
+              cmd.SetPtr(res.value());
+              dequeue_promise = SubmitCommand(cmd, std::move(context));
+            }
+            return dequeue_promise.then([this, device_id, state, ring,
+                                         ring_token](fpromise::result<TRB*, zx_status_t>& result)
+                                            -> fpromise::result<void, zx_status_t> {
               if (result.is_error()) {
                 return fpromise::error(result.error());
               }
@@ -1959,10 +2022,14 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciResetEndpointAsync(uint32_t 
                 return fpromise::error(ZX_ERR_IO);
               }
               fbl::AutoLock l(&state->transaction_lock());
+              if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
+                  !state->GetSlot() || !ring->active() || ring->token() != ring_token) {
+                return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+              }
               ring->set_stall(false);
               return fpromise::ok();
             });
-      })
+          })
       .box();
 }
 
@@ -2024,23 +2091,44 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
     }
   };
 
-  StopEndpoint stop;
+  TRBPromise stop_promise;
+  std::optional<uint64_t> initial_ring_token;
   {
     fbl::AutoLock state_lock(&state->transaction_lock());
-    if (state->IsDisconnecting()) {
+    if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
+        !state->GetSlot()) {
       state_lock.release();
       if (IsControllerHalted()) {
         drain_and_complete();
       }
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
-    uint8_t index = static_cast<uint8_t>(XhciEndpointIndex(ep_address) + 1);
-    stop.set_ENDPOINT(index);
-    stop.set_SLOT(state->GetSlot());
+    Endpoint* initial_ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
+                                      : &state->GetEndpoint();
+    if (initial_ep && initial_ep->transfer_ring().active()) {
+      initial_ring_token = initial_ep->transfer_ring().token();
+    }
+    if (IsHaltedOrStopping()) {
+      stop_promise =
+          fpromise::make_result_promise<TRB*, zx_status_t>(fpromise::error(ZX_ERR_IO_NOT_PRESENT))
+              .box();
+    } else {
+      StopEndpoint stop;
+      uint8_t index = static_cast<uint8_t>(XhciEndpointIndex(ep_address) + 1);
+      stop.set_ENDPOINT(index);
+      stop.set_SLOT(state->GetSlot());
+      auto context = command_ring_.AllocateContext();
+      if (!context) {
+        return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
+      }
+      // See UsbHciResetEndpointAsync() for transaction_lock_ ->
+      // command_ring_.mutex_ ordering.
+      stop_promise = SubmitCommand(stop, std::move(context));
+    }
   }
-  auto context = command_ring_.AllocateContext();
-  return SubmitCommand(stop, std::move(context))
-      .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
+  return stop_promise
+      .then([this, device_id, ep_address, state, initial_ring_token,
+             drain_and_complete](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::promise<void, zx_status_t> {
         if (result.is_error()) {
           if (result.error() == ZX_ERR_IO_NOT_PRESENT && IsControllerHalted()) {
@@ -2063,17 +2151,20 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
         {
           TRB* new_ptr = nullptr;
           fbl::AutoLock _(&state->transaction_lock());
-          ep = ep_address ? &state->GetEndpoint(XhciEndpointIndex(ep_address) - 1)
+          ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
                           : &state->GetEndpoint();
-          if (state->IsDisconnecting()) {
-            if (ep->transfer_ring().active()) {
+          if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
+              !state->GetSlot()) {
+            if (initial_ring_token.has_value() && ep && ep->transfer_ring().active() &&
+                ep->transfer_ring().token() == *initial_ring_token) {
               trbs = ep->transfer_ring().TakePendingTRBs();
             }
           } else {
-            auto& transfer_ring = ep->transfer_ring();
-            if (!transfer_ring.active()) {
+            if (!initial_ring_token.has_value() || !ep || !ep->transfer_ring().active() ||
+                ep->transfer_ring().token() != *initial_ring_token) {
               return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
             }
+            auto& transfer_ring = ep->transfer_ring();
             trbs = transfer_ring.TakePendingTRBs();
             for (auto& trb : trbs) {
               new_ptr = trb.trb;
@@ -2098,14 +2189,26 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
         // It's possible that the dequeue pointer was in the middle of a multi-TRB TD when we
         // stopped. If this is the case, we need to adjust the dequeue pointer to point to the
         // index of the first TRB that we know about.
-        SetTRDequeuePointer cmd;
-        cmd.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
-        cmd.set_SLOT(state->GetSlot());
-        cmd.ptr = new_ptr_phys;
-        auto context = command_ring_.AllocateContext();
-        return SubmitCommand(cmd, std::move(context))
-            .then([=](fpromise::result<TRB*, zx_status_t>& result)
-                      -> fpromise::result<void, zx_status_t> {
+        TRBPromise dequeue_promise;
+        {
+          fbl::AutoLock _(&state->transaction_lock());
+          if (IsHaltedOrStopping() || !IsDeviceStateInstalled(device_id, state.get()) ||
+              state->IsDisconnecting() || !state->GetSlot() || !ep->transfer_ring().active() ||
+              ep->transfer_ring().token() != *initial_ring_token) {
+            return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+          }
+          SetTRDequeuePointer cmd;
+          cmd.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
+          cmd.set_SLOT(state->GetSlot());
+          cmd.ptr = new_ptr_phys;
+          auto context = command_ring_.AllocateContext();
+          if (!context) {
+            return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
+          }
+          dequeue_promise = SubmitCommand(cmd, std::move(context));
+        }
+        return dequeue_promise.then(
+            [](fpromise::result<TRB*, zx_status_t>& result) -> fpromise::result<void, zx_status_t> {
               if (result.is_error()) {
                 return fpromise::error(result.error());
               }
@@ -2731,23 +2834,33 @@ void UsbXhci::ConnectToEndpoint(ConnectToEndpointRequest& request,
   completer.Reply(zx::make_result(status));
 }
 
-TRBPromise UsbXhci::SubmitCommand(const TRB& command, std::unique_ptr<TRBContext> trb_context) {
+zx::result<TRBPromise> UsbXhci::TrySubmitCommand(const TRB& command,
+                                                 std::unique_ptr<TRBContext> trb_context) {
   if (IsHaltedOrStopping()) {
-    return fpromise::make_result_promise(
-               fpromise::result<TRB*, zx_status_t>(fpromise::error(ZX_ERR_IO_NOT_PRESENT)))
-        .box();
+    return zx::error(ZX_ERR_IO_NOT_PRESENT);
+  }
+  if (!trb_context) {
+    return zx::error(ZX_ERR_NO_MEMORY);
   }
   fpromise::bridge<TRB*, zx_status_t> bridge;
   trb_context->completer = std::move(bridge.completer);
   zx_status_t status = command_ring_.AddTRB(command, std::move(trb_context));
   if (status != ZX_OK) {
-    return fpromise::make_result_promise(
-               fpromise::result<TRB*, zx_status_t>(fpromise::error(status)))
-        .box();
+    return zx::error(status);
   }
   // Ring the doorbell
   DOORBELL::Get(doorbell_offset_, 0).FromValue(0).WriteTo(&mmio_.value());
-  return bridge.consumer.promise().box();
+  return zx::ok(bridge.consumer.promise().box());
+}
+
+TRBPromise UsbXhci::SubmitCommand(const TRB& command, std::unique_ptr<TRBContext> trb_context) {
+  zx::result<TRBPromise> result = TrySubmitCommand(command, std::move(trb_context));
+  if (result.is_error()) {
+    return fpromise::make_result_promise(
+               fpromise::result<TRB*, zx_status_t>(fpromise::error(result.error_value())))
+        .box();
+  }
+  return std::move(result.value());
 }
 
 // Initialize xHCI Inspect node and values.

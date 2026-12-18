@@ -175,10 +175,13 @@ impl<B: SplitByteSlice, A: IpAddress, C: UdpParseContext>
         UdpParseArgs { src_ip, dst_ip, mut context }: UdpParseArgs<A, C>,
     ) -> Result<Self, Self::Error> {
         // See for details: https://en.wikipedia.org/wiki/User_Datagram_Protocol#Packet_structure
-        let header = raw
-            .header
-            .ok_or_else(|_| debug_err!(ParseError::Format, "too few bytes for header"))?;
-        let body = raw.body.ok_or_else(|_| debug_err!(ParseError::Format, "incomplete body"))?;
+        let (header, body) = match raw.inner {
+            UdpPacketRawInner::Complete { header, body } => (header, body),
+            UdpPacketRawInner::Truncated { .. } => {
+                return debug_err!(Err(ParseError::Format), "too few bytes for header");
+            }
+        };
+        let body = body.ok_or_else(|_| debug_err!(ParseError::Format, "incomplete body"))?;
 
         // A 0 checksum indicates that the checksum wasn't computed. In IPv6,
         // the checksum is mandatory, so reject it unconditionally even when
@@ -443,7 +446,7 @@ impl<B: zerocopy::CloneableByteSlice + Clone> Clone for UdpPacket<B> {
 
 /// The minimal information required from a UDP packet header.
 ///
-/// A `UdpPacketHeader` may be the result of a partially parsed UDP packet in
+/// A `UdpFlowHeader` may be the result of a partially parsed UDP packet in
 /// [`UdpPacketRaw`].
 #[derive(Debug, Default, KnownLayout, FromBytes, IntoBytes, Immutable, Unaligned, PartialEq)]
 #[repr(C)]
@@ -452,11 +455,41 @@ struct UdpFlowHeader {
     dst_port: U16,
 }
 
-/// A partially parsed UDP packet header.
+/// A mutable view of a complete fixed UDP header (`HEADER_BYTES` bytes).
+///
+/// Obtained via [`UdpPacketRaw::header_mut`] when the packet contains a
+/// complete 8-byte fixed header, guaranteeing that fields beyond the flow
+/// header (the length and checksum) are present before allowing mutation.
 #[derive(Debug)]
-struct PartialHeader<B: SplitByteSlice> {
-    flow: Ref<B, UdpFlowHeader>,
-    rest: B,
+pub struct UdpHeaderMut<'a>(&'a mut Header);
+
+impl UdpHeaderMut<'_> {
+    /// Sets the length field of the UDP header and updates the checksum for the
+    /// header length field change.
+    ///
+    /// Note that this does not update the checksum for the IP pseudo-header's
+    /// length field.
+    pub fn set_length(&mut self, new: u16) {
+        self.0.set_length(new);
+    }
+
+    /// Sets the checksum field of the UDP header.
+    ///
+    /// A checksum of `[0, 0]` is converted to `[0xFF, 0xFF]` per RFC 768.
+    pub fn set_checksum(&mut self, checksum: [u8; 2]) {
+        self.0.set_checksum(checksum);
+    }
+
+    /// Updates the checksum to reflect an updated address in the pseudo header.
+    pub fn update_checksum_pseudo_header_address<A: IpAddress>(&mut self, old: A, new: A) {
+        self.0.update_checksum_pseudo_header_address(old, new);
+    }
+}
+
+#[derive(Debug)]
+enum UdpPacketRawInner<B: SplitByteSlice> {
+    Complete { header: Ref<B, Header>, body: MaybeParsed<B, B> },
+    Truncated { flow: Ref<B, UdpFlowHeader>, rest: B },
 }
 
 /// A partially-parsed and not yet validated UDP packet.
@@ -473,8 +506,7 @@ struct PartialHeader<B: SplitByteSlice> {
 /// [`UdpPacket`] provides a [`FromRaw`] implementation that can be used to
 /// validate a `UdpPacketRaw`.
 pub struct UdpPacketRaw<B: SplitByteSlice> {
-    header: MaybeParsed<Ref<B, Header>, PartialHeader<B>>,
-    body: MaybeParsed<B, B>,
+    inner: UdpPacketRawInner<B>,
 }
 
 impl<B, I> ParsablePacket<B, IpVersionMarker<I>> for UdpPacketRaw<B>
@@ -485,11 +517,15 @@ where
     type Error = ParseError;
 
     fn parse_metadata(&self) -> ParseMetadata {
-        let header_len = match &self.header {
-            MaybeParsed::Complete(h) => Ref::bytes(&h).len(),
-            MaybeParsed::Incomplete(h) => Ref::bytes(&h.flow).len() + h.rest.len(),
-        };
-        ParseMetadata::from_packet(header_len, self.body.len(), 0)
+        match &self.inner {
+            UdpPacketRawInner::Complete { header, body } => {
+                ParseMetadata::from_packet(Ref::bytes(header).len(), body.len(), 0)
+            }
+            UdpPacketRawInner::Truncated { flow, rest } => {
+                let header_len = Ref::bytes(flow).len() + rest.len();
+                ParseMetadata::from_packet(header_len, 0, 0)
+            }
+        }
     }
 
     fn parse<BV: BufferView<B>>(mut buffer: BV, _args: IpVersionMarker<I>) -> ParseResult<Self> {
@@ -504,11 +540,7 @@ where
             // if we can't parse an entire header, just return early since
             // there's no way to look into how many body bytes to consume:
             return Ok(UdpPacketRaw {
-                header: MaybeParsed::Incomplete(PartialHeader {
-                    flow,
-                    rest: buffer.take_rest_front(),
-                }),
-                body: MaybeParsed::Incomplete(buffer.into_rest()),
+                inner: UdpPacketRawInner::Truncated { flow, rest: buffer.take_rest_front() },
             });
         };
         let buffer_len = buffer.len();
@@ -550,7 +582,7 @@ where
             MaybeParsed::Incomplete(buffer.into_rest())
         };
 
-        Ok(UdpPacketRaw { header: MaybeParsed::Complete(header), body })
+        Ok(UdpPacketRaw { inner: UdpPacketRawInner::Complete { header, body } })
     }
 }
 
@@ -559,14 +591,11 @@ impl<B: SplitByteSlice> UdpPacketRaw<B> {
     ///
     /// The source port is optional, and may have been omitted by the sender.
     pub fn src_port(&self) -> Option<NonZeroU16> {
-        NonZeroU16::new(
-            self.header
-                .as_ref()
-                .map(|header| header.src_port)
-                .map_incomplete(|partial_header| partial_header.flow.src_port)
-                .into_inner()
-                .get(),
-        )
+        let src_port = match &self.inner {
+            UdpPacketRawInner::Complete { header, .. } => header.src_port,
+            UdpPacketRawInner::Truncated { flow, .. } => flow.src_port,
+        };
+        NonZeroU16::new(src_port.get())
     }
 
     /// The destination UDP port.
@@ -574,14 +603,11 @@ impl<B: SplitByteSlice> UdpPacketRaw<B> {
     /// UDP packets must not have a destination port of 0; thus, if this
     /// function returns `None`, then the packet is malformed.
     pub fn dst_port(&self) -> Option<NonZeroU16> {
-        NonZeroU16::new(
-            self.header
-                .as_ref()
-                .map(|header| header.dst_port)
-                .map_incomplete(|partial_header| partial_header.flow.dst_port)
-                .into_inner()
-                .get(),
-        )
+        let dst_port = match &self.inner {
+            UdpPacketRawInner::Complete { header, .. } => header.dst_port,
+            UdpPacketRawInner::Truncated { flow, .. } => flow.dst_port,
+        };
+        NonZeroU16::new(dst_port.get())
     }
 
     /// Constructs a builder with the same contents as this packet.
@@ -627,20 +653,23 @@ impl<B: SplitByteSlice> UdpPacketRaw<B> {
         B: 'a,
     {
         let builder = self.builder(src_ip, dst_ip);
-        self.body
-            .complete()
-            .ok()
-            .map(|body| builder.wrap_body(ByteSliceInnerPacketBuilder(body).into_serializer()))
+        match self.inner {
+            UdpPacketRawInner::Complete { header: _, body } => body
+                .complete()
+                .ok()
+                .map(|body| builder.wrap_body(ByteSliceInnerPacketBuilder(body).into_serializer())),
+            UdpPacketRawInner::Truncated { .. } => None,
+        }
     }
 }
 
 impl<B: SplitByteSliceMut> UdpPacketRaw<B> {
     /// Set the source port of the UDP packet.
     pub fn set_src_port(&mut self, new: u16) {
-        match &mut self.header {
-            MaybeParsed::Complete(h) => h.set_src_port(new),
-            MaybeParsed::Incomplete(h) => {
-                h.flow.src_port = U16::from(new);
+        match &mut self.inner {
+            UdpPacketRawInner::Complete { header, .. } => header.set_src_port(new),
+            UdpPacketRawInner::Truncated { flow, .. } => {
+                flow.src_port = U16::from(new);
 
                 // We don't have the checksum, so there's nothing to update.
             }
@@ -649,49 +678,22 @@ impl<B: SplitByteSliceMut> UdpPacketRaw<B> {
 
     /// Set the destination port of the UDP packet.
     pub fn set_dst_port(&mut self, new: NonZeroU16) {
-        match &mut self.header {
-            MaybeParsed::Complete(h) => h.set_dst_port(new),
-            MaybeParsed::Incomplete(h) => {
-                h.flow.dst_port = U16::from(new.get());
+        match &mut self.inner {
+            UdpPacketRawInner::Complete { header, .. } => header.set_dst_port(new),
+            UdpPacketRawInner::Truncated { flow, .. } => {
+                flow.dst_port = U16::from(new.get());
 
                 // We don't have the checksum, so there's nothing to update.
             }
         }
     }
 
-    /// Update the checksum to reflect an updated address in the pseudo header.
-    pub fn update_checksum_pseudo_header_address<A: IpAddress>(&mut self, old: A, new: A) {
-        match &mut self.header {
-            MaybeParsed::Complete(h) => h.update_checksum_pseudo_header_address(old, new),
-            MaybeParsed::Incomplete(_) => {
-                // We don't have the checksum, so there's nothing to update.
-            }
-        }
-    }
-
-    /// Sets the length field of the UDP header and updates the checksum for the
-    /// header length field change.
-    ///
-    /// Note that this does not update the checksum for the IP pseudo-header's
-    /// length field.
-    pub fn set_length(&mut self, new: u16) {
-        match &mut self.header {
-            MaybeParsed::Complete(h) => h.set_length(new),
-            MaybeParsed::Incomplete(_) => {
-                // We don't have the full header, so there's nothing to update.
-            }
-        }
-    }
-
-    /// Sets the checksum field of the UDP header.
-    ///
-    /// A checksum of `[0, 0]` is converted to `[0xFF, 0xFF]` per RFC 768.
-    pub fn set_checksum(&mut self, checksum: [u8; 2]) {
-        match &mut self.header {
-            MaybeParsed::Complete(h) => h.set_checksum(checksum),
-            MaybeParsed::Incomplete(_) => {
-                // We don't have the checksum, so there's nothing to update.
-            }
+    /// Returns a mutable view of the complete fixed UDP header, or `None` if
+    /// the header was truncated (`< HEADER_BYTES` bytes).
+    pub fn header_mut(&mut self) -> Option<UdpHeaderMut<'_>> {
+        match &mut self.inner {
+            UdpPacketRawInner::Complete { header, .. } => Some(UdpHeaderMut(&mut *header)),
+            UdpPacketRawInner::Truncated { .. } => None,
         }
     }
 }
@@ -913,8 +915,8 @@ mod tests {
     use byteorder::{ByteOrder, NetworkEndian};
     use net_types::ip::{Ipv4, Ipv6, Ipv6Addr};
     use packet::{
-        Buf, NestableSerializer as _, ParseBuffer, ParseBufferMut, PartialSerializeResult,
-        PartialSerializer as _, SerializeError, new_buf_vec,
+        Buf, GrowBuffer as _, NestableSerializer as _, ParseBuffer, ParseBufferMut,
+        PartialSerializeResult, PartialSerializer as _, SerializeError, new_buf_vec,
     };
     use test_case::{test_case, test_matrix};
 
@@ -1218,34 +1220,70 @@ mod tests {
         let mut bv = &buf[..];
         let packet =
             bv.parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv4>::default()).unwrap();
-        let UdpPacketRaw { header, body } = &packet;
-        let PartialHeader { flow, rest } = header.as_ref().incomplete().unwrap();
-        assert_eq!(
-            flow.deref(),
-            &UdpFlowHeader { src_port: U16::new(0), dst_port: U16::new(0x0102) }
+        assert_matches!(
+            &packet.inner,
+            UdpPacketRawInner::Truncated { flow, rest } => {
+                assert_eq!(
+                    flow.deref(),
+                    &UdpFlowHeader { src_port: U16::new(0), dst_port: U16::new(0x0102) }
+                );
+                assert_eq!(*rest, &buf[4..]);
+            }
         );
-        assert_eq!(*rest, &buf[4..]);
-        assert_eq!(body.incomplete().unwrap(), []);
+        assert_eq!(packet.src_port(), None);
+        assert_eq!(packet.dst_port(), NonZeroU16::new(0x0102));
         assert!(
             UdpPacket::try_from_raw_with(packet, UdpParseArgs::new(TEST_SRC_IPV4, TEST_DST_IPV4))
                 .is_err()
         );
 
-        // check that we fail if flow header is not retrievable:
-        let mut buf = &[0, 0, 1][..];
-        assert!(buf.parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv4>::default()).is_err());
+        // Check that we fail if flow header is not retrievable:
+        for len in 0..4 {
+            let mut bv = &buf[..len];
+            assert!(
+                bv.parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv4>::default()).is_err()
+            );
+        }
+
+        // Check that 4..HEADER_BYTES bytes succeed as a truncated header:
+        let mut short_hdr = [0, 1, 0, 2, 0, 8, 0];
+        for len in 4..HEADER_BYTES {
+            let mut bv = &mut short_hdr[..len];
+            let mut packet =
+                UdpPacketRaw::parse_mut(&mut bv, IpVersionMarker::<Ipv4>::default()).unwrap();
+            assert_matches!(packet.inner, UdpPacketRawInner::Truncated { .. });
+            assert!(packet.header_mut().is_none());
+        }
+        // A full HEADER_BYTES header exposes `header_mut()`:
+        let mut full_hdr = [0, 1, 0, 2, 0, 8, 0, 0];
+        let mut bv = &mut full_hdr[..];
+        let mut packet =
+            UdpPacketRaw::parse_mut(&mut bv, IpVersionMarker::<Ipv4>::default()).unwrap();
+        assert_matches!(packet.inner, UdpPacketRawInner::Complete { .. });
+        assert!(packet.header_mut().is_some());
 
         // Get an incomplete body:
-        let buf = [0, 0, 1, 2, 0, 30, 0, 0, 10, 20];
+        let mut buf = [0, 0, 1, 2, 0, 30, 0, 0, 10, 20];
         let mut bv = &buf[..];
         let packet =
             bv.parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv4>::default()).unwrap();
-        let UdpPacketRaw { header, body } = &packet;
-        assert_eq!(Ref::bytes(&header.as_ref().complete().unwrap()), &buf[..8]);
-        assert_eq!(body.incomplete().unwrap(), &buf[8..]);
+        assert_matches!(
+            &packet.inner,
+            UdpPacketRawInner::Complete { header, body } => {
+                assert_eq!(Ref::bytes(header), &buf[..8]);
+                assert_eq!(body.incomplete().unwrap(), &buf[8..]);
+            }
+        );
         assert!(
             UdpPacket::try_from_raw_with(packet, UdpParseArgs::new(TEST_SRC_IPV4, TEST_DST_IPV4))
                 .is_err()
+        );
+        let mut bv = &mut buf[..];
+        assert!(
+            UdpPacketRaw::parse_mut(&mut bv, IpVersionMarker::<Ipv4>::default())
+                .unwrap()
+                .header_mut()
+                .is_some()
         );
 
         // Incomplete empty body if total length in header is less than 8:
@@ -1253,9 +1291,13 @@ mod tests {
         let mut bv = &buf[..];
         let packet =
             bv.parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv4>::default()).unwrap();
-        let UdpPacketRaw { header, body } = &packet;
-        assert_eq!(Ref::bytes(&header.as_ref().complete().unwrap()), &buf[..8]);
-        assert_eq!(body.incomplete().unwrap(), []);
+        assert_matches!(
+            &packet.inner,
+            UdpPacketRawInner::Complete { header, body } => {
+                assert_eq!(Ref::bytes(header), &buf[..8]);
+                assert_eq!(body.incomplete().unwrap(), []);
+            }
+        );
         assert!(
             UdpPacket::try_from_raw_with(packet, UdpParseArgs::new(TEST_SRC_IPV4, TEST_DST_IPV4))
                 .is_err()
@@ -1268,9 +1310,13 @@ mod tests {
         let mut bv = &buf[..];
         let packet =
             bv.parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv6>::default()).unwrap();
-        let UdpPacketRaw { header, body } = &packet;
-        assert_eq!(Ref::bytes(&header.as_ref().complete().unwrap()), &buf[..8]);
-        assert_eq!(body.incomplete().unwrap(), []);
+        assert_matches!(
+            &packet.inner,
+            UdpPacketRawInner::Complete { header, body } => {
+                assert_eq!(Ref::bytes(header), &buf[..8]);
+                assert_eq!(body.incomplete().unwrap(), []);
+            }
+        );
         // Now try same thing but with a body that's actually big enough to
         // justify len being 0.
         let mut buf = vec![0, 0, 1, 2, 0, 0, 0, 0, 10, 20];
@@ -1278,9 +1324,27 @@ mod tests {
         let bv = &mut &buf[..];
         let packet =
             bv.parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv6>::default()).unwrap();
-        let UdpPacketRaw { header, body } = &packet;
-        assert_eq!(Ref::bytes(header.as_ref().complete().unwrap()), &buf[..8]);
-        assert_eq!(body.complete().unwrap(), &buf[8..]);
+        assert_matches!(
+            &packet.inner,
+            UdpPacketRawInner::Complete { header, body } => {
+                assert_eq!(Ref::bytes(header), &buf[..8]);
+                assert_eq!(body.complete().unwrap(), &buf[8..]);
+            }
+        );
+    }
+
+    #[test]
+    fn test_partial_parse_undo_parse() {
+        let bytes = [0, 1, 0, 2, 0, 8, 0];
+        for len in 4..HEADER_BYTES {
+            let mut buf = Buf::new(bytes[..len].to_vec(), ..);
+            let packet =
+                buf.parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv4>::default()).unwrap();
+            let meta = ParsablePacket::<_, IpVersionMarker<Ipv4>>::parse_metadata(&packet);
+            assert_eq!(buf.as_ref(), &[]);
+            buf.undo_parse(meta);
+            assert_eq!(buf.as_ref(), &bytes[..len]);
+        }
     }
 
     #[test]
@@ -1543,20 +1607,21 @@ mod tests {
             let mut slice = buf.as_mut();
             let mut raw =
                 UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
+            let mut hdr = raw.header_mut().expect("complete UDP header");
             // Setting the same length is a no-op.
-            raw.set_length(orig_len);
-            assert_eq!(raw.header.as_ref().complete().unwrap().length.get(), orig_len);
-            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, orig_csum);
+            hdr.set_length(orig_len);
+            assert_eq!(hdr.0.length.get(), orig_len);
+            assert_eq!(hdr.0.checksum, orig_csum);
 
             // Setting a new length updates both the length and checksum.
-            raw.set_length(new_len);
+            hdr.set_length(new_len);
             let expected_csum = internet_checksum::update(
                 orig_csum,
                 &orig_len.to_be_bytes(),
                 &new_len.to_be_bytes(),
             );
-            assert_eq!(raw.header.as_ref().complete().unwrap().length.get(), new_len);
-            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, expected_csum);
+            assert_eq!(hdr.0.length.get(), new_len);
+            assert_eq!(hdr.0.checksum, expected_csum);
         }
 
         // Unchecksummed IPv4 packet: updates length while keeping checksum 0.
@@ -1574,9 +1639,10 @@ mod tests {
             let mut slice = unchecksummed.as_mut();
             let mut raw =
                 UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
-            raw.set_length(new_len + 4);
-            assert_eq!(raw.header.as_ref().complete().unwrap().length.get(), new_len + 4);
-            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0, 0]);
+            let mut hdr = raw.header_mut().expect("complete UDP header");
+            hdr.set_length(new_len + 4);
+            assert_eq!(hdr.0.length.get(), new_len + 4);
+            assert_eq!(hdr.0.checksum, [0, 0]);
         }
 
         // Verify 0x0000 checksum is sanitized to 0xFFFF when updating length.
@@ -1591,19 +1657,12 @@ mod tests {
         let mut slice = buf.as_mut();
         let mut raw =
             UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
-        assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0xFF, 0xFF]);
-        raw.set_length(orig_len + 8);
-        assert_ne!(raw.header.as_ref().complete().unwrap().checksum, [0xFF, 0xFF]);
-        raw.set_length(orig_len);
-        assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0xFF, 0xFF]);
-
-        // Incomplete header is a safe no-op.
-        let mut short = [0u8, 1, 0, 2];
-        let mut slice = &mut short[..];
-        let mut raw =
-            UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
-        raw.set_length(42);
-        assert_eq!(short, [0, 1, 0, 2]);
+        let mut hdr = raw.header_mut().expect("complete UDP header");
+        assert_eq!(hdr.0.checksum, [0xFF, 0xFF]);
+        hdr.set_length(orig_len + 8);
+        assert_ne!(hdr.0.checksum, [0xFF, 0xFF]);
+        hdr.set_length(orig_len);
+        assert_eq!(hdr.0.checksum, [0xFF, 0xFF]);
     }
 
     #[test]
@@ -1614,24 +1673,15 @@ mod tests {
             .unwrap()
             .unwrap_b();
 
-        {
-            let mut slice = buf.as_mut();
-            let mut raw =
-                UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
-            raw.set_checksum([0x12, 0x34]);
-            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0x12, 0x34]);
-
-            // RFC 768: computed checksum of 0x0000 is transmitted as 0xFFFF.
-            raw.set_checksum([0, 0]);
-            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0xFF, 0xFF]);
-        }
-
-        // Incomplete header is a safe no-op.
-        let mut short = [0u8, 1, 0, 2];
-        let mut slice = &mut short[..];
+        let mut slice = buf.as_mut();
         let mut raw =
             UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
-        raw.set_checksum([0x12, 0x34]);
-        assert_eq!(short, [0, 1, 0, 2]);
+        let mut hdr = raw.header_mut().expect("complete UDP header");
+        hdr.set_checksum([0x12, 0x34]);
+        assert_eq!(hdr.0.checksum, [0x12, 0x34]);
+
+        // RFC 768: computed checksum of 0x0000 is transmitted as 0xFFFF.
+        hdr.set_checksum([0, 0]);
+        assert_eq!(hdr.0.checksum, [0xFF, 0xFF]);
     }
 }

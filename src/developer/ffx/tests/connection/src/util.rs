@@ -137,7 +137,7 @@ async fn connect_to_rcs(
     let query = ffx_target::TargetInfoQuery::try_from(target_addr.to_string())?;
     let resolution = ffx_target::resolve_target_address(&query, false, context).await?;
     let conn = resolution.get_connection(context).await?;
-    let rcs_proxy = conn.rcs_proxy_fdomain().await?;
+    let rcs_proxy = conn.rcs_proxy().await?;
     Ok((rcs_proxy, conn))
 }
 

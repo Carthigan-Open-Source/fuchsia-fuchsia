@@ -16,4 +16,4 @@ exit
 -- mem
 00000000000000000000000000000000
 -- error
-out of bound access
+at PC 7: out of bounds memory access

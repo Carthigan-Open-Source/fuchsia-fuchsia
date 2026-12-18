@@ -6,8 +6,6 @@
 
 load("@rules_python//python:defs.bzl", "py_test")
 
-package(default_visibility = ["//visibility:public"])
-
 py_test(
     name = "spdx_types_test",
     srcs = ["spdx_types_test.py"],
@@ -15,6 +13,7 @@ py_test(
     # b/319458863: py_test() does not support our custom Python
     # toolchain with remote builds!
     tags = ["no-remote"],
+    visibility = ["//:__pkg__"],
     deps = [
         "@rules_fuchsia//fuchsia/tools/licenses:common_types",
         "@rules_fuchsia//fuchsia/tools/licenses:spdx_types",
@@ -28,6 +27,7 @@ py_test(
     # b/319458863: py_test() does not support our custom Python
     # toolchain with remote builds!
     tags = ["no-remote"],
+    visibility = ["//:__pkg__"],
     deps = [
         "@rules_fuchsia//fuchsia/tools/licenses:classification_types",
         "@rules_fuchsia//fuchsia/tools/licenses:generate_licenses_classification_lib",

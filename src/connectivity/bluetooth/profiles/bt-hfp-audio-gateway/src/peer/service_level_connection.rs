@@ -622,16 +622,8 @@ impl ServiceLevelConnection {
         &self,
         command: &at::Command,
     ) -> Result<ProcedureMarker, Box<ProcedureError>> {
-        // If we haven't initialized the SLC yet, the only valid procedure to match is
-        // the SLCI Procedure.
-        if !self.state.initialized {
-            return Ok(ProcedureMarker::SlcInitialization);
-        }
-
-        // Otherwise, try to match it to a procedure - it must be a non SLCI command since
-        // the channel has already been initialized.
-        match ProcedureMarker::match_command(command, self.initialized()) {
-            Ok(ProcedureMarker::SlcInitialization) => {
+        match ProcedureMarker::match_command(command, self.state.initialized) {
+            Ok(ProcedureMarker::SlcInitialization) if self.state.initialized => {
                 warn!("Received unexpected SLCI command after SLC initialization: {:?}", command);
                 Err(Box::new(command.into()))
             }
@@ -1034,6 +1026,95 @@ pub(crate) mod tests {
 
         // And the channel remains uninitialized.
         assert!(!slc.state.initialized);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn non_slci_commands_before_and_during_slci_return_error_without_disrupting_slci(
+        transport: Transport,
+    ) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut slc, mut remote) = create_and_connect_slc(transport);
+        let slci_marker = ProcedureMarker::SlcInitialization;
+        let error_bytes = serialize_at_response(at::Response::Error);
+
+        let send_and_expect_error = |exec: &mut fasync::TestExecutor,
+                                     slc: &mut ServiceLevelConnection,
+                                     remote: &mut Channel,
+                                     cmd: &[u8]| {
+            let mut fut = remote.send(cmd.to_vec());
+            assert_write_initiated(exec.run_until_stalled(&mut fut));
+            expect_slc_pending(exec, slc);
+            expect_peer_ready(exec, remote, Some(error_bytes.clone()));
+            assert!(!slc.initialized());
+        };
+
+        let send_slci_step = |exec: &mut fasync::TestExecutor,
+                              slc: &mut ServiceLevelConnection,
+                              remote: &mut Channel,
+                              cmd: &[u8]| {
+            let mut fut = remote.send(cmd.to_vec());
+            assert_write_initiated(exec.run_until_stalled(&mut fut));
+            expect_slc_pending(exec, slc);
+            expect_peer_ready(exec, remote, None);
+        };
+
+        // Non-SLCI command before SLCI starts replies ERROR and does not start SLCI.
+        send_and_expect_error(&mut exec, &mut slc, &mut remote, b"ATD123;\r");
+        assert!(!slc.is_active(&slci_marker));
+
+        // Start full SLCI with all optional features (codec negotiation, 3-way, HF indicators).
+        let hf_features = HfFeatures::all();
+        let mut fut = remote.send(format!("AT+BRSF={}\r", hf_features.bits()).into_bytes());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let response_fn = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::GetAgFeatures { response }))) => response,
+            x => panic!("Expected GetAgFeatures but got: {:?}", x),
+        };
+        assert!(slc.is_active(&slci_marker));
+        do_ag_update(&mut exec, &mut slc, slci_marker, response_fn(AgFeatures::all()));
+        expect_peer_ready(&mut exec, &mut remote, None);
+        expect_slc_pending(&mut exec, &mut slc);
+
+        // Unexpected non-SLCI commands mid-SLCI reply ERROR while keeping SLCI active.
+        send_and_expect_error(&mut exec, &mut slc, &mut remote, b"ATA\r");
+        assert!(slc.is_active(&slci_marker));
+
+        // Continue SLCI: AT+BAC, AT+CIND=?, AT+CIND?, AT+CMER, AT+CHLD=?, AT+BIND, AT+BIND=?, AT+BIND?.
+        send_slci_step(&mut exec, &mut slc, &mut remote, b"AT+BAC=1,2\r");
+
+        send_and_expect_error(&mut exec, &mut slc, &mut remote, b"AT+BCC\r");
+        assert!(slc.is_active(&slci_marker));
+
+        send_slci_step(&mut exec, &mut slc, &mut remote, b"AT+CIND=?\r");
+
+        let mut fut = remote.send(b"AT+CIND?\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let response_fn = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::GetAgIndicatorStatus { response }))) => response,
+            x => panic!("Expected GetAgIndicatorStatus but got: {:?}", x),
+        };
+        do_ag_update(&mut exec, &mut slc, slci_marker, response_fn(AgIndicators::default()));
+        expect_peer_ready(&mut exec, &mut remote, None);
+        expect_slc_pending(&mut exec, &mut slc);
+
+        send_slci_step(&mut exec, &mut slc, &mut remote, b"AT+CMER=3,0,0,1\r");
+        send_slci_step(&mut exec, &mut slc, &mut remote, b"AT+CHLD=?\r");
+
+        send_and_expect_error(&mut exec, &mut slc, &mut remote, b"AT+BIEV=1,1\r");
+        assert!(slc.is_active(&slci_marker));
+
+        send_slci_step(&mut exec, &mut slc, &mut remote, b"AT+BIND=1,2\r");
+        send_slci_step(&mut exec, &mut slc, &mut remote, b"AT+BIND=?\r");
+
+        let mut fut = remote.send(b"AT+BIND?\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        expect_slc_ready(&mut exec, &mut slc, std::mem::discriminant(&SlcRequest::Initialized));
+        expect_peer_ready(&mut exec, &mut remote, None);
+
+        assert!(slc.initialized());
+        assert!(!slc.is_active(&slci_marker));
     }
 
     /// Tests that the SLC is resilient to a new connection being established while there

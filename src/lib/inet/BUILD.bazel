@@ -49,7 +49,6 @@ fx_cc_binary(
     ],
 )
 
-# @bazel2gn:skip
 host_test(
     name = "libinet_host_test",
     binary = ":libinet_test",

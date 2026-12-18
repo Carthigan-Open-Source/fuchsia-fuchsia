@@ -37,12 +37,14 @@ fn partition_directory_entry_name(index: u32) -> String {
 // needing to proxy requests through this component.  As such, the idea is that we only pass through
 // "hot" partitions.
 // This list should stay small.
-fn should_passthrough_partition(info: &block_server::PartitionInfo) -> bool {
+fn should_passthrough_partition(info: &block_server::PartitionInfo, config: &Config) -> bool {
     // Partition contains the main filesystem
     ALL_SYSTEM_PARTITION_LABELS.contains(&info.name.as_str())
     // Partitions are used for benchmarks which should replicate the performance
     // of the main filesystem
     || ALL_BENCHMARK_PARTITION_LABELS.contains(&info.name.as_str())
+    // Partitions explicitly configured for passthrough via StartOptions
+    || config.passthrough_partition_labels.iter().any(|label| label == &info.name)
     // We always pass through composite partitions, since the mechanism we use for passthrough is to
     // open sessions with an OffsetMap.  We could locally resolve the offsets, but there's no reason
     // to implement that right now.
@@ -155,14 +157,31 @@ impl GptPartition {
         opts: ReadOptions,
         trace_flow_id: Option<NonZero<u64>>,
     ) -> Result<(), zx::Status> {
-        let dev_offset = self
-            .absolute_offset(device_block_offset, block_count)
-            .map(|offset| offset * self.block_size() as u64)?;
-        let buffer = MutableBufferSlice::new_with_vmo_id(
-            vmo_id,
-            vmo_offset,
-            (block_count * self.block_size()) as u64,
-        );
+        let abs_block_offset = self.absolute_offset(device_block_offset, block_count)?;
+        self.read_absolute(abs_block_offset, block_count, vmo_id, vmo_offset, opts, trace_flow_id)
+            .await
+    }
+
+    /// Reads `block_count` blocks starting at `absolute_block_offset` on the underlying GPT device.
+    ///
+    /// Callers must have already bounds-checked and translated `absolute_block_offset` (e.g. via
+    /// `SessionHelper` applying an `OffsetMap`).
+    pub(crate) async fn read_absolute(
+        &self,
+        absolute_block_offset: u64,
+        block_count: u32,
+        vmo_id: &VmoId,
+        vmo_offset: u64, // *bytes* not blocks
+        opts: ReadOptions,
+        trace_flow_id: Option<NonZero<u64>>,
+    ) -> Result<(), zx::Status> {
+        let dev_offset = absolute_block_offset
+            .checked_mul(self.block_size() as u64)
+            .ok_or(zx::Status::OUT_OF_RANGE)?;
+        let len = (block_count as u64)
+            .checked_mul(self.block_size() as u64)
+            .ok_or(zx::Status::OUT_OF_RANGE)?;
+        let buffer = MutableBufferSlice::new_with_vmo_id(vmo_id, vmo_offset, len);
         self.block_client
             .read_at_with_opts_traced(buffer, dev_offset, opts, trace_id(trace_flow_id))
             .await
@@ -276,7 +295,7 @@ impl Inner {
             composite_indexes.is_empty() == composite_mappings.is_empty(),
             "Composite partitions must provide mappings"
         );
-        let passthrough = should_passthrough_partition(&info);
+        let passthrough = should_passthrough_partition(&info, &parent.config);
         let mappings = if passthrough && composite_mappings.is_empty() {
             // Synthesize a mapping for a non-composite passthrough partition.
             single_partition_mapping(&info)?
@@ -925,7 +944,7 @@ impl Drop for GptManager {
 
 #[cfg(test)]
 mod tests {
-    use super::GptManager;
+    use super::{ALL_SYSTEM_PARTITION_LABELS, Config, GptManager, should_passthrough_partition};
     use block_client::{
         BlockClient as _, BlockDeviceFlag, BufferSlice, MutableBufferSlice, RemoteBlockClient,
         WriteFlags,
@@ -1833,17 +1852,14 @@ mod tests {
         const PART_INSTANCE_GUID: [u8; 16] = [2u8; 16];
         const PART_NAME: &str = "part";
 
-        let (block_device, partitions_dir) = setup_with_options(
+        // Format the GPT into a VMO while writable, then wrap the VMO in a READONLY server to
+        // verify device flag propagation.
+        let vmo = zx::Vmo::create(16 * 512).unwrap();
+        let vmo_clone = vmo.create_child(zx::VmoChildOptions::REFERENCE, 0, 0).unwrap();
+        let (_writable_device, partitions_dir) = setup_with_options(
             VmoBackedServerOptions {
-                initial_contents: InitialContents::FromCapacity(16),
+                initial_contents: InitialContents::FromVmo(vmo_clone),
                 block_size: 512,
-                info: DeviceInfo::Block(BlockInfo {
-                    max_transfer_blocks: NonZero::new(2),
-                    device_flags: BlockDeviceFlag::READONLY
-                        | BlockDeviceFlag::REMOVABLE
-                        | BlockDeviceFlag::ZSTD_DECOMPRESSION_SUPPORT,
-                    ..Default::default()
-                }),
                 ..Default::default()
             },
             vec![PartitionInfo {
@@ -1856,6 +1872,22 @@ mod tests {
             }],
         )
         .await;
+        let block_device = Arc::new(
+            VmoBackedServerOptions {
+                initial_contents: InitialContents::FromVmo(vmo),
+                block_size: 512,
+                info: DeviceInfo::Block(BlockInfo {
+                    max_transfer_blocks: NonZero::new(2),
+                    device_flags: BlockDeviceFlag::READONLY
+                        | BlockDeviceFlag::REMOVABLE
+                        | BlockDeviceFlag::ZSTD_DECOMPRESSION_SUPPORT,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .build()
+            .unwrap(),
+        );
 
         let partitions_dir_clone = partitions_dir.clone();
         let runner = GptManager::new(block_device.connect(), partitions_dir_clone)
@@ -1908,7 +1940,7 @@ mod tests {
                 initial_contents: InitialContents::FromVmo(vmo_clone),
                 block_size: 512,
                 info: DeviceInfo::Block(BlockInfo {
-                    device_flags: BlockDeviceFlag::READONLY | BlockDeviceFlag::REMOVABLE,
+                    device_flags: BlockDeviceFlag::REMOVABLE,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2161,11 +2193,10 @@ mod tests {
         runner.shutdown().await;
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_should_passthrough_partition() {
-        use super::{ALL_SYSTEM_PARTITION_LABELS, should_passthrough_partition};
-
         let system_label = ALL_SYSTEM_PARTITION_LABELS[0].to_string();
+        let default_config = Config::default();
 
         // Single mapping on a system label partition -> should passthrough.
         let single_config = block_server::PartitionInfo {
@@ -2177,7 +2208,7 @@ mod tests {
             block_count: 100,
             ..Default::default()
         };
-        assert!(should_passthrough_partition(&single_config));
+        assert!(should_passthrough_partition(&single_config, &default_config));
 
         // Multiple mappings on the exact same system label partition -> should passthrough.
         let multi_config = block_server::PartitionInfo {
@@ -2189,7 +2220,20 @@ mod tests {
             block_count: 200,
             ..Default::default()
         };
-        assert!(should_passthrough_partition(&multi_config));
+        assert!(should_passthrough_partition(&multi_config, &default_config));
+
+        // Explicitly configured passthrough labels -> should passthrough only when listed.
+        let custom_partition =
+            block_server::PartitionInfo { name: "custom-passthrough".to_string(), ..single_config };
+        assert!(!should_passthrough_partition(&custom_partition, &default_config));
+        let custom_config = Config {
+            passthrough_partition_labels: vec![
+                "other-partition".to_string(),
+                "custom-passthrough".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert!(should_passthrough_partition(&custom_partition, &custom_config));
     }
 
     #[fuchsia::test]
@@ -2925,5 +2969,100 @@ mod tests {
         assert_eq!(logical_len, 8192);
         assert_eq!(count, 2);
         assert_eq!(payload.len(), 16);
+    }
+
+    #[fuchsia::test]
+    async fn read_only_volume_regular_and_passthrough_partitions() {
+        let (block_device, partitions_dir) = setup(
+            512,
+            64,
+            vec![
+                // Non-passthrough regular partition.
+                PartitionInfo {
+                    label: "regular".to_string(),
+                    type_guid: Guid::from_bytes([1u8; 16]),
+                    instance_guid: Guid::from_bytes([1u8; 16]),
+                    start_block: 4,
+                    num_blocks: 4,
+                    flags: 0,
+                },
+                // Passthrough partition (matches ALL_SYSTEM_PARTITION_LABELS).
+                PartitionInfo {
+                    label: super::ALL_SYSTEM_PARTITION_LABELS[0].to_string(),
+                    type_guid: Guid::from_bytes([2u8; 16]),
+                    instance_guid: Guid::from_bytes([2u8; 16]),
+                    start_block: 8,
+                    num_blocks: 4,
+                    flags: 0,
+                },
+            ],
+        )
+        .await;
+
+        let runner = GptManager::new(block_device.connect(), partitions_dir.clone())
+            .await
+            .expect("load should succeed");
+
+        {
+            let inner = runner.inner.lock().await;
+            assert!(!inner.partitions.get(&0).unwrap().session_manager().interface().passthrough());
+            assert!(inner.partitions.get(&1).unwrap().session_manager().interface().passthrough());
+        }
+
+        for (entry_name, fill_byte) in [("part-000", 0x42u8), ("part-001", 0x7fu8)] {
+            let part_dir = vfs::serve_directory(
+                partitions_dir.clone(),
+                vfs::path::Path::validate_and_split(entry_name).unwrap(),
+                vfs::execution_scope::ExecutionScope::new(),
+                fio::PERM_READABLE,
+            );
+            let rw_block =
+                connect_to_named_protocol_at_dir_root::<fblock::BlockMarker>(&part_dir, "volume")
+                    .expect("Failed to open volume");
+            let ro_block = connect_to_named_protocol_at_dir_root::<fblock::BlockMarker>(
+                &part_dir,
+                "read_only_volume",
+            )
+            .expect("Failed to open read_only_volume");
+
+            let rw_info = rw_block.get_info().await.unwrap().unwrap();
+            assert!(!rw_info.flags.contains(BlockDeviceFlag::READONLY));
+            let ro_info = ro_block.get_info().await.unwrap().unwrap();
+            assert!(ro_info.flags.contains(BlockDeviceFlag::READONLY));
+            assert_eq!(ro_info.block_count, 4);
+            assert_eq!(ro_info.block_size, 512);
+
+            let rw_client = RemoteBlockClient::new(rw_block).await.unwrap();
+            let ro_client = RemoteBlockClient::new(ro_block).await.unwrap();
+
+            // Write via the RW handle and read back via the RO handle.
+            let write_buf = vec![fill_byte; 512 * 2];
+            rw_client.write_at(BufferSlice::Memory(&write_buf), 512).await.unwrap();
+
+            let mut read_buf = vec![0u8; 512 * 2];
+            ro_client.read_at(MutableBufferSlice::Memory(&mut read_buf), 512).await.unwrap();
+            assert_eq!(read_buf, write_buf);
+
+            // Out-of-bounds read on RO handle must fail with OUT_OF_RANGE.
+            let mut oob_buf = vec![0u8; 512];
+            assert_eq!(
+                ro_client.read_at(MutableBufferSlice::Memory(&mut oob_buf), 512 * 4).await,
+                Err(zx::Status::OUT_OF_RANGE)
+            );
+
+            // Write and trim via the RO handle must fail with ACCESS_DENIED.
+            assert_eq!(
+                ro_client.write_at(BufferSlice::Memory(&vec![0xaa; 512]), 512).await,
+                Err(zx::Status::ACCESS_DENIED)
+            );
+            assert_eq!(ro_client.trim(512..1024).await, Err(zx::Status::ACCESS_DENIED));
+
+            // Verify data was not modified by the rejected write/trim.
+            let mut verify_buf = vec![0u8; 512 * 2];
+            ro_client.read_at(MutableBufferSlice::Memory(&mut verify_buf), 512).await.unwrap();
+            assert_eq!(verify_buf, write_buf);
+        }
+
+        runner.shutdown().await;
     }
 }

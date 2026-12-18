@@ -15,7 +15,10 @@ go_library(
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/lib/hostplatform",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
+    visibility = [
+        "//tools:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
 )
 
 host_go_test(

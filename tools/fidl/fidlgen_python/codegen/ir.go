@@ -843,7 +843,7 @@ func (c *compiler) compileProtocol(val fidlgen.Protocol) PythonProtocol {
 	}
 
 	// Compile the marker for discovering a protocol, if it's discoverable,
-	// e.g. "fuchsia.developer.ffx.Echo".
+	// e.g. "fuchsia.examples.Echo".
 	if _, r.Discoverable = val.LookupAttribute("discoverable"); r.Discoverable {
 		r.Marker = strings.Trim(val.GetProtocolName(), "\"")
 	} else {

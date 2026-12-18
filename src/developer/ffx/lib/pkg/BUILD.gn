@@ -66,7 +66,6 @@ if (is_host) {
       "src/lib.rs",
       "src/repo.rs",
     ]
-    features = [ "fdomain" ]
     edition = "2024"
     rustenv = [ "ROOT_OUT_DIR=$relative_root_out_dir" ]
     visibility = [
@@ -74,14 +73,14 @@ if (is_host) {
       "//src/developer/ffx/*",
     ]
     deps = [
-      "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust_fdomain_flex",
-      "//sdk/fidl/fuchsia.pkg.rewrite:fuchsia.pkg.rewrite_rust_fdomain_flex",
+      "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust_fdomain",
+      "//sdk/fidl/fuchsia.pkg.rewrite:fuchsia.pkg.rewrite_rust_fdomain",
       "//sdk/rust/zx-status",
       "//src/developer/ffx/config:lib",
       "//src/developer/ffx/lib/process:lib",
       "//src/developer/ffx/lib/target_net:lib",
       "//src/developer/ffx/lib/timeout:lib",
-      "//src/lib/fdomain/client:flex_fdomain",
+      "//src/lib/fdomain/client",
       "//src/lib/fuchsia-async",
       "//src/lib/fuchsia-hyper",
       "//src/lib/fuchsia-url",
@@ -99,15 +98,6 @@ if (is_host) {
       "//third_party/rust_crates:thiserror",
       "//third_party/rust_crates:tuf",
       "//third_party/rust_crates:url",
-    ]
-  }
-}
-if (is_host) {
-  group("pkg_fdomain") {
-    public_deps = [ ":pkg" ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx/*",
     ]
   }
 }

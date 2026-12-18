@@ -4315,20 +4315,6 @@ void SyscallDecoderDispatcher::Populate() {
   }
 
   {
-    Syscall* zx_port_cancel = Add("zx_port_cancel", SyscallReturnType::kStatus);
-    // Arguments
-    auto handle = zx_port_cancel->Argument<zx_handle_t>(SyscallType::kHandle);
-    auto source = zx_port_cancel->Argument<zx_handle_t>(SyscallType::kHandle);
-    auto key = zx_port_cancel->Argument<uint64_t>(SyscallType::kUint64);
-    // Inputs
-    zx_port_cancel->Input<zx_handle_t>("handle",
-                                       std::make_unique<ArgumentAccess<zx_handle_t>>(handle));
-    zx_port_cancel->Input<zx_handle_t>("source",
-                                       std::make_unique<ArgumentAccess<zx_handle_t>>(source));
-    zx_port_cancel->Input<uint64_t>("key", std::make_unique<ArgumentAccess<uint64_t>>(key));
-  }
-
-  {
     Syscall* zx_timer_create = Add("zx_timer_create", SyscallReturnType::kStatus);
     // Arguments
     auto options = zx_timer_create->Argument<uint32_t>(SyscallType::kUint32);

@@ -218,18 +218,13 @@ foreach(category, config_categories) {
   all_moot += category.moot
 }
 
-check = {
-  forward_variables_from(config_json, "*", all_category_names + moot_categories)
-}
-assert(check == {
-           },
-       "New config categories not enumerated: $check")
-obsolete_categories = []
-foreach(name, all_category_names + moot_categories) {
-  if (!defined(config_json[name])) {
-    obsolete_categories += [ name ]
-  }
-}
+config_json_categories = scope_keys(config_json)
+missing_categories =
+    config_json_categories + all_category_names - all_category_names
+assert(missing_categories == [],
+       "New config categories not enumerated: $missing_categories")
+obsolete_categories =
+    all_category_names + config_json_categories - config_json_categories
 assert(obsolete_categories == [],
        "Old config categories are gone now: $obsolete_categories")
 
@@ -287,25 +282,14 @@ foreach(category, config_categories) {
     }
   }
 
-  category.spec = {
-    forward_variables_from(config_json[category.name], "*")
-  }
-  category.spec_keys = []
-  category.obsolete = []
-  foreach(option, category.all_names) {
-    category.spec_keys += [ option ]
-    foreach(spec, [ category.spec ]) {  # foreach as let
-      if (!defined(spec[option])) {
-        category.obsolete += [ option ]
-      }
-    }
-  }
-  category.missing = {
-    forward_variables_from(category.spec, "*", category.spec_keys)
-  }
+  category.spec_keys = scope_keys(config_json[category.name])
+  category.missing =
+      category.spec_keys + category.all_names - category.all_names
+  category.obsolete =
+      category.all_names + category.spec_keys - category.spec_keys
 
-  if (category.missing != {
-      } || category.obsolete != [] || category.dup_names != []) {
+  if (category.missing != [] || category.obsolete != [] ||
+      category.dup_names != []) {
     incomplete_categories += [ category ]
   }
 

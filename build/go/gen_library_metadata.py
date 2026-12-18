@@ -7,7 +7,7 @@ import argparse
 import json
 import os
 import sys
-from typing import Iterable
+from collections.abc import Iterable
 
 FUCHSIA_MODULE = "go.fuchsia.dev/fuchsia"
 

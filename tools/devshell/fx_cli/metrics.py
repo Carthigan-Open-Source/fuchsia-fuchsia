@@ -31,7 +31,7 @@ if _SCRIPT_DIR.is_dir() and str(_SCRIPT_DIR) not in sys.path:
 
 import metadata  # noqa: E402
 
-_METRICS_VERSION = 14
+_METRICS_VERSION = 15
 _BATCH_SIZE = 25
 _MAX_ARG_CHUNK = 500
 _MAX_ARGS_TOTAL = 1000
@@ -1393,6 +1393,33 @@ def _parse_int_flag(value: int | bool | str) -> int:
     return int(lowered)
 
 
+def _read_prewarm_metadata(build_dir: pathlib.Path) -> tuple[int, str, int]:
+    """Read pre-warmed build metadata from `.remote_build.json`."""
+    try:
+        parsed = json.loads(
+            (build_dir / ".remote_build.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return (0, "", 0)
+    if not isinstance(parsed, dict):
+        return (0, "", 0)
+    quality = parsed.get("quality")
+    rev = parsed.get("rev")
+    exact_rev = int(
+        isinstance(rev, str)
+        and bool(rev)
+        and parsed.get("checkout_rev") in (None, "", rev)
+    )
+    return (
+        1,
+        quality
+        if isinstance(quality, str)
+        and quality in ("EXACT", "COMPATIBLE", "DEGRADED")
+        else "",
+        exact_rev,
+    )
+
+
 def build_build_event(
     fuchsia_dir: pathlib.Path,
     cfg: MetricsConfig,
@@ -1500,6 +1527,10 @@ def build_build_event(
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 target_count = 0
 
+    is_prewarm, prewarm_quality, prewarm_exact_rev = _read_prewarm_metadata(
+        build_dir
+    )
+
     return {
         "name": "build",
         "params": {
@@ -1517,6 +1548,9 @@ def build_build_event(
             "args_json_size": args_json_size,
             "invoker": env_map.get("FUCHSIA_FX_INVOKER", ""),
             "legacy_flag_count": legacy_flag_count,
+            "is_prewarm": is_prewarm,
+            "prewarm_quality": prewarm_quality,
+            "prewarm_exact_rev": prewarm_exact_rev,
         },
         "timestamp_micros": _now_micros(),
     }

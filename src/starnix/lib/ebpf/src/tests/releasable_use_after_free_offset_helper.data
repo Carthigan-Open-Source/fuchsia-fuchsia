@@ -22,4 +22,4 @@ call 101
 mov %r0, 0
 exit
 -- error
-Resource already released for index 0 at pc 11
+at PC 11: access to released resource

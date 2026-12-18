@@ -29,7 +29,6 @@ group("tests") {
     ":bazel_tests",
     ":examples",
     "//src/session/bin:tests",
-    "//src/session/examples:tests",
     "//src/session/lib:tests",
     "//src/session/tests",
   ]

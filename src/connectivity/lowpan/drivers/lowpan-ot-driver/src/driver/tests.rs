@@ -1470,3 +1470,21 @@ async fn test_get_border_routing_favored_prefixes() {
     // here, and drops before `_ncp`.
     ot::set_logging_level(ot::LogLevel::None);
 }
+
+#[fuchsia::test(threads = 10)]
+async fn test_init_ot_enables_unicast_icmp6_echo_and_receive_filter() {
+    with_ot_driver(|driver| {
+        // `init_ot` starts the multicast routing manager, which opens a socket that the test realm
+        // doesn't allow. Production runs without one when there is no backbone interface.
+        driver.driver_state.lock().multicast_routing_manager = None;
+
+        driver.init_ot();
+
+        let driver_state = driver.driver_state.lock();
+        assert!(driver_state.ot_instance.ip6_is_receive_filter_enabled());
+        assert_eq!(
+            driver_state.ot_instance.icmp6_get_echo_mode(),
+            ot::Icmp6EchoMode::HandleUnicastOnly
+        );
+    });
+}

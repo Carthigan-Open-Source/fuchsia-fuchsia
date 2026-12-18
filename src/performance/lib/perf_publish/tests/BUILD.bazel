@@ -8,16 +8,10 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
 
 package(default_applicable_licenses = ["//:license"])
 
-# `perf_publish/publish.py` unconditionally calls `f.chmod(... | stat.S_IEXEC)`
-# on the staged `catapult_converter` runfile, which raises `EROFS` inside
-# `linux-sandbox` (see //build/bazel/rules/python:py_data_package.bzl).
-# TODO(https://fxbug.dev/570694755): Guard `chmod` with `os.access(f, os.X_OK)`
-# in `publish.py` and drop `no-sandbox`.
 host_py_test(
     name = "perf_publish_test",
     testonly = True,
     srcs = ["perf_publish_test.py"],
-    tags = ["no-sandbox"],
     test_data = [":runtime_deps"],
     deps = ["//src/performance/lib/perf_publish"],
 )

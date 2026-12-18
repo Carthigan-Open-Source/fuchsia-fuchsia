@@ -979,6 +979,17 @@ int PidFdOpen(pid_t pid, unsigned int flags) {
   return static_cast<int>(syscall(SYS_pidfd_open, pid, flags));
 }
 
+int PidFdGetFd(int pidfd, int targetfd, unsigned int flags) {
+#ifndef SYS_pidfd_getfd
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__riscv)
+#define SYS_pidfd_getfd 438
+#else
+#error SYS_pidfd_getfd needs a definition for this architecture.
+#endif
+#endif
+  return static_cast<int>(syscall(SYS_pidfd_getfd, pidfd, targetfd, flags));
+}
+
 // Attempts to read a byte from the given memory address.
 // Returns whether the read succeeded or not.
 bool TryRead(uintptr_t addr) {
@@ -1543,5 +1554,30 @@ fit::result<int, std::vector<std::string>> FListXattrs(int fd) {
 ScopedUmask::ScopedUmask(mode_t mask) : prev_(umask(mask)) {}
 
 ScopedUmask::~ScopedUmask() { umask(prev_); }
+
+bool SetSelfTimerSlack(uint64_t value, bool via_procfs) {
+  if (!via_procfs) {
+    if (syscall(SYS_prctl, PR_SET_TIMERSLACK, static_cast<uintptr_t>(value), 0, 0, 0) != 0) {
+      ADD_FAILURE() << "prctl(PR_SET_TIMERSLACK, " << value << ") failed: " << strerror(errno);
+      return false;
+    }
+    return true;
+  }
+  fbl::unique_fd fd(open("/proc/self/timerslack_ns", O_WRONLY));
+  if (!fd.is_valid()) {
+    if (errno == EROFS) {
+      return false;
+    }
+    ADD_FAILURE() << "Failed to open /proc/self/timerslack_ns for writing: " << strerror(errno);
+    return false;
+  }
+  std::string value_str = std::to_string(value);
+  if (write(fd.get(), value_str.c_str(), value_str.size()) !=
+      static_cast<ssize_t>(value_str.size())) {
+    ADD_FAILURE() << "Failed to write /proc/self/timerslack_ns: " << strerror(errno);
+    return false;
+  }
+  return true;
+}
 
 }  // namespace test_helper

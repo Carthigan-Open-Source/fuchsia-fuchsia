@@ -168,6 +168,17 @@ template("product_bundle_test_group") {
     }
     _deps = _target_deps + _host_deps
 
+    # The dependencies that the `images` build API metadata walk is allowed to
+    # descend into: the tests (which may have images as data deps), but not
+    # the product bundle. Product bundles are tracked via product_bundles.json,
+    # and walking into them here would add their images (including their
+    # elf_sizes.json, of which only one is allowed per build) to images.json
+    # for every product bundle that a test group depends on.
+    _images_walk_deps = _host_deps
+    if (defined(invoker.target_tests)) {
+      _images_walk_deps += invoker.target_tests
+    }
+
     generated_file("${target_name}.bazel_target_tests") {
       visibility = [ ":*" ]
       testonly = true
@@ -218,6 +229,7 @@ template("product_bundle_test_group") {
 
       metadata = {
         tests_barrier = []
+        images_barrier = _images_walk_deps
         pb_test_groups = [
           {
             label = get_label_info(":${target_name}", "label_no_toolchain")

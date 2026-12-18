@@ -60,6 +60,7 @@ rustc_library("linux_uapi") {
     "//src/starnix/tests/*",
     "//src/storage/benchmarks/verity:*",
     "//src/storage/crypt/starnix:*",
+    "//src/storage/erofs:*",
     "//vendor/google/*",
   ]
   deps = [

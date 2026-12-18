@@ -63,6 +63,10 @@ def format(target):
             # The path below is relative to the Bazel execroot, and must be converted
             # by the caller into a path relative to the Ninja build directory.
             "package_manifest_execroot_path": packaged_test.package_manifest.path,
+            "package_dep_manifest_execroot_paths": [
+                f.path
+                for f in packaged_test.package_deps
+            ],
             "create_no_exception_channel": packaged_test.create_no_exception_channel,
             "max_log_severity": packaged_test.max_log_severity,
             "min_log_severity": packaged_test.min_log_severity,

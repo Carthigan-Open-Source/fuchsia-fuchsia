@@ -3107,7 +3107,7 @@ TEST_F(UsbPeripheralFunctionTest, FunctionUnbindDuringDeconfigureSucceedsCleanly
   auto peripheral_client = ConnectPeripheral();
   ASSERT_OK(peripheral_client);
 
-  // Close the function client channel, which triggers empty_set_handler and AsyncTeardown on
+  // Close the function client channel, which triggers empty_set_handler and resets
   // function_intf_.
   function_client = {};
 

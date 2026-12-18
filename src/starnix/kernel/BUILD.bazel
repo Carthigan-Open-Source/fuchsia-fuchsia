@@ -256,7 +256,6 @@ fx_component(
 # `experimental_libc_opt_in` is set, only the GN packages run (with the new
 # libc): //src/starnix:bazel_tests excludes the Bazel ones.
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "starnix_kernel_bin_test_packaged_bin",
     testonly = True,
@@ -264,7 +263,6 @@ fx_packaged_binary(
     binary_name = "starnix_kernel_bin_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "starnix_kernel_bin-tests-manifest",
     testonly = True,
@@ -277,7 +275,6 @@ fx_component_manifest(
     manifest = "meta/starnix_kernel_bin_tests.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "starnix_kernel_bin-tests-component",
     compiled_manifest = ":starnix_kernel_bin-tests-manifest",
@@ -301,7 +298,6 @@ fx_test(
     package = ":starnix_kernel_bin-tests-package",
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "starnix_kernel_lib_test_packaged_bin",
     testonly = True,
@@ -309,7 +305,6 @@ fx_packaged_binary(
     binary_name = "starnix_kernel_lib_lib_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "starnix_kernel_lib-tests-manifest",
     testonly = True,
@@ -322,7 +317,6 @@ fx_component_manifest(
     manifest = "meta/starnix_kernel_lib_tests.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "starnix_kernel_lib-tests-component",
     compiled_manifest = ":starnix_kernel_lib-tests-manifest",

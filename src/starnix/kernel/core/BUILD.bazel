@@ -219,6 +219,7 @@ rustc_library(
         "vfs/socket/netlink_ioctl.rs",
         "vfs/socket/socket.rs",
         "vfs/socket/socket_backed_by_zxio.rs",
+        "vfs/socket/socket_domain_registry.rs",
         "vfs/socket/socket_file.rs",
         "vfs/socket/socket_fs.rs",
         "vfs/socket/socket_generic_netlink/messages.rs",
@@ -226,10 +227,9 @@ rustc_library(
         "vfs/socket/socket_generic_netlink/nl80211.rs",
         "vfs/socket/socket_generic_netlink/taskstats.rs",
         "vfs/socket/socket_netlink.rs",
-        "vfs/socket/socket_qipcrtr.rs",
         "vfs/socket/socket_types.rs",
         "vfs/socket/socket_unix.rs",
-        "vfs/socket/socket_vsock.rs",
+        "vfs/socket/socket_unix_kernel.rs",
         "vfs/socket/syscalls.rs",
         "vfs/splice.rs",
         "vfs/symlink_node.rs",
@@ -308,7 +308,6 @@ rustc_library(
         "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
         "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_rust",
-        "//sdk/fidl/fuchsia.hardware.qualcomm.router:fuchsia.hardware.qualcomm.router_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
         "//sdk/fidl/fuchsia.net.filter:fuchsia.net.filter_rust",
@@ -461,7 +460,6 @@ rustc_test(
     exec_properties = RBE_USE_LARGE_WORKER,
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
-        "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_rust",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fuchsia",
         "//src/storage/fxfs/platform:fxfs-testing",
@@ -485,7 +483,6 @@ fuchsia_package_resource_group(
     dest = "data",
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "starnix_core_test_packaged_bin",
     testonly = True,
@@ -493,7 +490,6 @@ fx_packaged_binary(
     binary_name = "starnix_core_lib_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "starnix_core_tests-manifest",
     testonly = True,
@@ -506,7 +502,6 @@ fx_component_manifest(
     manifest = "meta/starnix_core_tests.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "starnix_core_tests-component",
     compiled_manifest = ":starnix_core_tests-manifest",
@@ -526,7 +521,6 @@ fx_package(
     test_components = [":starnix_core_tests-component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "starnix_core_tests",
     # Tests exercise failure cases, so ERROR logs are expected.

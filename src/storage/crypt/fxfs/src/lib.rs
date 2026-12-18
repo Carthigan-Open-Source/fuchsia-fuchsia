@@ -44,11 +44,18 @@ impl CryptService {
         owner: u64,
         wrapping_key_id: u128,
         object_type: FxfsFidlObjectType,
-        _flags: fidl_fuchsia_io::FscryptPolicyFlags,
+        flags: fidl_fuchsia_io::FscryptPolicyFlags,
+        filenames_mode: fidl_fuchsia_io::FscryptFilenamesMode,
     ) -> Result<(WrappedKey, Vec<u8>), i32> {
-        let (encryption_key, unwrapped_key) = self
-            .inner
-            .create_key_with_id(owner, wrapping_key_id.to_le_bytes(), object_type)
+        let (encryption_key, unwrapped_key) =
+            <CryptBase as fxfs_crypto::Crypt>::create_key_with_id(
+                &self.inner,
+                owner,
+                wrapping_key_id.to_le_bytes(),
+                object_type,
+                flags,
+                filenames_mode,
+            )
             .await
             .map_err(|e| e.into_raw())?;
 
@@ -108,6 +115,7 @@ impl CryptService {
                             wrapping_key_id,
                             object_type,
                             flags,
+                            filenames_mode,
                             responder,
                         } => {
                             responder
@@ -118,6 +126,7 @@ impl CryptService {
                                             u128::from_le_bytes(wrapping_key_id),
                                             object_type,
                                             flags,
+                                            filenames_mode,
                                         )
                                         .await
                                     {
@@ -269,6 +278,7 @@ mod tests {
                 2,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .expect("create_key_with_id failed");
@@ -282,6 +292,7 @@ mod tests {
                 2,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .expect("create_key_with_id failed");
@@ -298,6 +309,7 @@ mod tests {
                 2,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .expect_err("create_key_with_id should fail if the wrapping key does not exist");
@@ -311,6 +323,7 @@ mod tests {
                 2,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .expect("create_key_with_id failed");
@@ -415,6 +428,7 @@ mod tests {
                         &wrapping_key_id.to_le_bytes(),
                         object_type,
                         fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                        fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
                     )
                     .await
                     .expect("create_key_with_id FIDL failed")
@@ -432,6 +446,19 @@ mod tests {
                 assert_eq!(unwrapped_back, unwrapped_key);
                 assert!(unwrap_token.is_none());
             }
+
+            let err = proxy
+                .create_key_with_id(
+                    3,
+                    &wrapping_key_id.to_le_bytes(),
+                    ObjectType::Directory,
+                    fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                    fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+                )
+                .await
+                .expect("create_key_with_id FIDL failed")
+                .expect_err("fxfs-crypt must reject unsupported filenames modes");
+            assert_eq!(zx::Status::err_from_raw(err), zx::Status::NOT_SUPPORTED);
         };
 
         let (server_res, ()) = futures::join!(server_fut, client_fut);

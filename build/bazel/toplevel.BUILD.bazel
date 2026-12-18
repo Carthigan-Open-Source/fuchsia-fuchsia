@@ -322,10 +322,288 @@ fx_cc_library(
 
 # PersistableBundle.aidl implicitly included as an import search directory by
 # aidl rules. third_party/android/platform/frameworks/native has no BUILD.bazel
-# file, so this target gives //build/bazel/rules/aidl a root package label
-# without a slash.
+# file, so these targets give //build/bazel/rules/aidl and
+# //src/lib/android/binder root package labels without slashes.
+license(
+    name = "android_binder_license",
+    package_name = "android_binder",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "third_party/android/platform/frameworks/native/libs/binder/ndk/NOTICE",
+)
+
 filegroup(
     name = "android_persistable_bundle_aidl",
     srcs = ["third_party/android/platform/frameworks/native/aidl/binder/android/os/PersistableBundle.aidl"],
+    package_metadata = [":android_binder_license"],
     visibility = ["//build/bazel/rules/aidl:__pkg__"],
 )
+
+fx_cc_library(
+    name = "android_binder_headers",
+    # LINT.IfChange(android_binder_headers)
+    # Note: IPCThreadState.h, IServiceManager.h, and ProcessState.h are
+    # Fuchsia-only in GN `public` (still needed here for host C++ compiles),
+    # and ndk/ headers are exposed via `binder_config` include_dirs in GN.
+    hdrs = [
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Binder.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/BinderService.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/BpBinder.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Common.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Delegate.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Enums.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Functional.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IBinder.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IInterface.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IMemory.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IPCThreadState.h",
+        # IPermissionController.h, PermissionCache.h, and PermissionController.h
+        # are intentionally omitted (see b/183654927 and binder's Android.bp).
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IResultReceiver.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IServiceManager.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IShellCallback.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/LazyServiceRegistrar.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/MemoryBase.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/MemoryDealer.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/MemoryHeapBase.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Parcel.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/ParcelFileDescriptor.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Parcelable.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/ParcelableHolder.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/PersistableBundle.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/ProcessState.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/RecordedTransaction.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/RpcCertificateFormat.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/RpcKeyFormat.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/RpcServer.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/RpcSession.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/RpcThreads.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/RpcTransport.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/RpcTransportRaw.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/SafeInterface.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Stability.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Status.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/TextOutput.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/Trace.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/unique_fd.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp/android/binder_auto_utils.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp/android/binder_enums.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp/android/binder_interface_utils.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp/android/binder_internal_logging.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp/android/binder_parcel_utils.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp/android/binder_parcelable_utils.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp/android/binder_to_string.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp/android/persistable_bundle_aidl.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_ndk/android/binder_ibinder.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_ndk/android/binder_ibinder_jni.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_ndk/android/binder_parcel.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_ndk/android/binder_parcel_jni.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_ndk/android/binder_status.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_ndk/android/persistable_bundle.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform/android/binder_ibinder_platform.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform/android/binder_libbinder.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform/android/binder_manager.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform/android/binder_parcel_platform.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform/android/binder_process.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform/android/binder_rpc.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform/android/binder_shell.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform/android/binder_stability.h",
+    ],
+    # LINT.ThenChange(//src/lib/android/binder/BUILD.gn:binder_public_headers)
+    # LINT.IfChange(binder_config_defines)
+    defines = [
+        # "libbinder_addservice_cache_flag" upstream.
+        "LIBBINDER_ADDSERVICE_CACHE",
+        # "libbinder_client_cache_flag" upstream.
+        "LIBBINDER_CLIENT_CACHE",
+        # "libbinder_remove_cache_static_list_flag" upstream.
+        "LIBBINDER_REMOVE_CACHE_STATIC_LIST",
+    ],
+    # LINT.ThenChange(//src/lib/android/binder/BUILD.gn:binder_config_defines)
+    includes = [
+        "third_party/android/platform/frameworks/native/libs/binder/include",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_ndk",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/include_platform",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+
+fx_cc_library(
+    name = "android_binder_private_headers",
+    hdrs = [
+        "third_party/android/platform/frameworks/native/libs/binder/BackendUnifiedServiceManager.h",
+        "third_party/android/platform/frameworks/native/libs/binder/BufferedTextOutput.h",
+        "third_party/android/platform/frameworks/native/libs/binder/BuildFlags.h",
+        "third_party/android/platform/frameworks/native/libs/binder/Constants.h",
+        "third_party/android/platform/frameworks/native/libs/binder/Debug.h",
+        "third_party/android/platform/frameworks/native/libs/binder/FdTrigger.h",
+        "third_party/android/platform/frameworks/native/libs/binder/FdUtils.h",
+        "third_party/android/platform/frameworks/native/libs/binder/OS.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ParcelValTypes.h",
+        "third_party/android/platform/frameworks/native/libs/binder/RpcSocketAddress.h",
+        "third_party/android/platform/frameworks/native/libs/binder/RpcState.h",
+        "third_party/android/platform/frameworks/native/libs/binder/RpcTransportUtils.h",
+        "third_party/android/platform/frameworks/native/libs/binder/RpcWireFormat.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ServiceManagerHost.h",
+        "third_party/android/platform/frameworks/native/libs/binder/Static.h",
+        "third_party/android/platform/frameworks/native/libs/binder/Utils.h",
+        "third_party/android/platform/frameworks/native/libs/binder/UtilsHost.h",
+        "third_party/android/platform/frameworks/native/libs/binder/binder_module.h",
+        "third_party/android/platform/frameworks/native/libs/binder/file.h",
+        # Included privately by IServiceManager.cpp, intentionally omitted from public headers.
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IPermissionController.h",
+        "third_party/android/platform/frameworks/native/libs/binder/include/binder/IServiceManagerUnitTestHelper.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/ibinder_internal.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/parcel_internal.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/persistable_bundle_internal.h",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/status_internal.h",
+        "third_party/android/platform/frameworks/native/libs/binder/vm_sockets.h",
+    ],
+    includes = [
+        "third_party/android/platform/frameworks/native/libs/binder",
+        "third_party/android/platform/frameworks/native/libs/binder/include",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+
+fx_cc_library(
+    name = "android_binder_rpc_unstable_headers",
+    hdrs = [
+        "third_party/android/platform/frameworks/native/libs/binder/include_rpc_unstable/binder_rpc_unstable.hpp",
+    ],
+    includes = ["third_party/android/platform/frameworks/native/libs/binder/include_rpc_unstable"],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+
+# LINT.IfChange(libbinder_aidl_files)
+filegroup(
+    name = "android_libbinder_parcelables",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/aidl/android/os/ConnectionInfo.aidl",
+        "third_party/android/platform/frameworks/native/libs/binder/aidl/android/os/Service.aidl",
+        "third_party/android/platform/frameworks/native/libs/binder/aidl/android/os/ServiceDebugInfo.aidl",
+        "third_party/android/platform/frameworks/native/libs/binder/aidl/android/os/ServiceWithMetadata.aidl",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbinder_interfaces",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/aidl/android/os/IClientCallback.aidl",
+        "third_party/android/platform/frameworks/native/libs/binder/aidl/android/os/IServiceCallback.aidl",
+        "third_party/android/platform/frameworks/native/libs/binder/aidl/android/os/IServiceManager.aidl",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbinder_accessor_interfaces",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/aidl/android/os/IAccessor.aidl",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+# LINT.ThenChange(//src/lib/android/binder/BUILD.gn:libbinder_aidl_files)
+
+# LINT.IfChange(binder_sources)
+filegroup(
+    name = "android_binder_common_srcs",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/Binder.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/BpBinder.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/Debug.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/FdTrigger.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/IInterface.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/IResultReceiver.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/OS_android.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/OS_unix_base.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/Parcel.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ParcelFileDescriptor.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/PersistableBundle.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/RecordedTransaction.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/RpcServer.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/RpcSession.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/RpcState.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/RpcTransportRaw.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/Stability.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/Status.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/TextOutput.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/Utils.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/ibinder.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/libbinder.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/parcel.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/persistable_bundle.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/process.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/service_manager.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/stability.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ndk/status.cpp",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+
+filegroup(
+    name = "android_binder_fuchsia_srcs",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/BackendUnifiedServiceManager.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/BufferedTextOutput.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/IPCThreadState.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/IServiceManager.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/ProcessState.cpp",
+        "third_party/android/platform/frameworks/native/libs/binder/Static.cpp",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+# LINT.ThenChange(//src/lib/android/binder/BUILD.gn:binder_sources)
+
+filegroup(
+    name = "android_binder_rpc_unstable_cpp",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/libbinder_rpc_unstable.cpp",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder:__pkg__"],
+)
+
+# LINT.IfChange(binder_rust_sources)
+filegroup(
+    name = "android_binder_rust_srcs",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/binder.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/binder_async.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/error.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/lib.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/native.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/parcel.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/parcel/file_descriptor.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/parcel/parcelable.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/parcel/parcelable_holder.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/persistable_bundle.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/proxy.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/service.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/state.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/system_only.rs",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder/rust:__pkg__"],
+)
+
+filegroup(
+    name = "android_binder_rust_crate_root",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/lib.rs",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder/rust:__pkg__"],
+)
+# LINT.ThenChange(//src/lib/android/binder/rust/BUILD.gn:binder_rust_sources)

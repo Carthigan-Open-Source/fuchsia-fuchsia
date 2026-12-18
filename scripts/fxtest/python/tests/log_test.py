@@ -16,8 +16,8 @@ import sys
 import tempfile
 import unittest
 import warnings
-from collections.abc import Generator, Mapping
-from typing import Any, Callable
+from collections.abc import Callable, Generator, Mapping
+from typing import Any
 from unittest import mock
 
 import environment

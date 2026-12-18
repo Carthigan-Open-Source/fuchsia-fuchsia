@@ -7,6 +7,7 @@ package bazel2gn
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"go.starlark.net/syntax"
@@ -323,4 +324,65 @@ func bazelExprToGNList(expr syntax.Expr) (syntax.Expr, error) {
 	addListifiedAnnotation(&list)
 
 	return &list, nil
+}
+
+// expandPackageListVars replaces the Bazel list constants in
+// `bazelPackageListVarsToGNDeps` with lists of their GN dependencies, and
+// merges concatenated list literals into one list, so that
+// `[":a"] + DRIVER_TEST_REALM_COMPONENTS` becomes
+// `[":a", "//sdk/lib/driver_test_realm"]`. When `DRIVER_TEST_REALM_COMPONENTS`
+// or `DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER` is present in the same
+// expression, `DRIVER_TEST_REALM_RESOURCES` is elided because both GN groups
+// already include `//src/devices/bin/driver_manager:driver_shared_libraries`.
+// Other expressions are returned unchanged.
+func expandPackageListVars(expr syntax.Expr) syntax.Expr {
+	omitDTRResources := exprHasAnyIdent(
+		expr,
+		"DRIVER_TEST_REALM_COMPONENTS",
+		"DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER",
+	)
+	return expandPackageListVarsInner(expr, omitDTRResources)
+}
+
+func exprHasAnyIdent(expr syntax.Expr, names ...string) bool {
+	switch v := unwrapParenExpr(expr).(type) {
+	case *syntax.Ident:
+		return slices.Contains(names, v.Name)
+	case *syntax.BinaryExpr:
+		if v.Op != syntax.PLUS {
+			return false
+		}
+		return exprHasAnyIdent(v.X, names...) || exprHasAnyIdent(v.Y, names...)
+	default:
+		return false
+	}
+}
+
+func expandPackageListVarsInner(expr syntax.Expr, omitDTRResources bool) syntax.Expr {
+	switch v := unwrapParenExpr(expr).(type) {
+	case *syntax.Ident:
+		if omitDTRResources && v.Name == "DRIVER_TEST_REALM_RESOURCES" {
+			return &syntax.ListExpr{}
+		}
+		gnDeps, ok := bazelPackageListVarsToGNDeps[v.Name]
+		if !ok {
+			return expr
+		}
+		return &syntax.ListExpr{List: stringLiterals(gnDeps)}
+	case *syntax.BinaryExpr:
+		if v.Op != syntax.PLUS {
+			return expr
+		}
+		lhs := expandPackageListVarsInner(v.X, omitDTRResources)
+		rhs := expandPackageListVarsInner(v.Y, omitDTRResources)
+		if isEmptyListExpr(lhs) {
+			return rhs
+		}
+		if isEmptyListExpr(rhs) {
+			return lhs
+		}
+		return concatListExpr(lhs, rhs)
+	default:
+		return expr
+	}
 }

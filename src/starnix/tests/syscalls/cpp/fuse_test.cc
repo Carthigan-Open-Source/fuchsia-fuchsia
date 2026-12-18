@@ -6084,6 +6084,53 @@ TEST_F(FuseServerTest, NotifyInvalEntryEvictsCachedDentryAndParentAttrs) {
   ASSERT_TRUE(created.is_valid()) << strerror(errno);
 }
 
+namespace {
+
+TEST_F(FuseServerTest, NotifyInvalEntryRejectsMountOnEvictedDir) {
+  auto server = std::make_shared<FuseServer>();
+  auto dir = server->fs().AddDirAtRoot("dir");
+  dir->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  dir->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+  ASSERT_TRUE(Mount(server));
+
+  fbl::unique_fd dir_fd(open((GetMountDir() + "/dir").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+
+  test_helper::ScopedTempDir temp_dir;
+  const std::string private_root = temp_dir.path() + "/private";
+  auto private_mount =
+      test_helper::ScopedMount::CreateDirAndMount("none", private_root, "tmpfs", 0, "");
+  ASSERT_THAT(private_mount, SyscallResultIsOk());
+  ASSERT_THAT(mount(nullptr, private_root.c_str(), nullptr, MS_PRIVATE, nullptr),
+              SyscallSucceeds());
+
+  const std::string src_dir = private_root + "/src";
+  auto src_mount = test_helper::ScopedMount::CreateDirAndMount("none", src_dir, "tmpfs", 0, "");
+  ASSERT_THAT(src_mount, SyscallResultIsOk());
+  const std::string marker = src_dir + "/marker";
+  ASSERT_TRUE(files::WriteFile(marker, "present"));
+
+  const ssize_t expected = static_cast<ssize_t>(
+      sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("dir"));
+  ASSERT_EQ(SendNotifyInvalEntry(server->fuse_fd().get(), FUSE_ROOT_ID, "dir", 0), expected)
+      << strerror(errno);
+
+  // Save and restore cwd instead of forking while the FUSE server thread is running.
+  fbl::unique_fd orig_cwd(open(".", O_PATH | O_DIRECTORY));
+  ASSERT_THAT(orig_cwd.get(), SyscallSucceeds());
+  auto restore_cwd = fit::defer([&] { EXPECT_THAT(fchdir(orig_cwd.get()), SyscallSucceeds()); });
+
+  ASSERT_THAT(fchdir(dir_fd.get()), SyscallSucceeds());
+  EXPECT_THAT(mount("none", ".", "tmpfs", 0, nullptr), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(mount(marker.c_str(), ".", nullptr, MS_BIND, nullptr), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(mount(src_dir.c_str(), ".", nullptr, MS_MOVE, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(access(marker.c_str(), F_OK), SyscallSucceeds());
+}
+
+}  // namespace
+
 TEST_F(FuseServerTest, NotifyInvalEntryExpireOnlyRevalidates) {
   auto server = std::make_shared<FuseServer>();
   auto dir = server->fs().AddDirAtRoot("dir");

@@ -162,9 +162,7 @@ class BeaconLossTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             # Restore signal or turn on AP radio
             if self.openwrt_ap:
-                self.log.info(
-                    f"Restoring attenuators to {fuchsia_wlan_base_test.DEFAULT_ATTENUATION} dB"
-                )
+                self.log.info("Restoring attenuators to default attenuation")
                 self.reset_attenuators()
             elif self.access_point:
                 self.log.info(

@@ -157,14 +157,6 @@ group("async-lock-3.5.0") {
   public_deps = [ ":async-lock-v3_5_0" ]
 }
 
-group("async-ringbuf") {
-  public_deps = [ ":async-ringbuf-v0_4_0" ]
-}
-
-group("async-ringbuf-0.4.0") {
-  public_deps = [ ":async-ringbuf-v0_4_0" ]
-}
-
 group("async-stream") {
   public_deps = [ ":async-stream-v0_3_6" ]
 }
@@ -1934,11 +1926,11 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("rustls") {
-  public_deps = [ ":rustls-v0_23_46" ]
+  public_deps = [ ":rustls-v0_23_47" ]
 }
 
-group("rustls-0.23.46") {
-  public_deps = [ ":rustls-v0_23_46" ]
+group("rustls-0.23.47") {
+  public_deps = [ ":rustls-v0_23_47" ]
 }
 
 if (!(current_os == "fuchsia")) {
@@ -3379,18 +3371,18 @@ rustc_library("ansi_term-v0_12_1") {
   applicable_licenses = [ ":ansi_term-v0_12_1.license" ]
 }
 
-license("anstyle-v1_0_14.license") {
+license("anstyle-v1_0_15.license") {
   public_package_name = "anstyle"
   license_files = [
-    "//third_party/rust_crates/vendor/anstyle-1.0.14/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/anstyle-1.0.14/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/anstyle-1.0.15/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/anstyle-1.0.15/LICENSE-MIT",
   ]
 }
 
-rustc_library("anstyle-v1_0_14") {
+rustc_library("anstyle-v1_0_15") {
   crate_name = "anstyle"
-  source_root = "//third_party/rust_crates/vendor/anstyle-1.0.14/src/lib.rs"
-  output_name = "anstyle-282280b6c808a589"
+  source_root = "//third_party/rust_crates/vendor/anstyle-1.0.15/src/lib.rs"
+  output_name = "anstyle-540b96d45e3493b1"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -3402,15 +3394,15 @@ rustc_library("anstyle-v1_0_14") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=282280b6c808a589",
-    "-Cextra-filename=-282280b6c808a589",
+    "-Cmetadata=540b96d45e3493b1",
+    "-Cextra-filename=-540b96d45e3493b1",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":anstyle-v1_0_14.license" ]
+  applicable_licenses = [ ":anstyle-v1_0_15.license" ]
 }
 
 license("anyhow-v1_0_105.license") {
@@ -4124,48 +4116,6 @@ rustc_library("async-notify-v0_3_4") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":async-notify-v0_3_4.license" ]
-}
-
-license("async-ringbuf-v0_4_0.license") {
-  public_package_name = "async_ringbuf"
-  license_files = [
-    "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/LICENSE-MIT",
-  ]
-}
-
-rustc_library("async-ringbuf-v0_4_0") {
-  crate_name = "async_ringbuf"
-  source_root =
-      "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/src/lib.rs"
-  output_name = "async_ringbuf-eb5e4b38e381d770"
-  edition = "2024"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs += [
-    "//third_party/rust_crates/configs/release:optimize_speed",
-    "//third_party/rust_crates/configs/balanced:optimize_moderate",
-  ]
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-  deps += [ ":futures-util-v0_3_34" ]
-  deps += [ ":ringbuf-v0_6_0" ]
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=eb5e4b38e381d770",
-    "-Cextra-filename=-eb5e4b38e381d770",
-    "--cfg=feature=\"alloc\"",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"std\"",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":async-ringbuf-v0_4_0.license" ]
 }
 
 license("async-stream-v0_3_6.license") {
@@ -6121,7 +6071,7 @@ rustc_library("clap_builder-v4_6_10") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anstyle-v1_0_14" ]
+  deps += [ ":anstyle-v1_0_15" ]
   deps += [ ":clap_lex-v1_1_2" ]
   deps += [ ":strsim-v0_11_1" ]
 
@@ -11685,7 +11635,7 @@ rustc_library("hyper-rustls-v0_27_10") {
   deps += [ ":http-v1_6_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
   deps += [ ":hyper-v1_13_0" ]
-  deps += [ ":rustls-v0_23_46" ]
+  deps += [ ":rustls-v0_23_47" ]
   deps += [ ":tokio-rustls-v0_26_6" ]
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":tower-service-v0_3_3" ]
@@ -16636,7 +16586,7 @@ rustc_library("predicates-v3_1_4") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anstyle-v1_0_14" ]
+  deps += [ ":anstyle-v1_0_15" ]
   deps += [ ":predicates-core-v1_0_10" ]
 
   rustenv = []
@@ -18477,11 +18427,11 @@ rustc_library("ring-v0_17_14") {
   visibility += [ ":hickory-proto-v0_26_3.actual.rust_compilation_deps" ]
   visibility += [ ":ring" ]
   visibility += [ ":ring-0.17.14" ]
-  visibility += [ ":rustls-v0_23_46.actual" ]
-  visibility += [ ":rustls-v0_23_46.rustdoc" ]
-  visibility += [ ":rustls-v0_23_46.aux.deps.deps" ]
-  visibility += [ ":rustls-v0_23_46.aux.deps.transdeps" ]
-  visibility += [ ":rustls-v0_23_46.actual.rust_compilation_deps" ]
+  visibility += [ ":rustls-v0_23_47.actual" ]
+  visibility += [ ":rustls-v0_23_47.rustdoc" ]
+  visibility += [ ":rustls-v0_23_47.aux.deps.deps" ]
+  visibility += [ ":rustls-v0_23_47.aux.deps.transdeps" ]
+  visibility += [ ":rustls-v0_23_47.actual.rust_compilation_deps" ]
   visibility += [ ":rustls-webpki-v0_103_17.actual" ]
   visibility += [ ":rustls-webpki-v0_103_17.rustdoc" ]
   visibility += [ ":rustls-webpki-v0_103_17.aux.deps.deps" ]
@@ -19202,19 +19152,19 @@ rustc_library("rustix-v1_1_6") {
   applicable_licenses = [ ":rustix-v1_1_6.license" ]
 }
 
-license("rustls-v0_23_46.license") {
+license("rustls-v0_23_47.license") {
   public_package_name = "rustls"
   license_files = [
-    "//third_party/rust_crates/vendor/rustls-0.23.46/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/rustls-0.23.46/LICENSE-ISC",
-    "//third_party/rust_crates/vendor/rustls-0.23.46/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/rustls-0.23.47/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/rustls-0.23.47/LICENSE-ISC",
+    "//third_party/rust_crates/vendor/rustls-0.23.47/LICENSE-MIT",
   ]
 }
 
-rustc_library("rustls-v0_23_46") {
+rustc_library("rustls-v0_23_47") {
   crate_name = "rustls"
-  source_root = "//third_party/rust_crates/vendor/rustls-0.23.46/src/lib.rs"
-  output_name = "rustls-f3c19936aa07975f"
+  source_root = "//third_party/rust_crates/vendor/rustls-0.23.47/src/lib.rs"
+  output_name = "rustls-cb1d8caf45bf0870"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -19233,8 +19183,8 @@ rustc_library("rustls-v0_23_46") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=f3c19936aa07975f",
-    "-Cextra-filename=-f3c19936aa07975f",
+    "-Cmetadata=cb1d8caf45bf0870",
+    "-Cextra-filename=-cb1d8caf45bf0870",
     "--cfg=feature=\"log\"",
     "--cfg=feature=\"logging\"",
     "--cfg=feature=\"ring\"",
@@ -19248,7 +19198,7 @@ rustc_library("rustls-v0_23_46") {
   }
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":rustls-v0_23_46.license" ]
+  applicable_licenses = [ ":rustls-v0_23_47.license" ]
 }
 
 license("rustls-native-certs-v0_8_5.license") {
@@ -23307,7 +23257,7 @@ rustc_library("tokio-rustls-v0_26_6") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":rustls-v0_23_46" ]
+  deps += [ ":rustls-v0_23_47" ]
   deps += [ ":tokio-v1_54_1" ]
 
   rustenv = []

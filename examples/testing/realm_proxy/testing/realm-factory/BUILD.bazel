@@ -73,4 +73,5 @@ fx_package(
         "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
     ],
     subpackages = ["//examples/components/routing/rust/echo_server"],
+    visibility = ["//examples/testing/realm_proxy:__pkg__"],
 )

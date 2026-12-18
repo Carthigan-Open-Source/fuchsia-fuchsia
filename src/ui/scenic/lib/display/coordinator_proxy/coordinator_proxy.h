@@ -15,6 +15,7 @@
 #include <lib/inspect/cpp/inspect.h>
 
 #include <array>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -53,10 +54,8 @@ namespace display {
 // internal lock, so any `CoordinatorProxy` access from a callback (other than `channel_handle()`,
 // `SetOnFidlErrorCallback()`, or `current_image_count()`) must be externally synchronized.
 //
-// Key limitations:
-// - Although the API appears to support multiple displays, the implementation
-//   only supports a single display.  The private method CheckDisplayId() is to
-//   guarantee that clients do not try to interact with multiple displays.
+// - Supports multiple displays on one `Coordinator` connection by tracking per-display draft and
+//   applied state and keying `CheckConfig()` caching on the combined multi-display equivalence.
 class CoordinatorProxy {
  public:
   using ResultCallback = fit::callback<void(zx::result<>)>;
@@ -189,17 +188,18 @@ class CoordinatorProxy {
   // reached from `ApplyConfig()`). Must not be called while `has_validated_layout()` is true
   // (calling while validated is a fatal `FX_CHECK` error).
   //
-  // `display_id` must not be `kInvalidDisplayId`.  Each invocation must use the same ID; multiple
-  // displays are not supported.
+  // `display_id` must not be `kInvalidDisplayId`.
   void SetDisplayMode(const DisplayId& display_id, const DisplayMode& mode);
+
+  // Removes cached draft and applied state for a disconnected display.
+  void RemoveDisplay(const DisplayId& display_id);
 
   // Corresponds to `fuchsia.hardware.display.Coordinator/SetDisplayColorConversion()`.
   // No FIDL call is sent immediately; the diff is deferred until `ValidateDraftLayout()` (also
   // reached from `ApplyConfig()`). Must not be called while `has_validated_layout()` is true
   // (calling while validated is a fatal `FX_CHECK` error).
   //
-  // `display_id` must not be `kInvalidDisplayId`.  Each invocation must use the same ID; multiple
-  // displays are not supported.
+  // `display_id` must not be `kInvalidDisplayId`.
   void SetDisplayColorConversion(const DisplayId& display_id,
                                  const std::array<float, 3>& preoffsets,
                                  const std::array<float, 9>& coefficients,
@@ -210,8 +210,7 @@ class CoordinatorProxy {
   // reached from `ApplyConfig()`). Must not be called while `has_validated_layout()` is true
   // (calling while validated is a fatal `FX_CHECK` error).
   //
-  // `display_id` must not be `kInvalidDisplayId`.  Each invocation must use the same ID; multiple
-  // displays are not supported.
+  // `display_id` must not be `kInvalidDisplayId`.
   //
   // `layer_ids` must have at most the hardware layer limit elements. Violating this
   // precondition will cause the Display Coordinator to close the FIDL channel.
@@ -354,13 +353,35 @@ class CoordinatorProxy {
                    std::shared_ptr<SharedState> shared_state,
                    CheckConfigHeuristics check_config_heuristics, inspect::Node inspect_node);
 
+  struct DisplayState {
+    std::vector<LayerId> applied_display_layers;
+    std::vector<LayerId> draft_display_layers;
+
+    DisplayMode applied_display_mode;
+    DisplayMode draft_display_mode;
+
+    // Default color conversion values match those in the display coordinator.
+    // See `display::ColorConversion::kIdentity` in
+    // `//src/graphics/display/lib/api-types/cpp/color-conversion.h`
+    std::array<float, 3> applied_color_conversion_preoffsets = {0.f, 0.f, 0.f};
+    std::array<float, 9> applied_color_conversion_coefficients = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+                                                                  0.0f, 0.0f, 0.0f, 1.0f};
+    std::array<float, 3> applied_color_conversion_postoffsets = {0.f, 0.f, 0.f};
+    std::array<float, 3> draft_color_conversion_preoffsets = {0.f, 0.f, 0.f};
+    std::array<float, 9> draft_color_conversion_coefficients = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+                                                                0.0f, 0.0f, 0.0f, 1.0f};
+    std::array<float, 3> draft_color_conversion_postoffsets = {0.f, 0.f, 0.f};
+
+    // Set when this display's draft state or any of its displayed layers changed since the last
+    // commit/reset, scoping `SetLayerImage2()` resends to touched displays.
+    bool draft_touched = false;
+  };
+
   // Returns layer after checking that it exists.
   internal::Layer& GetLayer(const LayerId& layer_id);
 
-  // Enforces that only one unique `DisplayId` is ever allowed to be used by a `CoordinatorProxy`
-  // instance.  It does this by caching the first `DisplayId` that is seen, and checking all
-  // subsequent ones against it.
-  void CheckDisplayId(const DisplayId& display_id);
+  // Returns per-display state for `display_id`, checking `display_id != kInvalidDisplayId`.
+  DisplayState& GetOrCreateDisplay(const DisplayId& display_id);
 
   // Resets the draft state to be identical to the currently-applied state, for the display-wide
   // state and for the layers in the draft display list.  Other layers keep their draft state,
@@ -447,9 +468,9 @@ class CoordinatorProxy {
   // Updates the Inspect property reflecting the current event count.
   void UpdateCurrentEventCount() { inspect_current_event_count_.Set(events_.size()); }
 
-  // Only one display is supported.  The first `DisplayId` that is seen must be the one that is used
-  // forever after; this should be asserted by using `CheckDisplayId()`.
-  DisplayId display_id_ = kInvalidDisplayId;
+  // Per-display draft and applied state, ordered by `DisplayId` for deterministic equivalence
+  // keys.
+  std::map<DisplayId, DisplayState> displays_;
 
   std::shared_ptr<SharedState> shared_state_;
   fidl::WireSharedClient<fuchsia_hardware_display::Coordinator> coordinator_;
@@ -457,44 +478,14 @@ class CoordinatorProxy {
   std::unordered_map<LayerId, internal::Layer> layers_;
   std::unordered_set<EventId> events_;
 
-  std::vector<LayerId> applied_display_layers_;
-  std::vector<LayerId> draft_display_layers_;
-
-  DisplayMode applied_display_mode_;
-  DisplayMode draft_display_mode_;
-
-  // Default color conversion values match those in the display coordinator.
-  // See `display::ColorConversion::kIdentity` in
-  // `//src/graphics/display/lib/api-types/cpp/color-conversion.h`
-  std::array<float, 3> applied_color_conversion_preoffsets_ = {0.f, 0.f, 0.f};
-  std::array<float, 9> applied_color_conversion_coefficients_ = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f,
-                                                                 0.0f, 0.0f, 0.0f, 1.0f};
-  std::array<float, 3> applied_color_conversion_postoffsets_ = {0.f, 0.f, 0.f};
-  std::array<float, 3> draft_color_conversion_preoffsets_ = {0.f, 0.f, 0.f};
-  std::array<float, 9> draft_color_conversion_coefficients_ = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f,
-                                                               0.0f, 0.0f, 0.0f, 1.0f};
-  std::array<float, 3> draft_color_conversion_postoffsets_ = {0.f, 0.f, 0.f};
-
-  // This `DisplayEquivalence` is used as a temporary variable within `ValidateDraftLayout()` to
-  // hold a representation of the current draft configuration *relevant for `CheckConfig()`
-  // equivalency*. This "spec" is a subset of the total display state, containing only the fields
-  // that affect the hardware's ability to display the configuration.
-  //
-  // It is stored as a member variable to avoid repeated heap allocations for its internal vectors,
-  // thereby optimizing performance.
-  //
-  // It is declared const to prevent accidental modifications in other methods.  However, it is
-  // mutated *only* within `UpdateDisplayEquivalence()`, which uses a const_cast for this specific
-  // purpose.
-  const internal::DisplayEquivalence temp_display_equivalence_ = {};
+  // Temporary `ConfigEquivalence` reused within `ValidateDraftLayout()` to avoid repeated heap
+  // allocations; mutated only inside `UpdateDisplayEquivalence()`.
+  internal::ConfigEquivalence temp_config_equivalence_ = {};
 
   // The ID to be assigned to the next layer created by `CreateLayer()`.
   LayerId next_layer_id_ = LayerId(1);
 
-  // Cached `CheckConfig()` results.  If there is no entry in the map, then it means that the
-  // config has not been seen before, and a FIDL `CheckConfig()` call is necessary.  Otherwise
-  // the stored boolean indicates whether a FIDL `CheckConfig()` call would succeed or fail
-  // (true indicates success, and false indicates failure).
+  // Cached `CheckConfig()` results keyed on the combined multi-display equivalence.
   internal::CheckConfigCache check_config_cache_;
 
   // Specifies which heuristics should be enabled in `HeuristicsSayThatCheckConfigWouldFail()`.

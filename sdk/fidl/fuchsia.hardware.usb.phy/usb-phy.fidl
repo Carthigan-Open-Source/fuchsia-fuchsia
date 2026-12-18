@@ -81,10 +81,20 @@ type Mode = flexible enum {
     OTG = 3;
 };
 
+/// Maximum byte length of a physical or logical USB port identifier.
+/// Matches `fuchsia.hardware.usb.policy.MAX_PORT_ID_LENGTH`.
+const MAX_PORT_ID_LENGTH uint32 = 256;
+
 type UsbPhyMode = table {
     1: protocol ProtocolVersion;
     2: dr_mode Mode;
     3: is_otg_capable bool;
+    /// Optional stable identifier for the physical or logical USB port backed by this PHY
+    /// (for example, `"usb-c"` or `"usb-a"`), reported in
+    /// `fuchsia.hardware.usb.policy/RoleUpdate.port_id`. Multiple PHYs sharing one logical port
+    /// (such as USB 2.0 and USB 3.0 lanes of the same host controller) may specify the same
+    /// `port_id`.
+    4: port_id string:MAX_PORT_ID_LENGTH;
 };
 
 type AmlogicPhyType = flexible enum {

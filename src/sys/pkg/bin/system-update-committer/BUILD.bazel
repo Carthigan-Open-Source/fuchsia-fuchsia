@@ -112,7 +112,6 @@ fx_component(
     ],
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "system-update-committer",
     components = [":component"],

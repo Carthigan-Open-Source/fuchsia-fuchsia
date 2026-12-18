@@ -73,16 +73,16 @@ pub trait ObexServerHandler {
     /// `data` is the payload to be written.
     /// `headers` are the informational headers provided by the remote OBEX client that describe
     /// the payload.
-    /// Returns `Ok` if accepted.
+    /// Returns `Ok` with optional response headers if accepted.
     /// Returns `Err` with a rejection code and optional headers if rejected.
-    async fn put(&mut self, data: Vec<u8>, headers: HeaderSet) -> ObexResult<()>;
+    async fn put(&mut self, data: Vec<u8>, headers: HeaderSet) -> ObexResult<HeaderSet>;
 
     /// A request to delete data in the local OBEX server.
     /// `headers` are the informational headers provided by the remote OBEX client that describe
     /// the delete request.
-    /// Returns `Ok` if accepted.
+    /// Returns `Ok` with optional response headers if accepted.
     /// Returns `Err` with a rejection code and optional headers if rejected.
-    async fn delete(&mut self, headers: HeaderSet) -> ObexResult<()>;
+    async fn delete(&mut self, headers: HeaderSet) -> ObexResult<HeaderSet>;
 }
 
 #[cfg(test)]
@@ -96,8 +96,10 @@ pub(crate) mod test_utils {
     struct TestApplicationProfileInner {
         generic_response: Option<ObexResult<HeaderSet>>,
         get_response: Option<Result<(Vec<u8>, HeaderSet), ObexOperationError>>,
-        put_response: Option<Result<(), ObexOperationError>>,
+        put_response: Option<ObexResult<HeaderSet>>,
+        delete_response: Option<ObexResult<HeaderSet>>,
         received_put_data: Option<(Vec<u8>, HeaderSet)>,
+        received_delete_headers: Option<HeaderSet>,
         request_count: usize,
     }
 
@@ -119,12 +121,20 @@ pub(crate) mod test_utils {
             (*self.inner.lock()).get_response = Some(Ok(response));
         }
 
-        pub fn set_put_response(&self, response: ObexResult<()>) {
+        pub fn set_put_response(&self, response: ObexResult<HeaderSet>) {
             (*self.inner.lock()).put_response = Some(response);
+        }
+
+        pub fn set_delete_response(&self, response: ObexResult<HeaderSet>) {
+            (*self.inner.lock()).delete_response = Some(response);
         }
 
         pub fn put_data(&self) -> (Vec<u8>, HeaderSet) {
             (*self.inner.lock()).received_put_data.take().expect("expect data")
+        }
+
+        pub fn delete_headers(&self) -> HeaderSet {
+            (*self.inner.lock()).received_delete_headers.take().expect("expect delete headers")
         }
 
         pub fn request_count(&self) -> usize {
@@ -188,7 +198,7 @@ pub(crate) mod test_utils {
                 .unwrap_or_else(|| Err((ResponseCode::NotImplemented, HeaderSet::new())))
         }
 
-        async fn put(&mut self, data: Vec<u8>, headers: HeaderSet) -> ObexResult<()> {
+        async fn put(&mut self, data: Vec<u8>, headers: HeaderSet) -> ObexResult<HeaderSet> {
             let mut inner = self.inner.lock();
             inner.request_count += 1;
             inner.received_put_data = Some((data, headers));
@@ -198,11 +208,12 @@ pub(crate) mod test_utils {
                 .unwrap_or_else(|| Err((ResponseCode::NotImplemented, HeaderSet::new())))
         }
 
-        async fn delete(&mut self, _headers: HeaderSet) -> ObexResult<()> {
+        async fn delete(&mut self, headers: HeaderSet) -> ObexResult<HeaderSet> {
             let mut inner = self.inner.lock();
             inner.request_count += 1;
+            inner.received_delete_headers = Some(headers);
             inner
-                .put_response
+                .delete_response
                 .take()
                 .unwrap_or_else(|| Err((ResponseCode::NotImplemented, HeaderSet::new())))
         }

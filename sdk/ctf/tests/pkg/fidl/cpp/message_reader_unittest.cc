@@ -5,6 +5,9 @@
 #include "lib/fidl/cpp/internal/message_reader.h"
 
 #include <fidl/test/misc/cpp/fidl.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
+#include <lib/fit/defer.h>
 #include <lib/zx/channel.h>
 #include <zircon/errors.h>
 #include <zircon/fidl.h>
@@ -52,6 +55,28 @@ class CallbackMessageHandler : public MessageHandler {
   zx_status_t OnMessage(HLCPPIncomingMessage message) override {
     return callback(std::move(message));
   }
+};
+
+class ChannelGoneMessageHandler : public MessageHandler {
+ public:
+  explicit ChannelGoneMessageHandler(fit::function<void()> on_channel_gone)
+      : on_channel_gone_(std::move(on_channel_gone)) {}
+
+  zx_status_t OnMessage(HLCPPIncomingMessage message) override {
+    ++message_count_;
+    return ZX_OK;
+  }
+
+  void OnChannelGone() override {
+    if (on_channel_gone_) {
+      on_channel_gone_();
+    }
+  }
+
+  int message_count_ = 0;
+
+ private:
+  fit::function<void()> on_channel_gone_;
 };
 
 class DestructionCounter {
@@ -718,6 +743,706 @@ TEST(MessageReader, MagicNumberCheck) {
 
   loop.RunUntilIdle();
   EXPECT_EQ(error, ZX_ERR_PROTOCOL_NOT_SUPPORTED);
+}
+
+TEST(MessageReader, BindDestroysReader) {
+  fidl::test::AsyncLoopForTest loop;
+
+  auto echo_ptr = std::make_unique<fidl::test::misc::EchoPtr>();
+  zx::channel server1 = echo_ptr->NewRequest().TakeChannel();
+  ASSERT_TRUE(server1.is_valid());
+
+  int error_handler_destroyed = 0;
+  echo_ptr->set_error_handler(
+      [counter = DestructionCounter(&error_handler_destroyed)](zx_status_t status) {});
+
+  int callback_destroyed = 0;
+  fidl::test::misc::EchoPtr* raw_ptr = echo_ptr.get();
+  (*raw_ptr)->EchoString("hello",
+                         [echo_ptr = std::move(echo_ptr),
+                          counter = DestructionCounter(&callback_destroyed)](fidl::StringPtr) {});
+
+  zx::channel h1, h2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  EXPECT_EQ(ZX_ERR_CANCELED, raw_ptr->Bind(std::move(h1)));
+  EXPECT_EQ(1, callback_destroyed);
+  EXPECT_EQ(1, error_handler_destroyed);
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, server1.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, BindInvalidChannelDestroysReader) {
+  fidl::test::AsyncLoopForTest loop;
+
+  auto echo_ptr = std::make_unique<fidl::test::misc::EchoPtr>();
+  zx::channel server1 = echo_ptr->NewRequest().TakeChannel();
+  ASSERT_TRUE(server1.is_valid());
+
+  int error_handler_destroyed = 0;
+  echo_ptr->set_error_handler(
+      [counter = DestructionCounter(&error_handler_destroyed)](zx_status_t status) {});
+
+  fidl::test::misc::EchoPtr* raw_ptr = echo_ptr.get();
+  (*raw_ptr)->EchoString("hello", [echo_ptr = std::move(echo_ptr)](fidl::StringPtr) {});
+
+  EXPECT_EQ(ZX_ERR_CANCELED, raw_ptr->Bind(zx::channel()));
+  EXPECT_EQ(1, error_handler_destroyed);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, BindViaNewRequestDestroysReader) {
+  fidl::test::AsyncLoopForTest loop;
+
+  auto echo_ptr = std::make_unique<fidl::test::misc::EchoPtr>();
+  zx::channel server1 = echo_ptr->NewRequest().TakeChannel();
+  ASSERT_TRUE(server1.is_valid());
+
+  int error_handler_destroyed = 0;
+  echo_ptr->set_error_handler(
+      [counter = DestructionCounter(&error_handler_destroyed)](zx_status_t status) {});
+
+  fidl::test::misc::EchoPtr* raw_ptr = echo_ptr.get();
+  (*raw_ptr)->EchoString("hello", [echo_ptr = std::move(echo_ptr)](fidl::StringPtr) {});
+
+  fidl::InterfaceRequest<fidl::test::misc::Echo> request = raw_ptr->NewRequest();
+  EXPECT_FALSE(request.is_valid());
+  EXPECT_EQ(1, error_handler_destroyed);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, ResetDestroysReader) {
+  fidl::test::AsyncLoopForTest loop;
+
+  std::unique_ptr<MessageReader> reader;
+  ChannelGoneMessageHandler handler([&reader]() { reader.reset(); });
+  reader = std::make_unique<MessageReader>(&handler);
+
+  int error_handler_destroyed = 0;
+  reader->set_error_handler(
+      [counter = DestructionCounter(&error_handler_destroyed)](zx_status_t status) {});
+
+  zx::channel h1, h2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, reader->Bind(std::move(h1)));
+
+  reader->Reset();
+  EXPECT_NULL(reader);
+  EXPECT_EQ(1, error_handler_destroyed);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, ResetErrorHandlerDestroysReader) {
+  auto reader = std::make_unique<MessageReader>();
+  int destruction_count = 0;
+  MessageReader* raw_reader = reader.get();
+  raw_reader->set_error_handler([reader = std::move(reader),
+                                 counter = DestructionCounter(&destruction_count)](zx_status_t) {});
+
+  raw_reader->Reset();
+  EXPECT_EQ(1, destruction_count);
+}
+
+TEST(MessageReader, NestedNotifyErrorAndResetDestroysReader) {
+  fidl::test::AsyncLoopForTest loop;
+
+  std::unique_ptr<MessageReader> reader;
+  ChannelGoneMessageHandler handler([&reader]() { reader->Reset(); });
+  reader = std::make_unique<MessageReader>(&handler);
+
+  bool error_called = false;
+  int error_handler_destroyed = 0;
+  reader->set_error_handler(
+      [&error_called, counter = DestructionCounter(&error_handler_destroyed),
+       defer = fit::defer([&reader]() { reader.reset(); })](zx_status_t) { error_called = true; });
+
+  zx::channel h1, h2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, reader->Bind(std::move(h1)));
+
+  h2.reset();
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+  EXPECT_NULL(reader);
+  EXPECT_FALSE(error_called);
+  EXPECT_EQ(1, error_handler_destroyed);
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromPreservesDispatcher) {
+  fidl::test::AsyncLoopForTest default_loop;
+  async::Loop other_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+
+  CopyingMessageHandler handler;
+  MessageReader reader1;
+  MessageReader reader2(&handler);
+
+  zx::channel h1, h2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, reader1.Bind(std::move(h1), other_loop.dispatcher()));
+  ASSERT_EQ(ZX_OK, reader2.TakeChannelAndErrorHandlerFrom(&reader1));
+  EXPECT_FALSE(reader1.is_bound());
+  EXPECT_TRUE(reader2.is_bound());
+  EXPECT_EQ(other_loop.dispatcher(), reader2.dispatcher());
+
+  ASSERT_EQ(ZX_OK, h2.write(0, &test_msg0, test_msg0_size, nullptr, 0));
+  EXPECT_EQ(ZX_OK, default_loop.RunUntilIdle());
+  EXPECT_EQ(0, handler.message_count_);
+  EXPECT_EQ(ZX_OK, other_loop.RunUntilIdle());
+  EXPECT_EQ(1, handler.message_count_);
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromSelf) {
+  fidl::test::AsyncLoopForTest loop;
+
+  CopyingMessageHandler handler;
+  MessageReader reader(&handler);
+  reader.set_error_handler([](zx_status_t) {});
+
+  zx::channel h1, h2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, reader.Bind(std::move(h1)));
+
+  EXPECT_EQ(ZX_OK, reader.TakeChannelAndErrorHandlerFrom(&reader));
+  EXPECT_TRUE(reader.is_bound());
+  EXPECT_TRUE(reader.has_error_handler());
+  EXPECT_EQ(0, handler.channel_gone_count_);
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromDestroysOther) {
+  fidl::test::AsyncLoopForTest loop;
+
+  std::unique_ptr<MessageReader> other;
+  ChannelGoneMessageHandler other_handler([&other]() { other.reset(); });
+  other = std::make_unique<MessageReader>(&other_handler);
+  other->set_error_handler([](zx_status_t) {});
+
+  zx::channel h1, h2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, other->Bind(std::move(h1)));
+
+  MessageReader target;
+  EXPECT_EQ(ZX_ERR_CANCELED, target.TakeChannelAndErrorHandlerFrom(other.get()));
+  EXPECT_NULL(other);
+  EXPECT_FALSE(target.is_bound());
+  EXPECT_FALSE(target.has_error_handler());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromDestroysThisInOtherUnbind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  auto target = std::make_unique<MessageReader>();
+  ChannelGoneMessageHandler other_handler([&target]() { target.reset(); });
+  MessageReader other(&other_handler);
+  other.set_error_handler([](zx_status_t) {});
+
+  zx::channel h1, h2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, other.Bind(std::move(h1)));
+
+  EXPECT_EQ(ZX_ERR_CANCELED, target->TakeChannelAndErrorHandlerFrom(&other));
+  EXPECT_NULL(target);
+  EXPECT_FALSE(other.is_bound());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromDestroysThisInBind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  std::unique_ptr<MessageReader> target;
+  ChannelGoneMessageHandler target_handler([&target]() { target.reset(); });
+  target = std::make_unique<MessageReader>(&target_handler);
+
+  zx::channel t1, t2, o1, o2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t1, &t2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o1, &o2));
+  ASSERT_EQ(ZX_OK, target->Bind(std::move(t1)));
+
+  MessageReader other;
+  other.set_error_handler([](zx_status_t) {});
+  ASSERT_EQ(ZX_OK, other.Bind(std::move(o1)));
+
+  EXPECT_EQ(ZX_ERR_CANCELED, target->TakeChannelAndErrorHandlerFrom(&other));
+  EXPECT_NULL(target);
+  EXPECT_FALSE(other.is_bound());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, t2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, o2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromDestroysOtherInBind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  auto other = std::make_unique<MessageReader>();
+  other->set_error_handler([](zx_status_t) {});
+
+  int target_gone_count = 0;
+  ChannelGoneMessageHandler target_handler([&] {
+    ++target_gone_count;
+    other.reset();
+  });
+  MessageReader target(&target_handler);
+
+  zx::channel t1, t2, o1, o2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t1, &t2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o1, &o2));
+  ASSERT_EQ(ZX_OK, target.Bind(std::move(t1)));
+  ASSERT_EQ(ZX_OK, other->Bind(std::move(o1)));
+
+  EXPECT_EQ(ZX_ERR_CANCELED, target.TakeChannelAndErrorHandlerFrom(other.get()));
+  EXPECT_NULL(other);
+  EXPECT_EQ(1, target_gone_count);
+  EXPECT_FALSE(target.is_bound());
+  EXPECT_FALSE(target.has_error_handler());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, t2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, o2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromDestroysOtherAndLoop) {
+  fidl::test::AsyncLoopForTest loop;
+  auto other_loop = std::make_unique<async::Loop>(&kAsyncLoopConfigNoAttachToCurrentThread);
+
+  auto other = std::make_unique<MessageReader>();
+  other->set_error_handler([](zx_status_t) {});
+
+  int target_gone_count = 0;
+  ChannelGoneMessageHandler target_handler([&] {
+    ++target_gone_count;
+    other.reset();
+    other_loop.reset();
+  });
+  MessageReader target(&target_handler);
+
+  zx::channel t1, t2, o1, o2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t1, &t2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o1, &o2));
+  ASSERT_EQ(ZX_OK, target.Bind(std::move(t1)));
+  ASSERT_EQ(ZX_OK, other->Bind(std::move(o1), other_loop->dispatcher()));
+
+  EXPECT_EQ(ZX_ERR_CANCELED, target.TakeChannelAndErrorHandlerFrom(other.get()));
+  EXPECT_NULL(other);
+  EXPECT_NULL(other_loop);
+  EXPECT_EQ(1, target_gone_count);
+  EXPECT_FALSE(target.is_bound());
+  EXPECT_FALSE(target.has_error_handler());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, t2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, o2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromOldErrorHandlerDestroysThis) {
+  fidl::test::AsyncLoopForTest loop;
+
+  auto target = std::make_unique<MessageReader>();
+  int destruction_count = 0;
+  MessageReader* raw_target = target.get();
+  raw_target->set_error_handler([target = std::move(target),
+                                 counter = DestructionCounter(&destruction_count)](zx_status_t) {});
+
+  MessageReader other;
+  zx::channel o1, o2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o1, &o2));
+  ASSERT_EQ(ZX_OK, other.Bind(std::move(o1)));
+
+  EXPECT_EQ(ZX_ERR_CANCELED, raw_target->TakeChannelAndErrorHandlerFrom(&other));
+  EXPECT_EQ(1, destruction_count);
+  EXPECT_FALSE(other.is_bound());
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, BindReentrantBindDuringUnbind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  zx::channel h1, h2, inner1, inner2, outer1, outer2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &inner1, &inner2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &outer1, &outer2));
+  zx_handle_t outer1_raw = outer1.get();
+
+  MessageReader reader;
+  int channel_gone_count = 0;
+  ChannelGoneMessageHandler handler([&] {
+    ++channel_gone_count;
+    if (channel_gone_count == 1) {
+      EXPECT_EQ(ZX_OK, reader.Bind(std::move(inner1)));
+    }
+  });
+  reader.set_message_handler(&handler);
+  ASSERT_EQ(ZX_OK, reader.Bind(std::move(h1)));
+
+  EXPECT_EQ(ZX_OK, reader.Bind(std::move(outer1)));
+  EXPECT_EQ(2, channel_gone_count);
+  EXPECT_TRUE(reader.is_bound());
+  EXPECT_EQ(outer1_raw, reader.channel().get());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+
+  ASSERT_EQ(ZX_OK, outer2.write(0, &test_msg0, test_msg0_size, nullptr, 0));
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+  EXPECT_EQ(1, handler.message_count_);
+}
+
+TEST(MessageReader, BindInvalidChannelReentrantBindDuringUnbind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  zx::channel h1, h2, inner1, inner2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &inner1, &inner2));
+
+  MessageReader reader;
+  int channel_gone_count = 0;
+  ChannelGoneMessageHandler handler([&] {
+    ++channel_gone_count;
+    if (channel_gone_count == 1) {
+      EXPECT_EQ(ZX_OK, reader.Bind(std::move(inner1)));
+    }
+  });
+  reader.set_message_handler(&handler);
+  ASSERT_EQ(ZX_OK, reader.Bind(std::move(h1)));
+
+  EXPECT_EQ(ZX_OK, reader.Bind(zx::channel()));
+  EXPECT_EQ(2, channel_gone_count);
+  EXPECT_FALSE(reader.is_bound());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, BindReentrantBindThenDestroyDuringUnbind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  zx::channel h1, h2, inner1, inner2, outer1, outer2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &inner1, &inner2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &outer1, &outer2));
+
+  std::unique_ptr<MessageReader> reader;
+  int channel_gone_count = 0;
+  ChannelGoneMessageHandler handler([&] {
+    ++channel_gone_count;
+    if (channel_gone_count == 1) {
+      EXPECT_EQ(ZX_OK, reader->Bind(std::move(inner1)));
+    } else if (channel_gone_count == 2) {
+      reader.reset();
+    }
+  });
+  reader = std::make_unique<MessageReader>(&handler);
+  ASSERT_EQ(ZX_OK, reader->Bind(std::move(h1)));
+
+  EXPECT_EQ(ZX_ERR_CANCELED, reader->Bind(std::move(outer1)));
+  EXPECT_NULL(reader);
+  EXPECT_EQ(2, channel_gone_count);
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, outer2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, ResetReentrantBindAndErrorHandler) {
+  fidl::test::AsyncLoopForTest loop;
+
+  zx::channel h1, h2, inner1, inner2, inner3, inner4;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &inner1, &inner2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &inner3, &inner4));
+
+  MessageReader reader;
+  int channel_gone_count = 0;
+  ChannelGoneMessageHandler handler([&] {
+    ++channel_gone_count;
+    if (channel_gone_count == 1) {
+      EXPECT_EQ(ZX_OK, reader.Bind(std::move(inner1)));
+    }
+  });
+  reader.set_message_handler(&handler);
+  reader.set_error_handler([defer = fit::defer([&] {
+                              EXPECT_EQ(ZX_OK, reader.Bind(std::move(inner3)));
+                              reader.set_error_handler([](zx_status_t) {});
+                            })](zx_status_t) {});
+  ASSERT_EQ(ZX_OK, reader.Bind(std::move(h1)));
+
+  reader.Reset();
+  EXPECT_EQ(3, channel_gone_count);
+  EXPECT_FALSE(reader.is_bound());
+  EXPECT_FALSE(reader.has_error_handler());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, inner4.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromReentrantBind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  zx::channel t1, t2, t_inner1, t_inner2, o1, o2, o_inner1, o_inner2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t1, &t2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t_inner1, &t_inner2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o1, &o2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o_inner1, &o_inner2));
+  zx_handle_t o1_raw = o1.get();
+
+  CopyingMessageHandler target_handler;
+  MessageReader target(&target_handler);
+  ASSERT_EQ(ZX_OK, target.Bind(std::move(t1)));
+
+  MessageReader other;
+  int other_gone_count = 0;
+  ChannelGoneMessageHandler other_handler([&] {
+    ++other_gone_count;
+    if (other_gone_count == 1) {
+      EXPECT_EQ(ZX_OK, target.Bind(std::move(t_inner1)));
+      EXPECT_EQ(ZX_OK, other.Bind(std::move(o_inner1)));
+    }
+  });
+  other.set_message_handler(&other_handler);
+  other.set_error_handler([](zx_status_t) {});
+  ASSERT_EQ(ZX_OK, other.Bind(std::move(o1)));
+
+  EXPECT_EQ(ZX_OK, target.TakeChannelAndErrorHandlerFrom(&other));
+  EXPECT_EQ(2, other_gone_count);
+  EXPECT_EQ(2, target_handler.channel_gone_count_);
+  EXPECT_FALSE(other.is_bound());
+  EXPECT_FALSE(other.has_error_handler());
+  EXPECT_TRUE(target.is_bound());
+  EXPECT_EQ(o1_raw, target.channel().get());
+  EXPECT_TRUE(target.has_error_handler());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, t2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, t_inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, o_inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+
+  ASSERT_EQ(ZX_OK, o2.write(0, &test_msg0, test_msg0_size, nullptr, 0));
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+  EXPECT_EQ(1, target_handler.message_count_);
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromTargetUnbindRebindsOther) {
+  fidl::test::AsyncLoopForTest loop;
+
+  zx::channel t1, t2, t_inner1, t_inner2, o1, o2, o_inner1, o_inner2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t1, &t2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t_inner1, &t_inner2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o1, &o2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o_inner1, &o_inner2));
+  zx_handle_t o1_raw = o1.get();
+
+  int target_gone_count = 0;
+  int other_gone_count = 0;
+  MessageReader target;
+  MessageReader other;
+
+  ChannelGoneMessageHandler target_handler([&] {
+    ++target_gone_count;
+    if (target_gone_count == 1) {
+      EXPECT_EQ(ZX_OK, other.Bind(std::move(o_inner1)));
+    }
+  });
+  ChannelGoneMessageHandler other_handler([&] {
+    ++other_gone_count;
+    if (other_gone_count == 2) {
+      EXPECT_EQ(ZX_OK, target.Bind(std::move(t_inner1)));
+    }
+  });
+  target.set_message_handler(&target_handler);
+  other.set_message_handler(&other_handler);
+  other.set_error_handler([](zx_status_t) {});
+  ASSERT_EQ(ZX_OK, target.Bind(std::move(t1)));
+  ASSERT_EQ(ZX_OK, other.Bind(std::move(o1)));
+
+  EXPECT_EQ(ZX_OK, target.TakeChannelAndErrorHandlerFrom(&other));
+  EXPECT_EQ(2, target_gone_count);
+  EXPECT_EQ(2, other_gone_count);
+  EXPECT_FALSE(other.is_bound());
+  EXPECT_FALSE(other.has_error_handler());
+  EXPECT_TRUE(target.is_bound());
+  EXPECT_EQ(o1_raw, target.channel().get());
+  EXPECT_TRUE(target.has_error_handler());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, t2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, t_inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, o_inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+
+  ASSERT_EQ(ZX_OK, o2.write(0, &test_msg0, test_msg0_size, nullptr, 0));
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+  EXPECT_EQ(1, target_handler.message_count_);
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromUnboundOtherReboundDuringTargetUnbind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  zx::channel t1, t2, o_inner1, o_inner2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t1, &t2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o_inner1, &o_inner2));
+
+  int target_gone_count = 0;
+  int other_gone_count = 0;
+  MessageReader target;
+  MessageReader other;
+
+  ChannelGoneMessageHandler target_handler([&] {
+    ++target_gone_count;
+    if (target_gone_count == 1) {
+      EXPECT_EQ(ZX_OK, other.Bind(std::move(o_inner1)));
+    }
+  });
+  ChannelGoneMessageHandler other_handler([&] { ++other_gone_count; });
+  target.set_message_handler(&target_handler);
+  other.set_message_handler(&other_handler);
+  other.set_error_handler([](zx_status_t) {});
+  ASSERT_EQ(ZX_OK, target.Bind(std::move(t1)));
+
+  EXPECT_EQ(ZX_OK, target.TakeChannelAndErrorHandlerFrom(&other));
+  EXPECT_EQ(1, target_gone_count);
+  EXPECT_EQ(1, other_gone_count);
+  EXPECT_FALSE(other.is_bound());
+  EXPECT_FALSE(other.has_error_handler());
+  EXPECT_FALSE(target.is_bound());
+  EXPECT_TRUE(target.has_error_handler());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, t2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, o_inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromUnboundOtherDestroyedDuringTargetUnbind) {
+  fidl::test::AsyncLoopForTest loop;
+
+  auto other = std::make_unique<MessageReader>();
+  other->set_error_handler([](zx_status_t) {});
+
+  int target_gone_count = 0;
+  ChannelGoneMessageHandler target_handler([&] {
+    ++target_gone_count;
+    other.reset();
+  });
+  MessageReader target(&target_handler);
+
+  zx::channel t1, t2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &t1, &t2));
+  ASSERT_EQ(ZX_OK, target.Bind(std::move(t1)));
+
+  EXPECT_EQ(ZX_ERR_CANCELED, target.TakeChannelAndErrorHandlerFrom(other.get()));
+  EXPECT_NULL(other);
+  EXPECT_EQ(1, target_gone_count);
+  EXPECT_FALSE(target.is_bound());
+  EXPECT_FALSE(target.has_error_handler());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, t2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(MessageReader, TakeChannelAndErrorHandlerFromOldErrorHandlerDestroysOther) {
+  fidl::test::AsyncLoopForTest loop;
+
+  zx_status_t error_status = ZX_OK;
+  int other_handler_destroyed = 0;
+  int old_handler_destroyed = 0;
+
+  auto other = std::make_unique<MessageReader>();
+  other->set_error_handler([&error_status, counter = DestructionCounter(&other_handler_destroyed)](
+                               zx_status_t status) { error_status = status; });
+
+  zx::channel o1, o2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &o1, &o2));
+  zx_handle_t o1_raw = o1.get();
+  ASSERT_EQ(ZX_OK, other->Bind(std::move(o1)));
+
+  MessageReader target;
+  target.set_error_handler([counter = DestructionCounter(&old_handler_destroyed),
+                            defer = fit::defer([&other] { other.reset(); })](zx_status_t) {});
+
+  EXPECT_EQ(ZX_ERR_CANCELED, target.TakeChannelAndErrorHandlerFrom(other.get()));
+  EXPECT_NULL(other);
+  EXPECT_EQ(1, old_handler_destroyed);
+  EXPECT_EQ(0, other_handler_destroyed);
+  EXPECT_TRUE(target.is_bound());
+  EXPECT_EQ(o1_raw, target.channel().get());
+  EXPECT_TRUE(target.has_error_handler());
+
+  o2.reset();
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+  EXPECT_EQ(ZX_ERR_PEER_CLOSED, error_status);
+}
+
+TEST(MessageReader, SetErrorHandlerNullDestroysReader) {
+  auto reader = std::make_unique<MessageReader>();
+  int destruction_count = 0;
+  MessageReader* raw_reader = reader.get();
+  raw_reader->set_error_handler([reader = std::move(reader),
+                                 counter = DestructionCounter(&destruction_count)](zx_status_t) {});
+
+  raw_reader->set_error_handler(nullptr);
+  EXPECT_EQ(1, destruction_count);
+}
+
+TEST(MessageReader, SetErrorHandlerReplaceDestroysReader) {
+  auto reader = std::make_unique<MessageReader>();
+  int old_destruction_count = 0;
+  int new_destruction_count = 0;
+  MessageReader* raw_reader = reader.get();
+  raw_reader->set_error_handler(
+      [reader = std::move(reader),
+       counter = DestructionCounter(&old_destruction_count)](zx_status_t) {});
+
+  raw_reader->set_error_handler(
+      [counter = DestructionCounter(&new_destruction_count)](zx_status_t) {});
+  EXPECT_EQ(1, old_destruction_count);
+  EXPECT_EQ(1, new_destruction_count);
 }
 
 }  // namespace

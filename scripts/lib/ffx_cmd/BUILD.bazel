@@ -4,6 +4,8 @@
 
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -28,4 +30,30 @@ py_library(
         "//scripts/lib/fx_cmd",
         "//src/lib/diagnostics/python/fuchsia_inspect",
     ],
+)
+
+host_py_test(
+    name = "ffx_cmd_test",
+    srcs = ["tests/test_ffx_cmd.py"],
+    main = "tests/test_ffx_cmd.py",
+    test_args = ["-v"],
+    test_data = ["//src/developer/ffx:suite_test_data"],
+    deps = [
+        ":ffx_cmd",
+        "//scripts/lib/async_utils",
+        # Direct import in tests/test_ffx_cmd.py.
+        "//scripts/lib/fx_cmd",
+    ],
+)
+
+python_mobly_test(
+    name = "ffx_cmd_inspect_e2e_test",
+    libraries = [
+        ":ffx_cmd",
+        "//src/lib/diagnostics/python/fuchsia_inspect",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "e2e_tests/test_ffx_inspect.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
 )

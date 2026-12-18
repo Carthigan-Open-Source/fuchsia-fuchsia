@@ -166,7 +166,7 @@ group("usb_cdc_function_base") {
 }
 
 group("usb_zero_function_base") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-zero-function:package" ]
+  deps = []
 }
 
 group("usb_policy") {
@@ -346,7 +346,6 @@ fuchsia_package("bootstrap_eng.bootfs_files_package") {
   testonly = true
   deps = [
     "//src/devices/acpi/bin/acpidump:bootfs",
-    "//src/devices/block/bin/blktest:bootfs",
     "//src/devices/block/bin/sdio:bootfs",
     "//src/devices/cpu/bin/cpuctl:bootfs",
     "//src/devices/gpio/bin/gpioutil:bootfs",
@@ -454,7 +453,7 @@ group("ptysvc") {
 }
 
 group("virtcon") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/virtcon:package" ]
+  deps = []
 }
 
 group("devscreen") {
@@ -517,6 +516,14 @@ export_fuchsia_package_to_bazel(
 
 group("core_realm") {
   deps = [ "//bundles/assembly/bazel_inputs/src/developer/forensics:pkg" ]
+}
+
+group("build_info") {
+  deps = []
+}
+
+group("build_info_vx") {
+  deps = []
 }
 
 group("heapdump_global_collector") {
@@ -779,7 +786,7 @@ group("bluetooth_snoop_eager") {
 }
 
 group("bluetooth_affordances") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server" ]
+  deps = []
 }
 
 group("bluetooth_pandora") {
@@ -1058,9 +1065,7 @@ group("wlan_fullmac_support") {
 }
 
 group("wlan_softmac_support") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlansoftmac",
-  ]
+  deps = []
 }
 
 group("wlan_virtio_hwsim_driver") {
@@ -1080,7 +1085,7 @@ group("intel_hda") {
 }
 
 group("audio_development_support") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/media/audio/services/ffxdaemon:audio_ffx_daemon" ]
+  deps = []
 }
 
 group("virtual_audio_driver") {

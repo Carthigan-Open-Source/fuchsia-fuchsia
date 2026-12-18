@@ -3,13 +3,14 @@
 // found in the LICENSE file.
 
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
-use log::trace;
+use log::{trace, warn};
 use packet_encoding::{Decodable, Encodable, decodable_enum};
 use uuid::Uuid;
 
 pub use self::header_set::HeaderSet;
 use self::obex_string::ObexString;
-use crate::error::PacketError;
+use crate::error::{Error, PacketError};
+use crate::operation::OpCode;
 
 /// A collection of Headers sent & received in an OBEX packet.
 pub mod header_set;
@@ -468,6 +469,111 @@ impl From<SingleResponseModeParameters> for Header {
     }
 }
 
+/// Tracks Single Response Mode Parameters (SRMP) `Wait` state for a single direction of packets
+/// within an OBEX operation.
+///
+/// Per GOEP v2.1.1 Section 4.6.2, SRMP `Wait` (`0x01`) may only be introduced on the first packet
+/// in the direction and kept active across consecutive packets. Once a packet omits SRMP `Wait`,
+/// it cannot be re-enabled for the remainder of the operation.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SrmpState {
+    /// No packet has been sent or received in this direction yet.
+    #[default]
+    Initial,
+    /// The previous packet in this direction included `SingleResponseModeParameters::Wait`.
+    Waiting,
+    /// A previous packet omitted SRMP `Wait` (or SRM is disabled / SRMP was unsupported).
+    Inactive,
+}
+
+impl SrmpState {
+    /// Returns `true` if the peer or local sender must wait for one more packet due to SRMP `Wait`.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self, Self::Waiting)
+    }
+
+    /// Transitions the state to [`Self::Inactive`], disallowing future SRMP `Wait` headers.
+    pub fn mark_inactive(&mut self) {
+        *self = Self::Inactive;
+    }
+
+    /// Updates this state based on an incoming peer packet's optional SRMP header.
+    ///
+    /// Per GOEP v2.1.1 Section 4.6, if SRM is disabled, the header holds an unsupported value, or
+    /// `Wait` arrives after a prior packet omitted it, the header is ignored and the state moves to
+    /// (or remains) [`Self::Inactive`].
+    pub fn update_from_peer(
+        &mut self,
+        srm: SingleResponseMode,
+        header: Option<SingleResponseModeParameters>,
+    ) {
+        if srm != SingleResponseMode::Enable {
+            if let Some(srmp) = header {
+                trace!(srmp:?; "Ignoring peer SRMP header while SRM is disabled");
+            }
+            *self = Self::Inactive;
+            return;
+        }
+        match (*self, header) {
+            (Self::Initial | Self::Waiting, Some(SingleResponseModeParameters::Wait)) => {
+                *self = Self::Waiting;
+            }
+            (Self::Inactive, Some(SingleResponseModeParameters::Wait)) => {
+                warn!("Ignoring late peer SRMP Wait header sent after SRMP was omitted");
+            }
+            (_, Some(SingleResponseModeParameters::Unsupported(raw))) => {
+                warn!(raw:%; "Ignoring unsupported peer SRMP header value");
+                *self = Self::Inactive;
+            }
+            (_, None) => {
+                *self = Self::Inactive;
+            }
+        }
+    }
+
+    /// Validates and updates this state for an outgoing local packet's optional SRMP header.
+    ///
+    /// If validation fails, `self` is left unchanged.
+    ///
+    /// # Errors
+    /// - Returns [`Error::OperationError`] if an unsupported SRMP value is supplied (GOEP v2.1.1
+    ///   Section 4.6.1), or if `Wait` is supplied after a prior packet omitted it (GOEP v2.1.1
+    ///   Section 4.6.2).
+    /// - Returns [`Error::SrmNotSupported`] if `Wait` is supplied while SRM is disabled.
+    pub fn update_for_send(
+        &mut self,
+        op: OpCode,
+        srm: SingleResponseMode,
+        header: Option<SingleResponseModeParameters>,
+    ) -> Result<(), Error> {
+        match header {
+            None => {
+                *self = Self::Inactive;
+                Ok(())
+            }
+            Some(SingleResponseModeParameters::Unsupported(raw)) => Err(Error::operation(
+                op,
+                format!("unsupported SRMP value {raw:#x}; only Wait (0x01) is supported"),
+            )),
+            Some(SingleResponseModeParameters::Wait) => {
+                if srm != SingleResponseMode::Enable {
+                    return Err(Error::SrmNotSupported);
+                }
+                match *self {
+                    Self::Initial | Self::Waiting => {
+                        *self = Self::Waiting;
+                        Ok(())
+                    }
+                    Self::Inactive => Err(Error::operation(
+                        op,
+                        "SRMP Wait cannot be sent after omitting it in a previous packet",
+                    )),
+                }
+            }
+        }
+    }
+}
+
 decodable_enum! {
     /// The Header Encoding is the upper 2 bits of the Header Identifier (HI) and describes the type
     /// of payload included in the Header.
@@ -698,6 +804,10 @@ impl Header {
     /// A Unicode or Byte Sequence Header must be at least 3 bytes - 1 byte for the HI and 2 bytes
     /// for the encoded data length.
     const MIN_UNICODE_OR_BYTE_SEQ_LENGTH_BYTES: usize = 3;
+
+    /// All Body and EndOfBody headers have 3 bytes (1 byte HI, 2 bytes Length) preceding the
+    /// payload.
+    pub(crate) const BODY_PREFIX_LENGTH_BYTES: usize = 3;
 
     pub fn identifier(&self) -> HeaderIdentifier {
         match &self {
@@ -1899,7 +2009,6 @@ mod tests {
             );
         }
     }
-
     #[fuchsia::test]
     fn convert_srm_values() {
         assert_eq!(SingleResponseMode::from(0x00), SingleResponseMode::Disable);
@@ -1931,5 +2040,125 @@ mod tests {
                 unsupported
             );
         }
+    }
+
+    #[fuchsia::test]
+    fn srmp_state_update_from_peer() {
+        // Starts Initial -> Waiting on consecutive Wait headers -> Inactive when omitted.
+        let mut state = SrmpState::default();
+        assert!(!state.is_waiting());
+        state
+            .update_from_peer(SingleResponseMode::Enable, Some(SingleResponseModeParameters::Wait));
+        assert_eq!(state, SrmpState::Waiting);
+        assert!(state.is_waiting());
+        state
+            .update_from_peer(SingleResponseMode::Enable, Some(SingleResponseModeParameters::Wait));
+        assert_eq!(state, SrmpState::Waiting);
+        state.update_from_peer(SingleResponseMode::Enable, None);
+        assert_eq!(state, SrmpState::Inactive);
+        assert!(!state.is_waiting());
+
+        // Late Wait after omission is ignored and stays Inactive.
+        state
+            .update_from_peer(SingleResponseMode::Enable, Some(SingleResponseModeParameters::Wait));
+        assert_eq!(state, SrmpState::Inactive);
+
+        // Unsupported peer SRMP transitions to Inactive and is ignored.
+        for raw in [0x00, 0x02, 0xff] {
+            let mut state = SrmpState::Initial;
+            state.update_from_peer(
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Unsupported(raw)),
+            );
+            assert_eq!(state, SrmpState::Inactive);
+
+            let mut waiting = SrmpState::Waiting;
+            waiting.update_from_peer(
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Unsupported(raw)),
+            );
+            assert_eq!(waiting, SrmpState::Inactive);
+        }
+
+        // Wait is ignored when SRM is disabled.
+        let mut disabled = SrmpState::Initial;
+        disabled.update_from_peer(
+            SingleResponseMode::Disable,
+            Some(SingleResponseModeParameters::Wait),
+        );
+        assert_eq!(disabled, SrmpState::Inactive);
+    }
+
+    #[fuchsia::test]
+    fn srmp_state_update_for_send() {
+        let mut state = SrmpState::default();
+        state
+            .update_for_send(
+                OpCode::Get,
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Wait),
+            )
+            .expect("first Wait succeeds");
+        assert_eq!(state, SrmpState::Waiting);
+
+        state
+            .update_for_send(
+                OpCode::Get,
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Wait),
+            )
+            .expect("consecutive Wait succeeds");
+        assert_eq!(state, SrmpState::Waiting);
+
+        // Unsupported value is rejected without mutating state.
+        assert_matches!(
+            state.update_for_send(
+                OpCode::Get,
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Unsupported(0x00))
+            ),
+            Err(Error::OperationError { operation: OpCode::Get, .. })
+        );
+        assert_eq!(state, SrmpState::Waiting);
+
+        // Omitting SRMP transitions to Inactive.
+        state
+            .update_for_send(OpCode::Get, SingleResponseMode::Enable, None)
+            .expect("omission succeeds");
+        assert_eq!(state, SrmpState::Inactive);
+
+        // Sending Wait after omission is rejected.
+        assert_matches!(
+            state.update_for_send(
+                OpCode::GetFinal,
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Wait)
+            ),
+            Err(Error::OperationError { operation: OpCode::GetFinal, .. })
+        );
+        assert_eq!(state, SrmpState::Inactive);
+
+        // Sending Wait when SRM is disabled returns SrmNotSupported without mutating state.
+        let mut initial = SrmpState::Initial;
+        assert_matches!(
+            initial.update_for_send(
+                OpCode::Put,
+                SingleResponseMode::Disable,
+                Some(SingleResponseModeParameters::Wait)
+            ),
+            Err(Error::SrmNotSupported)
+        );
+        assert_eq!(initial, SrmpState::Initial);
+
+        // Sending Unsupported when SRM is disabled is still OperationError.
+        assert_matches!(
+            initial.update_for_send(
+                OpCode::Put,
+                SingleResponseMode::Disable,
+                Some(SingleResponseModeParameters::Unsupported(0x02))
+            ),
+            Err(Error::OperationError { operation: OpCode::Put, .. })
+        );
+        assert_eq!(initial, SrmpState::Initial);
     }
 }

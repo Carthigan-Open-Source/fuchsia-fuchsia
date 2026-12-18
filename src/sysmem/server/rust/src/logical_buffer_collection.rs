@@ -438,7 +438,7 @@ impl zx::AsHandleRef for RcVmo {
 ///
 /// Dropping a [`fasync::Task`] on `fuchsia_async` may defer dropping its future onto the
 /// executor's run queue. Clearing the inner `Option` synchronously drops the `OnSignals` (calling
-/// `zx_port_cancel` and releasing its `Rc<zx::Vmo>` clone) immediately, guaranteeing that
+/// `zx_port_cancel_key` and releasing its `Rc<zx::Vmo>` clone) immediately, guaranteeing that
 /// `Rc::try_unwrap` on the VMO handle in [`TrackedParentVmo::cancel_and_take_vmo`] always succeeds
 /// synchronously with zero lingering duplicate handles.
 type OnSignalsSlot = Rc<Cell<Option<Pin<Box<fasync::OnSignals<'static, RcVmo>>>>>>;
@@ -551,9 +551,9 @@ impl TrackedParentVmo {
     fn cancel_and_take_vmo(&mut self) -> Option<zx::Vmo> {
         // We MUST cancel the port wait BEFORE closing the last handle to the VMO: closing the last
         // handle while a wait is still registered on the port causes the kernel to reap the
-        // `PortObserver` without queuing a packet, making `zx_port_cancel` fail with
-        // `ZX_ERR_NOT_FOUND`. Synchronously dropping `OnSignals` here calls `zx_port_cancel` and
-        // releases its `Rc<zx::Vmo>` clone before `self.vmo.take()` unwraps the handle.
+        // `PortObserver` without queuing a packet, making `zx_port_cancel_key` fail with
+        // `ZX_ERR_NOT_FOUND`. Synchronously dropping `OnSignals` here calls `zx_port_cancel_key`
+        // and releases its `Rc<zx::Vmo>` clone before `self.vmo.take()` unwraps the handle.
         self.on_signals_slot.set(None);
         self.wait_task = None;
         self.vmo

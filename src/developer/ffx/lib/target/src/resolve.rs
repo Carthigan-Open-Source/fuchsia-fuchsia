@@ -11,7 +11,6 @@ use ffx_command_error::user_error;
 use ffx_config::{EnvironmentContext, TryFromEnvContext, keys};
 use ffx_diagnostics_analytics::ResultExt;
 use ffx_diagnostics_formatting::TargetInfoQueryExt;
-use fidl_fuchsia_developer_ffx_common::{self as ffx};
 use fuchsia_async::TimeoutExt;
 use futures::future::{BoxFuture, LocalBoxFuture};
 use futures::{FutureExt, Stream, StreamExt, pin_mut};
@@ -22,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use target_errors::{FfxTargetError, TargetSource};
+use target_errors::{FfxTargetError, OpenTargetError, TargetSource};
 use tokio::sync::Mutex;
 
 use crate::analytics::PointOfFailure;
@@ -55,9 +54,7 @@ fn target_error_to_analytics<'a>(
 ) -> Option<crate::analytics::PointOfFailure<'a>> {
     match err {
         FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::TargetNotFound,
-            target,
-            ..
+            err: OpenTargetError::TargetNotFound, target, ..
         } => Some(crate::analytics::PointOfFailure::NoMatchingTargets {
             query: target.as_ref().map(|s| {
                 TargetInfoQuery::try_from(s.clone())
@@ -67,9 +64,7 @@ fn target_error_to_analytics<'a>(
             discovery_sources: DiscoverySources::all(),
         }),
         FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::QueryAmbiguous,
-            target,
-            ..
+            err: OpenTargetError::QueryAmbiguous, target, ..
         } => Some(crate::analytics::PointOfFailure::TooManyMatchingTargets {
             query: target.as_ref().map(|s| {
                 TargetInfoQuery::try_from(s.clone())
@@ -92,7 +87,7 @@ where
 {
     match targets.len() {
         0 => Err(FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::TargetNotFound,
+            err: OpenTargetError::TargetNotFound,
             target: Some(query.into()),
             targets: vec![],
             target_source: source,
@@ -100,7 +95,7 @@ where
         .into(),
         1 => Ok(targets.into_iter().next().unwrap()),
         _ => Err(FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::QueryAmbiguous,
+            err: OpenTargetError::QueryAmbiguous,
             target: Some(query.into()),
             targets: targets.iter().map(|f| format!("{}", f)).collect(),
             target_source: source,
@@ -225,7 +220,7 @@ pub trait TargetResolver {
                         Err(e) => {
                             log::warn!("Target discovery failed: {e:?}");
                             return Err(FfxTargetError::OpenTargetError {
-                                err: ffx::OpenTargetError::FailedDiscovery,
+                                err: OpenTargetError::FailedDiscovery,
                                 target: Some(target_spec.into()),
                                 targets: vec![],
                                 target_source: source.clone(),
@@ -243,7 +238,7 @@ pub trait TargetResolver {
                 None => handles_fut.await.map_err(|e| {
                     log::warn!("Target discovery failed: {e:?}");
                     FfxTargetError::OpenTargetError {
-                        err: ffx::OpenTargetError::FailedDiscovery,
+                        err: OpenTargetError::FailedDiscovery,
                         target: Some(target_spec.into()),
                         targets: vec![],
                         target_source: source.clone(),
@@ -256,7 +251,7 @@ pub trait TargetResolver {
                     Resolution::from_target_handle(th).map_err(|e| {
                         log::warn!("Conversion to Resolution failed: {e:?}");
                         FfxTargetError::OpenTargetError {
-                            err: ffx::OpenTargetError::FailedDiscovery,
+                            err: OpenTargetError::FailedDiscovery,
                             target: Some(target_spec.into()),
                             targets: vec![],
                             target_source: source.clone(),
@@ -1319,7 +1314,7 @@ impl Resolution {
         let target_spec = self.target_spec();
         let timeout_ms = context.get(CONFIG_TARGET_SSH_TIMEOUT).unwrap_or(DEFAULT_SSH_TIMEOUT_MS);
         let answer = async {
-            let rcs_proxy = conn.rcs_proxy_fdomain().await.map_err(|e| e.to_string())?;
+            let rcs_proxy = conn.rcs_proxy().await.map_err(|e| e.to_string())?;
             let res = rcs_proxy.identify_host().await.map_err(|e| e.to_string())?;
             Ok::<_, String>((rcs_proxy, res))
         }
@@ -1329,7 +1324,7 @@ impl Resolution {
             Ok((rcs_proxy, Ok(identify))) => (rcs_proxy, identify),
             Ok((rcs_proxy, Err(e))) => {
                 log::warn!("Cannot verify that {target_spec} is '{query}': IdentifyHost: {e:?}");
-                conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+                conn.stash_rcs_proxy(rcs_proxy).await;
                 return Ok(());
             }
             // The target did not answer, so report a failed connection, which callers may retry.
@@ -1351,7 +1346,7 @@ impl Resolution {
             }
             .into());
         }
-        conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+        conn.stash_rcs_proxy(rcs_proxy).await;
         // Save `identify()` a second IdentifyHost call. `identify()` does not hold this lock
         // while it connects, so this only fails if another `identify()` is asking right now.
         if let Ok(mut cached) = self.identify_host_response.try_lock() {
@@ -1434,9 +1429,9 @@ impl Resolution {
         // await points.
         let mut identify_guard = self.identify_host_response.lock().await;
         if identify_guard.is_none() {
-            let rcs_proxy = conn.rcs_proxy_fdomain().await?;
+            let rcs_proxy = conn.rcs_proxy().await?;
             let res = rcs_proxy.identify_host().await?;
-            conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+            conn.stash_rcs_proxy(rcs_proxy).await;
             let identify = res.map_err(crate::FfxTargetCrateError::IdentifyHost)?;
             *identify_guard = Some(identify);
         }
@@ -1661,7 +1656,7 @@ pub(crate) mod test {
         let err = res.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
@@ -1686,7 +1681,7 @@ pub(crate) mod test {
         let err = res.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::QueryAmbiguous, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::QueryAmbiguous, .. }
         ));
     }
 
@@ -1997,7 +1992,7 @@ pub(crate) mod test {
             UartConnector::new("./my-relative-port".to_string(), &test_env.context).unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
 
         // 2. Non-existent absolute path
@@ -2005,7 +2000,7 @@ pub(crate) mod test {
             UartConnector::new("/non/existent/port".to_string(), &test_env.context).unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
 
         // 3. Regular file (invalid type)
@@ -2015,11 +2010,11 @@ pub(crate) mod test {
                 .unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
-    fn assert_open_target_error(err: ffx_command_error::Error, expected: ffx::OpenTargetError) {
+    fn assert_open_target_error(err: ffx_command_error::Error, expected: OpenTargetError) {
         let ffx_command_error::Error::User(e) = err else {
             panic!("Expected Error::User, got {err:?}");
         };
@@ -2048,7 +2043,7 @@ pub(crate) mod test {
         let err = Resolution::try_from_env_context_with_resolver(&resolver, &env.context, false)
             .await
             .unwrap_err();
-        assert_open_target_error(err, ffx::OpenTargetError::TargetNotFound);
+        assert_open_target_error(err, OpenTargetError::TargetNotFound);
     }
 
     #[fuchsia::test]
@@ -2068,7 +2063,7 @@ pub(crate) mod test {
         let err = Resolution::try_from_env_context_with_resolver(&resolver, &env.context, false)
             .await
             .unwrap_err();
-        assert_open_target_error(err, ffx::OpenTargetError::QueryAmbiguous);
+        assert_open_target_error(err, OpenTargetError::QueryAmbiguous);
     }
 
     #[fuchsia::test]
@@ -2155,7 +2150,7 @@ pub(crate) mod test {
             resolver.resolve_single_target(&query, true, &strict_ctx, None).await.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
@@ -2228,7 +2223,7 @@ pub(crate) mod test {
             resolver.resolve_single_target(&query, true, &strict_ctx, None).await.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::QueryAmbiguous, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::QueryAmbiguous, .. }
         ));
     }
 
@@ -2615,7 +2610,7 @@ pub(crate) mod test {
         assert_eq!(identity.nodename.as_deref(), Some("fuchsia-4201-0a80-0002"));
         assert_eq!(identity.serial_number.as_deref(), Some("GC-12345"));
         assert_eq!(counts.identify_calls(), 1);
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.into_channel().is_ok());
         assert_eq!(counts.opens(), 1);
     }
@@ -2691,7 +2686,7 @@ pub(crate) mod test {
         assert_eq!(counts.identify_calls(), 1);
         // Subsequent callers (such as RemoteControlProxyHolder or fuchsia-controller) reuse the
         // RCS proxy opened during identity verification with exclusive ownership.
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")
@@ -2719,10 +2714,10 @@ pub(crate) mod test {
         assert_eq!(identity.serial_number.as_deref(), Some("SER123"));
         assert_eq!(counts.identify_calls(), 1);
 
-        // Subsequent `rcs_proxy_fdomain()` reuses the proxy opened by `identify()` with exclusive
+        // Subsequent `rcs_proxy()` reuses the proxy opened by `identify()` with exclusive
         // ownership.
         let conn = resolution.get_connection(&env.context).await.unwrap();
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")
@@ -2745,7 +2740,7 @@ pub(crate) mod test {
         ));
 
         let conn = resolution.get_connection(&env.context).await.unwrap();
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.identify_host().await.unwrap().is_err());
         assert!(rcs.into_channel().is_ok());
         assert_eq!(counts.opens(), 1);
@@ -2771,7 +2766,7 @@ pub(crate) mod test {
         assert!(resolution.is_usable().await);
         // Even when IdentifyHost fails with a domain error, the opened RCS proxy is still handed
         // off to the next caller without opening a second one.
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.identify_host().await.unwrap().is_err());
         assert_eq!(counts.opens(), 1);
     }

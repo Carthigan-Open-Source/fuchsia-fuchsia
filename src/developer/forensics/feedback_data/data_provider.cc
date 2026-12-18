@@ -17,6 +17,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -106,9 +107,9 @@ DataProvider::DataProvider(async_dispatcher_t* dispatcher,
 }
 
 ::fpromise::promise<feedback::Attachments> DataProvider::GetAttachments(
-    const zx::duration timeout) {
-  return attachment_manager_->GetAttachments(timeout).and_then(
-      [this](feedback::Attachments& attachments) {
+    const zx::duration timeout, const feedback::AttachmentKeys& opt_in_attachments) {
+  return attachment_manager_->GetAttachments(timeout, opt_in_attachments)
+      .and_then([this](feedback::Attachments& attachments) {
         attachment_metrics_.LogMetrics(attachments);
         return ::fpromise::ok(std::move(attachments));
       });
@@ -139,31 +140,38 @@ void DataProvider::GetSnapshot(GetSnapshotRequest& request, GetSnapshotCompleter
         fidl::ServerEnd<fuchsia_io::File>(std::move(*request.params().response_channel()));
   }
 
+  feedback::AttachmentKeys opt_in_attachments;
+  if (request.params().include_starnix_zxdump().value_or(false)) {
+    opt_in_attachments.insert(kAttachmentStarnixZxdump);
+  }
+
   FX_LOGS(INFO) << "Generating snapshot";
-  GetSnapshotInternal(timeout, uuid::Generate(),
-                      [this, completer = completer.ToAsync(), file_server = std::move(file_server)](
-                          const feedback::Annotations& annotations, fsl::SizedVmo archive) mutable {
-                        FX_LOGS(INFO) << "Generated snapshot";
-                        Snapshot snapshot;
+  GetSnapshotInternal(
+      timeout, uuid::Generate(),
+      [this, completer = completer.ToAsync(), file_server = std::move(file_server)](
+          const feedback::Annotations& annotations, fsl::SizedVmo archive) mutable {
+        FX_LOGS(INFO) << "Generated snapshot";
+        Snapshot snapshot;
 
-                        // Add the annotations to the FIDL object and as file in the snapshot
-                        // itself.
-                        if (fuchsia_feedback::Annotations fidl =
-                                feedback::Encode<fuchsia_feedback::Annotations>(annotations);
-                            fidl.annotations2().has_value()) {
-                          snapshot.annotations2(std::move(*fidl.annotations2()));
-                        }
+        // Add the annotations to the FIDL object and as file in the snapshot
+        // itself.
+        if (fuchsia_feedback::Annotations fidl =
+                feedback::Encode<fuchsia_feedback::Annotations>(annotations);
+            fidl.annotations2().has_value()) {
+          snapshot.annotations2(std::move(*fidl.annotations2()));
+        }
 
-                        if (archive.vmo().is_valid()) {
-                          if (file_server.is_valid()) {
-                            ServeArchive(std::move(archive), std::move(file_server));
-                          } else {
-                            snapshot.archive(ToSnapshotAttachment(std::move(archive)));
-                          }
-                        }
+        if (archive.vmo().is_valid()) {
+          if (file_server.is_valid()) {
+            ServeArchive(std::move(archive), std::move(file_server));
+          } else {
+            snapshot.archive(ToSnapshotAttachment(std::move(archive)));
+          }
+        }
 
-                        completer.Reply(std::move(snapshot));
-                      });
+        completer.Reply(std::move(snapshot));
+      },
+      opt_in_attachments);
 }
 
 void DataProvider::GetSnapshotInternal(zx::duration timeout, const std::string& uuid,
@@ -177,10 +185,12 @@ void DataProvider::GetSnapshotInternal(zx::duration timeout, const std::string& 
 
 void DataProvider::GetSnapshotInternal(
     zx::duration timeout, const std::string& uuid,
-    fit::callback<void(feedback::Annotations, fsl::SizedVmo)> callback) {
+    fit::callback<void(feedback::Annotations, fsl::SizedVmo)> callback,
+    const feedback::AttachmentKeys& opt_in_attachments) {
   const uint64_t timer_id = cobalt_->StartTimer();
 
-  auto join = ::fpromise::join_promises(GetAnnotations(timeout), GetAttachments(timeout));
+  auto join = ::fpromise::join_promises(GetAnnotations(timeout),
+                                        GetAttachments(timeout, opt_in_attachments));
   using result_t = decltype(join)::value_type;
 
   auto promise = join.and_then(
@@ -198,7 +208,8 @@ void DataProvider::GetSnapshotInternal(
 
         // We bundle the attachments into a single archive.
         if (std::map<std::string, ArchiveFileStats> file_size_stats;
-            Archive(snapshot_files, &archive, &file_size_stats)) {
+            Archive(snapshot_files, &archive, &file_size_stats,
+                    /*allowed_uncompressed_files=*/{kAttachmentStarnixZxdump})) {
           inspect_data_budget_->UpdateBudget(file_size_stats);
           cobalt_->LogCount(SnapshotVersion::kCobalt, archive.size());
           cobalt_->LogElapsedTime(cobalt::SnapshotGenerationFlow::kSuccess, timer_id);

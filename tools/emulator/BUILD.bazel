@@ -50,6 +50,7 @@ write_file(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "test_data",
     testonly = True,
