@@ -61,7 +61,10 @@ mod ebpf_test {
         unsafe { libc::syscall(linux_uapi::__NR_gettid.into()) as linux_uapi::pid_t }
     }
 
-    fn bpf_map_create(map_def: &ebpf_loader::MapDefinition) -> Result<OwnedFd, std::io::Error> {
+    fn bpf_map_create_with_btf(
+        map_def: &ebpf_loader::MapDefinition,
+        btf: Option<(BorrowedFd<'_>, u32, u32)>,
+    ) -> Result<OwnedFd, std::io::Error> {
         let mut attr = zero_bpf_attr();
 
         // SAFETY: `attr` is zeroed, so it's safe to access any union variant.
@@ -71,6 +74,12 @@ mod ebpf_test {
         create_map_attr.value_size = map_def.schema.value_size;
         create_map_attr.max_entries = map_def.schema.max_entries;
         create_map_attr.map_flags = map_def.schema.flags.bits();
+
+        if let Some((btf_fd, key_type_id, value_type_id)) = btf {
+            create_map_attr.btf_fd = btf_fd.as_raw_fd() as u32;
+            create_map_attr.btf_key_type_id = key_type_id;
+            create_map_attr.btf_value_type_id = value_type_id;
+        }
 
         // If we have a name then copy it to the 0-terminated buffer, cropping
         // it to fit if necessary.
@@ -83,6 +92,24 @@ mod ebpf_test {
 
         // SAFETY: `bpf()` syscall with valid arguments.
         let result = unsafe { bpf(linux_uapi::bpf_cmd_BPF_MAP_CREATE, &mut attr) };
+
+        // SAFETY: result is an FD when non-negative.
+        result.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn bpf_map_create(map_def: &ebpf_loader::MapDefinition) -> Result<OwnedFd, std::io::Error> {
+        bpf_map_create_with_btf(map_def, None)
+    }
+
+    fn bpf_btf_load(btf: &[u8]) -> Result<OwnedFd, std::io::Error> {
+        let mut attr = zero_bpf_attr();
+        // SAFETY: `attr` is zeroed, so it's safe to access any union variant.
+        let btf_attr = unsafe { &mut attr.__bindgen_anon_7 };
+        btf_attr.btf = btf.as_ptr() as u64;
+        btf_attr.btf_size = btf.len() as u32;
+
+        // SAFETY: `bpf()` syscall with valid arguments.
+        let result = unsafe { bpf(linux_uapi::bpf_cmd_BPF_BTF_LOAD, &mut attr) };
 
         // SAFETY: result is an FD when non-negative.
         result.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
@@ -305,6 +332,7 @@ mod ebpf_test {
     const RO_ARRAY_MAP_NAME: &str = "ro_array_map";
     const RO_HASH_MAP_NAME: &str = "ro_hash_map";
     const RO_MMAP_MAP_NAME: &str = "ro_mmap_map";
+    const SPIN_LOCK_MAP_NAME: &str = "spin_lock_map";
 
     // LINT.IfChange
     #[repr(C)]
@@ -367,6 +395,13 @@ mod ebpf_test {
         src_ip6: [u32; 4],
         dst_ip6: [u32; 4],
     }
+
+    #[repr(C)]
+    #[derive(Debug, Default, PartialEq, Eq, Immutable, IntoBytes, FromBytes)]
+    struct SpinLockValue {
+        counter: u32,
+        lock: u32,
+    }
     // LINT.ThenChange(//src/starnix/tests/syscalls/rust/data/ebpf/ebpf_test_progs.c)
 
     #[derive(Default, Debug)]
@@ -377,6 +412,10 @@ mod ebpf_test {
     impl MapSet {
         fn new() -> Self {
             Self { maps: vec![] }
+        }
+
+        fn insert(&mut self, def: MapDefinition, fd: OwnedFd) {
+            self.maps.push((def, fd));
         }
 
         fn find_or_insert(&mut self, new_def: MapDefinition) -> BorrowedFd<'_> {
@@ -2270,5 +2309,146 @@ mod ebpf_test {
             }
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[serial]
+    fn ebpf_spin_lock() {
+        root_required!();
+
+        // Build minimal BTF describing:
+        //   type 1: u32
+        //   type 2: struct bpf_spin_lock { u32 val; };
+        //   type 3: struct spin_lock_value { u32 counter; struct bpf_spin_lock lock; };
+        //
+        // Starnix does not parse or validate BTF yet (see https://fxbug.dev/598215434),
+        // but this test also runs on Linux, where the BPF verifier requires BTF on any
+        // map whose value contains `struct bpf_spin_lock`. Providing BTF here keeps the
+        // test passing on Linux and ready for full BTF/spinlock support in Starnix.
+        #[repr(C)]
+        #[derive(IntoBytes, Immutable)]
+        struct BtfHeader {
+            magic: u16,
+            version: u8,
+            flags: u8,
+            hdr_len: u32,
+            type_off: u32,
+            type_len: u32,
+            str_off: u32,
+            str_len: u32,
+        }
+        #[repr(C)]
+        #[derive(IntoBytes, Immutable)]
+        struct BtfType {
+            name_off: u32,
+            info: u32,
+            size_or_type: u32,
+        }
+        #[repr(C)]
+        #[derive(IntoBytes, Immutable)]
+        struct BtfMember {
+            name_off: u32,
+            type_id: u32,
+            offset: u32,
+        }
+        #[repr(C)]
+        #[derive(IntoBytes, Immutable)]
+        struct SpinLockBtf {
+            header: BtfHeader,
+            u32_type: BtfType,
+            u32_encoding: u32,
+            spin_lock_type: BtfType,
+            spin_lock_val_member: BtfMember,
+            value_type: BtfType,
+            value_counter_member: BtfMember,
+            value_lock_member: BtfMember,
+            str_section: [u8; 52],
+        }
+
+        const BTF_MAGIC: u16 = 0xeb9f;
+        const BTF_KIND_INT: u32 = 1;
+        const BTF_KIND_STRUCT: u32 = 4;
+        const TYPE_LEN: u32 = (std::mem::size_of::<BtfType>() * 3
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<BtfMember>() * 3) as u32;
+        const STR_SECTION: [u8; 52] =
+            *b"\0u32\0bpf_spin_lock\0val\0spin_lock_value\0counter\0lock\0";
+
+        let btf = SpinLockBtf {
+            header: BtfHeader {
+                magic: BTF_MAGIC,
+                version: 1,
+                flags: 0,
+                hdr_len: std::mem::size_of::<BtfHeader>() as u32,
+                type_off: 0,
+                type_len: TYPE_LEN,
+                str_off: TYPE_LEN,
+                str_len: STR_SECTION.len() as u32,
+            },
+            u32_type: BtfType { name_off: 1, info: BTF_KIND_INT << 24, size_or_type: 4 },
+            u32_encoding: 32,
+            spin_lock_type: BtfType {
+                name_off: 5,
+                info: (BTF_KIND_STRUCT << 24) | 1,
+                size_or_type: 4,
+            },
+            spin_lock_val_member: BtfMember { name_off: 19, type_id: 1, offset: 0 },
+            value_type: BtfType {
+                name_off: 23,
+                info: (BTF_KIND_STRUCT << 24) | 2,
+                size_or_type: 8,
+            },
+            value_counter_member: BtfMember { name_off: 39, type_id: 1, offset: 0 },
+            value_lock_member: BtfMember { name_off: 47, type_id: 2, offset: 32 },
+            str_section: STR_SECTION,
+        };
+
+        let btf_fd = bpf_btf_load(btf.as_bytes()).expect("Failed to load BTF");
+
+        let map_def = MapDefinition {
+            name: Some(SPIN_LOCK_MAP_NAME.into()),
+            schema: ebpf::MapSchema {
+                map_type: linux_uapi::bpf_map_type_BPF_MAP_TYPE_HASH,
+                key_size: std::mem::size_of::<u32>() as u32,
+                value_size: std::mem::size_of::<SpinLockValue>() as u32,
+                max_entries: 10,
+                flags: ebpf::MapFlags::empty(),
+            },
+        };
+        let map_fd = bpf_map_create_with_btf(&map_def, Some((btf_fd.as_fd(), 1, 3)))
+            .expect("Failed to create spin_lock_map");
+
+        let mut maps = MapSet::new();
+        maps.insert(map_def, map_fd);
+
+        let program = LoadedProgram::new(
+            "spin_lock_test_prog",
+            linux_uapi::bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB,
+            linux_uapi::bpf_attach_type_BPF_CGROUP_INET_EGRESS,
+            &mut maps,
+        );
+        let _attached = program.attach();
+
+        let spin_lock_map =
+            maps.find(SPIN_LOCK_MAP_NAME, linux_uapi::bpf_map_type_BPF_MAP_TYPE_HASH);
+        bpf_map_update_elem(spin_lock_map, 1u32, SpinLockValue { counter: 41, lock: 0 })
+            .expect("Failed to insert initial value");
+
+        let trigger = UdpSocket::bind(IpFamily::V4.localhost_addr())
+            .expect("Failed to create trigger UDP socket");
+        let trigger_cookie =
+            get_socket_cookie(trigger.as_fd()).expect("Failed to get trigger SO_COOKIE");
+        maps.set_target_cookie(trigger_cookie);
+        trigger
+            .send_to(&[1, 2, 3], (IpFamily::V4.localhost_addr().ip(), 12345))
+            .expect("Failed to send trigger UDP packet");
+
+        let signaled = pollfd(maps.ringbuf(), libc::POLLIN, Duration::MAX)
+            .expect("Failed to poll ringbuffer FD");
+        assert_eq!(signaled, Some(libc::POLLIN));
+
+        let value: SpinLockValue =
+            bpf_map_lookup_elem(spin_lock_map, 1u32).expect("Failed to lookup value");
+        assert_eq!(value.counter, 42);
     }
 }

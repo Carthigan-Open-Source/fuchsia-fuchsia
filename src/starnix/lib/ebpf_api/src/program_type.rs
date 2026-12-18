@@ -58,6 +58,7 @@ use linux_uapi::{
     bpf_func_id_BPF_FUNC_skb_change_head, bpf_func_id_BPF_FUNC_skb_change_proto,
     bpf_func_id_BPF_FUNC_skb_load_bytes, bpf_func_id_BPF_FUNC_skb_load_bytes_relative,
     bpf_func_id_BPF_FUNC_skb_pull_data, bpf_func_id_BPF_FUNC_skb_store_bytes,
+    bpf_func_id_BPF_FUNC_spin_lock, bpf_func_id_BPF_FUNC_spin_unlock,
     bpf_func_id_BPF_FUNC_trace_printk, bpf_map_type_BPF_MAP_TYPE_RINGBUF,
     bpf_map_type_BPF_MAP_TYPE_SK_STORAGE, bpf_prog_type_BPF_PROG_TYPE_CGROUP_DEVICE,
     bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB, bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCK,
@@ -76,8 +77,8 @@ use linux_uapi::{
     bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER, bpf_prog_type_BPF_PROG_TYPE_STRUCT_OPS,
     bpf_prog_type_BPF_PROG_TYPE_SYSCALL, bpf_prog_type_BPF_PROG_TYPE_TRACEPOINT,
     bpf_prog_type_BPF_PROG_TYPE_TRACING, bpf_prog_type_BPF_PROG_TYPE_UNSPEC,
-    bpf_prog_type_BPF_PROG_TYPE_XDP, bpf_sock, bpf_sock_addr, bpf_sockopt, bpf_user_pt_regs_t,
-    seccomp_data, xdp_md,
+    bpf_prog_type_BPF_PROG_TYPE_XDP, bpf_sock, bpf_sock_addr, bpf_sockopt, bpf_spin_lock,
+    bpf_user_pt_regs_t, seccomp_data, xdp_md,
 };
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
@@ -842,6 +843,40 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                             parameter_index: 0,
                         }))],
                         return_value: Type::UNKNOWN_SCALAR,
+                        invalidate_array_bounds: false,
+                    }
+                    .build(),
+                },
+            ),
+            (
+                BpfTypeFilter::default(),
+                HelperDefinition {
+                    index: bpf_func_id_BPF_FUNC_spin_lock,
+                    name: "spin_lock",
+                    signature: FunctionSignatureBuilder {
+                        args: vec![Type::MemoryParameter {
+                            size: MemoryParameterSize::Value(size_of::<bpf_spin_lock>() as u64),
+                            input: true,
+                            output: true,
+                        }],
+                        return_value: Type::default(),
+                        invalidate_array_bounds: false,
+                    }
+                    .build(),
+                },
+            ),
+            (
+                BpfTypeFilter::default(),
+                HelperDefinition {
+                    index: bpf_func_id_BPF_FUNC_spin_unlock,
+                    name: "spin_unlock",
+                    signature: FunctionSignatureBuilder {
+                        args: vec![Type::MemoryParameter {
+                            size: MemoryParameterSize::Value(size_of::<bpf_spin_lock>() as u64),
+                            input: true,
+                            output: true,
+                        }],
+                        return_value: Type::default(),
                         invalidate_array_bounds: false,
                     }
                     .build(),
