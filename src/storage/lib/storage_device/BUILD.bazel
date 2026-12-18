@@ -39,6 +39,7 @@ rustc_library(
         "//src/devices/block/drivers:__subpackages__",
         "//src/firmware/paver:__subpackages__",
         "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/f2fs:__pkg__",
         "//src/starnix/modules/overlayfs:__pkg__",
         "//src/storage/crypt/starnix:__pkg__",
         "//src/storage/f2fs_reader:__subpackages__",

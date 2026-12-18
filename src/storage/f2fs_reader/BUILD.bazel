@@ -32,6 +32,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:enumn",
     ],
     visibility = [
+        "//src/starnix/modules/f2fs:__pkg__",
         "//src/storage/f2fs_reader/fuzzers:__pkg__",
         "//src/storage/f2fs_reader/migrate:__pkg__",
         "//vendor/google:__subpackages__",

@@ -32,6 +32,7 @@ resource("images") {
   outputs = [ "testdata/f2fs.img.zst" ]
   visibility = [
     ":*",
+    "//src/starnix/modules/f2fs:*",
     "//src/storage/f2fs_reader/*",
   ]
 }

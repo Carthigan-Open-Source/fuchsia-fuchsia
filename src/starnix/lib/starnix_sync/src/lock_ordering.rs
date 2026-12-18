@@ -406,6 +406,7 @@ lock_ordering! {
     Terminal(EventFdInnerLock),
     Terminal(EventHandlerReadyQueueLock),
     Terminal(ExpandoLock),
+    Terminal(F2fsReaderLock),
     Terminal(FileAsyncOwnerLock),
     Terminal(FileLeaseLock),
     Terminal(FileServerStatsLock),

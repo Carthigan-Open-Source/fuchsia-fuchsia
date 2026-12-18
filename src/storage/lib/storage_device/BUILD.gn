@@ -59,6 +59,7 @@ rustc_library("storage_device") {
     "//src/devices/block/drivers/*",
     "//src/firmware/paver/*",
     "//src/starnix/kernel/core:*",
+    "//src/starnix/modules/f2fs:*",
     "//src/starnix/modules/overlayfs:*",
     "//src/storage/crypt/starnix:*",
     "//src/storage/f2fs_reader/*",

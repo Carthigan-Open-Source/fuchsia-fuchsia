@@ -56,6 +56,7 @@ rustc_library("f2fs_reader") {
   ]
   visibility = [
     ":*",
+    "//src/starnix/modules/f2fs:*",
     "//src/storage/f2fs_reader/fuzzers:*",
     "//src/storage/f2fs_reader/migrate:*",
     "//vendor/google/*",
