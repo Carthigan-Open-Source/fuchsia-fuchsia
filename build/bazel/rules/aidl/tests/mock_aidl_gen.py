@@ -95,6 +95,22 @@ def main() -> int:
             f"}}  // namespace {p}" for p in reversed(ns_parts)
         )
 
+        is_interface = len(stem) >= 2 and stem[0] == "I" and stem[1].isupper()
+        emit_versioned_cpp_stub = (
+            args.lang == "cpp" and bool(args.version) and is_interface
+        )
+        interface_decl = ""
+        if emit_versioned_cpp_stub:
+            interface_decl = (
+                f"class {base_name} {{\n"
+                f" public:\n"
+                f"  virtual ~{base_name}() = default;\n"
+                f"  virtual int getInterfaceVersion() = 0;\n"
+                f"  virtual const char* getInterfaceHash() = 0;\n"
+                f"  virtual void ping() = 0;\n"
+                f"}};\n"
+            )
+
         guard = f"AIDL_TEST_{args.lang.upper()}_{stem}_H_"
         main_hdr = os.path.join(hdr_sub, f"{base_name}.h")
         with open(main_hdr, "w") as hf:
@@ -108,14 +124,10 @@ def main() -> int:
                 f'constexpr const char* k{base_name}Stability = "{args.stability}";\n'
                 f"constexpr bool k{base_name}Structured = {'true' if args.structured else 'false'};\n"
                 f"int {base_name}Marker();\n"
+                f"{interface_decl}"
                 f"{ns_close}\n"
                 f"#endif\n"
             )
-        for extra_h in extra_headers:
-            with open(os.path.join(hdr_sub, extra_h), "w") as ehf:
-                ehf.write(f"// Mock {extra_h}\n")
-
-        main_src = os.path.join(src_sub, f"{base_name}.cpp")
         inc_path = (
             f"aidl/{sub_dir}/{base_name}.h"
             if args.lang == "ndk" and sub_dir
@@ -127,9 +139,41 @@ def main() -> int:
                 )
             )
         )
+        for extra_h in extra_headers:
+            with open(os.path.join(hdr_sub, extra_h), "w") as ehf:
+                if emit_versioned_cpp_stub and extra_h.startswith("Bn"):
+                    bn_name = extra_h[:-2]
+                    bn_guard = f"AIDL_TEST_{args.lang.upper()}_{bn_name}_H_"
+                    # Match real aidl_gen output: version/hash methods omit `override`,
+                    # triggering -Winconsistent-missing-override without android_config.
+                    ehf.write(
+                        f"#ifndef {bn_guard}\n"
+                        f"#define {bn_guard}\n"
+                        f"#include <{inc_path}>\n"
+                        f"{ns_open}\n"
+                        f"class {bn_name} : public {base_name} {{\n"
+                        f" public:\n"
+                        f"  int getInterfaceVersion();\n"
+                        f"  const char* getInterfaceHash();\n"
+                        f"  void ping() override;\n"
+                        f"}};\n"
+                        f"{ns_close}\n"
+                        f"#endif\n"
+                    )
+                else:
+                    ehf.write(f"// Mock {extra_h}\n")
+
+        main_src = os.path.join(src_sub, f"{base_name}.cpp")
+        bn_inc = ""
+        if emit_versioned_cpp_stub:
+            bn_path = (
+                f"{sub_dir}/{extra_headers[0]}" if sub_dir else extra_headers[0]
+            )
+            bn_inc = f"#include <{bn_path}>\n"
         with open(main_src, "w") as sf:
             sf.write(
                 f"#include <{inc_path}>\n"
+                f"{bn_inc}"
                 f"{ns_open}\n"
                 f"int {base_name}Marker() {{ return 42; }}\n"
                 f"{ns_close}\n"

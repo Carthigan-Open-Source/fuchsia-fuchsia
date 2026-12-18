@@ -605,9 +605,17 @@ def _common_aidl_cc_impl(
         name = name,
         srcs = [":" + sources_name],
         hdrs = [":" + headers_name],
+        # In GN, aidl_cpp() and aidl_ndk() inherit //src/lib/android:android_config
+        # via //src/lib/android/binder's public_configs (including
+        # -Wno-inconsistent-missing-override for generated Bn*.h methods).
+        build_flags = ["//src/lib/android:android_config"],
         copts = ["-Wno-deprecated-anon-enum-enum-conversion"],
         defines = defines,
-        strip_include_prefix = aidl_gen_name + "/include",
+        # Expose generated headers via `includes` (emitted as `-isystem`) so
+        # downstream C++ consumers including generated Bn*.h do not fail
+        # `-Werror,-Winconsistent-missing-override` without disabling the
+        # warning across their own sources.
+        includes = [aidl_gen_name + "/include"],
         deps = effective_runtime_deps + deps,
         alwayslink = True,
         tags = tags,
