@@ -306,7 +306,7 @@ impl<T, A: Allocator> Box<[T], A> {
     }
 
     /// Tries to allocate a new zeroed slice of the given length.
-    pub fn try_new_zeroed_uninit_slice_in(
+    pub fn try_new_zeroed_slice_in(
         len: usize,
         allocator: A,
     ) -> Result<Box<[MaybeUninit<T>], A>, AllocError> {
@@ -427,10 +427,10 @@ impl<T> Box<[T], DefaultAllocator> {
     }
 
     /// Tries to allocate a new zeroed slice of the given length.
-    pub fn try_new_zeroed_uninit_slice(
+    pub fn try_new_zeroed_slice(
         len: usize,
     ) -> Result<Box<[MaybeUninit<T>], DefaultAllocator>, AllocError> {
-        Self::try_new_zeroed_uninit_slice_in(len, DefaultAllocator)
+        Self::try_new_zeroed_slice_in(len, DefaultAllocator)
     }
 
     /// Tries to allocate a new slice of length `len` in the default allocator and initialize each
@@ -1345,9 +1345,9 @@ mod tests {
     }
 
     #[test]
-    fn test_try_new_zeroed_uninit_slice() {
+    fn test_try_new_zeroed_slice() {
         // Zeroed slice of u32 (which implements FromZeros)
-        let b = Box::<[u32]>::try_new_zeroed_uninit_slice(4).unwrap();
+        let b = Box::<[u32]>::try_new_zeroed_slice(4).unwrap();
         assert_eq!(b.len(), 4);
         for x in b.as_ref() {
             assert_eq!(unsafe { x.assume_init() }, 0);
@@ -1358,7 +1358,7 @@ mod tests {
             _a: u32,
             _b: u32,
         }
-        let b = Box::<[NotZeroable]>::try_new_zeroed_uninit_slice(4).unwrap();
+        let b = Box::<[NotZeroable]>::try_new_zeroed_slice(4).unwrap();
         assert_eq!(b.len(), 4);
     }
 
