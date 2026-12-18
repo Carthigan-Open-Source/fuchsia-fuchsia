@@ -30,9 +30,11 @@
 #[allow(dead_code)]
 pub(crate) mod circular;
 mod error;
+mod format;
 // TODO(https://fxbug.dev/573704688): Remove once the reader and writer modules are added.
 #[allow(dead_code)]
 pub(crate) mod varint;
 
 pub use error::{ReadError, WriteError};
+pub use format::{HEADER_MAGIC, HEADER_SIZE, MAX_CAPACITY, RingBufferHeader};
 pub use varint::{MAX_RECORD_SIZE, MAX_VARINT_BYTES};

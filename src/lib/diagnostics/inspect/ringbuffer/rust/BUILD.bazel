@@ -22,6 +22,7 @@ rustc_library(
         "src/circular/circular_slice_mut.rs",
         "src/circular/mod.rs",
         "src/error.rs",
+        "src/format.rs",
         "src/lib.rs",
         "src/varint.rs",
     ],
@@ -33,6 +34,7 @@ rustc_library(
     visibility = [":__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
 
