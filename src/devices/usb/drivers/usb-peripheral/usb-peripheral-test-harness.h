@@ -735,17 +735,27 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
 class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctionInterface>,
                         public std::enable_shared_from_this<FakeUsbFunction> {
  public:
+  using ControlCompleterAsync = ControlCompleter::Async;
   using SetConfiguredCompleterAsync = SetConfiguredCompleter::Async;
+  using SetInterfaceCompleterAsync = SetInterfaceCompleter::Async;
 
   void Control(ControlRequestView req, ControlCompleter::Sync& completer) override {
     zx_status_t status;
     std::function<void()> on_control;
+    std::function<void(ControlCompleterAsync)> on_async;
     {
       std::lock_guard lock(lock_);
       control_called_ = true;
       control_req_ = req->setup.b_request;
       status = control_status_;
       on_control = on_control_;
+      on_async = on_control_async_;
+    }
+    if (on_async) {
+      auto async_completer = completer.ToAsync();
+      on_async(std::move(async_completer));
+      call_completed_.Signal();
+      return;
     }
     if (on_control) {
       on_control();
@@ -795,6 +805,7 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
   void SetInterface(SetInterfaceRequestView req, SetInterfaceCompleter::Sync& completer) override {
     zx_status_t status;
     std::function<void(uint8_t, uint8_t)> on_set_interface;
+    std::function<void(uint8_t, uint8_t, SetInterfaceCompleterAsync)> on_async;
     {
       std::lock_guard lock(lock_);
       set_interface_called_ = true;
@@ -802,6 +813,13 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
       alt_setting_ = req->alt_setting;
       status = set_interface_status_;
       on_set_interface = on_set_interface_;
+      on_async = on_set_interface_async_;
+    }
+    if (on_async) {
+      auto async_completer = completer.ToAsync();
+      on_async(req->interface, req->alt_setting, std::move(async_completer));
+      call_completed_.Signal();
+      return;
     }
     if (on_set_interface) {
       on_set_interface(req->interface, req->alt_setting);
@@ -908,6 +926,15 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
     std::lock_guard lock(lock_);
     on_set_configured_async_ = std::move(cb);
   }
+  void set_on_control_async(std::function<void(ControlCompleterAsync)> cb) {
+    std::scoped_lock lock(lock_);
+    on_control_async_ = std::move(cb);
+  }
+  void set_on_set_interface_async(
+      std::function<void(uint8_t, uint8_t, SetInterfaceCompleterAsync)> cb) {
+    std::scoped_lock lock(lock_);
+    on_set_interface_async_ = std::move(cb);
+  }
   uint8_t interface() const {
     std::lock_guard lock(lock_);
     return interface_;
@@ -932,6 +959,7 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
   uint8_t control_req_ = 0;
   zx_status_t control_status_ = ZX_OK;
   std::function<void()> on_control_;
+  std::function<void(ControlCompleterAsync)> on_control_async_;
 
   bool set_configured_called_ = false;
   bool configured_ = false;
@@ -940,6 +968,7 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
   std::vector<bool> configured_history_;
   std::function<void()> on_set_configured_;
   std::function<void(bool, SetConfiguredCompleterAsync)> on_set_configured_async_;
+  std::function<void(uint8_t, uint8_t, SetInterfaceCompleterAsync)> on_set_interface_async_;
 
   bool set_interface_called_ = false;
   uint8_t interface_ = 0;
