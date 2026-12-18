@@ -541,6 +541,10 @@ multiconst!(zx_status_t, [
     /// A task was killed during an operation. This is a private error that should
     /// not be seen outside of the VDSO.
     ZX_ERR_INTERNAL_INTR_KILLED   = -502;
+    /// A futex swap was interrupted before performing its wake and must be
+    /// restarted by the VDSO. This is a private error that should not be seen
+    /// outside of the VDSO.
+    ZX_ERR_INTERNAL_INTR_SWAP_RESTART = -503;
 ]);
 // LINT.ThenChange(//zircon/vdso/errors.fidl)
 

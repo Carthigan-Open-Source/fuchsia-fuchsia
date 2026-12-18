@@ -138,6 +138,11 @@ executable("fuchsia_microbenchmarks_bin") {
   # benchmarking.
   board_is_vim3 = board_name == "vim3"
   defines = [ "BOARD_IS_VIM3=${board_is_vim3}" ]
+  if (is_fuchsia && exclude_testonly_syscalls) {
+    # `round_trips_futex.cc` uses `@next` `zx_futex_swap()`, matching
+    # `restricted_enter.cc` above.
+    defines += [ "EXCLUDE_TESTONLY_SYSCALLS=1" ]
+  }
 
   deps = fuchsia_microbenchmark_deps + [ "//zircon/system/ulib/trace-reader" ]
 }

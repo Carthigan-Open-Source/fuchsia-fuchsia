@@ -176,6 +176,7 @@ def ZX_ERR_CONNECTION_REFUSED : ZxStatus := BitVec.ofInt 32 (-74)
 def ZX_ERR_CONNECTION_RESET : ZxStatus := BitVec.ofInt 32 (-75)
 def ZX_ERR_CONNECTION_ABORTED : ZxStatus := BitVec.ofInt 32 (-76)
 def ZX_ERR_INTERNAL_INTR_KILLED : ZxStatus := BitVec.ofInt 32 (-502)
+def ZX_ERR_INTERNAL_INTR_SWAP_RESTART : ZxStatus := BitVec.ofInt 32 (-503)
 def ZX_EVENT_SIGNALED : ZxSignals := BitVec.ofNat 32 8
 def ZX_DEFAULT_EVENTPAIR_RIGHTS : ZxRights := BitVec.ofNat 32 61443
 def ZX_EVENTPAIR_PEER_CLOSED : ZxSignals := BitVec.ofNat 32 4
