@@ -48,10 +48,20 @@ _BUDGET_ACTIVE_IDLE_W = 50.0
 _BUDGET_SUSPEND_W = 50.0
 _BUDGET_WLAN_TX_W = 50.0
 
-# Durations for test scenarios and power sampling (in seconds)
-_DURATION_ACTIVE_IDLE_SEC = 30
+# Durations for test scenarios and power sampling (in seconds).
+_DURATION_FW_POWER_MODE_OFF_SEC = 10
+_DURATION_FW_SUSPEND_MODE_SEC = 10
+_DURATION_WLAN_TX_SEC = 20
+# Kept at 30s until async STA interface bringup settles deterministically.
+_DURATION_IDLE_NOT_CONNECTED_SEC = 30
+# Kept at 30s until async PHY power-down settles before tracing.
+_DURATION_WIFI_OFF_SEC = 30
+# Kept at 30s until background WLAN traffic is isolated from connected tests.
+_DURATION_IDLE_CONNECTION_SEC = 30
+# Kept at 30s so PNO scanning averages across a full measurement window.
+_DURATION_PNO_SCAN_SEC = 30
+# Kept at 45s so fixed S3 suspend/resume transition overhead does not skew the mean.
 _DURATION_SUSPEND_SEC = 45
-_DURATION_WLAN_TX_SEC = 30
 _NUM_CONTINUOUS_SCANS = 5
 
 # TODO(https://fxbug.dev/574511209): Remove once bcmdhd's interim 10s
@@ -274,13 +284,16 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             ssid, password, wait_for_wake_lease=wait_for_wake_lease
         )
 
-    async def _measure_and_assert_idle_power(self, budget_w: float) -> None:
-        """Captures an ODPM trace for _DURATION_ACTIVE_IDLE_SEC and asserts against budget_w."""
+    async def _measure_and_assert_idle_power(
+        self, budget_w: float, duration_sec: int
+    ) -> None:
+        """Captures an ODPM trace for duration_sec and asserts against budget_w."""
         await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
-            "ODPM trace started, waiting for steady state power measurement..."
+            "ODPM trace started, waiting %ds for steady state power measurement...",
+            duration_sec,
         )
-        await asyncio.sleep(_DURATION_ACTIVE_IDLE_SEC)
+        await asyncio.sleep(duration_sec)
 
         results = await odpm_utils.stop_trace_and_save_metrics(
             tracing=self.dut.tracing,
@@ -356,7 +369,9 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_idle_not_connected_power(self) -> None:
         """Measure power impact when Wi-Fi is on but not connected."""
         await self._set_display_power(power_on=False)
-        await self._measure_and_assert_idle_power(_BUDGET_ACTIVE_IDLE_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_ACTIVE_IDLE_W, _DURATION_IDLE_NOT_CONNECTED_SEC
+        )
 
     async def test_wifi_off_power(self) -> None:
         """Measure power impact when Wi-Fi is completely powered down.
@@ -374,13 +389,17 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         wifi_proxy = self.wlanix.get_wifi()
         (await wifi_proxy.stop()).unwrap()
 
-        await self._measure_and_assert_idle_power(_BUDGET_ACTIVE_IDLE_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_ACTIVE_IDLE_W, _DURATION_WIFI_OFF_SEC
+        )
 
     async def test_connected_no_traffic_power(self) -> None:
         """Measure power impact when Wi-Fi is connected but idle (no traffic moving across the
         connection)."""
         await self._setup_ap_and_connect()
-        await self._measure_and_assert_idle_power(_BUDGET_ACTIVE_IDLE_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_ACTIVE_IDLE_W, _DURATION_IDLE_CONNECTION_SEC
+        )
 
     async def test_fw_power_mode_off(self) -> None:
         """Measure power impact when firmware power saving is explicitly
@@ -399,7 +418,9 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 enable=False
             )
         ).unwrap()
-        await self._measure_and_assert_idle_power(_BUDGET_ACTIVE_IDLE_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_ACTIVE_IDLE_W, _DURATION_FW_POWER_MODE_OFF_SEC
+        )
 
     async def test_fw_power_mode_suspend(self) -> None:
         """Measure power impact when Android explicitly sets suspend mode
@@ -412,7 +433,9 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 enable=True
             )
         ).unwrap()
-        await self._measure_and_assert_idle_power(_BUDGET_SUSPEND_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_SUSPEND_W, _DURATION_FW_SUSPEND_MODE_SEC
+        )
 
     async def test_active_wlan_tx_traffic_power(self) -> None:
         """Measure power impact of heavy WLAN Tx traffic via wlanix."""
@@ -424,7 +447,8 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
             _LOGGER.info(
-                "ODPM trace started, waiting for steady state power measurement..."
+                "ODPM trace started, running %ds of WLAN TX traffic...",
+                _DURATION_WLAN_TX_SEC,
             )
 
             await asyncio.to_thread(
@@ -663,9 +687,10 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         try:
             await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
             _LOGGER.info(
-                "ODPM trace started, waiting for steady state power measurement..."
+                "ODPM trace started, waiting %ds for PNO scan power measurement...",
+                _DURATION_PNO_SCAN_SEC,
             )
-            await asyncio.sleep(_DURATION_ACTIVE_IDLE_SEC)
+            await asyncio.sleep(_DURATION_PNO_SCAN_SEC)
 
             results = await odpm_utils.stop_trace_and_save_metrics(
                 tracing=self.dut.tracing,
