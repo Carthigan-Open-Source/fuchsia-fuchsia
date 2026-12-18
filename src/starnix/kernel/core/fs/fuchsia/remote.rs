@@ -7,7 +7,7 @@ use crate::fs::fuchsia::remote_volume::RemoteVolume;
 use crate::fs::fuchsia::sync_file::{SyncFence, SyncFile, SyncPoint, Timeline};
 use crate::fs::fuchsia::zxio::{zxio_query_events, zxio_wait_async};
 use crate::mm::memory::MemoryObject;
-use crate::mm::{ProtectionFlags, VMEX_RESOURCE};
+use crate::mm::{MemoryAccessorExt, ProtectionFlags, VMEX_RESOURCE};
 use crate::security;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
@@ -41,7 +41,7 @@ use starnix_sync::{
     DynamicLockDepRwLock, FuchsiaRemoteMemoryLock, FuchsiaRemoteTargetLock, LockDepMutex,
     LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded, WriteProofToken,
 };
-use starnix_syscalls::{SyscallArg, SyscallResult};
+use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::{Credentials, FsCred};
 use starnix_uapi::device_id::DeviceId;
@@ -49,6 +49,7 @@ use starnix_uapi::errors::{ENOENT, Errno};
 use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::open_flags::OpenFlags;
+use starnix_uapi::user_address::UserRef;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     __kernel_fsid_t, SYNC_IOC_MERGE, XATTR_NAME_SELINUX, errno, error, from_status_like_fdio,
@@ -1481,7 +1482,7 @@ pub fn new_remote_file(
         }
         RemoteHandle::Zxio { zxio, handle_type, content_size } => {
             let size = content_size.map(|s| usize::try_from(s).unwrap_or(usize::MAX)).unwrap_or(0);
-            let ops = Box::new(RemoteZxioFileObject::new(zxio));
+            let ops = Box::new(RemoteZxioFileObject::new(zxio, handle_type));
             let name = match handle_type {
                 zx::ObjectType::VMO => "[fuchsia:vmo]",
                 zx::ObjectType::DEBUGLOG => "[fuchsia:debuglog]",
@@ -1621,7 +1622,9 @@ pub fn new_remote_file_ops(
         RemoteHandle::Socket(socket) => Ok(SocketFile::new(socket)),
         RemoteHandle::File(_) | RemoteHandle::Directory(_) => error!(ENOTSUP),
         RemoteHandle::Counter(counter) => Ok(Box::new(counter)),
-        RemoteHandle::Zxio { zxio, .. } => Ok(Box::new(RemoteZxioFileObject::new(zxio))),
+        RemoteHandle::Zxio { zxio, handle_type, .. } => {
+            Ok(Box::new(RemoteZxioFileObject::new(zxio, handle_type)))
+        }
     }
 }
 
@@ -2785,13 +2788,16 @@ struct RemoteZxioFileObject {
     /// stateful methods on the underlying object (reading and writing is fine).
     zxio: Zxio,
 
+    /// Kernel object type of the wrapped handle.
+    handle_type: zx::ObjectType,
+
     /// Weak cache of read-only and read/exec backing VMOs.
     memory: RemoteMemoryCache,
 }
 
 impl RemoteZxioFileObject {
-    fn new(zxio: Zxio) -> RemoteZxioFileObject {
-        RemoteZxioFileObject { zxio, memory: RemoteMemoryCache::default() }
+    fn new(zxio: Zxio, handle_type: zx::ObjectType) -> RemoteZxioFileObject {
+        RemoteZxioFileObject { zxio, handle_type, memory: RemoteMemoryCache::default() }
     }
 
     fn fetch_remote_memory(&self, prot: ProtectionFlags) -> Result<Arc<MemoryObject>, Errno> {
@@ -2897,6 +2903,60 @@ impl FileOps for RemoteZxioFileObject {
 
     fn sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
         self.zxio.sync().map_err(map_sync_error)
+    }
+
+    // External Fuchsia HALs (such as sysmem-backed buffer allocators) pass DMA buffers into
+    // Starnix as raw `zx::Vmo` handles over Remote Binder (`fuchsia.starnix.binder/FileHandle`),
+    // which `new_remote_file` wraps in `RemoteZxioFileObject` without a separate `dma-buf` tag.
+    // Linux userspace expects those buffer FDs to support `DMA_BUF_IOCTL_SYNC` (analogous to how
+    // `RemoteCounter` handles `SYNC_IOC_*` on raw `zx::Counter` handles).
+    //
+    // Longer term, we may want to rethink this - for example, tagging DMA-BUF handles across the
+    // Fuchsia/Starnix boundary so they can be represented as dedicated `dma-buf` files, or
+    // allocating them through a Starnix `/dev/dma_heap` device - rather than accepting
+    // `DMA_BUF_IOCTL_SYNC` on all remote VMOs.
+    fn ioctl(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        request: u32,
+        arg: SyscallArg,
+    ) -> Result<SyscallResult, Errno> {
+        if self.handle_type != zx::ObjectType::VMO || request != linux_uapi::DMA_BUF_IOCTL_SYNC {
+            return error!(ENOTTY);
+        }
+        let sync: linux_uapi::dma_buf_sync = current_task.read_object(UserRef::from(arg))?;
+        let flags = sync.flags;
+        if flags & !u64::from(linux_uapi::DMA_BUF_SYNC_VALID_FLAGS_MASK) != 0
+            || flags & u64::from(linux_uapi::DMA_BUF_SYNC_RW) == 0
+        {
+            return error!(EINVAL);
+        }
+        let op = if flags & u64::from(linux_uapi::DMA_BUF_SYNC_END) != 0 {
+            if flags & u64::from(linux_uapi::DMA_BUF_SYNC_WRITE) != 0 {
+                zx::VmoOp::CACHE_CLEAN
+            } else {
+                // Read-only end has no CPU writes to flush.
+                return Ok(SUCCESS);
+            }
+        } else {
+            // Use `CACHE_CLEAN_INVALIDATE` because `ZX_VMO_OP_CACHE_INVALIDATE` requires debugging
+            // syscalls.
+            zx::VmoOp::CACHE_CLEAN_INVALIDATE
+        };
+        self.zxio
+            .clone_handle()
+            .and_then(|handle| {
+                let vmo = zx::Vmo::from(handle);
+                let size = vmo.get_size()?;
+                if size == 0 {
+                    // Zircon returns `ZX_ERR_INVALID_ARGS` for zero-length cache ops.
+                    return Ok(());
+                }
+                vmo.op_range(op, 0, size)
+            })
+            .map_err(|status| from_status_like_fdio!(status))?;
+        Ok(SUCCESS)
     }
 }
 
@@ -3651,6 +3711,142 @@ mod test {
             assert!(fd.node().is_private());
             assert_eq!(fd.node().info().size, *PAGE_SIZE as usize);
             assert!(fd.to_handle(&current_task).expect("to_handle").is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_vmo_dma_buf_ioctl_sync() {
+        spawn_kernel_and_run(async |current_task| {
+            let vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create");
+            let fd = new_remote_file(&current_task, vmo.into(), OpenFlags::RDWR)
+                .expect("new_remote_file");
+
+            let call_sync = |file: &FileHandle, flags: u64| {
+                let sync = linux_uapi::dma_buf_sync { flags };
+                let arg_addr = map_object_anywhere(current_task, &sync);
+                file.ioctl(current_task, linux_uapi::DMA_BUF_IOCTL_SYNC, arg_addr.into())
+            };
+
+            for valid_flags in [
+                u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_READ),
+                u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_WRITE),
+                u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_RW),
+                u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_READ),
+                u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_WRITE),
+                u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_RW),
+            ] {
+                assert_eq!(
+                    call_sync(&fd, valid_flags),
+                    Ok(SUCCESS),
+                    "expected Ok(SUCCESS) for flags {valid_flags:#x}"
+                );
+            }
+
+            for invalid_flags in [
+                0,
+                u64::from(linux_uapi::DMA_BUF_SYNC_END),
+                u64::from(linux_uapi::DMA_BUF_SYNC_READ | (linux_uapi::DMA_BUF_SYNC_END << 1)),
+                u64::MAX,
+            ] {
+                assert_eq!(
+                    call_sync(&fd, invalid_flags),
+                    error!(EINVAL),
+                    "expected EINVAL for flags {invalid_flags:#x}"
+                );
+            }
+
+            assert_eq!(
+                fd.ioctl(current_task, linux_uapi::DMA_BUF_IOCTL_SYNC, 0u64.into()),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                fd.ioctl(current_task, linux_uapi::DMA_BUF_IOCTL_SYNC + 1, 0u64.into()),
+                error!(ENOTTY)
+            );
+
+            // A read-only VMO succeeds because `ZX_VMO_OP_CACHE_CLEAN` and
+            // `ZX_VMO_OP_CACHE_CLEAN_INVALIDATE` only require `ZX_RIGHT_READ`.
+            let ro_vmo = zx::Vmo::create(*PAGE_SIZE)
+                .expect("Vmo::create")
+                .replace_handle(zx::Rights::VMO_DEFAULT - zx::Rights::WRITE)
+                .expect("replace_handle");
+            let ro_fd = new_remote_file(&current_task, ro_vmo.into(), OpenFlags::RDONLY)
+                .expect("new_remote_file read-only");
+            assert_eq!(
+                call_sync(
+                    &ro_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_READ),
+                ),
+                Ok(SUCCESS)
+            );
+            assert_eq!(
+                call_sync(
+                    &ro_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_WRITE),
+                ),
+                Ok(SUCCESS)
+            );
+
+            // A VMO without `ZX_RIGHT_READ` fails cache maintenance with `EACCES`, while
+            // read-only `DMA_BUF_SYNC_END` skips cache maintenance and returns `Ok(SUCCESS)`.
+            let no_read_vmo = zx::Vmo::create(*PAGE_SIZE)
+                .expect("Vmo::create")
+                .replace_handle(zx::Rights::VMO_DEFAULT - zx::Rights::READ)
+                .expect("replace_handle");
+            let no_read_fd = new_remote_file(&current_task, no_read_vmo.into(), OpenFlags::RDWR)
+                .expect("new_remote_file no-read");
+            assert_eq!(
+                call_sync(
+                    &no_read_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_READ),
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                call_sync(
+                    &no_read_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_WRITE),
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                call_sync(
+                    &no_read_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_READ),
+                ),
+                Ok(SUCCESS)
+            );
+
+            // A zero-length VMO returns `Ok(SUCCESS)` early without issuing a cache op.
+            let empty_vmo = zx::Vmo::create(0).expect("Vmo::create");
+            let empty_fd = new_remote_file(&current_task, empty_vmo.into(), OpenFlags::RDWR)
+                .expect("new_remote_file empty");
+            assert_eq!(
+                call_sync(
+                    &empty_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_RW),
+                ),
+                Ok(SUCCESS)
+            );
+
+            // Non-VMO remote zxio handles reject DMA_BUF_IOCTL_SYNC with ENOTTY.
+            let backing_vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create");
+            let zxio = Zxio::create(backing_vmo.into()).expect("Zxio::create");
+            let non_vmo_fd = MemoryRegularFile::new_private_file_with_ops(
+                current_task,
+                Box::new(RemoteZxioFileObject::new(zxio, zx::ObjectType::DEBUGLOG)),
+                0,
+                OpenFlags::RDWR,
+                "[fuchsia:debuglog]",
+            );
+            assert_eq!(
+                call_sync(
+                    &non_vmo_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_RW),
+                ),
+                error!(ENOTTY)
+            );
         })
         .await;
     }
