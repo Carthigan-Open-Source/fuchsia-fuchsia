@@ -1,5 +1,23 @@
 [
     {
+        "kind": "const",
+        "name": "fuchsia.bluetooth/APPEARANCE_CATEGORY_MASK",
+        "type": "uint16",
+        "value": "65472"
+    },
+    {
+        "kind": "const",
+        "name": "fuchsia.bluetooth/APPEARANCE_CATEGORY_SHIFT",
+        "type": "uint8",
+        "value": "6"
+    },
+    {
+        "kind": "const",
+        "name": "fuchsia.bluetooth/APPEARANCE_SUBCATEGORY_MASK",
+        "type": "uint16",
+        "value": "63"
+    },
+    {
         "kind": "struct/member",
         "name": "fuchsia.bluetooth/Address.bytes",
         "ordinal": "2",
@@ -33,6 +51,221 @@
     },
     {
         "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL",
+        "value": "1792"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_ACCESS_DOOR",
+        "value": "1793"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_ACCESS_LOCK",
+        "value": "1796"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_DOOR_LOCK",
+        "value": "1800"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_ELEVATOR",
+        "value": "1797"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_EMERGENCY_EXIT_DOOR",
+        "value": "1795"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_ENTRANCE_GATE",
+        "value": "1799"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_GARAGE_DOOR",
+        "value": "1794"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_LOCKER",
+        "value": "1801"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.ACCESS_CONTROL_WINDOW",
+        "value": "1798"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AIRCRAFT",
+        "value": "2432"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AIRCRAFT_LARGE_PASSENGER",
+        "value": "2436"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AIRCRAFT_LIGHT",
+        "value": "2433"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AIRCRAFT_MICROLIGHT",
+        "value": "2434"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AIRCRAFT_PARAGLIDER",
+        "value": "2435"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AIR_CONDITIONING",
+        "value": "1600"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SINK",
+        "value": "2112"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SINK_BOOKSHELF_SPEAKER",
+        "value": "2115"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SINK_SOUNDBAR",
+        "value": "2114"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SINK_SPEAKERPHONE",
+        "value": "2117"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SINK_STANDALONE_SPEAKER",
+        "value": "2113"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SINK_STANDMOUNTED_SPEAKER",
+        "value": "2116"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE",
+        "value": "2176"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_ALARM",
+        "value": "2178"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_AUDITORIUM",
+        "value": "2185"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_BELL",
+        "value": "2179"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_BROADCASTING_DEVICE",
+        "value": "2181"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_BROADCASTING_ROOM",
+        "value": "2184"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_HORN",
+        "value": "2180"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_KIOSK",
+        "value": "2183"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_MICROPHONE",
+        "value": "2177"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AUDIO_SOURCE_SERVICE_DESK",
+        "value": "2182"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT",
+        "value": "2496"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_AMPLIFIER",
+        "value": "2497"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_BLURAY_PLAYER",
+        "value": "2504"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_CD_PLAYER",
+        "value": "2502"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_DVD_PLAYER",
+        "value": "2503"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_OPTICAL_DISC_PLAYER",
+        "value": "2505"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_RADIO",
+        "value": "2499"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_RECEIVER",
+        "value": "2498"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_SET_TOP_BOX",
+        "value": "2506"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_TUNER",
+        "value": "2500"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.AV_EQUIPMENT_TURNTABLE",
+        "value": "2501"
+    },
+    {
+        "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.BARCODE_SCANNER",
         "value": "704"
     },
@@ -60,6 +293,256 @@
         "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.COMPUTER",
         "value": "128"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_ALL_IN_ONE",
+        "value": "137"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_BLADE_SERVER",
+        "value": "138"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_CONVERTIBLE",
+        "value": "139"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_DESKTOP_WORKSTATION",
+        "value": "129"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_DETACHABLE",
+        "value": "140"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_DOCKING_STATION",
+        "value": "136"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_HANDHELD_PC_PDA_CLAMSHELL",
+        "value": "132"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_IOT_GATEWAY",
+        "value": "141"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_LAPTOP",
+        "value": "131"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_MINI_PC",
+        "value": "142"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_PALM_SIZE_PC_PDA",
+        "value": "133"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_SERVER_CLASS",
+        "value": "130"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_STICK_PC",
+        "value": "143"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_TABLET",
+        "value": "135"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COMPUTER_WEARABLE_COMPUTER_WATCH_SIZE",
+        "value": "134"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE",
+        "value": "1216"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_BATTERY_SWITCH",
+        "value": "1226"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_BUTTON",
+        "value": "1219"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_DIAL",
+        "value": "1229"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_DOUBLE_SWITCH",
+        "value": "1224"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_ENERGY_HARVESTING_SWITCH",
+        "value": "1227"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_MULTI_SWITCH",
+        "value": "1218"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_PUSH_BUTTON",
+        "value": "1228"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_ROTARY_SWITCH",
+        "value": "1221"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_SINGLE_SWITCH",
+        "value": "1223"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_SLIDER",
+        "value": "1220"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_SWITCH",
+        "value": "1217"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_TOUCH_PANEL",
+        "value": "1222"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.CONTROL_DEVICE_TRIPLE_SWITCH",
+        "value": "1225"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE",
+        "value": "5376"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_BAKING_MOLDS",
+        "value": "5395"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_BAKING_TRAY",
+        "value": "5396"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_BRAISING_PAN",
+        "value": "5386"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_CASSEROLE",
+        "value": "5383"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_CREPE_PAN",
+        "value": "5389"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_DUTCH_OVEN",
+        "value": "5384"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_FONDUE",
+        "value": "5391"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_FRYING_PAN",
+        "value": "5382"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_GRILL_PAN_RACLETTE_GRILL_GRIDDLE_PAN",
+        "value": "5385"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_LID",
+        "value": "5392"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_PAELLA_PAN",
+        "value": "5388"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_POT_AND_JUGS",
+        "value": "5377"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_PRESSURE_COOKER",
+        "value": "5378"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_SAUCEPAN",
+        "value": "5381"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_SLOW_COOKER",
+        "value": "5379"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_STEAM_COOKER",
+        "value": "5380"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_TAGINE",
+        "value": "5390"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_WIRED_PROBE",
+        "value": "5393"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_WIRELESS_PROBE",
+        "value": "5394"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.COOKWARE_DEVICE_WOK_PAN",
+        "value": "5387"
     },
     {
         "kind": "enum/member",
@@ -98,8 +581,158 @@
     },
     {
         "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DISPLAY_EQUIPMENT",
+        "value": "2560"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DISPLAY_EQUIPMENT_MONITOR",
+        "value": "2562"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DISPLAY_EQUIPMENT_PROJECTOR",
+        "value": "2563"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DISPLAY_EQUIPMENT_TELEVISION",
+        "value": "2561"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE",
+        "value": "2304"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_CLOTHES_IRON",
+        "value": "2313"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_CLOTHES_STEAMER",
+        "value": "2319"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_COFFEE_MAKER",
+        "value": "2312"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_CURLING_IRON",
+        "value": "2314"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_DRYER",
+        "value": "2311"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_FREEZER",
+        "value": "2306"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_HAIR_DRYER",
+        "value": "2315"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_MICROWAVE",
+        "value": "2308"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_OVEN",
+        "value": "2307"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_REFRIGERATOR",
+        "value": "2305"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_RICE_COOKER",
+        "value": "2318"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_ROBOTIC_VACUUM_CLEANER",
+        "value": "2317"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_TOASTER",
+        "value": "2309"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_VACUUM_CLEANER",
+        "value": "2316"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.DOMESTIC_APPLIANCE_WASHING_MACHINE",
+        "value": "2310"
+    },
+    {
+        "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.EYE_GLASSES",
         "value": "448"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.FAN",
+        "value": "1472"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.FAN_AXIAL",
+        "value": "1474"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.FAN_CEILING",
+        "value": "1473"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.FAN_DESK",
+        "value": "1477"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.FAN_EXHAUST",
+        "value": "1475"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.FAN_PEDESTAL",
+        "value": "1476"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.FAN_WALL",
+        "value": "1478"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.GAMING",
+        "value": "2688"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.GAMING_HOME_VIDEO_GAME_CONSOLE",
+        "value": "2689"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.GAMING_PORTABLE_HANDHELD_CONSOLE",
+        "value": "2690"
     },
     {
         "kind": "enum/member",
@@ -113,6 +746,26 @@
     },
     {
         "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEARING_AID",
+        "value": "2624"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEARING_AID_BEHIND_EAR",
+        "value": "2626"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEARING_AID_COCHLEAR_IMPLANT",
+        "value": "2627"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEARING_AID_IN_EAR",
+        "value": "2625"
+    },
+    {
+        "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.HEART_RATE_SENSOR",
         "value": "832"
     },
@@ -120,6 +773,46 @@
         "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.HEART_RATE_SENSOR_BELT",
         "value": "833"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEATING",
+        "value": "1728"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEATING_AIR_CURTAIN",
+        "value": "1735"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEATING_BOILER",
+        "value": "1730"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEATING_FAN_HEATER",
+        "value": "1734"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEATING_HEAT_PUMP",
+        "value": "1731"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEATING_INFRARED_HEATER",
+        "value": "1732"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEATING_RADIANT_PANEL_HEATER",
+        "value": "1733"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HEATING_RADIATOR",
+        "value": "1729"
     },
     {
         "kind": "enum/member",
@@ -168,13 +861,503 @@
     },
     {
         "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HID_PRESENTATION_REMOTE",
+        "value": "970"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HID_TOUCHPAD",
+        "value": "969"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HUMIDIFIER",
+        "value": "1664"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC",
+        "value": "1536"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_AIR_CURTAIN",
+        "value": "1547"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_BOILER",
+        "value": "1542"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_DE_HUMIDIFIER",
+        "value": "1539"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_FAN_HEATER",
+        "value": "1546"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_HEATER",
+        "value": "1540"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_HEAT_PUMP",
+        "value": "1543"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_HUMIDIFIER",
+        "value": "1538"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_INFRARED_HEATER",
+        "value": "1544"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_RADIANT_PANEL_HEATER",
+        "value": "1545"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_RADIATOR",
+        "value": "1541"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.HVAC_THERMOSTAT",
+        "value": "1537"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_MEASUREMENT_DEVICE",
+        "value": "5248"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_MEASUREMENT_DEVICE_CALIPER",
+        "value": "5250"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_MEASUREMENT_DEVICE_DIAL_INDICATOR",
+        "value": "5251"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_MEASUREMENT_DEVICE_FORCE_GAUGE",
+        "value": "5254"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_MEASUREMENT_DEVICE_HEIGHT_GAUGE",
+        "value": "5253"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_MEASUREMENT_DEVICE_MICROMETER",
+        "value": "5252"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_MEASUREMENT_DEVICE_TORQUE_TESTING_DEVICE",
+        "value": "5249"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS",
+        "value": "5312"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_CLAMPING_COLLET_CHUCK",
+        "value": "5316"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_CLAMPING_JAWS_JAW_CHUCK",
+        "value": "5315"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_CLAMPING_MANDREL",
+        "value": "5317"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_GENERIC_CLAMPING_DEVICE",
+        "value": "5314"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_MACHINE_TOOL_HOLDER",
+        "value": "5313"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_TORQUE_SCREWDRIVER",
+        "value": "5321"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_TORQUE_WRENCH",
+        "value": "5320"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_VISE",
+        "value": "5318"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INDUSTRIAL_TOOLS_ZERO_POINT_CLAMPING_SYSTEM",
+        "value": "5319"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INSULIN_PUMP",
+        "value": "3392"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INSULIN_PUMP_DURABLE_PUMP",
+        "value": "3393"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INSULIN_PUMP_INSULIN_PEN",
+        "value": "3400"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.INSULIN_PUMP_PATCH_PUMP",
+        "value": "3396"
+    },
+    {
+        "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.KEYRING",
         "value": "576"
     },
     {
         "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES",
+        "value": "1408"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_BAY_LIGHT",
+        "value": "1427"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_BOLLARD_WITH_LIGHT",
+        "value": "1419"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_BULB",
+        "value": "1431"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_CABINET_LIGHT",
+        "value": "1412"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_CEILING_LIGHT",
+        "value": "1410"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_DESK_LIGHT",
+        "value": "1413"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_EMERGENCY_EXIT_LIGHT",
+        "value": "1428"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_FLOOD_LIGHT",
+        "value": "1417"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_FLOOR_LIGHT",
+        "value": "1411"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_GARDEN_LIGHT",
+        "value": "1421"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_HIGH_BAY_LIGHT",
+        "value": "1433"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_IN_GROUND_LIGHT",
+        "value": "1416"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_LIGHT_CONTROLLER",
+        "value": "1429"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_LIGHT_DRIVER",
+        "value": "1430"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_LINEAR_LIGHT",
+        "value": "1424"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_LOW_BAY_LIGHT",
+        "value": "1432"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_PATHWAY_LIGHT",
+        "value": "1420"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_PENDANT_LIGHT",
+        "value": "1415"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_POLE_TOP_LIGHT",
+        "value": "1422"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_SHELVES_LIGHT",
+        "value": "1426"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_SPOTLIGHT",
+        "value": "1423"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_STREET_LIGHT",
+        "value": "1425"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_TROFFER_LIGHT",
+        "value": "1414"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_UNDERWATER_LIGHT",
+        "value": "1418"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_FIXTURES_WALL_LIGHT",
+        "value": "1409"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE",
+        "value": "1984"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE_FLUORESCENT_LAMP",
+        "value": "1988"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE_HID_LAMP",
+        "value": "1987"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE_INCANDESCENT_LIGHT_BULB",
+        "value": "1985"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE_LED_ARRAY",
+        "value": "1989"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE_LED_LAMP",
+        "value": "1986"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE_LOW_VOLTAGE_HALOGEN",
+        "value": "1991"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE_MULTI_COLOR_LED_ARRAY",
+        "value": "1990"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.LIGHT_SOURCE_ORGANIC_LIGHT_EMITTING_DIODE_OLED",
+        "value": "1992"
+    },
+    {
+        "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.MEDIA_PLAYER",
         "value": "640"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MEDICATION_DELIVERY",
+        "value": "3456"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_DEVICE",
+        "value": "1856"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_DEVICE_AWNING",
+        "value": "1858"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_DEVICE_BLINDS_OR_SHADES",
+        "value": "1859"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_DEVICE_CURTAINS",
+        "value": "1860"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_DEVICE_MOTORIZED_GATE",
+        "value": "1857"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_DEVICE_SCREEN",
+        "value": "1861"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE",
+        "value": "2240"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_2_WHEELED_VEHICLE",
+        "value": "2243"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_3_WHEELED_VEHICLE",
+        "value": "2247"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_AGRICULTURAL_VEHICLE",
+        "value": "2253"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_BUS",
+        "value": "2251"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_CAMPER_CARAVAN",
+        "value": "2254"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_CAR",
+        "value": "2241"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_LARGE_GOODS_VEHICLE",
+        "value": "2242"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_LIGHT_VEHICLE",
+        "value": "2248"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_MINIBUS",
+        "value": "2250"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_MOPED",
+        "value": "2246"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_MOTORBIKE",
+        "value": "2244"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_QUAD_BIKE",
+        "value": "2249"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_RECREATIONAL_VEHICLE_MOTOR_HOME",
+        "value": "2255"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_SCOOTER",
+        "value": "2245"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.MOTORIZED_VEHICLE_TROLLEY",
+        "value": "2252"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.NETWORK_DEVICE",
+        "value": "1280"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.NETWORK_DEVICE_ACCESS_POINT",
+        "value": "1281"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.NETWORK_DEVICE_MESH_DEVICE",
+        "value": "1282"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.NETWORK_DEVICE_MESH_NETWORK_PROXY",
+        "value": "1283"
     },
     {
         "kind": "enum/member",
@@ -195,6 +1378,56 @@
         "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.PHONE",
         "value": "64"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE",
+        "value": "1920"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_CHARGE_CASE",
+        "value": "1928"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_FLUORESCENT_LAMP_GEAR",
+        "value": "1926"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_HID_LAMP_GEAR",
+        "value": "1927"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_LED_DRIVER",
+        "value": "1925"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_PLUG",
+        "value": "1923"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_POWER_BANK",
+        "value": "1929"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_POWER_OUTLET",
+        "value": "1921"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_POWER_STRIP",
+        "value": "1922"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.POWER_DEVICE_POWER_SUPPLY",
+        "value": "1924"
     },
     {
         "kind": "enum/member",
@@ -235,6 +1468,161 @@
         "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.RUNNING_WALKING_SENSOR_ON_SHOE",
         "value": "1090"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR",
+        "value": "1344"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_AIR_QUALITY",
+        "value": "1346"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_AMBIENT_LIGHT",
+        "value": "1355"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_CARBON_DIOXIDE",
+        "value": "1354"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_CARBON_MONOXIDE",
+        "value": "1353"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_CEILING_MOUNTED",
+        "value": "1364"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_COLOR_LIGHT",
+        "value": "1357"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_CONTACT",
+        "value": "1352"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_ENERGY",
+        "value": "1356"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_ENERGY_METER",
+        "value": "1367"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_FIRE",
+        "value": "1359"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_FLAME_DETECTOR",
+        "value": "1368"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_FLUSH_MOUNTED",
+        "value": "1363"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_HUMIDITY",
+        "value": "1348"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_LEAK",
+        "value": "1349"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_MOTION",
+        "value": "1345"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_MULTI",
+        "value": "1362"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_MULTISENSOR",
+        "value": "1366"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_OCCUPANCY",
+        "value": "1351"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_PROXIMITY",
+        "value": "1361"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_RAIN",
+        "value": "1358"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_SMOKE",
+        "value": "1350"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_TEMPERATURE",
+        "value": "1347"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_VEHICLE_TIRE_PRESSURE",
+        "value": "1369"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_WALL_MOUNTED",
+        "value": "1365"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SENSOR_WIND",
+        "value": "1360"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SIGNAGE",
+        "value": "2752"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SIGNAGE_DIGITAL",
+        "value": "2753"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SIGNAGE_ELECTRONIC_LABEL",
+        "value": "2754"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SPIROMETER",
+        "value": "3520"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.SPIROMETER_HANDHELD",
+        "value": "3521"
     },
     {
         "kind": "enum/member",
@@ -288,8 +1676,48 @@
     },
     {
         "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WATCH_SMARTWATCH",
+        "value": "194"
+    },
+    {
+        "kind": "enum/member",
         "name": "fuchsia.bluetooth/Appearance.WATCH_SPORTS",
         "value": "193"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WEARABLE_AUDIO_DEVICE",
+        "value": "2368"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WEARABLE_AUDIO_DEVICE_EARBUD",
+        "value": "2369"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WEARABLE_AUDIO_DEVICE_HEADPHONES",
+        "value": "2371"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WEARABLE_AUDIO_DEVICE_HEADSET",
+        "value": "2370"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WEARABLE_AUDIO_DEVICE_LEFT_EARBUD",
+        "value": "2373"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WEARABLE_AUDIO_DEVICE_NECK_BAND",
+        "value": "2372"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WEARABLE_AUDIO_DEVICE_RIGHT_EARBUD",
+        "value": "2374"
     },
     {
         "kind": "enum/member",
@@ -297,8 +1725,324 @@
         "value": "3200"
     },
     {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WINDOW_COVERING",
+        "value": "2048"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WINDOW_COVERING_EXTERIOR_SCREEN",
+        "value": "2054"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WINDOW_COVERING_EXTERIOR_SHUTTER",
+        "value": "2053"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WINDOW_COVERING_WINDOW_AWNING",
+        "value": "2051"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WINDOW_COVERING_WINDOW_BLINDS",
+        "value": "2050"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WINDOW_COVERING_WINDOW_CURTAIN",
+        "value": "2052"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/Appearance.WINDOW_COVERING_WINDOW_SHADES",
+        "value": "2049"
+    },
+    {
         "kind": "enum",
         "name": "fuchsia.bluetooth/Appearance",
+        "strictness": "flexible",
+        "type": "uint16"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.ACCESS_CONTROL",
+        "value": "28"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.AIRCRAFT",
+        "value": "38"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.AIR_CONDITIONING",
+        "value": "25"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.AUDIO_SINK",
+        "value": "33"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.AUDIO_SOURCE",
+        "value": "34"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.AV_EQUIPMENT",
+        "value": "39"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.BARCODE_SCANNER",
+        "value": "11"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.BLOOD_PRESSURE",
+        "value": "14"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.CLOCK",
+        "value": "4"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.COMPUTER",
+        "value": "2"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.CONTROL_DEVICE",
+        "value": "19"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.COOKWARE_DEVICE",
+        "value": "84"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.CYCLING",
+        "value": "18"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.DISPLAY",
+        "value": "5"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.DISPLAY_EQUIPMENT",
+        "value": "40"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.DOMESTIC_APPLIANCE",
+        "value": "36"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.EYE_GLASSES",
+        "value": "7"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.FAN",
+        "value": "23"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.GAMING",
+        "value": "42"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.GLUCOSE_METER",
+        "value": "16"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.GLUCOSE_MONITOR",
+        "value": "52"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.HEARING_AID",
+        "value": "41"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.HEART_RATE_SENSOR",
+        "value": "13"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.HEATING",
+        "value": "27"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.HID",
+        "value": "15"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.HUMIDIFIER",
+        "value": "26"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.HVAC",
+        "value": "24"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.INDUSTRIAL_MEASUREMENT_DEVICE",
+        "value": "82"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.INDUSTRIAL_TOOLS",
+        "value": "83"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.INSULIN_PUMP",
+        "value": "53"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.KEYRING",
+        "value": "9"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.LIGHT_FIXTURES",
+        "value": "22"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.LIGHT_SOURCE",
+        "value": "31"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.MEDIA_PLAYER",
+        "value": "10"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.MEDICATION_DELIVERY",
+        "value": "54"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.MOTORIZED_DEVICE",
+        "value": "29"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.MOTORIZED_VEHICLE",
+        "value": "35"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.NETWORK_DEVICE",
+        "value": "20"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.PERSONAL_MOBILITY",
+        "value": "51"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.PHONE",
+        "value": "1"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.POWER_DEVICE",
+        "value": "30"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.PULSE_OXIMETER",
+        "value": "49"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.REMOTE_CONTROL",
+        "value": "6"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.RUNNING_WALKING_SENSOR",
+        "value": "17"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.SENSOR",
+        "value": "21"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.SIGNAGE",
+        "value": "43"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.SPIROMETER",
+        "value": "55"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.SPORTS_ACTIVITY",
+        "value": "81"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.TAG",
+        "value": "8"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.THERMOMETER",
+        "value": "12"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.UNKNOWN",
+        "value": "0"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.WATCH",
+        "value": "3"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.WEARABLE_AUDIO_DEVICE",
+        "value": "37"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.WEIGHT_SCALE",
+        "value": "50"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.bluetooth/AppearanceCategory.WINDOW_COVERING",
+        "value": "32"
+    },
+    {
+        "kind": "enum",
+        "name": "fuchsia.bluetooth/AppearanceCategory",
         "strictness": "flexible",
         "type": "uint16"
     },
