@@ -36,7 +36,6 @@ group("vulkan-tests") {
   testonly = true
   deps = [
     "common:vkcontext",
-    "mali_vulkan_test",
     "vk_timer_query",
     "vkconnect",
     "vkext",

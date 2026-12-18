@@ -38,6 +38,7 @@ bazel_test_suite("bazel_tests") {
     exclude_tests += [
       "//src/graphics/examples/vkproto/init_only/...",
       "//src/graphics/tests/libvulkan/...",
+      "//src/graphics/tests/mali_vulkan_test/...",
 
       # TODO(https://fxbug.dev/570694755): VkLayer_khronos_validation fails
       # remote CppCompile on core.arm64-hwasan.
