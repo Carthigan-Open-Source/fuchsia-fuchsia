@@ -7,13 +7,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Allow dependents to #include transitive public_deps headers without
-# declaring direct dependencies on them.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# Transitively #includes headers from dependencies without declaring direct
-# dependencies on them.
-# @bazel2gn:raw_attribute:check_includes_strict = false
-# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_test_binary(
     name = "child-driver-test",
     srcs = [
@@ -21,7 +14,6 @@ fx_cc_test_binary(
         "//examples/drivers/transport/banjo/v2:child-driver.cc",
         "//examples/drivers/transport/banjo/v2:child-driver.h",
     ],
-    gn_output_name = "banjo_transport_example_test",
     deps = [
         "//examples/drivers/transport/banjo:fuchsia.examples.gizmo_banjo_cpp",
         "//sdk/lib/driver/compat/cpp",

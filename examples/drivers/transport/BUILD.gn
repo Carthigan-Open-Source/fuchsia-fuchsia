@@ -21,7 +21,6 @@ group("hermetic_tests") {
     ":driver-test-package-v1",
     ":zircon-test-package-v1",
     ":zircon-test-package-v2",
-    "banjo/v2/tests:child-driver-hermetic-test-pkg",
     "driver/rust_next:realm-test-pkg",
     "driver/rust_next/child:test-pkg",
     "driver/rust_next/parent:test-pkg",
