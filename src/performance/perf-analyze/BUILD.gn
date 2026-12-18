@@ -14,6 +14,7 @@ perf_analyze_sources = [
   "plugins.py",
   "query.py",
   "result_formatter.py",
+  "trace_health.py",
 ]
 
 python_binary("perf_analyze_bin") {
@@ -74,6 +75,17 @@ if (is_host) {
     deps = [ "//src/performance/lib/tp_shell" ]
   }
 
+  python_host_test("trace_health_test") {
+    main_source = "trace_health_test.py"
+    sources = [
+      "plugins.py",
+      "trace_health.py",
+    ]
+    deps = [ "//src/performance/lib/tp_shell" ]
+    data_sources = [ "test-data/sample_fxt.fxt" ]
+    data_package_name = "test_data"
+  }
+
   python_host_test("plugins_test") {
     main_source = "plugins_test.py"
     sources = [ "plugins.py" ]
@@ -127,6 +139,11 @@ if (is_host) {
     public_deps = [ ":perf_analyze_test($host_toolchain)" ]
   }
 
+  group("trace_health_test") {
+    testonly = true
+    public_deps = [ ":trace_health_test($host_toolchain)" ]
+  }
+
   group("plugins_test") {
     testonly = true
     public_deps = [ ":plugins_test($host_toolchain)" ]
@@ -148,5 +165,6 @@ group("tests") {
     ":perf_analyze_test",
     ":plugins_test",
     ":result_formatter_test",
+    ":trace_health_test",
   ]
 }
