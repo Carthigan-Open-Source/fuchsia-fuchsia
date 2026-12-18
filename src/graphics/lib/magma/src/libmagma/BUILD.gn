@@ -159,6 +159,7 @@ if (is_fuchsia) {
       "//src/power/testing/system-integration/msd-arm-mali:*",
       "//third_party/gfxstream/src/guest:*",
       "//third_party/github.com/ARM-software/HWCPipe:*",
+      "//third_party/github.com/ARM-software/HWCPipe/src:*",
       "//third_party/intel/libva-utils:*",
       "//third_party/intel/media-driver/fuchsia/*",
       "//third_party/mesa-migrating/*",
