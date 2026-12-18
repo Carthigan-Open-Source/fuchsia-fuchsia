@@ -12,7 +12,6 @@
 #include <cstdlib>
 #include <memory>
 
-#include "src/developer/debug/debug_agent/posix/eintr_wrapper.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/shared/buffered_bidi_pipe.h"
 #include "src/developer/debug/shared/logging/logging.h"
@@ -31,12 +30,13 @@
 #include "src/developer/debug/zxdb/console/verbs.h"
 #include "src/developer/debug/zxdb/debug_adapter/server.h"
 #include "src/developer/debug/zxdb/format/output_buffer.h"
-#include "src/developer/debug/zxdb/local_agent.h"
+#include "src/lib/files/eintr_wrapper.h"
 #include "src/lib/fxl/strings/string_printf.h"
 
 #if defined(__linux__) && defined(__x86_64__)
 // Indicates that we can support the local built-in debug agent on this platform.
 #define SUPPORTS_LOCAL_AGENT
+#include "src/developer/debug/zxdb/local_agent.h"
 #endif
 
 namespace zxdb {
