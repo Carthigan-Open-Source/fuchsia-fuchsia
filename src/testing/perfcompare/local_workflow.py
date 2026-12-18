@@ -22,13 +22,15 @@ import tempfile
 import typing
 import urllib.parse
 from collections.abc import Callable, Collection, Sequence, Set
-from typing import Any, NotRequired, TextIO, TypedDict, TypeVar
+from typing import NotRequired, TextIO, TypedDict, TypeVar
 
 import perfcompare
 
 _DEFAULT_STATE_FILE = (
     "/google/data/ro/teams/tq-performance/sample_builds_state.json"
 )
+_SAMPLE_BUCKET = "global.sample"
+_SAMPLE_BUILD_FIELDS = "id,builder,status,create_time,output.properties"
 
 # Matches the links to each test task's CAS outputs in build step summaries,
 # capturing the CAS instance and the root digest of the task's output tree.
@@ -54,19 +56,38 @@ R = TypeVar("R")
 
 class _SampleBuildInfo(TypedDict):
     build_id: str
-    rev_info: dict[str, Any]
-    date: str
+    commit_id: str
+    rev_num: int
 
 
-class _BuildOutputProperties(TypedDict, total=False):
-    perf_dataset_digest: str
-    perfcompare_dataset_digest: str
-    cas_instance: str
-    failed_test_names: Sequence[str]
+_BuildOutputProperties = TypedDict(
+    "_BuildOutputProperties",
+    {
+        "perf_dataset_digest": str,
+        "perfcompare_dataset_digest": str,
+        "cas_instance": str,
+        "failed_test_names": Sequence[str],
+        "got_revision": str,
+        "integration-revision-count": int,
+    },
+    total=False,
+)
 
 
 class _BuildOutput(TypedDict):
     properties: _BuildOutputProperties
+
+
+class _BuildBuilder(TypedDict):
+    project: str
+
+
+class _BuildStatusInfo(TypedDict):
+    id: str
+    builder: _BuildBuilder
+    status: str
+    createTime: str
+    output: _BuildOutput
 
 
 class _BuildStep(TypedDict, total=False):
@@ -76,10 +97,6 @@ class _BuildStep(TypedDict, total=False):
 class _BuildInfo(TypedDict):
     output: _BuildOutput
     steps: NotRequired[Sequence[_BuildStep]]
-
-
-class _BuildStatusInfo(TypedDict, total=False):
-    status: str
 
 
 def _normalize_build_id(build_id: str) -> str:
@@ -105,6 +122,7 @@ def download_baseline(args: argparse.Namespace, out_fh: TextIO) -> None:
         args.out_dir,
         args.state_file,
         out_fh,
+        project=args.project,
     )
 
 
@@ -144,6 +162,18 @@ def extract_metrics(args: argparse.Namespace, out_fh: TextIO) -> None:
     _extract_metrics(args.suite_prefix, args.data_dir, args.out_file, out_fh)
 
 
+def _positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        n = 0
+    if n <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a positive integer (got {value!r})"
+        )
+    return n
+
+
 # TODO(https://github.com/python/cpython/issues/101503): Fix the visibility
 # violation by changing the type specification of "subparsers" to whatever
 # publicly-available type is determined for it to have.
@@ -174,9 +204,9 @@ def register_subparsers(
     subparser.add_argument(
         "-n",
         "--count",
-        type=int,
+        type=_positive_int,
         default=5,
-        help="The number of builds to check (default: 5).",
+        help="The number of builds to check from each source (default: 5).",
     )
     subparser.add_argument(
         "builder_name",
@@ -185,6 +215,12 @@ def register_subparsers(
     subparser.add_argument(
         "out_dir",
         help="The directory to save the downloaded CAS contents into.",
+    )
+    subparser.add_argument(
+        "--project",
+        required=True,
+        choices=("turquoise", "fuchsia"),
+        help="The Buildbucket project name.",
     )
     subparser.add_argument(
         "--state_file",
@@ -244,9 +280,9 @@ def register_subparsers(
     subparser.add_argument(
         "-n",
         "--count",
-        type=int,
+        type=_positive_int,
         default=5,
-        help="Number of sample build entries to check (default: %(default)s).",
+        help="The number of builds to check from each source (default: %(default)s).",
     )
     subparser.add_argument(
         "--state_file",
@@ -333,16 +369,50 @@ def _download_metrics(
         raise RuntimeError(f"Download failed for build {build_id}") from e
 
 
-def _find_sample_build(
+def _get_sample_builds_from_bucket(
+    bb_tool: pathlib.Path,
+    builder: str,
+    project: str,
+    count: int,
+    out_fh: TextIO,
+) -> list[tuple[str, str, _BuildStatusInfo | None]]:
+    """Returns [(create_time, build_id, build_info)] for builds via `bb ls`."""
+    builder_path = f"{project}/{_SAMPLE_BUCKET}/{builder}"
+    print(
+        f"Checking {builder_path} (last {count} builds)...",
+        file=out_fh,
+        flush=True,
+    )
+    cmd = [
+        bb_tool,
+        "ls",
+        "-n",
+        str(count),
+        "-fields",
+        _SAMPLE_BUILD_FIELDS,
+        "-json",
+        builder_path,
+    ]
+    stdout = subprocess.check_output(cmd, text=True)
+    builds = [
+        typing.cast(_BuildStatusInfo, json.loads(line))
+        for line in stdout.splitlines()
+    ]
+    return [(build["createTime"], str(build["id"]), build) for build in builds]
+
+
+def _get_sample_builds_from_state_file(
     bb_tool: pathlib.Path,
     builder: str,
     count: int,
     state_file: str,
     out_fh: TextIO,
-) -> _SampleBuildInfo | None:
-    """Finds the most recent successful sample build for a builder."""
+) -> list[tuple[str, str, _BuildStatusInfo | None]]:
+    """Returns [(date, build_id, build_info)] for builds in state_file."""
+    # Skip missing state.json so environments without access can still
+    # use global.sample builds.
     if not os.path.exists(state_file):
-        raise FileNotFoundError(f"Error: State file not found at {state_file}")
+        return []
 
     with open(state_file) as f:
         state = json.load(f)
@@ -356,36 +426,111 @@ def _find_sample_build(
     sorted_dates = sorted(filtered_dates, reverse=True)
     last_n_dates = sorted_dates[:count]
 
-    out_fh.write(
-        f"Finding most recent successful sample build for {builder} "
-        f"(checking last {count} entries)...\n"
+    print(
+        f"Checking state file {state_file} for {builder} "
+        f"(last {count} entries)...",
+        file=out_fh,
+        flush=True,
     )
-    out_fh.flush()
 
+    date_build_ids = []
     for date in last_n_dates:
         launched = state[date].get("launched", {})
         build_id = launched.get(builder, {}).get("build_id", "")
         if build_id:
-            status = _get_build_status(bb_tool, build_id)
+            date_build_ids.append((date, build_id))
 
-            if status == "SUCCESS":
-                out_fh.write(f"  {date}: {build_id} (SUCCESS)\n")
-                out_fh.flush()
-                return {
-                    "build_id": build_id,
-                    "rev_info": state[date].get("rev_info", {}),
-                    "date": date,
-                }
+    def fetch(
+        entry: tuple[str, str],
+    ) -> tuple[str, str, _BuildStatusInfo | None]:
+        date, build_id = entry
+        return date, build_id, _get_build_details(bb_tool, build_id)
 
-            out_fh.write(f"  {date}: {build_id} ({status}) - Skipping...\n")
-            out_fh.flush()
+    return _parallel_map(fetch, date_build_ids)
 
-    out_fh.write(
-        f"No successful sample build IDs found for {builder} in the last "
-        f"{count} entries.\n"
+
+def _find_sample_build(
+    bb_tool: pathlib.Path,
+    builder: str,
+    count: int,
+    state_file: str,
+    out_fh: TextIO,
+    project: str,
+) -> _SampleBuildInfo | None:
+    """Finds the successful sample build for the most recent revision."""
+    print(
+        f"Finding most recent successful sample build for {builder}...",
+        file=out_fh,
+        flush=True,
     )
-    out_fh.flush()
-    return None
+
+    entries = _get_sample_builds_from_bucket(
+        bb_tool,
+        builder,
+        project=project,
+        count=count,
+        out_fh=out_fh,
+    ) + _get_sample_builds_from_state_file(
+        bb_tool,
+        builder,
+        count=count,
+        state_file=state_file,
+        out_fh=out_fh,
+    )
+
+    candidates: list[_SampleBuildInfo] = []
+    for label, build_id, build_info in entries:
+        if build_info is None:
+            print(
+                f"  {label}: {build_id} (ERROR) - Skipping...",
+                file=out_fh,
+                flush=True,
+            )
+            continue
+        # state_file entries are keyed only by builder name and can belong to
+        # another project whose integration-revision-count is not comparable.
+        build_project = build_info["builder"]["project"]
+        if build_project != project:
+            print(
+                f"  {label}: {build_id} (project {build_project}) - Skipping...",
+                file=out_fh,
+                flush=True,
+            )
+            continue
+        status = build_info["status"]
+        if status != "SUCCESS":
+            print(
+                f"  {label}: {build_id} ({status}) - Skipping...",
+                file=out_fh,
+                flush=True,
+            )
+            continue
+
+        output_props = build_info["output"]["properties"]
+        info: _SampleBuildInfo = {
+            "build_id": str(build_info["id"]),
+            "commit_id": output_props["got_revision"],
+            "rev_num": output_props["integration-revision-count"],
+        }
+        print(
+            f"  {label}: {build_id} (SUCCESS, rev {info['rev_num']})",
+            file=out_fh,
+            flush=True,
+        )
+        candidates.append(info)
+
+    if not candidates:
+        print(
+            f"No successful sample build IDs found for {builder} in the last "
+            f"{count} entries.",
+            file=out_fh,
+            flush=True,
+        )
+        return None
+
+    best = max(candidates, key=lambda c: c["rev_num"])
+    print(f"Selected sample build {best['build_id']}.", file=out_fh, flush=True)
+    return best
 
 
 def _download_baseline(
@@ -395,6 +540,7 @@ def _download_baseline(
     out_dir: str,
     state_file: str,
     out_fh: TextIO,
+    project: str,
 ) -> None:
     sample_build = _find_sample_build(
         bb_tool,
@@ -402,6 +548,7 @@ def _download_baseline(
         count=count,
         state_file=state_file,
         out_fh=out_fh,
+        project=project,
     )
     if sample_build is not None:
         out_fh.write(f"Triggering download to {out_dir}...\n")
@@ -466,6 +613,7 @@ def _perfcompare_cl(
         count=count,
         state_file=state_file,
         out_fh=out_fh,
+        project=project,
     )
     if sample_build is None:
         raise RuntimeError(
@@ -473,14 +621,7 @@ def _perfcompare_cl(
             f"in project '{project}' in the last {count} entries."
         )
 
-    commit_key = "public_commit_id" if project == "fuchsia" else "commit_id"
-    base_revision = sample_build["rev_info"].get(commit_key)
-    if not base_revision:
-        raise RuntimeError(
-            f"Sample build {sample_build['build_id']} does not have a commit ID "
-            f"in state file {state_file}."
-        )
-
+    base_revision = sample_build["commit_id"]
     baseline_build_id = sample_build["build_id"]
 
     out_fh.write(
@@ -861,16 +1002,24 @@ def _parallel_map(fn: Callable[[T], R], items: Collection[T]) -> list[R]:
                 future.cancel()
 
 
-def _get_build_status(bb_tool: pathlib.Path, build_id: str) -> str:
-    """Uses the `bb` tool to get the status of a build."""
+def _get_build_details(
+    bb_tool: pathlib.Path, build_id: str
+) -> _BuildStatusInfo | None:
+    """Uses the `bb` tool to get status and metadata for a build."""
     build_id = _normalize_build_id(build_id)
-    cmd = [bb_tool, "get", "-json", build_id]
+    cmd = [
+        bb_tool,
+        "get",
+        "-fields",
+        _SAMPLE_BUILD_FIELDS,
+        "-json",
+        build_id,
+    ]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        build_info = typing.cast(_BuildStatusInfo, json.loads(result.stdout))
-        return build_info.get("status", "UNKNOWN")
+        return typing.cast(_BuildStatusInfo, json.loads(result.stdout))
     except (subprocess.CalledProcessError, json.JSONDecodeError):
-        return "ERROR"
+        return None
 
 
 def _check_bb_auth(bb_tool: pathlib.Path) -> None:

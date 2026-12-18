@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import io
@@ -59,6 +60,12 @@ def _make_perf_dataset(values: list[float]) -> dict[str, str]:
     }
 
 
+def _commit_id_for_rev(rev_num: int, project: str = "turquoise") -> str:
+    if project == "fuchsia":
+        return f"public_commit_id_{rev_num}"
+    return f"commit_id_{rev_num}"
+
+
 class FakeInfra:
     """In-memory fake for LUCI Infra tools (bb and cas)."""
 
@@ -84,6 +91,9 @@ class FakeInfra:
         dataset_key: str = "perf_dataset_digest",
         status: str = "SUCCESS",
         steps: list[Any] | None = None,
+        builder_path: str = "turquoise/global.try/builder1",
+        create_time: str = "",
+        rev_num: int = 100,
     ) -> None:
         if steps is None:
             steps = []
@@ -91,6 +101,13 @@ class FakeInfra:
             instance = "chromium_swarm"
             digest = f"digest_{build_id}/82"
             properties = {"cas_instance": instance, dataset_key: digest}
+        else:
+            properties = dict(properties)
+        project, bucket, builder_name = builder_path.split("/")
+        properties.setdefault(
+            "got_revision", _commit_id_for_rev(rev_num, project)
+        )
+        properties.setdefault("integration-revision-count", rev_num)
         if perf_dataset is not None:
             instance = properties["cas_instance"]
             digest = properties[dataset_key]
@@ -105,6 +122,13 @@ class FakeInfra:
             "status": status,
             "output": {"properties": properties},
             "steps": steps,
+            "createTime": create_time,
+            "builder_path": builder_path,
+            "builder_info": {
+                "project": project,
+                "bucket": bucket,
+                "builder": builder_name,
+            },
         }
 
     def add_cas_dir(
@@ -155,6 +179,8 @@ class FakeInfra:
             return self._handle_bb_collect(argv[1:])
         if subcommand == "get":
             return self._handle_bb_get(argv[1:])
+        if subcommand == "ls":
+            return self._handle_bb_ls(argv[1:])
         raise AssertionError(f"Unexpected bb subcommand: {subcommand}")
 
     def _handle_bb_add(
@@ -187,7 +213,12 @@ class FakeInfra:
         perf_dataset = self.next_try_build_perf_dataset
         if perf_dataset is None:
             raise AssertionError("next_try_build_perf_dataset must be set")
-        self.add_build(build_id, status="SCHEDULED", perf_dataset=perf_dataset)
+        self.add_build(
+            build_id,
+            status="SCHEDULED",
+            perf_dataset=perf_dataset,
+            builder_path=args.builder,
+        )
         self.builds[build_id]["builder"] = args.builder
         self.builds[build_id]["cl"] = args.cl
         self.builds[build_id]["commit"] = args.commit
@@ -229,6 +260,16 @@ class FakeInfra:
             stderr="",
         )
 
+    @staticmethod
+    def _sample_build_json(build: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": build["id"],
+            "status": build["status"],
+            "output": build["output"],
+            "builder": build["builder_info"],
+            "createTime": build["createTime"],
+        }
+
     def _handle_bb_get(
         self, argv: list[str]
     ) -> subprocess.CompletedProcess[str]:
@@ -236,7 +277,13 @@ class FakeInfra:
             exit_on_error=False, allow_abbrev=False
         )
         parser.add_argument("-json", action="store_true", required=True)
-        parser.add_argument("-fields", choices=("output.properties,steps",))
+        parser.add_argument(
+            "-fields",
+            choices=(
+                "output.properties,steps",
+                "id,builder,status,create_time,output.properties",
+            ),
+        )
         parser.add_argument("build_id")
         args = parser.parse_args(argv)
         if args.build_id.lower().startswith("b"):
@@ -250,11 +297,40 @@ class FakeInfra:
         build = self.builds[args.build_id]
         if args.fields == "output.properties,steps":
             output = {"output": build["output"], "steps": build["steps"]}
+        elif args.fields == "id,builder,status,create_time,output.properties":
+            output = self._sample_build_json(build)
         else:
             output = {"id": build["id"], "status": build["status"]}
         return subprocess.CompletedProcess(
             argv, 0, stdout=json.dumps(output), stderr=""
         )
+
+    def _handle_bb_ls(
+        self, argv: list[str]
+    ) -> subprocess.CompletedProcess[str]:
+        parser = argparse.ArgumentParser(
+            exit_on_error=False, allow_abbrev=False
+        )
+        parser.add_argument("-n", type=int, required=True)
+        parser.add_argument(
+            "-fields",
+            choices=("id,builder,status,create_time,output.properties",),
+            required=True,
+        )
+        parser.add_argument("-json", action="store_true", required=True)
+        parser.add_argument("builders", nargs="+")
+        args = parser.parse_args(argv)
+        matching = [
+            b
+            for b in self.builds.values()
+            if b["builder_path"] in args.builders
+        ]
+        matching.sort(key=lambda b: (b["createTime"], b["id"]), reverse=True)
+        lines = [
+            json.dumps(self._sample_build_json(b)) for b in matching[: args.n]
+        ]
+        stdout = "".join(line + "\n" for line in lines)
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
     def _handle_cas(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
         if not argv:
@@ -349,8 +425,8 @@ class LocalWorkflowTest(TempDirTestCase):
         state_data = {
             "2026-04-09": {
                 "rev_info": {
-                    "commit_id": "commit1",
-                    "public_commit_id": "public_commit1",
+                    "commit_id": "commit_id1_not_used",
+                    "public_commit_id": "public_commit_id1_not_used",
                 },
                 "launched": {
                     "builder1": {"build_id": "1001"},
@@ -358,8 +434,8 @@ class LocalWorkflowTest(TempDirTestCase):
             },
             "2026-04-10": {
                 "rev_info": {
-                    "commit_id": "commit2",
-                    "public_commit_id": "public_commit2",
+                    "commit_id": "commit_id2_not_used",
+                    "public_commit_id": "public_commit_id2_not_used",
                 },
                 "launched": {
                     "builder1": {"build_id": "1002"},
@@ -754,6 +830,8 @@ class LocalWorkflowTest(TempDirTestCase):
         infra = FakeInfra()
         infra.add_build(
             "1003",
+            builder_path="turquoise/global.try/builder2",
+            rev_num=200,
             perf_dataset={"metrics.json": '{"metric": 1.0}'},
         )
         self.enterContext(infra.patch_subprocess_run())
@@ -764,6 +842,8 @@ class LocalWorkflowTest(TempDirTestCase):
         perfcompare.Main(
             [
                 "download_baseline",
+                "--project",
+                "turquoise",
                 "--state_file",
                 self.state_file,
                 "builder2",
@@ -772,13 +852,12 @@ class LocalWorkflowTest(TempDirTestCase):
             stdout,
         )
 
-        expected_file = os.path.join(out_dir, "metrics.json")
-        self.assertTrue(os.path.exists(expected_file))
-        with open(expected_file) as f:
-            self.assertEqual(f.read(), '{"metric": 1.0}')
+        self.assertEqual(
+            self._read_dir_tree(out_dir), {"metrics.json": '{"metric": 1.0}'}
+        )
 
         output = stdout.getvalue()
-        self.assertIn("1003 (SUCCESS)", output)
+        self.assertIn("1003 (SUCCESS, rev 200)", output)
         self.assertIn("Triggering download to", output)
 
     def test_download_baseline_fallback(self):
@@ -787,6 +866,7 @@ class LocalWorkflowTest(TempDirTestCase):
         infra.add_build(
             "1001",
             status="SUCCESS",
+            rev_num=100,
             perf_dataset={"metrics.json": '{"metric": 1.0}'},
         )
         self.enterContext(infra.patch_subprocess_run())
@@ -797,6 +877,8 @@ class LocalWorkflowTest(TempDirTestCase):
         perfcompare.Main(
             [
                 "download_baseline",
+                "--project",
+                "turquoise",
                 "--state_file",
                 self.state_file,
                 "builder1",
@@ -805,14 +887,13 @@ class LocalWorkflowTest(TempDirTestCase):
             stdout,
         )
 
-        expected_file = os.path.join(out_dir, "metrics.json")
-        self.assertTrue(os.path.exists(expected_file))
-        with open(expected_file) as f:
-            self.assertEqual(f.read(), '{"metric": 1.0}')
+        self.assertEqual(
+            self._read_dir_tree(out_dir), {"metrics.json": '{"metric": 1.0}'}
+        )
 
         output = stdout.getvalue()
         self.assertIn("1002 (FAILURE) - Skipping", output)
-        self.assertIn("1001 (SUCCESS)", output)
+        self.assertIn("1001 (SUCCESS, rev 100)", output)
         self.assertIn("Triggering download to", output)
 
     def test_download_baseline_no_successful_build(self):
@@ -827,6 +908,8 @@ class LocalWorkflowTest(TempDirTestCase):
         perfcompare.Main(
             [
                 "download_baseline",
+                "--project",
+                "turquoise",
                 "--state_file",
                 self.state_file,
                 "builder1",
@@ -839,6 +922,277 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertIn("1002 (FAILURE) - Skipping", output)
         self.assertIn("1001 (FAILURE) - Skipping", output)
         self.assertIn("No successful sample build IDs found", output)
+
+    def test_download_baseline_prefers_newer_revision_across_sources(self):
+        # Verifies (in two subtests) that download_baseline picks the build with
+        # the higher integration-revision-count across global.sample and
+        # state.json, even when the other source has a newer createTime.
+        #
+        # Case 1: global.sample has newer integration-revision-count than state_file.
+        # Case 2: state_file has newer integration-revision-count than global.sample,
+        # even when the global.sample build has a newer createTime.
+        cases = [
+            (
+                "global_sample_newer",
+                200,
+                100,
+                "2026-12-02T06:12:00Z",
+                "2002",
+                "2.0",
+            ),
+            (
+                "state_file_newer",
+                150,
+                300,
+                "2026-12-05T06:12:00Z",
+                "1003",
+                "1.0",
+            ),
+        ]
+        for (
+            name,
+            sample_rev,
+            state_rev,
+            sample_ctime,
+            expected_id,
+            expected_val,
+        ) in cases:
+            with self.subTest(name=name):
+                infra = FakeInfra()
+                infra.add_build(
+                    "2001",
+                    status="FAILURE",
+                    builder_path="fuchsia/global.sample/builder2",
+                    create_time="2026-12-03T06:12:00Z",
+                )
+                infra.add_build(
+                    "2002",
+                    builder_path="fuchsia/global.sample/builder2",
+                    create_time=sample_ctime,
+                    rev_num=sample_rev,
+                    perf_dataset={"metrics.json": '{"metric": 2.0}'},
+                )
+                infra.add_build(
+                    "1003",
+                    builder_path="fuchsia/try/builder2",
+                    create_time="2026-12-01T05:00:00Z",
+                    rev_num=state_rev,
+                    perf_dataset={"metrics.json": '{"metric": 1.0}'},
+                )
+                with infra.patch_subprocess_run():
+                    out_dir = self.MakeTempDir()
+                    stdout = io.StringIO()
+                    perfcompare.Main(
+                        [
+                            "download_baseline",
+                            "--project",
+                            "fuchsia",
+                            "--state_file",
+                            self.state_file,
+                            "builder2",
+                            out_dir,
+                        ],
+                        stdout,
+                    )
+
+                    self.assertEqual(
+                        self._read_dir_tree(out_dir),
+                        {"metrics.json": f'{{"metric": {expected_val}}}'},
+                    )
+                    self.assertIn(
+                        f"Selected sample build {expected_id}",
+                        stdout.getvalue(),
+                    )
+
+    def test_download_baseline_from_global_sample_without_state_file(self):
+        # Verifies that download_baseline finds and downloads a sample build
+        # from global.sample when state.json does not exist.
+        infra = FakeInfra()
+        infra.add_build(
+            "2001",
+            builder_path="fuchsia/global.sample/builder_only_in_sample",
+            create_time="2026-12-01T06:12:00Z",
+            rev_num=217000,
+            perf_dataset={"metrics.json": '{"metric": 2.0}'},
+        )
+        missing_state_file = os.path.join(
+            self.MakeTempDir(), "missing_state.json"
+        )
+        self.enterContext(infra.patch_subprocess_run())
+
+        out_dir = self.MakeTempDir()
+        stdout = io.StringIO()
+        perfcompare.Main(
+            [
+                "download_baseline",
+                "--project",
+                "fuchsia",
+                "--state_file",
+                missing_state_file,
+                "builder_only_in_sample",
+                out_dir,
+            ],
+            stdout,
+        )
+
+        self.assertEqual(
+            self._read_dir_tree(out_dir), {"metrics.json": '{"metric": 2.0}'}
+        )
+        self.assertIn("Selected sample build 2001", stdout.getvalue())
+
+    def test_download_baseline_skips_mismatched_project_in_state_file(self):
+        # Verifies that download_baseline skips a state.json entry whose
+        # builder.project (turquoise) does not match --project (fuchsia).
+        infra = FakeInfra()
+        infra.add_build(
+            "1003",
+            builder_path="turquoise/global.try/builder2",
+            status="SUCCESS",
+            rev_num=200,
+            perf_dataset={"metrics.json": '{"metric": 1.0}'},
+        )
+        self.enterContext(infra.patch_subprocess_run())
+
+        out_dir = self.MakeTempDir()
+        stdout = io.StringIO()
+        perfcompare.Main(
+            [
+                "download_baseline",
+                "--project",
+                "fuchsia",
+                "--state_file",
+                self.state_file,
+                "builder2",
+                out_dir,
+            ],
+            stdout,
+        )
+
+        output = stdout.getvalue()
+        self.assertIn("1003 (project turquoise) - Skipping", output)
+        self.assertIn("No successful sample build IDs found", output)
+
+    def test_download_baseline_skips_bb_get_error_in_state_file(self):
+        # Verifies that download_baseline skips a state.json entry whose
+        # build ID fails `bb get` and falls back to an earlier entry.
+        infra = FakeInfra()
+        # Omit build 1002 so `bb get 1002` fails.
+        infra.add_build(
+            "1001",
+            status="SUCCESS",
+            rev_num=100,
+            perf_dataset={"metrics.json": '{"metric": 1.0}'},
+        )
+        self.enterContext(infra.patch_subprocess_run())
+
+        out_dir = self.MakeTempDir()
+        stdout = io.StringIO()
+        perfcompare.Main(
+            [
+                "download_baseline",
+                "--project",
+                "turquoise",
+                "--state_file",
+                self.state_file,
+                "builder1",
+                out_dir,
+            ],
+            stdout,
+        )
+
+        self.assertEqual(
+            self._read_dir_tree(out_dir), {"metrics.json": '{"metric": 1.0}'}
+        )
+        output = stdout.getvalue()
+        self.assertIn("1002 (ERROR) - Skipping", output)
+        self.assertIn("1001 (SUCCESS, rev 100)", output)
+
+    def test_download_baseline_count_limit(self):
+        # Verifies that -n/--count limits how many builds are checked in each
+        # source (global.sample and state.json) before stopping.
+        infra = FakeInfra()
+        infra.add_build(
+            "2002",
+            status="FAILURE",
+            builder_path="turquoise/global.sample/builder1",
+            create_time="2026-12-02T06:12:00Z",
+        )
+        infra.add_build(
+            "2001",
+            status="SUCCESS",
+            builder_path="turquoise/global.sample/builder1",
+            create_time="2026-12-01T06:12:00Z",
+            rev_num=50,
+            perf_dataset={"metrics.json": '{"metric": 2.0}'},
+        )
+        infra.add_build("1002", status="FAILURE")
+        infra.add_build(
+            "1001",
+            status="SUCCESS",
+            rev_num=100,
+            perf_dataset={"metrics.json": '{"metric": 1.0}'},
+        )
+        self.enterContext(infra.patch_subprocess_run())
+
+        out_dir = self.MakeTempDir()
+        stdout = io.StringIO()
+        perfcompare.Main(
+            [
+                "download_baseline",
+                "--project",
+                "turquoise",
+                "--state_file",
+                self.state_file,
+                "-n",
+                "1",
+                "builder1",
+                out_dir,
+            ],
+            stdout,
+        )
+
+        self.assertEqual(self._read_dir_tree(out_dir), {})
+        output = stdout.getvalue()
+        self.assertIn("2002 (FAILURE) - Skipping", output)
+        self.assertIn("1002 (FAILURE) - Skipping", output)
+        self.assertNotIn("2001", output)
+        self.assertNotIn("1001", output)
+        self.assertIn("No successful sample build IDs found", output)
+
+    def test_count_rejects_non_positive(self):
+        # Verifies that --count rejects 0, negative, and non-integer values in
+        # both download_baseline and perfcompare_cl.
+        infra = FakeInfra()
+        self.enterContext(infra.patch_subprocess_run())
+        cases = [
+            [
+                "download_baseline",
+                "--project",
+                "turquoise",
+                "builder1",
+                self.MakeTempDir(),
+            ],
+            [
+                "perfcompare_cl",
+                "--builder",
+                "builder1",
+                "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
+            ],
+        ]
+        for base_cmd in cases:
+            for count_arg in ("0", "-1", "abc"):
+                with (
+                    self.subTest(subcommand=base_cmd[0], count=count_arg),
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    with self.assertRaises(SystemExit):
+                        perfcompare.Main(
+                            [*base_cmd, "--count", count_arg], io.StringIO()
+                        )
+                    self.assertIn(
+                        f"must be a positive integer (got {count_arg!r})",
+                        stderr.getvalue(),
+                    )
 
     def test_extract_metrics(self):
         data_dir = self.MakeTempDir()
@@ -988,20 +1342,24 @@ class LocalWorkflowTest(TempDirTestCase):
         cases = [
             (
                 "turquoise",
-                "commit2",
                 "turquoise-internal.googlesource.com",
                 "turquoise/global.try/builder2",
             ),
             (
                 "fuchsia",
-                "public_commit2",
                 "fuchsia.googlesource.com",
                 "fuchsia/try/builder2",
             ),
         ]
-        for project, revision, host, builder_target in cases:
+        for project, host, builder_target in cases:
+            revision = _commit_id_for_rev(200, project)
             infra = FakeInfra()
-            infra.add_build("1003", status="SUCCESS")
+            infra.add_build(
+                "1003",
+                builder_path=f"{project}/global.try/builder2",
+                status="SUCCESS",
+                rev_num=200,
+            )
             with (
                 self.subTest(project=project),
                 infra.patch_subprocess_run(),
@@ -1051,7 +1409,11 @@ class LocalWorkflowTest(TempDirTestCase):
             baseline_dataset = _make_perf_dataset([10.0, 10.1])
             try_dataset = _make_perf_dataset([20.0, 20.1])
             infra.add_build(
-                "1003", status="SUCCESS", perf_dataset=baseline_dataset
+                "1003",
+                builder_path="turquoise/global.try/builder2",
+                status="SUCCESS",
+                rev_num=200,
+                perf_dataset=baseline_dataset,
             )
             infra.next_try_build_perf_dataset = try_dataset
             with (
@@ -1088,12 +1450,21 @@ class LocalWorkflowTest(TempDirTestCase):
                             "properties": {
                                 "cas_instance": "chromium_swarm",
                                 "perf_dataset_digest": "digest_5001/82",
+                                "got_revision": "commit_id_100",
+                                "integration-revision-count": 100,
                             }
                         },
                         "steps": [],
+                        "createTime": "",
+                        "builder_path": "turquoise/global.try/builder2",
+                        "builder_info": {
+                            "project": "turquoise",
+                            "bucket": "global.try",
+                            "builder": "builder2",
+                        },
                         "builder": "turquoise/global.try/builder2",
                         "cl": "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
-                        "commit": "https://turquoise-internal.googlesource.com/integration/+/commit2",
+                        "commit": "https://turquoise-internal.googlesource.com/integration/+/commit_id_200",
                         "ref": "refs/heads/main",
                         "tags": ["perfcompare_with_cl:"],
                         "input_properties": {
@@ -1133,7 +1504,11 @@ class LocalWorkflowTest(TempDirTestCase):
 
     def test_perfcompare_cl_no_successful_sample_build(self):
         infra = FakeInfra()
-        infra.add_build("1003", status="FAILURE")
+        infra.add_build(
+            "1003",
+            builder_path="turquoise/global.try/builder2",
+            status="FAILURE",
+        )
         self.enterContext(infra.patch_subprocess_run())
         with self.assertRaisesRegex(
             RuntimeError,
@@ -1153,33 +1528,45 @@ class LocalWorkflowTest(TempDirTestCase):
                 io.StringIO(),
             )
 
-    def test_perfcompare_cl_missing_commit_id(self):
-        state_file = os.path.join(self.MakeTempDir(), "state.json")
-        WriteJsonFile(
-            state_file,
-            {"2026-04-10": {"launched": {"builder1": {"build_id": "1001"}}}},
-        )
-
+    def test_perfcompare_cl_from_global_sample_without_state_file(self):
+        # Verifies that perfcompare_cl uses a baseline build from global.sample
+        # (and passes its got_revision to bb add) when state.json does not
+        # exist.
         infra = FakeInfra()
-        infra.add_build("1001", status="SUCCESS")
+        baseline_dataset = _make_perf_dataset([10.0, 10.1])
+        try_dataset = _make_perf_dataset([20.0, 20.1])
+        infra.add_build(
+            "2002",
+            builder_path="fuchsia/global.sample/builder2",
+            create_time="2026-12-02T06:12:00Z",
+            rev_num=217000,
+            perf_dataset=baseline_dataset,
+        )
+        infra.next_try_build_perf_dataset = try_dataset
+        missing_state_file = os.path.join(
+            self.MakeTempDir(), "missing_state.json"
+        )
         self.enterContext(infra.patch_subprocess_run())
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "Sample build 1001 does not have a commit ID in state file",
-        ):
-            perfcompare.Main(
-                [
-                    "perfcompare_cl",
-                    "--builder",
-                    "builder1",
-                    "--project",
-                    "turquoise",
-                    "--state_file",
-                    state_file,
-                    "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
-                ],
-                io.StringIO(),
-            )
+
+        stdout = io.StringIO()
+        perfcompare.Main(
+            [
+                "perfcompare_cl",
+                "--builder",
+                "builder2",
+                "--project",
+                "fuchsia",
+                "--state_file",
+                missing_state_file,
+                "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
+            ],
+            stdout,
+        )
+        self.assertEqual(
+            infra.builds["5001"]["commit"],
+            "https://fuchsia.googlesource.com/integration/+/public_commit_id_217000",
+        )
+        self.assertIn("Selected sample build 2002", stdout.getvalue())
 
 
 if __name__ == "__main__":
