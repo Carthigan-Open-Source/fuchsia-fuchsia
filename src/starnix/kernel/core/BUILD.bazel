@@ -229,6 +229,7 @@ rustc_library(
         "vfs/socket/socket_netlink.rs",
         "vfs/socket/socket_types.rs",
         "vfs/socket/socket_unix.rs",
+        "vfs/socket/socket_unix_kernel.rs",
         "vfs/socket/syscalls.rs",
         "vfs/splice.rs",
         "vfs/symlink_node.rs",

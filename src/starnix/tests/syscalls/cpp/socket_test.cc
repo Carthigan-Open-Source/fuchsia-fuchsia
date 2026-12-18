@@ -5137,4 +5137,86 @@ TEST(UnixSocket, StreamZeroLengthSendValidatesErrors) {
               SyscallFailsWithErrno(EPIPE));
 }
 
+TEST(UnixSocket, DatagramConnectTypeMismatchUsesPeerAddress) {
+  test_helper::ScopedTempDir temp_dir;
+  auto make_path_addr = [](const std::string& path, struct sockaddr_un* addr) -> socklen_t {
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    EXPECT_LT(path.size(), sizeof(addr->sun_path));
+    size_t copy_len = std::min(path.size(), sizeof(addr->sun_path) - 1);
+    memcpy(addr->sun_path, path.data(), copy_len);
+    return static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + copy_len + 1);
+  };
+
+  for (bool listen_server : {false, true}) {
+    SCOPED_TRACE(listen_server ? "listening_server" : "bound_server");
+
+    fbl::unique_fd abstract_stream(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_THAT(abstract_stream.get(), SyscallSucceeds());
+    struct sockaddr_un abstract_srv_addr = {};
+    socklen_t abstract_srv_len = MakeAbstractUnixAddr(
+        fxl::StringPrintf("starnix_dgram_mismatch_srv_%d_%d", getpid(), listen_server ? 1 : 0),
+        &abstract_srv_addr);
+    ASSERT_THAT(bind(abstract_stream.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                     abstract_srv_len),
+                SyscallSucceeds());
+
+    fbl::unique_fd path_stream(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_THAT(path_stream.get(), SyscallSucceeds());
+    struct sockaddr_un path_srv_addr = {};
+    std::string srv_path =
+        fxl::StringPrintf("%s/stream_%d", temp_dir.path().c_str(), listen_server ? 1 : 0);
+    socklen_t path_srv_len = make_path_addr(srv_path, &path_srv_addr);
+    ASSERT_THAT(
+        bind(path_stream.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr), path_srv_len),
+        SyscallSucceeds());
+
+    if (listen_server) {
+      ASSERT_THAT(listen(abstract_stream.get(), 1), SyscallSucceeds());
+      ASSERT_THAT(listen(path_stream.get(), 1), SyscallSucceeds());
+    }
+
+    // Unbound datagram client: abstract stream peer -> ECONNREFUSED, path stream peer ->
+    // EPROTOTYPE.
+    fbl::unique_fd unbound_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(unbound_dgram.get(), SyscallSucceeds());
+    EXPECT_THAT(connect(unbound_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                        abstract_srv_len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+    EXPECT_THAT(connect(unbound_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr),
+                        path_srv_len),
+                SyscallFailsWithErrno(EPROTOTYPE));
+
+    // Abstract-bound datagram client connecting to a path-bound stream peer must still return
+    // EPROTOTYPE (determined by the peer's address, not the client's).
+    fbl::unique_fd abstract_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(abstract_dgram.get(), SyscallSucceeds());
+    struct sockaddr_un abstract_cli_addr = {};
+    socklen_t abstract_cli_len = MakeAbstractUnixAddr(
+        fxl::StringPrintf("starnix_dgram_mismatch_cli_%d_%d", getpid(), listen_server ? 1 : 0),
+        &abstract_cli_addr);
+    ASSERT_THAT(bind(abstract_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_cli_addr),
+                     abstract_cli_len),
+                SyscallSucceeds());
+    EXPECT_THAT(connect(abstract_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr),
+                        path_srv_len),
+                SyscallFailsWithErrno(EPROTOTYPE));
+
+    // Path-bound datagram client connecting to an abstract stream peer must still return
+    // ECONNREFUSED (determined by the peer's address, not the client's).
+    fbl::unique_fd path_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(path_dgram.get(), SyscallSucceeds());
+    struct sockaddr_un path_cli_addr = {};
+    std::string cli_path =
+        fxl::StringPrintf("%s/dgram_%d", temp_dir.path().c_str(), listen_server ? 1 : 0);
+    socklen_t path_cli_len = make_path_addr(cli_path, &path_cli_addr);
+    ASSERT_THAT(
+        bind(path_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_cli_addr), path_cli_len),
+        SyscallSucceeds());
+    EXPECT_THAT(connect(path_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                        abstract_srv_len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+  }
+}
+
 }  // namespace

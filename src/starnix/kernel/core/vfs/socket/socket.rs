@@ -5,13 +5,16 @@
 use super::{
     SocketAddress, SocketBpfState, SocketDomain, SocketDomainRegistry, SocketFile,
     SocketMessageFlags, SocketProtocol, SocketShutdownFlags, SocketType, UnixSocket,
-    ZxioBackedSocket, new_netlink_socket,
+    ZxioBackedSocket, new_netlink_socket, socket_fs,
 };
 use crate::mm::MemoryAccessorExt;
 use crate::security;
 use crate::task::{CurrentTask, EventHandler, WaitCanceler, Waiter};
 use crate::vfs::buffers::{AncillaryData, InputBuffer, MessageReadInfo, OutputBuffer};
-use crate::vfs::{BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FsNodeHandle};
+use crate::vfs::{
+    Anon, BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FsNodeFlags, FsNodeHandle,
+    FsNodeInfo,
+};
 use starnix_logging::track_stub;
 use starnix_sync::{LockDepMutex, SocketStateLock};
 use starnix_syscalls::{SyscallArg, SyscallResult};
@@ -20,6 +23,7 @@ use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::as_any::AsAny;
 use starnix_uapi::auth::{CAP_NET_ADMIN, CAP_NET_RAW};
 use starnix_uapi::errors::{ENOTTY, Errno};
+use starnix_uapi::file_mode::mode;
 use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
@@ -251,7 +255,8 @@ pub struct Socket {
     state: LockDepMutex<SocketState, SocketStateLock>,
 
     /// Reference to the [`crate::vfs::FsNode`] to which this `Socket` is attached.
-    /// Uninitialized until the `Socket` is wrapped into a [`crate::vfs::FileObject`].
+    /// Uninitialized until attached via `Socket::attach_fs_node` (either directly or when wrapped
+    /// into a [`crate::vfs::FileObject`]).
     fs_node: OnceLock<FsNodeHandle>,
 
     /// Security module state associated with this socket. Note that the socket's security label is
@@ -470,8 +475,30 @@ impl Socket {
         })
     }
 
-    pub(super) fn set_fs_node(&self, node: &FsNodeHandle) {
+    /// Attaches a `sockfs` [`crate::vfs::FsNode`] to this socket and runs the post-create security
+    /// hook.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a `sockfs` node is already attached.
+    pub(super) fn attach_fs_node(
+        &self,
+        current_task: &CurrentTask,
+        kernel_private: bool,
+    ) -> Result<FsNodeHandle, Errno> {
+        let fs = socket_fs(current_task.kernel());
+        security::file_system_resolve_security(current_task, &fs)?;
+        let mode = mode!(IFSOCK, 0o777);
+        let flags = if kernel_private { FsNodeFlags::IS_PRIVATE } else { FsNodeFlags::empty() };
+        let node = fs.create_node_with_flags(
+            None,
+            Anon::new_for_socket(),
+            FsNodeInfo::new(mode, current_task.current_fscred()),
+            flags,
+        );
         assert!(self.fs_node.set(node.clone()).is_ok());
+        security::socket_post_create(current_task, self);
+        Ok(node)
     }
 
     /// Returns the Socket that this FileHandle refers to. If this file is not a socket file,

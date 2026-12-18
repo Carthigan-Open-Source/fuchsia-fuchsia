@@ -2,6 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#[path = "socket_unix_kernel.rs"]
+mod kernel;
+use kernel::KernelUnixSocket;
+pub use kernel::{KernelUnixSocketHandler, new_kernel_unix_datagram_socket};
+
 use crate::bpf::context::EbpfRunContextImpl;
 use crate::bpf::fs::get_bpf_object;
 use crate::bpf::map::LinkedBpfMap;
@@ -45,6 +50,7 @@ use starnix_uapi::{
     SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SOL_SOCKET, errno, error, gid_t, socklen_t, uapi, ucred,
     uid_t,
 };
+use std::mem::replace;
 use std::sync::Arc;
 use zerocopy::IntoBytes;
 
@@ -82,6 +88,21 @@ pub struct UnixSocket {
     ///
     /// Only allocated for non-connection-oriented sockets (`SOCK_DGRAM` / `SOCK_RAW`).
     peer_write_waiters: Option<WaitQueue>,
+}
+
+enum UnixPeer<'a> {
+    Unix(&'a UnixSocket),
+    Kernel(&'a KernelUnixSocket),
+}
+
+fn as_unix_peer(socket: &Socket) -> UnixPeer<'_> {
+    if let Some(unix) = socket.downcast_socket::<UnixSocket>() {
+        UnixPeer::Unix(unix)
+    } else if let Some(kernel) = socket.downcast_socket::<KernelUnixSocket>() {
+        UnixPeer::Kernel(kernel)
+    } else {
+        panic!("AF_UNIX peer has unexpected SocketOps type")
+    }
 }
 
 /// Targets to notify when write space becomes available (or a datagram receiver closes).
@@ -331,7 +352,14 @@ impl UnixSocket {
         current_task: &CurrentTask,
         peer: &SocketHandle,
     ) -> Result<(), Errno> {
-        let unix_socket_peer = downcast_socket_to_unix(peer);
+        let unix_socket_peer = match as_unix_peer(peer) {
+            UnixPeer::Kernel(_) => {
+                let peer_address = peer.getsockname().ok();
+                self.check_type_for_connect(socket, peer, &peer_address)?;
+                return error!(ECONNREFUSED);
+            }
+            UnixPeer::Unix(unix_socket_peer) => unix_socket_peer,
+        };
         if std::ptr::eq(self, unix_socket_peer) {
             return match self.lock().state {
                 UnixSocketState::Listening(_) => error!(EINVAL),
@@ -399,29 +427,36 @@ impl UnixSocket {
         current_task: &CurrentTask,
         peer: &SocketHandle,
     ) -> Result<(), Errno> {
-        {
-            let unix_socket = socket.downcast_socket::<UnixSocket>().unwrap();
-            let peer_inner = unix_socket.lock();
-            self.check_type_for_connect(socket, peer, &peer_inner.address)?;
+        if socket.domain != peer.domain || socket.socket_type != peer.socket_type {
+            let peer_address = peer.getsockname().ok();
+            self.check_type_for_connect(socket, peer, &peer_address)?;
         }
         security::unix_may_send(current_task, socket, peer)?;
-        let (old_peer, notify_pollout) = {
-            let mut locked = self.lock_with(downcast_socket_to_unix(peer));
-            let old_peer = match std::mem::replace(
-                &mut locked.first_mut().state,
-                UnixSocketState::Connected(peer.clone()),
-            ) {
-                UnixSocketState::Connected(old_peer) if !Arc::ptr_eq(&old_peer, peer) => {
-                    Some(old_peer)
-                }
-                _ => None,
-            };
-            let notify_pollout = Self::update_peer_write_waiter(
-                &self.waiters,
-                locked.second_mut(),
-                old_peer.is_some(),
-            );
-            (old_peer, notify_pollout)
+        let peer_kind = as_unix_peer(peer);
+        let replace_peer = |inner: &mut UnixSocketInner| match replace(
+            &mut inner.state,
+            UnixSocketState::Connected(peer.clone()),
+        ) {
+            UnixSocketState::Connected(old_peer) if !Arc::ptr_eq(&old_peer, peer) => Some(old_peer),
+            _ => None,
+        };
+        let (old_peer, notify_pollout) = match peer_kind {
+            UnixPeer::Kernel(_) => {
+                let mut inner = self.lock();
+                let old_peer = replace_peer(&mut inner);
+                let notify_pollout = old_peer.is_some();
+                (old_peer, notify_pollout)
+            }
+            UnixPeer::Unix(unix_peer) => {
+                let mut locked = self.lock_with(unix_peer);
+                let old_peer = replace_peer(locked.first_mut());
+                let notify_pollout = Self::update_peer_write_waiter(
+                    &self.waiters,
+                    locked.second_mut(),
+                    old_peer.is_some(),
+                );
+                (old_peer, notify_pollout)
+            }
         };
         if let Some(old_peer) = old_peer {
             self.unregister_write_waiter_if_not_peer(&old_peer);
@@ -510,9 +545,10 @@ impl UnixSocket {
                 return 0;
             }
         };
-        let unix_socket = downcast_socket_to_unix(&peer);
-        let capacity = unix_socket.lock().messages.capacity();
-        capacity
+        match as_unix_peer(&peer) {
+            UnixPeer::Unix(unix_socket) => unix_socket.lock().messages.capacity(),
+            UnixPeer::Kernel(_) => SOCKET_DEFAULT_SIZE,
+        }
     }
 
     fn set_send_capacity(&self, requested_capacity: usize) {
@@ -523,8 +559,9 @@ impl UnixSocket {
                 return;
             }
         };
-        let unix_socket = downcast_socket_to_unix(&peer);
-        unix_socket.set_messages_capacity(peer.socket_type, requested_capacity);
+        if let UnixPeer::Unix(unix_socket) = as_unix_peer(&peer) {
+            unix_socket.set_messages_capacity(peer.socket_type, requested_capacity);
+        }
     }
 
     fn get_linger(&self) -> uapi::linger {
@@ -731,14 +768,20 @@ impl UnixSocket {
     }
 
     fn register_write_waiter_if_peer(&self, peer: &SocketHandle) {
-        let mut locked = self.lock_with(downcast_socket_to_unix(peer));
+        let UnixPeer::Unix(unix_peer) = as_unix_peer(peer) else {
+            return;
+        };
+        let mut locked = self.lock_with(unix_peer);
         if locked.first().peer().is_some_and(|p| Arc::ptr_eq(p, peer)) {
             locked.second_mut().register_write_waiter(&self.waiters);
         }
     }
 
     fn unregister_write_waiter_if_not_peer(&self, old_peer: &SocketHandle) {
-        let mut locked = self.lock_with(downcast_socket_to_unix(old_peer));
+        let UnixPeer::Unix(unix_peer) = as_unix_peer(old_peer) else {
+            return;
+        };
+        let mut locked = self.lock_with(unix_peer);
         if !locked.first().peer().is_some_and(|p| Arc::ptr_eq(p, old_peer)) {
             locked.second_mut().unregister_write_waiter(&self.waiters);
         }
@@ -992,15 +1035,30 @@ impl SocketOps for UnixSocket {
             (None, None) => return error!(ENOTCONN),
         };
 
-        let dgram_security = if socket.socket_type == SocketType::Datagram {
+        if socket.socket_type == SocketType::Datagram {
             security::unix_may_send(current_task, socket, &peer)?;
+        }
+
+        let unix_socket = match as_unix_peer(&peer) {
+            UnixPeer::Kernel(kernel_peer) => {
+                if socket.socket_type != SocketType::Datagram {
+                    return error!(EPROTOTYPE);
+                }
+                if !ancillary_data.is_empty() {
+                    return error!(EOPNOTSUPP);
+                }
+                return kernel_peer.dispatch_write(current_task, data);
+            }
+            UnixPeer::Unix(unix_socket) => unix_socket,
+        };
+
+        let dgram_security = if socket.socket_type == SocketType::Datagram {
             security::socket_getpeersec_dgram(current_task, socket)
         } else {
             None
         };
 
         let peer_unaccepted = peer.fs_node().is_none();
-        let unix_socket = downcast_socket_to_unix(&peer);
         let mut new_wait_canceler = None;
         let write_result = {
             let mut peer = unix_socket.lock();
@@ -1133,16 +1191,23 @@ impl SocketOps for UnixSocket {
         };
 
         if let Some(peer) = peer {
-            let unix_socket = downcast_socket_to_unix(&peer);
-            let peer_inner = unix_socket.lock();
+            match as_unix_peer(&peer) {
+                UnixPeer::Kernel(_) => {
+                    events |= FdEvents::POLLOUT;
+                }
+                UnixPeer::Unix(unix_socket) => {
+                    let peer_inner = unix_socket.lock();
 
-            // Connection-oriented sockets mirror peer shutdown and closure onto local flags
-            // atomically with `pending_error`. For datagram sockets, a closed peer becomes
-            // immediately writable (producing `ECONNREFUSED` on send) without asserting `POLLHUP`.
-            if (!connection_oriented && matches!(peer_inner.state, UnixSocketState::Closed))
-                || peer_inner.messages.available_capacity() > 0
-            {
-                events |= FdEvents::POLLOUT;
+                    // Connection-oriented sockets mirror peer shutdown and closure onto local flags
+                    // atomically with `pending_error`. For datagram sockets, a closed peer becomes
+                    // immediately writable (producing `ECONNREFUSED` on send) without asserting
+                    // `POLLHUP`.
+                    if (!connection_oriented && matches!(peer_inner.state, UnixSocketState::Closed))
+                        || peer_inner.messages.available_capacity() > 0
+                    {
+                        events |= FdEvents::POLLOUT;
+                    }
+                }
             }
         }
 
