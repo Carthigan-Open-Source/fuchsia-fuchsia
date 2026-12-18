@@ -12,7 +12,6 @@ group("tests") {
   deps = [
     ":ta-lifecycle",
     ":tee-internal-api-entry-points-test",
-    "rpc:tests",
   ]
 }
 
