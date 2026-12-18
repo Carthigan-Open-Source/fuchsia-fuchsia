@@ -20,16 +20,6 @@ use tokio::process::{ChildStderr, ChildStdout};
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 struct ConnectionInfo {
     ssh_connection: String,
-    #[serde(default)]
-    overnet_id: Option<u64>,
-    #[serde(default)]
-    compatibility: Option<LegacyCompatInfo>,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-struct LegacyCompatInfo {
-    #[serde(default)]
-    overnet_id: Option<u64>,
 }
 
 pub const BUFSIZE: usize = 1024;
@@ -127,9 +117,7 @@ pub async fn read_ssh_line_with_timeouts<R: AsyncBufRead + Unpin>(
     }
 }
 
-fn parse_ssh_connection_legacy(
-    line: &str,
-) -> std::result::Result<(String, Option<u64>), ParseSshConnectionError> {
+fn parse_ssh_connection_legacy(line: &str) -> std::result::Result<String, ParseSshConnectionError> {
     let mut parts = line.split(" ");
     // The first part should be our anchor.
     let parse_err = |msg: &str| {
@@ -169,13 +157,13 @@ fn parse_ssh_connection_legacy(
         return Err(parse_err("Extra data"));
     }
 
-    Ok((client_address.to_string(), None))
+    Ok(client_address.to_string())
 }
 
 async fn parse_ssh_connection<R: AsyncBufRead + Unpin>(
     stdout: &mut R,
     ctx: &EnvironmentContext,
-) -> std::result::Result<(String, Option<u64>), ParseSshConnectionError> {
+) -> std::result::Result<String, ParseSshConnectionError> {
     let line = read_ssh_line_with_timeouts(stdout).await?;
     if line.is_empty() {
         log::error!("Failed to read first line from stdout");
@@ -244,7 +232,7 @@ pub async fn parse_ssh_output(
     stdout: &mut BufReader<ChildStdout>,
     stderr: &mut BufReader<ChildStderr>,
     ctx: &EnvironmentContext,
-) -> std::result::Result<(HostAddr, Option<u64>), PipeError> {
+) -> std::result::Result<HostAddr, PipeError> {
     let mut stderr_err = None;
     let conn_res = {
         let mut parse_stdout = std::pin::pin!(parse_ssh_connection(stdout, ctx));
@@ -272,14 +260,7 @@ pub async fn parse_ssh_output(
         }
     };
     let res = match conn_res.context("reading ssh connection") {
-        Ok((addr, overnet_id)) => {
-            if overnet_id.is_none() {
-                log::info!(
-                    "Did not receive overnet_id from remote host, presumably it is an old device. Warning: without the overnet_id we cannot determine whether this connection is to an already-known target"
-                );
-            }
-            (Some(HostAddr(addr)), overnet_id)
-        }
+        Ok(addr) => Some(HostAddr(addr)),
         Err(e) => {
             // Upon a successful connection, OpenSSH sets several environment variables.
             // SSH_CONNECTION shows the address of the client, the outgoing port on the client,
@@ -289,18 +270,18 @@ pub async fn parse_ssh_output(
             log::debug!("Failed to parse ssh connection from stdout: {:?}", e);
             let error_message = format!("Could not parse the client address from $SSH_CONNECTION.");
             log::warn!("{error_message}");
-            (None, None)
+            None
         }
     };
     // Check for early exit.
-    if let (Some(addr), overnet_id) = res {
-        Ok((addr, overnet_id))
+    if let Some(addr) = res {
+        Ok(addr)
     } else if let Some(err) = stderr_err {
         Err(err)
     } else {
         // If we failed to parse the ssh connection, there might be information in stderr
         // We seem to always come here even if the error above was successfully parsed because we
-        // return (None, None) for res.
+        // return None for res.
         Err(parse_ssh_error(stderr, ctx).await)
     }
 }
@@ -363,18 +344,15 @@ async fn parse_ssh_error<R: AsyncBufRead + Unpin>(
 
 fn parse_ssh_connection_with_info(
     line: &str,
-) -> std::result::Result<(String, Option<u64>), ParseSshConnectionError> {
+) -> std::result::Result<String, ParseSshConnectionError> {
     let connection_info: ConnectionInfo =
         serde_json::from_str(&line).map_err(|e| ParseSshConnectionError::Parse(e.to_string()))?;
     let mut parts = connection_info.ssh_connection.split(" ");
     // SSH_CONNECTION identifies the client and server ends of the connection.
     // The variable contains four space-separated values: client IP address,
     // client port number, server IP address, and server port number.
-    let overnet_id = connection_info
-        .overnet_id
-        .or_else(|| connection_info.compatibility.and_then(|c| c.overnet_id));
     if let Some(client_address) = parts.nth(0) {
-        Ok((client_address.to_string(), overnet_id))
+        Ok(client_address.to_string())
     } else {
         Err(ParseSshConnectionError::Parse(line.into()))
     }
@@ -444,14 +422,14 @@ mod test {
     async fn test_parse_ssh_connection_works() {
         let env = ffx_config::test_init().expect("test env init");
         for (line, expected) in [
-            (&"++ 192.168.1.1 1234 10.0.0.1 22 ++\n"[..], ("192.168.1.1".to_string(), None)),
+            (&"++ 192.168.1.1 1234 10.0.0.1 22 ++\n"[..], "192.168.1.1".to_string()),
             (
                 &"++ fe80::111:2222:3333:444 56671 10.0.0.1 22 ++\n",
-                ("fe80::111:2222:3333:444".to_string(), None),
+                "fe80::111:2222:3333:444".to_string(),
             ),
             (
                 &"++ fe80::111:2222:3333:444%ethxc2 56671 10.0.0.1 22 ++\n",
-                ("fe80::111:2222:3333:444%ethxc2".to_string(), None),
+                "fe80::111:2222:3333:444%ethxc2".to_string(),
             ),
         ] {
             match parse_ssh_connection(&mut line.as_bytes(), &env.context).await {
@@ -528,29 +506,21 @@ mod test {
     }
 
     #[fuchsia::test]
-    async fn test_compat_works_without_overnet_id() {
+    async fn test_parse_ssh_connection_json_ignores_compat_fields() {
         let env = ffx_config::test_init().expect("test env init");
-        let line = &"{\"ssh_connection\":\"10.0.2.2 34502 10.0.2.15 22\",\"compatibility\":{\"status\":\"supported\",\"platform_abi\":12345,\"message\":\"foo\"}}\n"
-            [..];
-        let expected = ("10.0.2.2".to_string(), None);
-        match parse_ssh_connection(&mut line.as_bytes(), &env.context).await {
-            Ok(actual) => assert_eq!(expected, actual),
-            res => {
-                panic!("unexpected result for {:?}: expected {:?}, got {:?}", line, expected, res)
-            }
-        }
-    }
-
-    #[fuchsia::test]
-    async fn test_compat_works_with_overnet_id() {
-        let env = ffx_config::test_init().expect("test env init");
-        let line = &"{\"ssh_connection\":\"10.0.2.2 34502 10.0.2.15 22\",\"compatibility\":{\"status\":\"supported\",\"platform_abi\":12345,\"message\":\"foo\", \"overnet_id\": 6789}}\n"
-            [..];
-        let expected = ("10.0.2.2".to_string(), Some(6789));
-        match parse_ssh_connection(&mut line.as_bytes(), &env.context).await {
-            Ok(actual) => assert_eq!(expected, actual),
-            res => {
-                panic!("unexpected result for {:?}: expected {:?}, got {:?}", line, expected, res)
+        for line in [
+            "{\"ssh_connection\":\"10.0.2.2 34502 10.0.2.15 22\",\"compatibility\":{\"status\":\"supported\",\"platform_abi\":12345,\"message\":\"foo\"}}\n",
+            "{\"ssh_connection\":\"10.0.2.2 34502 10.0.2.15 22\",\"compatibility\":{\"status\":\"supported\",\"platform_abi\":12345,\"message\":\"foo\", \"overnet_id\": 6789}}\n",
+        ] {
+            let expected = "10.0.2.2".to_string();
+            match parse_ssh_connection(&mut line.as_bytes(), &env.context).await {
+                Ok(actual) => assert_eq!(expected, actual),
+                res => {
+                    panic!(
+                        "unexpected result for {:?}: expected {:?}, got {:?}",
+                        line, expected, res
+                    )
+                }
             }
         }
     }
