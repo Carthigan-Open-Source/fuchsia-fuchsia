@@ -97,7 +97,8 @@ atomic_bitflags! {
         /// Whether this directory entry has been removed from the tree.
         const IS_DEAD = 1 << 0;
 
-        /// Whether the entry has filesystems mounted on top of it.
+        /// Whether the entry has filesystems mounted on top of it or an in-flight mount
+        /// reservation holding `Kernel::mounts_lock`.
         const HAS_MOUNTS = 1 << 1;
 
         /// Whether the entry has been used since it was inserted into the dentry cache of its
@@ -122,8 +123,9 @@ atomic_bitflags! {
 
         /// Whether this entry has been evicted from parent and filesystem caches without being
         /// marked `IS_DEAD`. Evicted entries remain usable through existing open descriptors,
-        /// but do not cache children, register descendants in the filesystem dentry cache, or
-        /// populate `canonical_dir_entry` unless reparented into a live parent via `rename`.
+        /// but cannot be mounted on and do not cache children, register descendants in the
+        /// filesystem dentry cache, or populate `canonical_dir_entry` unless reparented into a
+        /// live parent via `rename`.
         const IS_EVICTED = 1 << 5;
 
         /// Whether this directory's cached child entries use casefolded keys.
@@ -1034,6 +1036,12 @@ impl DirEntry {
         self.raise_flags(DirEntryFlags::IS_DEAD).contains(DirEntryFlags::IS_DEAD)
     }
 
+    /// Marks this directory entry `IS_DEAD` without running destruction cleanup, for tests.
+    #[cfg(test)]
+    pub(super) fn mark_dead_for_testing(&self) -> bool {
+        self.mark_dead()
+    }
+
     /// Completes destruction of a directory entry after transitioning it to `IS_DEAD`, evicting it
     /// from filesystem caches, detaching mounts, and emitting deletion notifications.
     ///
@@ -1054,11 +1062,15 @@ impl DirEntry {
     }
 
     fn evict_from_cache(self: &DirEntryHandle, mounts: Option<&Mounts>) {
-        let unmount = mounts.is_some()
-            && self.lower_flags(DirEntryFlags::HAS_MOUNTS).contains(DirEntryFlags::HAS_MOUNTS);
+        debug_assert!(self.flags().intersects(DirEntryFlags::IS_DEAD | DirEntryFlags::IS_EVICTED));
         self.node.fs().will_destroy_dir_entry(self);
+        // Check `HAS_MOUNTS` without clearing it so `Mounts` stays the sole writer of that bit
+        // under its internal lock (keeping it synchronized with concurrent mount reservations and
+        // unregistrations). Callers raise `IS_DEAD` or `IS_EVICTED` on `self.flags` before calling
+        // here, so any reservation that beat that flag write is visible here and forces this path
+        // into `Mounts::unmount` to wait for `Kernel::mounts_lock`.
         if let Some(mounts) = mounts
-            && unmount
+            && self.has_mounts()
         {
             mounts.unmount(self);
         }
@@ -1953,12 +1965,56 @@ impl DirEntry {
         self.flags().contains(DirEntryFlags::CROSS_FS_PARENT)
     }
 
-    /// Records whether or not the entry has mounts.
-    pub fn set_has_mounts(&self, v: bool) {
-        if v {
+    /// Sets or clears [`DirEntryFlags::HAS_MOUNTS`].
+    ///
+    /// Callers must hold `Mounts`'s internal lock so all updates to `HAS_MOUNTS` are serialized.
+    pub(super) fn set_has_mounts(&self, has_mounts: bool) {
+        if has_mounts {
             self.raise_flags(DirEntryFlags::HAS_MOUNTS);
         } else {
             self.lower_flags(DirEntryFlags::HAS_MOUNTS);
+        }
+    }
+
+    /// Sets [`DirEntryFlags::HAS_MOUNTS`] unless this entry is dead or evicted.
+    ///
+    /// Returns `Err(ENOENT)` if the entry is dead (including via [`Self::is_dead`]) or evicted,
+    /// leaving `HAS_MOUNTS` unchanged. Callers must hold `Mounts`'s internal lock so all updates
+    /// to `HAS_MOUNTS` are serialized.
+    pub(super) fn try_set_has_mounts(&self) -> Result<(), Errno> {
+        let mut flags = self.flags.load(Ordering::Acquire);
+        loop {
+            if flags.intersects(DirEntryFlags::IS_DEAD | DirEntryFlags::IS_EVICTED) {
+                return error!(ENOENT);
+            }
+            if flags.contains(DirEntryFlags::HAS_MOUNTS) {
+                // `HAS_MOUNTS` is already owned by an existing mount or reservation, so leave it
+                // set even if `is_dead()` returns true.
+                return if self.is_dead() { error!(ENOENT) } else { Ok(()) };
+            }
+            // `AcqRel` orders this transition strictly before or after `raise_flags(IS_DEAD)` /
+            // `raise_flags(IS_EVICTED)` in `self.flags`'s modification order and pairs with the
+            // `Acquire` loads in `evict_from_cache` and `enter_mount`.
+            match self.flags.compare_exchange(
+                flags,
+                flags | DirEntryFlags::HAS_MOUNTS,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // Re-check `is_dead()` after setting `HAS_MOUNTS` so removal state tracked
+                    // outside `DirEntryFlags` (such as `FsNodeFlags::IS_DEAD_DIR`) is also
+                    // rejected. Because we transitioned `HAS_MOUNTS` from 0 to 1 while holding
+                    // `Mounts`'s lock, clearing it here cannot clobber another mount or
+                    // reservation.
+                    if self.is_dead() {
+                        self.lower_flags(DirEntryFlags::HAS_MOUNTS);
+                        return error!(ENOENT);
+                    }
+                    return Ok(());
+                }
+                Err(observed) => flags = observed,
+            }
         }
     }
 

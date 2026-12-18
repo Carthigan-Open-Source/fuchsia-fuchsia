@@ -4362,9 +4362,14 @@ TEST(FsTest, MountOntoRemovedDirFailsWithEnoent) {
 
   const std::string src_path = private_root + "/src";
   const std::string dead_path = private_root + "/dead";
+  const std::string overwritten_path = private_root + "/overwritten";
+  const std::string replacer_path = private_root + "/replacer";
+  const std::string dead_file_path = private_root + "/dead_file";
   auto src_mount = test_helper::ScopedMount::CreateDirAndMount("none", src_path, "tmpfs", 0, "");
   ASSERT_THAT(src_mount, SyscallResultIsOk());
   ASSERT_THAT(mkdir(dead_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(overwritten_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(replacer_path.c_str(), 0755), SyscallSucceeds());
   const std::string marker_path = src_path + "/marker";
   ASSERT_TRUE(files::WriteFile(marker_path, "present"));
 
@@ -4372,7 +4377,14 @@ TEST(FsTest, MountOntoRemovedDirFailsWithEnoent) {
   ASSERT_THAT(src_fd.get(), SyscallSucceeds());
   fbl::unique_fd dead_fd(open(dead_path.c_str(), O_RDONLY | O_DIRECTORY));
   ASSERT_THAT(dead_fd.get(), SyscallSucceeds());
+  fbl::unique_fd overwritten_fd(open(overwritten_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(overwritten_fd.get(), SyscallSucceeds());
+  fbl::unique_fd dead_file_fd(open(dead_file_path.c_str(), O_CREAT | O_RDWR, 0644));
+  ASSERT_THAT(dead_file_fd.get(), SyscallSucceeds());
+
   ASSERT_THAT(rmdir(dead_path.c_str()), SyscallSucceeds());
+  ASSERT_THAT(rename(replacer_path.c_str(), overwritten_path.c_str()), SyscallSucceeds());
+  ASSERT_THAT(unlink(dead_file_path.c_str()), SyscallSucceeds());
 
   // Cross-mount hard linking into a removed directory returns ENOENT rather than EXDEV.
   EXPECT_THAT(linkat(src_fd.get(), "marker", dead_fd.get(), "xdev_hl", 0),
@@ -4380,11 +4392,16 @@ TEST(FsTest, MountOntoRemovedDirFailsWithEnoent) {
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    ASSERT_THAT(fchdir(dead_fd.get()), SyscallSucceeds());
-    EXPECT_THAT(mount("none", ".", "tmpfs", 0, nullptr), SyscallFailsWithErrno(ENOENT));
-    EXPECT_THAT(mount(marker_path.c_str(), ".", nullptr, MS_BIND, nullptr),
-                SyscallFailsWithErrno(ENOENT));
-    EXPECT_THAT(mount(src_path.c_str(), ".", nullptr, MS_MOVE, nullptr),
+    for (int dir_fd : {dead_fd.get(), overwritten_fd.get()}) {
+      ASSERT_THAT(fchdir(dir_fd), SyscallSucceeds());
+      EXPECT_THAT(mount("none", ".", "tmpfs", 0, nullptr), SyscallFailsWithErrno(ENOENT));
+      EXPECT_THAT(mount(marker_path.c_str(), ".", nullptr, MS_BIND, nullptr),
+                  SyscallFailsWithErrno(ENOENT));
+      EXPECT_THAT(mount(src_path.c_str(), ".", nullptr, MS_MOVE, nullptr),
+                  SyscallFailsWithErrno(ENOENT));
+    }
+    const std::string dead_file_fd_path = "/proc/self/fd/" + std::to_string(dead_file_fd.get());
+    EXPECT_THAT(mount(marker_path.c_str(), dead_file_fd_path.c_str(), nullptr, MS_BIND, nullptr),
                 SyscallFailsWithErrno(ENOENT));
   });
   ASSERT_TRUE(helper.WaitForChildren());
