@@ -4,8 +4,13 @@
 
 """Standard `//tools/fidl/gidl` conformance tests for `fidlgen_curry`."""
 
+load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-load("//build/vx:fidl_curry_library.bzl", "fidl_curry_schema")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//build/vx:fidl_curry_library.bzl", "fidl_curry_library", "fidl_curry_schema")
 load("//build/vx:lean_binary.bzl", "lean_test")
 load("//build/vx:lean_library.bzl", "lean_library")
 load(
@@ -79,4 +84,169 @@ lean_test(
         "//sdk/vx/tcb/fidl:schema",
         "//sdk/vx/tcb/fidl:wire",
     ],
+)
+
+py_binary(
+    name = "inject_conformance_protocol",
+    srcs = ["inject_conformance_protocol.py"],
+    main = "inject_conformance_protocol.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# Synthetic `test.conformance/Conformance` protocol wrapping every
+# coding-table-eligible struct (`Check<T>` + `On<T>`, empty structs wrapped in
+# `GidlWrap<T>`) plus non-cyclic tables and non-result unions (`Check<T>` for
+# `decode(...)` expressions). Derived solely from `conformance_fidl.fidl.json`.
+genrule(
+    name = "conformance_ct_ir",
+    testonly = True,
+    srcs = [CONFORMANCE_SUITE_FIDL_TARGET],
+    outs = ["conformance_ct.fidl.json"],
+    cmd = " ".join([
+        "$(execpath :inject_conformance_protocol)",
+        "--ir $(execpath " + CONFORMANCE_SUITE_FIDL_TARGET + ")",
+        "--out $@",
+    ]),
+    tools = [":inject_conformance_protocol"],
+)
+
+fidl_curry_schema(
+    name = "conformance_bindings_schema",
+    testonly = True,
+    emit_ir_conformance = False,
+    fidl_json = ":conformance_ct_ir",
+    namespace = "FidlGen.GidlConformance.Bindings",
+    role = "test",
+)
+
+fidl_curry_library(
+    name = "conformance_bindings",
+    testonly = True,
+    facets = [
+        "types",
+        "coding_table",
+        "server",
+        "async_client",
+        "sync_client",
+    ],
+    fidl_crate_name = "fidl_gidl_curry_bindings",
+    fidl_json = ":conformance_ct_ir",
+    namespace = "FidlGen.GidlConformance.Bindings",
+    role = "test",
+    rustc_flags = ["-Aunreachable_code"],
+    schema = ":conformance_bindings_schema",
+)
+
+# Standalone `persist` crate (`sliceOwned` layout) built directly from raw
+# `conformance_fidl` with no synthetic protocol so all persistable non-resource
+# declarations emit `persist_into` / `unpersist_*`.
+fidl_curry_library(
+    name = "conformance_persist",
+    testonly = True,
+    facets = ["persist"],
+    fidl_crate_name = "fidl_gidl_curry_persist",
+    fidl_json = CONFORMANCE_SUITE_FIDL_TARGET,
+    namespace = "FidlGen.GidlConformance",
+    role = "test",
+    rustc_flags = ["-Aunreachable_code"],
+    schema = ":conformance_schema",
+)
+
+rustc_library(
+    name = "curry_gidl_util",
+    testonly = True,
+    srcs = ["curry_gidl_util.rs"],
+    crate_name = "curry_gidl_util",
+    crate_root = "curry_gidl_util.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/vx/vx_fidl",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/rust/zx-sys",
+            "//sdk/rust/zx-types",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+_RUST_PROBES_DEPS = [
+    ":conformance_bindings_fidl_rs",
+    ":conformance_persist_fidl_rs",
+    ":curry_gidl_util",
+    "//sdk/vx/vx_fidl_wire",
+    "//sdk/vx/vx_zx",
+]
+
+host_rustc_test(
+    name = "rust_gidl_probes_host_test",
+    size = "small",
+    srcs = ["probes.rs"],
+    crate_name = "rust_gidl_probes_test",
+    crate_root = "probes.rs",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _RUST_PROBES_DEPS,
+)
+
+rustc_test(
+    name = "rust_gidl_probes_test_bin",
+    srcs = ["probes.rs"],
+    crate_name = "rust_gidl_probes_test",
+    crate_root = "probes.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _RUST_PROBES_DEPS,
+)
+
+fx_unittest_package(
+    name = "rust_gidl_probes_tests",
+    unit_tests = [":rust_gidl_probes_test_bin"],
+)
+
+gidl(
+    name = "rust_conformance_gen",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GIDL_FILES,
+    language = "rust_curry",
+    output = "rust_conformance_test.rs",
+    type = "conformance",
+)
+
+_RUST_CONFORMANCE_DEPS = [
+    ":conformance_bindings_fidl_rs",
+    ":conformance_persist_fidl_rs",
+    ":curry_gidl_util",
+    "//sdk/vx/vx_fidl:vx_fidl_codec",
+    "//sdk/vx/vx_types",
+    "//sdk/vx/vx_zx",
+]
+
+host_rustc_test(
+    name = "rust_gidl_conformance_host_test",
+    size = "small",
+    srcs = [":rust_conformance_gen"],
+    crate_name = "rust_gidl_conformance_test",
+    crate_root = ":rust_conformance_gen",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _RUST_CONFORMANCE_DEPS,
+)
+
+rustc_test(
+    name = "rust_gidl_conformance_test_bin",
+    srcs = [":rust_conformance_gen"],
+    crate_name = "rust_gidl_conformance_test",
+    crate_root = ":rust_conformance_gen",
+    edition = "2024",
+    rustc_flags = ["-Clink-args=-Wl,-zstack-size=0x400000"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _RUST_CONFORMANCE_DEPS,
+)
+
+fx_unittest_package(
+    name = "rust_gidl_conformance_tests",
+    unit_tests = [":rust_gidl_conformance_test_bin"],
 )

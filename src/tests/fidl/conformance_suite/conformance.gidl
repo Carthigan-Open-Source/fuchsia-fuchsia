@@ -706,6 +706,8 @@ success("Vectors") {
 // Test that bindings can use large arrays. Before const generics, Rust did not
 // support arrays with more than 32 elements.
 success("LargeArrays") {
+    // `LargeArrays` exceeds `vx_fidl_walk`'s 16-bit coding-table inline-size limit.
+    bindings_denylist = [rust_curry],
     value = LargeArrays{
         a33: [
             "first", null, null, null, null, null, null, null, null, null, null,

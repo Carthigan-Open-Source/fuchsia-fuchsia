@@ -547,6 +547,7 @@ def _fidl_curry_library_impl(
         arch,
         role,
         emit_arm64_proofs,
+        rustc_flags,
         testonly,
         tags):
     _ = emit_arm64_proofs  # Reserved until AArch64 lifting rules land in-tree.
@@ -644,6 +645,7 @@ def _fidl_curry_library_impl(
         crate_name = fidl_crate,
         crate_root = ":" + fidl_rs,
         proc_macro_deps = ["//sdk/vx/curry"],
+        rustc_flags = rustc_flags,
         tags = tags,
         testonly = testonly,
         visibility = visibility,
@@ -754,6 +756,11 @@ _fidl_curry_library = macro(
             default = False,
             configurable = False,
             doc = "Reserved toggle for AArch64 lifted binary proof rules.",
+        ),
+        "rustc_flags": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Optional extra `rustc` flags forwarded to `:<name>_fidl_rs`.",
         ),
         "testonly": attr.bool(
             default = False,

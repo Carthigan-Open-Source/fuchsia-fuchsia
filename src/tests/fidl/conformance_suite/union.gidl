@@ -120,7 +120,7 @@ success("FlexibleUnionUnknownValueStored") {
 
 decode_success("FlexibleUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             1234: null,
@@ -137,7 +137,7 @@ decode_success("FlexibleUnionUnknownValue") {
 
 encode_failure("FlexibleUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: decode({
             type = SampleUnion,
@@ -176,7 +176,7 @@ success("FlexibleResourceUnionUnknownValueStored") {
 
 decode_success("FlexibleResourceUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleResourceUnionInStruct{
         xu: SampleResourceUnion{
             1234: null,
@@ -193,7 +193,7 @@ decode_success("FlexibleResourceUnionUnknownValue") {
 
 encode_failure("FlexibleResourceUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = TestFlexibleResourceUnionInStruct{
         xu: decode({
             type = SampleResourceUnion,
@@ -245,7 +245,7 @@ success("FlexibleResourceUnionUnknownValueWithHandlesStored") {
 
 decode_success("FlexibleResourceUnionUnknownValueWithHandles") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -273,7 +273,7 @@ decode_success("FlexibleResourceUnionUnknownValueWithHandles") {
 
 encode_failure("FlexibleResourceUnionUnknownValueWithHandles") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -363,7 +363,7 @@ decode_failure("FlexibleUnionUnknownValueWithHandles") {
 
 decode_success("FlexibleUnionUnknownValueWithHandlesCloseHandles") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -524,7 +524,7 @@ success("UnionEnvelopeInlining_HandleValue_Inlined") {
 
 decode_success("UnionEnvelopeInlining_UnknownSmallValue_Inlined") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = EnvelopeInliningTestUnionStruct{
         u: EnvelopeInliningTestUnion{
             10: null,
@@ -541,7 +541,7 @@ decode_success("UnionEnvelopeInlining_UnknownSmallValue_Inlined") {
 
 decode_success("UnionEnvelopeInlining_UnknownLargeValue_Outlined") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = EnvelopeInliningTestUnionStruct{
         u: EnvelopeInliningTestUnion{
             10: null,
@@ -561,7 +561,7 @@ decode_success("UnionEnvelopeInlining_UnknownLargeValue_Outlined") {
 
 decode_success("UnionEnvelopeInlining_UnknownHandleValue_Inlined") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -629,7 +629,7 @@ encode_failure("RequiredFlexibleValueUnionZeroOrdinalNoPayloadOld") {
 
 encode_failure("RequiredFlexibleValueUnionZeroOrdinalNoPayload") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, lean_curry],
+    bindings_allowlist = [rust, rust_codec, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             0: null,
@@ -668,7 +668,7 @@ encode_failure("RequiredFlexibleResourceUnionZeroOrdinalNoPayloadOld") {
 
 encode_failure("RequiredFlexibleResourceUnionZeroOrdinalNoPayload") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [rust, rust_codec, lean_curry],
+    bindings_allowlist = [rust, rust_codec, lean_curry, rust_curry],
     value = TestFlexibleResourceUnionInStruct{
         xu: SampleResourceUnion{
             0: null,
@@ -1049,7 +1049,7 @@ decode_success("EmptyFlexibleUnionDecodesUnknownSmallValueStored") {
 
 decode_success("EmptyFlexibleUnionDecodesUnknownSmallValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = StructOfEmptyFlexibleUnion{
         empty: EmptyFlexibleUnion{
             1: null,
@@ -1090,7 +1090,7 @@ decode_success("EmptyFlexibleUnionDecodesUnknownLargeValueStored") {
 
 decode_success("EmptyFlexibleUnionDecodesUnknownLargeValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = StructOfEmptyFlexibleUnion{
         empty: EmptyFlexibleUnion{
             1: null,
@@ -1389,7 +1389,7 @@ decode_failure("UnionUnknownEnvelopeBadInlineMarker") {
 
 decode_success("FlexibleUnionUnknown64BitOrdinal") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             0x100000001: null,
@@ -1406,7 +1406,7 @@ decode_success("FlexibleUnionUnknown64BitOrdinal") {
 
 decode_success("FlexibleValueUnionUnknownInline") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             1234: null,
@@ -1422,7 +1422,7 @@ decode_success("FlexibleValueUnionUnknownInline") {
 
 encode_failure("FlexibleValueUnionUnknownInline") {
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: decode({
             type = SampleUnion,
@@ -1441,7 +1441,7 @@ encode_failure("FlexibleValueUnionUnknownInline") {
 // EmptyStruct{}) is present because the inline bit is 1.
 decode_success("FlexibleValueUnionUnknownInlineZeroValue") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             1234: null,
@@ -1457,7 +1457,7 @@ decode_success("FlexibleValueUnionUnknownInlineZeroValue") {
 
 decode_success("FlexibleResourceUnionUnknownInlineZeroValue") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleResourceUnionInStruct{
         xu: SampleResourceUnion{
             1234: null,
@@ -1473,7 +1473,7 @@ decode_success("FlexibleResourceUnionUnknownInlineZeroValue") {
 
 decode_success("FlexibleUnionUnknownInlineAllBytesNonZero") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             1234: null,
@@ -1489,7 +1489,7 @@ decode_success("FlexibleUnionUnknownInlineAllBytesNonZero") {
 
 decode_success("FlexibleUnionUnknownOutOfLineAllOnesPayload") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             1234: null,
@@ -1507,7 +1507,7 @@ decode_success("FlexibleUnionUnknownOutOfLineAllOnesPayload") {
 // Tests closing a handle inside an inlined unknown envelope on a flexible *value* union.
 decode_success("FlexibleValueUnionUnknownInlineHandleClosed") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -1529,7 +1529,7 @@ decode_success("FlexibleValueUnionUnknownInlineHandleClosed") {
 
 decode_success("FlexibleResourceUnionUnknownHandlesWithReducedAndEmptyRightsClosed") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(rights: transfer),
         #1 = channel(rights: none),
@@ -1555,7 +1555,7 @@ decode_success("FlexibleResourceUnionUnknownHandlesWithReducedAndEmptyRightsClos
 
 decode_success("OptionalFlexibleValueUnionUnknownInline") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestOptionalFlexibleUnionInStruct{
         xu: SampleUnion{
             1234: null,
@@ -1571,7 +1571,7 @@ decode_success("OptionalFlexibleValueUnionUnknownInline") {
 
 decode_success("OptionalFlexibleValueUnionUnknownOutOfLine") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestOptionalFlexibleUnionInStruct{
         xu: SampleUnion{
             1234: null,
@@ -1588,7 +1588,7 @@ decode_success("OptionalFlexibleValueUnionUnknownOutOfLine") {
 
 decode_success("OptionalFlexibleValueUnionUnknownInlineHandleClosed") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -1610,7 +1610,7 @@ decode_success("OptionalFlexibleValueUnionUnknownInlineHandleClosed") {
 
 decode_success("OptionalFlexibleValueUnionUnknownOutOfLineHandlesClosed") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -1634,7 +1634,7 @@ decode_success("OptionalFlexibleValueUnionUnknownOutOfLineHandlesClosed") {
 
 decode_success("OptionalFlexibleResourceUnionUnknownInlineWithHandle") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -1656,7 +1656,7 @@ decode_success("OptionalFlexibleResourceUnionUnknownInlineWithHandle") {
 
 decode_success("OptionalFlexibleResourceUnionUnknownOutOfLineWithHandles") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -1680,7 +1680,7 @@ decode_success("OptionalFlexibleResourceUnionUnknownOutOfLineWithHandles") {
 
 encode_failure("OptionalFlexibleValueUnionUnknownReencode") {
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = decode({
         type = TestOptionalFlexibleUnionInStruct,
         bytes = {
@@ -1696,7 +1696,7 @@ encode_failure("OptionalFlexibleValueUnionUnknownReencode") {
 
 encode_failure("OptionalFlexibleResourceUnionUnknownReencode") {
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -1719,7 +1719,7 @@ encode_failure("OptionalFlexibleResourceUnionUnknownReencode") {
 
 decode_success("EmptyFlexibleUnionUnknownInlineWithHandle") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -1741,7 +1741,7 @@ decode_success("EmptyFlexibleUnionUnknownInlineWithHandle") {
 
 decode_success("EmptyFlexibleUnionUnknownOutOfLineWithHandles") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -1765,7 +1765,7 @@ decode_success("EmptyFlexibleUnionUnknownOutOfLineWithHandles") {
 
 decode_success("EmptyFlexibleResourceUnionUnknownInline") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = StructOfEmptyFlexibleResourceUnion{
         empty: EmptyFlexibleResourceUnion{
             1: null,
@@ -1781,7 +1781,7 @@ decode_success("EmptyFlexibleResourceUnionUnknownInline") {
 
 decode_success("EmptyFlexibleResourceUnionUnknownInlineWithHandle") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -1803,7 +1803,7 @@ decode_success("EmptyFlexibleResourceUnionUnknownInlineWithHandle") {
 
 decode_success("EmptyFlexibleResourceUnionUnknownOutOfLineWithHandles") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -1827,7 +1827,7 @@ decode_success("EmptyFlexibleResourceUnionUnknownOutOfLineWithHandles") {
 
 decode_success("OptionalEmptyFlexibleResourceUnionUnknownOutOfLineWithHandle") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -1873,7 +1873,7 @@ decode_failure("EmptyFlexibleResourceUnionUnknownHandleBeforeInvalidBool") {
 
 decode_success("EmptyFlexibleResourceUnionUnknownHandleThenKnownHandle") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -1904,7 +1904,7 @@ decode_success("EmptyFlexibleResourceUnionUnknownHandleThenKnownHandle") {
 // handle subtype and advance the handle cursor to #2, failing with
 // INCORRECT_HANDLE_TYPE (and closing #2 as well).
 decode_failure("EmptyFlexibleResourceUnionUnknownHandlesThenWrongHandleType") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry, rust_curry],
     handle_defs = {
         #0 = channel(),
         #1 = channel(),
@@ -1942,7 +1942,7 @@ decode_failure("EmptyFlexibleResourceUnionUnknownBadOutlinedFlags") {
 // flexible union it must still decode unknown out-of-line envelopes and handles.
 decode_success("InlineOnlyFlexibleUnionUnknownOutOfLine") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = StructOfInlineOnlyFlexibleUnion{
         u: InlineOnlyFlexibleUnion{
             99: null,
@@ -1959,7 +1959,7 @@ decode_success("InlineOnlyFlexibleUnionUnknownOutOfLine") {
 
 decode_success("InlineOnlyFlexibleUnionUnknownOutOfLineWithHandles") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -1985,7 +1985,7 @@ decode_success("InlineOnlyFlexibleUnionUnknownOutOfLineWithHandles") {
 
 decode_success("FlexibleUnionUnknownOrdinalInt32Max") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             0x7fffffff: null,
@@ -2001,7 +2001,7 @@ decode_success("FlexibleUnionUnknownOrdinalInt32Max") {
 
 decode_success("FlexibleUnionUnknownOrdinalSignBit32") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             0x80000000: null,
@@ -2019,7 +2019,7 @@ decode_success("FlexibleUnionUnknownOrdinalSignBit32") {
 // Tag::kUnknown / Tag::Invalid. On the wire it is a valid unknown 64-bit ordinal.
 decode_success("FlexibleUnionUnknownOrdinalUint32Max") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             0xffffffff: null,
@@ -2036,7 +2036,7 @@ decode_success("FlexibleUnionUnknownOrdinalUint32Max") {
 
 decode_success("OptionalFlexibleUnionUnknownOrdinalUint32Max") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestOptionalFlexibleUnionInStruct{
         xu: SampleUnion{
             0xffffffff: null,
@@ -2052,7 +2052,7 @@ decode_success("OptionalFlexibleUnionUnknownOrdinalUint32Max") {
 
 decode_success("FlexibleResourceUnionUnknownOrdinalInt64Max") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -2093,7 +2093,7 @@ decode_failure("FlexibleUnionOrdinalUint64MaxBeforeInvalidBool") {
 // (`u: uint32 = 42`), catching any decoder that truncates 64-bit ordinals to u32.
 decode_success("FlexibleUnionUnknown64BitOrdinalSameLow32AsKnown") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{
             0x100000001: null,
@@ -2572,7 +2572,7 @@ decode_failure("UnionUnknownOutOfLineEnvelopeTooManyHandlesInMessage") {
 
 decode_success("FlexibleValueUnionSandwichUnknownInlineWithHandle") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -2607,7 +2607,7 @@ decode_success("FlexibleValueUnionSandwichUnknownInlineWithHandle") {
 
 decode_success("FlexibleValueUnionSandwichUnknownOutOfLineWithHandles") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -2644,7 +2644,7 @@ decode_success("FlexibleValueUnionSandwichUnknownOutOfLineWithHandles") {
 
 decode_success("FlexibleResourceUnionSandwichUnknownOutOfLineWithHandles") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -2679,7 +2679,7 @@ decode_success("FlexibleResourceUnionSandwichUnknownOutOfLineWithHandles") {
 
 decode_success("VectorOfFlexibleResourceUnionMixedKnownAndUnknown") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -2813,7 +2813,7 @@ decode_failure("UnionOuterEnvelopeByteMismatchOnInnerTableUnknownEnvelope") {
 // Rust decoders skip subtype validation on unknown handles in value unions and
 // advance the handle cursor past all of them.
 decode_failure("FlexibleValueUnionUnknownHandlesThenWrongHandleType") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry, rust_curry],
     handle_defs = {
         #0 = channel(),
         #1 = channel(),

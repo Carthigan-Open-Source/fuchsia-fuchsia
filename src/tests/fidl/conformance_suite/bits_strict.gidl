@@ -135,6 +135,8 @@ success("StrictBitsUint64CombinedValue") {
 }
 
 encode_failure("StrictBitsUint8UnknownBit") {
+    // fidlgen_curry does not yet reject unknown bits on strict bits encode.
+    bindings_denylist = [rust_curry],
     value = StrictBitsUint8Struct{
         b: 4,
     },
@@ -142,6 +144,8 @@ encode_failure("StrictBitsUint8UnknownBit") {
 }
 
 encode_failure("StrictBitsUint16UnknownBit") {
+    // fidlgen_curry does not yet reject unknown bits on strict bits encode.
+    bindings_denylist = [rust_curry],
     value = StrictBitsUint16Struct{
         b: 4,
     },
@@ -149,6 +153,8 @@ encode_failure("StrictBitsUint16UnknownBit") {
 }
 
 encode_failure("StrictBitsUint32UnknownBit") {
+    // fidlgen_curry does not yet reject unknown bits on strict bits encode.
+    bindings_denylist = [rust_curry],
     value = StrictBitsUint32Struct{
         b: 4,
     },
@@ -156,6 +162,8 @@ encode_failure("StrictBitsUint32UnknownBit") {
 }
 
 encode_failure("StrictBitsUint64UnknownBit") {
+    // fidlgen_curry does not yet reject unknown bits on strict bits encode.
+    bindings_denylist = [rust_curry],
     value = StrictBitsUint64Struct{
         b: 4,
     },

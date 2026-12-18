@@ -1778,7 +1778,7 @@ decode_failure("RecursiveTableHolderExceedLimit") {
 // 31 boxed structs (depth 1..31) plus an unknown out-of-line union envelope (depth 32).
 decode_success("RecursiveOptionalWithFlexibleUnionUnknownOutOfLineAtLimit") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     // gidl-format off
     value = RecursiveOptionalWithFlexibleUnion { // 0
     inner: RecursiveOptionalWithFlexibleUnion { // 1
@@ -1945,7 +1945,7 @@ decode_failure("RecursiveOptionalWithFlexibleUnionUnknownOutOfLineExceedLimit") 
 // 31 boxed structs (depth 1..31) plus an unknown inlined union envelope (depth 32).
 decode_success("RecursiveOptionalWithFlexibleUnionUnknownInlineAtLimit") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     // gidl-format off
     value = RecursiveOptionalWithFlexibleUnion { // 0
     inner: RecursiveOptionalWithFlexibleUnion { // 1

@@ -73,6 +73,7 @@ _gidl = rule(
                 "lean_curry",
                 "rust",
                 "rust_codec",
+                "rust_curry",
                 "rust_next",
                 "python",
                 "fuzzer_corpus",

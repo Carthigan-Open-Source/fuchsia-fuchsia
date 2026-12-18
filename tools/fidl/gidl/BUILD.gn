@@ -45,6 +45,10 @@ conformance_golden_items = [
     language = "lean_curry"
     extension = "lean"
   },
+  {
+    language = "rust_curry"
+    extension = "rs"
+  },
 ]
 
 foreach(item, conformance_golden_items) {

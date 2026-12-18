@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 success("StructOfNonZeroUInt8_one") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = StructOfNonZeroUInt8{
         foo: 1,
     },
@@ -34,7 +34,7 @@ decode_failure("StructOfNonZeroUInt8_decode_zero") {
 }
 
 success("StructOfNonZeroUInt16_one") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = StructOfNonZeroUInt16{
         foo: 1,
     },
@@ -65,7 +65,7 @@ decode_failure("StructOfNonZeroUInt16_decode_zero") {
 }
 
 success("StructOfNonZeroUInt32_one") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = StructOfNonZeroUInt32{
         foo: 1,
     },
@@ -96,7 +96,7 @@ decode_failure("StructOfNonZeroUInt32_decode_zero") {
 }
 
 success("StructOfNonZeroUInt64_one") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = StructOfNonZeroUInt64{
         foo: 1,
     },
@@ -127,7 +127,7 @@ decode_failure("StructOfNonZeroUInt64_decode_zero") {
 }
 
 success("StructOfNonZeroInt8_one") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = StructOfNonZeroInt8{
         foo: 1,
     },
@@ -158,7 +158,7 @@ decode_failure("StructOfNonZeroInt8_decode_zero") {
 }
 
 success("StructOfNonZeroInt16_one") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = StructOfNonZeroInt16{
         foo: 1,
     },
@@ -189,7 +189,7 @@ decode_failure("StructOfNonZeroInt16_decode_zero") {
 }
 
 success("StructOfNonZeroInt32_one") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = StructOfNonZeroInt32{
         foo: 1,
     },
@@ -220,7 +220,7 @@ decode_failure("StructOfNonZeroInt32_decode_zero") {
 }
 
 success("StructOfNonZeroInt64_one") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = StructOfNonZeroInt64{
         foo: 1,
     },
@@ -251,7 +251,7 @@ decode_failure("StructOfNonZeroInt64_decode_zero") {
 }
 
 success("ArrayOfNonZeroInt32_non_zero") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = ArrayOfNonZeroInt32{
         foo: [1, 2],
     },
@@ -282,7 +282,7 @@ decode_failure("ArrayOfNonZeroInt32_decode_zero") {
 }
 
 success("VectorOfNonZeroInt32_non_zero") {
-    bindings_allowlist = [cpp, cpp_wire, lean_curry],
+    bindings_allowlist = [cpp, cpp_wire, lean_curry, rust_curry],
     value = VectorOfNonZeroInt32{
         foo: [1, 2],
     },
