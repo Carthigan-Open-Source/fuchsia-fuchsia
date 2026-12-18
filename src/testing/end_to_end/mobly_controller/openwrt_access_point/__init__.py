@@ -141,6 +141,16 @@ class StationTelemetry:
     nss: int | None = None
 
 
+@dataclass(frozen=True)
+class StationTrafficCounters:
+    """AP-side station traffic counters from `iw dev <iface> station get <mac>`."""
+
+    rx_bytes: int
+    rx_packets: int
+    tx_bytes: int
+    tx_packets: int
+
+
 @dataclass
 class StationStatus:
     """Represents the connection status of a station on OpenWrt."""
@@ -155,6 +165,49 @@ class StationStatus:
     snr: int | None = None
     phy_mode: str | None = None
     nss: int | None = None
+    traffic_counters: StationTrafficCounters | None = None
+    connected_time_sec: int | None = None
+
+
+def _parse_iw_station_int_field(output: str, field_name: str) -> int | None:
+    pattern = rf"^[ \t]*{re.escape(field_name)}:[ \t]*(\d+)[ \t]*\r?$"
+    if (match := re.search(pattern, output, re.MULTILINE)) is not None:
+        return int(match.group(1))
+    return None
+
+
+def _parse_iw_station_connected_time_sec(output: str) -> int | None:
+    """Parses `connected time: <N> seconds` from `iw dev <iface> station get <mac>`."""
+    pattern = r"^[ \t]*connected time:[ \t]*(\d+)[ \t]+seconds[ \t]*\r?$"
+    if (match := re.search(pattern, output, re.MULTILINE)) is not None:
+        return int(match.group(1))
+    return None
+
+
+def _parse_iw_station_traffic_counters(
+    output: str,
+) -> StationTrafficCounters | None:
+    """Parses AP-side station byte and packet counters from `iw dev <iface> station get <mac>`."""
+    fields = {
+        "rx_bytes": _parse_iw_station_int_field(output, "rx bytes"),
+        "rx_packets": _parse_iw_station_int_field(output, "rx packets"),
+        "tx_bytes": _parse_iw_station_int_field(output, "tx bytes"),
+        "tx_packets": _parse_iw_station_int_field(output, "tx packets"),
+    }
+    present = {k: v for k, v in fields.items() if v is not None}
+    if not present:
+        return None
+    if len(present) != len(fields):
+        missing = tuple(k for k, v in fields.items() if v is None)
+        raise ValueError(
+            f"Incomplete iw station traffic counters; missing fields: {missing}"
+        )
+    return StationTrafficCounters(
+        rx_bytes=present["rx_bytes"],
+        rx_packets=present["rx_packets"],
+        tx_bytes=present["tx_bytes"],
+        tx_packets=present["tx_packets"],
+    )
 
 
 def _parse_iw_station_rssi_per_chain(output: str) -> Sequence[int] | None:
@@ -552,6 +605,12 @@ class OpenWrtAP:
                     except (ValueError, json.JSONDecodeError):
                         pass
                     rssi_per_chain = _parse_iw_station_rssi_per_chain(iw_out)
+                    traffic_counters = _parse_iw_station_traffic_counters(
+                        iw_out
+                    )
+                    connected_time_sec = _parse_iw_station_connected_time_sec(
+                        iw_out
+                    )
                     result[iface] = StationStatus(
                         auth=status.get("auth", False),
                         assoc=status.get("assoc", False),
@@ -563,6 +622,8 @@ class OpenWrtAP:
                         snr=telemetry.snr,
                         phy_mode=telemetry.phy_mode,
                         nss=telemetry.nss,
+                        traffic_counters=traffic_counters,
+                        connected_time_sec=connected_time_sec,
                     )
         if len(result) == 0:
             raise RuntimeError(

@@ -51,6 +51,54 @@ class StationStatusParserTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             openwrt_access_point._parse_iw_station_rssi_per_chain(iw_output)
 
+    def test_traffic_counters_reject_partial_fields(self) -> None:
+        iw_output = (
+            "Station aa:bb:cc:dd:ee:ff (on phy1-ap0)\n"
+            "\trx bytes:\t1234\n"
+            "\trx packets:\t12\n"
+            "\ttx retries:\t5\n"
+        )
+        with self.assertRaises(ValueError):
+            openwrt_access_point._parse_iw_station_traffic_counters(iw_output)
+
+    def test_traffic_counters_ignore_cross_line_empty_values(self) -> None:
+        iw_output = (
+            "Station aa:bb:cc:dd:ee:ff (on phy1-ap0)\n"
+            "\trx bytes:\n"
+            "1234\n"
+            "\trx drop misc:\t4\n"
+        )
+        self.assertIsNone(
+            openwrt_access_point._parse_iw_station_traffic_counters(iw_output)
+        )
+
+    def test_traffic_counters_and_connected_time_preserve_zero_values(
+        self,
+    ) -> None:
+        iw_output = (
+            "Station aa:bb:cc:dd:ee:ff (on phy1-ap0)\n"
+            "\trx bytes:\t0\n"
+            "\trx packets:\t0\n"
+            "\ttx bytes:\t0\n"
+            "\ttx packets:\t0\n"
+            "\tconnected time:\t0 seconds\n"
+        )
+        self.assertEqual(
+            openwrt_access_point._parse_iw_station_traffic_counters(iw_output),
+            openwrt_access_point.StationTrafficCounters(
+                rx_bytes=0,
+                rx_packets=0,
+                tx_bytes=0,
+                tx_packets=0,
+            ),
+        )
+        self.assertEqual(
+            openwrt_access_point._parse_iw_station_connected_time_sec(
+                iw_output
+            ),
+            0,
+        )
+
     def test_get_sta_status_splits_combined_ubus_and_iw_output(self) -> None:
         mac = custom_types.MacAddress("aa:bb:cc:dd:ee:ff")
         ap = openwrt_access_point.OpenWrtAP.__new__(
@@ -73,7 +121,14 @@ class StationStatusParserTest(unittest.TestCase):
         )
         iw_output = (
             "Station aa:bb:cc:dd:ee:ff (on phy1-ap0)\n"
+            "\trx bytes:\t12345\n"
+            "\trx packets:\t67\n"
+            "\ttx bytes:\t8901\n"
+            "\ttx packets:\t23\n"
+            "\ttx retries:\t0\n"
+            "\trx drop misc:\t4\n"
             "\tsignal avg:\t-53 [-56, -54] dBm\n"
+            "\tconnected time:\t18 seconds\n"
         )
         ap.ssh.run.side_effect = [
             mock.MagicMock(stdout=b"hostapd.phy1-ap0\n"),
@@ -105,6 +160,16 @@ class StationStatusParserTest(unittest.TestCase):
         self.assertEqual(status.rx_rate_mbps, 960.7)
         assert status.rssi_per_chain is not None
         self.assertSequenceEqual(status.rssi_per_chain, (-56, -54))
+        self.assertEqual(
+            status.traffic_counters,
+            openwrt_access_point.StationTrafficCounters(
+                rx_bytes=12345,
+                rx_packets=67,
+                tx_bytes=8901,
+                tx_packets=23,
+            ),
+        )
+        self.assertEqual(status.connected_time_sec, 18)
 
     def test_get_sta_status_handles_missing_iw_output(self) -> None:
         mac = custom_types.MacAddress("aa:bb:cc:dd:ee:ff")
@@ -135,6 +200,8 @@ class StationStatusParserTest(unittest.TestCase):
         self.assertFalse(status.assoc)
         self.assertIsNone(status.rssi)
         self.assertIsNone(status.rssi_per_chain)
+        self.assertIsNone(status.traffic_counters)
+        self.assertIsNone(status.connected_time_sec)
 
 
 if __name__ == "__main__":
