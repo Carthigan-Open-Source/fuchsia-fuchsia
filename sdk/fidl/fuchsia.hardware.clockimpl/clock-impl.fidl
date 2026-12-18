@@ -38,22 +38,78 @@ type ClockProperties = table {
     2: clock_name string:MAX_NAME_LEN;
 };
 
-/// Each method in this protocol has a corresponding method in clock.fidl
-/// with an additional ID parameter.
-/// The ID parameter in each method below designates the clock in the system
-/// that the call is intended to target.
-/// Conversely, each instance of ZX_PROTOCOL_CLOCK pertains to only one clock
-/// in the system.
-/// See clock.fidl for documentation for each method.
+/// Low-level provider interface for clock drivers.
+///
+/// Each per-clock method mirrors [`fuchsia.hardware.clock/Clock`] with an added
+/// `id` parameter selecting the target clock. Idempotent per-connection voting
+/// and retaining votes across closed connections belong to `Clock`, not
+/// `ClockImpl`. See `Clock` for methods other than `Enable`, `Disable`, and
+/// `IsEnabled`.
+///
+/// Providers may track a per-clock enable count shared across connections.
+/// Callers must pair every successful `Enable` with a `Disable`, including
+/// [`fuchsia.hardware.clockimpl/InitMetadata`] steps and recovery `Enable`
+/// calls after a failed `Disable`. Calls returning an error status must leave
+/// any enable count unchanged.
 @transport("Driver")
 open protocol ClockImpl {
-    /// Clock Gating Control.
+    /// Enables (ungates) the clock identified by `id`.
+    ///
+    /// Providers with an enable count increment it on each successful call. If
+    /// the count is already positive, `Enable` should still enable hardware
+    /// when a prior failed `Disable` left hardware state uncertain. Providers
+    /// without one enable hardware immediately and succeed if already enabled.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: `id` is invalid (some existing providers return
+    ///   `ZX_ERR_OUT_OF_RANGE`).
+    /// * `ZX_ERR_NOT_SUPPORTED`: `Enable` is not supported for this clock.
+    /// * `ZX_ERR_TIMED_OUT`: The operation timed out (for example, PLL lock).
+    /// * `ZX_ERR_INTERNAL`: An internal error occurred.
+    ///
+    /// Other device- or downstream-transport-specific errors may be returned.
     flexible Enable(struct {
         id uint32;
     }) -> () error zx.Status;
+
+    /// Disables (gates) the clock identified by `id`.
+    ///
+    /// Providers with an enable count decrement a positive count and gate
+    /// hardware only at zero. The count must not underflow, and calling
+    /// `Disable` at zero must not panic; behavior is otherwise
+    /// implementation-defined (note [`fuchsia.hardware.clockimpl/InitMetadata`]
+    /// may call `Disable` at zero). Providers without one gate hardware
+    /// immediately and must succeed if already disabled.
+    ///
+    /// A provider-returned error (such as a downstream hardware or firmware
+    /// timeout or lost reply) may gate hardware while leaving any enable count
+    /// unchanged. Callers may retry `Disable` or call `Enable` to recover.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: `id` is invalid (some existing providers return
+    ///   `ZX_ERR_OUT_OF_RANGE`).
+    /// * `ZX_ERR_NOT_SUPPORTED`: `Disable` is not supported for this clock.
+    /// * `ZX_ERR_TIMED_OUT`: The operation timed out.
+    /// * `ZX_ERR_INTERNAL`: An internal error occurred.
+    ///
+    /// Other device- or downstream-transport-specific errors may be returned.
     flexible Disable(struct {
         id uint32;
     }) -> () error zx.Status;
+
+    /// Reports whether the clock identified by `id` is enabled.
+    ///
+    /// Providers may read hardware or return cached enable-count state, which
+    /// may diverge from hardware after a failed `Disable`. This method does not
+    /// alter clock state.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: `id` is invalid (some existing providers return
+    ///   `ZX_ERR_OUT_OF_RANGE`).
+    /// * `ZX_ERR_NOT_SUPPORTED`: `IsEnabled` is not supported for this clock.
     flexible IsEnabled(struct {
         id uint32;
     }) -> (struct {
