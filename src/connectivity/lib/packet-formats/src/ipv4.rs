@@ -621,6 +621,17 @@ impl<B: SplitByteSlice> Ipv4Packet<B> {
         buf.extend(body.as_bytes());
         buf
     }
+
+    /// Returns a view of this packet borrowing its underlying bytes.
+    pub fn as_ref(&self) -> Ipv4Packet<&[u8]> {
+        let Self { hdr_prefix, options, body } = self;
+        Ipv4Packet {
+            hdr_prefix: Ref::from_bytes(Ref::bytes(hdr_prefix))
+                .expect("header prefix already validated"),
+            options: options.as_ref(),
+            body: body.deref(),
+        }
+    }
 }
 
 impl<B: SplitByteSliceMut> Ipv4Packet<B> {
@@ -2057,5 +2068,31 @@ mod tests {
             .unwrap();
         assert_eq!(total_size, expected_total_size);
         assert_eq!(buf.as_ref(), &packet_bytes[..expected_buf_len]);
+    }
+
+    #[test]
+    fn test_as_ref() {
+        let body: Vec<u8> = (0u8..16).collect();
+        let builder = Ipv4PacketBuilderWithOptions::new(
+            Ipv4PacketBuilder::new(DEFAULT_SRC_IP, DEFAULT_DST_IP, 64, IpProto::Tcp.into()),
+            &[Ipv4Option::RouterAlert { data: 0 }],
+        )
+        .unwrap();
+        let serialized = body
+            .into_serializer()
+            .wrap_in(builder)
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap();
+        let mut bytes = serialized.as_ref().to_vec();
+        let mut buf = &mut bytes[..];
+        let packet = buf.parse::<Ipv4Packet<_>>().unwrap();
+
+        let borrowed: Ipv4Packet<&[u8]> = packet.as_ref();
+        assert_eq!(borrowed.to_vec(), packet.to_vec());
+        assert_eq!(borrowed.body(), packet.body());
+        assert_eq!(
+            borrowed.iter_options().collect::<Vec<_>>(),
+            packet.iter_options().collect::<Vec<_>>()
+        );
     }
 }

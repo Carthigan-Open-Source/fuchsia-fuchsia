@@ -901,6 +901,18 @@ impl<B: SplitByteSlice> Ipv6Packet<B> {
         buf.extend(body.as_bytes());
         buf
     }
+
+    /// Returns a view of this packet borrowing its underlying bytes.
+    pub fn as_ref(&self) -> Ipv6Packet<&[u8]> {
+        let Self { fixed_hdr, extension_hdrs, body, proto } = self;
+        Ipv6Packet {
+            fixed_hdr: Ref::from_bytes(Ref::bytes(fixed_hdr))
+                .expect("fixed header already validated"),
+            extension_hdrs: extension_hdrs.as_ref(),
+            body: body.deref(),
+            proto: *proto,
+        }
+    }
 }
 
 impl<B: SplitByteSliceMut> Ipv6Packet<B> {
@@ -3238,6 +3250,26 @@ mod tests {
         let mut buf = bytes.as_ref();
         let packet = buf.parse::<Ipv6Packet<_>>().expect("parse should succeed");
         assert_eq!(packet.into_builder_with_extension_headers(), None);
+    }
+
+    #[test]
+    fn test_as_ref() {
+        const BODY: [u8; 5] = [1, 2, 3, 4, 5];
+        let mut bytes = build_header_bytes(
+            &[Ipv6ExtHdrType::HopByHopOptions, Ipv6ExtHdrType::DestinationOptions],
+            IpProto::Tcp.into(),
+        );
+        bytes.extend_from_slice(&BODY);
+        let len = u16::try_from(bytes.len() - IPV6_FIXED_HDR_LEN).expect("should fit in a u16");
+        bytes.as_mut_slice()[IPV6_PAYLOAD_LEN_BYTE_RANGE].copy_from_slice(&len.to_be_bytes());
+        let mut buf = &mut bytes[..];
+        let packet = buf.parse::<Ipv6Packet<_>>().expect("parse should succeed");
+
+        let borrowed: Ipv6Packet<&[u8]> = packet.as_ref();
+        assert_eq!(borrowed.to_vec(), packet.to_vec());
+        assert_eq!(borrowed.body(), packet.body());
+        assert_eq!(borrowed.proto(), packet.proto());
+        assert_eq!(borrowed.extension_hdrs.bytes(), packet.extension_hdrs.bytes());
     }
 
     #[test]
