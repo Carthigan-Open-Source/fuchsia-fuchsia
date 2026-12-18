@@ -375,7 +375,8 @@ def emitEncodeVal (ty : PersistType) (bufExpr offExpr oolExpr valExpr : RustExpr
   | .prim p => [retErrIfNot (callPath (codecEncPath (primEncFnName p)) [bufExpr, offExpr, vVal]) "BUFFER_TOO_SMALL"]
   | .enumTy _ _ p _ =>
     [retErrIfNot (callPath (codecEncPath (primEncFnName p)) [bufExpr, offExpr, .method vVal "into_raw"]) "BUFFER_TOO_SMALL"]
-  | .bitsTy _ _ p _ _ =>
+  | .bitsTy _ _ p strict mask =>
+    strictBitsCheckStmts strict p mask (.method vVal "bits") ++
     [retErrIfNot (callPath (codecEncPath (primEncFnName p)) [bufExpr, offExpr, .method vVal "bits"]) "BUFFER_TOO_SMALL"]
   | .string maxLen nullable =>
     wrapNullableStmts nullable "sv" vVal (fun s =>
@@ -429,7 +430,13 @@ private def emitEncodeEnvelope (ty : PersistType) (inlineSz : Nat)
         retErrIfNot (callPath (codecEncPath "write_envelope_inline")
           [bufExpr, hdrOffExpr, valU32, zeroH]) "BUFFER_TOO_SMALL"
     match inlineEnvelopeU32? ty valExpr byRef with
-    | some u32Expr => [writeHdr u32Expr]
+    | some u32Expr =>
+      let bitsCheck :=
+        match ty with
+        | .bitsTy _ _ p strict mask =>
+          strictBitsCheckStmts strict p mask (.method (derefIf byRef valExpr) "bits")
+        | _ => []
+      bitsCheck ++ [writeHdr u32Expr]
     | none =>
       let valOff := match unionOrdinal with | some _ => offAddExpr hdrOffExpr 8 | none => hdrOffExpr
       writeHdr (intLit 0 (some "u32")) :: emitEncodeVal ty bufExpr valOff oolExpr valExpr byRef

@@ -23,11 +23,11 @@ use fidl_persist_fixture::{
     StrictMode, StrictScalars, decode_persisted_padded_record,
     fidl_persist_fixture_validate_persist_header, fidl_persist_fixture_write_persist_header,
     persist_config_table, persist_config_union, persist_flex_bits_holder, persist_flex_enum_holder,
-    persist_flex_scalars, persist_padded_record, persist_strict_choice, unpersist_config_table,
-    unpersist_config_union, unpersist_flex_bits_holder, unpersist_flex_enum_holder,
-    unpersist_flex_scalars, unpersist_padded_record, unpersist_strict_bits_holder,
-    unpersist_strict_choice, unpersist_strict_enum_holder, unpersist_strict_scalars,
-    validate_persisted_config_table, validate_persisted_config_union,
+    persist_flex_scalars, persist_padded_record, persist_strict_bits_holder, persist_strict_choice,
+    unpersist_config_table, unpersist_config_union, unpersist_flex_bits_holder,
+    unpersist_flex_enum_holder, unpersist_flex_scalars, unpersist_padded_record,
+    unpersist_strict_bits_holder, unpersist_strict_choice, unpersist_strict_enum_holder,
+    unpersist_strict_scalars, validate_persisted_config_table, validate_persisted_config_union,
     validate_persisted_flex_bits_holder, validate_persisted_flex_enum_holder,
     validate_persisted_flex_scalars, validate_persisted_padded_record,
     validate_persisted_strict_bits_holder, validate_persisted_strict_choice,
@@ -395,9 +395,15 @@ fn unknown_flexible_vs_strict_bits_literal_wire() {
     assert_eq!(&out_slice[8..10], &[0x81, 0x00]);
     assert_eq!(&out_slice[..16], &unknown_bits_wire.0);
 
-    // Strict bits rejects `0x0081u16` in both validator and `unpersist_strict_bits_holder`.
+    // Strict bits rejects `0x0081u16` in validator, `unpersist_strict_bits_holder`, and `persist_*`.
     assert!(!validate_persisted_strict_bits_holder(&unknown_bits_wire.0));
     assert!(unpersist_strict_bits_holder(&unknown_bits_wire.0) == Err(Status::INVALID_ARGS));
+    assert!(
+        persist_strict_bits_holder(
+            &StrictBitsHolder { flags: StrictFlags::from_bits_retain(0x0081) },
+            out_slice,
+        ) == Err(Status::INVALID_ARGS)
+    );
 
     // Combined multi-field `FlexScalars` vs `StrictScalars` (`mode @0`, `flags @4`, pad `6..8`).
     let combined_unk_wire = Aligned([

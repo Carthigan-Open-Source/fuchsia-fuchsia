@@ -409,9 +409,13 @@ private def emitEncodeVectorFieldStmts (lib : IrLibrary) (cyclicDecls wrappers :
     | some (.enum e) =>
       if en || e.members.isEmpty then [retErr "NOT_SUPPORTED"]
       else encVec [maxBoundExpr maxLen]
-    | some (.bits _) =>
+    | some (.bits b) =>
       if en then [retErr "NOT_SUPPORTED"]
-      else encVec [maxBoundExpr maxLen]
+      else
+        let p := primOfSubtype b.subtype
+        wrapNullableStmts nullable "__ct_vv" valExpr (fun v =>
+          strictBitsVecCheckStmts b.strict p b.mask "__ct_bi" "__ct_bv" v ++
+          [tryStmt (.method v "encode_at" [.var "buf", offExpr, .var "ool", maxBoundExpr maxLen])])
     | some (.protocol _) => encHandleVec zxEndpointObjType zxEndpointRights
     | some (.struct s) =>
       if isEmittableStruct cyclicDecls wrappers s then
@@ -439,8 +443,11 @@ private def emitEncodeIdentFieldStmts (lib : IrLibrary) (cyclicDecls wrappers : 
             [.var "buf", offExpr, .method valExpr "into_raw"]) "BUFFER_TOO_SMALL"]
   | some (.bits b) =>
     if nullable then [retErr "NOT_SUPPORTED"]
-    else [retErrIfNot (callPath (codecEncPath (primEncFnName (primOfSubtype b.subtype)))
-            [.var "buf", offExpr, .method valExpr "bits"]) "BUFFER_TOO_SMALL"]
+    else
+      let p := primOfSubtype b.subtype
+      strictBitsCheckStmts b.strict p b.mask (.method valExpr "bits") ++
+      [retErrIfNot (callPath (codecEncPath (primEncFnName p))
+        [.var "buf", offExpr, .method valExpr "bits"]) "BUFFER_TOO_SMALL"]
   | some (.protocol _) =>
     emitHandleEncodeStmts (RustHandleKind.classifyEndpoint lib cfg.hasClientMarkers "client" n)
       zxEndpointObjType zxEndpointRights nullable offExpr valExpr

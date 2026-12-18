@@ -164,6 +164,35 @@ def readPrimResultFromCursor (curVar : String) (p : FidlPrimType) (offExpr : Rus
   | .float32 => callPath (RustPath.plainAssoc "f32" ["from_bits"]) [rd "u32_at"]
   | .float64 => callPath (RustPath.plainAssoc "f64" ["from_bits"]) [rd "u64_at"]
 
+/-- Return `Err(Status::INVALID_ARGS)` if `rawExpr` sets any unknown bit of a strict `bits` type.
+    Returns `[]` for flexible `bits` or when every bit of `p` is valid, and omits the vacuous
+    `!0uN` mask for empty (`mask == 0`) strict `bits`. -/
+def strictBitsCheckStmts (strict : Bool) (p : FidlPrimType) (mask : Nat)
+    (rawExpr : RustExpr) : List RustStmt :=
+  if !strict then []
+  else
+    let modulus := 2 ^ (8 * p.inlineSize)
+    let maskedBits := mask % modulus
+    if maskedBits + 1 == modulus then []
+    else if maskedBits == 0 then
+      [retErrIf (.binary .ne rawExpr (intLit 0)) "INVALID_ARGS"]
+    else
+      [retErrIf (.binary .ne
+        (.binary .bitAnd rawExpr (.unary .not (intLit maskedBits (some (primRsName p)))))
+        (intLit 0)) "INVALID_ARGS"]
+
+/-- Emit a zero-allocation loop verifying every element of a slice or `ScalarVec` `vecExpr`
+    against `strictBitsCheckStmts` (reading each element's raw value via `.bits()`). -/
+def strictBitsVecCheckStmts (strict : Bool) (p : FidlPrimType) (mask : Nat)
+    (idxVar elemVar : String) (vecExpr : RustExpr) : List RustStmt :=
+  let elemCheck := strictBitsCheckStmts strict p mask (.method (.var elemVar) "bits")
+  if elemCheck.isEmpty then []
+  else
+    [ letVar idxVar (intLit 0) true (some RustTy.usize),
+      .while_ (.binary .lt (.var idxVar) (.method vecExpr "len"))
+        (.mk [ ifLetSomeStmt elemVar (.method vecExpr "get" [.var idxVar]) elemCheck,
+               .assign .addAssign (.var idxVar) (intLit 1) ] none) ]
+
 /-! ### 3. Declaration Lookup, Deduplication, Reachability & Cycle Analysis -/
 
 /-- Deduplicate `xs` by `key`, preserving first-occurrence order. -/

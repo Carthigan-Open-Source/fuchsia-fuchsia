@@ -12,11 +12,14 @@ use fidl_gidl_curry_bindings::{
     CONFORMANCE_CHECK_GIDL_WRAP_EMPTY_STRUCT_ORDINAL,
     CONFORMANCE_CHECK_RECURSIVE_OPTIONAL_STRUCT_WITH_STRING_ORDINAL,
     CONFORMANCE_CHECK_RECURSIVE_VECTOR_STRUCT_ORDINAL,
-    CONFORMANCE_ON_GIDL_WRAP_EMPTY_STRUCT_ORDINAL, ConformanceAsyncProxy, validate_request,
+    CONFORMANCE_ON_GIDL_WRAP_EMPTY_STRUCT_ORDINAL, ConformanceAsyncProxy, ConformanceEventSender,
+    ConformanceSynchronousProxy, StrictBitsUint8, StrictBitsUint16, StrictBitsUint32,
+    StrictBitsUint64, validate_request,
 };
+use fidl_gidl_curry_persist as persist;
 use fidl_gidl_curry_persist::unpersist_empty_struct;
 use vx_fidl_wire::{FIDL_DYNAMIC_FLAGS_STRICT, check_header_with_flags};
-use vx_zx::Event;
+use vx_zx::{AsHandleRef, Event, Status};
 
 const ZX_RIGHTS_BASIC: u32 = 0xc003;
 
@@ -195,4 +198,66 @@ fn probe_async_proxy_write_etc_golden_basic_rights() {
         "probe_async_proxy_write_etc_golden_basic_rights",
     );
     assert_closed(&[defs[0].raw], "probe_async_proxy_write_etc_golden_basic_rights");
+}
+
+/// Strict `bits` with unknown bits set return `Err(Status::INVALID_ARGS)` across all encode facets.
+#[test]
+fn probe_strict_bits_encode_returns_invalid_args() {
+    macro_rules! check_width {
+        ($ty:ident, $st:ident, $srv:ident, $async_fn:ident, $sync_fn:ident, $persist_fn:ident) => {{
+            reset_env();
+            let bad = $ty::from_bits_retain(4);
+            let mut buf = AlignedBytes::zeroed(256);
+
+            let (tx, peer) = new_channel_pair();
+            let sender = ConformanceEventSender::new(tx.as_handle_ref());
+            assert!(sender.$srv(bad, buf.as_mut_slice()) == Err(Status::INVALID_ARGS));
+            peer.assert_no_write(concat!(stringify!($ty), ": server"));
+
+            assert!(
+                ConformanceAsyncProxy::$async_fn(bad, buf.as_mut_slice())
+                    == Err(Status::INVALID_ARGS)
+            );
+
+            let (tx, peer) = new_channel_pair();
+            let proxy = ConformanceSynchronousProxy::new(tx);
+            assert!(proxy.$sync_fn(bad) == Err(Status::INVALID_ARGS));
+            peer.assert_no_write(concat!(stringify!($ty), ": sync"));
+
+            let p_bad = persist::$st { b: persist::$ty::from_bits_retain(4) };
+            assert!(persist::$persist_fn(&p_bad, buf.as_mut_slice()) == Err(Status::INVALID_ARGS));
+        }};
+    }
+    check_width!(
+        StrictBitsUint8,
+        StrictBitsUint8Struct,
+        send_on_strict_bits_uint8_struct_into,
+        encode_check_strict_bits_uint8_struct_request_into,
+        check_strict_bits_uint8_struct,
+        persist_strict_bits_uint8_struct
+    );
+    check_width!(
+        StrictBitsUint16,
+        StrictBitsUint16Struct,
+        send_on_strict_bits_uint16_struct_into,
+        encode_check_strict_bits_uint16_struct_request_into,
+        check_strict_bits_uint16_struct,
+        persist_strict_bits_uint16_struct
+    );
+    check_width!(
+        StrictBitsUint32,
+        StrictBitsUint32Struct,
+        send_on_strict_bits_uint32_struct_into,
+        encode_check_strict_bits_uint32_struct_request_into,
+        check_strict_bits_uint32_struct,
+        persist_strict_bits_uint32_struct
+    );
+    check_width!(
+        StrictBitsUint64,
+        StrictBitsUint64Struct,
+        send_on_strict_bits_uint64_struct_into,
+        encode_check_strict_bits_uint64_struct_request_into,
+        check_strict_bits_uint64_struct,
+        persist_strict_bits_uint64_struct
+    );
 }
