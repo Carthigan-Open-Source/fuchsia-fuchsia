@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+import("//build/testing/perf/test.gni")
+
+bazel_fuchsia_package("inspect-ringbuffer-benchmarks") {
+  bazel_config = "fuchsia_platform"
+}
+
+fuchsia_component_perf_test("inspect-ringbuffer-benchmark") {
+  package = ":inspect-ringbuffer-benchmarks"
+  component_name = "ringbuffer"
+  expected_metric_names_filepath = "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.rust_inspect.ringbuffer_benchmarks.txt"
+}
+
+group("bench") {
+  testonly = true
+  deps = [ ":inspect-ringbuffer-benchmark" ]
+}
+
+group("build-only") {
+  deps = [ ":inspect-ringbuffer-benchmarks" ]
+}

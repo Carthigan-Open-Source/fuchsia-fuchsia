@@ -38,7 +38,7 @@ const _: () = assert!(MAX_RECORD_SIZE == 268_435_455);
 ///
 /// Returns `(bytes, length)` where `bytes[..length]` holds the encoded varint (`1 <= length <= 4`),
 /// or `None` if `value > MAX_RECORD_SIZE`.
-pub(crate) fn encode_varint(mut value: u32) -> Option<([u8; MAX_VARINT_BYTES], usize)> {
+pub fn encode_varint(mut value: u32) -> Option<([u8; MAX_VARINT_BYTES], usize)> {
     if value > MAX_RECORD_SIZE_U32 {
         return None;
     }
@@ -74,7 +74,7 @@ pub(crate) fn encode_varint(mut value: u32) -> Option<([u8; MAX_VARINT_BYTES], u
 ///   unnecessarily uses more bytes than needed, as evidenced by its final (most-significant) byte
 ///   being `0x00` (for example, `[0x85, 0x00]` for `5` or `[0x80, 0x00]` for `0`).
 /// - [`ReadError::VarintTooLong`] if the 4th byte still has the continuation bit (`0x80`) set.
-pub(crate) fn decode_varint(
+pub fn decode_varint(
     slice: CircularSlice<'_>,
     offset: u32,
     max_bytes: u32,

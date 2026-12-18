@@ -1,0 +1,13 @@
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Decode/Contiguous/1Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Decode/Contiguous/2Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Decode/Contiguous/3Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Decode/Contiguous/4Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Decode/Mixed
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Decode/Wrapped/2Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Decode/Wrapped/3Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Decode/Wrapped/4Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Encode/1Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Encode/2Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Encode/3Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Encode/4Byte
+fuchsia.rust_inspect.ringbuffer_benchmarks: Varint/Encode/Mixed

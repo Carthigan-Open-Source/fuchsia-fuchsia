@@ -5,7 +5,7 @@
 mod circular_slice;
 mod circular_slice_mut;
 
-pub(crate) use circular_slice::CircularSlice;
+pub use circular_slice::CircularSlice;
 #[cfg(test)]
 pub(crate) use circular_slice_mut::CircularSliceMut;
 
