@@ -68,6 +68,7 @@ rustc_library(
         "src/inspect/collector.rs",
         "src/inspect/container.rs",
         "src/inspect/mod.rs",
+        "src/inspect/offload.rs",
         "src/inspect/reader.rs",
         "src/inspect/repository.rs",
         "src/inspect/servers/inspect_sink.rs",

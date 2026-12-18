@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::accessor::{BatchIterator, PerformanceConfig};
+use crate::accessor::{BatchIterator, BatchIteratorConfig, PerformanceConfig};
 use crate::diagnostics::{AccessorStats, BatchIteratorConnectionStats};
 use crate::events::router::EventConsumer;
 use crate::events::types::{Event, EventPayload, InspectSinkRequestedPayload};
@@ -359,9 +359,12 @@ pub fn start_snapshot(
                 batch_iterator_requests.peekable(),
                 StreamMode::Snapshot,
                 stats,
-                None,
                 ftrace::Id::new(),
-                Format::Json,
+                BatchIteratorConfig {
+                    format: Format::Json,
+                    per_component_byte_limit: None,
+                    offload_worker: None,
+                },
             )
             .unwrap()
             .run()
