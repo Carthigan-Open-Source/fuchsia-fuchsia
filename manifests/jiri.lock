@@ -106,63 +106,63 @@
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/arm64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "gd2aFAx_xK-K_sCP5BUEa7K6I6EhkVAsnlzXk1VUVd8C"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "J8aheFyzeNHOvDS3NxCv_Hf8EKO5BaTHsO0YQIw1z4gC"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/debug-symbols-arm64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "EjbPKLrlSmlGzFgLcqzW17yNnxRwqjGTpmH8FE3SrecC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "s6bNznJuwGgYa-8tnhabxc8lmxRRbmtLn84RpRh8KsAC"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/debug-symbols-riscv64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "fxe6e7XsrIf6LvLS-WIDv3DeGC5ldPoMJ3LyrlmQHd4C"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "uK60_uT4Fy7AvuFj4fSNxOaN4ieI43_woFSxQuU8rRoC"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/debug-symbols-x86_64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "Ya1GE7SnnFAomCQawRA26ofAb6ynOlop2xWDT1h8tIYC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "LWftzFhHLrqq_PoXN4_HyKGq5DYEk8GYYJB8xA7PfO0C"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/riscv64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "ZJy2VH6KnHys9ZABt4gCdnFAv2-_x2oNUcrK5A53E2cC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "1ev89b51dRJzMPvmGTOq0ia92lMKaODezmQJwKpwNp4C"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/x86_64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "mA5PENpqyrDcdI_cBgA92MFnF9twgafUfdrSGL0DM4cC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "41N4RVq-7B_pRrbn7OqI40M17wqJgRPVjg7kt6kGp4kC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/arm64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "WjOnKTNmroxLAQqViPGXWAr18ILt9Z9UcyPDjNc8m8YC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "TQRgyIVDNy__G5rLhSK0jWX-MXX3Oe05MZJHR-jDwTEC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/debug-symbols-arm64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "6LiWVaTAs-Ls8oRfaf3aOd2LdfV1uLoEltf5pby2In8C"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "ikIbm4qxQyLzeyuztMKYbDe5DlVlO4QjqV1Vhq9i6isC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/debug-symbols-riscv64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "qMfm6VtCZJiWhKEm2tLNJ_cpHqIYyX50z6eBXMmzjEEC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "LaIdyZv-pXbcpUlTH5gPF9CnZya-KfdOxJw_SNgdIucC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/debug-symbols-x86_64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "6_DCqeY8ausHozW4mOyIJOKdIsw2_veHAbkEnPn7h3QC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "pHBAGknOWK0Bn48hsJyPo90N33SvIVbH4RfcHDYRoDIC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/riscv64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "o2b6S-4ss7_9j2RqFZJiQI7rREQ4xq24ExEAf2pkjxYC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "I1TvqRtE5-ONZdr_eHRsOTESKBfgVjSBgSC5ZPDNxX8C"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/x86_64",
-        "version": "git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1",
-        "instance_id": "kWBwfafcgObKiUqN-31jb8oI_sQ4lW2N2wMy4LWuIiUC"
+        "version": "git_revision:390fecb291a1ce8bee052428b4f811afae2380d0",
+        "instance_id": "FlAh3tC7I5sLQbjfY2qEXQztDh1fh5HtCgaduhFidl0C"
     },
     {
         "package": "fuchsia/prebuilt/proprietary/vendor/arm/libvulkan/libvulkan_arm_mali_g52_r0p0",
