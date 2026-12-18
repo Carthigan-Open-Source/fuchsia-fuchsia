@@ -2,14 +2,21 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
     "fx_component_manifest",
 )
 load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_cpp_elf_lib",
 )
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -21,10 +28,6 @@ exports_files(
 ###############################################################################
 # COMPONENTS
 ###############################################################################
-# Kept above the GN sentinel because `:exceptions` remains in GN (blocked on
-# unmigrated `unified_binary` deps) and references `:exceptions_manifest` via
-# `cm_label` (`get_target_outputs()` cannot forward-reference below the sentinel).
-# @bazel2gn:skip
 fx_component_manifest(
     name = "exceptions_manifest",
     component_name = "exceptions",
@@ -36,6 +39,76 @@ fx_component_manifest(
     manifest = "//src/developer/forensics/exceptions:meta/exceptions.cml",
 )
 
+fx_component(
+    name = "exceptions",
+    compiled_manifest = ":exceptions_manifest",
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":exception_handler_exe",
+        ":exceptions_exe",
+    ],
+)
+
+fx_component_manifest(
+    name = "feedback_manifest",
+    component_name = "feedback",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "//src/developer/forensics/feedback/meta:feedback.cml",
+)
+
+fx_component(
+    name = "feedback",
+    compiled_manifest = ":feedback_manifest",
+    deps = [
+        ":feedback_default_snapshot_config",
+        ":feedback_exe",
+        ":system_log_recorder_exe",
+    ],
+)
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+fx_cc_binary(
+    name = "unified_binary",
+    srcs = ["unified_binary.cc"],
+    deps = [
+        ":exceptions_config",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/exceptions:main",
+        "//src/developer/forensics/exceptions/handler:main",
+        "//src/developer/forensics/feedback:main",
+        "//src/developer/forensics/feedback_data/system_log_recorder:main",
+    ],
+)
+
+fx_packaged_binary(
+    name = "exceptions_exe",
+    binary = ":unified_binary",
+    binary_name = "exceptions",
+)
+
+fx_packaged_binary(
+    name = "exception_handler_exe",
+    binary = ":unified_binary",
+    binary_name = "exception_handler",
+)
+
+fx_packaged_binary(
+    name = "feedback_exe",
+    binary = ":unified_binary",
+    binary_name = "feedback",
+)
+
+fx_packaged_binary(
+    name = "system_log_recorder_exe",
+    binary = ":unified_binary",
+    binary_name = "system_log_recorder",
+)
+
 ###############################################################################
 # CONFIGS
 ###############################################################################
@@ -43,4 +116,10 @@ fuchsia_structured_config_cpp_elf_lib(
     name = "exceptions_config",
     cm_label = ":exceptions_manifest",
     visibility = ["//src/developer/forensics/exceptions:__pkg__"],
+)
+
+resource(
+    name = "feedback_default_snapshot_config",
+    src = "//src/developer/forensics/feedback/configs/snapshot:default.json",
+    dest = "data/snapshot/default_config.json",
 )
