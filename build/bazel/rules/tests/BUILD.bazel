@@ -106,8 +106,6 @@ filegroup(
         "//tools/power_config/build/tests:build_only_tests",
         # Tests `hwreg_asm_header()`.
         "//build/bazel/rules/tests/hwreg_asm_header:build_only_tests",
-        # Not yet built elsewhere.
-        "//sdk/lib/zxio",
         # Tests `fx_cc_library_headers()`.
         "//zircon/system/ulib/zircon-internal",
         # Tests the macros in fx_cc_*_library_zx.bzl and shared_library.bzl.
@@ -236,15 +234,6 @@ filegroup(
         # Host tools not in the IDK
         "//tools/cargo-gnaw:cargo-gnaw-bin",
         "//tools/fidl/fidlgen_rust",
-
-        # Miscellaneous libraries.
-        "//sdk/lib/stdcompat",
-        "//sdk/lib/utf-utils",
-        "//src/zircon/lib/zircon",
-        "//zircon/system/ulib/zx",
-
-        # To guard against build regression before ffx main binary target is fully migrated.
-        "//src/developer/ffx/frontends/ffx",
 
         # Build tests for libraries that support next-generation FIDL bindings for Rust.
         "//src/lib/fidl/rust_next:tests",
