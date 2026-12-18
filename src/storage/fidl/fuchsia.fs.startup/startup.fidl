@@ -9,6 +9,9 @@ using fuchsia.storage.block;
 using fuchsia.io;
 using zx;
 
+/// Maximum number of partition labels in [`StartOptions.passthrough_partition_labels`].
+const MAX_PASSTHROUGH_PARTITIONS uint32 = 128;
+
 // Ensure that all the fields are supported and tested.
 // LINT.IfChange
 /// Options for starting a filesystem.
@@ -60,6 +63,11 @@ type StartOptions = table {
     /// the check fails.  This is cheaper than calling `Check` and then `Start`.  Only supported by
     /// Fxfs.
     12: fsck_before_start bool;
+
+    /// Only valid for GPT.
+    /// Partition labels for which block passthrough and Mapper sessions should be enabled.
+    13: passthrough_partition_labels
+            vector<string:fuchsia.storage.block.NAME_LENGTH>:MAX_PASSTHROUGH_PARTITIONS;
 };
 // LINT.ThenChange(//src/storage/lib/fs_management/cpp/options_test.cc)
 
