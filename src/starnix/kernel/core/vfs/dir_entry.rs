@@ -2483,12 +2483,31 @@ impl<'a> DirEntryLockedChildren<'a> {
             self.entry.node.fscrypt_unlocked_since(&self.entry.node.info(), &parent_key_gen_before);
         let parent_uncached = self.entry.is_uncached();
 
+        let is_nokey_lookup = !parent_unlocked_before
+            || (matches!(status, CreationStatus::Existed) && !parent_unlocked);
         let reusable_dir = if node_mode.is_dir() && !parent_uncached {
-            let canonical = node.canonical_dir_entry.lock();
-            if std::ptr::eq(canonical.parent.as_ptr(), Arc::as_ptr(self.entry)) {
-                canonical.entry.upgrade()
-            } else {
-                None
+            let candidate = {
+                let canonical = node.canonical_dir_entry.lock();
+                if std::ptr::eq(canonical.parent.as_ptr(), Arc::as_ptr(self.entry)) {
+                    canonical.entry.upgrade()
+                } else {
+                    None
+                }
+            };
+            // Only splice canonical directory entries across fscrypt NO_KEY transitions
+            // (unlock/relock). Outside NO_KEY transitions (for example, an external same-parent
+            // rename on an uncached mount), reusing the entry would silently relocate it and any
+            // attached submounts onto the new name instead of letting revalidation evict the
+            // stale entry. Defer dropping any rejected entry while holding `self.children` so
+            // `DirEntry::drop` cannot re-enter `internal_remove_child` if the last external
+            // reference vanished concurrently.
+            match candidate {
+                Some(entry) if entry.has_nokey_name() || is_nokey_lookup => Some(entry),
+                Some(rejected) => {
+                    DirEntry::drop_deferred(rejected);
+                    None
+                }
+                None => None,
             }
         } else {
             None
@@ -2525,9 +2544,7 @@ impl<'a> DirEntryLockedChildren<'a> {
         if parent_uncached {
             child.raise_flags(DirEntryFlags::IS_EVICTED);
         }
-        if !parent_unlocked_before
-            || (matches!(status, CreationStatus::Existed) && !parent_unlocked)
-        {
+        if is_nokey_lookup {
             child.raise_flags(DirEntryFlags::NO_KEY);
         } else {
             child.lower_flags(DirEntryFlags::NO_KEY);
@@ -6644,6 +6661,44 @@ mod tests {
                 errno!(ENOENT)
             );
             assert_eq!(lookups.load(Ordering::SeqCst), n, "miss should have been cached");
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_get_or_create_child_does_not_splice_unlocked_dir() {
+        spawn_kernel_and_run(async |current_task| {
+            let (_fs, root) = create_permanent_counting_fs(current_task);
+            let orig = root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            assert!(!orig.entry.has_nokey_name());
+            {
+                let canonical = orig.entry.node.canonical_dir_entry.lock();
+                assert_eq!(
+                    canonical.entry.upgrade().as_ref().map(Arc::as_ptr),
+                    Some(Arc::as_ptr(&orig.entry))
+                );
+            }
+
+            // Simulate an external same-parent rename where lookup returns the same unlocked
+            // directory node under a new name without an fscrypt NO_KEY transition.
+            dir_entries(&root.entry.node).lock().insert("dir.001".into(), orig.entry.node.clone());
+            let renamed = root
+                .lookup_child(current_task, &mut LookupContext::default(), "dir.001".into())
+                .expect("lookup dir.001");
+
+            assert!(Arc::ptr_eq(&renamed.entry.node, &orig.entry.node));
+            assert!(!Arc::ptr_eq(&renamed.entry, &orig.entry));
+            {
+                let scope = RcuReadScope::new();
+                assert_eq!(orig.entry.local_name(&scope), "dir");
+                assert_eq!(renamed.entry.local_name(&scope), "dir.001");
+            }
+            let orig_again = root
+                .lookup_child(current_task, &mut LookupContext::default(), "dir".into())
+                .expect("existing entry remains cached under original name");
+            assert!(Arc::ptr_eq(&orig_again.entry, &orig.entry));
         })
         .await;
     }

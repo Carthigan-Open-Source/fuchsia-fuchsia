@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::remote::{parse_casefold_option, reject_attr_overrides};
+use super::remote::{parse_casefold_option, parse_uncached_option, reject_attr_overrides};
 use crate::fs::fuchsia::RemoteFs;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
@@ -433,6 +433,9 @@ pub fn new_remote_vol(
     let kernel = current_task.kernel();
     parse_casefold_option(&options)?;
     reject_attr_overrides(&options)?;
+    if parse_uncached_option(&options)? {
+        return error!(EINVAL);
+    }
     // TODO(https://fxbug.dev/460156877): Starnix cannot handle multiple volumes.
     let volume_provider = current_task
         .kernel()
@@ -868,6 +871,27 @@ mod test {
                 let options = FileSystemOptions {
                     flags: FileSystemFlags::RDONLY.into(),
                     params: MountParams::parse(raw.into()).expect("parse params"),
+                    ..Default::default()
+                };
+                assert_eq!(new_remote_vol(&current_task, options).unwrap_err(), errno!(EINVAL));
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_new_remote_vol_rejects_uncached() {
+        spawn_kernel_and_run(async move |current_task| {
+            // `new_remote_vol` must reject `uncached` and invalid `uncached=<val>` with EINVAL
+            // before attempting to contact `StarnixVolumeProvider` or inspect `keylocation`.
+            for (flags, bad_param) in [
+                (FileSystemFlags::RDONLY, b"uncached".as_slice()),
+                (FileSystemFlags::RDONLY, b"uncached=1"),
+                (FileSystemFlags::empty(), b"uncached"),
+            ] {
+                let options = FileSystemOptions {
+                    flags: flags.into(),
+                    params: MountParams::parse(bad_param.into()).expect("parse params"),
                     ..Default::default()
                 };
                 assert_eq!(new_remote_vol(&current_task, options).unwrap_err(), errno!(EINVAL));

@@ -106,10 +106,13 @@ impl FileSystemOps for ErofsFileSystem {
         &self,
         _current_task: &CurrentTask,
         new_flags: FileSystemFlags,
-        _params: &MountParams,
+        params: &MountParams,
     ) -> Result<FileSystemFlags, Errno> {
         if !new_flags.contains(FileSystemFlags::RDONLY) {
             return error!(EROFS);
+        }
+        if params.get(FsStr::new(b"uncached")).is_some() {
+            return error!(EINVAL);
         }
         Ok(new_flags)
     }
@@ -477,7 +480,9 @@ pub fn new_fs(
         return Err(errno!(EROFS));
     }
 
-    if options.params.get(FsStr::new(b"casefold")).is_some() {
+    if options.params.get(FsStr::new(b"casefold")).is_some()
+        || options.params.get(FsStr::new(b"uncached")).is_some()
+    {
         return Err(errno!(EINVAL));
     }
     reject_attr_overrides(&options)?;
@@ -822,6 +827,14 @@ mod tests {
                 fs.reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default())
                     .is_ok()
             );
+            for bad_param in [b"uncached".as_slice(), b"uncached=1"] {
+                let params = MountParams::parse(bad_param.into()).expect("parse params");
+                assert_eq!(
+                    fs.reconfigure(current_task, FileSystemFlags::RDONLY, &params),
+                    error!(EINVAL),
+                    "expected EINVAL for reconfigure with {bad_param:?}",
+                );
+            }
 
             // `new_fs` without RDONLY must fail with EROFS.
             assert_eq!(
@@ -853,6 +866,8 @@ mod tests {
                 b"dmode=0750",
                 b"uid",
                 b"fmode",
+                b"uncached",
+                b"uncached=1",
             ] {
                 let options = FileSystemOptions {
                     source: "/image.bin".into(),
