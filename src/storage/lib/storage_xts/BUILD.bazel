@@ -25,6 +25,7 @@ rustc_library(
     ],
     edition = "2024",
     visibility = [
+        "//src/storage/f2fs_reader:__pkg__",
         "//src/storage/fvm:__pkg__",
         "//src/storage/fxfs/crypto:__pkg__",
         "//vendor/google:__subpackages__",
