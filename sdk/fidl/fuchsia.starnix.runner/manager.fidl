@@ -114,6 +114,14 @@ open protocol Manager {
         /// The `Pager` instance that will serve the pager requests.
         3: pager server_end:Pager;
     });
+
+    /// Reports the container's current local timezone offset from UTC,
+    /// including any daylight saving adjustment.
+    flexible ReportTimezoneOffset(table {
+        /// Offset added to UTC to obtain local time (positive east of UTC,
+        /// e.g. `-8h` for PST).
+        1: utc_offset zx.Duration;
+    });
 };
 
 open protocol Pager {

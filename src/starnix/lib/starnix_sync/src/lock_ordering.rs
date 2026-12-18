@@ -508,6 +508,7 @@ lock_ordering! {
     Terminal(ThermalTripPointStateLock),
     Terminal(ThreadLockupDetectorRegistryLock),
     Terminal(ThrottledCoreDumpsLock),
+    Terminal(TimezoneOffsetProxyLock),
     Terminal(TouchPowerPolicyEnabledLock),
     Terminal(TraceFsDataLock),
     Terminal(TunDevTunLock),

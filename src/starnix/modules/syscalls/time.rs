@@ -9,7 +9,7 @@ use starnix_core::signals::SignalEvent;
 use starnix_core::task::{
     CurrentTask, EventHandler, SignalHandler, SignalHandlerInner, Task, ThreadGroup, Waiter,
 };
-use starnix_core::time::utc::{estimate_boot_deadline_from_utc, utc_now};
+use starnix_core::time::utc::{estimate_boot_deadline_from_utc, report_timezone_offset, utc_now};
 use starnix_core::time::{
     ClockId, GenericDuration, ITimerSpecPtr, ITimerValPtr, TimeSpecPtr, TimeValPtr, Timeline,
     TimerId, TimerWakeup,
@@ -152,15 +152,15 @@ pub fn sys_settimeofday(
         if !(-MAX_TZ_MINUTESWEST..=MAX_TZ_MINUTESWEST).contains(&tz.tz_minuteswest) {
             return error!(EINVAL);
         }
-        track_stub!(TODO("https://fxbug.dev/322874502"), "settimeofday tz argument");
     }
 
-    let Some(utc_now_nanos) = utc_now_nanos else {
-        return Ok(());
-    };
-
-    let kernel = current_task.kernel();
-    if let Some(ref proxy) = kernel.time_adjustment_proxy {
+    if let Some(utc_now_nanos) = utc_now_nanos {
+        let kernel = current_task.kernel();
+        let Some(ref proxy) = kernel.time_adjustment_proxy else {
+            // We expect most systems not to be allowed to set time.
+            log_debug!("settimeofday: No functionality");
+            return error!(ENOSYS);
+        };
         // Setting time is allowed.
         let boot_now = zx::BootInstant::get();
         log_debug!(
@@ -186,12 +186,18 @@ pub fn sys_settimeofday(
                 // Remote should normally report an error only as a result of
                 // invalid user input. Hence, EINVAL.
                 errno!(EINVAL)
-            })
-    } else {
-        // We expect most systems not to be allowed to set time.
-        log_debug!("settimeofday: No functionality");
-        error!(ENOSYS)
+            })?;
     }
+
+    if let Some(tz) = tz {
+        // Linux `tz_minuteswest` is positive west of UTC; `fuchsia.time` is positive east of UTC.
+        let utc_offset_nanos = -i64::from(tz.tz_minuteswest) * 60 * SEC_IN_NANOS;
+        report_timezone_offset(utc_offset_nanos);
+        // `gettimeofday` does not yet return the stored timezone.
+        track_stub!(TODO("https://fxbug.dev/322874502"), "settimeofday tz argument");
+    }
+
+    Ok(())
 }
 
 pub fn sys_clock_nanosleep(

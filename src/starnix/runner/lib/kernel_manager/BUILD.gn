@@ -40,6 +40,7 @@ rustc_library("kernel_manager") {
     "src/pager.rs",
     "src/proxy.rs",
     "src/suspend.rs",
+    "src/timezone.rs",
   ]
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
@@ -55,8 +56,10 @@ rustc_library("kernel_manager") {
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
     "//sdk/fidl/fuchsia.starnix.container:fuchsia.starnix.container_rust",
     "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
+    "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
     "//sdk/lib/scheduler/rust",
     "//sdk/rust/zx",
+    "//src/lib/async-utils",
     "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
@@ -90,6 +93,7 @@ if (is_fuchsia) {
       "src/pager.rs",
       "src/proxy.rs",
       "src/suspend.rs",
+      "src/timezone.rs",
     ]
     edition = "2024"
     deps =
@@ -101,8 +105,10 @@ if (is_fuchsia) {
           "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
           "//sdk/fidl/fuchsia.starnix.container:fuchsia.starnix.container_rust",
           "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
+          "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
           "//sdk/lib/scheduler/rust",
           "//sdk/rust/zx",
+          "//src/lib/async-utils",
           "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
           "//src/lib/fidl/rust/fidl",
           "//src/lib/fuchsia-async",
