@@ -1,0 +1,63 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# `zero_function` was not enclosed in `if (is_host)` in GN, but it already
+# depends unconditionally on host-only `//src/tests/end_to_end/usb/lib:usb_lib`
+# and `//src/tests/end_to_end/usb/lib/testusb`.
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "zero_function",
+    testonly = True,
+    srcs = [
+        "__init__.py",
+        "usbtest_controller.py",
+        "zero_function.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/tests/end_to_end/usb:__subpackages__"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+        "//src/tests/end_to_end/usb/lib/testusb",
+    ],
+)
+
+# Stage the test in a subdirectory so host_py_test()'s sys.path[0] entry does
+# not let sibling `zero_function.py` shadow the `zero_function` package.
+# @bazel2gn:skip
+copy_file(
+    name = "zero_function_test_staged",
+    testonly = True,
+    src = "zero_function_test.py",
+    out = "tests/zero_function_test.py",
+)
+
+host_py_test(
+    name = "zero_function_lib_test",
+    testonly = True,
+    srcs = ["tests/zero_function_test.py"],
+    main = "tests/zero_function_test.py",
+    main_callable = "unittest.main",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":zero_function",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+        "//src/tests/end_to_end/usb/lib/testusb",
+        "//third_party/mobly",
+    ],
+)
