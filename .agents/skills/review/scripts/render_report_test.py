@@ -1091,6 +1091,46 @@ Reviewed library changes.
                 rendered,
             )
 
+    def test_not_applicable_recomputed_when_findings_exist(self):
+        with_blocking = {
+            "decision": "not_applicable",
+            "findings": [{"severity": "blocking", "comment": "Real bug."}],
+        }
+        rendered_b = render_report.render(with_blocking, "/repo")
+        self.assertIn(
+            "❌ **Changes requested** (1 blocking, 0 suggestions)",
+            rendered_b,
+        )
+        self.assertNotIn("Not applicable", rendered_b)
+
+        with_suggestion = {
+            "decision": "not_applicable",
+            "findings": [
+                {"severity": "suggestion", "comment": "Minor cleanup."}
+            ],
+        }
+        rendered_s = render_report.render(with_suggestion, "/repo")
+        self.assertIn(
+            "🟢 **Approved with minor suggestions** (0 blocking, 1 suggestion)",
+            rendered_s,
+        )
+        self.assertNotIn("Not applicable", rendered_s)
+
+        filtered = {
+            "decision": "not_applicable",
+            "findings": [
+                {
+                    "severity": "suggestion",
+                    "confidence": 50,
+                    "comment": "Filtered out.",
+                }
+            ],
+        }
+        self.assertIn(
+            "ℹ️ **Not applicable**",
+            render_report.render(filtered, "/repo", min_confidence=80),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

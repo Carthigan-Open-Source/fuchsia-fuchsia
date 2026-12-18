@@ -543,7 +543,7 @@ def _render_finding(finding, workspace_root, short_paths):
 
 
 def _recompute_decision(current_decision, findings):
-    if current_decision == "not_applicable":
+    if current_decision == "not_applicable" and not findings:
         return current_decision
     if any(f["severity"] == "blocking" for f in findings):
         return "changes_requested"
