@@ -936,7 +936,7 @@ mod test {
         let netstack_holder = Arc::new(OnceLock::<Arc<FakeNetstack>>::new());
         let netstack_holder_clone = netstack_holder.clone();
 
-        let fdomain_client = fdomain_local::local_client_fdomain(move |channel| {
+        let fdomain_client = fdomain_local::local_client(move |channel| {
             let fake_repo = fake_repo.clone();
             let fake_engine = fake_engine.clone();
             let fake_netstack = netstack_holder_clone.get().unwrap().clone();

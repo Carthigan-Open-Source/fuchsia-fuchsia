@@ -4,18 +4,15 @@
 
 use crate::PkgServerInfo;
 use async_lock::RwLock;
-#[cfg(feature = "fdomain")]
+use fdomain_client::fidl::Proxy as _;
+use fdomain_fuchsia_pkg::RepositoryManagerProxy;
+use fdomain_fuchsia_pkg_rewrite::EngineProxy;
 use fdomain_fuchsia_pkg_rewrite_ext::{Rule, do_transaction};
 use ffx_target_net::{SocketProvider, TargetTcpListener};
 use fidl_fuchsia_pkg_ext::{
     MirrorConfigBuilder, RepositoryConfigBuilder, RepositoryError,
     RepositoryRegistrationAliasConflictMode, RepositoryTarget,
 };
-#[cfg(not(feature = "fdomain"))]
-use fidl_fuchsia_pkg_rewrite_ext::{Rule, do_transaction};
-use flex_client::ProxyHasDomain;
-use flex_fuchsia_pkg::RepositoryManagerProxy;
-use flex_fuchsia_pkg_rewrite::EngineProxy;
 use fuchsia_hyper::HttpsClient;
 use fuchsia_repo::repo_client::RepoClient;
 use fuchsia_repo::repository::{

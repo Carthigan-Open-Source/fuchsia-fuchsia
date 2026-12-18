@@ -27,7 +27,7 @@ ffx_plugin(
         "//sdk/rust/zx-types",
         "//src/developer/ffx/config:lib",
         "//src/developer/ffx/lib/fho:lib",
-        "//src/developer/ffx/lib/pkg:pkg_fdomain",
+        "//src/developer/ffx/lib/pkg",
         "//src/developer/ffx/lib/ssh:lib",
         "//src/developer/ffx/lib/target:lib",
         "//src/developer/ffx/lib/target/holders:lib",

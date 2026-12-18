@@ -64,7 +64,7 @@ ffx_plugin("ffx_update") {
     "//src/developer/ffx/lib/errors:lib",
     "//src/developer/ffx/lib/fho:lib",
     "//src/developer/ffx/lib/futures:lib",
-    "//src/developer/ffx/lib/pkg:pkg_fdomain",
+    "//src/developer/ffx/lib/pkg",
     "//src/developer/ffx/lib/ssh:lib",
     "//src/developer/ffx/lib/target/connector:lib",
     "//src/developer/ffx/lib/target/holders:lib",
