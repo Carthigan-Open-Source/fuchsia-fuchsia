@@ -179,6 +179,24 @@ TEST(BlkdevTests, blkdev_test_fifo_out_of_bounds) {
   fidl::ClientEnd<fuchsia_storage_block::Block> client;
   ASSERT_NO_FATAL_FAILURE(get_testdev(&blk_size, &blk_count, &client));
 
+  const fidl::WireResult info_result = fidl::WireCall(client)->GetInfo();
+  ASSERT_OK(info_result.status());
+  const fit::result info_response = info_result.value();
+  ASSERT_TRUE(info_response.is_ok(), "%s", zx_status_get_string(info_response.error_value()));
+  const bool supports_trim = static_cast<bool>(
+      info_response.value()->info.flags & fuchsia_storage_block::wire::DeviceFlag::kTrimSupport);
+  // Drivers without TRIM_SUPPORT may reject TRIM with ZX_ERR_NOT_SUPPORTED before checking bounds,
+  // while others (and partition layers such as GPT) check bounds first and return
+  // ZX_ERR_OUT_OF_RANGE.
+  auto check_oob_trim = [supports_trim](zx_status_t status) {
+    if (supports_trim) {
+      ASSERT_EQ(status, ZX_ERR_OUT_OF_RANGE);
+    } else {
+      ASSERT_TRUE(status == ZX_ERR_NOT_SUPPORTED || status == ZX_ERR_OUT_OF_RANGE,
+                  "unexpected status: %s", zx_status_get_string(status));
+    }
+  };
+
   zx::result block_client_ptr = CreateSession(client);
   ASSERT_OK(block_client_ptr);
   block_client::Client& block_client = *block_client_ptr.value();
@@ -204,7 +222,7 @@ TEST(BlkdevTests, blkdev_test_fifo_out_of_bounds) {
   ASSERT_EQ(block_client.Transaction(&request, 1), ZX_ERR_OUT_OF_RANGE);
 
   request.command = {.opcode = BLOCK_OPCODE_TRIM, .flags = 0};
-  ASSERT_EQ(block_client.Transaction(&request, 1), ZX_ERR_OUT_OF_RANGE);
+  ASSERT_NO_FATAL_FAILURE(check_oob_trim(block_client.Transaction(&request, 1)));
 
   // Test 2: dev_offset = blk_count - 1, length = 2 (starts inside, extends past end of device)
   if (blk_count > 0) {
@@ -222,7 +240,7 @@ TEST(BlkdevTests, blkdev_test_fifo_out_of_bounds) {
     ASSERT_EQ(block_client.Transaction(&request, 1), ZX_ERR_OUT_OF_RANGE);
 
     request.command = {.opcode = BLOCK_OPCODE_TRIM, .flags = 0};
-    ASSERT_EQ(block_client.Transaction(&request, 1), ZX_ERR_OUT_OF_RANGE);
+    ASSERT_NO_FATAL_FAILURE(check_oob_trim(block_client.Transaction(&request, 1)));
   }
 
   // Test 3: dev_offset + length integer overflow (UINT64_MAX - 1, length 10)
