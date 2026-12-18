@@ -880,14 +880,22 @@ async fn send_vendor_dependent_command_internal(
                 .await
                 .unwrap_or(Err(AvctpError::PeerDisconnected))?;
             trace!("vendor response {:?}", response);
-            match (response.response_type(), command.command_type()) {
-                (AvcResponseType::Interim, _) => continue,
+            match (response.response_type(), command_type) {
+                (AvcResponseType::Interim, AvcCommandType::Notify) => break response.1,
+                (AvcResponseType::Interim, AvcCommandType::Control | AvcCommandType::Status) => {
+                    continue;
+                }
                 (AvcResponseType::NotImplemented, _) => return Err(Error::CommandNotSupported),
                 (AvcResponseType::Rejected, _) => return Err(Error::CommandFailed),
                 (AvcResponseType::InTransition, _) => return Err(Error::UnexpectedResponse),
                 (AvcResponseType::Changed, _) => return Err(Error::UnexpectedResponse),
                 (AvcResponseType::Accepted, AvcCommandType::Control) => break response.1,
-                (AvcResponseType::ImplementedStable, AvcCommandType::Status) => break response.1,
+                (
+                    AvcResponseType::ImplementedStable,
+                    AvcCommandType::Status
+                    | AvcCommandType::SpecificInquiry
+                    | AvcCommandType::GeneralInquiry,
+                ) => break response.1,
                 _ => return Err(Error::UnexpectedResponse),
             }
         };
@@ -1214,7 +1222,7 @@ pub(crate) mod tests {
     use crate::packets::Error as PacketError;
     use assert_matches::assert_matches;
     use async_utils::PollExt;
-    use bt_avctp::{AvcCommand, AvcCommandStream, AvctpCommand, AvctpCommandStream};
+    use bt_avctp::{AvcCommand, AvcCommandStream, AvcPacketType, AvctpCommand, AvctpCommandStream};
     use bt_channel_test_support::{
         Transport, create_test_channels, create_test_channels_with_max_tx,
     };
@@ -5185,5 +5193,212 @@ pub(crate) mod tests {
             exec.run_until_stalled(&mut fut).expect("ready"),
             Err(Error::AvctpError(AvctpError::PeerDisconnected))
         );
+    }
+
+    #[test_case(AvcCommandType::Control, AvcResponseType::Accepted ; "control_accepted")]
+    #[test_case(AvcCommandType::Status, AvcResponseType::ImplementedStable ; "status_stable")]
+    #[test_case(AvcCommandType::Notify, AvcResponseType::Interim ; "notify_interim")]
+    #[test_case(AvcCommandType::SpecificInquiry, AvcResponseType::ImplementedStable ; "specific_inquiry_stable")]
+    #[test_case(AvcCommandType::GeneralInquiry, AvcResponseType::ImplementedStable ; "general_inquiry_stable")]
+    #[fuchsia::test]
+    fn send_vendor_dependent_command_types(
+        command_type: AvcCommandType,
+        response_type: AvcResponseType,
+    ) {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(78));
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        let request_payload = [0x11, 0x22];
+        let raw_cmd =
+            RawVendorDependentPacket::new(command_type, PduId::GetPlayStatus, &request_payload);
+        let mut send_fut = pin!(peer_handle.send_vendor_dependent_command(&raw_cmd));
+        exec.run_until_stalled(&mut send_fut).expect_pending("awaiting peer response");
+
+        let received = get_next_avc_command(&mut exec, &mut avc_stream);
+        assert_eq!(received.avc_header().packet_type(), AvcPacketType::Command(command_type));
+        let (pdu_id, body) = decode_avc_vendor_command(&received).expect("valid vendor command");
+        assert_eq!(pdu_id, PduId::GetPlayStatus);
+        assert_eq!(body, &request_payload);
+
+        let response_payload = [0xaa, 0xbb, 0xcc];
+        let resp_packet =
+            RawVendorDependentPacket::new(command_type, PduId::GetPlayStatus, &response_payload)
+                .encode_packet()
+                .expect("encode response");
+        received.send_response(response_type, &resp_packet).expect("send response");
+
+        let result = exec.run_until_stalled(&mut send_fut).expect("response ready");
+        assert_matches!(result, Ok(bytes) if bytes == response_payload);
+    }
+
+    #[fuchsia::test]
+    fn send_vendor_dependent_command_control_skips_interim_and_rejects_mismatched_response() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(79));
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        // Control command ignores Interim and resolves on Accepted.
+        let control_cmd = RawVendorDependentPacket::new(
+            AvcCommandType::Control,
+            PduId::SetAbsoluteVolume,
+            &[0x40],
+        );
+        let mut control_fut = pin!(peer_handle.send_vendor_dependent_command(&control_cmd));
+        exec.run_until_stalled(&mut control_fut).expect_pending("awaiting response");
+
+        let received = get_next_avc_command(&mut exec, &mut avc_stream);
+        assert_eq!(
+            received.avc_header().packet_type(),
+            AvcPacketType::Command(AvcCommandType::Control)
+        );
+        let interim_packet = RawVendorDependentPacket::new(
+            AvcCommandType::Control,
+            PduId::SetAbsoluteVolume,
+            &[0x00],
+        )
+        .encode_packet()
+        .expect("encode interim");
+        received.send_response(AvcResponseType::Interim, &interim_packet).expect("send interim");
+        exec.run_until_stalled(&mut control_fut)
+            .expect_pending("control should continue waiting after interim");
+
+        let accepted_packet = RawVendorDependentPacket::new(
+            AvcCommandType::Control,
+            PduId::SetAbsoluteVolume,
+            &[0x40],
+        )
+        .encode_packet()
+        .expect("encode accepted");
+        received.send_response(AvcResponseType::Accepted, &accepted_packet).expect("send accepted");
+        let result = exec.run_until_stalled(&mut control_fut).expect("should complete");
+        assert_matches!(result, Ok(bytes) if bytes == [0x40]);
+
+        // Status command rejects Accepted as UnexpectedResponse.
+        let status_cmd =
+            RawVendorDependentPacket::new(AvcCommandType::Status, PduId::GetPlayStatus, &[]);
+        let mut status_fut = pin!(peer_handle.send_vendor_dependent_command(&status_cmd));
+        exec.run_until_stalled(&mut status_fut).expect_pending("awaiting response");
+
+        let received = get_next_avc_command(&mut exec, &mut avc_stream);
+        let resp_packet =
+            RawVendorDependentPacket::new(AvcCommandType::Status, PduId::GetPlayStatus, &[0x01])
+                .encode_packet()
+                .expect("encode response");
+        received.send_response(AvcResponseType::Accepted, &resp_packet).expect("send response");
+        let result = exec.run_until_stalled(&mut status_fut).expect("should complete");
+        assert_matches!(result, Err(Error::UnexpectedResponse));
+    }
+
+    #[test_case(AvcCommandType::SpecificInquiry ; "specific_inquiry")]
+    #[test_case(AvcCommandType::GeneralInquiry ; "general_inquiry")]
+    #[fuchsia::test]
+    fn send_vendor_dependent_command_inquiry_rejects_interim(command_type: AvcCommandType) {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(80));
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        let inquiry_cmd = RawVendorDependentPacket::new(command_type, PduId::GetCapabilities, &[]);
+        let mut inquiry_fut = pin!(peer_handle.send_vendor_dependent_command(&inquiry_cmd));
+        exec.run_until_stalled(&mut inquiry_fut).expect_pending("awaiting response");
+
+        let received = get_next_avc_command(&mut exec, &mut avc_stream);
+        assert_eq!(received.avc_header().packet_type(), AvcPacketType::Command(command_type));
+        let interim_packet =
+            RawVendorDependentPacket::new(command_type, PduId::GetCapabilities, &[0x01])
+                .encode_packet()
+                .expect("encode interim");
+        received.send_response(AvcResponseType::Interim, &interim_packet).expect("send interim");
+
+        let result = exec.run_until_stalled(&mut inquiry_fut).expect("should fail on interim");
+        assert_matches!(result, Err(Error::UnexpectedResponse));
+    }
+
+    #[fuchsia::test]
+    fn send_vendor_dependent_command_notify_releases_transaction_after_interim() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(81));
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        let received_notify = {
+            let notify_cmd = RawVendorDependentPacket::new(
+                AvcCommandType::Notify,
+                PduId::RegisterNotification,
+                &[0x01, 0x00, 0x00, 0x00, 0x00],
+            );
+            let mut notify_fut = pin!(peer_handle.send_vendor_dependent_command(&notify_cmd));
+            exec.run_until_stalled(&mut notify_fut).expect_pending("awaiting interim response");
+
+            let received_notify = get_next_avc_command(&mut exec, &mut avc_stream);
+            assert_eq!(
+                received_notify.avc_header().packet_type(),
+                AvcPacketType::Command(AvcCommandType::Notify)
+            );
+            let interim_payload = [0x01, 0x02];
+            let interim_packet = RawVendorDependentPacket::new(
+                AvcCommandType::Notify,
+                PduId::RegisterNotification,
+                &interim_payload,
+            )
+            .encode_packet()
+            .expect("encode interim");
+            received_notify
+                .send_response(AvcResponseType::Interim, &interim_packet)
+                .expect("send interim");
+
+            let result = exec.run_until_stalled(&mut notify_fut).expect("interim ready");
+            assert_matches!(result, Ok(bytes) if bytes == interim_payload);
+            received_notify
+        };
+
+        // Start a subsequent command before the remote delivers a deferred CHANGED response for
+        // the released Notify transaction. The late CHANGED response should be ignored without
+        // disrupting the in-flight command.
+        let status_cmd =
+            RawVendorDependentPacket::new(AvcCommandType::Status, PduId::GetPlayStatus, &[]);
+        let mut status_fut = pin!(peer_handle.send_vendor_dependent_command(&status_cmd));
+        exec.run_until_stalled(&mut status_fut).expect_pending("awaiting status response");
+
+        let received_status = get_next_avc_command(&mut exec, &mut avc_stream);
+        assert_eq!(
+            received_status.avc_header().packet_type(),
+            AvcPacketType::Command(AvcCommandType::Status)
+        );
+
+        let changed_packet = RawVendorDependentPacket::new(
+            AvcCommandType::Notify,
+            PduId::RegisterNotification,
+            &[0x01, 0x03],
+        )
+        .encode_packet()
+        .expect("encode changed");
+        received_notify
+            .send_response(AvcResponseType::Changed, &changed_packet)
+            .expect("send changed");
+        exec.run_until_stalled(&mut status_fut)
+            .expect_pending("late changed response should be ignored");
+
+        let status_payload = [0xaa, 0xbb];
+        let status_resp = RawVendorDependentPacket::new(
+            AvcCommandType::Status,
+            PduId::GetPlayStatus,
+            &status_payload,
+        )
+        .encode_packet()
+        .expect("encode status response");
+        received_status
+            .send_response(AvcResponseType::ImplementedStable, &status_resp)
+            .expect("send status response");
+
+        let result = exec.run_until_stalled(&mut status_fut).expect("status response ready");
+        assert_matches!(result, Ok(bytes) if bytes == status_payload);
     }
 }
