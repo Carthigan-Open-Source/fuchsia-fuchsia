@@ -334,6 +334,46 @@ TEST(SysfsHierarchyTest, DefaultClassesAndCpuDevices) {
   EXPECT_EQ(ReadSymlink("/sys/bus/cpu/devices/cpu0"), "../../../devices/system/cpu/cpu0");
 }
 
+TEST(SysfsHierarchyTest, AttributeAndDirectorySizes) {
+  const off_t page_size = static_cast<off_t>(sysconf(_SC_PAGESIZE));
+  ASSERT_GT(page_size, 0);
+
+  for (const char* path : {
+           "/sys/devices/system/cpu/online",
+           "/sys/kernel/mm/transparent_hugepage/enabled",
+       }) {
+    SCOPED_TRACE(path);
+    if (!test_helper::IsStarnix() && access(path, F_OK) != 0) {
+      continue;
+    }
+
+    struct stat st{};
+    ASSERT_THAT(stat(path, &st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(st.st_size, page_size);
+
+    fbl::unique_fd fd(open(path, O_RDONLY | O_CLOEXEC));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    EXPECT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(page_size));
+    EXPECT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+
+    std::vector<char> buf(static_cast<size_t>(page_size));
+    ssize_t bytes_read = read(fd.get(), buf.data(), buf.size());
+    ASSERT_THAT(bytes_read, SyscallSucceeds());
+    EXPECT_GT(bytes_read, 0);
+    EXPECT_LT(bytes_read, page_size);
+    EXPECT_THAT(read(fd.get(), buf.data(), buf.size()), SyscallSucceedsWithValue(0));
+  }
+
+  for (const char* dir_path : {"/sys/devices", "/sys/kernel"}) {
+    SCOPED_TRACE(dir_path);
+    struct stat st{};
+    ASSERT_THAT(stat(dir_path, &st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISDIR(st.st_mode));
+    EXPECT_EQ(st.st_size, 0);
+  }
+}
+
 TEST(SysfsHierarchyTest, BdiLifecycleOnMountAndUnmount) {
   auto root_mount_info = test_helper::ReadMountInfoLine("/");
   ASSERT_TRUE(root_mount_info.has_value());

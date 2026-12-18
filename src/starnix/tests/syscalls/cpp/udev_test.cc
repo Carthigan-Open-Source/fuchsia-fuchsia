@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <map>
@@ -135,6 +136,42 @@ TEST(UdevTest, RemoveDevMapper) {
   ASSERT_EQ(parameters["MINOR"], "236");
   ASSERT_EQ(parameters["DEVNAME"], "mapper/control");
   ASSERT_FALSE(parameters["SEQNUM"].empty());
+}
+
+TEST(UdevTest, ChangeDevMapperWithAppendAndTrunc) {
+  // TODO(https://fxbug.dev/317285180) don't skip on baseline
+  if (!test_helper::IsStarnix() && getuid() != 0) {
+    GTEST_SKIP() << "Can only be run as root.";
+  }
+  auto fd = GetUdevSocket();
+  ASSERT_TRUE(fd.is_valid());
+
+  const off_t page_size = static_cast<off_t>(sysconf(_SC_PAGESIZE));
+  ASSERT_GT(page_size, 0);
+
+  for (int flags : {O_WRONLY | O_APPEND, O_WRONLY | O_TRUNC}) {
+    SCOPED_TRACE(flags);
+    fbl::unique_fd write_fd(open("/sys/devices/virtual/misc/device-mapper/uevent", flags));
+    ASSERT_TRUE(write_fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(write(write_fd.get(), "change\n", 7), SyscallSucceedsWithValue(7));
+
+    struct stat st{};
+    ASSERT_THAT(fstat(write_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_size, page_size);
+
+    std::string command;
+    std::map<std::string, std::string> parameters;
+    ASSERT_TRUE(read_next_uevent(fd.get(), &command, &parameters));
+    ASSERT_EQ(command, "change@/devices/virtual/misc/device-mapper");
+    ASSERT_EQ(parameters["ACTION"], "change");
+    ASSERT_EQ(parameters["DEVPATH"], "/devices/virtual/misc/device-mapper");
+    ASSERT_EQ(parameters["SUBSYSTEM"], "misc");
+    ASSERT_EQ(parameters["SYNTH_UUID"], "0");
+    ASSERT_EQ(parameters["MAJOR"], "10");
+    ASSERT_EQ(parameters["MINOR"], "236");
+    ASSERT_EQ(parameters["DEVNAME"], "mapper/control");
+    ASSERT_FALSE(parameters["SEQNUM"].empty());
+  }
 }
 
 TEST(UdevTest, AddInput) {

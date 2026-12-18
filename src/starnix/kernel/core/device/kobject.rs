@@ -7,8 +7,8 @@ use crate::task::{CurrentTask, Kernel};
 use crate::vfs::buffers::{InputBuffer, OutputBuffer};
 use crate::vfs::pseudo::simple_directory::{SimpleDirectory, SimpleDirectoryMutator};
 use crate::vfs::{
-    FileObject, FileOps, FsNode, FsNodeOps, FsStr, FsString, PathBuilder, fileops_impl_noop_sync,
-    fileops_impl_seekable, fs_node_impl_not_dir,
+    AppendLockWriteGuard, FileObject, FileOps, FsNode, FsNodeOps, FsStr, FsString, PathBuilder,
+    fileops_impl_noop_sync, fileops_impl_seekable, fs_node_impl_not_dir,
 };
 use derivative::Derivative;
 use starnix_logging::track_stub;
@@ -323,6 +323,18 @@ impl FsNodeOps for UEventFsNode {
     ) -> Result<Box<dyn FileOps>, Errno> {
         Ok(Box::new(UEventFile::new(self.device.clone())))
     }
+
+    fn truncate(
+        &self,
+        _guard: &AppendLockWriteGuard<'_>,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _file: Option<&FileObject>,
+        _length: u64,
+    ) -> Result<(), Errno> {
+        // Ignore truncation so opens with `O_WRONLY | O_TRUNC` succeed on `uevent`.
+        Ok(())
+    }
 }
 
 struct UEventFile {
@@ -359,12 +371,11 @@ impl FileOps for UEventFile {
         &self,
         _file: &FileObject,
         current_task: &CurrentTask,
-        offset: usize,
+        _offset: usize,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
-        if offset != 0 {
-            return error!(EINVAL);
-        }
+        // Like Linux sysfs attributes, ignore the offset: each write is a whole command.
+        // Appending writes start at the attribute's nominal size, one page.
         let content = data.read_all()?;
         for command in Self::parse_commands(&content) {
             // Ignore empty lines.
