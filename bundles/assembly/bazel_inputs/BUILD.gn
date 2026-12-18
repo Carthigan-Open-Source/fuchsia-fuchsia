@@ -1156,8 +1156,7 @@ group("media_codecs") {
 
 group("video_development_support") {
   testonly = true
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/media/codec/examples:encode-file" ]
+  deps = []
 }
 
 group("display_driver_development_tools") {

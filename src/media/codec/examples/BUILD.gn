@@ -24,15 +24,13 @@ bazel_fuchsia_package("encode-camera") {
 # LINT.ThenChange(BUILD.bazel)
 
 # Test video encode of from raw video file
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/encode_file:encode_file migrate
-fuchsia_package("encode-file") {
-  deps = [ "//src/media/codec/examples/encode_file" ]
+bazel_fuchsia_package("encode-file") {
+  bazel_config = "fuchsia_platform"
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:use_media_decoder migrate
-fuchsia_package("use_media_decoder") {
+bazel_fuchsia_package("use_media_decoder") {
   testonly = true
-  deps = [ "//src/media/codec/examples/use_media_decoder" ]
+  bazel_config = "fuchsia_platform"
 }
 
 resource("bear_h264") {
@@ -654,23 +652,12 @@ fuchsia_unittest_component("use_mjpeg_decoder_test_component") {
 # Tests that don't run on CQ yet.
 #
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:vp9_decoder_conformance_test migrate
-fuchsia_component("vp9_conformance_http_test_component") {
-  restricted_features = [ "allow_non_hermetic_packages" ]
-  testonly = true
-  manifest = "use_media_decoder/meta/vp9_decoder_conformance_http.cml"
-  deps = [
-    "//src/media/codec/examples/use_media_decoder:vp9_decoder_conformance_test",
-  ]
-}
-
 # Running this binary, the --http=<url> command-line parameter needs to be
 # passed, and the binary won't verify the MD5.  Instead it'll stream the URL
 # data in, parse it as ivf, decode it, compute MD5, and output the MD5.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:vp9_decoder_conformance_test migrate
-fuchsia_package("vp9_decoder_conformance_http") {
+bazel_fuchsia_package("vp9_decoder_conformance_http") {
   testonly = true
-  deps = [ ":vp9_conformance_http_test_component" ]
+  bazel_config = "fuchsia_platform"
 }
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/media/codec/examples/use_media_decoder:h264_decoder_conformance_test migrate

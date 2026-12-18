@@ -4468,7 +4468,7 @@ assembly_input_bundle(
         "eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/media/codec/examples:encode-file",
+        "//src/media/codec/examples:encode-file",
     ],
     shell_commands = [
         {

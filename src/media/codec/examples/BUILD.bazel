@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
@@ -25,3 +30,68 @@ fx_package(
     resources = [":encode_camera_packaged"],
 )
 # LINT.ThenChange(BUILD.gn)
+
+fx_packaged_binary(
+    name = "encode_file_packaged",
+    binary = "//src/media/codec/examples/encode_file",
+    binary_name = "encode_file",
+)
+
+# Test video encode of from raw video file
+fx_package(
+    name = "encode-file",
+    package_repository_name = "fuchsia.com",
+    resources = [":encode_file_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_packaged_binary(
+    name = "use_media_decoder_packaged",
+    testonly = True,
+    binary = "//src/media/codec/examples/use_media_decoder",
+    binary_name = "use_media_decoder",
+)
+
+fx_package(
+    name = "use_media_decoder",
+    testonly = True,
+    resources = [":use_media_decoder_packaged"],
+)
+
+fx_packaged_binary(
+    name = "vp9_decoder_conformance_test_packaged",
+    testonly = True,
+    binary = "//src/media/codec/examples/use_media_decoder:vp9_decoder_conformance_test",
+    binary_name = "vp9_decoder_conformance_test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "vp9_conformance_http_test_component_manifest",
+    testonly = True,
+    component_name = "vp9_conformance_http_test_component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+        "//src/media/codec/factory:meta/include_codecfactory.shard",
+    ],
+    manifest = "//src/media/codec/examples/use_media_decoder:meta/vp9_decoder_conformance_http.cml",
+    restricted_features = ["allow_non_hermetic_packages"],
+)
+
+# Tests that don't run on CQ yet.
+fx_component(
+    name = "vp9_conformance_http_test_component",
+    testonly = True,
+    compiled_manifest = ":vp9_conformance_http_test_component_manifest",
+    deps = [":vp9_decoder_conformance_test_packaged"],
+)
+
+# Running this binary, the --http=<url> command-line parameter needs to be
+# passed, and the binary won't verify the MD5.  Instead it'll stream the URL
+# data in, parse it as ivf, decode it, compute MD5, and output the MD5.
+fx_package(
+    name = "vp9_decoder_conformance_http",
+    testonly = True,
+    components = [":vp9_conformance_http_test_component"],
+)
