@@ -8,11 +8,17 @@
 #include <lib/fit/result.h>
 #include <limits.h>
 #include <stdlib.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#else
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -586,6 +592,47 @@ TEST(UnistdTest, ChdirDotDotUpdatesCwd) {
             strerror(errno));
   ASSERT_NE(getcwd(cwd, sizeof(cwd)), nullptr, "%s", strerror(errno));
   EXPECT_STREQ(dir_a.c_str(), cwd);
+}
+
+TEST(UnistdTest, LseekInvalidAndOverflow) {
+  constexpr off_t kMaxOff = std::numeric_limits<off_t>::max();
+  constexpr off_t kFileSize = 4096;
+
+#ifdef __linux__
+  // The host Linux sysroot does not declare memfd_create().
+  fbl::unique_fd fd(static_cast<int>(syscall(SYS_memfd_create, "lseek_test", 0)));
+#else
+  fbl::unique_fd fd(memfd_create("lseek_test", 0));
+#endif
+  ASSERT_TRUE(fd.is_valid(), "%s", strerror(errno));
+  ASSERT_EQ(0, ftruncate(fd.get(), kFileSize), "%s", strerror(errno));
+
+  // Seeking before start or with an invalid origin returns EINVAL.
+  ASSERT_EQ(1, lseek(fd.get(), 1, SEEK_SET), "%s", strerror(errno));
+  errno = 0;
+  EXPECT_EQ(-1, lseek(fd.get(), -1, SEEK_SET));
+  EXPECT_EQ(EINVAL, errno, "%s", strerror(errno));
+  errno = 0;
+  EXPECT_EQ(-1, lseek(fd.get(), -2, SEEK_CUR));
+  EXPECT_EQ(EINVAL, errno, "%s", strerror(errno));
+  errno = 0;
+  EXPECT_EQ(-1, lseek(fd.get(), -(kFileSize + 1), SEEK_END));
+  EXPECT_EQ(EINVAL, errno, "%s", strerror(errno));
+  errno = 0;
+  EXPECT_EQ(-1, lseek(fd.get(), 1, 99));
+  EXPECT_EQ(EINVAL, errno, "%s", strerror(errno));
+
+  // Seeking to off_t::max() succeeds; seeking past it returns EINVAL.
+  ASSERT_EQ(kMaxOff, lseek(fd.get(), kMaxOff, SEEK_SET), "%s", strerror(errno));
+  errno = 0;
+  EXPECT_EQ(-1, lseek(fd.get(), 1, SEEK_CUR));
+  EXPECT_EQ(EINVAL, errno, "%s", strerror(errno));
+  errno = 0;
+  EXPECT_EQ(-1, lseek(fd.get(), kMaxOff, SEEK_END));
+  EXPECT_EQ(EINVAL, errno, "%s", strerror(errno));
+
+  // SEEK_SET repositions cleanly after an overflow.
+  EXPECT_EQ(0, lseek(fd.get(), 0, SEEK_SET), "%s", strerror(errno));
 }
 
 }  // namespace

@@ -1162,7 +1162,18 @@ off_t lseek(int fd, off_t offset, int whence) {
     // sockets, etc).
     return ERRNO(ESPIPE);
   }
-  return status != ZX_OK ? ERROR(status) : static_cast<off_t>(result);
+  if (status != ZX_OK) {
+    return ERROR(status);
+  }
+  off_t out_offset = 0;
+  if (!safemath::CheckedNumeric(result).AssignIfValid(&out_offset)) {
+    // Underlying zx::stream and fuchsia.io seeks permit offsets up to UINT64_MAX, which cannot fit
+    // in a signed off_t. Return EINVAL to match 64-bit Linux. Unlike POSIX and Linux, the
+    // underlying seek offset is not preserved on overflow: avoiding the move in fdio would require
+    // extra calls on valid seeks or an unsynchronised rollback.
+    return ERRNO(EINVAL);
+  }
+  return out_offset;
 }
 
 namespace {
