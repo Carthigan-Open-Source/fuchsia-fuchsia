@@ -4,9 +4,15 @@
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/fuzzing:cc_fuzzer.bzl", "cc_fuzzer")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/edid-fuzzer.cml"],
+    visibility = ["//src/graphics/display:__pkg__"],
+)
 
 fx_cc_library(
     name = "edid",
@@ -62,4 +68,17 @@ fx_unittest_package(
     name = "edid-test-package",
     package_name = "edid-test",
     unit_tests = [":edid-test"],
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether edid-fuzzer should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+cc_fuzzer(
+    name = "edid-fuzzer",
+    srcs = ["edid-fuzzer.cc"],
+    # Depends on Fuchsia-only Zircon/driver headers via :edid and scoped_global_logger.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/display:__pkg__"],
+    deps = [
+        ":edid",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    ],
 )
