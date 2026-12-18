@@ -157,14 +157,31 @@ impl GptPartition {
         opts: ReadOptions,
         trace_flow_id: Option<NonZero<u64>>,
     ) -> Result<(), zx::Status> {
-        let dev_offset = self
-            .absolute_offset(device_block_offset, block_count)
-            .map(|offset| offset * self.block_size() as u64)?;
-        let buffer = MutableBufferSlice::new_with_vmo_id(
-            vmo_id,
-            vmo_offset,
-            (block_count * self.block_size()) as u64,
-        );
+        let abs_block_offset = self.absolute_offset(device_block_offset, block_count)?;
+        self.read_absolute(abs_block_offset, block_count, vmo_id, vmo_offset, opts, trace_flow_id)
+            .await
+    }
+
+    /// Reads `block_count` blocks starting at `absolute_block_offset` on the underlying GPT device.
+    ///
+    /// Callers must have already bounds-checked and translated `absolute_block_offset` (e.g. via
+    /// `SessionHelper` applying an `OffsetMap`).
+    pub(crate) async fn read_absolute(
+        &self,
+        absolute_block_offset: u64,
+        block_count: u32,
+        vmo_id: &VmoId,
+        vmo_offset: u64, // *bytes* not blocks
+        opts: ReadOptions,
+        trace_flow_id: Option<NonZero<u64>>,
+    ) -> Result<(), zx::Status> {
+        let dev_offset = absolute_block_offset
+            .checked_mul(self.block_size() as u64)
+            .ok_or(zx::Status::OUT_OF_RANGE)?;
+        let len = (block_count as u64)
+            .checked_mul(self.block_size() as u64)
+            .ok_or(zx::Status::OUT_OF_RANGE)?;
+        let buffer = MutableBufferSlice::new_with_vmo_id(vmo_id, vmo_offset, len);
         self.block_client
             .read_at_with_opts_traced(buffer, dev_offset, opts, trace_id(trace_flow_id))
             .await
@@ -2955,51 +2972,97 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_read_only_passthrough_session_rejected() {
+    async fn read_only_volume_regular_and_passthrough_partitions() {
         let (block_device, partitions_dir) = setup(
             512,
             64,
-            vec![PartitionInfo {
-                label: super::ALL_SYSTEM_PARTITION_LABELS[0].to_string(),
-                type_guid: Guid::from_bytes([1u8; 16]),
-                instance_guid: Guid::from_bytes([1u8; 16]),
-                start_block: 4,
-                num_blocks: 4,
-                flags: 0,
-            }],
+            vec![
+                // Non-passthrough regular partition.
+                PartitionInfo {
+                    label: "regular".to_string(),
+                    type_guid: Guid::from_bytes([1u8; 16]),
+                    instance_guid: Guid::from_bytes([1u8; 16]),
+                    start_block: 4,
+                    num_blocks: 4,
+                    flags: 0,
+                },
+                // Passthrough partition (matches ALL_SYSTEM_PARTITION_LABELS).
+                PartitionInfo {
+                    label: super::ALL_SYSTEM_PARTITION_LABELS[0].to_string(),
+                    type_guid: Guid::from_bytes([2u8; 16]),
+                    instance_guid: Guid::from_bytes([2u8; 16]),
+                    start_block: 8,
+                    num_blocks: 4,
+                    flags: 0,
+                },
+            ],
         )
         .await;
 
-        let runner = GptManager::new(block_device.connect(), partitions_dir)
+        let runner = GptManager::new(block_device.connect(), partitions_dir.clone())
             .await
             .expect("load should succeed");
 
-        let block_server = {
+        {
             let inner = runner.inner.lock().await;
-            let server = inner.partitions.get(&0).unwrap().clone();
-            assert!(server.session_manager().interface().passthrough());
-            server
-        };
+            assert!(!inner.partitions.get(&0).unwrap().session_manager().interface().passthrough());
+            assert!(inner.partitions.get(&1).unwrap().session_manager().interface().passthrough());
+        }
 
-        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
-        let server_task = fasync::Task::spawn(async move {
-            block_server.handle_requests_read_only(stream).await.unwrap();
-        });
+        for (entry_name, fill_byte) in [("part-000", 0x42u8), ("part-001", 0x7fu8)] {
+            let part_dir = vfs::serve_directory(
+                partitions_dir.clone(),
+                vfs::path::Path::validate_and_split(entry_name).unwrap(),
+                vfs::execution_scope::ExecutionScope::new(),
+                fio::PERM_READABLE,
+            );
+            let rw_block =
+                connect_to_named_protocol_at_dir_root::<fblock::BlockMarker>(&part_dir, "volume")
+                    .expect("Failed to open volume");
+            let ro_block = connect_to_named_protocol_at_dir_root::<fblock::BlockMarker>(
+                &part_dir,
+                "read_only_volume",
+            )
+            .expect("Failed to open read_only_volume");
 
-        let (session, server_end) = fidl::endpoints::create_proxy::<fblock::SessionMarker>();
-        proxy.open_session(server_end).expect("FIDL error");
-        let err = session.get_fifo().await.expect_err("read-only passthrough session must fail");
-        assert!(
-            matches!(
-                err,
-                fidl::Error::ClientChannelClosed { epitaph, .. }
-                    if epitaph == zx::Status::NOT_SUPPORTED
-            ),
-            "unexpected error: {err:?}"
-        );
+            let rw_info = rw_block.get_info().await.unwrap().unwrap();
+            assert!(!rw_info.flags.contains(BlockDeviceFlag::READONLY));
+            let ro_info = ro_block.get_info().await.unwrap().unwrap();
+            assert!(ro_info.flags.contains(BlockDeviceFlag::READONLY));
+            assert_eq!(ro_info.block_count, 4);
+            assert_eq!(ro_info.block_size, 512);
 
-        drop(proxy);
-        server_task.await;
+            let rw_client = RemoteBlockClient::new(rw_block).await.unwrap();
+            let ro_client = RemoteBlockClient::new(ro_block).await.unwrap();
+
+            // Write via the RW handle and read back via the RO handle.
+            let write_buf = vec![fill_byte; 512 * 2];
+            rw_client.write_at(BufferSlice::Memory(&write_buf), 512).await.unwrap();
+
+            let mut read_buf = vec![0u8; 512 * 2];
+            ro_client.read_at(MutableBufferSlice::Memory(&mut read_buf), 512).await.unwrap();
+            assert_eq!(read_buf, write_buf);
+
+            // Out-of-bounds read on RO handle must fail with OUT_OF_RANGE.
+            let mut oob_buf = vec![0u8; 512];
+            assert_eq!(
+                ro_client.read_at(MutableBufferSlice::Memory(&mut oob_buf), 512 * 4).await,
+                Err(zx::Status::OUT_OF_RANGE)
+            );
+
+            // Write and trim via the RO handle must fail with ACCESS_DENIED.
+            assert_eq!(
+                ro_client.write_at(BufferSlice::Memory(&vec![0xaa; 512]), 512).await,
+                Err(zx::Status::ACCESS_DENIED)
+            );
+            assert_eq!(ro_client.trim(512..1024).await, Err(zx::Status::ACCESS_DENIED));
+
+            // Verify data was not modified by the rejected write/trim.
+            let mut verify_buf = vec![0u8; 512 * 2];
+            ro_client.read_at(MutableBufferSlice::Memory(&mut verify_buf), 512).await.unwrap();
+            assert_eq!(verify_buf, write_buf);
+        }
+
         runner.shutdown().await;
     }
 }

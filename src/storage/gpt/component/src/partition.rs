@@ -80,20 +80,16 @@ impl Interface for PartitionBackend {
             let _ = stream.control_handle().shutdown_with_epitaph(zx::Status::NOT_SUPPORTED);
             anyhow::bail!("Client-provided offset maps are not supported");
         }
-        if self.offset_map.is_empty() {
+        if self.offset_map.is_empty() || read_only {
             return session_manager
                 .serve_session(
                     stream,
-                    OffsetMap::empty(),
+                    self.offset_map.clone(),
                     self.get_info().max_transfer_blocks(),
                     block_size,
                     read_only,
                 )
                 .await;
-        }
-        if read_only {
-            let _ = stream.control_handle().shutdown_with_epitaph(zx::Status::NOT_SUPPORTED);
-            anyhow::bail!("Read-only passthrough sessions are not supported");
         }
         let (proxy, server_end) = fidl::endpoints::create_proxy::<fblock::SessionMarker>();
         self.partition.open_passthrough_session(server_end, &self.offset_map);
@@ -182,9 +178,25 @@ impl Interface for PartitionBackend {
         trace_flow_id: Option<NonZero<u64>>,
     ) -> Result<(), zx::Status> {
         let vmo_id = self.get_vmoid(vmo)?;
-        self.partition
-            .read(device_block_offset, block_count, &vmo_id, vmo_offset, opts, trace_flow_id)
-            .await
+        if self.offset_map.is_empty() {
+            self.partition
+                .read(device_block_offset, block_count, &vmo_id, vmo_offset, opts, trace_flow_id)
+                .await
+        } else {
+            // When `self.offset_map` is non-empty and we are serving locally (e.g. for read-only
+            // sessions on passthrough or composite partitions), `SessionHelper` has already
+            // bounds-checked and translated `device_block_offset` to an absolute block offset.
+            self.partition
+                .read_absolute(
+                    device_block_offset,
+                    block_count,
+                    &vmo_id,
+                    vmo_offset,
+                    opts,
+                    trace_flow_id,
+                )
+                .await
+        }
     }
 
     async fn write(
@@ -196,6 +208,9 @@ impl Interface for PartitionBackend {
         opts: WriteOptions,
         trace_flow_id: Option<NonZero<u64>>,
     ) -> Result<(), zx::Status> {
+        if !self.offset_map.is_empty() {
+            return Err(zx::Status::ACCESS_DENIED);
+        }
         let vmo_id = self.get_vmoid(vmo)?;
         self.partition
             .write(device_block_offset, length, &vmo_id, vmo_offset, opts, trace_flow_id)
@@ -212,6 +227,9 @@ impl Interface for PartitionBackend {
         block_count: u32,
         trace_flow_id: Option<NonZero<u64>>,
     ) -> Result<(), zx::Status> {
+        if !self.offset_map.is_empty() {
+            return Err(zx::Status::ACCESS_DENIED);
+        }
         self.partition.trim(device_block_offset, block_count, trace_flow_id).await
     }
 }
@@ -227,9 +245,10 @@ impl PartitionBackend {
         self.vmo_keys_to_vmoids_map.lock().len()
     }
 
-    /// If `offset_map` is non-empty, the partition will pass through requests using the provided
-    /// offset map.  Otherwise, the partition will proxy I/O requests (and `read`, `write`, etc will
-    /// be called on this instance).
+    /// If `offset_map` is non-empty, read-write sessions will pass through requests using the
+    /// provided offset map; read-only sessions are always served locally via `SessionHelper` (which
+    /// applies `offset_map` and rejects mutating operations). Otherwise, all sessions proxy I/O
+    /// requests through this instance.
     pub fn new(partition: Arc<GptPartition>, offset_map: block_server::OffsetMap) -> Arc<Self> {
         Arc::new(Self {
             partition,
