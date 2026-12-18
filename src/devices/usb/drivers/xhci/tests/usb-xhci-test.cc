@@ -1695,6 +1695,92 @@ class XhciMmioHarness : public XhciHarness {
     return fit::defer(fit::closure([this] { SetDoorbellListener([](uint8_t, uint8_t) {}); }));
   }
 
+  void VerifyTransferCompletionHeldAcrossRequestComplete(
+      zx_status_t expected_status,
+      fit::function<void(UsbXhci*, uint32_t /*device_id*/, uint8_t /*slot*/, uint8_t /*ep_addr*/,
+                         ScopedControl<CommandDoorbellControl>&)>
+          trigger) {
+    auto doorbell = InstallCommandDoorbellListener();
+    auto dev = ConnectDevice(1, USB_SPEED_HIGH);
+    EnableEndpoint(dev.device_id, 1, true);
+
+    UsbXhci* xhci = driver_test().driver();
+    constexpr uint8_t kEpAddr = 1U | 0x80U;
+    const uint8_t ep_index = XhciEndpointIndex(kEpAddr);
+    auto state = xhci->GetDeviceState(dev.device_id);
+    ASSERT_TRUE(state);
+    uint8_t slot = 0;
+    Endpoint* ep = nullptr;
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      slot = state->GetSlot();
+      ep = state->TryGetEndpoint(ep_index - 1);
+      ASSERT_NE(ep, nullptr);
+      ASSERT_TRUE(ep->transfer_ring().active());
+    }
+    ASSERT_NE(slot, 0u);
+
+    // Heap-allocate callback state so the capture fits in TestRequest's 32-byte
+    // inline callable and stays valid if trigger fails early before draining.
+    struct CompletionState {
+      CompletionState(zx_status_t status, Endpoint* endpoint)
+          : expected_status(status), ep(endpoint) {}
+      zx_status_t expected_status;
+      Endpoint* ep;
+      libsync::Completion in_callback;
+      libsync::Completion wait_done;
+      std::atomic<bool> callback_ran{false};
+      std::atomic<bool> aborted{false};
+    };
+    auto completion = std::make_shared<CompletionState>(expected_status, ep);
+    std::thread waiter([completion] {
+      completion->in_callback.Wait();
+      if (!completion->aborted.load(std::memory_order_acquire)) {
+        completion->ep->WaitForTransferCompletions();
+      }
+      completion->wait_done.Signal();
+    });
+    auto join_waiter = fit::defer([&] {
+      completion->aborted.store(true, std::memory_order_release);
+      completion->in_callback.Signal();
+      if (waiter.joinable()) {
+        waiter.join();
+      }
+    });
+
+    std::optional<TestRequest> request;
+    ASSERT_OK(AllocateRequest(&request, dev.device_id, 64, kEpAddr, [completion](TestRequest req) {
+      if (completion->aborted.load(std::memory_order_acquire)) {
+        return;
+      }
+      completion->callback_ran.store(true, std::memory_order_release);
+      EXPECT_EQ(req.request()->response.status, completion->expected_status);
+      EXPECT_EQ(req.request()->response.actual, 0u);
+      completion->in_callback.Signal();
+      // The caller must hold ScopedTransferCompletion across RequestComplete();
+      // WaitForTransferCompletionWaiterForTesting() waits until the waiter
+      // registers on active > 0 (a missing guard fails via test timeout), and
+      // wait_done stays unset until this returns.
+      completion->ep->WaitForTransferCompletionWaiterForTesting();
+      EXPECT_FALSE(completion->wait_done.signaled());
+    }));
+    ASSERT_TRUE(request.has_value());
+    RequestQueue(std::move(*request));
+    auto drain_if_uncompleted = fit::defer([&] {
+      if (!completion->callback_ran.load(std::memory_order_acquire)) {
+        completion->aborted.store(true, std::memory_order_release);
+        const zx_status_t status = xhci->UsbHciCancelAll(dev.device_id, kEpAddr);
+        EXPECT_TRUE(status == ZX_OK || status == ZX_ERR_IO_NOT_PRESENT)
+            << zx_status_get_string(status);
+      }
+    });
+
+    ASSERT_NO_FATAL_FAILURE(trigger(xhci, dev.device_id, slot, kEpAddr, doorbell));
+    ASSERT_TRUE(completion->callback_ran.load(std::memory_order_acquire));
+    completion->wait_done.Wait();
+    join_waiter.call();
+  }
+
   bool stopped_ = false;
 };
 
@@ -10890,6 +10976,66 @@ TEST(InputContextHelpersTest, RoundTrips32And64ByteContexts) {
     }
   }
 }
+
+TEST_F(XhciMmioHarness, CancelAllHoldsTransferCompletionAcrossRequestComplete) {
+  ASSERT_NO_FATAL_FAILURE(VerifyTransferCompletionHeldAcrossRequestComplete(
+      ZX_ERR_CANCELED, [](UsbXhci* xhci, uint32_t device_id, uint8_t /*slot*/, uint8_t ep_addr,
+                          ScopedControl<CommandDoorbellControl>& /*doorbell*/) {
+        ASSERT_FALSE(xhci->IsHaltedOrStopping());
+        EXPECT_OK(xhci->UsbHciCancelAll(device_id, ep_addr));
+      }));
+}
+
+TEST_F(XhciMmioHarness, CancelAllWhileDisconnectingHoldsTransferCompletionAcrossRequestComplete) {
+  ASSERT_NO_FATAL_FAILURE(VerifyTransferCompletionHeldAcrossRequestComplete(
+      ZX_ERR_CANCELED, [this](UsbXhci* xhci, uint32_t device_id, uint8_t /*slot*/, uint8_t ep_addr,
+                              ScopedControl<CommandDoorbellControl>& doorbell) {
+        ASSERT_FALSE(xhci->IsHaltedOrStopping());
+        auto release_hold = HoldCommands(doorbell);
+        auto outcome = ScheduleAsync(xhci->UsbHciCancelAllAsync(device_id, ep_addr));
+        ASSERT_TRUE(doorbell->command_queued.signaled());
+        auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+        ASSERT_EQ(pending.size_slow(), 1u);
+        auto stop_cmd = pending.pop_front();
+        ASSERT_NE(stop_cmd->trb, nullptr);
+        ASSERT_EQ(Control::FromTRB(stop_cmd->trb).Type(), Control::StopEndpointCommand);
+        ASSERT_TRUE(stop_cmd->completer.has_value());
+        auto state = xhci->GetDeviceState(device_id);
+        ASSERT_TRUE(state);
+        {
+          fbl::AutoLock _(&state->transaction_lock());
+          state->Disconnect();
+        }
+        stop_cmd->completer->complete_ok(&doorbell->success_event);
+        xhci->RunUntilIdle();
+        EXPECT_TRUE(outcome->done);
+        EXPECT_OK(outcome->status);
+      }));
+}
+
+TEST_F(XhciMmioHarness, CancelAllWhenHaltedHoldsTransferCompletionAcrossRequestComplete) {
+  ASSERT_NO_FATAL_FAILURE(VerifyTransferCompletionHeldAcrossRequestComplete(
+      ZX_ERR_CANCELED, [this](UsbXhci* xhci, uint32_t device_id, uint8_t /*slot*/, uint8_t ep_addr,
+                              ScopedControl<CommandDoorbellControl>& doorbell) {
+        auto restore_enabled = fit::defer([this] { SetControllerEnabled(true); });
+        SetControllerEnabled(false);
+        ASSERT_TRUE(xhci->IsControllerHalted());
+        auto release_hold = HoldCommands(doorbell);
+        EXPECT_OK(xhci->UsbHciCancelAll(device_id, ep_addr));
+        EXPECT_FALSE(doorbell->command_queued.signaled());
+        EXPECT_TRUE(xhci->GetCommandRing()->TakePendingTRBs().is_empty());
+      }));
+}
+
+TEST_F(XhciMmioHarness, DrainDeviceTransferRingsHoldsTransferCompletionAcrossRequestComplete) {
+  ASSERT_NO_FATAL_FAILURE(VerifyTransferCompletionHeldAcrossRequestComplete(
+      ZX_ERR_IO_NOT_PRESENT,
+      [this](UsbXhci* /*xhci*/, uint32_t /*device_id*/, uint8_t slot, uint8_t /*ep_addr*/,
+             ScopedControl<CommandDoorbellControl>& /*doorbell*/) {
+        ASSERT_NO_FATAL_FAILURE(RunDeviceOffline(slot));
+      }));
+}
+
 }  // namespace
 
 }  // namespace usb_xhci

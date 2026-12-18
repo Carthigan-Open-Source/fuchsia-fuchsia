@@ -63,6 +63,35 @@ uint32_t Log2(uint32_t value) { return 31 - __builtin_clz(value); }
 
 uint32_t RoundUp(uint32_t dividend, uint32_t divisor) { return 1 + (dividend - 1) / divisor; }
 
+Endpoint* GetEndpointForAddressLocked(DeviceState& state, uint8_t ep_address)
+    __TA_REQUIRES(state.transaction_lock()) {
+  ZX_DEBUG_ASSERT(UsbXhci::IsValidEndpointAddress(ep_address));
+  return ep_address ? state.TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
+                    : &state.GetEndpoint();
+}
+
+fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakeCancelableTrbsLocked(
+    DeviceState& state, Endpoint* ep, Endpoint::ScopedTransferCompletion& guard)
+    __TA_REQUIRES(state.transaction_lock()) {
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
+  if (ep && ep->transfer_ring().active()) {
+    trbs = ep->transfer_ring().TakePendingTRBs();
+    if (!trbs.is_empty()) {
+      guard = ep->BeginTransferCompletion();
+    }
+  }
+  return trbs;
+}
+
+void CompleteCanceledTrbs(Endpoint* ep, fbl::DoublyLinkedList<std::unique_ptr<TRBContext>>& trbs) {
+  ZX_DEBUG_ASSERT(ep != nullptr || trbs.is_empty());
+  for (auto& trb : trbs) {
+    if (trb.request.has_value()) {
+      ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*trb.request));
+    }
+  }
+}
+
 // Computes the interval value for a specified endpoint.
 int ComputeInterval(const usb_endpoint_descriptor_t* ep, usb_speed_t speed) {
   uint8_t interval = ep->b_interval;
@@ -189,6 +218,7 @@ std::vector<fbl::RefPtr<DeviceState>> UsbXhci::CollectDisconnectSubtree(
 
 bool UsbXhci::DrainDeviceTransferRings(const fbl::RefPtr<DeviceState>& state) {
   auto drain_endpoint = [&](std::optional<uint8_t> ep_index) {
+    Endpoint::ScopedTransferCompletion completion_guard;
     fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
     Endpoint* ep = nullptr;
     {
@@ -198,6 +228,9 @@ bool UsbXhci::DrainDeviceTransferRings(const fbl::RefPtr<DeviceState>& state) {
         return false;
       }
       trbs = ep->transfer_ring().TakePendingTRBs();
+      if (!trbs.is_empty()) {
+        completion_guard = ep->BeginTransferCompletion();
+      }
     }
     for (auto& trb : trbs) {
       if (trb.request.has_value()) {
@@ -2074,21 +2107,15 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
   }
 
   auto drain_and_complete = [state, ep_address] {
+    Endpoint::ScopedTransferCompletion completion_guard;
     fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
     Endpoint* ep = nullptr;
     {
       fbl::AutoLock _(&state->transaction_lock());
-      ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
-                      : &state->GetEndpoint();
-      if (ep && ep->transfer_ring().active()) {
-        trbs = ep->transfer_ring().TakePendingTRBs();
-      }
+      ep = GetEndpointForAddressLocked(*state, ep_address);
+      trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
     }
-    for (auto& trb : trbs) {
-      if (trb.request.has_value()) {
-        ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*trb.request));
-      }
-    }
+    CompleteCanceledTrbs(ep, trbs);
   };
 
   TRBPromise stop_promise;
@@ -2103,8 +2130,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
       }
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
-    Endpoint* initial_ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
-                                      : &state->GetEndpoint();
+    Endpoint* initial_ep = GetEndpointForAddressLocked(*state, ep_address);
     if (initial_ep && initial_ep->transfer_ring().active()) {
       initial_ring_token = initial_ep->transfer_ring().token();
     }
@@ -2145,19 +2171,19 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
           return fpromise::make_error_promise<zx_status_t>(status);
         }
         // We can now move everything off of the transfer ring starting at the dequeue pointer
+        Endpoint::ScopedTransferCompletion completion_guard;
         fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
         zx_paddr_t new_ptr_phys = 0;
         Endpoint* ep = nullptr;
         {
           TRB* new_ptr = nullptr;
           fbl::AutoLock _(&state->transaction_lock());
-          ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
-                          : &state->GetEndpoint();
+          ep = GetEndpointForAddressLocked(*state, ep_address);
           if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
               !state->GetSlot()) {
             if (initial_ring_token.has_value() && ep && ep->transfer_ring().active() &&
                 ep->transfer_ring().token() == *initial_ring_token) {
-              trbs = ep->transfer_ring().TakePendingTRBs();
+              trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
             }
           } else {
             if (!initial_ring_token.has_value() || !ep || !ep->transfer_ring().active() ||
@@ -2165,7 +2191,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
               return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
             }
             auto& transfer_ring = ep->transfer_ring();
-            trbs = transfer_ring.TakePendingTRBs();
+            trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
             for (auto& trb : trbs) {
               new_ptr = trb.trb;
               auto control = Control::FromTRB(trb.trb);
@@ -2176,11 +2202,9 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
             }
           }
         }
-        for (auto& trb : trbs) {
-          if (trb.request.has_value()) {
-            ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*trb.request));
-          }
-        }
+        CompleteCanceledTrbs(ep, trbs);
+        trbs.clear();
+        completion_guard = {};
 
         if (!new_ptr_phys) {
           return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());

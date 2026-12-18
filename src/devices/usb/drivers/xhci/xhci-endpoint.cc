@@ -122,7 +122,14 @@ zx_status_t Endpoint::Init(EventRing* event_ring, fdf::MmioBuffer* mmio) {
                              hci_->Is32BitController(), mmio, hci_);
 }
 
-Endpoint::~Endpoint() { transfer_ring_.DeinitIfActive(); }
+Endpoint::~Endpoint() {
+  {
+    fbl::AutoLock _(&completion_lock_);
+    ZX_DEBUG_ASSERT(active_transfer_completions_ == 0);
+    ZX_DEBUG_ASSERT(transfer_completion_waiters_ == 0);
+  }
+  transfer_ring_.DeinitIfActive();
+}
 
 zx_status_t Endpoint::Connect(async_dispatcher_t* dispatcher,
                               fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
@@ -178,6 +185,7 @@ void Endpoint::OnUnbound(fidl::UnbindInfo info,
     }
   }
 
+  WaitForTransferCompletions();
   usb::EndpointServer::OnUnbound(info, std::move(server_end));
 }
 void Endpoint::QueueRequests(QueueRequestsRequest& request,

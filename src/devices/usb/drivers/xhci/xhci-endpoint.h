@@ -9,10 +9,15 @@
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/result.h>
+#include <zircon/assert.h>
+#include <zircon/compiler.h>
 
+#include <cstddef>
+#include <utility>
 #include <vector>
 
 #include <fbl/auto_lock.h>
+#include <fbl/condition_variable.h>
 #include <fbl/mutex.h>
 #include <fbl/ref_ptr.h>
 
@@ -105,7 +110,89 @@ class Endpoint : public usb::EndpointServer {
   // completed synchronously.
   bool QueueRequest(usb::RequestVariant request);
 
+  // RAII scope marking an out-of-lock transfer completion (cache flush /
+  // RequestComplete) in flight on this endpoint. Production callers hold
+  // DeviceState::transaction_lock_ across TRB dequeue and
+  // BeginTransferCompletion() to order dequeue against
+  // WaitForTransferCompletions(), then keep the scope alive through out-of-lock
+  // completion callbacks. Callers must hold a DeviceState ref until destroyed.
+  class ScopedTransferCompletion {
+   public:
+    ScopedTransferCompletion() = default;
+    ~ScopedTransferCompletion() { Reset(); }
+    ScopedTransferCompletion(ScopedTransferCompletion&& other) noexcept
+        : ep_(std::exchange(other.ep_, nullptr)) {}
+    ScopedTransferCompletion& operator=(ScopedTransferCompletion&& other) noexcept {
+      if (this != &other) {
+        Reset();
+        ep_ = std::exchange(other.ep_, nullptr);
+      }
+      return *this;
+    }
+    ScopedTransferCompletion(const ScopedTransferCompletion&) = delete;
+    ScopedTransferCompletion& operator=(const ScopedTransferCompletion&) = delete;
+
+   private:
+    friend class Endpoint;
+    explicit ScopedTransferCompletion(Endpoint* ep) : ep_(ep) {}
+    void Reset() {
+      if (ep_ != nullptr) {
+        ep_->EndTransferCompletion();
+        ep_ = nullptr;
+      }
+    }
+    Endpoint* ep_ = nullptr;
+  };
+
+  [[nodiscard]] ScopedTransferCompletion BeginTransferCompletion() __TA_EXCLUDES(completion_lock_) {
+    fbl::AutoLock _(&completion_lock_);
+    ++active_transfer_completions_;
+    return ScopedTransferCompletion(this);
+  }
+
+  // Blocks until active out-of-lock transfer completions (already dequeued
+  // under transaction_lock_) finish cache flushing and RequestComplete().
+  // Callers must run on a thread/dispatcher allowed to block, hold a
+  // DeviceState ref until it returns, and hold neither completion_lock_ nor any
+  // lock acquired during completion (including DeviceState::transaction_lock_,
+  // device_state_lock_, command_ring_.mutex_, binding_lock_, and
+  // usb::EndpointServer::lock_). In-flight completion callbacks must not block
+  // on the waiter's dispatcher.
+  void WaitForTransferCompletions() __TA_EXCLUDES(completion_lock_) {
+    fbl::AutoLock _(&completion_lock_);
+    if (active_transfer_completions_ == 0) {
+      return;
+    }
+    ++transfer_completion_waiters_;
+    completion_waiter_added_.Broadcast();
+    while (active_transfer_completions_ > 0) {
+      completion_drained_.Wait(&completion_lock_);
+    }
+    --transfer_completion_waiters_;
+  }
+
+  // Visible for testing.
+  void WaitForTransferCompletionWaiterForTesting(size_t min_waiters = 1)
+      __TA_EXCLUDES(completion_lock_) {
+    fbl::AutoLock _(&completion_lock_);
+    while (transfer_completion_waiters_ < min_waiters) {
+      completion_waiter_added_.Wait(&completion_lock_);
+    }
+  }
+  size_t transfer_completion_waiters_for_testing() __TA_EXCLUDES(completion_lock_) {
+    fbl::AutoLock _(&completion_lock_);
+    return transfer_completion_waiters_;
+  }
+
  private:
+  void EndTransferCompletion() __TA_EXCLUDES(completion_lock_) {
+    fbl::AutoLock _(&completion_lock_);
+    ZX_DEBUG_ASSERT(active_transfer_completions_ > 0);
+    if (--active_transfer_completions_ == 0 && transfer_completion_waiters_ > 0) {
+      completion_drained_.Broadcast();
+    }
+  }
+
   // In addition to usb::EndpointServer::OnUnbound, calls CancelAll and DisableEndpoint.
   void OnUnbound(fidl::UnbindInfo info,
                  fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end) override;
@@ -194,6 +281,13 @@ class Endpoint : public usb::EndpointServer {
   std::optional<fuchsia_hardware_usb_descriptor::EndpointType> ep_type_;
   fbl::Mutex binding_lock_;
   std::vector<fbl::RefPtr<DeviceState>> binding_refs_ __TA_GUARDED(binding_lock_);
+  // Leaf lock ordered after DeviceState::transaction_lock_; never hold across
+  // callbacks or other lock acquisitions.
+  fbl::Mutex completion_lock_;
+  fbl::ConditionVariable completion_drained_;
+  fbl::ConditionVariable completion_waiter_added_;
+  size_t active_transfer_completions_ __TA_GUARDED(completion_lock_) = 0;
+  size_t transfer_completion_waiters_ __TA_GUARDED(completion_lock_) = 0;
 };
 
 }  // namespace usb_xhci
