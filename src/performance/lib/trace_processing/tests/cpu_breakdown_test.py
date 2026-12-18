@@ -674,3 +674,68 @@ class CpuBreakdownTest(unittest.TestCase):
         self.assertEqual(
             slices[4], cpu.VirtualProcessingSlice(duration=100.0, rate=360.0)
         )
+
+    def test_process_metrics_with_cpu_mask_power_counters(self) -> None:
+        # Build a model with the same scheduling records as construct_trace_model(),
+        # but drive CPU 2's processing rates from CpuMask counters (counter_id =
+        # 1 << 2) alongside a conflicting legacy Rate:2 counter to verify precedence.
+        base_model = self.construct_trace_model()
+        processes = [p for p in base_model.processes if p.name != "KernelPower"]
+        legacy_events = [
+            e
+            for p in base_model.processes
+            if p.name == "KernelPower"
+            for t in p.threads
+            for e in t.events
+            if isinstance(e, trace_model.CounterEvent)
+        ]
+
+        power_events: list[trace_model.Event] = [
+            # Conflicting legacy Rate counter on CPU 2 must be ignored when
+            # CpuMask:Rate covers CPU 2.
+            trace_model.CounterEvent(
+                id=2,
+                category="",
+                name="Rate",
+                start=trace_time.TimePoint(0),
+                pid=0,
+                tid=0,
+                args={"CPU": 100.0},
+            ),
+        ]
+        for idx, ev in enumerate(legacy_events):
+            rate = float(ev.args["CPU"])
+            power_events.append(
+                trace_model.CounterEvent(
+                    id=1 << 2,
+                    category="",
+                    name="CpuMask",
+                    start=ev.start,
+                    pid=0,
+                    tid=0,
+                    args={
+                        "Rate": rate,
+                        "Freq": rate * 2_000.0,
+                        "OPP": float(idx % 4),
+                    },
+                )
+            )
+        processes.append(
+            trace_model.Process(
+                0, "kernel", [trace_model.Thread(0, "cpu-0", power_events)]
+            )
+        )
+        cpu_mask_model = trace_model.Model(
+            processes, base_model.scheduling_records
+        )
+
+        processor = cpu.CpuMetricsProcessor()
+        _, legacy_breakdown = processor.process_freeform_metrics(base_model)
+        _, cpu_mask_breakdown = processor.process_freeform_metrics(
+            cpu_mask_model
+        )
+        self.assertBreakdownAlmostEqual(
+            cast(cpu.ThreadBreakdown, cpu_mask_breakdown),
+            cast(cpu.ThreadBreakdown, legacy_breakdown),
+            places=3,
+        )

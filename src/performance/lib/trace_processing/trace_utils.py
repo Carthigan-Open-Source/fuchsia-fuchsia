@@ -3,10 +3,11 @@
 # found in the LICENSE file.
 """Utilities to filter and extract events and statistics from a trace Model."""
 
+import collections
 import itertools
 import math
 import statistics
-from collections.abc import Collection, Container, Generator, Iterator
+from collections.abc import Collection, Container, Generator, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, overload
 
@@ -222,6 +223,68 @@ def cpu_counter_index(event: trace_model.CounterEvent) -> int:
     the CPU index is 0, the JSON trace importer leaves `event.id` unset.
     """
     return event.id if event.id is not None else 0
+
+
+def extract_cpu_processing_rates_from_events(
+    events: Iterable[trace_model.Event],
+) -> dict[int, list[tuple[trace_time.TimePoint, float]]]:
+    """Extracts per-CPU processing rate samples from `kernel:power` events.
+
+    Prefers per-domain `CpuMask` counter events (`Rate` argument, counter ID =
+    64-bit CPU bitmask). For CPUs not covered by any `CpuMask` rate stream (for
+    example in legacy traces or for unmanaged CPUs), falls back to legacy
+    per-CPU `Rate` counter events (`CPU` argument).
+
+    Returns:
+        A dict mapping CPU index to a list of `(timestamp, rate)` tuples, where
+        `rate` is on the kernel's normalized 0..1000 scale.
+    """
+    rates_by_cpu: dict[int, list[tuple[trace_time.TimePoint, float]]] = {}
+    legacy_rates_by_cpu: collections.defaultdict[
+        int, list[tuple[trace_time.TimePoint, float]]
+    ] = collections.defaultdict(list)
+
+    for event in events:
+        if not isinstance(event, trace_model.CounterEvent):
+            continue
+        # FXT import strips counter categories to "", whereas synthetic/JSON
+        # models preserve "kernel:power" (or "kernel" in unit tests).
+        if (
+            event.category in ("", "kernel", "kernel:power")
+            and (event.name == "CpuMask" or event.name.startswith("CpuMask:"))
+            and "Rate" in event.args
+            and event.id is not None
+            and 0 < event.id < (1 << 64)
+        ):
+            mask = event.id
+            sample = (event.start, float(event.args["Rate"]))
+            while mask:
+                lsb = mask & -mask
+                cpu_idx = lsb.bit_length() - 1
+                mask ^= lsb
+                rates_by_cpu.setdefault(cpu_idx, []).append(sample)
+        elif (
+            event.name == "Rate" or event.name.startswith("Rate:")
+        ) and "CPU" in event.args:
+            legacy_rates_by_cpu[cpu_counter_index(event)].append(
+                (event.start, float(event.args["CPU"]))
+            )
+
+    for cpu_idx, samples in legacy_rates_by_cpu.items():
+        if cpu_idx not in rates_by_cpu:
+            rates_by_cpu[cpu_idx] = samples
+
+    return rates_by_cpu
+
+
+def extract_cpu_processing_rates(
+    model: trace_model.Model,
+) -> dict[int, list[tuple[trace_time.TimePoint, float]]]:
+    """Extracts per-CPU processing rate samples from `model`.
+
+    Convenience wrapper around `extract_cpu_processing_rates_from_events`.
+    """
+    return extract_cpu_processing_rates_from_events(model.all_events())
 
 
 def total_event_duration(

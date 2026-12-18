@@ -6,8 +6,8 @@ Fuchsia tracing can capture CPU frequency changes (referred to as "Processing
 Rate" in the kernel) on devices that support Dynamic Voltage and Frequency
 Scaling (DVFS). These changes appear as counters in the trace data.
 
-Note: Frequency values are only emitted on frequency change. If the frequency
-does not change during the trace, no values will appear in the tracks.
+Note: The kernel emits starting values when tracing begins and emits subsequent
+samples whenever an operating point (OPP) or processing rate changes.
 
 These tracks are particularly useful when analyzing performance on devices using
 RPPM (Relative Performance Power Management), because frequency changes can
@@ -28,24 +28,27 @@ After you have captured the trace, you can view and analyze the CPU frequency
 data in [Perfetto](https://ui.perfetto.dev/):
 
 1.  Open the trace file in Perfetto.
-2.  In the track list, look for the **Rate:CPU:N** counters (where
-    *N* is the CPU core index, for example, `Rate:CPU:0`) under the
-    kernel process.
+2.  Under the `kernel` process, look for the per-domain power counter tracks
+    (where *M* is the decimal 64-bit CPU bitmask for the domain, for example
+    `15` for CPUs 0-3):
 
-The "Rate" counters display values representing the CPU's operating
-frequency relative to a normalized scale:
+    *   **`CpuMask:Rate:M`**: Normalized processing rate on a 0-1000 scale
+        (where **1000** represents the reference maximum processing rate, and
+        lower values scale linearly, for example 524 = 52.4%).
+    *   **`CpuMask:Freq:M`**: Nominal clock frequency in **kHz** (for example,
+        `1800000` for 1.8 GHz, or `0` if unspecified by the board energy model).
+    *   **`CpuMask:OPP:M`**: Active operating performance point control argument
+        for the domain.
 
-*   A value of **1000** represents the CPU running at its **maximum frequency**
-    (100%).
-*   Lower values represent lower frequencies (for example, a value of 524
-    represents the CPU running at approximately 52.4% of its maximum frequency).
+3.  For CPUs not managed by a power domain (and in older traces), look for the
+    legacy per-CPU **`Rate:CPU:N`** counters (where *N* is the CPU core index,
+    for example `Rate:CPU:0`).
 
-To calculate the actual frequency, multiply this percentage by the maximum
-frequency of the CPU. For example, if the maximum frequency is 2.7 GHz, a trace
-value of 524 translates to roughly 1.4 GHz (52.4% of 2.7 GHz).
-
-These values are derived from the kernel's internal processing rate multiplier,
-scaled by 1000.
+The normalized "Rate" values are derived from the kernel's internal processing
+rate multiplier, scaled by 1000. When only normalized rates are available (such
+as legacy `Rate:CPU:N` tracks), multiply the percentage by the maximum frequency
+of the CPU to estimate the clock frequency (for example, on a 2.7 GHz core, a
+value of 524 corresponds to roughly 1.4 GHz).
 
 ## Understand bandwidth demand counters
 

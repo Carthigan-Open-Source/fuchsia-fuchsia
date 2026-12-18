@@ -371,6 +371,7 @@ The plugin executes 6 diagnostic queries in prioritized order:
    switch / wakeup counts preventing deep sleep (VddMin).
 2. **Per-Core Utilization & Processing Rate**: Analyzes core duty cycles
    (% active non-idle time) and CPU frequency scaling via Fuchsia kernel
+   per-domain `CpuMask:Rate:M` (64-bit CPU bitmask) and legacy
    `Rate:CPU:N` counters.
 3. **Top CPU Consumers (Usual Suspects)**: Ranks threads by total accumulated
    CPU runtime.

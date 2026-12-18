@@ -72,6 +72,7 @@ if (is_host) {
       "cpu.py",
       "plugins.py",
     ]
+    libraries = [ "//src/performance/lib/trace_writing" ]
     deps = [ "//src/performance/lib/tp_shell" ]
   }
 

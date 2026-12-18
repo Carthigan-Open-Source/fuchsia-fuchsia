@@ -429,3 +429,139 @@ class TraceUtilsTest(unittest.TestCase):
         )
         self.assertEqual(len(sliced_starts), 1)
         self.assertEqual(sliced_starts[0].start, p1_valid_dur.start)
+
+    def test_extract_cpu_processing_rates_cpu_mask_and_fallback(self) -> None:
+        t0 = trace_time.TimePoint(0)
+        t1 = trace_time.TimePoint(1_000_000)
+        t2 = trace_time.TimePoint(2_000_000)
+        # Unsigned 64-bit mask covering CPUs 1 and 63 (verifies bit-63 handling).
+        high_bit_mask = (1 << 63) | (1 << 1)
+
+        events: list[trace_model.Event] = [
+            # Domain covering CPUs 0 and 2 (`cpus_mask = 0b101 = 5`).
+            trace_model.CounterEvent(
+                id=0b101,
+                category="",
+                name="CpuMask",
+                start=t0,
+                pid=0,
+                tid=0,
+                args={"Rate": 500.0, "Freq": 1_000_000.0, "OPP": 1.0},
+            ),
+            trace_model.CounterEvent(
+                id=0b101,
+                category="kernel:power",
+                name="CpuMask:5",
+                start=t1,
+                pid=0,
+                tid=0,
+                args={"Rate": 1000.0, "Freq": 2_000_000.0, "OPP": 3.0},
+            ),
+            # Domain covering CPUs 1 and 63.
+            trace_model.CounterEvent(
+                id=high_bit_mask,
+                category="",
+                name="CpuMask",
+                start=t1,
+                pid=0,
+                tid=0,
+                args={"Rate": 750.0, "Freq": 1_500_000.0, "OPP": 2.0},
+            ),
+            # Non-kernel:power counter with same name must be ignored.
+            trace_model.CounterEvent(
+                id=0b1000,
+                category="app",
+                name="CpuMask",
+                start=t0,
+                pid=10,
+                tid=10,
+                args={"Rate": 900.0},
+            ),
+            # Zero / None / negative / out-of-range masks must be ignored.
+            trace_model.CounterEvent(
+                id=None,
+                category="",
+                name="CpuMask",
+                start=t1,
+                pid=0,
+                tid=0,
+                args={"Rate": 900.0},
+            ),
+            trace_model.CounterEvent(
+                id=0,
+                category="",
+                name="CpuMask",
+                start=t1,
+                pid=0,
+                tid=0,
+                args={"Rate": 900.0},
+            ),
+            trace_model.CounterEvent(
+                id=-1,
+                category="",
+                name="CpuMask",
+                start=t1,
+                pid=0,
+                tid=0,
+                args={"Rate": 900.0},
+            ),
+            trace_model.CounterEvent(
+                id=(1 << 64) | 1,
+                category="",
+                name="CpuMask",
+                start=t1,
+                pid=0,
+                tid=0,
+                args={"Rate": 900.0},
+            ),
+            # CpuMask counter without Rate arg is ignored.
+            trace_model.CounterEvent(
+                id=0b101,
+                category="",
+                name="CpuMask",
+                start=t2,
+                pid=0,
+                tid=0,
+                args={"Freq": 2_000_000.0},
+            ),
+            # Legacy Rate on CPU 0 must NOT override or mix with CpuMask.
+            trace_model.CounterEvent(
+                id=0,
+                category="",
+                name="Rate",
+                start=t0,
+                pid=0,
+                tid=0,
+                args={"CPU": 123.0},
+            ),
+            # Legacy Rate on uncovered CPU 4 must be used as fallback.
+            trace_model.CounterEvent(
+                id=4,
+                category="",
+                name="Rate:4",
+                start=t2,
+                pid=0,
+                tid=0,
+                args={"CPU": 600.0},
+            ),
+        ]
+        model = trace_model.Model(
+            processes=[
+                trace_model.Process(
+                    0, "kernel", [trace_model.Thread(0, "cpu-0", events)]
+                )
+            ],
+            scheduling_records={},
+        )
+
+        rates = trace_utils.extract_cpu_processing_rates(model)
+        self.assertEqual(
+            rates,
+            {
+                0: [(t0, 500.0), (t1, 1000.0)],
+                2: [(t0, 500.0), (t1, 1000.0)],
+                1: [(t1, 750.0)],
+                63: [(t1, 750.0)],
+                4: [(t2, 600.0)],
+            },
+        )

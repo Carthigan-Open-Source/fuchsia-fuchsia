@@ -295,7 +295,8 @@ TEST(KtraceProviderIntegrationTest, Retain) {
 }
 
 // Check that enabling kernel:power and kernel:sched-demand-deadline emits
-// starting Rate and Demand:Constant counters without kernel:sched-demand.
+// starting power counters (`CpuMask` and/or `Rate`) and
+// `Demand:Constant` counters without kernel:sched-demand.
 TEST(KtraceProviderIntegrationTest, StartingCpuCounters) {
   zx::result client_end = component::Connect<fuchsia_tracing_controller::Provisioner>();
   ASSERT_TRUE(client_end.is_ok());
@@ -356,8 +357,10 @@ TEST(KtraceProviderIntegrationTest, StartingCpuCounters) {
   ASSERT_EQ(ZX_OK, read_status);
 
   std::set<trace_counter_id_t> rate_cpus;
+  std::set<trace_counter_id_t> cpu_mask_counters;
   std::set<trace_counter_id_t> demand_cpus;
   bool found_sched_demand = false;
+  bool invalid_cpu_mask_counter_event = false;
   size_t parse_failures = 0;
   trace::TraceReader reader(
       [&](trace::Record record) {
@@ -370,6 +373,27 @@ TEST(KtraceProviderIntegrationTest, StartingCpuCounters) {
           return;
         }
         if (event.type() != trace::EventType::kCounter) {
+          return;
+        }
+        if (event.category == "kernel:power" && event.name == "CpuMask") {
+          bool has_rate = false;
+          bool has_freq = false;
+          bool has_opp = false;
+          for (const trace::Argument& arg : event.arguments) {
+            if (arg.name() == "Rate") {
+              has_rate = true;
+            } else if (arg.name() == "Freq") {
+              has_freq = true;
+            } else if (arg.name() == "OPP") {
+              has_opp = true;
+            }
+          }
+          const trace_counter_id_t cpus_mask = event.data.GetCounter().id;
+          if (cpus_mask != 0 && has_rate && has_freq && has_opp) {
+            cpu_mask_counters.insert(cpus_mask);
+          } else {
+            invalid_cpu_mask_counter_event = true;
+          }
           return;
         }
         const bool has_cpu_arg =
@@ -395,7 +419,8 @@ TEST(KtraceProviderIntegrationTest, StartingCpuCounters) {
     reader.ReadRecords(chunk);
   }
 
-  EXPECT_FALSE(rate_cpus.empty());
+  EXPECT_FALSE(invalid_cpu_mask_counter_event);
+  EXPECT_FALSE(rate_cpus.empty() && cpu_mask_counters.empty());
   EXPECT_FALSE(demand_cpus.empty());
   EXPECT_FALSE(found_sched_demand);
   EXPECT_EQ(parse_failures, size_t{0});

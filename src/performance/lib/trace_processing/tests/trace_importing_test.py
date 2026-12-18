@@ -24,7 +24,9 @@ from trace_processing import (
     trace_importing,
     trace_model,
     trace_time,
+    trace_utils,
 )
+from trace_processing.metrics import cpu, scheduler
 from trace_writing import fxt
 
 # Shorthands for building expected scheduling records.
@@ -1316,6 +1318,13 @@ class ParseCounterTrackTest(unittest.TestCase):
                 ("kmem_stats_a:zram_bytes", "value", None),
             ),
             ("Rate:CPU:3", ("Rate", "CPU", 3)),
+            ("CpuMask:Rate:15", ("CpuMask", "Rate", 15)),
+            ("CpuMask:Freq:15", ("CpuMask", "Freq", 15)),
+            ("CpuMask:OPP:15", ("CpuMask", "OPP", 15)),
+            (
+                f"CpuMask:Rate:{1 << 63}",
+                ("CpuMask", "Rate", 1 << 63),
+            ),
             ("Demand:Constant:CPU:3", ("Demand:Constant", "CPU", 3)),
             # Names not ending in a numeric counter ID are kept whole.
             ("a:b:c", ("a:b:c", "value", None)),
@@ -1379,3 +1388,107 @@ class TraceImportingTest(unittest.TestCase):
             trace_importing.decompress_trace_file(
                 trace_file, temp_dir / "trace.fxt"
             )
+
+
+class CpuMaskPowerCounterFxtTest(unittest.TestCase):
+    """End-to-end FXT tests for multi-arg kernel:power CpuMask counters."""
+
+    def test_import_cpu_mask_counters_with_processor_patterns(
+        self,
+    ) -> None:
+        builder = fxt.Builder()
+        builder.add_process(0, "kernel")
+        builder.add_thread(0, 1, "cpu-0")
+        # Include bit 63 alongside CPUs 1 and 2 to verify end-to-end unsigned
+        # 64-bit counter_id preservation through fxt.Builder and Perfetto.
+        cpus_mask = (1 << 63) | 0b110
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            2_000,
+            0,
+            1,
+            args={"Rate": 500, "Freq": 1_200_000, "OPP": 1},
+            counter_id=cpus_mask,
+        )
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            5_000,
+            0,
+            1,
+            args={"Rate": 1000, "Freq": 2_400_000, "OPP": 3},
+            counter_id=cpus_mask,
+        )
+        # Unrelated legacy Rate on covered CPU 1 and uncovered CPU 0.
+        builder.add_counter(
+            "kernel:power",
+            "Rate",
+            2_000,
+            0,
+            1,
+            args={"CPU": 111},
+            counter_id=1,
+        )
+        builder.add_counter(
+            "kernel:power",
+            "Rate",
+            3_000,
+            0,
+            1,
+            args={"CPU": 750},
+            counter_id=0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fxt_path = pathlib.Path(tmpdir) / "cpu_mask_power.fxt"
+            fxt_path.write_bytes(builder.to_bytes())
+
+            for label, patterns in (
+                ("cpu", cpu.CpuMetricsProcessor().event_patterns),
+                (
+                    "scheduler",
+                    scheduler.SchedulerMetricsProcessor().event_patterns,
+                ),
+            ):
+                with self.subTest(processor=label):
+                    model = trace_importing.create_model_from_trace_file_path(
+                        fxt_path, patterns=patterns
+                    )
+                    cpu_mask_counters = list(
+                        trace_utils.filter_events(
+                            model.all_events(),
+                            name="CpuMask",
+                            type=trace_model.CounterEvent,
+                        )
+                    )
+                    self.assertEqual(len(cpu_mask_counters), 2)
+                    self.assertEqual(cpu_mask_counters[0].id, cpus_mask)
+                    self.assertEqual(
+                        dict(cpu_mask_counters[0].args),
+                        {"Rate": 500.0, "Freq": 1_200_000.0, "OPP": 1.0},
+                    )
+                    self.assertEqual(
+                        dict(cpu_mask_counters[1].args),
+                        {"Rate": 1000.0, "Freq": 2_400_000.0, "OPP": 3.0},
+                    )
+
+                    rates = trace_utils.extract_cpu_processing_rates(model)
+                    self.assertEqual(
+                        rates,
+                        {
+                            0: [(trace_time.TimePoint(3_000), 750.0)],
+                            1: [
+                                (trace_time.TimePoint(2_000), 500.0),
+                                (trace_time.TimePoint(5_000), 1000.0),
+                            ],
+                            2: [
+                                (trace_time.TimePoint(2_000), 500.0),
+                                (trace_time.TimePoint(5_000), 1000.0),
+                            ],
+                            63: [
+                                (trace_time.TimePoint(2_000), 500.0),
+                                (trace_time.TimePoint(5_000), 1000.0),
+                            ],
+                        },
+                    )
