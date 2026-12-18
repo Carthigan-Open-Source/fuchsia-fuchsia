@@ -8,4 +8,5 @@ import("//build/bazel/bazel_test_suite.gni")
 # //src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test directly.
 bazel_test_suite("ffx_log_e2e_test") {
   tests = [ "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test" ]
+  test_kinds = [ "e2e" ]
 }

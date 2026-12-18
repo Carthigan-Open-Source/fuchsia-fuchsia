@@ -70,10 +70,6 @@ bazel_test_suite("bazel_tests") {
     "//src/devices/board/lib/smbios:smbios-bootfs-test",
     "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
     "//src/devices/usb/tests/usb:usb-bootfs-test",  # HW-required.
-
-    # E2E test that boots its own emulator; runs from
-    # //src/devices/block/drivers/ufs:bazel_e2e_tests instead.
-    "//src/devices/block/drivers/ufs/test/e2e/...",
   ]
   if (is_asan) {
     exclude_tests += [

@@ -44,16 +44,11 @@ group("tests") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/developer/..." ]
 
-  # Mobly E2E tests, which are in their own bazel_test_suite() targets instead
-  # (e.g. :ffx_log_e2e_tests under
-  # //src/tests/end_to_end:workbench_x64_stable_tests).
-  exclude_tests = [ "//src/developer/ffx/plugins/log/tests/e2e/..." ]
-
   # With the new libc, only the hand-written GN copies of these tests run,
   # because they link against it. The Bazel test packages don't support it.
   # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
   if (experimental_libc_opt_in) {
-    exclude_tests += [
+    exclude_tests = [
       "//src/developer/remote-control:remote-control-bin-tests",
       "//src/developer/remote-control:remote-control-lib-tests",
     ]
@@ -62,6 +57,7 @@ bazel_test_suite("bazel_tests") {
 
 bazel_test_suite("ffx_log_e2e_tests") {
   tests = [ "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 group("e2e_tests") {

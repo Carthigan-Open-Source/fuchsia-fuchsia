@@ -83,6 +83,7 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
             (root / "src" / "wrappers" / "base.bzl").write_text(
                 """
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/host_tests:test_tags.bzl", "E2E_TAG")
 
 def _impl(name, **kwargs):
     host_test(name = name, **kwargs)
@@ -91,6 +92,9 @@ base_host_test = macro(implementation = _impl)
 
 def kwargs_only_host_test(**kwargs):
     host_test(**kwargs)
+
+def e2e_wrapper_test(name, tags = [], **kwargs):
+    host_test(name = name, tags = tags + [E2E_TAG], **kwargs)
 
 def manual_list_test(name):
     host_test(name = name, tags = ["manual"])
@@ -123,6 +127,7 @@ outer_alias = outer_host_test
 load(
     "//src/wrappers:base.bzl",
     "base_host_test",
+    "e2e_wrapper_test",
     "host_test",
     "kwargs_only_host_test",
     "manual_concat_test",
@@ -139,6 +144,7 @@ load("//src/wrappers:outer.bzl", "outer_alias", "outer_host_test")
                 loaded_test_rules(fc),
                 {
                     "base_host_test": "host",
+                    "e2e_wrapper_test": "e2e",
                     "kwargs_only_host_test": "host",
                     "outer_host_test": "host",
                     "outer_alias": "host",

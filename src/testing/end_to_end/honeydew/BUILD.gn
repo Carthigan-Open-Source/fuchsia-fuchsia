@@ -131,6 +131,7 @@ group("unit_tests") {
 
 bazel_test_suite("cpu_load_functional_tests") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/cpu_load/tests/functional_tests:cpu_load_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 # Honeydew functional tests
@@ -163,9 +164,7 @@ group("functional_tests") {
   }
 }
 
-# Honeydew Mobly E2E tests migrated to Bazel. They're excluded from
-# //src/testing:bazel_tests so they only run where :functional_tests is
-# included.
+# Honeydew Mobly E2E tests migrated to Bazel.
 bazel_test_suite("bazel_functional_tests") {
   tests = [
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
@@ -186,40 +185,49 @@ bazel_test_suite("bazel_functional_tests") {
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/functional_tests/...",
   ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("bazel_hello_fuchsia_functional_tests") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/tests/functional_tests/..." ]
+  test_kinds = [ "e2e" ]
 }
 
 # Individual wrappers so product_bundle_test_group() targets can stage or
 # promote these Bazel-migrated functional tests independently.
 bazel_test_suite("component_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests:component_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("usb_power_hub_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("usb_power_hub_test_using_cable_breaker") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test_using_cable_breaker" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("bazel_core_x64_stable_tests") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_world/tests/functional_tests:hello_world_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("fuchsia_device_x64_emu_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_emu_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("fuchsia_device_x64_nuc_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_nuc_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("fuchsia_device_vim3_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/functional_tests:vim3_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

@@ -462,9 +462,9 @@ product bundle.
 - **Keep it where the GN E2E tests are.** E2E tests are usually only in an
   area's `:e2e_tests` group, for example to skip asan builds, or listed in a
   `product_bundle_test_group()`'s `host_tests`, rather than in the area's
-  `:tests` group. So don't rely on the area's `bazel_test_suite()` pattern: add
-  a `bazel_test_suite()` for the E2E tests where the GN test was listed, and
-  exclude them from the area's suite with `exclude_tests`.
+  `:tests` group. The area suite's default `test_kinds` already skips E2E tests,
+  so add a `bazel_test_suite()` with `test_kinds = [ "e2e" ]` where the GN test
+  was listed (no `exclude_tests` entry is needed in the parent suite).
 
 ## Testing libraries in both build systems {#tests-in-both-build-systems}
 

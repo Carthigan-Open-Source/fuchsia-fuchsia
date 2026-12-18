@@ -21,6 +21,7 @@ group("e2e_tests") {
 
 bazel_test_suite("bazel_e2e_tests") {
   tests = [ "//src/devices/block/drivers/ufs/test/e2e/..." ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_fuchsia_package("ufs-pci-package") {

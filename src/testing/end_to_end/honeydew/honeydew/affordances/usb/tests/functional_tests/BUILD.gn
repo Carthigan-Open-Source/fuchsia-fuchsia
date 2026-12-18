@@ -8,8 +8,10 @@ import("//build/bazel/bazel_test_suite.gni")
 # directly reference :usb_test and :usb_test_using_cable_breaker.
 bazel_test_suite("usb_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/functional_tests:usb_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("usb_test_using_cable_breaker") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/functional_tests:usb_test_using_cable_breaker" ]
+  test_kinds = [ "e2e" ]
 }

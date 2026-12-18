@@ -1707,6 +1707,7 @@ foreach(_proc_macro_config, default_shared_library_configs) {
 #
 # [START e2e_test_libs]
 e2e_test_libs = [
+  "//build/bazel:e2e_test_marker($target_toolchain)",
   "//sdk/testing/sl4f/client",
   "//third_party/mobly($host_toolchain)",
   "//src/testing/end_to_end/honeydew($host_toolchain)",

@@ -41,9 +41,15 @@
 #       - "bootfs": `fx_bootfs_test()` targets
 #       - "device": packaged device test targets such as `fx_test()` and
 #         `fx_unittest_package()` (excludes bootfs tests)
-#       - "host": `host_test()` targets (and wrappers such as
+#       - "host": non-E2E `host_test()` targets (and wrappers such as
 #         `host_rustc_test()`, `host_go_test()`, etc.)
-#       Defaults to all test kinds when omitted. Must be non-empty if specified.
+#       - "e2e": end-to-end `host_test()` targets tagged `"fuchsia:e2e"`
+#         (such as `python_mobly_test()` and `emulator_go_test()`). Including
+#         `"e2e"` adds a dep on `//build/bazel:e2e_test_marker`, so
+#         `assert_no_deps = e2e_test_libs` rejects placing the suite under
+#         `no_e2e` groups.
+#       Defaults to `["bootfs", "device", "host"]` (all non-E2E test kinds)
+#       when omitted. Must be non-empty if specified.
 #
 #   visibility: Usual meaning.
 #
@@ -69,14 +75,19 @@ template("bazel_test_suite") {
            "$_dir:$target_name: exclude_tests may only list tests in or " +
                "below $_dir, but lists $_outside")
   }
+  _allow_e2e = false
   if (defined(invoker.test_kinds)) {
     assert(invoker.test_kinds != [], "test_kinds must not be empty")
 
     # LINT.IfChange(test_kinds)
     foreach(_kind, invoker.test_kinds) {
-      assert(_kind == "bootfs" || _kind == "device" || _kind == "host",
+      assert(_kind == "bootfs" || _kind == "device" || _kind == "host" ||
+                 _kind == "e2e",
              "$_dir:$target_name: invalid test_kind '$_kind'; " +
-                 "expected one of: bootfs, device, host")
+                 "expected one of: bootfs, device, host, e2e")
+      if (_kind == "e2e") {
+        _allow_e2e = true
+      }
     }
 
     # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:test_kinds)
@@ -85,6 +96,9 @@ template("bazel_test_suite") {
   group(target_name) {
     forward_variables_from(invoker, [ "visibility" ])
     testonly = true
+    if (_allow_e2e) {
+      deps = [ "//build/bazel:e2e_test_marker($default_toolchain)" ]
+    }
     metadata = {
       # Used by //:ungrouped_bazel_tests and //:bazel_tests_to_build. Device
       # tests, plain host tests (//build/bazel/host_tests), and host tests

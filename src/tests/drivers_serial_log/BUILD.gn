@@ -13,4 +13,5 @@ group("bringup_tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/tests/drivers_serial_log/..." ]
+  test_kinds = [ "e2e" ]
 }

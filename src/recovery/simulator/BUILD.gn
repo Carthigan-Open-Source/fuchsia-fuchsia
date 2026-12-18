@@ -11,4 +11,5 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/recovery/simulator/..." ]
+  test_kinds = [ "e2e" ]
 }

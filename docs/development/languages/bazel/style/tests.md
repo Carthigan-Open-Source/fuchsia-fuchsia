@@ -209,8 +209,8 @@ builders.
 The `tests` and `exclude_tests` lists accept two kinds of entries:
 
 * Recursive patterns such as `"//src/foo/..."`, which match every
-  `host_test()` and `fx_test()` in and below `//src/foo`, except those tagged
-  `"manual"`.
+  `host_test()`, `fx_test()`, and `fx_bootfs_test()` in and below `//src/foo`,
+  except those tagged `"manual"`.
 
 * Test labels such as `"//src/foo:bar_test"`. Use full labels starting with
   `"//"`. Labels of `test_suite()` targets are an error.
@@ -218,6 +218,15 @@ The `tests` and `exclude_tests` lists accept two kinds of entries:
 Other Bazel target patterns, such as `:all` or `:*`, aren't supported. `fx gen`
 fails if any entry in `tests` or `exclude_tests` matches no tests, so a typo or
 a stale entry doesn't silently drop tests.
+
+Use the optional `test_kinds` parameter to select a subset of test kinds from
+`tests` (`"bootfs"`, `"device"`, `"host"`, and/or `"e2e"`). When omitted,
+`test_kinds` defaults to `[ "bootfs", "device", "host" ]`. End-to-end host
+tests tagged `"fuchsia:e2e"` (such as `python_mobly_test()` and
+`emulator_go_test()` targets) are excluded unless `"e2e"` is explicitly
+included in `test_kinds`; including `"e2e"` also adds a dependency on
+`//build/bazel:e2e_test_marker` in `e2e_test_libs`, so GN's `assert_no_deps`
+prevents placing E2E suites under `no_e2e` test groups.
 
 Prefer one pattern for the whole area over a list of packages, so that new
 packages are covered without edits to the `BUILD.gn` file.

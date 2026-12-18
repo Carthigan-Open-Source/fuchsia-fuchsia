@@ -8,6 +8,7 @@ import("//build/bazel/bazel_test_suite.gni")
 # that reference :serial_test directly.
 bazel_test_suite("serial_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/transports/serial/tests/functional_tests:serial_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 # Group containing all of the Serial transport functional test cases and its

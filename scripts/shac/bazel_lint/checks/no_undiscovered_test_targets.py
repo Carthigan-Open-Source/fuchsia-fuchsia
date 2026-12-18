@@ -34,7 +34,12 @@ from framework import (
     register_check,
 )
 
-from .test_rules_utils import expr_contains_manual_tag, loaded_test_rules
+from .test_rules_utils import (
+    expr_contains_e2e_tag,
+    expr_contains_manual_tag,
+    loaded_e2e_tag_symbols,
+    loaded_test_rules,
+)
 
 # LINT.IfChange(default_test_kinds)
 _DEFAULT_TEST_KINDS: tuple[str, ...] = ("bootfs", "device", "host")
@@ -63,6 +68,12 @@ def _has_manual_tag(call: CallInfo) -> bool:
     """Returns True if `call` has a `tags` argument containing `"manual"`."""
     kw = call.keywords.get("tags")
     return kw is not None and expr_contains_manual_tag(kw.value)
+
+
+def _has_e2e_tag(call: CallInfo, e2e_tag_symbols: frozenset[str]) -> bool:
+    """Returns True if `call` has a `tags` argument containing an E2E tag."""
+    kw = call.keywords.get("tags")
+    return kw is not None and expr_contains_e2e_tag(kw.value, e2e_tag_symbols)
 
 
 def _find_gn_bin(fuchsia_dir: Path) -> Path:
@@ -406,12 +417,15 @@ class NoUndiscoveredTestTargetsCheck(BazelCheck):
         test_rules = loaded_test_rules(fc)
         if not test_rules:
             return
+        e2e_tag_symbols = loaded_e2e_tag_symbols(fc)
         pkg = PurePosixPath(fc.workspace_path).parent.as_posix()
         pkg_label = "//" if pkg == "." else f"//{pkg}"
         for call in fc.calls:
             kind = test_rules.get(call.func_name)
             if kind is None or _has_manual_tag(call):
                 continue
+            if kind == "host" and _has_e2e_tag(call, e2e_tag_symbols):
+                kind = "e2e"
 
             label = (
                 (
@@ -428,12 +442,17 @@ class NoUndiscoveredTestTargetsCheck(BazelCheck):
             target_desc = (
                 f"`{label}`" if label is not None else f"in `{pkg_label}`"
             )
+            e2e_hint = (
+                ' (E2E tests require `"e2e"` in `test_kinds`)'
+                if kind == "e2e"
+                else ""
+            )
             fc.report(
                 f"Test target {target_desc} ({kind}) is not covered by any "
-                "ancestor `BUILD.gn` `bazel_test_suite()`. Add or update an "
-                "ancestor `bazel_test_suite()` to include it or remove it from "
-                '`exclude_tests`, or tag it `"manual"` if it should not run '
-                "automatically.",
+                f"ancestor `BUILD.gn` `bazel_test_suite()`{e2e_hint}. Add or "
+                "update an ancestor `bazel_test_suite()` to include it or "
+                'remove it from `exclude_tests`, or tag it `"manual"` if it '
+                "should not run automatically.",
                 call.node,
                 level="error",
                 url=_REFERENCE_URL,

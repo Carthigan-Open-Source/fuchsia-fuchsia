@@ -55,6 +55,13 @@ _ASSEMBLY_HOST_TEST_TARGETS_FILE = "bazel_assembly_host_test_targets.txt"
 _NEEDS_ASSEMBLY_TAG = "fuchsia:needs_assembly"
 # LINT.ThenChange(//build/bazel/rules/host_tests/test_tags.bzl:needs_assembly_tag)
 
+# Tag attached to Bazel E2E host tests (e.g. by python_mobly_test() and
+# emulator_go_test()) so `bazel_test_suite()` only selects them when
+# `test_kinds` explicitly includes `"e2e"`.
+# LINT.IfChange(e2e_tag)
+_E2E_TAG = "fuchsia:e2e"
+# LINT.ThenChange(//build/bazel/rules/host_tests/test_tags.bzl:e2e_tag)
+
 
 @enum.unique
 class _RuleKind(enum.StrEnum):
@@ -95,6 +102,7 @@ class _TestKind(enum.StrEnum):
     BOOTFS = "bootfs"
     DEVICE = "device"
     HOST = "host"
+    E2E = "e2e"
 
 
 # LINT.ThenChange(//build/bazel/bazel_test_suite.gni:test_kinds)
@@ -339,6 +347,9 @@ class _DiscoveryQueryResult:
     # The labels in `kind_by_label` tagged with _NEEDS_ASSEMBLY_TAG.
     needs_assembly_tests: Set[str]
 
+    # The labels in `kind_by_label` tagged with _E2E_TAG.
+    e2e_tests: Set[str]
+
     # Maps each main-repo package that `buildfiles()` returned to its
     # BUILD.bazel file, relative to the Fuchsia source directory, e.g.
     # "//src/foo" to `Path("src/foo/BUILD.bazel")`.
@@ -400,6 +411,7 @@ def _run_discovery_query(
     kind_by_label: dict[str, str] = {}
     manual_tests: set[str] = set()
     needs_assembly_tests: set[str] = set()
+    e2e_tests: set[str] = set()
     build_files: dict[str, Path] = {}
     for line in ret.stdout.splitlines():
         if not line.strip():
@@ -427,8 +439,14 @@ def _run_discovery_query(
                     manual_tests.add(label)
                 if _NEEDS_ASSEMBLY_TAG in tags:
                     needs_assembly_tests.add(label)
+                if _E2E_TAG in tags:
+                    e2e_tests.add(label)
     return _DiscoveryQueryResult(
-        kind_by_label, manual_tests, needs_assembly_tests, build_files
+        kind_by_label,
+        manual_tests,
+        needs_assembly_tests,
+        e2e_tests,
+        build_files,
     )
 
 
@@ -483,6 +501,8 @@ def _test_kind_of(label: str, query: _DiscoveryQueryResult) -> _TestKind:
     if rule_kind == _RuleKind.DEVICE_TEST:
         return _TestKind.DEVICE
     if rule_kind == _RuleKind.HOST_TEST:
+        if label in query.e2e_tests:
+            return _TestKind.E2E
         return _TestKind.HOST
     raise AssertionError(f"Unexpected rule kind {rule_kind!r} for {label}")
 
@@ -531,9 +551,23 @@ def _resolve_suite_tests(
         excluded |= excluded_matches
     for pattern, matches in matches_by_pattern.items():
         if not matches - excluded:
+            hint = ""
+            if (
+                not matches
+                and _TestKind.E2E not in allowed_kinds
+                and any(
+                    (
+                        label not in query.manual_tests
+                        or not pattern.endswith("/...")
+                    )
+                    and _test_kind_of(label, query) == _TestKind.E2E
+                    for label in tests_by_pattern.get(pattern, ())
+                )
+            ):
+                hint = ' (E2E tests require "e2e" in test_kinds)'
             raise RuntimeError(
                 f"Bazel test pattern '{pattern}' in "
-                f"{suite.gn_label}{kinds_suffix} matched no tests."
+                f"{suite.gn_label}{kinds_suffix} matched no tests{hint}."
             )
     return tuple(sorted(candidates - excluded))
 
