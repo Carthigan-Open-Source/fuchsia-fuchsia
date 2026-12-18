@@ -421,6 +421,188 @@ TEST(ProxyController, SendWriteErrorDestroysProxyController) {
   EXPECT_NULL(controller);
 }
 
+TEST(ProxyController, ResetDestroysProxyController) {
+  zx::channel h1, h2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+
+  fidl::test::AsyncLoopForTest loop;
+
+  auto controller = std::make_unique<ProxyController>();
+  ASSERT_EQ(ZX_OK, controller->reader().Bind(std::move(h1)));
+
+  int error_handler_destroyed = 0;
+  controller->reader().set_error_handler([defer = fit::defer([&error_handler_destroyed]() {
+                                            ++error_handler_destroyed;
+                                          })](zx_status_t) {});
+
+  MessageEncoder encoder(3u, fidl::MessageDynamicFlags::kStrictMethod);
+  StringPtr string("hello!");
+  fidl::Encode(&encoder, &string, encoder.Alloc(sizeof(fidl_string_t)));
+
+  auto handler = std::make_unique<SingleUseMessageHandler>(
+      [defer = fit::defer([&controller]() { controller.reset(); })](HLCPPIncomingMessage&&) {
+        return ZX_OK;
+      },
+      &zero_arg_message_type);
+  controller->Send(&unbounded_nonnullable_string_message_type, encoder.GetMessage(),
+                   std::move(handler));
+
+  controller->Reset();
+  EXPECT_NULL(controller);
+  EXPECT_EQ(1, error_handler_destroyed);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(ProxyController, MoveAssignDestroysDestination) {
+  zx::channel d1, d2, s1, s2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &d1, &d2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &s1, &s2));
+
+  fidl::test::AsyncLoopForTest loop;
+
+  auto dst = std::make_unique<ProxyController>();
+  ASSERT_EQ(ZX_OK, dst->reader().Bind(std::move(d1)));
+
+  MessageEncoder encoder(3u, fidl::MessageDynamicFlags::kStrictMethod);
+  StringPtr string("hello!");
+  fidl::Encode(&encoder, &string, encoder.Alloc(sizeof(fidl_string_t)));
+
+  auto handler = std::make_unique<SingleUseMessageHandler>(
+      [defer = fit::defer([&dst]() { dst.reset(); })](HLCPPIncomingMessage&&) { return ZX_OK; },
+      &zero_arg_message_type);
+  dst->Send(&unbounded_nonnullable_string_message_type, encoder.GetMessage(), std::move(handler));
+
+  ProxyController src;
+  ASSERT_EQ(ZX_OK, src.reader().Bind(std::move(s1)));
+  src.reader().set_error_handler([](zx_status_t) {});
+
+  *dst = std::move(src);
+  EXPECT_NULL(dst);
+  EXPECT_FALSE(src.reader().is_bound());
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(ProxyController, MoveAssignDestroysSource) {
+  zx::channel d1, d2, s1, s2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &d1, &d2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &s1, &s2));
+
+  fidl::test::AsyncLoopForTest loop;
+
+  ProxyController dst;
+  ASSERT_EQ(ZX_OK, dst.reader().Bind(std::move(d1)));
+
+  auto src = std::make_unique<ProxyController>();
+  ASSERT_EQ(ZX_OK, src->reader().Bind(std::move(s1)));
+  src->reader().set_error_handler([](zx_status_t) {});
+
+  MessageEncoder encoder(3u, fidl::MessageDynamicFlags::kStrictMethod);
+  StringPtr string("hello!");
+  fidl::Encode(&encoder, &string, encoder.Alloc(sizeof(fidl_string_t)));
+
+  auto handler = std::make_unique<SingleUseMessageHandler>(
+      [defer = fit::defer([&src]() { src.reset(); })](HLCPPIncomingMessage&&) { return ZX_OK; },
+      &zero_arg_message_type);
+  src->Send(&unbounded_nonnullable_string_message_type, encoder.GetMessage(), std::move(handler));
+
+  dst = std::move(*src);
+  EXPECT_NULL(src);
+  EXPECT_TRUE(dst.reader().is_bound());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, s2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(ProxyController, BindReentrantBindDuringUnbind) {
+  zx::channel h1, h2, inner1, inner2, outer1, outer2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &inner1, &inner2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &outer1, &outer2));
+  zx_handle_t outer1_raw = outer1.get();
+
+  fidl::test::AsyncLoopForTest loop;
+
+  ProxyController controller;
+  ASSERT_EQ(ZX_OK, controller.reader().Bind(std::move(h1)));
+
+  MessageEncoder encoder(3u, fidl::MessageDynamicFlags::kStrictMethod);
+  StringPtr string("hello!");
+  fidl::Encode(&encoder, &string, encoder.Alloc(sizeof(fidl_string_t)));
+
+  auto handler = std::make_unique<SingleUseMessageHandler>(
+      [defer = fit::defer([&controller, &inner1] {
+         EXPECT_EQ(ZX_OK, controller.reader().Bind(std::move(inner1)));
+       })](HLCPPIncomingMessage&&) { return ZX_OK; },
+      &zero_arg_message_type);
+  controller.Send(&unbounded_nonnullable_string_message_type, encoder.GetMessage(),
+                  std::move(handler));
+
+  EXPECT_EQ(ZX_OK, controller.reader().Bind(std::move(outer1)));
+  EXPECT_TRUE(controller.reader().is_bound());
+  EXPECT_EQ(outer1_raw, controller.reader().channel().get());
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
+TEST(ProxyController, ResetReentrantBindAndSendDuringUnbind) {
+  zx::channel h1, h2, inner1, inner2;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &h1, &h2));
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &inner1, &inner2));
+
+  fidl::test::AsyncLoopForTest loop;
+
+  ProxyController controller;
+  ASSERT_EQ(ZX_OK, controller.reader().Bind(std::move(h1)));
+
+  int second_destroyed = 0;
+  struct State {
+    ProxyController* controller;
+    zx::channel* inner;
+    int* second_destroyed;
+  } state{&controller, &inner1, &second_destroyed};
+
+  MessageEncoder encoder(3u, fidl::MessageDynamicFlags::kStrictMethod);
+  StringPtr string("hello!");
+  fidl::Encode(&encoder, &string, encoder.Alloc(sizeof(fidl_string_t)));
+
+  auto handler = std::make_unique<SingleUseMessageHandler>(
+      [defer = fit::defer([&state] {
+         EXPECT_EQ(ZX_OK, state.controller->reader().Bind(std::move(*state.inner)));
+         state.controller->reader().set_error_handler([](zx_status_t) {});
+         MessageEncoder inner_encoder(3u, fidl::MessageDynamicFlags::kStrictMethod);
+         StringPtr inner_string("world!");
+         fidl::Encode(&inner_encoder, &inner_string, inner_encoder.Alloc(sizeof(fidl_string_t)));
+         auto inner_handler = std::make_unique<SingleUseMessageHandler>(
+             [inner_defer = fit::defer([&state] { ++(*state.second_destroyed); })](
+                 HLCPPIncomingMessage&&) { return ZX_OK; },
+             &zero_arg_message_type);
+         state.controller->Send(&unbounded_nonnullable_string_message_type,
+                                inner_encoder.GetMessage(), std::move(inner_handler));
+       })](HLCPPIncomingMessage&&) { return ZX_OK; },
+      &zero_arg_message_type);
+  controller.Send(&unbounded_nonnullable_string_message_type, encoder.GetMessage(),
+                  std::move(handler));
+
+  controller.Reset();
+  EXPECT_FALSE(controller.reader().is_bound());
+  EXPECT_FALSE(controller.reader().has_error_handler());
+  EXPECT_EQ(1, second_destroyed);
+
+  zx_signals_t pending = ZX_SIGNAL_NONE;
+  EXPECT_EQ(ZX_OK, h2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, inner2.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time(), &pending));
+  EXPECT_TRUE(pending & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_EQ(ZX_OK, loop.RunUntilIdle());
+}
+
 }  // namespace
 }  // namespace internal
 }  // namespace fidl
