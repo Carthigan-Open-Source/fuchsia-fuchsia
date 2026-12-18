@@ -118,8 +118,6 @@ impl PayloadAllocator {
     }
 
     /// Frees payload allocations attached to FIFO slots `< new_read_index`.
-    // TODO(https://fxbug.dev/530494057): Add function to decommit memory pages from the VMO when
-    // they are reclaimed to avoid holding onto physical RAM while the device is idle.
     pub fn reclaim_consumed_slots(&mut self, new_read_index: u64) {
         let advanced = new_read_index.wrapping_sub(self.last_reclaimed_read_index) & INDEX_MASK;
         if advanced == 0 {
