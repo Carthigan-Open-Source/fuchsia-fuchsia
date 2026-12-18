@@ -328,7 +328,6 @@ fx_cc_library(
     visibility = [
         "//src/connectivity/ethernet/drivers/aml-ethernet:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
-        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
         "//src/devices/board/drivers/astro:__pkg__",
         "//src/devices/board/drivers/nelson:__pkg__",
         "//src/devices/board/drivers/sherlock:__pkg__",
@@ -399,7 +398,6 @@ fx_cc_library(
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88772b:__pkg__",
         "//src/connectivity/ethernet/drivers/usb-cdc-ecm:__pkg__",
-        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
         "//src/devices/serial/drivers/ftdi:__pkg__",
         "//src/devices/serial/drivers/ftdi/test:__pkg__",
         "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",

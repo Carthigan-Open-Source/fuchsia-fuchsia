@@ -17,7 +17,6 @@ fidl_library(
         "//src/camera/drivers/usb_video:__pkg__",
         "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
         "//src/connectivity/ethernet/drivers:__subpackages__",
-        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
         "//src/devices/serial/drivers:__subpackages__",
         "//src/devices/usb:__subpackages__",
         "//src/media/audio/drivers/usb-audio:__pkg__",

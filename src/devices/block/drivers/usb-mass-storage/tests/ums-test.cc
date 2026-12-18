@@ -33,7 +33,6 @@
 #include <vector>
 
 #include <fbl/string.h>
-#include <usb/usb.h>
 #include <zxtest/zxtest.h>
 
 #include "src/storage/lib/block_client/cpp/remote_block_device.h"
