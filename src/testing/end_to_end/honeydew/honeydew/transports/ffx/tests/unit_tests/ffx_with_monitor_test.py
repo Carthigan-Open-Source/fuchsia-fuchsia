@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Unit tests for ffx_with_monitor.py."""
 
+import dataclasses
 import ipaddress
 import json
 import unittest
@@ -384,7 +385,9 @@ class FfxWithMonitorTests(unittest.TestCase):
         "_get_target_status_from_monitor",
         side_effect=[
             MonitorTargetInfo(**_FFX_TARGET_INFO),
-            MonitorTargetInfo(**{**_FFX_TARGET_INFO, "rcs_state": "N"}),
+            dataclasses.replace(
+                MonitorTargetInfo(**_FFX_TARGET_INFO), rcs_state="N"
+            ),
         ],
         autospec=True,
     )
@@ -446,8 +449,8 @@ class FfxWithMonitorTests(unittest.TestCase):
         "_get_target_status_from_monitor",
         side_effect=[
             MonitorTargetInfo(**_FFX_TARGET_INFO),
-            MonitorTargetInfo(
-                **{**_FFX_TARGET_INFO, "target_state": "Fastboot"}
+            dataclasses.replace(
+                MonitorTargetInfo(**_FFX_TARGET_INFO), target_state="Fastboot"
             ),
         ],
         autospec=True,
@@ -658,8 +661,11 @@ class FfxWithMonitorTests(unittest.TestCase):
         self.assertEqual(
             status.addresses,
             [
-                custom_types.IpPort(ip=_IPV6, port=_SSH_PORT),  # type: ignore[arg-type]
-                custom_types.IpPort(ip=_IPV6, port=None),  # type: ignore[arg-type]
+                # NOTE: `_get_target_status_from_monitor` passes JSON string `ip` to `IpPort`.
+                # pyrefly: ignore[bad-argument-type]
+                custom_types.IpPort(ip=_IPV6, port=_SSH_PORT),
+                # pyrefly: ignore[bad-argument-type]
+                custom_types.IpPort(ip=_IPV6, port=None),
             ],
         )
         mock_run.assert_called_once()
