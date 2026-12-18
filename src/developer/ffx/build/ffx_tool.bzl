@@ -7,27 +7,35 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+load("//build/bazel/rules/python:py_toolchain.bzl", "PY_TOOLCHAIN_ATTRS", "generate_python_build_action")
 load("//src/developer/ffx/lib/version/build:ffx_apply_version.bzl", "ffx_apply_version")
 
 def _ffx_static_metadata_impl(ctx):
     output = ctx.actions.declare_file(ctx.attr.output_name)
+    build_version = ctx.file._build_version
 
     # Write metadata statically instead of executing the subtool binary via
     # `cfg = "exec"`, which previously forced a duplicate ~50-172 MB exec
     # build of every ffx subtool. Parity with Rust `argh::CommandInfo` is
     # enforced at compile time via FFX_SUBTOOL_NAME / FFX_SUBTOOL_DESCRIPTION
     # in `fho::verify_subcommand_metadata!` / `fho::execute_tool!`.
-    metadata = {
-        "name": ctx.attr.subtool_name,
-        "description": ctx.attr.description,
-        "requires_fho": 0,
-        "fho_details": {
-            "version": 0,
-        },
-    }
-    ctx.actions.write(
-        output = output,
-        content = json.encode_indent(metadata, indent = "  ") + "\n",
+    generate_python_build_action(
+        ctx,
+        py_script = ctx.file._script,
+        inputs = [build_version],
+        outputs = [output],
+        arguments = [
+            "--name",
+            ctx.attr.subtool_name,
+            "--description",
+            ctx.attr.description,
+            "--version-file",
+            build_version.path,
+            "--output",
+            output.path,
+        ],
+        mnemonic = "FfxSubtoolMetadata",
+        progress_message = "Writing %{output}",
     )
 
     return [DefaultInfo(files = depset([output]))]
@@ -40,7 +48,7 @@ _ffx_static_metadata = rule(
     verified in Rust via `FFX_SUBTOOL_NAME` and `FFX_SUBTOOL_DESCRIPTION`.
     """,
     implementation = _ffx_static_metadata_impl,
-    attrs = {
+    attrs = PY_TOOLCHAIN_ATTRS | {
         "subtool_name": attr.string(
             doc = "Subcommand name recorded in the metadata JSON.",
             mandatory = True,
@@ -52,6 +60,14 @@ _ffx_static_metadata = rule(
         "output_name": attr.string(
             doc = "Filename of the emitted metadata JSON.",
             mandatory = True,
+        ),
+        "_build_version": attr.label(
+            default = Label("//build/info:version"),
+            allow_single_file = True,
+        ),
+        "_script": attr.label(
+            default = Label("//src/developer/ffx/build:write_subtool_metadata.py"),
+            allow_single_file = True,
         ),
     },
 )

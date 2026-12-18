@@ -442,6 +442,7 @@ mod tests {
                 description: "fake command".to_owned(),
                 requires_fho: 0,
                 fho_details: FhoDetails::FhoVersion0 { version: Only },
+                build_version: None,
             }
         );
     }

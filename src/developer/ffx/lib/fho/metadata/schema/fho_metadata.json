@@ -33,6 +33,11 @@
                     "description": "FHO Version 0 Extra Metadata (there is none for this version)"
                 }
             ]
+        },
+        "build_version": {
+            "type": "string",
+            "description": "The build version of the subtool, pulled from //build/info.",
+            "minLength": 1
         }
     },
     "required": [

@@ -62,6 +62,12 @@ pub fn build_info() -> VersionInfo {
     CACHED_BUILD_INFO.clone()
 }
 
+/// Constructs [`VersionInfo`] using an externally supplied `build_version`
+/// (for example, read from subtool metadata) instead of the `.ffx_build` section.
+pub fn build_info_with_version(build_version: Option<String>) -> VersionInfo {
+    build_info_impl(build_version.as_deref().unwrap_or_default())
+}
+
 fn build_info_impl(raw_build_version: &str) -> VersionInfo {
     let vh = version_history_data::HISTORY.get_misleading_version_for_ffx();
     let trimmed = raw_build_version.trim();
@@ -131,5 +137,15 @@ mod test {
 
         assert_eq!(build_info_impl(""), expected);
         assert_eq!(build_info_impl("   \n"), expected);
+    }
+
+    #[test]
+    fn test_build_info_with_version() {
+        assert_eq!(
+            build_info_with_version(Some(format!("  {FAKE_BUILD_VERSION}\n"))).build_version,
+            Some(FAKE_BUILD_VERSION.to_string())
+        );
+        assert_eq!(build_info_with_version(None).build_version, None);
+        assert_eq!(build_info_with_version(Some("  \n".to_string())).build_version, None);
     }
 }

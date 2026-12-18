@@ -16,6 +16,9 @@ pub struct FhoToolMetadata {
     pub requires_fho: u16,
     /// Further details about the tool's expected FHO interface version.
     pub fho_details: FhoDetails,
+    /// The build version of the subtool, pulled from //build/info.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_version: Option<String>,
 }
 
 /// Metadata for versions of fho
@@ -60,7 +63,7 @@ impl FhoToolMetadata {
         let description = description.to_owned();
         let requires_fho = 0;
         let fho_details = Default::default();
-        Self { name, description, requires_fho, fho_details }
+        Self { name, description, requires_fho, fho_details, build_version: None }
     }
 
     /// Returns the json schema of this structure as a string
@@ -141,10 +144,40 @@ mod tests {
             description: "My tool is the best tool".to_string(),
             requires_fho: 0,
             fho_details: FhoDetails::FhoVersion0 { version: Only },
+            build_version: None,
         };
 
         let result = validate_fho_metadata(&valid_metadata);
         assert!(result.is_strictly_valid(), "Schema to be strictly valid");
+    }
+
+    #[test]
+    fn fho_v0_schema_validates_with_build_version() {
+        let valid_metadata = FhoToolMetadata {
+            name: "mytool".to_string(),
+            description: "My tool is the best tool".to_string(),
+            requires_fho: 0,
+            fho_details: FhoDetails::FhoVersion0 { version: Only },
+            build_version: Some("2026-01-01T00:00:00+00:00".to_string()),
+        };
+
+        let result = validate_fho_metadata(&valid_metadata);
+        assert!(result.is_strictly_valid(), "Schema to be strictly valid");
+    }
+
+    #[test]
+    fn fho_v0_deserializes_without_build_version() -> Result<(), serde_json::Error> {
+        let serialized = to_value(FhoToolMetadata::new("mytool", "My tool is the best tool"))?;
+        assert!(serialized.get("build_version").is_none());
+
+        let deserialized: FhoToolMetadata = from_value(json!({
+            "name": "mytool",
+            "description": "My tool is the best tool",
+            "requires_fho": 0,
+            "fho_details": { "version": 0 },
+        }))?;
+        assert_eq!(deserialized, FhoToolMetadata::new("mytool", "My tool is the best tool"));
+        Ok(())
     }
 
     #[test]
@@ -154,6 +187,7 @@ mod tests {
             description: "".to_string(),
             requires_fho: 0,
             fho_details: FhoDetails::FhoVersion0 { version: Only },
+            build_version: None,
         };
 
         let result = validate_fho_metadata(&valid_metadata);

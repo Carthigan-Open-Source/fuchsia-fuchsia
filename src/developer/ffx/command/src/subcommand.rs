@@ -533,6 +533,7 @@ mod tests {
             description: "A tool with invalid metadata!".to_owned(),
             requires_fho: u16::MAX,
             fho_details: FhoDetails::FhoVersion0 { version: Only },
+            build_version: None,
         };
         let subtool = create_mock_subtool(tempdir.path(), name, Valid(metadata.clone()));
         assert_eq!(

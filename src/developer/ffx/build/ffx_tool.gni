@@ -5,6 +5,7 @@
 import("//build/bazel/bazel_host_tool.gni")
 import("//build/bazel/bazel_inputs.gni")
 import("//build/host.gni")
+import("//build/info/info.gni")
 import("//build/rust/rustc_binary.gni")
 import("//build/sdk/sdk_atom.gni")
 import("//build/testing/host_test_data.gni")
@@ -186,7 +187,7 @@ template("ffx_tool") {
     if (_has_static_metadata) {
       # Pass declared metadata into rustc so `fho::verify_subcommand_metadata!`
       # / `fho::execute_tool!` fails compilation if `argh::CommandInfo` drifts
-      # from the static JSON emitted by `generated_file(target_metadata)`.
+      # from the static JSON emitted by `action(target_metadata)`.
       if (!defined(rustenv)) {
         rustenv = []
       }
@@ -225,18 +226,22 @@ template("ffx_tool") {
     # `ffx_action()`, matching `ffx_tool.bzl`. Parity with `argh::CommandInfo`
     # is enforced at compile time via FFX_SUBTOOL_NAME /
     # FFX_SUBTOOL_DESCRIPTION.
-    generated_file(target_metadata) {
+    action(target_metadata) {
       forward_variables_from(invoker, [ "testonly" ])
+      script = "//src/developer/ffx/build/write_subtool_metadata.py"
+      inputs = [ build_info_files.version ]
       outputs = [ "$root_out_dir/$output_metadata" ]
-      output_conversion = "json"
-      contents = {
-        name = _subtool_name
-        description = invoker.description
-        requires_fho = 0
-        fho_details = {
-          version = 0
-        }
-      }
+      deps = [ "//build/info:version($default_toolchain)" ]
+      args = [
+        "--name",
+        _subtool_name,
+        "--description",
+        invoker.description,
+        "--version-file",
+        rebase_path(build_info_files.version, root_build_dir),
+        "--output",
+        rebase_path("$root_out_dir/$output_metadata", root_build_dir),
+      ]
     }
   } else {
     # TODO(https://fxbug.dev/593576734): Make `description` required and remove
