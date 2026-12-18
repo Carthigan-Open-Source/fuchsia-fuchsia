@@ -2,12 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/testing/perf/test.gni")
 
-fuchsia_package_with_single_component("selectors-benchmarks") {
-  deps = [ ":bin" ]
-  manifest = "meta/selectors-benchmarks.cml"
+bazel_fuchsia_package("selectors-benchmarks") {
+  bazel_config = "fuchsia_platform"
 }
 
 fuchsia_component_perf_test("selectors-benchmark") {
@@ -60,4 +59,14 @@ rustc_binary("bin") {
     "//src/developer/fuchsia-criterion",
     "//src/lib/diagnostics/selectors",
   ]
+}
+
+fuchsia_component_manifest("selectors-benchmarks-manifest") {
+  component_name = "selectors-benchmarks"
+  manifest = "meta/selectors-benchmarks.cml"
+}
+
+fuchsia_component("selectors-benchmarks-component") {
+  cm_label = ":selectors-benchmarks-manifest"
+  deps = [ ":bin" ]
 }
