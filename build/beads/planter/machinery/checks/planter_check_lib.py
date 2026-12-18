@@ -2611,34 +2611,47 @@ def find_bazel_test_pattern_groups(workdir):
         repo_dir = os.path.join(wdir, repo_rel) if repo_rel else wdir
         if repo_rel and not os.path.exists(os.path.join(repo_dir, ".git")):
             continue
-        try:
-            out = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    repo_dir,
-                    "grep",
-                    # A migration may add a new BUILD.gn with the area suite.
-                    "--untracked",
-                    "-l",
-                    "-E",
-                    r"\bbazel_test_suite\(",
-                    "--",
-                    "*.gn",
-                    "*.gni",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=300,
-                check=False,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            out = ""
+        # Query tracked files separately from untracked files: `git grep
+        # --untracked` prunes `.gitignore`-matched directories and silently
+        # omits force-tracked (`git add -f`) files inside them. Listing
+        # untracked non-ignored `.gn`/`.gni` files via `git ls-files` still
+        # discovers newly added area BUILD.gn files without grepping the
+        # tracked tree twice.
+        matched = set()
+        for git_args in (
+            [
+                "grep",
+                "-l",
+                "-E",
+                r"\bbazel_test_suite\(",
+                "--",
+                "*.gn",
+                "*.gni",
+            ],
+            [
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "*.gn",
+                "*.gni",
+            ],
+        ):
+            try:
+                out = subprocess.run(
+                    ["git", "-C", repo_dir, *git_args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                ).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = ""
+            matched.update(r.strip() for r in out.splitlines() if r.strip())
         rels += [
-            os.path.join(repo_rel, r.strip()) if repo_rel else r.strip()
-            for r in out.splitlines()
-            if r.strip()
+            os.path.join(repo_rel, r) if repo_rel else r
+            for r in sorted(matched)
         ]
     groups = []
     for rel in rels:

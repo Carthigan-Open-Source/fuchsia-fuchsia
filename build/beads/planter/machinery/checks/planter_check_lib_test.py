@@ -3462,6 +3462,34 @@ class BazelTestPatternTest(unittest.TestCase):
                 ["//src/foo:t", "//vendor/google/foo:v"],
             )
 
+    def test_find_bazel_test_pattern_groups_force_tracked_ignored_dir(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            with open(os.path.join(tmpdir, ".gitignore"), "w") as f:
+                f.write("/ignored_tree/*\n")
+            tracked_dir = os.path.join(tmpdir, "ignored_tree/pkg")
+            os.makedirs(tracked_dir)
+            tracked_gn = os.path.join(tracked_dir, "BUILD.gn")
+            with open(tracked_gn, "w") as f:
+                f.write(
+                    'bazel_test_suite("s") { tests = [ "//ignored_tree/pkg/..." ] }\n'
+                )
+            subprocess.run(
+                ["git", "-C", tmpdir, "add", "-f", "ignored_tree/pkg/BUILD.gn"],
+                check=True,
+            )
+            untracked_dir = os.path.join(tmpdir, "ignored_tree/untracked")
+            os.makedirs(untracked_dir)
+            with open(os.path.join(untracked_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    'bazel_test_suite("u") { tests = [ "//ignored_tree/untracked/..." ] }\n'
+                )
+            groups = pcl.find_bazel_test_pattern_groups(tmpdir)
+            self.assertEqual(
+                sorted(g.gn_label for g in groups),
+                ["//ignored_tree/pkg:s"],
+            )
+
     def test_build_only_scope_readme_test_name_updates(self) -> None:
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         scope_sh = os.path.join(checks_dir, "build_only_scope.sh")
