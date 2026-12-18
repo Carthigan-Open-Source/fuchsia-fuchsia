@@ -748,9 +748,43 @@ class OpenWrtAP:
         """Builds shell commands to start the access point."""
         return ["wifi up"]
 
-    def stop_wifi(self) -> None:
-        """Stops the access point."""
+    def _verify_wifi_stopped(self, timeout_sec: int = 15) -> None:
+        """Polls netifd until all wireless radios are down and no longer pending."""
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            res = self.ssh.run("ubus call network.wireless status")
+            status: dict[str, Any] = json.loads(res.stdout.decode("utf-8"))
+            active_radios = [
+                radio
+                for radio, state in status.items()
+                if state.get("up") or state.get("pending")
+            ]
+            if not active_radios:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Wi-Fi failed to stop within {timeout_sec}s; "
+                    f"active/pending radios: {active_radios}"
+                )
+            time.sleep(0.5)
+
+    def stop_wifi(self, timeout_sec: int = 15) -> None:
+        """Stops the access point and waits until all wireless radios are down.
+
+        Tears down Wi-Fi cleanly via `wifi down`, which causes hostapd to send
+        802.11 Deauthentication frames to connected clients before stopping
+        beacons. Use `hard_reboot_and_reset_wifi_config()` or RF attenuators
+        instead when simulating sudden beacon loss without deauthentication.
+
+        Args:
+            timeout_sec: Maximum time in seconds to wait for netifd to finish
+                tearing down all radios after running `wifi down`.
+
+        Raises:
+            RuntimeError: If any radio is still up or pending after timeout_sec.
+        """
         self.ssh.run("wifi down")
+        self._verify_wifi_stopped(timeout_sec=timeout_sec)
 
     def hard_reboot_and_reset_wifi_config(
         self,
