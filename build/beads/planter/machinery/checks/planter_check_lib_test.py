@@ -3490,6 +3490,111 @@ class BazelTestPatternTest(unittest.TestCase):
                 ["//ignored_tree/pkg:s"],
             )
 
+    def test_rdeps_lib_force_tracked_file_in_ignored_dir(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        find_rdeps_sh = os.path.abspath(
+            os.path.join(checks_dir, "..", "tools", "find_rdeps.sh")
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo: str, *args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", repo, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> str:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                return path
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(".gitignore", "/ignored_tree/*\n/third_party/*\n")
+            write("src/lib/foo/BUILD.gn", 'source_set("foo") {}\n')
+            committed_gn = write(
+                "ignored_tree/committed/BUILD.gn",
+                'source_set("c") { deps = [ "//src/lib/foo" ] }\n',
+            )
+            git(tmpdir, "add", ".gitignore", "src/lib/foo/BUILD.gn")
+            git(tmpdir, "add", "-f", "ignored_tree/committed/BUILD.gn")
+            git(tmpdir, "commit", "-q", "-m", "init")
+
+            # Staged (uncommitted) force-tracked file in an ignored directory.
+            staged_gn = write(
+                "ignored_tree/staged/BUILD.gn",
+                'source_set("s") { deps = [ "//src/lib/foo" ] }\n',
+            )
+            git(tmpdir, "add", "-f", "ignored_tree/staged/BUILD.gn")
+
+            # Untracked non-ignored file (must be found).
+            untracked_gn = write(
+                "src/untracked_caller/BUILD.gn",
+                'source_set("u") { deps = [ "//src/lib/foo" ] }\n',
+            )
+
+            # Untracked ignored file (must stay excluded).
+            write(
+                "ignored_tree/untracked/BUILD.gn",
+                'source_set("skip") { deps = [ "//src/lib/foo" ] }\n',
+            )
+
+            # Nested sub-repository with its own .gitignore and force-tracked file.
+            sub_repo = os.path.join(tmpdir, "third_party/sub")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write("third_party/sub/.gitignore", "/ignored_sub/*\n")
+            sub_tracked_gn = write(
+                "third_party/sub/ignored_sub/pkg/BUILD.gn",
+                'source_set("p") { deps = [ "//src/lib/foo" ] }\n',
+            )
+            write(
+                "third_party/sub/ignored_sub/skip/BUILD.gn",
+                'source_set("skip") { deps = [ "//src/lib/foo" ] }\n',
+            )
+            git(sub_repo, "add", ".gitignore")
+            git(sub_repo, "add", "-f", "ignored_sub/pkg/BUILD.gn")
+            git(sub_repo, "commit", "-q", "-m", "init sub")
+
+            with mock.patch.object(rl.shutil, "which", return_value=None):
+                hits = rl.grep_checkout_files(
+                    tmpdir, ["-e", "//src/lib/foo"], ("*BUILD.gn",)
+                )
+            self.assertEqual(
+                hits,
+                {committed_gn, staged_gn, untracked_gn, sub_tracked_gn},
+            )
+
+            env = os.environ.copy()
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_GIT_ROOT"] = tmpdir
+            proc = subprocess.run(
+                [find_rdeps_sh, "src/lib/foo"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(proc.stdout)
+            rdeps = set(data["true_rdep_packages"])
+            self.assertTrue(
+                {
+                    "//ignored_tree/committed",
+                    "//ignored_tree/staged",
+                    "//src/untracked_caller",
+                    "//third_party/sub/ignored_sub/pkg",
+                }.issubset(rdeps),
+                rdeps,
+            )
+            self.assertNotIn("//ignored_tree/untracked", rdeps)
+
     def test_build_only_scope_readme_test_name_updates(self) -> None:
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         scope_sh = os.path.join(checks_dir, "build_only_scope.sh")

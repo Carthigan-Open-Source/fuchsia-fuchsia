@@ -1157,6 +1157,84 @@ def _discover_nested_git_dirs(workdir, rel_roots, max_depth=3):
     return repos
 
 
+# Search tracked and untracked non-ignored files matching fixed-string patterns.
+# Queries tracked files separately from untracked files because `git grep
+# --untracked` prunes `.gitignore`-matched directories and silently omits
+# force-tracked (`git add -f`) files inside them.
+def _git_grep_fixed_files(repo, pattern_args, file_globs):
+    matches = set()
+    pargs = list(pattern_args)
+    if not pargs:
+        return False, matches
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "grep", "-l", "--fixed-strings"]
+            + pargs
+            + ["--"]
+            + list(file_globs),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError:
+        return False, matches
+    if proc.returncode not in (0, 1):
+        return False, matches
+    for line in proc.stdout.splitlines():
+        rel = line.strip()
+        if rel:
+            matches.add(rel)
+
+    try:
+        ls_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                repo,
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+            ]
+            + list(file_globs),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        untracked = [
+            line.strip() for line in ls_proc.stdout.splitlines() if line.strip()
+        ]
+    except OSError:
+        untracked = []
+
+    if untracked:
+        terms = []
+        i = 0
+        while i < len(pargs):
+            if pargs[i] == "-e" and i + 1 < len(pargs):
+                terms.append(pargs[i + 1])
+                i += 2
+            else:
+                terms.append(pargs[i])
+                i += 1
+        if terms:
+            for rel in untracked:
+                abs_p = os.path.join(repo, rel)
+                if not os.path.isfile(abs_p):
+                    continue
+                try:
+                    with open(abs_p, encoding="utf-8", errors="ignore") as f:
+                        content = f.read()
+                except OSError:
+                    continue
+                if any(t in content for t in terms):
+                    matches.add(rel)
+
+    return True, matches
+
+
 # Search nested Jiri git sub-repositories (e.g. under third_party/) skipped by root git grep.
 def grep_subrepo_files(workdir, pattern_args, file_globs):
     rel_roots = _subrepo_search_rel_roots(workdir)
@@ -1215,32 +1293,13 @@ def grep_subrepo_files(workdir, pattern_args, file_globs):
             pass
     if not used_rg:
         for sub_repo in _discover_nested_git_dirs(workdir, rel_roots):
-            try:
-                proc = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        sub_repo,
-                        "grep",
-                        "--untracked",
-                        "-l",
-                        "--fixed-strings",
-                    ]
-                    + list(pattern_args)
-                    + ["--"]
-                    + list(file_globs),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-                for line in proc.stdout.splitlines():
-                    if line.strip():
-                        abs_p = os.path.join(sub_repo, line.strip())
-                        if not _is_nested_bazel_workspace_file(workdir, abs_p):
-                            hits.add(abs_p)
-            except OSError:
-                pass
+            _, matched = _git_grep_fixed_files(
+                sub_repo, pattern_args, file_globs
+            )
+            for rel in matched:
+                abs_p = os.path.join(sub_repo, rel)
+                if not _is_nested_bazel_workspace_file(workdir, abs_p):
+                    hits.add(abs_p)
     return hits
 
 
@@ -1252,32 +1311,11 @@ def grep_checkout_files(workdir, pattern_args, file_globs):
     for repo in discover_git_repos(workdir):
         if not os.path.exists(os.path.join(repo, ".git")):
             continue
-        try:
-            proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    repo,
-                    "grep",
-                    "--untracked",
-                    "-l",
-                    "--fixed-strings",
-                ]
-                + list(pattern_args)
-                + ["--"]
-                + list(file_globs),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            for line in proc.stdout.splitlines():
-                if line.strip():
-                    abs_p = os.path.join(repo, line.strip())
-                    if not _is_nested_bazel_workspace_file(workdir, abs_p):
-                        hits.add(abs_p)
-        except OSError:
-            pass
+        _, matched = _git_grep_fixed_files(repo, pattern_args, file_globs)
+        for rel in matched:
+            abs_p = os.path.join(repo, rel)
+            if not _is_nested_bazel_workspace_file(workdir, abs_p):
+                hits.add(abs_p)
     hits.update(grep_subrepo_files(workdir, pattern_args, file_globs))
     return hits
 
@@ -1612,25 +1650,15 @@ def discover_referencing_build_files(
             continue
         if refresh_origin_main:
             maybe_refresh_repo_origin_main(repo)
-        grep_cmd = (
-            ["git", "-C", repo, "grep", "--untracked", "-l", "--fixed-strings"]
-            + pattern_args
-            + ["--", "*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"]
+        ran, matched = _git_grep_fixed_files(
+            repo,
+            pattern_args,
+            ("*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"),
         )
-        try:
-            proc = subprocess.run(
-                grep_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            if proc.returncode in (0, 1):
-                used_git_grep = True
-            for line in proc.stdout.splitlines():
-                if line.strip():
-                    found.add(os.path.join(repo, line.strip()))
-        except OSError:
-            pass
+        if ran:
+            used_git_grep = True
+        for rel in matched:
+            found.add(os.path.join(repo, rel))
 
         if origin_main_sources is not None:
             # Also search origin/main so callers added upstream in a
@@ -3153,36 +3181,29 @@ def compute_package_rdeps(
                 if not os.path.exists(os.path.join(repo, ".git")):
                     continue
                 is_upstream_only = get_upstream_only_file_filter(repo)
-                for g_cmd, is_om in (
-                    (
-                        [
-                            "git",
-                            "-C",
-                            repo,
-                            "grep",
-                            "--untracked",
-                            "-l",
-                            "--fixed-strings",
-                        ]
-                        + gni_pat_args
-                        + ["--", "*BUILD.gn", "*.gni"],
-                        False,
-                    ),
-                    (
+                _, wt_matched = _git_grep_fixed_files(
+                    repo, gni_pat_args, ("*BUILD.gn", "*.gni")
+                )
+                om_lines = []
+                try:
+                    proc = subprocess.run(
                         ["git", "-C", repo, "grep", "-l", "--fixed-strings"]
                         + gni_pat_args
                         + ["origin/main", "--", "*BUILD.gn", "*.gni"],
-                        True,
-                    ),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    om_lines = proc.stdout.splitlines()
+                except Exception:
+                    pass
+                for lines, is_om in (
+                    (sorted(wt_matched), False),
+                    (om_lines, True),
                 ):
                     try:
-                        proc = subprocess.run(
-                            g_cmd,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                            text=True,
-                        )
-                        for line in proc.stdout.splitlines():
+                        for line in lines:
                             s = line.strip()
                             if not s:
                                 continue
