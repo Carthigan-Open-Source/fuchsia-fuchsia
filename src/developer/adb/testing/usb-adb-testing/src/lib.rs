@@ -618,6 +618,24 @@ pub async fn run_service(
         .map_err(|s| anyhow!("RunService({service}) failed: {}", zx::Status::err_from_raw(s)))
 }
 
+/// Opens an ADB stream to `service` and has `client` stop reading from the device as soon as the
+/// device starts writing to the stream, as a host adb server that is killed during a command
+/// would. The rest of the stream's output stays queued on the device. `client` can only start a
+/// new session with `Connect()` afterwards.
+///
+/// # Errors
+///
+/// Returns an error if the FIDL call fails or `adb_client` reports a non-OK `zx::Status`, e.g.
+/// because the device rejected the stream or closed it without writing to it.
+pub async fn open_stream_and_stop_reading(
+    client: &fadb_test::ClientProxy,
+    service: &str,
+) -> anyhow::Result<()> {
+    client.open_stream_and_stop_reading(service).await?.map_err(|s| {
+        anyhow!("OpenStreamAndStopReading({service}) failed: {}", zx::Status::err_from_raw(s))
+    })
+}
+
 /// Polls `client` until `echo ready` succeeds, relying on the test framework timeout rather than a
 /// fixed retry count.
 ///
