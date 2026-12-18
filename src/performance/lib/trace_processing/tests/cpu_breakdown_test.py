@@ -380,7 +380,7 @@ class CpuBreakdownTest(unittest.TestCase):
                         "cpu": 2,
                         "percent": 62.5,
                         "duration": 5000.0,
-                        "normalized_percent": 65.321,
+                        "normalized_percent": 43.275,
                         "normalized_duration": 3462.0,
                         "duration_per_rate": {
                             "1000": 1000.0,
@@ -398,7 +398,7 @@ class CpuBreakdownTest(unittest.TestCase):
                         "cpu": 2,
                         "percent": 18.75,
                         "duration": 1500.0,
-                        "normalized_percent": 19.426,
+                        "normalized_percent": 12.87,
                         "normalized_duration": 1029.6,
                         "duration_per_rate": {
                             "1000": 400.0,
@@ -416,7 +416,7 @@ class CpuBreakdownTest(unittest.TestCase):
                         "cpu": 2,
                         "percent": 6.25,
                         "duration": 500.0,
-                        "normalized_percent": 5.706,
+                        "normalized_percent": 3.78,
                         "normalized_duration": 302.4,
                         "duration_per_rate": {
                             "1000": 100.0,
@@ -473,7 +473,7 @@ class CpuBreakdownTest(unittest.TestCase):
                     "cpu": 2,
                     "percent": 81.25,
                     "duration": 6500.0,
-                    "normalized_percent": 84.747,
+                    "normalized_percent": 56.145,
                     "normalized_duration": 4491.6,
                     "duration_per_rate": {
                         "1000": 1400.0,
@@ -487,7 +487,7 @@ class CpuBreakdownTest(unittest.TestCase):
                     "cpu": 2,
                     "percent": 6.25,
                     "duration": 500.0,
-                    "normalized_percent": 5.706,
+                    "normalized_percent": 3.78,
                     "normalized_duration": 302.4,
                     "duration_per_rate": {
                         "1000": 100.0,
@@ -559,6 +559,91 @@ class CpuBreakdownTest(unittest.TestCase):
             r"Possibly missing ContextSwitch "
             r"record\(s\) in trace for these CPUs and durations: {2: 2500.0}",
         )
+
+    def _single_thread_model(self, idle_rate: float) -> trace_model.Model:
+        """One thread busy at rate 500 for 1000 ms on CPU 0, then idle.
+
+        The CPU covers 0 to 4000 ms. Only the rate during the idle part
+        (1000 to 4000 ms) depends on `idle_rate`.
+        """
+        thread = trace_model.Thread(1, "worker")
+        processes = [trace_model.Process(1000, "process", [thread])]
+        records: list[trace_model.SchedulingRecord] = [
+            # "worker" switches in at 0 ms.
+            trace_model.ContextSwitch(
+                trace_time.TimePoint(0),
+                1,
+                70,
+                612,
+                trace_model.INT32_MIN,
+                trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
+                {},
+            ),
+            # "worker" switches out at 1000 ms; the idle thread (TID 70) runs.
+            trace_model.ContextSwitch(
+                trace_time.TimePoint(1000000000),
+                70,
+                1,
+                trace_model.INT32_MIN,
+                612,
+                trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
+                {},
+            ),
+            # The idle thread switches out at 4000 ms.
+            trace_model.ContextSwitch(
+                trace_time.TimePoint(4000000000),
+                1,
+                70,
+                612,
+                trace_model.INT32_MIN,
+                trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
+                {},
+            ),
+        ]
+        power_events = [
+            trace_model.CounterEvent.consume_dict(
+                {
+                    "cat": "kernel:power",
+                    "name": "Rate:0",
+                    "id": "0",
+                    "pid": 0,
+                    "tid": 0,
+                    "ts": ts,
+                    "args": {"CPU": rate},
+                }
+            )
+            for ts, rate in [(0, 500.0), (1000000, idle_rate)]
+        ]
+        processes.append(
+            trace_model.Process(
+                9999,
+                "KernelPower",
+                [
+                    trace_model.Thread(
+                        9999,
+                        "DVFS",
+                        cast(list[trace_model.Event], power_events),
+                    )
+                ],
+            )
+        )
+        return trace_model.Model(processes, {0: records})
+
+    def test_normalized_percent_ignores_idle_rate(self) -> None:
+        # The thread's work is the same in both models; only the rate the
+        # idle CPU sits at differs. normalized_percent must not move.
+        for idle_rate in (100.0, 1000.0):
+            with self.subTest(idle_rate=idle_rate):
+                model = self._single_thread_model(idle_rate)
+                processor = cpu.CpuMetricsProcessor()
+                _, breakdown = processor.process_freeform_metrics(model)
+                thread_breakdown = cast(cpu.ThreadBreakdown, breakdown)
+                self.assertEqual(len(thread_breakdown), 1)
+                metric = thread_breakdown[0]
+                self.assertAlmostEqual(metric["percent"], 25.0)
+                self.assertAlmostEqual(metric["normalized_duration"], 500.0)
+                # 500 ms of top-rate work over a 4000 ms window.
+                self.assertAlmostEqual(metric["normalized_percent"], 12.5)
 
     def test_cpu_processing_rate_timeline_with_rates(self) -> None:
         rates = [
