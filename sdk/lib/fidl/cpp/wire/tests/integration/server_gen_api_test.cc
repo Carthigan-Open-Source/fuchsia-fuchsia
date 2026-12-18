@@ -981,6 +981,163 @@ TEST(BindServerTestCase, EnableNextDispatchInLongRunningHandler) {
     thread.join();
 }
 
+template <typename Protocol>
+fidl::Endpoints<Protocol> CreateEndpointsWithoutServerWriteRight() {
+  auto [client_end, server_end] = fidl::Endpoints<Protocol>::Create();
+  {
+    zx::channel server_channel_non_writable;
+    EXPECT_OK(
+        server_end.channel().replace(ZX_RIGHT_READ | ZX_RIGHT_WAIT, &server_channel_non_writable));
+    server_end.channel() = std::move(server_channel_non_writable);
+  }
+
+  return fidl::Endpoints<Protocol>{std::move(client_end), std::move(server_end)};
+}
+
+TEST(BindServerTestCase, EnableNextDispatchCloseKeepsImplAliveUntilHandlerReturns) {
+  struct Server : fidl::WireServer<Closer> {
+    Server(libsync::Completion* teardown_initiated, libsync::Completion* allow_exit,
+           libsync::Completion* destroyed)
+        : teardown_initiated_(teardown_initiated), allow_exit_(allow_exit), destroyed_(destroyed) {}
+    ~Server() override { destroyed_->Signal(); }
+
+    void Close(CloseCompleter::Sync& completer) override {
+      // Copy completion pointers before initiating teardown so a regression
+      // destroying |Server| early cannot race on |this| reads here.
+      libsync::Completion* teardown_initiated = teardown_initiated_;
+      libsync::Completion* allow_exit = allow_exit_;
+      completer.EnableNextDispatch();
+      completer.Close(ZX_ERR_IO);
+      teardown_initiated->Signal();
+      allow_exit->Wait();
+    }
+
+   private:
+    libsync::Completion* teardown_initiated_;
+    libsync::Completion* allow_exit_;
+    libsync::Completion* destroyed_;
+  };
+
+  auto [local, remote] = fidl::Endpoints<Closer>::Create();
+
+  libsync::Completion teardown_initiated;
+  libsync::Completion allow_exit;
+  libsync::Completion destroyed;
+  libsync::Completion unbound;
+
+  // Launch server with 2 threads so teardown can race with the active handler.
+  async::Loop server_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_OK(server_loop.StartThread());
+  ASSERT_OK(server_loop.StartThread());
+
+  auto server = std::make_unique<Server>(&teardown_initiated, &allow_exit, &destroyed);
+  fidl::BindServer(
+      server_loop.dispatcher(), std::move(remote), server.release(),
+      [&unbound](Server* server, fidl::UnbindInfo info, fidl::ServerEnd<Closer> server_end) {
+        EXPECT_EQ(fidl::Reason::kClose, info.reason());
+        EXPECT_OK(info.status());
+        EXPECT_TRUE(server_end);
+        delete server;
+        unbound.Signal();
+      });
+
+  std::thread client_thread([local = local.borrow()] {
+    auto result = fidl::WireCall(local)->Close();
+    EXPECT_STATUS(result.status(), ZX_ERR_PEER_CLOSED);
+  });
+
+  // Wait until |completer.Close| has initiated teardown, then verify that
+  // teardown does not complete while the handler is still running.
+  teardown_initiated.Wait();
+  EXPECT_STATUS(unbound.Wait(zx::msec(100)), ZX_ERR_TIMED_OUT);
+  EXPECT_FALSE(destroyed.signaled());
+
+  // Allowing the handler to exit should release the binding lifetime extender
+  // and let teardown finish cleanly.
+  allow_exit.Signal();
+  unbound.Wait();
+  destroyed.Wait();
+
+  client_thread.join();
+
+  ASSERT_OK(local.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), nullptr));
+  fidl_epitaph_t epitaph;
+  ASSERT_OK(
+      local.channel().read(0, &epitaph, nullptr, sizeof(fidl_epitaph_t), 0, nullptr, nullptr));
+  EXPECT_STATUS(epitaph.error, ZX_ERR_IO);
+}
+
+TEST(BindServerTestCase, EnableNextDispatchReplyErrorKeepsImplAliveUntilHandlerReturns) {
+  struct Server : fidl::WireServer<ValueEcho> {
+    Server(libsync::Completion* teardown_initiated, libsync::Completion* allow_exit,
+           libsync::Completion* destroyed)
+        : teardown_initiated_(teardown_initiated), allow_exit_(allow_exit), destroyed_(destroyed) {}
+    ~Server() override { destroyed_->Signal(); }
+
+    void Echo(EchoRequestView request, EchoCompleter::Sync& completer) override {
+      // Copy completion pointers before initiating teardown so a regression
+      // destroying |Server| early cannot race on |this| reads here.
+      libsync::Completion* teardown_initiated = teardown_initiated_;
+      libsync::Completion* allow_exit = allow_exit_;
+      completer.EnableNextDispatch();
+      completer.Reply(request->s);
+      EXPECT_STATUS(completer.result_of_reply().status(), ZX_ERR_ACCESS_DENIED);
+      teardown_initiated->Signal();
+      allow_exit->Wait();
+    }
+
+   private:
+    libsync::Completion* teardown_initiated_;
+    libsync::Completion* allow_exit_;
+    libsync::Completion* destroyed_;
+  };
+
+  fidl::Endpoints<ValueEcho> endpoints;
+  ASSERT_NO_FAILURES(endpoints = CreateEndpointsWithoutServerWriteRight<ValueEcho>());
+  auto [local, remote] = std::move(endpoints);
+
+  libsync::Completion teardown_initiated;
+  libsync::Completion allow_exit;
+  libsync::Completion destroyed;
+  libsync::Completion unbound;
+
+  // Launch server with 2 threads so teardown can race with the active handler.
+  async::Loop server_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_OK(server_loop.StartThread());
+  ASSERT_OK(server_loop.StartThread());
+
+  auto server = std::make_unique<Server>(&teardown_initiated, &allow_exit, &destroyed);
+  fidl::BindServer(
+      server_loop.dispatcher(), std::move(remote), server.release(),
+      [&unbound](Server* server, fidl::UnbindInfo info, fidl::ServerEnd<ValueEcho> server_end) {
+        EXPECT_EQ(fidl::Reason::kTransportError, info.reason());
+        EXPECT_STATUS(info.status(), ZX_ERR_ACCESS_DENIED);
+        EXPECT_TRUE(server_end);
+        delete server;
+        unbound.Signal();
+      });
+
+  std::thread client_thread([local = local.borrow()] {
+    fidl::WireResult result = fidl::WireCall(local)->Echo("");
+    EXPECT_STATUS(result.status(), ZX_ERR_PEER_CLOSED);
+  });
+
+  // Wait until the failing |completer.Reply| has initiated teardown via
+  // |InternalError|, then verify that teardown does not complete while the
+  // handler is still running.
+  teardown_initiated.Wait();
+  EXPECT_STATUS(unbound.Wait(zx::msec(100)), ZX_ERR_TIMED_OUT);
+  EXPECT_FALSE(destroyed.signaled());
+
+  // Allowing the handler to exit should release the binding lifetime extender
+  // and let teardown finish cleanly.
+  allow_exit.Signal();
+  unbound.Wait();
+  destroyed.Wait();
+
+  client_thread.join();
+}
+
 TEST(BindServerTestCase, ServerUnbind) {
   // Create the server.
   class Server : public fidl::WireServer<test_empty_protocol::Empty> {};
@@ -1056,18 +1213,6 @@ TEST(BindServerTestCase, ServerClose) {
   ASSERT_OK(
       local.channel().read(0, &epitaph, nullptr, sizeof(fidl_epitaph_t), 0, nullptr, nullptr));
   EXPECT_EQ(ZX_OK, epitaph.error);
-}
-
-fidl::Endpoints<Values> CreateEndpointsWithoutServerWriteRight() {
-  auto [client_end, server_end] = fidl::Endpoints<Values>::Create();
-  {
-    zx::channel server_channel_non_writable;
-    EXPECT_OK(
-        server_end.channel().replace(ZX_RIGHT_READ | ZX_RIGHT_WAIT, &server_channel_non_writable));
-    server_end.channel() = std::move(server_channel_non_writable);
-  }
-
-  return fidl::Endpoints<Values>{std::move(client_end), std::move(server_end)};
 }
 
 // A mock server that panics upon receiving any message.
@@ -1206,7 +1351,7 @@ TEST(BindServerTestCase, UnbindInfoErrorSendingReply) {
   ASSERT_OK(loop.StartThread());
 
   fidl::Endpoints<Values> endpoints;
-  ASSERT_NO_FAILURES(endpoints = CreateEndpointsWithoutServerWriteRight());
+  ASSERT_NO_FAILURES(endpoints = CreateEndpointsWithoutServerWriteRight<Values>());
   auto [local, remote] = std::move(endpoints);
 
   UnbindObserver<Values> observer(fidl::Reason::kTransportError, ZX_ERR_ACCESS_DENIED);
@@ -1224,7 +1369,7 @@ TEST(BindServerTestCase, UnbindInfoErrorSendingEvent) {
   async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
 
   fidl::Endpoints<Values> endpoints;
-  ASSERT_NO_FAILURES(endpoints = CreateEndpointsWithoutServerWriteRight());
+  ASSERT_NO_FAILURES(endpoints = CreateEndpointsWithoutServerWriteRight<Values>());
   auto [local, remote] = std::move(endpoints);
 
   UnbindObserver<Values> observer(fidl::Reason::kTransportError, ZX_ERR_ACCESS_DENIED);
