@@ -780,6 +780,7 @@ class AccessPoint:
             self.log.info("AccessPoint is unreachable as expected.")
 
             self._aps.clear()
+            self._dhcp = None
         finally:
             self.log.info("Restoring power")
             self._power_switch.power_on()
