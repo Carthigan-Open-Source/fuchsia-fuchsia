@@ -101,7 +101,9 @@ open protocol File {
     /// or exceed the server's maximum allowed offset. On error, the seek offset
     /// is left unchanged.
     ///
-    /// This method does not require any rights.
+    /// This method requires either the [`Rights.READ_BYTES`] or
+    /// [`Rights.WRITE_BYTES`] right. Returns `ZX_ERR_BAD_HANDLE` if neither
+    /// right is held.
     @selector("fuchsia.io/File.Seek")
     strict Seek(struct {
         origin SeekOrigin;

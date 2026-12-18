@@ -991,6 +991,13 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
 
     /// Move seek position to byte `offset` relative to the origin specified by `start`.
     async fn handle_seek(&mut self, offset: i64, origin: fio::SeekOrigin) -> Result<u64, Status> {
+        if !self
+            .options
+            .rights
+            .intersects(fio::Operations::READ_BYTES | fio::Operations::WRITE_BYTES)
+        {
+            return Err(Status::BAD_HANDLE);
+        }
         self.file.seek(offset, origin).await
     }
 
@@ -2057,6 +2064,34 @@ mod tests {
                 FileOperation::ReadAt { offset, count: 1 },
             ]
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_seek_requires_read_or_write() {
+        let env = init_mock_file(
+            Box::new(always_succeed_callback),
+            fio::Flags::PERM_GET_ATTRIBUTES | fio::Flags::PERM_UPDATE_ATTRIBUTES,
+        );
+        for origin in [fio::SeekOrigin::Start, fio::SeekOrigin::Current, fio::SeekOrigin::End] {
+            let result = env
+                .proxy
+                .seek(origin, 0)
+                .await
+                .expect("seek FIDL failed")
+                .map_err(Status::err_from_raw);
+            assert_eq!(result, Err(Status::BAD_HANDLE));
+        }
+        assert_matches!(&env.file.operations.lock()[..], [FileOperation::Init { .. }]);
+
+        let env = init_mock_file(Box::new(always_succeed_callback), fio::Flags::PERM_WRITE_BYTES);
+        let offset = env
+            .proxy
+            .seek(fio::SeekOrigin::Start, 10)
+            .await
+            .expect("seek FIDL failed")
+            .map_err(Status::err_from_raw)
+            .expect("seek with WRITE_BYTES failed");
+        assert_eq!(offset, 10);
     }
 
     #[fuchsia::test]

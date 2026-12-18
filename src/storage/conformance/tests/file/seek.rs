@@ -39,6 +39,37 @@ async fn try_seek_above_i64_max(
 }
 
 #[fuchsia::test]
+async fn file_seek_with_sufficient_rights() {
+    let harness = TestHarness::new().await;
+    let dir = harness.get_directory(vec![file(TEST_FILE, vec![])], harness.dir_rights.all_flags());
+
+    for flags in harness.file_rights.combinations() {
+        if !flags.intersects(fio::Flags::PERM_READ_BYTES | fio::Flags::PERM_WRITE_BYTES) {
+            continue;
+        }
+        let file =
+            dir.open_node::<fio::FileMarker>(TEST_FILE, flags, None).await.expect("open failed");
+        assert_eq!(seek(&file, fio::SeekOrigin::Start, 0).await, Ok(0));
+    }
+}
+
+#[fuchsia::test]
+async fn file_seek_with_insufficient_rights() {
+    let harness = TestHarness::new().await;
+    let dir = harness.get_directory(vec![file(TEST_FILE, vec![])], harness.dir_rights.all_flags());
+
+    for flags in
+        harness.file_rights.combinations_without(fio::Rights::READ_BYTES | fio::Rights::WRITE_BYTES)
+    {
+        let file =
+            dir.open_node::<fio::FileMarker>(TEST_FILE, flags, None).await.expect("open failed");
+        for origin in [fio::SeekOrigin::Start, fio::SeekOrigin::Current, fio::SeekOrigin::End] {
+            assert_eq!(seek(&file, origin, 0).await, Err(zx::Status::BAD_HANDLE));
+        }
+    }
+}
+
+#[fuchsia::test]
 async fn file_seek_start_current_end() {
     let harness = TestHarness::new().await;
     let contents = b"0123456789".to_vec();
