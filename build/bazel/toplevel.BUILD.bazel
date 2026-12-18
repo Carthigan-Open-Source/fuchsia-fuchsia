@@ -574,3 +574,36 @@ filegroup(
     package_metadata = [":android_binder_license"],
     visibility = ["//src/lib/android/binder:__pkg__"],
 )
+
+# LINT.IfChange(binder_rust_sources)
+filegroup(
+    name = "android_binder_rust_srcs",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/binder.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/binder_async.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/error.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/lib.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/native.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/parcel.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/parcel/file_descriptor.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/parcel/parcelable.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/parcel/parcelable_holder.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/persistable_bundle.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/proxy.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/service.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/state.rs",
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/system_only.rs",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder/rust:__pkg__"],
+)
+
+filegroup(
+    name = "android_binder_rust_crate_root",
+    srcs = [
+        "third_party/android/platform/frameworks/native/libs/binder/rust/src/lib.rs",
+    ],
+    package_metadata = [":android_binder_license"],
+    visibility = ["//src/lib/android/binder/rust:__pkg__"],
+)
+# LINT.ThenChange(//src/lib/android/binder/rust/BUILD.gn:binder_rust_sources)
