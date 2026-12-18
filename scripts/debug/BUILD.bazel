@@ -1,0 +1,34 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+py_zipapp_binary(
+    name = "debug",
+    srcs = ["main.py"],
+    main = "main.py",
+    deps = [
+        "//scripts/debug/zxdb_cli/cli:cli_lib",
+        "//scripts/lib/package_server",
+    ],
+)
+
+# In Bazel, unlike GN, Python tests are not zipped, so pydantic_core's
+# DSO stays in runfiles via //third_party/pylibs/pydantic without a
+# separate test_data target.
+host_py_test(
+    name = "test_main",
+    srcs = [
+        "main.py",
+        "test_main.py",
+    ],
+    imports = ["."],
+    deps = [
+        "//scripts/debug/zxdb_cli/cli:cli_lib",
+        "//scripts/lib/package_server",
+    ],
+)
