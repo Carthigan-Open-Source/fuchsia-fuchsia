@@ -13,8 +13,9 @@ mod fscrypt_test {
         FS_IOC_REMOVE_ENCRYPTION_KEY, FS_IOC_SET_ENCRYPTION_POLICY, FS_VERITY_HASH_ALG_SHA256,
         FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MAX_KEY_SIZE,
         FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_AES_256_XTS,
-        FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64, FSCRYPT_POLICY_FLAGS_PAD_16, fscrypt_get_policy_ex_arg,
-        fscrypt_policy_v1, fscrypt_policy_v2, fsverity_digest, fsverity_enable_arg,
+        FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32, FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64,
+        FSCRYPT_POLICY_FLAGS_PAD_16, fscrypt_get_policy_ex_arg, fscrypt_policy_v1,
+        fscrypt_policy_v2, fsverity_digest, fsverity_enable_arg,
     };
     use serial_test::serial;
     use std::env::VarError;
@@ -1044,6 +1045,47 @@ mod fscrypt_test {
             std::io::Error::last_os_error()
         );
         std::fs::remove_dir_all(dir_path).expect("failed to remove same_policy_dir");
+    }
+
+    #[test]
+    #[serial]
+    fn set_encryption_policy_on_directory_encrypted_with_different_flags() {
+        let Some(root_path) = get_root_path() else { return };
+        let root_dir = std::fs::File::open(&root_path).expect("open failed");
+        let dir_path = std::path::Path::new(&root_path).join("different_flags_dir");
+        std::fs::create_dir_all(dir_path.clone()).unwrap();
+        let dir = std::fs::File::open(dir_path.clone()).unwrap();
+
+        let (ret, arg_vec) = add_encryption_key(&root_dir);
+        assert!(ret == 0, "add encryption key ioctl failed: {:?}", std::io::Error::last_os_error());
+        let (arg_struct_bytes, _) = arg_vec.split_at(std::mem::size_of::<fscrypt_add_key_arg>());
+        let arg_struct = fscrypt_add_key_arg::read_from_bytes(arg_struct_bytes).unwrap();
+        // SAFETY: `arg_struct` was returned by `add_encryption_key`, which initializes `type_` to `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`. Therefore, reading `identifier.value` from the union is safe.
+        let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+
+        let ret = set_encryption_policy(&dir, identifier);
+        assert!(
+            ret == 0,
+            "set encryption policy ioctl failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+
+        // A policy with the same key but different flags must not match the existing policy.
+        let ret = set_encryption_policy_with_flags(
+            &dir,
+            identifier,
+            (FSCRYPT_POLICY_FLAGS_PAD_16 | FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32) as u8,
+        );
+        assert_eq!(ret, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EEXIST));
+
+        let ret = remove_encryption_key(&root_dir, identifier);
+        assert!(
+            ret == 0,
+            "remove encryption key ioctl failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+        std::fs::remove_dir_all(dir_path).expect("failed to remove different_flags_dir");
     }
 
     #[test]

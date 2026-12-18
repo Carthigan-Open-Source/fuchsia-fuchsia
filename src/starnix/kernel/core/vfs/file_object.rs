@@ -1876,16 +1876,8 @@ pub fn default_vfs_ioctl(
 
             let attributes = file.node().fetch_and_refresh_info(current_task)?;
             if let Some(existing_policy) = &attributes.encryption_policy {
-                // TODO(https://fxbug.dev/567619442): Legacy directories formatted before fxfs
-                // persisted policy flags in `DirType` only report `PAD_16`, even on legacy eMMC
-                // devices that used `PAD_16 | IV_INO_LBLK_32`. Allow `PAD_16 | IV_INO_LBLK_32` to
-                // match an existing `PAD_16` policy until support for those legacy devices is
-                // dropped.
-                let is_legacy_lblk32_fallback = existing_policy.flags == FscryptPolicyFlags::PAD_16
-                    && new_policy.flags
-                        == (FscryptPolicyFlags::PAD_16 | FscryptPolicyFlags::IV_INO_LBLK_32);
                 if existing_policy.key_identifier != new_policy.key_identifier
-                    || (existing_policy.flags != new_policy.flags && !is_legacy_lblk32_fallback)
+                    || existing_policy.flags != new_policy.flags
                 {
                     return error!(EEXIST);
                 }
