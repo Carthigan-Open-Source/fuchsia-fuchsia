@@ -661,8 +661,11 @@ mod ebpf_test {
                 .or_else(|_| OpenOptions::new().read(true).write(true).open("/dev/net/tun"))
                 .expect("Failed to open tun device");
 
+            let pid = std::process::id();
             let count = TAP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let name = CString::new(format!("tap{}", count)).expect("Invalid CString");
+            let mut raw_name = format!("ebpf{pid:x}_{count}");
+            raw_name.truncate(libc::IFNAMSIZ - 1);
+            let name = CString::new(raw_name.as_str()).expect("Invalid CString");
 
             // Create a TAP device.
             let mut ifr = make_ifreq(&name);
@@ -677,7 +680,7 @@ mod ebpf_test {
 
             let sock = UdpSocket::bind("0.0.0.0:0").expect("Failed to create UDP socket");
 
-            // Bring the interface up.
+            // Wait for the interface to appear before configuring sysctls and bringing it up.
             let mut flags_ifr = make_ifreq(&name);
             for _ in 0..50 {
                 // SAFETY: SIOCGIFFLAGS takes an open socket and a pointer to an
@@ -687,6 +690,30 @@ mod ebpf_test {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
+
+            let write_ipv6_sysctl_if_present = |sysctl: &str, value: &str| {
+                let path = format!("/proc/sys/net/ipv6/conf/{raw_name}/{sysctl}");
+                // Open without `O_CREAT`: `std::fs::write` passes `O_CREAT`, for which
+                // Starnix procfs returns `EROFS` instead of `ENOENT` on absent entries.
+                let mut file = match OpenOptions::new().write(true).open(&path) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(e) => panic!("Failed to open {path} for writing: {e:?}"),
+                };
+                file.write_all(value.as_bytes())
+                    .unwrap_or_else(|e| panic!("Failed to write {value:?} to {path}: {e:?}"));
+            };
+
+            // Ensure IPv6 is enabled and disable Duplicate Address Detection (DAD)
+            // before setting `IFF_UP` so Linux does not keep added addresses in the
+            // Tentative state (which causes immediate `sendto` calls to fail with
+            // EADDRNOTAVAIL). On Starnix `accept_dad` is absent (ENOENT is ignored)
+            // and `dad_transmits` is used instead.
+            write_ipv6_sysctl_if_present("disable_ipv6", "0");
+            write_ipv6_sysctl_if_present("accept_dad", "0");
+            write_ipv6_sysctl_if_present("dad_transmits", "0");
+
+            // Bring the interface up.
             // SAFETY: flags_ifr is a valid ifreq with ifr_name set;
             // SIOCSIFFLAGS sets the interface flags.
             let ret = unsafe {
@@ -720,15 +747,11 @@ mod ebpf_test {
             let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
             assert!(ifindex > 0, "if_nametoindex failed");
 
-            // Disable Duplicate Address Detection (DAD) on the interface before adding
-            // an IPv6 address. Otherwise, the added address remains in the Tentative state
-            // for the duration of the DAD probe (~1s), during which RFC 4862 prohibits
-            // using it as a source address, causing immediate `sendto` calls to fail
-            // with EADDRNOTAVAIL (NoSrcAddr). Setting `dad_transmits` to 0 disables DAD,
-            // making the address immediately Assigned and usable.
-            let dad_path =
-                format!("/proc/sys/net/ipv6/conf/{}/dad_transmits", name.to_str().unwrap());
-            let _ = std::fs::write(&dad_path, "0");
+            // Re-assert `disable_ipv6` and `dad_transmits` after bringing the link up
+            // (in case a background manager toggled IPv6 after IPv4 configuration or
+            // Starnix exposed the sysctl after `IFF_UP`).
+            write_ipv6_sysctl_if_present("disable_ipv6", "0");
+            write_ipv6_sysctl_if_present("dad_transmits", "0");
 
             let ipv6_addr = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, octet as u16);
             Self::add_ipv6_addr(ifindex, ipv6_addr.octets());
@@ -767,7 +790,7 @@ mod ebpf_test {
                 ifa: linux_uapi::ifaddrmsg {
                     ifa_family: libc::AF_INET6 as u8,
                     ifa_prefixlen: 64,
-                    ifa_flags: linux_uapi::IFA_F_PERMANENT as u8,
+                    ifa_flags: (linux_uapi::IFA_F_PERMANENT | linux_uapi::IFA_F_NODAD) as u8,
                     ifa_scope: 0,
                     ifa_index: ifindex,
                 },
