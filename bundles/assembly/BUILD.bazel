@@ -3171,7 +3171,7 @@ assembly_input_bundle(
     ],
     bootfs_packages = [
         # The test runner command.
-        "//bundles/assembly/bazel_inputs/src/sys/run_test_suite:package",
+        "//src/sys/run_test_suite:package",
         # test-manager and all of its runners, dependencies, and testing realms
         # are in the same package and loaded using relative urls.
         "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg_for_bootstrap",

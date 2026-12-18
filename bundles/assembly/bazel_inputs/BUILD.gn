@@ -870,7 +870,6 @@ group("hvdcp_opti_support") {
 group("testing_support_bootstrap") {
   testonly = true
   deps = [
-    "//bundles/assembly/bazel_inputs/src/sys/run_test_suite:package",
     "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg_for_bootstrap",
   ]
 }
