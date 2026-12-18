@@ -20,7 +20,7 @@ const USER_ASPACE_BASE: usize = 0x0000000000200000;
 #[cfg(target_arch = "riscv64")]
 const USER_RESTRICTED_ASPACE_SIZE: usize = (1 << 37) - USER_ASPACE_BASE;
 
-// From //zircon/kernel/object/process_dispatcher.cc
+// From //zircon/kernel/object/process_dispatcher.rs
 pub const RESTRICTED_ASPACE_BASE: usize = USER_ASPACE_BASE;
 pub const RESTRICTED_ASPACE_SIZE: usize = USER_RESTRICTED_ASPACE_SIZE;
 pub const RESTRICTED_ASPACE_HIGHEST_ADDRESS: usize =

@@ -800,9 +800,10 @@ impl Kernel {
                 .into_iter()
                 // Don't wait for ourselves or already-terminated processes to exit.
                 // In Zircon, a dying process asserts `ZX_PROCESS_TERMINATED` before removing
-                // itself from its parent job's process list (`ProcessDispatcher::FinishDeadTransition`),
-                // so `kernel_job.processes()` can briefly still return a process whose
-                // `PROCESS_TERMINATED` signal has already been awaited.
+                // itself from its parent job's process list
+                // (`ProcessDispatcher::finish_dead_transition`), so `kernel_job.processes()` can
+                // briefly still return a process whose `PROCESS_TERMINATED` signal has already
+                // been awaited.
                 .filter(|pid| terminated_pids.insert(*pid))
                 .peekable();
             if remaining_processes.peek().is_none() {
