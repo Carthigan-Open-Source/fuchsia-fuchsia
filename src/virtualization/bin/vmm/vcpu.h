@@ -24,10 +24,10 @@ class Vcpu {
   Vcpu(uint64_t id, Guest* guest, zx_gpaddr_t entry, zx_gpaddr_t boot_ptr);
   ~Vcpu();
 
-  // Begin VCPU execution. The associated |Guest| must hold a valid guest handle.
+  // Begin VCPU execution.
   zx_status_t Start();
 
-  // Send virtual interrupt to the VCPU. Requires |Start()| to have succeeded.
+  // Send virtual interrupt to the VCPU.
   zx_status_t Interrupt(uint32_t vector);
 
   uint64_t id() const { return id_; }

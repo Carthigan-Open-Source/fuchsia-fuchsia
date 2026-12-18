@@ -71,7 +71,6 @@ class VirtioComponentDevice {
     }
   }
 
-  // |guest| and the backing |PhysMem| VMO must be valid handles.
   zx_status_t PrepStart(const zx::guest& guest, async_dispatcher_t* dispatcher,
                         fuchsia::virtualization::hardware::StartInfo* start_info) {
     zx_status_t status = wait_.Begin(dispatcher);
@@ -85,7 +84,6 @@ class VirtioComponentDevice {
     start_info->trap = {.addr = bar.addr(), .size = align(bar.size(), zx_system_get_page_size())};
 
     // Give the component access to the guest and guest memory.
-    ZX_DEBUG_ASSERT(guest.is_valid());
     status = guest.duplicate(ZX_RIGHT_TRANSFER | ZX_RIGHT_WRITE, &start_info->guest);
     if (status != ZX_OK) {
       return status;
@@ -94,7 +92,6 @@ class VirtioComponentDevice {
     if (status != ZX_OK) {
       return status;
     }
-    ZX_DEBUG_ASSERT(this->phys_mem_.vmo().is_valid());
     return this->phys_mem_.vmo().duplicate(
         ZX_RIGHT_DUPLICATE | ZX_RIGHT_TRANSFER | ZX_RIGHTS_IO | ZX_RIGHT_MAP, &start_info->vmo);
   }

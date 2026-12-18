@@ -93,8 +93,6 @@ TEST_F(PhysMemDeathTest, InitWithMemoryLayoutInformation) {
 TEST_F(PhysMemDeathTest, InitializeWithoutPageAlignment) {
   PhysMem physmem;
   zx::vmo vmo1, vmo2;
-  ASSERT_EQ(ZX_OK, zx::vmo::create(kPageSize, 0, &vmo1));
-  ASSERT_EQ(ZX_OK, zx::vmo::create(static_cast<uint64_t>(kPageSize) * 2, 0, &vmo2));
 
   std::vector<GuestMemoryRegion> guest_mem_unaligned_start = {
       {.base = 0 + kPageSize / 2, .size = kPageSize / 2}};

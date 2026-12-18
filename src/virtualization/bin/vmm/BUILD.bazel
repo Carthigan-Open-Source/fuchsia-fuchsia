@@ -183,7 +183,6 @@ fx_cc_test_binary(
     srcs = [
         "arch/arm64/pl011_unittest.cc",
         "dev_mem_unittest.cc",
-        "guest_fake.h",
         "guest_unittest.cc",
         "linux_unittest.cc",
         "pci_unittest.cc",
