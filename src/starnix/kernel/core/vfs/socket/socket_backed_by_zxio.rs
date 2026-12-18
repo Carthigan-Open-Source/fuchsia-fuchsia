@@ -4,7 +4,9 @@
 
 use crate::bpf::attachments::{SockAddrOp, SockAddrProgramResult, SockOp, SockProgramResult};
 use crate::bpf::fs::get_bpf_object;
-use crate::fs::fuchsia::zxio::{zxio_query_events, zxio_wait_async};
+use crate::fs::fuchsia::zxio::{
+    zxio_pipe_query_events, zxio_pipe_wait_async, zxio_query_events, zxio_wait_async,
+};
 use crate::mm::{MemoryAccessorExt, PAGE_SIZE};
 use crate::security;
 use crate::task::{CurrentTask, EventHandler, Kernel, Task, WaitCanceler, Waiter};
@@ -110,17 +112,27 @@ impl AsSockAddrBytes for &Vec<u8> {
     }
 }
 
+enum ZxioSocketBacking {
+    /// A socket backed by Netstack FIDL protocols.
+    Netstack(Arc<SocketTokenResolver>),
+    /// A raw `zx::Socket` (`zxio_pipe_ops`), whose `recvmsg` returns `ZX_ERR_PEER_CLOSED` or
+    /// `ZX_ERR_BAD_STATE` once buffered bytes are drained.
+    Pipe,
+}
+
 /// A socket backed by an underlying Zircon I/O object.
 pub struct ZxioBackedSocket {
     /// The underlying Zircon I/O object.
     zxio: syncio::Zxio,
 
+    /// Distinguishes Netstack FIDL sockets from raw `zx::Socket` pipes while reusing `Arc`'s null
+    /// niche so `ZxioBackedSocket` stays 32 bytes.
+    backing: ZxioSocketBacking,
+
     // SO_COOKIE cache.
     cookie: OnceLock<u64>,
-
-    // Token resolver for this socket.
-    token_resolver: Arc<SocketTokenResolver>,
 }
+const_assert_eq!(size_of::<ZxioBackedSocket>(), 32);
 
 impl ZxioBackedSocket {
     pub fn new(
@@ -195,7 +207,19 @@ impl ZxioBackedSocket {
             .kernel()
             .socket_tokens_store
             .get_token_resolver(current_task.kernel(), uid);
-        ZxioBackedSocket { zxio, cookie: Default::default(), token_resolver }
+        ZxioBackedSocket {
+            zxio,
+            backing: ZxioSocketBacking::Netstack(token_resolver),
+            cookie: Default::default(),
+        }
+    }
+
+    pub fn new_with_zxio_pipe(zxio: syncio::Zxio) -> ZxioBackedSocket {
+        ZxioBackedSocket { zxio, backing: ZxioSocketBacking::Pipe, cookie: Default::default() }
+    }
+
+    fn is_pipe(&self) -> bool {
+        matches!(self.backing, ZxioSocketBacking::Pipe)
     }
 
     fn sendmsg(
@@ -312,8 +336,24 @@ impl ZxioBackedSocket {
         let flags = flags.bits() & !MSG_DONTWAIT & !MSG_WAITALL;
 
         let map_errors = |res: Result<Result<RecvMessageInfo, ZxioErrorCode>, zx::Status>| {
-            res.map_err(|status| from_status_like_fdio!(status))?
-                .map_err(|out_code| errno_from_zxio_code!(out_code))
+            match res {
+                // Raw `zx::Socket` handles use `zxio_pipe_ops`, whose `recvmsg` returns
+                // `ZX_ERR_PEER_CLOSED` or `ZX_ERR_BAD_STATE` once buffered bytes are drained.
+                // Map these to EOF (0 bytes read) to match Linux socket semantics and
+                // `RemotePipeObject::read`.
+                Err(zx::Status::PEER_CLOSED | zx::Status::BAD_STATE) if self.is_pipe() => {
+                    Ok(RecvMessageInfo {
+                        address: vec![],
+                        bytes_read: 0,
+                        message_length: 0,
+                        control_messages: vec![],
+                        flags: 0,
+                    })
+                }
+                res => res
+                    .map_err(|status| from_status_like_fdio!(status))?
+                    .map_err(|out_code| errno_from_zxio_code!(out_code)),
+            }
         };
 
         let info = match data.peek_all_segments_as_iovecs() {
@@ -695,7 +735,11 @@ impl SocketOps for ZxioBackedSocket {
         events: FdEvents,
         handler: EventHandler,
     ) -> WaitCanceler {
-        zxio_wait_async(&self.zxio, waiter, events, handler)
+        if self.is_pipe() {
+            zxio_pipe_wait_async(&self.zxio, waiter, events, handler)
+        } else {
+            zxio_wait_async(&self.zxio, waiter, events, handler)
+        }
     }
 
     fn query_events(
@@ -703,7 +747,11 @@ impl SocketOps for ZxioBackedSocket {
         _socket: &Socket,
         _current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
-        zxio_query_events(&self.zxio)
+        if self.is_pipe() {
+            zxio_pipe_query_events(&self.zxio)
+        } else {
+            zxio_query_events(&self.zxio)
+        }
     }
 
     fn shutdown(&self, _socket: &Socket, how: SocketShutdownFlags) -> Result<(), Errno> {
@@ -841,8 +889,10 @@ impl SocketOps for ZxioBackedSocket {
         // Cap the read to a single page; all options handled by zxio fit within a few dozen bytes.
         let optval = optval.read_bytes(current_task, *PAGE_SIZE as usize)?;
 
-        let access_token = match (level, optname) {
-            (SOL_SOCKET, SO_REUSEPORT) => Some(self.token_resolver.get_sharing_domain_token()),
+        let access_token = match (level, optname, &self.backing) {
+            (SOL_SOCKET, SO_REUSEPORT, ZxioSocketBacking::Netstack(token_resolver)) => {
+                Some(token_resolver.get_sharing_domain_token())
+            }
             _ => None,
         };
 
@@ -1536,3 +1586,80 @@ const_assert_eq!(syncio::zxio::IPV6_PREFER_SRC_COA, uapi::IPV6_PREFER_SRC_COA);
 const_assert_eq!(syncio::zxio::IPV6_PREFER_SRC_HOME, uapi::IPV6_PREFER_SRC_HOME);
 const_assert_eq!(syncio::zxio::IPV6_PREFER_SRC_CGA, uapi::IPV6_PREFER_SRC_CGA);
 const_assert_eq!(syncio::zxio::IPV6_PREFER_SRC_NONCGA, uapi::IPV6_PREFER_SRC_NONCGA);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::EpollFileObject;
+    use crate::vfs::buffers::VecOutputBuffer;
+    use crate::vfs::socket::SocketFile;
+    use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::vfs::EpollEvent;
+
+    #[::fuchsia::test]
+    async fn test_non_pipe_zxio_socket_returns_epipe_on_peer_closed_and_bad_state() {
+        spawn_kernel_and_run(async |current_task| {
+            let (local, remote) = zx::Socket::create_stream();
+            let zxio = Zxio::create(local.into()).expect("Zxio::create");
+            let socket_ops = ZxioBackedSocket::new_with_zxio(&current_task, zxio);
+            let socket = Socket::new_with_ops(Box::new(socket_ops)).expect("Socket::new_with_ops");
+            let file = SocketFile::from_socket(&current_task, socket, OpenFlags::RDWR, false)
+                .expect("SocketFile::from_socket");
+
+            // Non-pipe ZxioBackedSocket must preserve EPIPE on BAD_STATE and PEER_CLOSED.
+            remote
+                .set_disposition(Some(zx::SocketWriteDisposition::Disabled), None)
+                .expect("set_disposition");
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(16)), Err(errno!(EPIPE)));
+
+            drop(remote);
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(16)), Err(errno!(EPIPE)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_pipe_zxio_socket_reports_pollin_on_peer_write_shutdown() {
+        spawn_kernel_and_run(async |current_task| {
+            let (local, remote) = zx::Socket::create_stream();
+            let zxio = Zxio::create(local.into()).expect("Zxio::create");
+            let socket_ops = ZxioBackedSocket::new_with_zxio_pipe(zxio);
+            let socket = Socket::new_with_ops(Box::new(socket_ops)).expect("Socket::new_with_ops");
+            let file = SocketFile::from_socket(&current_task, socket, OpenFlags::RDONLY, false)
+                .expect("SocketFile::from_socket");
+
+            let epoll_object = EpollFileObject::new_file(&current_task);
+            let epoll_file = epoll_object.downcast_file::<EpollFileObject>().unwrap();
+            epoll_file
+                .add(&current_task, &file, &epoll_object, EpollEvent::new(FdEvents::POLLIN, 0))
+                .expect("epoll_file.add");
+
+            assert!(
+                epoll_file
+                    .wait(&current_task, 1, zx::MonotonicInstant::ZERO)
+                    .expect("initial epoll wait")
+                    .is_empty()
+            );
+
+            // Peer disables writes without closing the handle.
+            remote
+                .set_disposition(Some(zx::SocketWriteDisposition::Disabled), None)
+                .expect("set_disposition");
+
+            let observed = file.query_events(&current_task).expect("query_events");
+            assert!(observed.contains(FdEvents::POLLIN), "expected POLLIN in {observed:?}");
+            assert!(observed.contains(FdEvents::POLLRDHUP), "expected POLLRDHUP in {observed:?}");
+
+            let ready = epoll_file
+                .wait(&current_task, 1, zx::MonotonicInstant::ZERO)
+                .expect("epoll wait after peer write shutdown");
+            assert_eq!(ready.len(), 1);
+            assert!(ready[0].events().contains(FdEvents::POLLIN), "{:?}", ready[0].events());
+
+            // Keep `remote` alive through assertions so only write-shutdown is exercised.
+            drop(remote);
+        })
+        .await;
+    }
+}

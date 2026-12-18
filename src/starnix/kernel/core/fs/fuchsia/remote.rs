@@ -1443,7 +1443,11 @@ fn classify_remote_handle(
         | (_, ZXIO_OBJECT_TYPE_STREAM_SOCKET)
         | (_, ZXIO_OBJECT_TYPE_RAW_SOCKET)
         | (_, ZXIO_OBJECT_TYPE_PACKET_SOCKET) => {
-            let socket_ops = ZxioBackedSocket::new_with_zxio(current_task, zxio);
+            let socket_ops = if handle_type == zx::ObjectType::SOCKET {
+                ZxioBackedSocket::new_with_zxio_pipe(zxio)
+            } else {
+                ZxioBackedSocket::new_with_zxio(current_task, zxio)
+            };
             let socket = Socket::new_with_ops(Box::new(socket_ops))?;
             Ok(RemoteHandle::Socket(socket))
         }
@@ -3530,6 +3534,202 @@ mod test {
                 .expect("recvmsg");
             assert!(info.ancillary_data.is_empty());
             assert_eq!(info.message_length, 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_stream_socket_readonly_peer_closed_returns_eof() {
+        spawn_kernel_and_run(async |current_task| {
+            let (local, remote) = zx::Socket::create_stream();
+            let local_ro = local
+                .duplicate_handle(zx::Rights::BASIC | zx::Rights::READ)
+                .expect("duplicate_handle");
+            drop(local);
+
+            let file = new_remote_file(&current_task, local_ro.into(), OpenFlags::RDONLY)
+                .expect("new_remote_file");
+            assert!(file.node().is_sock());
+            let socket_file = file.downcast_file::<SocketFile>().unwrap();
+
+            assert_eq!(remote.write(b"hello"), Ok(5));
+            drop(remote);
+
+            // MSG_PEEK observes buffered bytes without consuming them.
+            let mut peek_buf = VecOutputBuffer::new(16);
+            let peek_info = socket_file
+                .recvmsg(&current_task, &file, &mut peek_buf, SocketMessageFlags::PEEK, None)
+                .expect("peek recvmsg");
+            assert_eq!(peek_info.bytes_read, 5);
+            assert_eq!(peek_buf.data(), b"hello");
+
+            // read() drains buffered bytes, then returns EOF (0) rather than EPIPE.
+            let mut read_buf = VecOutputBuffer::new(16);
+            assert_eq!(file.read(&current_task, &mut read_buf), Ok(5));
+            assert_eq!(read_buf.data(), b"hello");
+
+            let mut eof_buf = VecOutputBuffer::new(16);
+            assert_eq!(file.read(&current_task, &mut eof_buf), Ok(0));
+
+            for flags in [
+                SocketMessageFlags::empty(),
+                SocketMessageFlags::PEEK,
+                SocketMessageFlags::WAITALL,
+                SocketMessageFlags::WAITALL | SocketMessageFlags::DONTWAIT,
+            ] {
+                let mut buf = VecOutputBuffer::new(16);
+                let info = socket_file
+                    .recvmsg(&current_task, &file, &mut buf, flags, None)
+                    .expect("recvmsg EOF");
+                assert_eq!(info.bytes_read, 0, "expected EOF for flags {flags:?}");
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_stream_socket_peer_write_shutdown_returns_eof() {
+        spawn_kernel_and_run(async |current_task| {
+            let (local, remote) = zx::Socket::create_stream();
+            let file = new_remote_file(&current_task, local.into(), OpenFlags::RDWR)
+                .expect("new_remote_file");
+            assert!(file.node().is_sock());
+            let socket_file = file.downcast_file::<SocketFile>().unwrap();
+
+            assert_eq!(remote.write(b"data"), Ok(4));
+            remote
+                .set_disposition(Some(zx::SocketWriteDisposition::Disabled), None)
+                .expect("set_disposition");
+
+            // MSG_WAITALL drains the buffered bytes and terminates at EOF rather than blocking
+            // or returning EAGAIN.
+            let mut waitall_buf = VecOutputBuffer::new(16);
+            let info = socket_file
+                .recvmsg(&current_task, &file, &mut waitall_buf, SocketMessageFlags::WAITALL, None)
+                .expect("waitall recvmsg");
+            assert_eq!(info.bytes_read, 4);
+            assert_eq!(waitall_buf.data(), b"data");
+
+            // Subsequent reads and MSG_WAITALL | MSG_DONTWAIT return EOF (0).
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(16)), Ok(0));
+            let info = socket_file
+                .recvmsg(
+                    &current_task,
+                    &file,
+                    &mut VecOutputBuffer::new(16),
+                    SocketMessageFlags::WAITALL | SocketMessageFlags::DONTWAIT,
+                    None,
+                )
+                .expect("waitall dontwait EOF");
+            assert_eq!(info.bytes_read, 0);
+
+            // Writes remain allowed while peer can still read, then fail with EPIPE on peer close.
+            assert_eq!(file.write(&current_task, &mut VecInputBuffer::new(b"ok")), Ok(2));
+            let mut peer_buf = [0u8; 2];
+            assert_eq!(remote.read(&mut peer_buf), Ok(2));
+            assert_eq!(&peer_buf, b"ok");
+
+            drop(remote);
+            assert_eq!(
+                file.write(&current_task, &mut VecInputBuffer::new(b"fail")),
+                Err(errno!(EPIPE))
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_stream_socket_blocking_read_wakes_on_peer_write_shutdown() {
+        spawn_kernel_and_run(async |current_task| {
+            use crate::task::RunState;
+
+            fn spawn_after_parked(
+                task: Arc<crate::task::Task>,
+                action: impl FnOnce() + Send + 'static,
+            ) -> std::thread::JoinHandle<()> {
+                std::thread::spawn(move || {
+                    while !matches!(task.read().run_state(), RunState::Waiter(_)) {
+                        std::thread::yield_now();
+                    }
+                    action();
+                })
+            }
+
+            let run_with_peer_write_shutdown =
+                |initial_bytes: &[u8], read_op: &dyn Fn(&FileHandle)| {
+                    let (local, remote) = zx::Socket::create_stream();
+                    let file = new_remote_file(&current_task, local.into(), OpenFlags::RDONLY)
+                        .expect("new_remote_file");
+                    if !initial_bytes.is_empty() {
+                        assert_eq!(remote.write(initial_bytes), Ok(initial_bytes.len()));
+                    }
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let peer_thread =
+                        spawn_after_parked(Arc::clone(&current_task.task), move || {
+                            remote
+                                .set_disposition(Some(zx::SocketWriteDisposition::Disabled), None)
+                                .expect("set_disposition");
+                            // Keep `remote` alive until read returns so only POLLRDHUP is asserted.
+                            done_rx.recv().expect("wait for reader");
+                        });
+
+                    read_op(&file);
+                    done_tx.send(()).expect("release peer");
+                    peer_thread.join().expect("join peer");
+                };
+
+            // Blocking read() on an empty socket wakes on peer write-shutdown without closing.
+            run_with_peer_write_shutdown(b"", &|file| {
+                assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(16)), Ok(0));
+            });
+
+            // Blocking MSG_WAITALL wakes on peer write-shutdown after partial data.
+            run_with_peer_write_shutdown(b"abc", &|file| {
+                let socket_file = file.downcast_file::<SocketFile>().unwrap();
+                let mut buf = VecOutputBuffer::new(16);
+                let info = socket_file
+                    .recvmsg(&current_task, file, &mut buf, SocketMessageFlags::WAITALL, None)
+                    .expect("waitall recvmsg");
+                assert_eq!(info.bytes_read, 3);
+                assert_eq!(buf.data(), b"abc");
+            });
+
+            // Blocking read() on an empty socket wakes on peer close (POLLHUP) and returns EOF.
+            {
+                let (local, remote) = zx::Socket::create_stream();
+                let file = new_remote_file(&current_task, local.into(), OpenFlags::RDONLY)
+                    .expect("new_remote_file");
+                let peer_thread = spawn_after_parked(Arc::clone(&current_task.task), move || {
+                    drop(remote);
+                });
+
+                assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(16)), Ok(0));
+                peer_thread.join().expect("join peer");
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_datagram_socket_peer_closed_returns_eof_and_write_epipe() {
+        spawn_kernel_and_run(async |current_task| {
+            let (local, remote) = zx::Socket::create_datagram();
+            let file = new_remote_file(&current_task, local.into(), OpenFlags::RDWR)
+                .expect("new_remote_file");
+            assert!(file.node().is_sock());
+
+            assert_eq!(remote.write(b"pkt"), Ok(3));
+            drop(remote);
+
+            let mut buf = VecOutputBuffer::new(16);
+            assert_eq!(file.read(&current_task, &mut buf), Ok(3));
+            assert_eq!(buf.data(), b"pkt");
+
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(16)), Ok(0));
+            assert_eq!(
+                file.write(&current_task, &mut VecInputBuffer::new(b"fail")),
+                Err(errno!(EPIPE))
+            );
         })
         .await;
     }

@@ -63,16 +63,25 @@ fn get_events_from_zxio_signals(signals: zxio::zxio_signals_t) -> FdEvents {
     events
 }
 
-pub fn zxio_wait_async(
+fn get_events_from_zxio_pipe_signals(signals: zxio::zxio_signals_t) -> FdEvents {
+    let mut events = get_events_from_zxio_signals(signals);
+    if events.contains(FdEvents::POLLRDHUP) {
+        events |= FdEvents::POLLIN;
+    }
+    events
+}
+
+fn zxio_wait_async_with_events(
     zxio: &Zxio,
     waiter: &Waiter,
     events: FdEvents,
     event_handler: EventHandler,
+    get_events: fn(zxio::zxio_signals_t) -> FdEvents,
 ) -> WaitCanceler {
     let (handle, signals) = zxio.wait_begin(get_zxio_signals_from_events(events));
     if handle.is_invalid() {
         let observed_zxio_signals = zxio.wait_end(zx::Signals::empty());
-        let observed_events = get_events_from_zxio_signals(observed_zxio_signals);
+        let observed_events = get_events(observed_zxio_signals);
         waiter.wake_immediately(observed_events, event_handler);
         return WaitCanceler::new_noop();
     }
@@ -80,7 +89,7 @@ pub fn zxio_wait_async(
     let signal_handler = SignalHandler {
         inner: SignalHandlerInner::Zxio(ZxioSignalHandler {
             zxio: zxio.downgrade(),
-            get_events_from_zxio_signals,
+            get_events_from_zxio_signals: get_events,
         }),
         event_handler,
         err_code: None,
@@ -88,6 +97,37 @@ pub fn zxio_wait_async(
 
     // unwrap OK here as errors are only generated from misuse
     WaitCanceler::new_port(waiter.wake_on_zircon_signals(&handle, signals, signal_handler).unwrap())
+}
+
+pub fn zxio_wait_async(
+    zxio: &Zxio,
+    waiter: &Waiter,
+    events: FdEvents,
+    event_handler: EventHandler,
+) -> WaitCanceler {
+    zxio_wait_async_with_events(zxio, waiter, events, event_handler, get_events_from_zxio_signals)
+}
+
+/// Like [`zxio_wait_async`], but for raw `zx::Socket` (`zxio_pipe_ops`) handles where peer
+/// write-shutdown asserts `ZX_SOCKET_PEER_WRITE_DISABLED` (`POLLRDHUP`) without `ZX_SOCKET_READABLE`.
+/// Requests `POLLRDHUP` whenever `POLLIN` is requested and reports `POLLIN` whenever `POLLRDHUP`
+/// is observed so `poll(POLLIN)`, `epoll_wait(EPOLLIN)`, and blocking reads wake on peer `SHUT_WR`.
+pub fn zxio_pipe_wait_async(
+    zxio: &Zxio,
+    waiter: &Waiter,
+    mut events: FdEvents,
+    event_handler: EventHandler,
+) -> WaitCanceler {
+    if events.contains(FdEvents::POLLIN) {
+        events |= FdEvents::POLLRDHUP;
+    }
+    zxio_wait_async_with_events(
+        zxio,
+        waiter,
+        events,
+        event_handler,
+        get_events_from_zxio_pipe_signals,
+    )
 }
 
 pub fn zxio_query_events(zxio: &Zxio) -> Result<FdEvents, Errno> {
@@ -103,4 +143,14 @@ pub fn zxio_query_events(zxio: &Zxio) -> Result<FdEvents, Errno> {
     };
     let observed_zxio_signals = zxio.wait_end(observed_signals);
     Ok(get_events_from_zxio_signals(observed_zxio_signals))
+}
+
+/// Like [`zxio_query_events`], but reports `POLLIN` whenever `POLLRDHUP` is observed on a
+/// `zxio_pipe_ops` handle (matching [`zxio_pipe_wait_async`]).
+pub fn zxio_pipe_query_events(zxio: &Zxio) -> Result<FdEvents, Errno> {
+    let mut events = zxio_query_events(zxio)?;
+    if events.contains(FdEvents::POLLRDHUP) {
+        events |= FdEvents::POLLIN;
+    }
+    Ok(events)
 }

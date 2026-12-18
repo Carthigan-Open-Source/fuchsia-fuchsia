@@ -791,6 +791,55 @@ TEST(InetSocket, ConnectLargeSize) {
   EXPECT_EQ(errno, EINVAL);
 }
 
+TEST(InetSocket, RecvWaitAllAfterPeerShutdownWrite) {
+  fbl::unique_fd listener(socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_TRUE(listener.is_valid()) << strerror(errno);
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_THAT(bind(listener.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+
+  socklen_t addrlen = sizeof(addr);
+  ASSERT_THAT(getsockname(listener.get(), reinterpret_cast<struct sockaddr*>(&addr), &addrlen),
+              SyscallSucceeds());
+  ASSERT_EQ(addrlen, sizeof(addr));
+
+  fbl::unique_fd client(socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_TRUE(client.is_valid()) << strerror(errno);
+  ASSERT_THAT(connect(client.get(), reinterpret_cast<struct sockaddr*>(&addr), addrlen),
+              SyscallSucceeds());
+  fbl::unique_fd server(accept(listener.get(), nullptr, nullptr));
+  ASSERT_TRUE(server.is_valid()) << strerror(errno);
+
+  constexpr char kMsg[] = "hello";
+  ASSERT_THAT(send(server.get(), kMsg, sizeof(kMsg) - 1, 0),
+              SyscallSucceedsWithValue(sizeof(kMsg) - 1));
+  ASSERT_THAT(shutdown(server.get(), SHUT_WR), SyscallSucceeds());
+
+  // MSG_WAITALL must drain the partial payload and return at EOF rather than blocking or
+  // returning EAGAIN.
+  char buf[16] = {};
+  ASSERT_THAT(recv(client.get(), buf, sizeof(buf), MSG_WAITALL),
+              SyscallSucceedsWithValue(sizeof(kMsg) - 1));
+  EXPECT_EQ(std::string(buf, sizeof(kMsg) - 1), kMsg);
+
+  // Subsequent MSG_WAITALL and MSG_WAITALL | MSG_DONTWAIT reads must return 0 (EOF).
+  ASSERT_THAT(recv(client.get(), buf, sizeof(buf), MSG_WAITALL), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(recv(client.get(), buf, sizeof(buf), MSG_WAITALL | MSG_DONTWAIT),
+              SyscallSucceedsWithValue(0));
+
+  // The opposite direction remains writable while the peer read end is open.
+  constexpr char kReply[] = "ok";
+  ASSERT_THAT(send(client.get(), kReply, sizeof(kReply) - 1, 0),
+              SyscallSucceedsWithValue(sizeof(kReply) - 1));
+  ASSERT_THAT(recv(server.get(), buf, sizeof(kReply) - 1, MSG_WAITALL),
+              SyscallSucceedsWithValue(sizeof(kReply) - 1));
+  EXPECT_EQ(std::string(buf, sizeof(kReply) - 1), kReply);
+}
+
 class UnixSocketTest : public testing::Test {
   // SetUp() - make socket
  protected:

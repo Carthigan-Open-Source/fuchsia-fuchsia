@@ -270,8 +270,9 @@ impl SocketFile {
                 && flags.contains(SocketMessageFlags::WAITALL)
                 && !flags.contains(SocketMessageFlags::PEEK)
                 && can_wait_all
+                && data.available() > 0
                 && !self.socket.query_events(current_task)?.contains(FdEvents::POLLHUP);
-            if should_wait_all && data.available() > 0 {
+            if should_wait_all {
                 return error!(EAGAIN);
             }
             Ok(())
