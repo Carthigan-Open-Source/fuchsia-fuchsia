@@ -45,7 +45,7 @@ def filter_events[
     type: type[E],
     category: str | None = None,
     name: str | Container[str] | None = None,
-) -> Generator[E, None, None]:
+) -> Generator[E]:
     """Filter |events| based on category, name, or type.
 
     Args:
@@ -86,7 +86,7 @@ def filter_events_parallel[
 ](
     events: Iterator[trace_model.Event],
     filters: tuple[EventMatcher[E1]],
-) -> tuple[Generator[E1, None, None]]:
+) -> tuple[Generator[E1]]:
     ...
 
 
@@ -97,7 +97,7 @@ def filter_events_parallel[
 ](
     events: Iterator[trace_model.Event],
     filters: tuple[EventMatcher[E1], EventMatcher[E2]],
-) -> tuple[Generator[E1, None, None], Generator[E2, None, None]]:
+) -> tuple[Generator[E1], Generator[E2]]:
     ...
 
 
@@ -110,9 +110,9 @@ def filter_events_parallel[
     events: Iterator[trace_model.Event],
     filters: tuple[EventMatcher[E1], EventMatcher[E2], EventMatcher[E3]],
 ) -> tuple[
-    Generator[E1, None, None],
-    Generator[E2, None, None],
-    Generator[E3, None, None],
+    Generator[E1],
+    Generator[E2],
+    Generator[E3],
 ]:
     ...
 
@@ -129,10 +129,10 @@ def filter_events_parallel[
         EventMatcher[E1], EventMatcher[E2], EventMatcher[E3], EventMatcher[E4]
     ],
 ) -> tuple[
-    Generator[E1, None, None],
-    Generator[E2, None, None],
-    Generator[E3, None, None],
-    Generator[E4, None, None],
+    Generator[E1],
+    Generator[E2],
+    Generator[E3],
+    Generator[E4],
 ]:
     ...
 
@@ -154,11 +154,11 @@ def filter_events_parallel[
         EventMatcher[E5],
     ],
 ) -> tuple[
-    Generator[E1, None, None],
-    Generator[E2, None, None],
-    Generator[E3, None, None],
-    Generator[E4, None, None],
-    Generator[E5, None, None],
+    Generator[E1],
+    Generator[E2],
+    Generator[E3],
+    Generator[E4],
+    Generator[E5],
 ]:
     ...
 
@@ -166,7 +166,7 @@ def filter_events_parallel[
 def filter_events_parallel(
     events: Iterator[trace_model.Event],
     filters: tuple[EventMatcher[Any], ...],
-) -> tuple[Generator[trace_model.Event, None, None], ...]:
+) -> tuple[Generator[trace_model.Event], ...]:
     """Filter |events| based on a list of filter tuples.
 
     This is more efficient than calling filter_events multiple times on the same
@@ -185,7 +185,7 @@ def filter_events_parallel(
 
     event_iters = itertools.tee(events, len(filters))
 
-    results: list[Generator[trace_model.Event, None, None]] = []
+    results: list[Generator[trace_model.Event]] = []
     for i, f in enumerate(filters):
         results.append(
             filter_events(
