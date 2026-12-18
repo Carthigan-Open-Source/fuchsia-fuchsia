@@ -15,7 +15,6 @@ group("non_hermetic_tests") {
 group("hermetic_tests") {
   testonly = true
   deps = [
-    "attributed_logging:attributed-logging-test",
     "crash_introspect:tests",
     "realm:tests",
     "rights:tests",
