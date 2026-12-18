@@ -250,7 +250,6 @@ rustc_library("core") {
       "arch/arm64/execution.rs",
       "arch/arm64/mod.rs",
       "arch/arm64/signal_handling.rs",
-      "arch/arm64/syscalls.rs",
       "arch/arm64/task.rs",
       "arch/arm64/vdso.rs",
     ]
@@ -259,7 +258,6 @@ rustc_library("core") {
       "arch/riscv64/execution.rs",
       "arch/riscv64/mod.rs",
       "arch/riscv64/signal_handling.rs",
-      "arch/riscv64/syscalls.rs",
       "arch/riscv64/task.rs",
       "arch/riscv64/vdso.rs",
     ]
@@ -268,7 +266,6 @@ rustc_library("core") {
       "arch/x64/execution.rs",
       "arch/x64/mod.rs",
       "arch/x64/signal_handling.rs",
-      "arch/x64/syscalls.rs",
       "arch/x64/task.rs",
       "arch/x64/vdso.rs",
     ]

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use paste::paste;
-use starnix_core::arch::syscalls::sys_clone;
 use starnix_core::task::CurrentTask;
 
 use starnix_syscalls::SyscallResult;
@@ -132,14 +131,14 @@ pub fn dispatch_syscall(
         sys_fdatasync, sys_fsync, sys_sync, sys_sync_file_range, sys_syncfs,
     };
     use starnix_modules_syscalls::task::{
-        sys_capget, sys_capset, sys_clone3, sys_execve, sys_execveat, sys_exit, sys_exit_group,
-        sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpid,
-        sys_getppid, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid,
-        sys_gettid, sys_getuid, sys_ioprio_set, sys_kcmp, sys_prctl, sys_prlimit64, sys_ptrace,
-        sys_quotactl, sys_seccomp, sys_set_tid_address, sys_setfsgid, sys_setfsuid, sys_setgid,
-        sys_setgroups, sys_setns, sys_setpgid, sys_setregid, sys_setresgid, sys_setresuid,
-        sys_setreuid, sys_setrlimit, sys_setsid, sys_setuid, sys_swapoff, sys_swapon, sys_unshare,
-        sys_vhangup,
+        sys_capget, sys_capset, sys_clone, sys_clone3, sys_execve, sys_execveat, sys_exit,
+        sys_exit_group, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups,
+        sys_getpgid, sys_getpid, sys_getppid, sys_getresgid, sys_getresuid, sys_getrlimit,
+        sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_ioprio_set, sys_kcmp, sys_prctl,
+        sys_prlimit64, sys_ptrace, sys_quotactl, sys_seccomp, sys_set_tid_address, sys_setfsgid,
+        sys_setfsuid, sys_setgid, sys_setgroups, sys_setns, sys_setpgid, sys_setregid,
+        sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_setuid,
+        sys_swapoff, sys_swapon, sys_unshare, sys_vhangup,
     };
     use starnix_modules_syscalls::time::{
         sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer, sys_gettimeofday,
@@ -161,15 +160,12 @@ pub fn dispatch_syscall(
 
     #[cfg(target_arch = "x86_64")]
     mod x86_64 {
-        pub use starnix_core::arch::syscalls::{
-            sys_alarm, sys_arch_prctl, sys_fork, sys_getdents, sys_getpgrp, sys_time, sys_vfork,
-        };
         pub use starnix_modules_inotify::syscalls::sys_inotify_init;
         pub use starnix_modules_signalfd::syscalls::sys_signalfd;
         pub use starnix_modules_syscalls::access::{sys_access, sys_chmod, sys_chown, sys_lchown};
         pub use starnix_modules_syscalls::dir::{
-            sys_link, sys_mkdir, sys_mknod, sys_readlink, sys_rename, sys_rmdir, sys_symlink,
-            sys_unlink,
+            sys_getdents, sys_link, sys_mkdir, sys_mknod, sys_readlink, sys_rename, sys_rmdir,
+            sys_symlink, sys_unlink,
         };
         pub use starnix_modules_syscalls::epoll::{sys_epoll_create, sys_epoll_wait};
         pub use starnix_modules_syscalls::eventfd::sys_eventfd;
@@ -178,6 +174,10 @@ pub fn dispatch_syscall(
         pub use starnix_modules_syscalls::poll::{sys_poll, sys_select};
         pub use starnix_modules_syscalls::signals::sys_pause;
         pub use starnix_modules_syscalls::stat::{sys_lstat, sys_stat};
+        pub use starnix_modules_syscalls::task::{
+            sys_arch_prctl, sys_fork, sys_getpgrp, sys_vfork,
+        };
+        pub use starnix_modules_syscalls::time::{sys_alarm, sys_time};
     }
     #[cfg(target_arch = "x86_64")]
     #[allow(clippy::wildcard_imports)]

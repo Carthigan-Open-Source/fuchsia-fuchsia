@@ -5,6 +5,8 @@
 use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt};
 use starnix_core::security;
 use starnix_core::task::{CurrentTask, confirm_fs_syscall_trace_if};
+#[cfg(target_arch = "x86_64")]
+use starnix_core::vfs::DirentSink32;
 use starnix_core::vfs::syscalls::{LookupFlags, lookup_at, lookup_parent_at};
 use starnix_core::vfs::{
     DirectoryMode, DirentSink64, FdNumber, NamespaceNode, PathWithReachability, RenameFlags,
@@ -17,6 +19,23 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::user_address::{UserAddress, UserCString};
 use starnix_uapi::{AT_EMPTY_PATH, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, errno, error};
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_getdents(
+    current_task: &CurrentTask,
+    fd: FdNumber,
+    user_buffer: UserAddress,
+    user_capacity: usize,
+) -> Result<usize, Errno> {
+    let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
+    let mut offset = file.offset.copy();
+    let mut sink = DirentSink32::new(current_task, &mut *offset, user_buffer, user_capacity);
+    let result = file.readdir(current_task, &mut sink);
+    let ret = sink.map_result_with_actual(result);
+    offset.update();
+    ret
+}
 
 pub fn sys_getdents64(
     current_task: &CurrentTask,

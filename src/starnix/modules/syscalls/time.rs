@@ -19,9 +19,13 @@ use starnix_types::time::{
     NANOS_PER_SECOND, duration_from_timespec, duration_to_scheduler_clock, time_from_timespec,
     timespec_from_duration, timespec_is_zero, timeval_from_time,
 };
+#[cfg(target_arch = "x86_64")]
+use starnix_types::time::{duration_from_timeval, timeval_from_duration};
 use starnix_uapi::auth::CAP_WAKE_ALARM;
 use starnix_uapi::errors::{EINTR, Errno};
 use starnix_uapi::user_address::UserRef;
+#[cfg(target_arch = "x86_64")]
+use starnix_uapi::{__kernel_time_t, ITIMER_REAL, itimerval};
 use starnix_uapi::{
     CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
     CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
@@ -574,6 +578,40 @@ pub fn sys_times(current_task: &CurrentTask, buf: UserRef<tms>) -> Result<i64, E
     Ok(duration_to_scheduler_clock(zx::MonotonicInstant::get() - zx::MonotonicInstant::ZERO))
 }
 
+#[cfg(target_arch = "x86_64")]
+pub fn sys_alarm(current_task: &CurrentTask, duration: u32) -> Result<u32, Errno> {
+    let duration = zx::MonotonicDuration::from_seconds(duration.into());
+    let new_value = timeval_from_duration(duration);
+    let old_value = current_task.thread_group().set_itimer(
+        current_task,
+        ITIMER_REAL,
+        itimerval { it_value: new_value, it_interval: Default::default() },
+    )?;
+
+    let remaining = duration_from_timeval(old_value.it_value)?;
+
+    let old_value_seconds = remaining.into_seconds();
+    if old_value_seconds == 0 && remaining != zx::MonotonicDuration::default() {
+        // We can't return a zero value if the alarm was scheduled even if it had
+        // less than one second remaining. Return 1 instead.
+        return Ok(1);
+    }
+    old_value_seconds.try_into().map_err(|_| errno!(EDOM))
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_time(
+    current_task: &CurrentTask,
+    time_addr: UserRef<__kernel_time_t>,
+) -> Result<__kernel_time_t, Errno> {
+    let time = (utc_now().into_nanos() / zx::MonotonicDuration::from_seconds(1).into_nanos())
+        as __kernel_time_t;
+    if !time_addr.is_null() {
+        current_task.write_object(time_addr, &time)?;
+    }
+    Ok(time)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -713,6 +751,28 @@ mod test {
                 elapsed + duration_from_timespec(remaining_written).unwrap(),
                 UtcDuration::from_seconds(2)
             );
+        })
+        .await;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[::fuchsia::test]
+    async fn test_time() {
+        spawn_kernel_and_run(async |current_task| {
+            let time1 = sys_time(&current_task, Default::default()).expect("time");
+            assert!(time1 > 0);
+            let address = map_memory(
+                &current_task,
+                UserAddress::default(),
+                std::mem::size_of::<__kernel_time_t>() as u64,
+            );
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let time2 = sys_time(&current_task, address.into()).expect("time");
+            assert!(time2 >= time1 + 2);
+            assert!(time2 < time1 + 10);
+            let time3: __kernel_time_t =
+                current_task.read_object(address.into()).expect("read_object");
+            assert_eq!(time2, time3);
         })
         .await;
     }
