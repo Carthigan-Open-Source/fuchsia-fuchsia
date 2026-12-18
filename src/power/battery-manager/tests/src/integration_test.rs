@@ -13,7 +13,7 @@ use battery_manager_test_harness::{
     setup_realm_with_wake_alarms, wait_for_battery_info, wait_for_inspect_match,
     wait_for_matching_battery_info,
 };
-use diagnostics_assertions::tree_assertion;
+use diagnostics_assertions::{AnyProperty, tree_assertion};
 use fake_governor_votes::{FAKE_GOVERNOR_CHARGE_CURRENT_LIMIT_UA, FAKE_GOVERNOR_OPERATING_MODE};
 use fake_telemetry_governor_votes::{
     MAX_INTERVAL_MILLIS, SAMPLED_RESPONSES, charge_current_limit_ua_for_level,
@@ -2628,4 +2628,56 @@ async fn test_wait_for_power_source_suspend_disabled_returns_absent_lease() -> R
     assert!(alarm_rx.try_recv().is_err(), "PowerSourceWaiter must never arm WakeAlarms");
 
     Ok(())
+}
+
+/// Verifies that `battery_manager` publishes `power_observability_state_recorders` histories for
+/// both per-governor (`arbiter_vote_<voter>_<field>`) and effective (`arbiter_effective_<field>`)
+/// charge limits across governor vote transitions.
+#[fuchsia::test]
+async fn test_arbiter_state_recorders_track_governor_votes() -> Result<()> {
+    let env = GovernorTestRealm::start_with_url(FAKE_TELEMETRY_GOVERNOR_URL).await?;
+    let control = env.battery_control().await?;
+
+    let initial_fcc = charge_current_limit_ua_for_level(ftest_battery::DEFAULT_LEVEL_PERCENT);
+    env.fake_charger
+        .wait_for_controls_matching(|c| c.charge_current_limit_ua == Some(initial_fcc))
+        .await;
+
+    control
+        .set_battery_status(&fbattery::Status {
+            level_percent: Some(TELEMETRY_UPDATED_LEVEL_PERCENT),
+            ..Default::default()
+        })
+        .await?;
+
+    let initial_limit = i64::from(initial_fcc);
+    let updated_limit =
+        i64::from(charge_current_limit_ua_for_level(TELEMETRY_UPDATED_LEVEL_PERCENT));
+    let voter_recorder_name =
+        format!("arbiter_vote_{FAKE_TELEMETRY_GOVERNOR_NAME}_charge_current_limit_ua");
+    let recorder = |name: &str| {
+        tree_assertion!(var name: contains {
+            metadata: contains {
+                name: name.to_owned(),
+                type: "numeric",
+                units: "uA",
+            },
+            history: contains {
+                current_size: 2u64,
+                shards: contains {
+                    "0": {
+                        times: AnyProperty,
+                        values: vec![initial_limit, updated_limit],
+                    },
+                },
+            },
+        })
+    };
+    let assertion = tree_assertion!(root: contains {
+        power_observability_state_recorders: contains {
+            recorder(&voter_recorder_name),
+            recorder("arbiter_effective_charge_current_limit_ua"),
+        },
+    });
+    wait_for_inspect_match(&battery_manager_moniker(&env.realm), &assertion).await
 }

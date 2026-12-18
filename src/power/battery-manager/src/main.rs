@@ -325,7 +325,7 @@ async fn main() -> Result<(), Error> {
     // they publish events here and a single consumer applies them in order.
     let (update_tx, update_rx) = mpsc::unbounded();
 
-    let arbiter = Arc::new(ChargeLimitArbiter::new());
+    let arbiter = Arc::new(ChargeLimitArbiter::with_recorders());
     let arbiter_for_inspect = Arc::downgrade(&arbiter);
     inspector.root().record_lazy_child(INSPECTOR_NODE_CHARGE_LIMIT_ARBITER, move || {
         let arbiter = arbiter_for_inspect.clone();

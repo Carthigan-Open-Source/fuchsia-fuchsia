@@ -71,6 +71,11 @@ per-field votes are surfaced via Inspect rather than `ChargeControlState.governo
 - `charge_limit_arbiter/elections/<field>`: `result`, `overridden`, and
   per-voter `votes` (debug overrides vote as `debug_override`, thermal charge
   limits vote as `thermal_limiter`).
+- `power_observability_state_recorders/arbiter_effective_<field>` and
+  `power_observability_state_recorders/arbiter_vote_<voter>_<field>`: lazy
+  in-memory ring-buffer histories for effective arbitrated limits and per-voter
+  contributions, created on each field's first active vote and recording
+  `Unconstrained` (enum) or `-1` (numeric) when withdrawn.
 - `governors/<child_name>`: `url`, `state` (`stopped`, `running`, or `paused`),
   and `restarts`.
 - `governor_telemetry`: per-governor `battery_sample_interval` and
