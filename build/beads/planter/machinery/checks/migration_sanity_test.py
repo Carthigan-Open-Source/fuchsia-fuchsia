@@ -1025,6 +1025,42 @@ def _run_check_script(
     return json.loads(out.stdout)
 
 
+class FuzzingRulesConvertibilityTest(unittest.TestCase):
+    def test_fuchsia_library_fuzzer_with_ordinary_targets_is_migratable(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gn_rel = "src/lib/foo/BUILD.gn"
+            base = _init_repo(
+                tmpdir,
+                {
+                    gn_rel: HEADER
+                    + 'import("//build/fuzzing/fuchsia_library_fuzzer.gni")\n'
+                    + 'import("//build/fuzz.gni")\n\n'
+                    + 'source_set("foo") {\n  sources = [ "foo.cc" ]\n}\n\n'
+                    + 'fuchsia_library_fuzzer("foo-fuzzer") {\n'
+                    + '  sources = [ "foo_fuzzer.cc" ]\n'
+                    + '  deps = [ ":foo" ]\n'
+                    + "}\n\n"
+                    + 'fuchsia_fuzzer_component("foo-fuzzer-component") {\n'
+                    + '  manifest = "meta/foo-fuzzer.cml"\n'
+                    + '  deps = [ ":foo-fuzzer" ]\n'
+                    + "}\n\n"
+                    + 'fuchsia_fuzzer_package("foo-fuzzers") {\n'
+                    + '  cpp_fuzzer_components = [ ":foo-fuzzer-component" ]\n'
+                    + "}\n",
+                },
+            )
+            findings = _run_migration_sanity(tmpdir, base, "src/lib/foo", [])
+            cats = [(f["category"], f["severity"]) for f in findings]
+            self.assertNotIn(
+                ("target_blocked_by_unmigrated_deps", "INFO"), cats, findings
+            )
+            self.assertIn(
+                ("missing_target_bazel_file", "error"), cats, findings
+            )
+
+
 class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
     def test_convertible_driver_dml_bind_devicetree_rules_enforced(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2089,6 +2125,66 @@ class MigrationSanityDisconnectedPkgTest(unittest.TestCase):
             self.assertIn(
                 "disconnected_zero_rdep_package_migrated", cats, findings
             )
+
+    def _run_zero_rdep_fuzzer_pkg(self, fuzzer_packages_gni: str) -> list[dict]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                    "build/fuzzing/fuzzer_packages.gni": HEADER
+                    + fuzzer_packages_gni,
+                    "src/fuzz/BUILD.gn": HEADER
+                    + 'source_set("fuzz") {\n  sources = [ "fuzz.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/fuzz/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                + 'cc_library(name = "fuzz", srcs = ["fuzz.cc"])\n',
+            )
+            return _run_migration_sanity(
+                tmpdir, base, "src/fuzz", ["src/fuzz/BUILD.bazel"]
+            )
+
+    def test_zero_rdep_pkg_in_excluded_fuzzer_packages_not_flagged(
+        self,
+    ) -> None:
+        findings = self._run_zero_rdep_fuzzer_pkg(
+            "excluded_fuzzer_packages = [\n"
+            '  "//src/fuzz:fuzz-fuzzers_package",\n'
+            "]\n"
+        )
+        cats = [f["category"] for f in findings]
+        self.assertNotIn(
+            "disconnected_zero_rdep_package_migrated", cats, findings
+        )
+
+    def test_zero_rdep_pkg_without_fuzzer_packages_entry_still_flagged(
+        self,
+    ) -> None:
+        findings = self._run_zero_rdep_fuzzer_pkg(
+            "excluded_fuzzer_packages = [\n"
+            '  "//src/other:other-fuzzers_package",\n'
+            "]\n"
+        )
+        cats = [f["category"] for f in findings]
+        self.assertIn("disconnected_zero_rdep_package_migrated", cats, findings)
+
+    def test_zero_rdep_pkg_only_in_fuzzer_packages_comment_still_flagged(
+        self,
+    ) -> None:
+        findings = self._run_zero_rdep_fuzzer_pkg(
+            "excluded_fuzzer_packages = [\n"
+            '  # "//src/fuzz:fuzz-fuzzers_package",\n'
+            '  "//src/other:other-fuzzers_package",\n'
+            "]\n"
+        )
+        cats = [f["category"] for f in findings]
+        self.assertIn("disconnected_zero_rdep_package_migrated", cats, findings)
 
     def _run_nested_migration_sanity(
         self,

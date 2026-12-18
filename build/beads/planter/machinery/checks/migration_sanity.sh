@@ -302,6 +302,20 @@ for _opt_bzl_rule, _opt_gn_tmpl in _OPT_DRIVER_AND_DEVICETREE_RULES.items():
     if not KNOWN_BAZEL2GN_RULES or _opt_bzl_rule in KNOWN_BAZEL2GN_RULES:
         CONVERTIBLE_BAZEL_RULES.add(_opt_bzl_rule)
         CONVERTIBLE_GN_TEMPLATES.add(_opt_gn_tmpl)
+# Fuzzing rules in //build/bazel/rules/fuzzing:* convert to GN via bazel2gn so GN
+# fuzzer variants keep building instrumented fuzzers while Bazel builds smoke tests.
+# Most GN C++ fuzzers call fuchsia_library_fuzzer() directly, which cpp_fuzzer()
+# (the bazel2gn output for cc_fuzzer) wraps, so both GN templates are convertible.
+_OPT_FUZZING_RULES = {
+    "cc_fuzzer": ("cpp_fuzzer", "fuchsia_library_fuzzer"),
+    "rustc_fuzzer": ("rustc_fuzzer",),
+    "fuzzer_component": ("fuchsia_fuzzer_component",),
+    "fuzzer_package": ("fuchsia_fuzzer_package",),
+}
+for _opt_bzl_rule, _opt_gn_tmpls in _OPT_FUZZING_RULES.items():
+    if not KNOWN_BAZEL2GN_RULES or _opt_bzl_rule in KNOWN_BAZEL2GN_RULES:
+        CONVERTIBLE_BAZEL_RULES.add(_opt_bzl_rule)
+        CONVERTIBLE_GN_TEMPLATES.update(_opt_gn_tmpls)
 # Bazel manifest rules bazel2gn converts, and their GN templates.
 FX_MANIFEST_RULE_TO_GN = {
     "fx_component_manifest": "fuchsia_component_manifest",
@@ -3560,6 +3574,36 @@ def _find_undeclared_cc_header_callers(pkg_dir, hdr_rels):
     return callers
 
 
+# Check whether a package is registered in build/fuzzing/fuzzer_packages.gni (including
+# excluded_fuzzer_packages, which rdeps_lib strips as a non-dep excluded_* list so Bazel
+# visibility stays private).
+def _is_registered_fuzzer_package(pkg_dir, check_base=False):
+    if not pkg_dir:
+        return False
+    fuzzer_list_rel = "build/fuzzing/fuzzer_packages.gni"
+    raw_txt = ""
+    if check_base and change_base:
+        raw_txt = git_show(change_base, fuzzer_list_rel) or ""
+        if (
+            not raw_txt
+            and repo_prefix
+            and pcl.to_repo_path(fuzzer_list_rel, repo_prefix) is None
+        ):
+            raw_txt = pcl.git_show(workdir, "HEAD", fuzzer_list_rel) or ""
+    if not raw_txt and not (check_base and change_base):
+        fuzzer_list_abs = os.path.join(workdir, fuzzer_list_rel)
+        if os.path.isfile(fuzzer_list_abs):
+            try:
+                with open(fuzzer_list_abs, encoding="utf-8") as fh:
+                    raw_txt = fh.read()
+            except OSError:
+                raw_txt = ""
+    if not raw_txt:
+        return False
+    pkg_ref_re = re.compile(r'"//' + re.escape(pkg_dir) + r'(?:[:(]|")')
+    return bool(pkg_ref_re.search(re.sub(r"#[^\n]*", "", raw_txt)))
+
+
 # Classify an unmigrated BUILD.gn package with zero GN/Bazel callers as
 # `"connected"`, `"undeclared_header_callers"`, or `"dead"`.
 def _classify_disconnected_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=False):
@@ -3584,6 +3628,8 @@ def _classify_disconnected_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=F
             return "connected", []
     clean_gn = re.sub(r"#[^\n]*", "", gn_txt)
     if re.search(r"\b(?:sdk_[a-z0-9_]+\s*\(|sdk_category\s*=)", clean_gn):
+        return "connected", []
+    if _is_registered_fuzzer_package(pkg_dir, check_base=ignore_changed):
         return "connected", []
     def _has_ancestor_gn_ref(pkg_d, check_base):
         parts = [p for p in pkg_d.split("/") if p]
