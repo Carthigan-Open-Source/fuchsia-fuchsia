@@ -208,9 +208,20 @@ async fn test_boot_init_starnix_boost_and_thermal_hal_sequence() {
     )
     .await;
 
-    // Disabling boost (dropping the token) clears `boot_min_opp` and drops minimum frequency to
-    // the idle floor (`opps.len() - 1 = 2`).
+    // Disabling boost (dropping the token) keeps `boot_min_opp` (OPP 1) active until
+    // `ClearBootMinFrequency` releases it to the idle floor (`opps.len() - 1 = 2`).
     drop(boost_token);
+    wait_for_domain_and_driver_state(
+        &domain_controller,
+        &cpu_ctrl,
+        boot_opp as u64,
+        boot_opp as u64,
+        boot_opp,
+        boot_opp,
+    )
+    .await;
+
+    domain_controller.clear_boot_min_frequency(DOMAIN_ID).await.unwrap().unwrap();
     wait_for_domain_and_driver_state(
         &domain_controller,
         &cpu_ctrl,

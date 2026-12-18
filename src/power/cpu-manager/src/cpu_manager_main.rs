@@ -241,9 +241,10 @@ struct CpuCluster {
     /// The max frequency limit OPP imposed by PowercapController on this cluster.
     powercap_max_frequency_limit_opp_index: Option<u64>,
 
-    /// Optional initial minimum OPP floor held from startup until the first boost cycle ends.
-    /// On headless builds (such as `minimal`) where nothing requests a boost, this keeps the
-    /// cluster pinned at a fixed floor for predictable microbenchmark performance.
+    /// Optional initial minimum OPP floor held from startup until cleared via
+    /// `DomainController::ClearBootMinFrequency`. On headless builds (such as `minimal`) where
+    /// nothing clears the floor, this keeps the cluster pinned for predictable microbenchmark
+    /// performance even if a client acquires and drops `Boost`.
     boot_min_opp: Option<usize>,
 
     /// The minimum OPP limit index to apply when CPU boost is enabled.
@@ -795,7 +796,6 @@ impl<'a> CpuManagerMainBuilder<'a> {
             thermal_states: Vec::new(),
             throttling_state_recorder,
             active_boosts: HashSet::new(),
-            boot_min_opp_active: true,
         };
 
         Ok(Rc::new(CpuManagerMain {
@@ -1134,13 +1134,6 @@ impl CpuManagerMain {
                 && inner.clusters.iter().any(CpuCluster::needs_boost_lease))
         {
             return Ok(MessageReturn::SetBoost);
-        }
-
-        if !should_be_enabled && std::mem::take(&mut inner.boot_min_opp_active) {
-            for cluster in inner.clusters.iter_mut() {
-                cluster.boot_min_opp = None;
-                cluster.boot_min_lease = None;
-            }
         }
 
         let rollback_boost = |inner: &mut MutableInner, inspect: &InspectData| {
@@ -2011,10 +2004,6 @@ struct MutableInner {
 
     /// Set of active boost sources.
     active_boosts: HashSet<u64>,
-
-    /// Whether the `boot_min_opp` cluster floors remain active. Cleared when boost transitions to
-    /// disabled, including before `init()` populates `clusters`.
-    boot_min_opp_active: bool,
 }
 
 #[async_trait(?Send)]
@@ -2202,11 +2191,6 @@ impl Node for CpuManagerMain {
 
         {
             let mut inner = self.mutable_inner.lock().await;
-            if !inner.boot_min_opp_active {
-                for cluster in clusters.iter_mut() {
-                    cluster.boot_min_opp = None;
-                }
-            }
             inner.num_cpus = num_cpus;
             inner.clusters = clusters;
             inner.thermal_states = thermal_states;
@@ -3633,19 +3617,19 @@ mod tests {
         let handlers = Handlers::new_base();
         handlers.expect_big_opp(0);
         handlers.expect_little_opp(0);
-        // Expect init() to apply boot_min_opp ([1, 2]) instead of opps.len() - 1 ([2, 3]).
+        // Expect init() to apply boot_min_opp ([1, 1]) instead of opps.len() - 1 ([2, 2]).
         handlers.expect_big_min_opp(1);
-        handlers.expect_little_min_opp(2);
+        handlers.expect_little_min_opp(1);
 
         let mut cluster_configs = make_default_cluster_configs();
         // Big cluster: boost_opp (2) is lower frequency than boot_min_opp (1), so boost must not
         // drop below boot_min_opp (min(2, 1) == 1).
         cluster_configs[0].boot_min_opp = Some(1);
         cluster_configs[0].boost_opp = Some(2);
-        // Little cluster: boost_opp (1) is higher frequency than boot_min_opp (2), so boost raises
-        // floor to 1, and disabling boost releases boot_min_opp to opps.len() - 1.
-        cluster_configs[1].boot_min_opp = Some(2);
-        cluster_configs[1].boost_opp = Some(1);
+        // Little cluster: boost_opp (0) is higher frequency than boot_min_opp (1), so boost raises
+        // floor to 0, and disabling boost restores boot_min_opp (1) until ClearBootMinFrequency.
+        cluster_configs[1].boot_min_opp = Some(1);
+        cluster_configs[1].boost_opp = Some(0);
 
         let thermal_state_configs = vec![ThermalStateConfig {
             cluster_opps: vec![0, 0],
@@ -3657,12 +3641,21 @@ mod tests {
         let node = handlers.builder(cluster_configs, thermal_state_configs).build_and_init().await;
 
         handlers.expect_big_min_opp(1);
-        handlers.expect_little_min_opp(1);
+        handlers.expect_little_min_opp(0);
         node.handle_message(&Message::SetBoost(true, 0)).await.unwrap();
 
-        handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
-        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
+        handlers.expect_big_min_opp(1);
+        handlers.expect_little_min_opp(1);
         node.handle_message(&Message::SetBoost(false, 0)).await.unwrap();
+
+        handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
+        node.handle_message(&Message::ClearBootMinFrequency(BIG_CLUSTER_INDEX as u64))
+            .await
+            .unwrap();
+        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
+        node.handle_message(&Message::ClearBootMinFrequency(LITTLE_CLUSTER_INDEX as u64))
+            .await
+            .unwrap();
     }
 
     #[fuchsia::test]
@@ -3924,12 +3917,12 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_set_boost_enabled_and_disabled_before_init_releases_boot_min_opp() {
+    async fn test_set_boost_enabled_and_disabled_before_init_preserves_boot_min_opp() {
         let handlers = Handlers::new_base();
 
         let mut cluster_configs = make_default_cluster_configs();
         cluster_configs[0].boot_min_opp = Some(1);
-        cluster_configs[1].boot_min_opp = Some(2);
+        cluster_configs[1].boot_min_opp = Some(1);
 
         let thermal_state_configs = vec![ThermalStateConfig {
             cluster_opps: vec![0, 0],
@@ -3944,12 +3937,12 @@ mod tests {
         node.handle_message(&Message::SetBoost(true, 0)).await.unwrap();
         node.handle_message(&Message::SetBoost(false, 0)).await.unwrap();
 
-        // Since an active boost already ended, `init()` should release `boot_min_opp` and set the
-        // minimum OPP limit to `opps.len() - 1` rather than holding `boot_min_opp` ([1, 2]).
+        // Ending an early boost leaves `boot_min_opp` ([1, 1]) active until explicitly cleared via
+        // `ClearBootMinFrequency`.
         handlers.expect_big_opp(0);
         handlers.expect_little_opp(0);
-        handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
-        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
+        handlers.expect_big_min_opp(1);
+        handlers.expect_little_min_opp(1);
         node.init().await.unwrap();
     }
 
@@ -4817,13 +4810,13 @@ mod tests {
         handlers.expect_big_opp(0);
         handlers.expect_little_opp(0);
         handlers.expect_big_min_opp(1);
-        handlers.expect_little_min_opp(2);
+        handlers.expect_little_min_opp(1);
 
         let mut cluster_configs = make_default_cluster_configs();
         cluster_configs[0].boot_min_opp = Some(1);
         cluster_configs[0].boost_opp = Some(2);
-        cluster_configs[1].boot_min_opp = Some(2);
-        cluster_configs[1].boost_opp = Some(1);
+        cluster_configs[1].boot_min_opp = Some(1);
+        cluster_configs[1].boost_opp = Some(0);
 
         let thermal_state_configs = vec![ThermalStateConfig {
             cluster_opps: vec![0, 0],
@@ -4858,20 +4851,59 @@ mod tests {
         );
 
         // Enabling boost skips acquiring a "boost" lease on big cluster (boost_opp == idle OPP 2,
-        // so boot_min_opp OPP 1 stays in effect), while little cluster acquires a "boost" lease at
-        // OPP 1.
-        handlers.expect_little_min_opp(1);
+        // so boot_min_opp OPP 1 stays in effect) while little cluster acquires a "boost" lease at
+        // OPP 0.
+        handlers.expect_little_min_opp(0);
         node.handle_message(&Message::SetBoost(true, 0)).await.unwrap();
+        fake_topology
+            .wait_for_level("cpu_cluster_1_min_freq", opp_to_min_freq_level(0, LITTLE_OPPS.len()))
+            .await;
+        {
+            let elems = fake_topology.elements.borrow();
+            assert_eq!(elems["cpu_cluster_0_min_freq"].active_leases.len(), 1);
+            assert_eq!(elems["cpu_cluster_1_min_freq"].active_leases.len(), 2);
+        }
 
-        // Disabling boost clears boot_min_opp and drops the floor lease, restoring opps.len() - 1.
-        handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
-        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
+        // Disabling boost restores the `boot_min_opp` floor lease (OPP 1) on both clusters until
+        // ClearBootMinFrequency is called.
+        handlers.expect_little_min_opp(1);
         node.handle_message(&Message::SetBoost(false, 0)).await.unwrap();
+        fake_topology
+            .wait_for_level("cpu_cluster_1_min_freq", opp_to_min_freq_level(1, LITTLE_OPPS.len()))
+            .await;
+        assert_matches!(
+            node.handle_message(&Message::GetMinFrequency(BIG_CLUSTER_INDEX as u64)).await,
+            Ok(MessageReturn::GetMinFrequency(1))
+        );
+        assert_matches!(
+            node.handle_message(&Message::GetMinFrequency(LITTLE_CLUSTER_INDEX as u64)).await,
+            Ok(MessageReturn::GetMinFrequency(1))
+        );
+        {
+            let elems = fake_topology.elements.borrow();
+            assert_eq!(elems["cpu_cluster_0_min_freq"].active_leases.len(), 1);
+            assert_eq!(elems["cpu_cluster_1_min_freq"].active_leases.len(), 1);
+        }
+
+        // ClearBootMinFrequency drops each cluster's boot floor lease to opps.len() - 1.
+        handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
+        node.handle_message(&Message::ClearBootMinFrequency(BIG_CLUSTER_INDEX as u64))
+            .await
+            .unwrap();
         fake_topology.wait_for_level("cpu_cluster_0_min_freq", 0).await;
-        fake_topology.wait_for_level("cpu_cluster_1_min_freq", 0).await;
         assert_matches!(
             node.handle_message(&Message::GetMinFrequency(BIG_CLUSTER_INDEX as u64)).await,
             Ok(MessageReturn::GetMinFrequency(opp)) if opp == (BIG_OPPS.len() - 1) as u64
+        );
+
+        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
+        node.handle_message(&Message::ClearBootMinFrequency(LITTLE_CLUSTER_INDEX as u64))
+            .await
+            .unwrap();
+        fake_topology.wait_for_level("cpu_cluster_1_min_freq", 0).await;
+        assert_matches!(
+            node.handle_message(&Message::GetMinFrequency(LITTLE_CLUSTER_INDEX as u64)).await,
+            Ok(MessageReturn::GetMinFrequency(opp)) if opp == (LITTLE_OPPS.len() - 1) as u64
         );
     }
 
@@ -5163,21 +5195,26 @@ mod tests {
             .wait_for_level("cpu_cluster_0_min_freq", opp_to_min_freq_level(1, BIG_OPPS.len()))
             .await;
 
-        // Clearing cluster 1 leaves early boost active at OPP 0.
+        // Disabling early boost drops cluster 0 to idle while cluster 1 steps down from boost
+        // (OPP 0) to its initial boot_min_opp lease (OPP 1).
+        handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
+        handlers.expect_little_min_opp(1);
+        node.handle_message(&Message::SetBoost(false, 0)).await.unwrap();
+        fake_topology.wait_for_level("cpu_cluster_0_min_freq", 0).await;
+        fake_topology
+            .wait_for_level("cpu_cluster_1_min_freq", opp_to_min_freq_level(1, LITTLE_OPPS.len()))
+            .await;
+
+        // Clearing cluster 1 releases its initial boot_min_opp lease to idle.
+        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
         node.handle_message(&Message::ClearBootMinFrequency(LITTLE_CLUSTER_INDEX as u64))
             .await
             .unwrap();
-        fake_topology.wait_for_active_lease_count("cpu_cluster_1_min_freq", 1).await;
+        fake_topology.wait_for_level("cpu_cluster_1_min_freq", 0).await;
         assert_matches!(
             node.handle_message(&Message::GetMinFrequency(LITTLE_CLUSTER_INDEX as u64)).await,
             Ok(MessageReturn::GetMinFrequency(opp)) if opp == (LITTLE_OPPS.len() - 1) as u64
         );
-
-        handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
-        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
-        node.handle_message(&Message::SetBoost(false, 0)).await.unwrap();
-        fake_topology.wait_for_level("cpu_cluster_0_min_freq", 0).await;
-        fake_topology.wait_for_level("cpu_cluster_1_min_freq", 0).await;
     }
 
     #[fuchsia::test]
@@ -5606,26 +5643,38 @@ mod tests {
         let (seen_rx, proceed_tx) = fake_topology.gate_add_element("cpu_cluster_0_min_freq");
         let (init_res, ()) = futures::future::join(node.init(), async {
             seen_rx.await.unwrap();
-            // Ending the boost while AddElement is in flight hits fallback while unregistered and
-            // clears both active_boosts and transitional boot_min_opp before registration finishes.
+            // Ending the boost while AddElement is in flight hits fallback while unregistered;
+            // cluster 0 (no boot_min_opp) relaxes to idle while cluster 1 keeps boot_min_opp (1).
             handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
-            handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
+            handlers.expect_little_min_opp(1);
             node.handle_message(&Message::SetBoost(false, 0)).await.unwrap();
 
-            // Registration finishes and commits initial levels first, then drops both now-stale
-            // min_client_token handles so both elements relax to level 0.
+            // Registration finishes: cluster 0 commits its initial boost level and then drops
+            // its now-stale boost lease, relaxing to level 0, while cluster 1 keeps its
+            // boot_min_lease at OPP 1 until ClearBootMinFrequency.
             handlers.expect_big_min_opp(0);
             handlers.expect_little_min_opp(1);
             handlers.expect_big_min_opp((BIG_OPPS.len() - 1) as u32);
-            handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
             proceed_tx.send(()).unwrap();
         })
         .await;
         init_res.unwrap();
 
         fake_topology.wait_for_level("cpu_cluster_0_min_freq", 0).await;
-        fake_topology.wait_for_level("cpu_cluster_1_min_freq", 0).await;
         fake_topology.wait_for_active_lease_count("cpu_cluster_0_min_freq", 0).await;
+        {
+            let elems = fake_topology.elements.borrow();
+            let little = &elems["cpu_cluster_1_min_freq"];
+            assert_eq!(little.active_leases.len(), 1);
+            assert!(is_lease_open(&little.active_leases[0].2));
+            assert_eq!(little.current_level, opp_to_min_freq_level(1, LITTLE_OPPS.len()));
+        }
+
+        handlers.expect_little_min_opp((LITTLE_OPPS.len() - 1) as u32);
+        node.handle_message(&Message::ClearBootMinFrequency(LITTLE_CLUSTER_INDEX as u64))
+            .await
+            .unwrap();
+        fake_topology.wait_for_level("cpu_cluster_1_min_freq", 0).await;
         fake_topology.wait_for_active_lease_count("cpu_cluster_1_min_freq", 0).await;
     }
 
