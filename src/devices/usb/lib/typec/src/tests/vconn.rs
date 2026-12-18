@@ -416,29 +416,30 @@ async fn test_handle_vconn_fault_and_inspect() {
     tcpc.handle_vconn_fault(None).await.unwrap();
     assert_eq!(tcpc.telemetry().vconn_fault_count, 1);
 
-    // Stuck VCONN while `Disabled`: `handle_vconn_fault` retries turning VCONN off once cleared.
+    // Stuck VCONN while `Disabled`: `FORCE_OPEN` clears attached state best-effort, and
+    // `handle_vconn_fault` retries turning VCONN off once cleared.
     settle_cc(&tcpc, OPEN).await;
     settle_cc(&tcpc, SRC_RD_RA_CC1).await;
     tcpc.hw().faults.vconn_disable = Fault::Always;
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert!(tcpc.is_disabled() && tcpc.is_vconn_enabled());
-    assert!(tcpc.hw().hw_attached_configured);
+    assert!(!tcpc.hw().hw_attached_configured);
     tcpc.hw().faults.vconn_disable = Fault::Ok;
     tcpc.handle_vconn_fault(None).await.unwrap();
     assert!(!tcpc.is_vconn_enabled());
     assert!(!tcpc.hw().hw_attached_configured);
     assert_eq!(tcpc.telemetry().vconn_fault_count, 2);
 
-    // If `clear_attached` fails while `handle_vconn_fault` cuts stuck VCONN on a disabled port,
-    // a subsequent VBUS alert still clears attached state via `retry_stuck_sources`.
+    // If `clear_attached` also failed while forcing `FORCE_OPEN`, a subsequent VBUS alert still
+    // clears attached state via `retry_stuck_sources` after `handle_vconn_fault` cuts VCONN.
     tcpc.set_cc(OPEN);
     tcpc.set_enabled(true, None).await.unwrap();
     settle_cc(&tcpc, SRC_RD_RA_CC1).await;
     tcpc.hw().faults.vconn_disable = Fault::Always;
+    tcpc.hw().faults.clear_attached = Fault::Always;
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert!(tcpc.hw().hw_attached_configured);
     tcpc.hw().faults.vconn_disable = Fault::Ok;
-    tcpc.hw().faults.clear_attached = Fault::Always;
     tcpc.handle_vconn_fault(None).await.unwrap();
     assert!(!tcpc.is_vconn_enabled());
     assert!(tcpc.hw().hw_attached_configured);
@@ -676,8 +677,23 @@ fn test_vconn_fault_cut_failure_escalates_and_recovers() {
         }
     });
     h.tcpc.clear_events();
+    // Pin that stuck-VCONN fault escalation enters `Disabled` and writes `FORCE_OPEN` before
+    // `on_partner_detached` runs.
+    let tcpc_gate = Arc::clone(&h.tcpc);
+    let (detach_hold, mut detach_started) =
+        match h.exec.run_until_stalled(&mut pin!(tcpc_gate.detach_gate().arm())) {
+            Poll::Ready(armed) => armed,
+            Poll::Pending => panic!("detach gate should lock immediately"),
+        };
     let tcpc = Arc::clone(&h.tcpc);
-    assert!(h.run(async move { tcpc.handle_vconn_fault(None).await }).is_err());
+    let mut fault_fut = pin!(tcpc.handle_vconn_fault(None));
+    assert!(h.exec.run_until_stalled(&mut fault_fut).is_pending());
+    assert_matches!(detach_started.try_recv(), Ok(Some(())));
+    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(h.tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    drop(detach_hold);
+    assert_matches!(h.exec.run_until_stalled(&mut fault_fut), Poll::Ready(Err(_)));
+    h.flush();
     assert_eq!(fault_disable_calls.load(Ordering::SeqCst), 2);
     h.tcpc.clear_hooks();
     h.tcpc.hw().faults.vconn_disable = Fault::Always;

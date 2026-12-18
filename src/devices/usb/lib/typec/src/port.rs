@@ -385,6 +385,9 @@ pub(crate) struct PortConfig {
     pub(crate) try_wait_src_debounce: zx::BootDuration,
     /// Bounded retry policy for failed `Unattached` `ROLE_CONTROL` or `Look4Connection` writes.
     pub(crate) detection_retry: RecoveryConfig,
+    /// Whether an enabled port pulses `ErrorRecovery` after a controller register reset before
+    /// returning to `Unattached`.
+    pub(crate) reset_error_recovery: bool,
 }
 
 impl PortConfig {
@@ -402,6 +405,7 @@ impl PortConfig {
             try_cc_debounce: DEFAULT_T_TRY_CC_DEBOUNCE,
             try_wait_src_debounce: DEFAULT_TRY_WAIT_SRC_DEBOUNCE,
             detection_retry: DEFAULT_DETECTION_RETRY,
+            reset_error_recovery: false,
         }
     }
 }
@@ -431,7 +435,7 @@ impl TypecConfig {
     /// 100ms, `tDRPTry` 100ms, `tTryCCDebounce` 15ms, `TryWait.SRC` debounce 170ms), a 1ms
     /// `ROLE_CONTROL` settle delay, a 650ms discharge bound, a 275ms bulk-discharge bound, bounded
     /// detection retries (3 attempts: 250ms, 500ms, 1s), no `vSafe0V` debounce, a 500ms `Try.SNK`
-    /// cooldown, and `DebugAccessory.SNK` and VCONN sourcing disabled.
+    /// cooldown, and `DebugAccessory.SNK`, VCONN sourcing, and reset `ErrorRecovery` disabled.
     pub const fn new() -> Self {
         Self {
             timing: PortConfig::new(),
@@ -586,6 +590,20 @@ impl TypecConfig {
     /// `enable_failure_count`.
     pub const fn with_detection_retry(mut self, detection_retry: RecoveryConfig) -> Self {
         self.timing.detection_retry = detection_retry;
+        self
+    }
+
+    /// Controls whether an enabled port pulses `ErrorRecovery` (`FORCE_OPEN` for `tErrorRecovery`,
+    /// USB Type-C R2.5 §4.5.2.2.2) after a controller register reset before returning to
+    /// `Unattached` (disabled by default).
+    ///
+    /// Enable this on self-powered ports whose controller supports `ROLE_CONTROL = FORCE_OPEN` so
+    /// an attached partner observes open CC terminations after a register reset (whose power-on
+    /// default may be `Rd/Rd`, TCPCI Table 4-17) instead of immediately re-latching stale session
+    /// state. Leave disabled on fixed-`Rd` controllers and bus-powered ports that must not drop
+    /// VBUS on reset.
+    pub const fn with_reset_error_recovery(mut self, enabled: bool) -> Self {
+        self.timing.reset_error_recovery = enabled;
         self
     }
 

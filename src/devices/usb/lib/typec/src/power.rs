@@ -110,8 +110,8 @@ pub(crate) struct HardwareState {
     /// Last `ROLE_CONTROL` confirmed written to or read from hardware, or `None` before the first
     /// write or read or after a controller register reset (for Inspect and actor-owned checks).
     pub(crate) role_control: Option<RoleControl>,
-    /// When hardware `ROLE_CONTROL` last changed via [`PortActor::set_role_control`], for settling
-    /// static (`DRP = 0`) CC terminations before re-sampling `CC_STATUS`.
+    /// When hardware `ROLE_CONTROL` last changed via [`PortActor::commit_role_control`], for
+    /// settling static (`DRP = 0`) CC terminations before re-sampling `CC_STATUS`.
     pub(crate) last_role_write_at: Option<fasync::BootInstant>,
     /// Cached state written through [`crate::PortController::write_vbus_source`].
     pub(crate) vbus_source: SourceState,
@@ -168,7 +168,7 @@ impl HardwareState {
         matches!(self.vconn, SourceState::Off)
     }
 
-    pub(crate) fn should_skip_clear_attached(&self, role: RoleControl) -> bool {
+    pub(crate) fn allows_best_effort_clear_attached(&self, role: RoleControl) -> bool {
         role == RoleControl::FORCE_OPEN && self.is_any_source_enabled()
     }
 
@@ -474,12 +474,17 @@ impl<T: Typec> PortActor<'_, T> {
         };
         let role = role_target.value;
         // Pre-clear outside attempt() so a transient clear_attached error does not nest 2x2 retries.
-        let skip_clear = self.state().runner.hw.should_skip_clear_attached(role);
-        if !skip_clear && let Err(e) = self.ensure_attached_cleared().await {
-            if is_unattached {
-                self.state().runner.hw.role_sync.mark_detection_pending();
+        let best_effort_clear = self.state().runner.hw.allows_best_effort_clear_attached(role);
+        if let Err(e) = self.ensure_attached_cleared().await {
+            if !best_effort_clear {
+                if is_unattached {
+                    self.state().runner.hw.role_sync.mark_detection_pending();
+                }
+                return Err(e);
             }
-            return Err(e);
+            log::warn!(
+                "Proceeding with ROLE_CONTROL {role:?} after clear_attached failed while sourcing is stuck: {e:?}"
+            );
         }
         let res =
             attempt(role_target.retry, action, || self.write_role_control_if_changed(role)).await;
@@ -588,30 +593,23 @@ impl<T: Typec> PortActor<'_, T> {
         }
     }
 
-    /// Writes `target` through [`Self::set_role_control`] unless it is already presented and
-    /// synchronized.
+    /// Writes `target` through [`Self::commit_role_control`] unless it is already presented and
+    /// synchronized. Callers must run `ensure_attached_cleared` beforehand unless forcing open
+    /// while sourcing stays stuck.
     pub(crate) async fn write_role_control_if_changed(self, target: RoleControl) -> Result<()> {
+        debug_assert!(
+            !self.state().runner.hw.needs_clear_attached
+                || self.state().runner.hw.allows_best_effort_clear_attached(target)
+        );
         let needs_write = {
             let state = self.state();
             !state.runner.hw.role_sync.is_role_synced()
                 || state.runner.hw.role_control != Some(target)
         };
         if needs_write {
-            self.set_role_control(target).await?;
+            self.commit_role_control(target).await?;
         }
         Ok(())
-    }
-
-    /// Clears attached controller state when the port is `Disabled` and both VBUS and VCONN
-    /// sourcing are off (`Connected_Invalid` exit).
-    pub(crate) async fn clear_attached_if_disabled_unpowered(self) {
-        let should_clear = {
-            let state = self.state();
-            state.machine.is_disabled() && !state.runner.hw.is_any_source_enabled()
-        };
-        if should_clear {
-            let _ = self.ensure_attached_cleared().await;
-        }
     }
 
     /// Retries stopping a stuck VBUS or VCONN source outside `Attached.SRC`, clearing any
@@ -624,7 +622,7 @@ impl<T: Typec> PortActor<'_, T> {
             (
                 hw.is_vconn_enabled() && !state.machine.should_source_vconn(),
                 hw.is_source_enabled() && !state.machine.typec_state().is_sourcing_vbus(),
-                state.machine.is_disabled() && !hw.is_any_source_enabled() && hw.needs_clear_attached,
+                state.machine.is_disabled() && hw.needs_clear_attached,
             )
         };
         if !retry_vconn && !retry_vbus && !retry_clear {
@@ -634,7 +632,9 @@ impl<T: Typec> PortActor<'_, T> {
             let _ = self.ensure_vconn_off().await;
         }
         let vbus_cut = retry_vbus && self.ensure_vbus_source_off().await.is_ok();
-        self.clear_attached_if_disabled_unpowered().await;
+        if self.is_disabled() {
+            let _ = self.ensure_attached_cleared().await;
+        }
         if vbus_cut && self.state().machine.allows_vsafe0v_disarm() {
             let _ = self.arm_residual_vbus_discharge(context).await;
             self.maybe_start_vsafe0v_timer(context).await;
@@ -1230,15 +1230,11 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
-    /// Writes `role_control` through [`crate::PortController::write_role_control`] (clearing
-    /// attached state beforehand unless forcing open while sourcing stays stuck) and records it
+    /// Writes `role_control` through [`crate::PortController::write_role_control`] and records it
     /// once confirmed, leaving any prior cached value intact on error. When resynchronizing an
     /// unsynchronized `Disabled` port with [`RoleControl::FORCE_OPEN`], refreshes `disabled_at` so
     /// `tErrorRecovery` runs from when open terminations were restored.
-    pub(crate) async fn set_role_control(self, role_control: RoleControl) -> Result<()> {
-        if !self.state().runner.hw.should_skip_clear_attached(role_control) {
-            self.ensure_attached_cleared().await?;
-        }
+    pub(crate) async fn commit_role_control(self, role_control: RoleControl) -> Result<()> {
         self.write_role_control(role_control).await?;
         let mut state = self.state();
         let now = fasync::BootInstant::now();

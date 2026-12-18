@@ -628,7 +628,15 @@ async fn test_disable_failure_when_vbus_source_stays_on() {
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
 
     tcpc.hw().faults.source_disable = Fault::Always;
-    assert!(tcpc.set_enabled(false, None).await.is_err());
+    // Pin that stuck-source `set_enabled(false)` enters `Disabled` and writes `FORCE_OPEN`
+    // before `on_partner_detached` runs.
+    let (detach_hold, detach_started) = tcpc.detach_gate().arm().await;
+    let mut disable_fut = pin!(tcpc.set_enabled(false, None));
+    poll_until_oneshot(disable_fut.as_mut(), detach_started).await;
+    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    drop(detach_hold);
+    assert!(disable_fut.await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.is_vbus_source_enabled());
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
@@ -1867,7 +1875,9 @@ fn test_enable_wake_lease_survives_error_recovery_hold_and_reaches_callbacks() {
     assert!(is_lease_closed(&observer));
 }
 
-/// Verifies that a wake lease passed to `recover_from_reset(Some(lease))` reaches `on_partner_detached`,
+/// Verifies that `recover_from_reset(None)` rescues an active `tCCDebounce` timer's wake lease
+/// across recovery (`on_port_reset` and the re-armed `tCCDebounce` timer) until attach completes,
+/// and that a wake lease passed to `recover_from_reset(Some(lease))` reaches `on_partner_detached`,
 /// `on_port_reset`, and post-reset re-attach timers on an enabled port, as well as `on_port_reset`
 /// on a disabled port.
 #[fuchsia::test]
@@ -1877,9 +1887,26 @@ fn test_recover_from_reset_forwards_wake_lease_to_callbacks() {
     let mut h = FakeTimeHarness::new(OPEN, |port| port.with_cc_debounce(CC_DEBOUNCE));
     h.sync(None).unwrap();
     h.tcpc.set_vbus_level(VbusLevel::Present);
-    h.cc_alert(SNK_CC1, None).unwrap();
+
+    let (rescued_lease, rescued_observer) = zx::EventPair::create();
+    h.cc_alert(SNK_CC1, Some(rescued_lease)).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+    assert_eq!(h.tcpc.pending_timer(), "cc_attach");
+    assert!(!is_lease_closed(&rescued_observer));
+    h.tcpc.clear_events();
+
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.recover_from_reset(None).await }).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+    assert_eq!(h.tcpc.pending_timer(), "cc_attach");
+    assert!(!is_lease_closed(&rescued_observer));
+    assert_matches!(h.tcpc.events().as_slice(), [CallbackEvent::PortReset { lease: true, .. }]);
+
     h.advance_to_expiry(CC_DEBOUNCE);
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+    h.tcpc
+        .assert_has_event(|e| *e == CallbackEvent::Attached { role: PowerRole::Sink, lease: true });
+    assert!(is_lease_closed(&rescued_observer));
     h.tcpc.clear_events();
 
     let (lease, observer) = zx::EventPair::create();
@@ -2225,4 +2252,166 @@ fn test_disable_force_open_resync_refreshes_error_recovery_hold() {
     assert_matches!(h.exec.run_until_stalled(&mut enable), Poll::Ready(Ok(())));
     assert!(!h.tcpc.is_disabled());
     h.cancel_scope();
+}
+
+/// Verifies that `TypecConfig::with_reset_error_recovery(true)` pulses `ErrorRecovery`
+/// (`FORCE_OPEN` for `tErrorRecovery`) on enabled register resets (covering DRP, Sink-only,
+/// 240 ms post-VCONN holds, residual VBUS discharge, wake-lease forwarding, and `FORCE_OPEN` write
+/// errors) before restoring `Unattached` and re-sampling CC.
+#[fuchsia::test(logging = false)]
+fn test_recover_from_reset_with_reset_error_recovery_pulses_force_open() {
+    const ERROR_RECOVERY: zx::BootDuration = zx::BootDuration::from_millis(100);
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(20);
+    const ONE_MS: zx::BootDuration = zx::BootDuration::from_millis(1);
+    const SRC_RD_RA_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRa);
+
+    // 1. DRP port: detaches, enters `ErrorRecovery` with `FORCE_OPEN`, forwards the reset wake
+    // lease through `ErrorRecovery` and `tCCDebounce` to re-attach, absorbs mid-recovery CC
+    // alerts, and re-samples CC upon exiting to `Unattached`.
+    {
+        let mut h = FakeTimeHarness::new(OPEN, |port| {
+            port.with_cc_debounce(CC_DEB)
+                .with_error_recovery(ERROR_RECOVERY)
+                .with_reset_error_recovery(true)
+        });
+        h.sync(None).unwrap();
+        h.tcpc.set_vbus_present(true);
+        h.cc_alert(SNK_CC1, None).unwrap();
+        h.advance_to_expiry(CC_DEB);
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+
+        h.tcpc.clear_events();
+        h.tcpc.clear_role_writes();
+        let toggles = h.tcpc.hw().toggle_count;
+        let unattached = h.tcpc.hw().unattached_count;
+        let (lease, lease_observer) = zx::EventPair::create();
+        let tcpc = Arc::clone(&h.tcpc);
+        h.run(async move { tcpc.recover_from_reset(Some(lease)).await }).unwrap();
+
+        assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
+        assert_eq!(h.tcpc.role_writes(), vec![RoleControl::FORCE_OPEN]);
+        assert_eq!(h.tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
+        assert!(h.tcpc.is_role_control_synced());
+        assert!(!h.tcpc.is_detection_pending());
+        assert_eq!(h.tcpc.hw().toggle_count, toggles);
+        assert_eq!(h.tcpc.hw().unattached_count, unattached);
+        assert_eq!(h.tcpc.telemetry().reset_recovery_count, 1);
+        assert!(!is_lease_closed(&lease_observer));
+
+        // Mid-recovery CC alerts are absorbed without leaving `ErrorRecovery`.
+        h.cc_alert(SNK_CC1, None).unwrap();
+        assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
+        assert_eq!(h.tcpc.hw().toggle_count, toggles);
+
+        h.advance_to_expiry(ERROR_RECOVERY);
+        assert_eq!(h.tcpc.hw().toggle_count, toggles + 1);
+        assert_eq!(h.tcpc.hw().unattached_count, unattached + 1);
+        assert_eq!(h.tcpc.role_writes(), vec![RoleControl::FORCE_OPEN, RoleControl::DRP_RD]);
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+        assert!(!is_lease_closed(&lease_observer));
+
+        h.advance_to_expiry(CC_DEB);
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+        h.tcpc.assert_has_event(|e| {
+            *e == CallbackEvent::Attached { role: PowerRole::Sink, lease: true }
+        });
+        assert!(is_lease_closed(&lease_observer));
+        h.cancel_scope();
+    }
+
+    // 2. Sink-only port: pulses `FORCE_OPEN` for `tErrorRecovery`, then restores `STATIC_RD` and
+    // re-attaches a still-present Source.
+    {
+        let mut h = FakeTimeHarness::new(OPEN, |port| {
+            port.with_port_type(PortType::Sink)
+                .with_cc_debounce(CC_DEB)
+                .with_error_recovery(ERROR_RECOVERY)
+                .with_reset_error_recovery(true)
+        });
+        h.sync(None).unwrap();
+        h.tcpc.set_vbus_present(true);
+        h.cc_alert(SNK_CC1, None).unwrap();
+        h.advance_to_expiry(CC_DEB);
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+
+        h.tcpc.clear_role_writes();
+        let tcpc = Arc::clone(&h.tcpc);
+        h.run(async move { tcpc.recover_from_reset(None).await }).unwrap();
+        assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
+        assert_eq!(h.tcpc.role_writes(), vec![RoleControl::FORCE_OPEN]);
+
+        h.advance_to_expiry(ERROR_RECOVERY);
+        assert_eq!(h.tcpc.role_writes(), vec![RoleControl::FORCE_OPEN, RoleControl::STATIC_RD]);
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+        h.advance_to_expiry(CC_DEB);
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+        h.cancel_scope();
+    }
+
+    // 3. Post-VCONN reset: honors the 240ms R2.5 Table 4-34 floor during `ErrorRecovery`, clears
+    // `was_sourcing_vconn`, and keeps residual VBUS discharge armed until `vSafe0V`.
+    {
+        let mut h = FakeTimeHarness::new(OPEN, |port| {
+            port.with_vconn_source(true)
+                .with_cc_debounce(CC_DEB)
+                .with_error_recovery(ERROR_RECOVERY)
+                .with_reset_error_recovery(true)
+                .with_discharge_timeout(zx::BootDuration::INFINITE)
+        });
+        h.sync(None).unwrap();
+        h.tcpc.set_vsafe0v(true);
+        h.cc_alert(SRC_RD_RA_CC1, None).unwrap();
+        h.advance_to_expiry(CC_DEB);
+        assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+        assert!(h.tcpc.is_vconn_enabled());
+        assert!(h.tcpc.is_vbus_source_enabled());
+
+        // Simulate VBUS still lingering above `vSafe0V` after reset cuts the rails.
+        h.tcpc.set_vbus_level(VbusLevel::Gap);
+        h.tcpc.set_cc(OPEN);
+        let tcpc = Arc::clone(&h.tcpc);
+        h.run(async move { tcpc.recover_from_reset(None).await }).unwrap();
+        assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
+        assert!(h.tcpc.is_vbus_discharge_armed());
+        assert!(h.tcpc.port.state.lock().runner.was_sourcing_vconn);
+
+        assert!(!h.advance(ERROR_RECOVERY));
+        assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
+        h.advance_to_expiry(crate::port::T_ERROR_RECOVERY_VCONN_MIN - ERROR_RECOVERY);
+        assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+        assert!(!h.tcpc.port.state.lock().runner.was_sourcing_vconn);
+        assert!(h.tcpc.is_vbus_discharge_armed());
+
+        h.tcpc.set_vsafe0v(true);
+        h.vbus_alert(None).unwrap();
+        assert!(!h.tcpc.is_vbus_discharge_armed());
+        h.cancel_scope();
+    }
+
+    // 4. Failed `FORCE_OPEN` during reset `ErrorRecovery`: leaves `is_role_control_synced()` false
+    // without incrementing `reset_recovery_count`, arms `ErrorRecovery`, and recovers to
+    // `Unattached` once writes succeed and `tErrorRecovery` elapses.
+    {
+        let mut h = FakeTimeHarness::new(OPEN, |port| {
+            port.with_cc_debounce(CC_DEB)
+                .with_error_recovery(ERROR_RECOVERY)
+                .with_reset_error_recovery(true)
+        });
+        h.sync(None).unwrap();
+        h.tcpc.hw().faults.role_write = Fault::Always;
+        let tcpc = Arc::clone(&h.tcpc);
+        assert!(h.run(async move { tcpc.recover_from_reset(None).await }).is_err());
+        assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
+        assert!(!h.tcpc.is_role_control_synced());
+        assert_eq!(h.tcpc.telemetry().reset_recovery_count, 0);
+
+        h.tcpc.hw().faults.role_write = Fault::Ok;
+        assert!(!h.advance(ERROR_RECOVERY - ONE_MS));
+        h.advance_to_expiry(ONE_MS);
+        assert!(h.tcpc.is_role_control_synced());
+        assert!(!h.tcpc.is_detection_pending());
+        assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+        assert_eq!(h.tcpc.role_control(), Some(RoleControl::DRP_RD));
+        h.cancel_scope();
+    }
 }

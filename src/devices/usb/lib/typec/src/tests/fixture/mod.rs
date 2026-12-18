@@ -373,9 +373,16 @@ impl FakeTcpc {
                     assert_eq!(role, RoleControl::FORCE_OPEN);
                 }
             }
+            TypecState::ErrorRecovery => {
+                if self.is_role_control_synced()
+                    && let Some(role) = hw_role
+                {
+                    assert_eq!(role, RoleControl::FORCE_OPEN);
+                }
+            }
             _ => {}
         }
-        if state != TypecState::Disabled
+        if !matches!(state, TypecState::Disabled | TypecState::ErrorRecovery)
             && self.is_role_control_synced()
             && let Some(role) = hw_role
         {

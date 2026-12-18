@@ -334,11 +334,11 @@ async fn test_port_config_and_minimal_trait_impl() {
 
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.role_control(), None);
-    crate::actor::PortActor::new(&tcpc, None).set_role_control(RoleControl::DRP_RD).await.unwrap();
+    crate::actor::PortActor::new(&tcpc, None).commit_role_control(RoleControl::DRP_RD).await.unwrap();
     tcpc.refresh_role_control().await.unwrap();
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
     crate::actor::PortActor::new(&tcpc, None)
-        .set_role_control(RoleControl::STATIC_RD)
+        .commit_role_control(RoleControl::STATIC_RD)
         .await
         .unwrap();
     assert_eq!(tcpc.role_writes(), vec![RoleControl::DRP_RD, RoleControl::STATIC_RD]);
@@ -346,7 +346,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     tcpc.hw().faults.role_write = Fault::Always;
     assert!(
         crate::actor::PortActor::new(&tcpc, None)
-            .set_role_control(RoleControl::FORCE_OPEN)
+            .commit_role_control(RoleControl::FORCE_OPEN)
             .await
             .is_err()
     );
@@ -368,7 +368,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
-    crate::actor::PortActor::new(&tcpc, None).set_role_control(RESOLVED_SRC).await.unwrap();
+    crate::actor::PortActor::new(&tcpc, None).commit_role_control(RESOLVED_SRC).await.unwrap();
     tcpc.set_cc(CcStatus::new(CcPinState::SrcRd, CcPinState::Open));
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), Some(PowerRole::Source));
     tcpc.set_cc(searching);

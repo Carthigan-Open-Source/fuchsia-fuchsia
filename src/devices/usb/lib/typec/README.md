@@ -265,12 +265,12 @@ impl Typec for MyTcpc {
     keeping `is_busy()` / `wait_for_debounce()` active.
 - **Disable (`set_enabled(false, lease)`):**
   1. Stops VCONN and confirmed Source VBUS first (leaving unknown cold-boot VBUS untouched until
-     initial sync or re-enable). If stopping sourcing fails, bleeds residual VBUS if stopped,
-     detaches any partner, skips `clear_attached` before `FORCE_OPEN`—deliberately entering
-     `Connected_Invalid` (TCPCI Fig 4-19 p.89, §4.6 p.88), where the TCPC asserts
-     `FAULT_STATUS.I2CInterfaceError` and may cut VBUS in an implementation-defined way; drivers must
-     clear `I2CInterfaceError` without routing it to `recover_from_reset` or `handle_vbus_fault`—
-     finishes `on_port_disabled(SourceStuck)`, and returns `Err`.
+     initial sync or re-enable). If stopping sourcing fails, enters `Disabled(SourceStuck)`,
+     bleeds residual VBUS if VBUS stopped, attempts `clear_attached` best-effort before writing
+     `RoleControl::FORCE_OPEN` *before* invoking `on_partner_detached` (so a reachable
+     controller clears `AutoDischargeDisconnect` and avoids `Connected_Invalid`, while a failing
+     `clear_attached` does not keep `Rp` presented and retries on later alerts, disables, or
+     enables), calls `on_port_disabled(SourceStuck)`, and returns `Err`.
   2. Otherwise clears attached controller state (`clear_attached`) and writes
      `RoleControl::FORCE_OPEN` (`> zOPEN` without driving VBUS or VCONN, R2.5 §4.5.2.2.1). On
      `FORCE_OPEN` error, non-Source sessions keep attach configuration cleared for that session and
@@ -309,8 +309,8 @@ When a timer expires, its actor turn runs under the timer's stored lease and
 releases it when the turn finishes (a single `discharge_timeout` disarm-retry window and `vSafe0V`
 bounce re-arms run without holding a new turn lease). Disarming VBUS discharge forwards any
 cancelled `vSafe0V` or `discharge_timeout` timer lease into `Typec::on_vsafe0v`, and
-`recover_from_reset(None)` rescues any active `vSafe0V`, `discharge_timeout`, `ErrorRecovery`, or
-`EnableHold` timer lease across recovery.
+`recover_from_reset(None)` rescues any active `vSafe0V`, `discharge_timeout`, `ErrorRecovery`,
+`debounce`, or `EnableHold` timer lease across recovery.
 
 ### Inspect Properties
 

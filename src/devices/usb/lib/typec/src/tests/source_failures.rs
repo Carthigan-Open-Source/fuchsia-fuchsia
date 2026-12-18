@@ -678,7 +678,17 @@ async fn test_failed_vbus_cut_disables_port() {
 
     tcpc.hw().faults.source_disable = Fault::Always;
     let toggles = tcpc.hw().toggle_count;
-    settle_cc(&tcpc, OPEN).await;
+    // Pin that stuck-source physical detach enters `Disabled` and writes `FORCE_OPEN` before
+    // `on_partner_detached` runs.
+    tcpc.set_cc(OPEN);
+    let (detach_hold, detach_started) = tcpc.detach_gate().arm().await;
+    tcpc.handle_cc_status(None).await.unwrap();
+    let mut wait_fut = pin!(tcpc.wait_for_debounce());
+    poll_until_oneshot(wait_fut.as_mut(), detach_started).await;
+    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    drop(detach_hold);
+    wait_fut.await;
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.is_vbus_source_enabled());
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
@@ -716,9 +726,9 @@ async fn test_failed_vbus_cut_disables_port() {
     tcpc.hw().faults.source_disable = Fault::Ok;
 }
 
-/// Verifies that a VBUS fault whose cut keeps failing disables the port after
-/// `on_partner_detached` instead of holding the partner, so no Sink attach can follow while VBUS
-/// may still be sourced, and counts the detach once.
+/// Verifies that a VBUS fault whose cut keeps failing enters `Disabled` and writes `FORCE_OPEN`
+/// before `on_partner_detached`, instead of holding the partner, so no Sink attach can follow while
+/// VBUS may still be sourced, and counts the detach once.
 #[fuchsia::test(logging = false)]
 async fn test_vbus_fault_with_stuck_source_disables_port() {
     let scope = fasync::Scope::new();
@@ -727,7 +737,15 @@ async fn test_vbus_fault_with_stuck_source_disables_port() {
     settle_cc(&tcpc, SRC_CC1).await;
     tcpc.hw().faults.source_disable = Fault::Always;
     tcpc.clear_sink_writes();
-    assert!(tcpc.handle_vbus_fault(None).await.is_err());
+    // Pin that stuck-source self-disable enters `Disabled` and writes `FORCE_OPEN` before
+    // `on_partner_detached` runs.
+    let (detach_hold, detach_started) = tcpc.detach_gate().arm().await;
+    let mut fault_fut = pin!(tcpc.handle_vbus_fault(None));
+    poll_until_oneshot(fault_fut.as_mut(), detach_started).await;
+    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    drop(detach_hold);
+    assert!(fault_fut.await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.is_vbus_source_enabled());
     let events = tcpc.events();

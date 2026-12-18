@@ -226,15 +226,14 @@ pub trait PortController: Send + Sync + 'static {
     /// Clears controller state tied to an attached partner (`POWER_CONTROL.AutoDischargeDisconnect`)
     /// strictly before any `ROLE_CONTROL` write or `Look4Connection` restart (TCPCI Figure 4-25
     /// p.95 and Figure 4-26 p.96), except when writing [`RoleControl::FORCE_OPEN`] while VBUS or
-    /// VCONN sourcing could not be stopped. With `AutoDischargeDisconnect` still set, `FORCE_OPEN`
-    /// deliberately enters `Connected_Invalid` (TCPCI Figure 4-19 p.89, §4.6 p.88), where the TCPC
-    /// asserts `FAULT_STATUS.I2CInterfaceError` and may (implementation-defined, not guaranteed)
-    /// disable VBUS sourcing; drivers must clear `I2CInterfaceError` without routing it to
-    /// [`TypecExt::recover_from_reset`] or [`TypecExt::handle_vbus_fault`], and let
-    /// `SourceStuck` recovery call `clear_attached` once sourcing later stops while disabled or
-    /// before re-enabling. Implementations must be idempotent because `clear_attached` also runs at
-    /// cold boot and after a failed `configure_attached`. Runs once at cold boot before initial `Unattached` or `Disabled` writes
-    /// in case a prior boot stage left it armed, and is skipped after
+    /// VCONN sourcing could not be stopped. In that stuck-source fallback, `clear_attached` is
+    /// attempted best-effort before `FORCE_OPEN` so a responding controller clears
+    /// `AutoDischargeDisconnect` and avoids entering `Connected_Invalid` (TCPCI Figure 4-19 p.89,
+    /// §4.6 p.88), while a controller whose `clear_attached` write fails still proceeds with
+    /// `FORCE_OPEN` to drop `Rp` promptly and retries `clear_attached` on later alerts, disables, or
+    /// enables. Implementations must be idempotent because `clear_attached` also runs at cold boot
+    /// and after a failed `configure_attached`. Runs once at cold boot before initial `Unattached` or
+    /// `Disabled` writes in case a prior boot stage left it armed, and is skipped after
     /// [`TypecExt::recover_from_reset`], which assumes register reset returned
     /// `AutoDischargeDisconnect` to `0b` (TCPCI Table 4-19 p.55). Source teardowns cut VCONN/VBUS
     /// first, and detach or `Disabled` transitions close the sink path before returning to
@@ -338,7 +337,10 @@ pub trait Typec: PortController {
 
     /// Invoked upon completing disconnect debounce and transitioning out of `Attached.*` (after
     /// [`TypecPort`] stops, or on a faulted bus attempts to stop, sourcing VCONN and VBUS on a
-    /// Source detach).
+    /// Source detach). When triggered by stuck-source self-disable or `set_enabled(false)`, the
+    /// port has already entered `Disabled` (or `AttachWait.SRC` (`Held`) / `Unattached` if
+    /// `FORCE_OPEN` failed during a steady / already-disconnecting Source session) and attempted
+    /// [`RoleControl::FORCE_OPEN`] before this callback runs.
     fn on_partner_detached(
         &self,
         _wake_lease: Option<&zx::EventPair>,
@@ -744,10 +746,11 @@ pub trait TypecExt: Typec {
     ///    (retrying once), closes the sink path (retrying once, returning `Err` if role or sink
     ///    recovery fails), updates VBUS discharge (bleeding residual Source/discharging VBUS or
     ///    disarming so partner VBUS is not clamped), and refreshes the `tErrorRecovery` hold. When
-    ///    enabled, updates VBUS discharge first, then rewrites the [`PortType`]'s `ROLE_CONTROL`
-    ///    directly (retrying once, rather than forcing `FORCE_OPEN` + `tErrorRecovery`, so
-    ///    fixed-`Rd` controllers can still recover; callers wanting a `tErrorRecovery` detach can
-    ///    call `set_enabled(false)` then `set_enabled(true)`), calls [`Typec::on_unattached`], and
+    ///    enabled, updates VBUS discharge first, then either enters `ErrorRecovery`
+    ///    (`RoleControl::FORCE_OPEN` for `tErrorRecovery` when
+    ///    `TypecConfig::with_reset_error_recovery(true)` is configured) or rewrites the
+    ///    [`PortType`]'s `ROLE_CONTROL` directly (retrying once, so fixed-`Rd` and bus-powered
+    ///    controllers can recover without dropping CC/VBUS), calls [`Typec::on_unattached`], and
     ///    starts connection detection before re-sampling `CC_STATUS`.
     ///
     /// On a `ROLE_CONTROL` write failure, [`Self::is_role_control_synced`] stays `false` so
