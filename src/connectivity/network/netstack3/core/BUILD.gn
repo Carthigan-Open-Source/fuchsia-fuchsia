@@ -2,9 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/fuzz.gni")
-import("//build/rust/rustc_fuzzer.gni")
-
 # LINT.IfChange(no_lock_order)
 # Disable lock ordering to speed-up compilation.
 config("no_lock_order") {
@@ -13,53 +10,6 @@ config("no_lock_order") {
 }
 
 # LINT.ThenChange(BUILD.bazel:no_lock_order)
-
-rustc_fuzzer("fuzz-single-device") {
-  edition = "2024"
-  rustfunction = "single_device_arbitrary_packets"
-  source_root = "fuzz/src/lib.rs"
-
-  sources = [ "fuzz/src/lib.rs" ]
-  deps = [
-    ":netstack3-core-testutils",
-    "//src/connectivity/lib/fuzz-util",
-    "//src/connectivity/lib/net-declare",
-    "//src/connectivity/lib/net-types",
-    "//src/connectivity/lib/packet-formats",
-    "//src/lib/fuzzing/rust:fuzz",
-    "//src/lib/network/packet",
-    "//third_party/rust_crates:arbitrary",
-    "//third_party/rust_crates:log",
-  ]
-
-  features = [
-    # Logging is turned off by default so that the fuzzer can run faster. It can
-    # be enabled to be included in the output the fuzzer prints (only on
-    # failure) by enabling any of the following features. Enabling multiple is
-    # equivalent to enabling the most verbose.
-    #   "log_trace"
-    #   "log_debug"
-    #   "log_info"
-  ]
-
-  configs += [ "//build/config/rust/lints:deny_unused_results" ]
-}
-
-fuchsia_fuzzer_component("fuzz-single-device-component") {
-  manifest = "meta/fuzz-single-device.cml"
-  deps = [ ":fuzz-single-device" ]
-}
-
-if (is_fuchsia) {
-  fuchsia_fuzzer_package("netstack3-core-fuzzers") {
-    rust_fuzzer_components = [ ":fuzz-single-device-component" ]
-  }
-} else {
-  group("netstack3-core-fuzzers") {
-    testonly = true
-    deps = [ ":fuzz-single-device" ]
-  }
-}
 
 group("tests") {
   testonly = true
@@ -259,4 +209,34 @@ rustc_library("netstack3-core-testutils") {
   ]
   deps = _COMMON_DEPS + _TESTUTILS_DEPS + _TESTUTILS_CORE_DEPS
   assert_no_deps = _ALL_CORE_CRATES - _TESTUTILS_CORE_DEPS
+}
+
+rustc_fuzzer("fuzz-single-device") {
+  sources = [ "fuzz/src/lib.rs" ]
+  configs += [ "//build/config/rust/lints:deny_unused_results" ]
+  source_root = "fuzz/src/lib.rs"
+  edition = "2024"
+  proc_macro_deps = [ "//src/lib/fuzzing/rust:fuzz" ]
+  rustfunction = "single_device_arbitrary_packets"
+  deps = [
+    ":netstack3-core-testutils",
+    "//src/connectivity/lib/fuzz-util",
+    "//src/connectivity/lib/net-declare",
+    "//src/connectivity/lib/net-types",
+    "//src/connectivity/lib/packet-formats",
+    "//src/lib/network/packet",
+    "//third_party/rust_crates:arbitrary",
+    "//third_party/rust_crates:log",
+  ]
+}
+
+fuchsia_fuzzer_component("fuzz-single-device-component") {
+  manifest = "meta/fuzz-single-device.cml"
+  deps = [ ":fuzz-single-device" ]
+}
+
+fuchsia_fuzzer_package("netstack3-core-fuzzers") {
+  package_name = "netstack3-core-fuzzers-gn"
+  package_target_name = "netstack3-core-fuzzers_package"
+  rust_fuzzer_components = [ ":fuzz-single-device-component" ]
 }
