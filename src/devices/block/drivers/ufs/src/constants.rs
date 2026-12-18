@@ -328,6 +328,9 @@ pub const QUERY_HEADER_SIZE: usize = 32;
 /// Size of the Query UPIU data segment, which must hold the largest descriptor (UFS 3.1/4.0
 /// section 10.7.8).
 pub const QUERY_DATA_SEGMENT_SIZE: usize = 256;
+/// QUERY RESPONSE UPIU `Query Response` code for `Invalid INDEX`, returned when a descriptor
+/// query addresses an unpopulated LUN index (UFS 4.0 section 10.7.9.3, Table 10.47).
+pub const QUERY_RESPONSE_INVALID_INDEX: u8 = 0xFC;
 /// Largest descriptor length a client may request through `ReadDescriptor`; bounded by the
 /// Query UPIU data segment (UFS 3.1/4.0 section 14.1).
 pub const MAX_DESCRIPTOR_LENGTH: u16 = 256;

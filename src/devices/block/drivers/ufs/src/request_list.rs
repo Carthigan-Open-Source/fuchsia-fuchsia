@@ -277,6 +277,9 @@ pub struct SlotCompletion {
     pub completion: IoCompletion,
     /// Block operation recorded in the I/O stats on successful completion.
     pub io_op: Option<BlockIoOp>,
+    /// Accept `OCS == InvalidCommandTableAttributes` on `ADMIN_SLOT` when the UCD holds a matching
+    /// `QUERY RESPONSE` with `Query Response == Invalid INDEX` (`0xFC`, QEMU `hw/ufs` quirk).
+    pub allow_qemu_query_reject: bool,
 }
 
 /// Tracks whether one regular LU may hold unflushed writes in its volatile write cache.

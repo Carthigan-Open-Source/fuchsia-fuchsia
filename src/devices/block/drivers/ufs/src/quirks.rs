@@ -21,7 +21,8 @@ pub struct HostQuirks {
     /// Intel host: 19.2 MHz `bRefClkFreq` and link timing workarounds.
     pub intel: bool,
     /// QEMU: skip UniPro attribute setup, power mode change, auto-hibernate, and all power
-    /// management (`LinkIdle`, runtime `Sleep`, suspend/resume).
+    /// management (`LinkIdle`, runtime `Sleep`, suspend/resume), and accept `OCS = 1` on
+    /// `Invalid INDEX` (`0xFC`) Unit Descriptor discovery queries.
     pub qemu: bool,
     /// Increment local `PA_TActivate` by 1 granularity unit after link startup on hosts whose reset
     /// default leaves too little PHY wake margin on hibernate exit.
