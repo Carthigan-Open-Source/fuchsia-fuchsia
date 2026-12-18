@@ -129,30 +129,55 @@ enum brcmf_fweh_event_code {
 #define BRCMF_EVENT_MSG_GROUP    0x04
 
 /* status field values in struct brcmf_event_msg */
-/* list of firmware events */
+/* list of firmware event status codes (matching WLC_E_STATUS_* values) */
 #define BRCMF_FWEH_EVENT_STATUS_LIST            \
-  X(BRCMF_E_STATUS_SUCCESS)                     \
-  X(BRCMF_E_STATUS_FAIL)                        \
-  X(BRCMF_E_STATUS_TIMEOUT)                     \
-  X(BRCMF_E_STATUS_NO_NETWORKS)                 \
-  X(BRCMF_E_STATUS_ABORT)                       \
-  X(BRCMF_E_STATUS_NO_ACK)                      \
-  X(BRCMF_E_STATUS_UNSOLICITED)                 \
-  X(BRCMF_E_STATUS_ATTEMPT)                     \
-  X(BRCMF_E_STATUS_PARTIAL)                     \
-  X(BRCMF_E_STATUS_NEWSCAN)                     \
-  X(BRCMF_E_STATUS_NEWASSOC)                    \
-  X(BRCMF_E_STATUS_11HQUIET)                    \
-  X(BRCMF_E_STATUS_SUPPRESS)                    \
-  X(BRCMF_E_STATUS_NOCHANS)                     \
-  X(BRCMF_E_STATUS_CS_ABORT)                    \
-  X(BRCMF_E_STATUS_ERROR)                                    
+  X(BRCMF_E_STATUS_SUCCESS, 0)                  \
+  X(BRCMF_E_STATUS_FAIL, 1)                     \
+  X(BRCMF_E_STATUS_TIMEOUT, 2)                  \
+  X(BRCMF_E_STATUS_NO_NETWORKS, 3)              \
+  X(BRCMF_E_STATUS_ABORT, 4)                    \
+  X(BRCMF_E_STATUS_NO_ACK, 5)                   \
+  X(BRCMF_E_STATUS_UNSOLICITED, 6)              \
+  X(BRCMF_E_STATUS_ATTEMPT, 7)                  \
+  X(BRCMF_E_STATUS_PARTIAL, 8)                  \
+  X(BRCMF_E_STATUS_NEWSCAN, 9)                  \
+  X(BRCMF_E_STATUS_NEWASSOC, 10)                \
+  X(BRCMF_E_STATUS_11HQUIET, 11)                \
+  X(BRCMF_E_STATUS_SUPPRESS, 12)                \
+  X(BRCMF_E_STATUS_NOCHANS, 13)                 \
+  X(BRCMF_E_STATUS_CS_ABORT, 15)                \
+  X(BRCMF_E_STATUS_ERROR, 16)
 
-#define X(EVENT_STATUS) EVENT_STATUS,
+#define X(EVENT_STATUS, VAL) EVENT_STATUS = (VAL),
 enum brcmf_fweh_event_status_t : uint32_t { BRCMF_FWEH_EVENT_STATUS_LIST };
 #undef X
 
 const char* brcmf_fweh_get_event_status_str(brcmf_fweh_event_status_t status);
+
+/* reason field values for PRUNE event (matching WLC_E_PRUNE_* values) */
+#define BRCMF_FWEH_PRUNE_REASON_LIST            \
+  X(BRCMF_E_PRUNE_ENCR_MISMATCH, 1)             \
+  X(BRCMF_E_PRUNE_BCAST_BSSID, 2)               \
+  X(BRCMF_E_PRUNE_MAC_DENY, 3)                  \
+  X(BRCMF_E_PRUNE_MAC_NA, 4)                    \
+  X(BRCMF_E_PRUNE_REG_PASSV, 5)                 \
+  X(BRCMF_E_PRUNE_SPCT_MGMT, 6)                 \
+  X(BRCMF_E_PRUNE_RADAR, 7)                     \
+  X(BRCMF_E_PRUNE_RSN_MISMATCH, 8)              \
+  X(BRCMF_E_PRUNE_NO_COMMON_RATES, 9)           \
+  X(BRCMF_E_PRUNE_BASIC_RATES, 10)              \
+  X(BRCMF_E_PRUNE_CIPHER_NA, 12)                \
+  X(BRCMF_E_PRUNE_KNOWN_STA, 13)                \
+  X(BRCMF_E_PRUNE_WDS_PEER, 15)                 \
+  X(BRCMF_E_PRUNE_QBSS_LOAD, 16)                \
+  X(BRCMF_E_PRUNE_HOME_AP, 17)                  \
+  X(BRCMF_E_PRUNE_AUTH_RESP_MAC, 20)
+
+#define X(PRUNE_REASON, VAL) PRUNE_REASON = (VAL),
+enum brcmf_fweh_prune_reason_t : uint32_t { BRCMF_FWEH_PRUNE_REASON_LIST };
+#undef X
+
+const char* brcmf_fweh_get_prune_reason_str(uint32_t reason);
 
 /* status field values for PSK_SUP event */
 #define BRCMF_E_STATUS_FWSUP_WAIT_M1   4

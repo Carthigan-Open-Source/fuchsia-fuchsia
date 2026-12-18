@@ -4,6 +4,8 @@
 
 #include <fidl/fuchsia.wlan.ieee80211/cpp/fidl.h>
 #include <fidl/fuchsia.wlan.stats/cpp/fidl.h>
+#include <lib/inspect/cpp/hierarchy.h>
+#include <lib/inspect/cpp/inspect.h>
 #include <zircon/errors.h>
 
 #include <cstring>
@@ -24,6 +26,7 @@
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim/sim.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim/test/sim_test.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/stats.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/test/device_inspect_test_utils.h"
 #include "src/devices/lib/broadcom/commands.h"
 #include "third_party/bcmdhd/crossdriver/wlioctl.h"
 
@@ -1625,19 +1628,113 @@ TEST_F(ConnectTest, AssocStatusAndReasonCodeMismatchHandling) {
   }
 }
 
-TEST_F(ConnectTest, SetSsidNoNetworksReturnsJoinFailure) {
+TEST_F(ConnectTest, SetSsidFailureStatusCodeMapping) {
   Init();
 
-  WithSimDevice([&](brcmfmac::SimDevice* device) {
-    brcmf_simdev* sim = device->GetSim();
-    sim->sim_fw->err_inj_.AddErrEventInjCmd(BRCMF_C_SET_SSID, BRCMF_E_SET_SSID,
-                                            BRCMF_E_STATUS_NO_NETWORKS,
-                                            wlan_ieee80211::StatusCode::kSuccess, 0,
-                                            client_ifc_.iface_id_);
-  });
-  context_.expected_results.push_back(wlan_ieee80211::StatusCode::kJoinFailure);
+  struct TestCase {
+    brcmf_fweh_event_status_t fw_status;
+    wlan_ieee80211::StatusCode fw_reason;
+    wlan_ieee80211::StatusCode expected_status_code;
+  };
+  const TestCase kTestCases[] = {
+      {BRCMF_E_STATUS_NO_NETWORKS, wlan_ieee80211::StatusCode::kSuccess,
+       wlan_ieee80211::StatusCode::kJoinFailure},
+      {BRCMF_E_STATUS_ABORT, wlan_ieee80211::StatusCode::kSuccess,
+       wlan_ieee80211::StatusCode::kCanceled},
+      {BRCMF_E_STATUS_TIMEOUT, wlan_ieee80211::StatusCode::kSuccess,
+       wlan_ieee80211::StatusCode::kResponseTimeout},
+      {BRCMF_E_STATUS_NO_ACK, wlan_ieee80211::StatusCode::kSuccess,
+       wlan_ieee80211::StatusCode::kNoAckFromPeer},
+      {BRCMF_E_STATUS_UNSOLICITED, wlan_ieee80211::StatusCode::kSuccess,
+       wlan_ieee80211::StatusCode::kUnexpectedResponse},
+      {BRCMF_E_STATUS_FAIL, wlan_ieee80211::StatusCode::kSuccess,
+       wlan_ieee80211::StatusCode::kInternalFailure},
+      {BRCMF_E_STATUS_NOCHANS, wlan_ieee80211::StatusCode::kSuccess,
+       wlan_ieee80211::StatusCode::kInternalFailure},
+      {BRCMF_E_STATUS_CS_ABORT, wlan_ieee80211::StatusCode::kSuccess,
+       wlan_ieee80211::StatusCode::kInternalFailure},
+      // SET_SSID e->reason is not an 802.11 StatusCode; non-zero e->reason (e.g. 1 on ABORT)
+      // must still map from e->status rather than being interpreted as an 802.11 StatusCode.
+      {BRCMF_E_STATUS_ABORT, wlan_ieee80211::StatusCode::kRefusedReasonUnspecified,
+       wlan_ieee80211::StatusCode::kCanceled},
+  };
 
-  env_->ScheduleNotification(std::bind(&ConnectTest::StartConnect, this), zx::msec(50));
+  size_t expected_count = 0;
+  for (const auto& tc : kTestCases) {
+    WithSimDevice([&](brcmfmac::SimDevice* device) {
+      brcmf_simdev* sim = device->GetSim();
+      sim->sim_fw->err_inj_.AddErrEventInjCmd(BRCMF_C_SET_SSID, BRCMF_E_SET_SSID, tc.fw_status,
+                                              tc.fw_reason, 0, client_ifc_.iface_id_);
+    });
+    context_.expected_results.push_back(tc.expected_status_code);
+
+    env_->ScheduleNotification(std::bind(&ConnectTest::StartConnect, this), zx::msec(50));
+    env_->Run(zx::sec(1));
+    expected_count++;
+    EXPECT_EQ(context_.connect_resp_count, expected_count);
+  }
+
+  // Only BRCMF_E_STATUS_NO_NETWORKS should increment no_network_fail; all other SET_SSID failures
+  // should increment other_fail.
+  fpromise::result<inspect::Hierarchy> hierarchy;
+  WithSimDevice(
+      [&](brcmfmac::SimDevice* device) { hierarchy = FetchHierarchy(device->GetInspector()); });
+  ASSERT_TRUE(hierarchy.is_ok());
+  auto* conn_metrics = hierarchy.value().GetByPath({"brcmfmac-phy", "connection-metrics"});
+  ASSERT_NOT_NULL(conn_metrics);
+  auto* no_network_fail =
+      conn_metrics->node().get_property<inspect::UintPropertyValue>("no_network_fail");
+  auto* other_fail = conn_metrics->node().get_property<inspect::UintPropertyValue>("other_fail");
+  ASSERT_NOT_NULL(no_network_fail);
+  ASSERT_NOT_NULL(other_fail);
+  EXPECT_EQ(no_network_fail->value(), 1U);
+  EXPECT_EQ(other_fail->value(), std::size(kTestCases) - 1U);
+}
+
+TEST_F(ConnectTest, PruneEventRegisteredAndHandled) {
+  Init();
+
+  // Verify BRCMF_E_PRUNE has a registered handler so brcmf_fweh_activate_events enables it in FW,
+  // and that it safely returns ZX_OK for interfaces with a null vif or AP role.
+  zx_status_t (*prune_handler)(struct brcmf_if*, const struct brcmf_event_msg*, void*) = nullptr;
+  WithSimDevice([&](brcmfmac::SimDevice* device) {
+    prune_handler = device->GetSim()->drvr->fweh.evt_handler[BRCMF_E_PRUNE];
+  });
+  ASSERT_NOT_NULL(prune_handler);
+
+  brcmf_event_msg prune_event = {
+      .event_code = BRCMF_E_PRUNE,
+      .status = BRCMF_E_STATUS_SUCCESS,
+      .reason = BRCMF_E_PRUNE_AUTH_RESP_MAC,
+  };
+  brcmf_if null_vif_ifp{};
+  EXPECT_EQ(prune_handler(&null_vif_ifp, &prune_event, nullptr), ZX_OK);
+
+  brcmf_cfg80211_vif ap_vif{};
+  ap_vif.wdev.iftype = wlan_common::WlanMacRole::kAp;
+  brcmf_if ap_ifp{};
+  ap_ifp.vif = &ap_vif;
+  EXPECT_EQ(prune_handler(&ap_ifp, &prune_event, nullptr), ZX_OK);
+
+  // Receiving PRUNE events (both known and unknown reason codes) during a connect attempt should
+  // be logged cleanly without disrupting the connection.
+  simulation::FakeAp ap(env_.get(), kDefaultBssid, kDefaultSsid, kDefaultChannel,
+                        fuchsia_wlan_ieee80211::wire::ChannelBandwidth::kCbw20, 0);
+  aps_.push_back(&ap);
+
+  context_.expected_results.push_front(wlan_ieee80211::StatusCode::kSuccess);
+
+  env_->ScheduleNotification(std::bind(&ConnectTest::StartConnect, this), zx::msec(10));
+  env_->ScheduleNotification(
+      [this]() {
+        WithSimDevice([](brcmfmac::SimDevice* device) {
+          device->GetSim()->sim_fw->TriggerFirmwarePruneEvent(BRCMF_E_STATUS_SUCCESS,
+                                                              BRCMF_E_PRUNE_RSN_MISMATCH);
+          device->GetSim()->sim_fw->TriggerFirmwarePruneEvent(BRCMF_E_STATUS_SUCCESS, 27);
+        });
+      },
+      zx::msec(15));
+
   env_->Run(kTestDuration);
 
   EXPECT_EQ(context_.connect_resp_count, 1U);
