@@ -918,7 +918,7 @@ group("fshost_storage") {
 }
 
 group("fshost_storage_host_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_storage_host_gpt_fvm_minfs") {
@@ -934,7 +934,7 @@ group("fshost_storage_host_fvm_minfs") {
 }
 
 group("fshost_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_gpt_fvm_minfs") {
@@ -950,7 +950,7 @@ group("fshost_fvm") {
 }
 
 group("fshost_fvm_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_provision_fxfs") {
@@ -962,7 +962,7 @@ group("fshost_fvm_minfs") {
 }
 
 group("fshost_fvm_minfs_migration") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_fvm_f2fs") {
