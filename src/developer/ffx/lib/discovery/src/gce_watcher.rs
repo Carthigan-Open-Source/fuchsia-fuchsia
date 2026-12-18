@@ -31,6 +31,8 @@ pub struct GceInstanceData {
     pub reverse_ports: Vec<u16>,
     #[serde(default)]
     pub serial_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_nested_virtualization: Option<bool>,
 }
 
 impl GceInstanceData {
@@ -463,6 +465,7 @@ mod tests {
             ssh_port: 2222,
             reverse_ports: vec![],
             serial_number: None,
+            enable_nested_virtualization: None,
         };
         assert!(!data.is_running());
         assert!(data.to_target_handle().is_none());
@@ -561,6 +564,7 @@ mod tests {
             ssh_port: 2222,
             reverse_ports: vec![8083],
             serial_number: Some("GC-123".to_string()),
+            enable_nested_virtualization: None,
         };
 
         instance.write(&env.context, &data).unwrap();
@@ -568,6 +572,62 @@ mod tests {
 
         let read_data = instance.read(&env.context).unwrap().expect("instance read");
         assert_eq!(read_data, data);
+    }
+
+    #[fuchsia::test]
+    fn test_gce_instance_data_nested_virtualization_serialization_and_compat() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
+            .build()
+            .expect("test env");
+
+        // Legacy instance JSON without `enable_nested_virtualization` deserializes cleanly.
+        let legacy_json = r#"{
+            "instance_name": "legacy-vm",
+            "project": "test-proj",
+            "zone": "us-central1-a",
+            "pid": 12345,
+            "ssh_port": 2222,
+            "reverse_ports": [8083],
+            "serial_number": "GC-LEGACY"
+        }"#;
+        let legacy: GceInstanceData =
+            serde_json::from_str(legacy_json).expect("deserialize legacy instance data");
+        assert_eq!(legacy.enable_nested_virtualization, None);
+
+        // `None` is omitted during serialization.
+        let omitted_json = serde_json::to_string(&legacy).expect("serialize legacy");
+        assert!(
+            !omitted_json.contains("enable_nested_virtualization"),
+            "unexpected field in {omitted_json}"
+        );
+
+        // `Some(true)` and `Some(false)` persist through write/read round-trips.
+        for expected in [true, false] {
+            let inst = Instance::new("test-proj", "us-central1-a", "nested-vm").unwrap();
+            let data = GceInstanceData {
+                instance_name: "nested-vm".to_string(),
+                project: "test-proj".to_string(),
+                zone: "us-central1-a".to_string(),
+                pid: 12345,
+                ssh_port: 2222,
+                reverse_ports: vec![8083],
+                serial_number: Some("GC-NESTED".to_string()),
+                enable_nested_virtualization: Some(expected),
+            };
+            inst.write(&env.context, &data).expect("write instance data");
+            let raw = std::fs::read_to_string(inst.to_path(temp.path())).expect("read raw json");
+            let raw_val: serde_json::Value =
+                serde_json::from_str(&raw).expect("parse raw instance json");
+            assert_eq!(
+                raw_val.get("enable_nested_virtualization"),
+                Some(&serde_json::json!(expected)),
+                "raw json missing expected value: {raw}"
+            );
+            let loaded = inst.read(&env.context).unwrap().expect("read instance data");
+            assert_eq!(loaded, data);
+        }
     }
 
     #[fuchsia::test]

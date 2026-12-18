@@ -25,6 +25,8 @@ pub struct InstanceDetails {
     pub internal_ip: Option<String>,
     pub external_ip: Option<String>,
     pub serial_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_nested_virtualization: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creation_timestamp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +42,7 @@ impl InstanceDetails {
     ) -> Self {
         let internal_ip = inst.internal_ip().map(ToString::to_string);
         let external_ip = inst.external_ip().map(ToString::to_string);
+        let enable_nested_virtualization = Some(inst.is_nested_virtualization_enabled());
         Self {
             name: inst.name,
             status: inst.status,
@@ -49,6 +52,7 @@ impl InstanceDetails {
             internal_ip,
             external_ip,
             serial_endpoint,
+            enable_nested_virtualization,
             creation_timestamp: inst.creation_timestamp,
             self_link: inst.self_link,
         }
@@ -117,6 +121,12 @@ fn output_instance(
         table.add_row(row!["Internal IP:", details.internal_ip.as_deref().unwrap_or("-")]);
         table.add_row(row!["External IP:", details.external_ip.as_deref().unwrap_or("-")]);
         table.add_row(row!["Serial Gateway:", &details.serial_endpoint]);
+        if let Some(enabled) = details.enable_nested_virtualization {
+            table.add_row(row![
+                "Nested Virtualization:",
+                if enabled { "enabled" } else { "disabled" }
+            ]);
+        }
         if let Some(ref created) = details.creation_timestamp {
             table.add_row(row!["Created At:", created]);
         }
@@ -131,7 +141,7 @@ fn output_instance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ffx_gce::models::{AccessConfig, NetworkInterface};
+    use ffx_gce::models::{AccessConfig, AdvancedMachineFeatures, NetworkInterface};
     use ffx_writer::{Format, TestBuffers};
 
     fn sample_instance() -> Instance {
@@ -181,6 +191,7 @@ mod tests {
         assert_eq!(parsed.internal_ip.as_deref(), Some("10.128.0.2"));
         assert_eq!(parsed.external_ip.as_deref(), Some("34.120.10.20"));
         assert_eq!(parsed.serial_endpoint, "us-central1-ssh-serialport.googleapis.com:9600");
+        assert_eq!(parsed.enable_nested_virtualization, Some(false));
         assert_eq!(parsed.creation_timestamp.as_deref(), Some("2026-09-11T12:00:00.000-07:00"));
         assert_eq!(parsed.self_link.as_deref(), Some("https://compute.googleapis.com/..."));
     }
@@ -196,15 +207,66 @@ mod tests {
         let (stdout, stderr) = test_buffers.into_strings();
         assert!(stderr.is_empty());
         assert!(stdout.contains("Instance Details:"));
-        assert!(stdout.contains("Name:            test-vm"));
-        assert!(stdout.contains("Status:          RUNNING"));
-        assert!(stdout.contains("Machine Type:    zones/us-central1-a/machineTypes/n2-standard-4"));
-        assert!(stdout.contains("Zone:            us-central1-a"));
-        assert!(stdout.contains("Project:         test-proj"));
-        assert!(stdout.contains("Internal IP:     10.128.0.2"));
-        assert!(stdout.contains("External IP:     34.120.10.20"));
-        assert!(stdout.contains("Serial Gateway:  us-central1-ssh-serialport.googleapis.com:9600"));
-        assert!(stdout.contains("Created At:      2026-09-11T12:00:00.000-07:00"));
-        assert!(stdout.contains("Self Link:       https://compute.googleapis.com/..."));
+        assert!(stdout.contains("Name:                   test-vm"));
+        assert!(stdout.contains("Status:                 RUNNING"));
+        assert!(
+            stdout
+                .contains("Machine Type:           zones/us-central1-a/machineTypes/n2-standard-4")
+        );
+        assert!(stdout.contains("Zone:                   us-central1-a"));
+        assert!(stdout.contains("Project:                test-proj"));
+        assert!(stdout.contains("Internal IP:            10.128.0.2"));
+        assert!(stdout.contains("External IP:            34.120.10.20"));
+        assert!(
+            stdout
+                .contains("Serial Gateway:         us-central1-ssh-serialport.googleapis.com:9600")
+        );
+        assert!(stdout.contains("Nested Virtualization:  disabled"));
+        assert!(stdout.contains("Created At:             2026-09-11T12:00:00.000-07:00"));
+        assert!(stdout.contains("Self Link:              https://compute.googleapis.com/..."));
+    }
+
+    #[fuchsia::test]
+    fn test_output_instance_nested_virtualization_enabled() {
+        let mut inst = sample_instance();
+        inst.advanced_machine_features =
+            Some(AdvancedMachineFeatures { enable_nested_virtualization: Some(true) });
+        let details = InstanceDetails::from_instance(
+            inst,
+            "test-proj".to_string(),
+            "us-central1-a".to_string(),
+            "us-central1-ssh-serialport.googleapis.com:9600".to_string(),
+        );
+        assert_eq!(details.enable_nested_virtualization, Some(true));
+
+        let json_bufs = TestBuffers::default();
+        let mut json_writer = MachineWriter::new_test(Some(Format::Json), &json_bufs);
+        output_instance(&details, &mut json_writer).unwrap();
+        let (json_out, _) = json_bufs.into_strings();
+        assert!(json_out.contains("\"enableNestedVirtualization\":true"), "{json_out}");
+        let parsed: InstanceDetails = serde_json::from_str(&json_out).expect("valid json output");
+        assert_eq!(parsed.enable_nested_virtualization, Some(true));
+
+        let text_bufs = TestBuffers::default();
+        let mut text_writer = MachineWriter::new_test(None, &text_bufs);
+        output_instance(&details, &mut text_writer).unwrap();
+        let (text_out, _) = text_bufs.into_strings();
+        assert!(text_out.contains("Nested Virtualization:  enabled"), "{text_out}");
+
+        // Legacy JSON without `enableNestedVirtualization` deserializes cleanly to `None`.
+        let legacy: InstanceDetails = serde_json::from_str(
+            r#"{
+                "name": "legacy-vm",
+                "status": "RUNNING",
+                "machineType": "n2-standard-4",
+                "zone": "us-central1-a",
+                "project": "test-proj",
+                "internalIp": "10.128.0.2",
+                "externalIp": null,
+                "serialEndpoint": "us-central1-ssh-serialport.googleapis.com:9600"
+            }"#,
+        )
+        .expect("deserialize legacy InstanceDetails");
+        assert_eq!(legacy.enable_nested_virtualization, None);
     }
 }
