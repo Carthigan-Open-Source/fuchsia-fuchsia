@@ -22,7 +22,6 @@ _HOST_PORT = 15000
 class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
     """ADB transport functional tests."""
 
-    dut: android_device.AndroidDevice
     adb: adb_transport.Adb
 
     async def setup_class(self) -> None:
