@@ -189,6 +189,11 @@ impl AioContextInner {
         }
     }
 
+    fn emit_event(&self, event: io_event, eventfd: Option<WeakFileHandle>) {
+        self.results.enqueue(event);
+        signal_eventfd(eventfd);
+    }
+
     fn stop(&self, cancel_writes: bool) {
         let (wait_read, wait_write) = self.operations.stop(cancel_writes);
         self.operations.wait_for_completing_reads();
@@ -261,16 +266,18 @@ impl AioContextInner {
         validated: ValidatedIocb,
     ) -> Result<(), Errno> {
         let worker_type = validated.op_type.worker_type();
-        let async_id = self.operations.reserve_async_slot(
-            worker_type,
-            Arc::clone(&validated.file),
-            validated.iocb_addr,
-        )?;
-        let effective_offset =
-            if validated.file.ops().is_seekable() { Some(validated.offset) } else { None };
         let id = validated.id;
         let iocb_addr = validated.iocb_addr;
         let eventfd = validated.eventfd.clone();
+        let async_id = self.operations.reserve_async_slot(
+            worker_type,
+            id,
+            Arc::clone(&validated.file),
+            iocb_addr,
+            eventfd.clone(),
+        )?;
+        let effective_offset =
+            if validated.file.ops().is_seekable() { Some(validated.offset) } else { None };
         let weak_inner = Arc::downgrade(self);
         let make_complete = |eventfd_for_cb: Option<WeakFileHandle>| {
             let weak_inner = Weak::clone(&weak_inner);
@@ -348,19 +355,27 @@ impl AioContextInner {
 
         match submit_res {
             Ok(Some(canceler)) => {
-                self.operations.activate_async_slot(async_id, canceler);
+                if let Some((event, eventfd)) =
+                    self.operations.activate_async_slot(async_id, canceler)
+                {
+                    self.emit_event(event, eventfd);
+                }
                 Ok(())
             }
             Ok(None) => {
                 // Build the fallback operation outside `AioPendingOperationsLock` so write buffer
                 // snapshots never read user memory while holding the queue lock.
                 let op = validated.into_sync_operation(mm);
-                if let Some(should_spawn) =
-                    self.operations.convert_unused_async_slot_to_sync(async_id, op)?
-                {
-                    if should_spawn {
-                        self.spawn_worker_for(current_task, worker_type);
+                match self.operations.convert_unused_async_slot_to_sync(async_id, op)? {
+                    SyncConversion::SpawnWorker(should_spawn) => {
+                        if should_spawn {
+                            self.spawn_worker_for(current_task, worker_type);
+                        }
                     }
+                    SyncConversion::Canceled(Some((event, eventfd))) => {
+                        self.emit_event(event, eventfd);
+                    }
+                    SyncConversion::Canceled(None) => {}
                 }
                 Ok(())
             }
@@ -379,9 +394,14 @@ impl AioContextInner {
         eventfd: Option<WeakFileHandle>,
         result: Result<SyscallResult, Errno>,
     ) {
-        if self.operations.finish_async_slot(async_id) {
-            self.results.enqueue(make_io_event(id, iocb_addr, result));
-            signal_eventfd(eventfd);
+        match self.operations.finish_async_slot(async_id, result.is_ok()) {
+            FinishAsyncSlot::EmitResult => {
+                self.emit_event(make_io_event(id, iocb_addr, result), eventfd);
+            }
+            FinishAsyncSlot::Canceled((event, cancel_eventfd)) => {
+                self.emit_event(event, cancel_eventfd);
+            }
+            FinishAsyncSlot::Suppress => {}
         }
     }
 
@@ -395,15 +415,17 @@ impl AioContextInner {
     ) {
         let (should_emit, waiters) = self.operations.finish_async_read_completion(async_id);
         if should_emit {
-            self.results.enqueue(make_io_event(id, iocb_addr, result));
-            signal_eventfd(eventfd);
+            self.emit_event(make_io_event(id, iocb_addr, result), eventfd);
         }
         OperationQueue::signal_completing_read_waiters(waiters);
     }
 
     fn cancel(self: &Arc<Self>, control_block: iocb, iocb_addr: IocbPtr) -> Result<(), Errno> {
         let op_type: OpType = (control_block.aio_lio_opcode as u32).try_into()?;
-        self.operations.remove(op_type.worker_type(), iocb_addr)
+        if let Some((event, eventfd)) = self.operations.remove(op_type.worker_type(), iocb_addr)? {
+            self.emit_event(event, eventfd);
+        }
+        Ok(())
     }
 
     /// Lazily spawns the fallback worker for `worker_type` on the first synchronous submission,
@@ -420,9 +442,7 @@ impl AioContextInner {
             let worker = inner.worker_for(worker_type);
             worker.record_current_thread();
             let _guard = scopeguard::guard((), |_| {
-                if matches!(worker_type, WorkerType::Read) {
-                    current_task.write().set_flags(TaskFlags::WORK_CANCELLED, false);
-                }
+                current_task.write().set_flags(TaskFlags::WORK_CANCELLED, false);
                 worker.signal();
             });
             current_task
@@ -441,13 +461,15 @@ impl AioContextInner {
         {
             let result = op.execute(current_task);
             // Reclaim the in-flight sync slot before publishing the completion event so
-            // `max_operations` reflects completed work immediately. For read workers, this also
-            // clears `active_read_task` and resets `WORK_CANCELLED` before eventfd notifications
-            // and `trigger_delayed_releaser()` / `FileOps::close`.
-            self.operations.finish_active_sync_op(current_task, worker_type);
-            if let Some(result) = result {
-                self.results.enqueue(op.complete(result));
-                signal_eventfd(op.eventfd.clone());
+            // `max_operations` reflects completed work immediately. This also clears the active
+            // worker task and resets `WORK_CANCELLED` for both read and write workers before
+            // eventfd notifications and `trigger_delayed_releaser()` / `FileOps::close`.
+            let should_emit = self.operations.finish_active_sync_op(current_task, worker_type);
+            if should_emit {
+                if let Some(result) = result {
+                    let event = op.complete(result);
+                    self.emit_event(event, op.eventfd.take());
+                }
             }
             drop(op);
             // Release closed files immediately instead of waiting for the worker thread to exit.
@@ -684,22 +706,43 @@ enum AsyncSlotState {
     Completing {
         thread_id: std::thread::ThreadId,
     },
-    CancelRequested,
+    /// Cancellation was requested while `Submitting`. `emit_event` is true only for user
+    /// `io_cancel` requests so silent teardown cancellations never enqueue an `io_event`.
+    CancelRequested {
+        emit_event: bool,
+    },
+}
+
+type CanceledEvent = (io_event, Option<WeakFileHandle>);
+
+enum SyncConversion {
+    SpawnWorker(bool),
+    Canceled(Option<CanceledEvent>),
+}
+
+enum FinishAsyncSlot {
+    EmitResult,
+    Canceled(CanceledEvent),
+    Suppress,
 }
 
 struct ActiveAsyncOp {
     worker_type: WorkerType,
+    id: u64,
     file: FileHandle,
     iocb_addr: IocbPtr,
+    eventfd: Option<WeakFileHandle>,
     state: AsyncSlotState,
 }
 
 impl ActiveAsyncOp {
-    fn cancel_and_release(self) {
-        if let AsyncSlotState::Active(canceler) = self.state {
+    fn cancel_and_release(self) -> CanceledEvent {
+        let Self { id, iocb_addr, eventfd, file, state, .. } = self;
+        if let AsyncSlotState::Active(canceler) = state {
             canceler.cancel();
         }
-        drop(self.file);
+        drop(file);
+        (make_io_event(id, iocb_addr, error!(ECANCELED)), eventfd)
     }
 
     fn detach_and_release(self) {
@@ -727,6 +770,7 @@ struct PendingOperations {
     active_async_ops: BTreeMap<u64, ActiveAsyncOp>,
     completing_read_waiters: Vec<Arc<zx::Event>>,
     active_read_task: Weak<Task>,
+    active_write_task: Weak<Task>,
 }
 
 impl PendingOperations {
@@ -779,8 +823,10 @@ impl OperationQueue {
     fn reserve_async_slot(
         &self,
         worker_type: WorkerType,
+        id: u64,
         file: FileHandle,
         iocb_addr: IocbPtr,
+        eventfd: Option<WeakFileHandle>,
     ) -> Result<u64, Errno> {
         let mut pending = self.pending.lock();
         if pending.is_stopped {
@@ -793,16 +839,27 @@ impl OperationQueue {
         pending.next_async_id = pending.next_async_id.wrapping_add(1);
         pending.active_async_ops.insert(
             async_id,
-            ActiveAsyncOp { worker_type, file, iocb_addr, state: AsyncSlotState::Submitting },
+            ActiveAsyncOp {
+                worker_type,
+                id,
+                file,
+                iocb_addr,
+                eventfd,
+                state: AsyncSlotState::Submitting,
+            },
         );
         Ok(async_id)
     }
 
-    fn activate_async_slot(&self, async_id: u64, canceler: AsyncIoCanceler) {
+    fn activate_async_slot(
+        &self,
+        async_id: u64,
+        canceler: AsyncIoCanceler,
+    ) -> Option<CanceledEvent> {
         enum Action {
             None,
             DropCanceler(AsyncIoCanceler),
-            CancelNow(AsyncIoCanceler, FileHandle),
+            CancelNow(AsyncIoCanceler, ActiveAsyncOp, bool),
         }
         let action = {
             let mut pending = self.pending.lock();
@@ -812,9 +869,9 @@ impl OperationQueue {
                         entry.get_mut().state = AsyncSlotState::Active(canceler);
                         Action::None
                     }
-                    AsyncSlotState::CancelRequested => {
+                    AsyncSlotState::CancelRequested { emit_event } => {
                         let removed = entry.remove();
-                        Action::CancelNow(canceler, removed.file)
+                        Action::CancelNow(canceler, removed, emit_event)
                     }
                     AsyncSlotState::Completing { .. } => Action::DropCanceler(canceler),
                     AsyncSlotState::Active(_) => unreachable!("async slot activated twice"),
@@ -825,11 +882,15 @@ impl OperationQueue {
             }
         };
         match action {
-            Action::None => {}
-            Action::DropCanceler(canceler) => drop(canceler),
-            Action::CancelNow(canceler, file) => {
-                canceler.cancel();
-                drop(file);
+            Action::None => None,
+            Action::DropCanceler(canceler) => {
+                drop(canceler);
+                None
+            }
+            Action::CancelNow(canceler, mut removed, emit_event) => {
+                removed.state = AsyncSlotState::Active(canceler);
+                let canceled = removed.cancel_and_release();
+                emit_event.then_some(canceled)
             }
         }
     }
@@ -837,28 +898,35 @@ impl OperationQueue {
     /// Atomically converts a reserved `Submitting` slot into a queued synchronous fallback
     /// operation when `FileOps::async_*` returns `Ok(None)`, preserving `ops_len()` without a gap.
     ///
-    /// Returns `Ok(None)` if `io_cancel` already marked the slot `CancelRequested`, `Ok(Some(true))`
-    /// if the fallback worker thread must be spawned for the first time, or `Err(EINVAL)` if the
-    /// context was stopped concurrently.
+    /// Returns `SyncConversion::Canceled(...)` if the slot was already marked `CancelRequested`
+    /// (carrying the deferred `ECANCELED` event when requested by user `io_cancel`),
+    /// `SyncConversion::SpawnWorker(should_spawn)` when queued for fallback execution, or
+    /// `Err(EINVAL)` if the context was stopped concurrently.
     fn convert_unused_async_slot_to_sync(
         &self,
         async_id: u64,
         op: IoOperation,
-    ) -> Result<Option<bool>, Errno> {
+    ) -> Result<SyncConversion, Errno> {
         let worker_type = op.worker_type();
         let (result, drop_active, drop_op) = {
             let mut pending = self.pending.lock();
             match pending.active_async_ops.remove(&async_id) {
-                Some(active_op) => {
-                    if matches!(active_op.state, AsyncSlotState::CancelRequested) {
-                        (Ok(None), Some(active_op), Some(op))
+                Some(mut active_op) => {
+                    if let AsyncSlotState::CancelRequested { emit_event } = active_op.state {
+                        let canceled = emit_event.then(|| {
+                            (
+                                make_io_event(active_op.id, active_op.iocb_addr, error!(ECANCELED)),
+                                active_op.eventfd.take(),
+                            )
+                        });
+                        (Ok(SyncConversion::Canceled(canceled)), Some(active_op), Some(op))
                     } else if pending.is_stopped {
                         (error!(EINVAL), Some(active_op), Some(op))
                     } else {
                         pending.ops_for(worker_type).push_back(op);
                         let should_spawn =
                             !std::mem::replace(pending.worker_spawned_mut(worker_type), true);
-                        (Ok(Some(should_spawn)), Some(active_op), None)
+                        (Ok(SyncConversion::SpawnWorker(should_spawn)), Some(active_op), None)
                     }
                 }
                 None => (error!(EINVAL), None, Some(op)),
@@ -866,7 +934,7 @@ impl OperationQueue {
         };
         drop(drop_active);
         drop(drop_op);
-        if matches!(result, Ok(Some(_))) {
+        if matches!(result, Ok(SyncConversion::SpawnWorker(_))) {
             self.waiters_for(worker_type).notify_unordered_count(1);
         }
         result
@@ -886,7 +954,7 @@ impl OperationQueue {
                     &mut op.state,
                     AsyncSlotState::Completing { thread_id: std::thread::current().id() },
                 )),
-                AsyncSlotState::CancelRequested | AsyncSlotState::Completing { .. } => None,
+                AsyncSlotState::CancelRequested { .. } | AsyncSlotState::Completing { .. } => None,
             }
         };
         let began = old_state.is_some();
@@ -934,20 +1002,33 @@ impl OperationQueue {
         }
     }
 
-    fn finish_async_slot(&self, async_id: u64) -> bool {
-        let (removed, should_emit) = {
+    fn finish_async_slot(&self, async_id: u64, succeeded: bool) -> FinishAsyncSlot {
+        let (removed, outcome) = {
             let mut pending = self.pending.lock();
-            let removed = pending.active_async_ops.remove(&async_id);
-            let should_emit = match &removed {
-                Some(op) => {
-                    !pending.is_stopped && !matches!(op.state, AsyncSlotState::CancelRequested)
-                }
-                None => false,
+            let mut removed = pending.active_async_ops.remove(&async_id);
+            let outcome = match &mut removed {
+                Some(op) => match op.state {
+                    AsyncSlotState::CancelRequested { emit_event } => {
+                        if !emit_event {
+                            FinishAsyncSlot::Suppress
+                        } else if succeeded {
+                            FinishAsyncSlot::EmitResult
+                        } else {
+                            FinishAsyncSlot::Canceled((
+                                make_io_event(op.id, op.iocb_addr, error!(ECANCELED)),
+                                op.eventfd.take(),
+                            ))
+                        }
+                    }
+                    _ if !pending.is_stopped => FinishAsyncSlot::EmitResult,
+                    _ => FinishAsyncSlot::Suppress,
+                },
+                None => FinishAsyncSlot::Suppress,
             };
-            (removed, should_emit)
+            (removed, outcome)
         };
         drop(removed);
-        should_emit
+        outcome
     }
 
     /// Enqueues a fallback synchronous operation, returning `Ok(true)` if the corresponding
@@ -984,14 +1065,14 @@ impl OperationQueue {
             for (async_id, mut op) in std::mem::take(&mut pending.active_async_ops) {
                 let should_cancel = cancel_writes || op.worker_type == WorkerType::Read;
                 match op.state {
-                    AsyncSlotState::CancelRequested | AsyncSlotState::Completing { .. } => {
+                    AsyncSlotState::CancelRequested { .. } | AsyncSlotState::Completing { .. } => {
                         retained_async.insert(async_id, op);
                     }
                     AsyncSlotState::Submitting if should_cancel => {
                         // Keep the slot marked `CancelRequested` until `activate_async_slot` runs
                         // so the canceler returned by the in-flight `submit` is invoked
-                        // immediately.
-                        op.state = AsyncSlotState::CancelRequested;
+                        // immediately without emitting an `io_event`.
+                        op.state = AsyncSlotState::CancelRequested { emit_event: false };
                         retained_async.insert(async_id, op);
                     }
                     _ => {
@@ -1003,6 +1084,12 @@ impl OperationQueue {
             if let Some(task) = std::mem::take(&mut pending.active_read_task).upgrade() {
                 task.write().set_flags(TaskFlags::WORK_CANCELLED, true);
                 task.interrupt();
+            }
+            if cancel_writes {
+                if let Some(task) = std::mem::take(&mut pending.active_write_task).upgrade() {
+                    task.write().set_flags(TaskFlags::WORK_CANCELLED, true);
+                    task.interrupt();
+                }
             }
             (
                 read_ops,
@@ -1026,13 +1113,17 @@ impl OperationQueue {
         (wait_read, wait_write)
     }
 
-    fn finish_active_sync_op(&self, current_task: &CurrentTask, worker_type: WorkerType) {
+    fn finish_active_sync_op(&self, current_task: &CurrentTask, worker_type: WorkerType) -> bool {
         let mut pending = self.pending.lock();
         pending.in_flight_sync_ops = pending.in_flight_sync_ops.saturating_sub(1);
-        if matches!(worker_type, WorkerType::Read) {
-            pending.active_read_task = Default::default();
-            current_task.write().set_flags(TaskFlags::WORK_CANCELLED, false);
+        match worker_type {
+            WorkerType::Read => pending.active_read_task = Default::default(),
+            WorkerType::Write => pending.active_write_task = Default::default(),
         }
+        let mut task_state = current_task.write();
+        let was_cancelled = task_state.base.flags().contains(TaskFlags::WORK_CANCELLED);
+        task_state.set_flags(TaskFlags::WORK_CANCELLED, false);
+        !was_cancelled
     }
 
     fn dequeue(&self, current_task: &CurrentTask, worker_type: WorkerType) -> Option<IoAction> {
@@ -1052,6 +1143,7 @@ impl OperationQueue {
             }
             WorkerType::Write => {
                 if let Some(op) = pending.write_ops.pop_front() {
+                    pending.active_write_task = current_task.weak_task();
                     pending.in_flight_sync_ops += 1;
                     return Some(IoAction::Op(op));
                 }
@@ -1063,7 +1155,11 @@ impl OperationQueue {
         }
     }
 
-    fn remove(&self, worker_type: WorkerType, iocb_addr: IocbPtr) -> Result<(), Errno> {
+    fn remove(
+        &self,
+        worker_type: WorkerType,
+        iocb_addr: IocbPtr,
+    ) -> Result<Option<CanceledEvent>, Errno> {
         enum RemovedOp {
             Queued(IoOperation),
             Async(ActiveAsyncOp),
@@ -1088,7 +1184,7 @@ impl OperationQueue {
                         return None;
                     }
                     match op.state {
-                        AsyncSlotState::CancelRequested => None,
+                        AsyncSlotState::CancelRequested { .. } => None,
                         AsyncSlotState::Completing { .. } => {
                             saw_completing = true;
                             None
@@ -1102,7 +1198,8 @@ impl OperationQueue {
                 match pending.active_async_ops.entry(async_id) {
                     Entry::Occupied(mut entry) => {
                         if matches!(entry.get().state, AsyncSlotState::Submitting) {
-                            entry.get_mut().state = AsyncSlotState::CancelRequested;
+                            entry.get_mut().state =
+                                AsyncSlotState::CancelRequested { emit_event: true };
                             RemovedOp::MarkedCancelRequested
                         } else {
                             RemovedOp::Async(entry.remove())
@@ -1112,16 +1209,20 @@ impl OperationQueue {
                 }
             }
         };
-        // TODO(https://fxbug.dev/297433877): Canceled async operations are removed immediately
-        // and any late backend completion is suppressed, returning `Ok(())` without queuing an
-        // `io_event` (matching queued-operation cancellation). Full async `io_cancel` semantics
-        // return `EINPROGRESS` and deliver a cancellation `io_event` via the completion ring.
+        // Queued and active async operations release their resources before returning the
+        // `ECANCELED` event to enqueue. Slots still in `Submitting` defer emission until
+        // `activate_async_slot`, `convert_unused_async_slot_to_sync`, or `finish_async_slot`
+        // finishes canceling and releasing the slot.
         match removed {
-            RemovedOp::Queued(op) => drop(op),
-            RemovedOp::Async(op) => op.cancel_and_release(),
-            RemovedOp::MarkedCancelRequested => {}
+            RemovedOp::Queued(mut op) => {
+                let eventfd = op.eventfd.take();
+                let event = op.complete(error!(ECANCELED));
+                drop(op);
+                Ok(Some((event, eventfd)))
+            }
+            RemovedOp::Async(op) => Ok(Some(op.cancel_and_release())),
+            RemovedOp::MarkedCancelRequested => Ok(None),
         }
-        Ok(())
     }
 
     fn block_until_dequeue(
@@ -1174,14 +1275,16 @@ mod tests {
     };
     use crate::task::Waiter;
     use crate::testing::{map_memory, spawn_kernel_and_run};
+    use crate::vfs::eventfd::{EventFdType, new_eventfd};
     use crate::vfs::{
-        Anon, FdFlags, FileObject, FileObjectState, FileOps, OutputBuffer, fileops_impl_dataless,
-        fileops_impl_noop_sync, fileops_impl_seekless, with_iovec_segments,
+        Anon, FdFlags, FileObject, FileObjectState, FileOps, OutputBuffer, VecOutputBuffer,
+        fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekless, with_iovec_segments,
     };
     use starnix_sync::{Mutex, PipeLock};
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::user_address::{UserAddress, UserRef};
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, MADV_DONTFORK};
+    use zerocopy::IntoBytes;
 
     struct TestSinkFile {
         written: Arc<Mutex<Vec<u8>>>,
@@ -3079,13 +3182,19 @@ mod tests {
             let aio_ctx =
                 current_task.mm().unwrap().get_aio_context(ctx_id.into()).expect("aio_ctx");
 
-            // 1. io_cancel before complete_with suppresses both writer execution and io_event.
+            // 1. io_cancel before complete_with suppresses writer execution and delivers exactly
+            // one ECANCELED io_event through the ring and eventfd.
+            let eventfd = new_eventfd(current_task, 0, EventFdType::Counter, false);
+            let eventfd_fd =
+                current_task.add_file(eventfd.clone(), FdFlags::empty()).expect("add eventfd");
             let cb_canceled = iocb {
                 aio_fildes: fd.raw() as u32,
                 aio_lio_opcode: IOCB_CMD_PREAD as u16,
                 aio_buf: page.ptr() as u64,
                 aio_nbytes: 16,
                 aio_data: 0xcc01,
+                aio_flags: IOCB_FLAG_RESFD,
+                aio_resfd: eventfd_fd.raw() as u32,
                 ..Default::default()
             };
             aio_ctx.submit(current_task, cb_canceled, iocb_ref1).expect("submit canceled");
@@ -3102,7 +3211,13 @@ mod tests {
             let events = aio_ctx
                 .get_events(current_task, 0, 4, zx::MonotonicInstant::INFINITE_PAST)
                 .expect("get_events");
-            assert!(events.is_empty());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, 0xcc01);
+            assert_eq!(events[0].obj, iocb_ref1.addr().ptr() as u64);
+            assert_eq!(events[0].res, errno!(ECANCELED).return_value() as i64);
+            let mut eventfd_value = VecOutputBuffer::new(std::mem::size_of::<u64>());
+            eventfd.read(current_task, &mut eventfd_value).expect("read eventfd");
+            assert_eq!(eventfd_value.data(), 1u64.as_bytes());
 
             // 2. While a completion callback is actively writing (`Completing`), `io_cancel`
             // returns `EAGAIN`, and `destroy()` waits until the callback finishes writing.
@@ -3185,6 +3300,7 @@ mod tests {
         AcceptAfterGate,
         FallbackNoneAfterGate,
         InlineComplete,
+        CompleteOkAfterGate,
     }
 
     struct TestSubmittingRaceFile {
@@ -3259,6 +3375,7 @@ mod tests {
                     completer.disarm();
                     Ok(None)
                 }
+                SubmittingRaceMode::CompleteOkAfterGate => unreachable!(),
             }
         }
 
@@ -3297,6 +3414,15 @@ mod tests {
                     let mut completer = completer;
                     completer.disarm();
                     Ok(None)
+                }
+                SubmittingRaceMode::CompleteOkAfterGate => {
+                    let n = data.drain();
+                    let _ = self.entered.signal(zx::Signals::NONE, zx::Signals::USER_0);
+                    self.resume
+                        .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                        .expect("resume");
+                    completer.complete(Ok(n));
+                    Ok(Some(AsyncIoCanceler::new(|| {})))
                 }
             }
         }
@@ -3371,7 +3497,11 @@ mod tests {
                 OpenFlags::RDWR,
                 "[test-submitting-accept]",
             );
+            let weak_file2 = Arc::downgrade(&race_file2);
             let fd2 = current_task.add_file(race_file2, FdFlags::empty()).expect("fd2");
+            let eventfd2 = new_eventfd(current_task, 0, EventFdType::Counter, false);
+            let eventfd_fd2 =
+                current_task.add_file(eventfd2.clone(), FdFlags::empty()).expect("eventfd_fd2");
             let ctx2 = AioContext::create(current_task, 8).expect("ctx2");
             let aio2 = current_task.mm().unwrap().get_aio_context(ctx2.into()).unwrap();
             let cb2 = iocb {
@@ -3380,21 +3510,55 @@ mod tests {
                 aio_buf: read_buf.ptr() as u64,
                 aio_nbytes: 16,
                 aio_data: 0xdd03,
+                aio_flags: IOCB_FLAG_RESFD,
+                aio_resfd: eventfd_fd2.raw() as u32,
                 ..Default::default()
             };
             let aio2_for_cancel = Arc::clone(&aio2);
             let entered2_c = Arc::clone(&entered2);
             let resume2_c = Arc::clone(&resume2);
-            let cancel_thread = std::thread::spawn(move || {
-                entered2_c
-                    .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
-                    .expect("entered2");
-                aio2_for_cancel.inner.cancel(cb2, iocb_ref).expect("cancel submitting");
-                resume2_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("resume2");
-            });
+            let eventfd2_c = eventfd2.clone();
+            let done2 = Arc::new(zx::Event::create());
+            let done2_c = Arc::clone(&done2);
+            current_task.kernel().kthreads.spawner().spawn_from_request(
+                SpawnRequestBuilder::new()
+                    .with_debug_name("test-aio-cancel-submitting-accept")
+                    .with_sync_closure(move |cancel_task: &CurrentTask| {
+                        entered2_c
+                            .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                            .expect("entered2");
+                        aio2_for_cancel.inner.cancel(cb2, iocb_ref).expect("cancel submitting");
+                        assert!(
+                            aio2_for_cancel.inner.results.events.lock().is_empty(),
+                            "ECANCELED must not be emitted while async_read is still Submitting"
+                        );
+                        let mut val = VecOutputBuffer::new(std::mem::size_of::<u64>());
+                        assert_eq!(
+                            eventfd2_c.read(cancel_task, &mut val),
+                            error!(EAGAIN),
+                            "eventfd must stay unsignaled while async_read is still Submitting"
+                        );
+                        resume2_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("resume2");
+                        done2_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("done2");
+                    })
+                    .build(),
+            );
             aio2.submit(current_task, cb2, iocb_ref).expect("submit2");
-            cancel_thread.join().expect("join2");
+            done2.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE).expect("done2");
+            current_task.files().close(fd2).expect("close fd2");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(weak_file2.strong_count(), 0);
             assert_eq!(cancelled2.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let events2 = aio2
+                .get_events(current_task, 1, 2, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("events2");
+            assert_eq!(events2.len(), 1);
+            assert_eq!(events2[0].data, 0xdd03);
+            assert_eq!(events2[0].obj, iocb_ref.addr().ptr() as u64);
+            assert_eq!(events2[0].res, errno!(ECANCELED).return_value() as i64);
+            let mut val2 = VecOutputBuffer::new(std::mem::size_of::<u64>());
+            eventfd2.read(current_task, &mut val2).expect("read eventfd2");
+            assert_eq!(val2.data(), 1u64.as_bytes());
 
             // 3. io_cancel arriving while Submitting before async_write returns Ok(None) prevents
             // enqueuing/running on the fallback worker.
@@ -3413,7 +3577,11 @@ mod tests {
                 OpenFlags::RDWR,
                 "[test-submitting-none]",
             );
+            let weak_file3 = Arc::downgrade(&race_file3);
             let fd3 = current_task.add_file(race_file3, FdFlags::empty()).expect("fd3");
+            let eventfd3 = new_eventfd(current_task, 0, EventFdType::Counter, false);
+            let eventfd_fd3 =
+                current_task.add_file(eventfd3.clone(), FdFlags::empty()).expect("eventfd_fd3");
             let ctx3 = AioContext::create(current_task, 8).expect("ctx3");
             let aio3 = current_task.mm().unwrap().get_aio_context(ctx3.into()).unwrap();
             let cb3 = iocb {
@@ -3422,22 +3590,59 @@ mod tests {
                 aio_buf: page.ptr() as u64,
                 aio_nbytes: 12,
                 aio_data: 0xdd04,
+                aio_flags: IOCB_FLAG_RESFD,
+                aio_resfd: eventfd_fd3.raw() as u32,
                 ..Default::default()
             };
             let aio3_for_cancel = Arc::clone(&aio3);
             let entered3_c = Arc::clone(&entered3);
             let resume3_c = Arc::clone(&resume3);
-            let cancel_thread3 = std::thread::spawn(move || {
-                entered3_c
-                    .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
-                    .expect("entered3");
-                aio3_for_cancel.inner.cancel(cb3, iocb_ref).expect("cancel submitting none");
-                resume3_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("resume3");
-            });
+            let eventfd3_c = eventfd3.clone();
+            let done3 = Arc::new(zx::Event::create());
+            let done3_c = Arc::clone(&done3);
+            current_task.kernel().kthreads.spawner().spawn_from_request(
+                SpawnRequestBuilder::new()
+                    .with_debug_name("test-aio-cancel-submitting-none")
+                    .with_sync_closure(move |cancel_task: &CurrentTask| {
+                        entered3_c
+                            .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                            .expect("entered3");
+                        aio3_for_cancel
+                            .inner
+                            .cancel(cb3, iocb_ref)
+                            .expect("cancel submitting none");
+                        assert!(
+                            aio3_for_cancel.inner.results.events.lock().is_empty(),
+                            "ECANCELED must not be emitted while async_write is still Submitting"
+                        );
+                        let mut val = VecOutputBuffer::new(std::mem::size_of::<u64>());
+                        assert_eq!(
+                            eventfd3_c.read(cancel_task, &mut val),
+                            error!(EAGAIN),
+                            "eventfd must stay unsignaled while async_write is still Submitting"
+                        );
+                        resume3_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("resume3");
+                        done3_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("done3");
+                    })
+                    .build(),
+            );
             aio3.submit(current_task, cb3, iocb_ref).expect("submit3");
-            cancel_thread3.join().expect("join3");
+            done3.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE).expect("done3");
+            current_task.files().close(fd3).expect("close fd3");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(weak_file3.strong_count(), 0);
             assert_eq!(sync3.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert!(!aio3.inner.operations.pending.lock().write_worker_spawned);
+            let events3 = aio3
+                .get_events(current_task, 1, 2, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("events3");
+            assert_eq!(events3.len(), 1);
+            assert_eq!(events3[0].data, 0xdd04);
+            assert_eq!(events3[0].obj, iocb_ref.addr().ptr() as u64);
+            assert_eq!(events3[0].res, errno!(ECANCELED).return_value() as i64);
+            let mut val3 = VecOutputBuffer::new(std::mem::size_of::<u64>());
+            eventfd3.read(current_task, &mut val3).expect("read eventfd3");
+            assert_eq!(val3.data(), 1u64.as_bytes());
 
             // 4. io_cancel followed by stop(false) while async_write is still Submitting retains
             // CancelRequested so activate_async_slot still invokes canceler.cancel().
@@ -3456,7 +3661,11 @@ mod tests {
                 OpenFlags::RDWR,
                 "[test-submitting-cancel-then-stop]",
             );
+            let weak_file4 = Arc::downgrade(&race_file4);
             let fd4 = current_task.add_file(race_file4, FdFlags::empty()).expect("fd4");
+            let eventfd4 = new_eventfd(current_task, 0, EventFdType::Counter, false);
+            let eventfd_fd4 =
+                current_task.add_file(eventfd4.clone(), FdFlags::empty()).expect("eventfd_fd4");
             let ctx4 = AioContext::create(current_task, 8).expect("ctx4");
             let aio4 = current_task.mm().unwrap().get_aio_context(ctx4.into()).unwrap();
             let cb4 = iocb {
@@ -3465,22 +3674,56 @@ mod tests {
                 aio_buf: page.ptr() as u64,
                 aio_nbytes: 12,
                 aio_data: 0xdd05,
+                aio_flags: IOCB_FLAG_RESFD,
+                aio_resfd: eventfd_fd4.raw() as u32,
                 ..Default::default()
             };
             let aio4_for_cancel = Arc::clone(&aio4);
             let entered4_c = Arc::clone(&entered4);
             let resume4_c = Arc::clone(&resume4);
-            let cancel_stop_thread = std::thread::spawn(move || {
-                entered4_c
-                    .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
-                    .expect("entered4");
-                aio4_for_cancel.inner.cancel(cb4, iocb_ref).expect("cancel4");
-                aio4_for_cancel.inner.stop(false);
-                resume4_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("resume4");
-            });
+            let eventfd4_c = eventfd4.clone();
+            let done4 = Arc::new(zx::Event::create());
+            let done4_c = Arc::clone(&done4);
+            current_task.kernel().kthreads.spawner().spawn_from_request(
+                SpawnRequestBuilder::new()
+                    .with_debug_name("test-aio-cancel-submitting-then-stop")
+                    .with_sync_closure(move |cancel_task: &CurrentTask| {
+                        entered4_c
+                            .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                            .expect("entered4");
+                        aio4_for_cancel.inner.cancel(cb4, iocb_ref).expect("cancel4");
+                        aio4_for_cancel.inner.stop(false);
+                        assert!(
+                            aio4_for_cancel.inner.results.events.lock().is_empty(),
+                            "ECANCELED must not be emitted while async_write is still Submitting"
+                        );
+                        let mut val = VecOutputBuffer::new(std::mem::size_of::<u64>());
+                        assert_eq!(
+                            eventfd4_c.read(cancel_task, &mut val),
+                            error!(EAGAIN),
+                            "eventfd must stay unsignaled while async_write is still Submitting"
+                        );
+                        resume4_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("resume4");
+                        done4_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("done4");
+                    })
+                    .build(),
+            );
             aio4.submit(current_task, cb4, iocb_ref).expect("submit4");
-            cancel_stop_thread.join().expect("join4");
+            done4.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE).expect("done4");
+            current_task.files().close(fd4).expect("close fd4");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(weak_file4.strong_count(), 0);
             assert_eq!(cancelled4.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let events4 = aio4
+                .get_events(current_task, 1, 2, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("events4");
+            assert_eq!(events4.len(), 1);
+            assert_eq!(events4[0].data, 0xdd05);
+            assert_eq!(events4[0].obj, iocb_ref.addr().ptr() as u64);
+            assert_eq!(events4[0].res, errno!(ECANCELED).return_value() as i64);
+            let mut val4 = VecOutputBuffer::new(std::mem::size_of::<u64>());
+            eventfd4.read(current_task, &mut val4).expect("read eventfd4");
+            assert_eq!(val4.data(), 1u64.as_bytes());
 
             // 5. Returning Ok(None) without a concurrent io_cancel converts the Submitting slot
             // into a queued synchronous fallback operation, spawns the write worker lazily, and
@@ -3521,6 +3764,87 @@ mod tests {
             assert_eq!(events5[0].res, 12);
             assert_eq!(sync5.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(aio5.inner.operations.pending.lock().write_worker_spawned);
+
+            // 6. A write that commits Ok(n) after io_cancel marks Submitting as CancelRequested
+            // emits the committed byte count instead of hiding it behind ECANCELED.
+            let entered6 = Arc::new(zx::Event::create());
+            let resume6 = Arc::new(zx::Event::create());
+            let race_file6 = Anon::new_private_file(
+                current_task,
+                Box::new(TestSubmittingRaceFile {
+                    mode: SubmittingRaceMode::CompleteOkAfterGate,
+                    entered: Arc::clone(&entered6),
+                    resume: Arc::clone(&resume6),
+                    cancelled_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    sync_called: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }),
+                OpenFlags::RDWR,
+                "[test-submitting-complete-ok]",
+            );
+            let weak_file6 = Arc::downgrade(&race_file6);
+            let fd6 = current_task.add_file(race_file6, FdFlags::empty()).expect("fd6");
+            let eventfd6 = new_eventfd(current_task, 0, EventFdType::Counter, false);
+            let eventfd_fd6 =
+                current_task.add_file(eventfd6.clone(), FdFlags::empty()).expect("eventfd_fd6");
+            let ctx6 = AioContext::create(current_task, 8).expect("ctx6");
+            let aio6 = current_task.mm().unwrap().get_aio_context(ctx6.into()).unwrap();
+            let cb6 = iocb {
+                aio_fildes: fd6.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: page.ptr() as u64,
+                aio_nbytes: 12,
+                aio_data: 0xdd07,
+                aio_flags: IOCB_FLAG_RESFD,
+                aio_resfd: eventfd_fd6.raw() as u32,
+                ..Default::default()
+            };
+            let aio6_for_cancel = Arc::clone(&aio6);
+            let entered6_c = Arc::clone(&entered6);
+            let resume6_c = Arc::clone(&resume6);
+            let eventfd6_c = eventfd6.clone();
+            let done6 = Arc::new(zx::Event::create());
+            let done6_c = Arc::clone(&done6);
+            current_task.kernel().kthreads.spawner().spawn_from_request(
+                SpawnRequestBuilder::new()
+                    .with_debug_name("test-aio-cancel-submitting-complete-ok")
+                    .with_sync_closure(move |cancel_task: &CurrentTask| {
+                        entered6_c
+                            .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                            .expect("entered6");
+                        aio6_for_cancel
+                            .inner
+                            .cancel(cb6, iocb_ref)
+                            .expect("cancel submitting complete ok");
+                        assert!(
+                            aio6_for_cancel.inner.results.events.lock().is_empty(),
+                            "event must not be emitted while async_write is still Submitting"
+                        );
+                        let mut val = VecOutputBuffer::new(std::mem::size_of::<u64>());
+                        assert_eq!(
+                            eventfd6_c.read(cancel_task, &mut val),
+                            error!(EAGAIN),
+                            "eventfd must stay unsignaled while async_write is still Submitting"
+                        );
+                        resume6_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("resume6");
+                        done6_c.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("done6");
+                    })
+                    .build(),
+            );
+            aio6.submit(current_task, cb6, iocb_ref).expect("submit6");
+            done6.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE).expect("done6");
+            current_task.files().close(fd6).expect("close fd6");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(weak_file6.strong_count(), 0);
+            let events6 = aio6
+                .get_events(current_task, 1, 2, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("events6");
+            assert_eq!(events6.len(), 1);
+            assert_eq!(events6[0].data, 0xdd07);
+            assert_eq!(events6[0].obj, iocb_ref.addr().ptr() as u64);
+            assert_eq!(events6[0].res, 12);
+            let mut val6 = VecOutputBuffer::new(std::mem::size_of::<u64>());
+            eventfd6.read(current_task, &mut val6).expect("read eventfd6");
+            assert_eq!(val6.data(), 1u64.as_bytes());
         })
         .await;
     }
@@ -3949,7 +4273,10 @@ mod tests {
                 .keys()
                 .next()
                 .expect("write slot");
-            assert!(aio_ctx.inner.operations.finish_async_slot(write_async_id));
+            assert!(matches!(
+                aio_ctx.inner.operations.finish_async_slot(write_async_id, true),
+                FinishAsyncSlot::EmitResult
+            ));
             assert_eq!(
                 weak_write_file.strong_count(),
                 0,
@@ -4003,6 +4330,159 @@ mod tests {
             );
             pending_reads.lock().pop_front().expect("rc").1.disarm();
             current_task.trigger_delayed_releaser();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_cancel_queued_write_posts_cancelled_event_and_destroy_interrupts_write() {
+        spawn_kernel_and_run(async |current_task| {
+            struct TestWaiterBlockedWriteFile {
+                write_started: Arc<zx::Event>,
+                close_saw_cancelled: Arc<Mutex<Option<bool>>>,
+            }
+
+            impl FileOps for TestWaiterBlockedWriteFile {
+                fileops_impl_seekless!();
+                fileops_impl_noop_sync!();
+
+                fn read(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn OutputBuffer,
+                ) -> Result<usize, Errno> {
+                    error!(EINVAL)
+                }
+
+                fn write(
+                    &self,
+                    _file: &FileObject,
+                    current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn InputBuffer,
+                ) -> Result<usize, Errno> {
+                    let _ = self.write_started.signal(zx::Signals::NONE, zx::Signals::USER_0);
+                    let waiter = Waiter::new();
+                    waiter.wait(current_task)?;
+                    Ok(0)
+                }
+
+                fn close(self: Box<Self>, _file: &FileObjectState, current_task: &CurrentTask) {
+                    *self.close_saw_cancelled.lock() = Some(current_task.is_work_cancelled());
+                }
+            }
+
+            let user_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            current_task.write_memory(user_buf, b"payload").expect("write payload");
+            let iocb_addr1 = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let iocb_ref1 = IocbPtr::new(iocb_addr1);
+            let iocb_addr2 = (iocb_addr1 + std::mem::size_of::<iocb>()).expect("iocb2 addr");
+            let iocb_ref2 = IocbPtr::new(iocb_addr2);
+
+            let write_started = Arc::new(zx::Event::create());
+            let close_saw_cancelled = Arc::new(Mutex::new(None));
+            let blocked_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestWaiterBlockedWriteFile {
+                    write_started: Arc::clone(&write_started),
+                    close_saw_cancelled: Arc::clone(&close_saw_cancelled),
+                }),
+                OpenFlags::WRONLY,
+                "[test-blocked-write]",
+            );
+            let weak_blocked_file = Arc::downgrade(&blocked_file);
+            let blocked_fd =
+                current_task.add_file(blocked_file, FdFlags::empty()).expect("add blocked file");
+
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let sink_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestSinkFile { written: Arc::clone(&written) }),
+                OpenFlags::WRONLY,
+                "[test-sink]",
+            );
+            let sink_fd = current_task.add_file(sink_file, FdFlags::empty()).expect("add sink");
+
+            let eventfd = new_eventfd(current_task, 0, EventFdType::Counter, false);
+            let eventfd_fd =
+                current_task.add_file(eventfd.clone(), FdFlags::empty()).expect("add eventfd");
+
+            let cb1 = iocb {
+                aio_fildes: blocked_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: user_buf.ptr() as u64,
+                aio_nbytes: 7,
+                aio_offset: 0,
+                aio_data: 0x3333,
+                ..Default::default()
+            };
+            let cb2 = iocb {
+                aio_fildes: sink_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: user_buf.ptr() as u64,
+                aio_nbytes: 7,
+                aio_offset: 0,
+                aio_data: 0x4444,
+                aio_flags: IOCB_FLAG_RESFD,
+                aio_resfd: eventfd_fd.raw() as u32,
+                ..Default::default()
+            };
+
+            let ctx_id = AioContext::create(current_task, 16).expect("create aio context");
+            let aio_ctx = current_task
+                .mm()
+                .expect("mm")
+                .get_aio_context(ctx_id.into())
+                .expect("get aio context");
+            aio_ctx.submit(current_task, cb1, iocb_ref1).expect("submit blocked write");
+            aio_ctx.submit(current_task, cb2, iocb_ref2).expect("submit sink write");
+
+            // Once the write worker is blocked in the first write, the second write is queued.
+            write_started
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("write started");
+
+            aio_ctx.cancel(current_task, cb2, iocb_ref2).expect("cancel queued write");
+            assert_eq!(aio_ctx.cancel(current_task, cb2, iocb_ref2), error!(EINVAL));
+
+            // The cancelled operation must still complete through the ring and the eventfd.
+            let events = aio_ctx
+                .get_events(current_task, 1, 2, zx::MonotonicInstant::INFINITE_PAST)
+                .expect("get_events");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, 0x4444);
+            assert_eq!(events[0].obj, iocb_addr2.ptr() as u64);
+            assert_eq!(events[0].res, errno!(ECANCELED).return_value() as i64);
+
+            let mut eventfd_value = VecOutputBuffer::new(std::mem::size_of::<u64>());
+            eventfd.read(current_task, &mut eventfd_value).expect("read eventfd");
+            assert_eq!(eventfd_value.data(), 1u64.as_bytes());
+
+            // Close `blocked_fd` before `destroy()` so the write worker releases the last
+            // reference and runs `FileOps::close` right after `finish_active_sync_op`.
+            current_task.files().close(blocked_fd).expect("close blocked_fd");
+            current_task.trigger_delayed_releaser();
+
+            // Explicit io_destroy interrupts the blocked write worker.
+            std::mem::drop(aio_ctx);
+            let aio_ctx = current_task
+                .mm()
+                .expect("mm")
+                .destroy_aio_context(ctx_id.into())
+                .expect("destroy aio context");
+            aio_ctx.destroy();
+            assert!(
+                aio_ctx.inner.results.events.lock().is_empty(),
+                "io_destroy teardown must not post a spurious completion event"
+            );
+            std::mem::drop(aio_ctx);
+            current_task.trigger_delayed_releaser();
+
+            assert!(weak_blocked_file.upgrade().is_none());
+            assert_eq!(*close_saw_cancelled.lock(), Some(false));
+            assert!(written.lock().is_empty(), "cancelled write must not be performed");
         })
         .await;
     }

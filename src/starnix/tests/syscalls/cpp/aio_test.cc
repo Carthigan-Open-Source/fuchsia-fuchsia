@@ -715,17 +715,31 @@ TEST(AioTest, IoCancelAndIoDestroy) {
     cb1.aio_nbytes = sizeof(read1);
     cb1.aio_data = 0x5002;
 
+    fbl::unique_fd event_fd(eventfd(0, EFD_NONBLOCK));
+    ASSERT_TRUE(event_fd.is_valid()) << strerror(errno);
+
     struct iocb cb2 = {};
     cb2.aio_fildes = static_cast<uint32_t>(pipe_fds.ReadSide().get());
     cb2.aio_lio_opcode = IOCB_CMD_PREAD;
     cb2.aio_buf = ToAioBuf(read2);
     cb2.aio_nbytes = sizeof(read2);
     cb2.aio_data = 0x5003;
+    cb2.aio_flags = IOCB_FLAG_RESFD;
+    cb2.aio_resfd = static_cast<uint32_t>(event_fd.get());
 
     struct iocb* pipe_ptrs[2] = {&cb1, &cb2};
     ASSERT_THAT(io_submit(ctx, 2, pipe_ptrs), SyscallSucceedsWithValue(2));
-    EXPECT_THAT(io_cancel(ctx, &cb2, &cancel_ev), SyscallSucceeds());
+    EXPECT_THAT(io_cancel(ctx, &cb2, &cancel_ev), SyscallFailsWithErrno(EINPROGRESS));
     EXPECT_THAT(io_cancel(ctx, &cb2, &cancel_ev), SyscallFailsWithErrno(EINVAL));
+    struct io_event canceled_ev = {};
+    ASSERT_THAT(io_getevents(ctx, 1, 1, &canceled_ev, nullptr), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(canceled_ev.data, uint64_t{0x5003});
+    EXPECT_EQ(canceled_ev.obj, ToAioBuf(&cb2));
+    EXPECT_EQ(canceled_ev.res, static_cast<int64_t>(-ECANCELED));
+    uint64_t eventfd_value = 0;
+    ASSERT_THAT(read(event_fd.get(), &eventfd_value, sizeof(eventfd_value)),
+                SyscallSucceedsWithValue(sizeof(eventfd_value)));
+    EXPECT_EQ(eventfd_value, uint64_t{1});
   }
 
   EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());
