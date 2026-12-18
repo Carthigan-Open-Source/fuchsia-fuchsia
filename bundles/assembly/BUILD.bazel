@@ -4075,7 +4075,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlansoftmac:wlansoftmac",
+            "package_target": "//src/connectivity/wlan/drivers/wlansoftmac:wlansoftmac",
             "driver_components": ["meta/wlansoftmac.cm"],
         },
     ],

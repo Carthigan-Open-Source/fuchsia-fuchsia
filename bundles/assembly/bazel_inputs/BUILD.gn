@@ -1065,9 +1065,7 @@ group("wlan_fullmac_support") {
 }
 
 group("wlan_softmac_support") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlansoftmac",
-  ]
+  deps = []
 }
 
 group("wlan_virtio_hwsim_driver") {
