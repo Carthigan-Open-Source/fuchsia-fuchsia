@@ -566,8 +566,9 @@ In practice:
     directory, so tests outside `//src/bringup/tests` cannot use
     `//src/bringup/tests:bazel_bootfs_tests`), depend on that suite only from
     `//src/bringup/tests:bootfs-tests` (not the area's `group("tests")`), and
-    add it to the `exclude_tests` of any suite whose `tests` pattern matches it,
-    such as `//src/bringup:bazel_tests`.
+    make sure any suite whose `tests` pattern matches it excludes bootfs tests
+    via `test_kinds = [ "device", "host" ]` (like `//src/bringup:bazel_tests`)
+    or `exclude_tests`.
   - Delete the GN `bootfs_test()` and remove it from
     `//src/bringup/tests:bootfs-tests`. Delete `BUILD.gn` if no GN target
     still depends on the directory (and drop any unused `gn_output_name`);
