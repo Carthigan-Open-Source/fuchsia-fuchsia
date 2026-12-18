@@ -1086,6 +1086,270 @@ rustc_library("fidl_handle_tests") {
 	}
 }
 
+// Synced tests that reach GN-built code in a descendant directory through a
+// test helper there (like //src/lib/cobalt's unit tests reaching
+// //src/lib/cobalt/cpp:metric_event_builder through cpp:unittests) stay
+// BLOCKED_DUAL_TESTED. Descendants are matched per target across descendant
+// directories: GN building some other target in the descendant doesn't count,
+// but GN building it through another synced target there or a dynamic label
+// does, including when the test reaches it through a file-scope variable, a
+// dynamic reference, or another descendant directory. A test subtarget such as
+// `:foo_test`, testonly GN targets, references to test helpers, and
+// `test_deps`/`visibility`/`assert_no_deps` don't count as GN builds.
+func TestDualTestedDescendant(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"app/BUILD.gn": `_extra_tests = [ "//lib/h/kid:foo_test" ]
+_test_helpers = [ "//lib/k/kid:helper" ]
+
+executable("app") {
+  deps = [
+    "//lib/c/cpp:metric",
+    "//lib/d/helpers:other",
+    "//lib/e/kid:bin",
+    "//lib/f/kid:$name",
+    "//lib/g/kid:impl",
+    "//lib/m/kid:impl",
+    "//lib/n/b:impl",
+    "//lib/o/kid:lib",
+  ]
+  test_deps = [ "//lib/j/kid" ]
+  assert_no_deps = [ "//lib/j/kid" ]
+  visibility = [ "//lib/j/kid:*" ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    "//lib/i/kid:driver",
+    "//lib/l/kid:kid_test",
+  ]
+}
+`,
+		// Bare-dir refs in test_deps / assert_no_deps don't mark targets built.
+		"lib/j/BUILD.gn": sentinel + `cc_test_executable("j_test") {
+  testonly = true
+  deps = [ "//lib/j/kid:impl" ]
+}
+`,
+		"lib/j/kid/BUILD.gn": sentinel + `source_set("impl") {
+}
+`,
+		// A file-scope list referencing a test helper doesn't mark its non-test
+		// deps GN-built.
+		"lib/k/BUILD.gn": sentinel + `cc_test_executable("k_test") {
+  testonly = true
+  deps = [ "//lib/k/kid:helper" ]
+}
+`,
+		"lib/k/kid/BUILD.gn": sentinel + `source_set("impl") {
+}
+
+source_set("helper") {
+  testonly = true
+  deps = [ ":impl" ]
+}
+`,
+		// Dynamic descendant ref when GN only runs tests in the child: READY.
+		"lib/l/BUILD.gn": sentinel + `cc_test_executable("l_test") {
+  testonly = true
+  deps = [ "//lib/l/kid:$name" ]
+}
+`,
+		"lib/l/kid/BUILD.gn": sentinel + `source_set("impl") {
+}
+
+cc_test_executable("kid_test") {
+  testonly = true
+  deps = [ ":impl" ]
+}
+`,
+		// Dynamic descendant ref when GN builds a non-test target in the child.
+		"lib/m/BUILD.gn": sentinel + `cc_test_executable("m_test") {
+  testonly = true
+  deps = [ "//lib/m/kid:$name" ]
+}
+`,
+		"lib/m/kid/BUILD.gn": sentinel + `source_set("impl") {
+}
+`,
+		// Multi-hop: helper in one child reaches GN-built target in another.
+		"lib/n/BUILD.gn": sentinel + `cc_test_executable("n_test") {
+  testonly = true
+  deps = [ "//lib/n/a:helper" ]
+}
+`,
+		"lib/n/a/BUILD.gn": sentinel + `source_set("helper") {
+  testonly = true
+  deps = [ "//lib/n/b:impl" ]
+}
+`,
+		"lib/n/b/BUILD.gn": sentinel + `source_set("impl") {
+}
+`,
+		// GN builds the child's non-test library only from a testonly group.
+		"lib/i/BUILD.gn": sentinel + `cc_test_executable("i_test") {
+  testonly = true
+  deps = [ "//lib/i/kid:driver" ]
+}
+`,
+		"lib/i/kid/BUILD.gn": sentinel + `source_set("driver") {
+}
+`,
+		// Building a child's non-test rustc_library doesn't build its test_deps.
+		"lib/o/BUILD.gn": sentinel + `cc_test_executable("o_test") {
+  testonly = true
+  deps = [ "//lib/o/kid:helper_lib" ]
+}
+`,
+		"lib/o/kid/BUILD.gn": sentinel + `source_set("helper_lib") {
+}
+
+rustc_library("lib") {
+  with_unit_tests = true
+  test_deps = [ ":helper_lib" ]
+}
+`,
+		// GN builds :impl only through the child's synced :bin.
+		"lib/e/BUILD.gn": sentinel + `cc_test_executable("e_test") {
+  testonly = true
+  deps = [ "//lib/e/kid:helper" ]
+}
+`,
+		"lib/e/kid/BUILD.gn": sentinel + `source_set("impl") {
+}
+
+executable("bin") {
+  deps = [ ":impl" ]
+}
+
+source_set("helper") {
+  testonly = true
+  deps = [ ":impl" ]
+}
+`,
+		// A dynamic label may name any synced target in the child.
+		"lib/f/BUILD.gn": sentinel + `cc_test_executable("f_test") {
+  testonly = true
+  deps = [ "//lib/f/kid:helper" ]
+}
+`,
+		"lib/f/kid/BUILD.gn": sentinel + `source_set("impl") {
+}
+
+source_set("helper") {
+  testonly = true
+  deps = [ ":impl" ]
+}
+`,
+		// The child's helper reaches :impl through a file-scope variable.
+		"lib/g/BUILD.gn": sentinel + `cc_test_executable("g_test") {
+  testonly = true
+  deps = [ "//lib/g/kid:helper" ]
+}
+`,
+		"lib/g/kid/BUILD.gn": sentinel + `_helper_deps = [ ":impl" ]
+
+source_set("impl") {
+}
+
+source_set("helper") {
+  testonly = true
+  deps = _helper_deps
+}
+`,
+		// GN runs only :foo_test, which doesn't build :foo.
+		"lib/h/BUILD.gn": sentinel + `cc_test_executable("h_test") {
+  testonly = true
+  deps = [ "//lib/h/kid:foo" ]
+}
+`,
+		"lib/h/kid/BUILD.gn": sentinel + `rustc_library("foo") {
+  with_unit_tests = true
+}
+`,
+		"lib/c/BUILD.gn": sentinel + `cc_test_executable("unittests") {
+  testonly = true
+  deps = [ "//lib/c/cpp:unittests" ]
+}
+
+fuchsia_unittest_package("c_tests") {
+  deps = [ ":unittests" ]
+}
+`,
+		"lib/c/cpp/BUILD.gn": sentinel + `source_set("metric") {
+}
+
+source_set("unittests") {
+  testonly = true
+  deps = [ ":metric" ]
+}
+`,
+		"lib/d/BUILD.gn": sentinel + `cc_test_executable("d_test") {
+  testonly = true
+  deps = [ "//lib/d/helpers:helper" ]
+}
+`,
+		"lib/d/helpers/BUILD.gn": sentinel + `source_set("impl") {
+}
+
+source_set("helper") {
+  testonly = true
+  deps = [ ":impl" ]
+}
+
+source_set("other") {
+}
+`,
+	})
+	idx := load(t, root)
+	got := map[string]State{}
+	for _, r := range idx.ScanAll() {
+		got[r.Dir] = r.State
+	}
+	want := map[string]State{
+		"lib/c":         StateBlockedDualTested,
+		"lib/c/cpp":     StateBlocked,
+		"lib/d":         StateReady,
+		"lib/d/helpers": StateBlocked,
+		"lib/e":         StateBlockedDualTested,
+		"lib/e/kid":     StateBlocked,
+		"lib/f":         StateBlockedDualTested,
+		"lib/f/kid":     StateBlocked,
+		"lib/g":         StateBlockedDualTested,
+		"lib/g/kid":     StateBlocked,
+		"lib/h":         StateReady,
+		"lib/h/kid":     StateBlocked,
+		"lib/i":         StateReady,
+		"lib/i/kid":     StateBlocked,
+		"lib/j":         StateReady,
+		"lib/j/kid":     StateBlocked,
+		"lib/k":         StateReady,
+		"lib/k/kid":     StateBlocked,
+		"lib/l":         StateReady,
+		"lib/l/kid":     StateBlocked,
+		"lib/m":         StateBlockedDualTested,
+		"lib/m/kid":     StateBlocked,
+		"lib/n":         StateBlockedDualTested,
+		"lib/n/a":       StateBlocked,
+		"lib/n/b":       StateBlocked,
+		"lib/o":         StateReady,
+		"lib/o/kid":     StateBlocked,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("states diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"//lib/c/cpp:metric"}, idx.Scan("lib/c").UnderTest); diff != "" {
+		t.Errorf("lib/c UnderTest diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"//lib/m/kid:impl"}, idx.Scan("lib/m").UnderTest); diff != "" {
+		t.Errorf("lib/m UnderTest diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"//lib/n/b:impl"}, idx.Scan("lib/n").UnderTest); diff != "" {
+		t.Errorf("lib/n UnderTest diff (-want +got):\n%s", diff)
+	}
+}
+
 // GN test group entries that name synced aggregates: a Bazel alias or
 // test_suite counts as wired when the tests behind it are, but a synced group
 // that also reaches hand-written GN tests can't be unsynced: GN would stop

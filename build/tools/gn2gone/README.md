@@ -52,7 +52,7 @@ fx bazel run --config=host //build/tools/gn2gone -- --fuchsia_dir "$FUCHSIA_DIR"
 | State | Meaning |
 |---|---|
 | `READY` | Nothing in GN references the synced targets, except test groups (`group("tests")` / `group("*_tests")`) whose tests are also run through a `bazel_test_suite()`. |
-| `BLOCKED_DUAL_TESTED` | No GN consumers, but synced tests here (run by GN test groups, or synced while their GN package is still `# @bazel2gn:skip`) test code that GN still builds: a hand-written library above the sentinel here, or a synced or hand-written target in a related directory (an ancestor directory, e.g. `//lib/foo` for `//lib/foo/tests`, or a sibling or `zircon/system/ulib/<name>` pair of a test-only directory, including via an above-sentinel forwarding `group`). Directories with a synced non-private library of their own aren't checked. Per the dual-run decision, GN test copies are removed together with the GN copy of the code under test, not before. |
+| `BLOCKED_DUAL_TESTED` | No GN consumers, but synced tests here (run by GN test groups, or synced while their GN package is still `# @bazel2gn:skip`) test code that GN still builds: a hand-written library above the sentinel here, or a synced or hand-written target in a related directory (an ancestor directory, e.g. `//lib/foo` for `//lib/foo/tests`, or a sibling or `zircon/system/ulib/<name>` pair of a test-only directory, including via an above-sentinel forwarding `group`), or a non-test synced target in a descendant directory that the tests reach, directly or through a test helper there (e.g. `//lib/foo/cpp:impl` via `//lib/foo/cpp:unittests` for `//lib/foo`). Directories with a synced non-private library of their own aren't checked. Per the dual-run decision, GN test copies are removed together with the GN copy of the code under test, not before. |
 | `BLOCKED_TESTS_UNWIRED` | No GN consumers, but a synced test that a GN test group runs isn't run by any `bazel_test_suite()`, or a synced test group is how GN reaches hand-written GN tests (listed as `(GN-only, via :<group>)`). Unsyncing would silently drop them from CQ. |
 | `EMPTY_SENTINEL` | Nothing is synced below the sentinel (e.g. every rule is `# @bazel2gn:skip`), so there's nothing to unsync. |
 | `BLOCKED` | GN still references synced targets. `-v` or `query` lists each reference. |
@@ -193,7 +193,9 @@ stripped annotation or attribute.
     hand-written library above the sentinel in the same directory, or synced
     or hand-written targets the tests depend on in an ancestor directory (or,
     for a directory with only tests, a sibling directory or
-    `zircon/system/ulib/<name>` pair). A directory with
+    `zircon/system/ulib/<name>` pair), plus non-test synced targets in a
+    descendant directory that the tests reach through descendant synced
+    sections and that GN references from elsewhere. A directory with
     its own library (a synced non-test library target that isn't
     `visibility = [ ":*" ]`) is assumed to test that library and isn't
     checked, and shared test frameworks (such as gtest_main) don't count.
