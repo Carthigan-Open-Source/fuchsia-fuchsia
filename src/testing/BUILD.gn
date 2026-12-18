@@ -55,6 +55,7 @@ bazel_test_suite("bazel_tests") {
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_idle/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_session/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/cpu_load/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/drivers/charger/tests/functional_tests/...",
