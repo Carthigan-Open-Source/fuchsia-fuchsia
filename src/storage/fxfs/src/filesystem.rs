@@ -101,9 +101,17 @@ impl WakeLease {
     }
 }
 
+#[derive(Debug)]
+pub enum PowerSource {
+    /// Connected to external power, with an optional unmonitored wake lease to hold while working.
+    External(Option<WakeLease>),
+    /// Running on battery power; pause background work and drop any previously held wake lease.
+    Battery,
+}
+
 pub trait PowerManager: Send + Sync {
-    /// Returns a stream of battery status changes (true if using battery).
-    fn watch_battery(self: Arc<Self>) -> BoxStream<'static, (bool, Option<WakeLease>)>;
+    /// Waits `delay` and returns a stream of external/battery power source updates.
+    fn watch_power_source(self: Arc<Self>, delay: Duration) -> BoxStream<'static, PowerSource>;
 }
 
 /// Services registration of layer and fsverity files with a platform-specific block driver pager.
@@ -1173,13 +1181,9 @@ impl FxFilesystem {
         // This task will be cancelled when the filesystem is closed.
         let Some((mut next_timer, _)) = self.options.trim_config else { return };
         loop {
-            fasync::Timer::new(next_timer.clone()).await;
-
-            // The timer has fired indicating a trim is now due.  If we have a power manager, we
-            // now check to see if there's an external power source.
-            let start = Instant::now();
+            let mut start: Option<Instant> = None;
             let result = if let Some(pm) = &self.options.power_manager {
-                let mut watcher = pm.clone().watch_battery();
+                let mut watcher = pm.clone().watch_power_source(next_timer);
 
                 // The pauser starts paused.
                 let pauser = Pauser::new(self.options.trim_charger_wait);
@@ -1188,24 +1192,29 @@ impl FxFilesystem {
                     async {
                         let mut wake_lease: Option<WakeLease> = None;
                         loop {
-                            let Some((using_battery, new_lease)) = watcher.next_latest().await
-                            else {
+                            let Some(source) = watcher.next_latest().await else {
                                 // If we lose the connection to the watcher, unpause and do not
                                 // worry about monitoring the power source.
+                                start.get_or_insert_with(Instant::now);
                                 pauser.set_pause(false);
                                 drop(wake_lease); // Silence the compiler warnings.
                                 return;
                             };
 
-                            // Pause if the device is using battery.
-                            pauser.set_pause(using_battery);
-
-                            // Hold onto a wake lease if we are using an external power source (and
-                            // we are therefore unpaused).
-                            if using_battery {
-                                wake_lease = None;
-                            } else if new_lease.is_some() {
-                                wake_lease = new_lease;
+                            match source {
+                                PowerSource::External(new_lease) => {
+                                    // Hold onto the unmonitored wake lease (if provided) while on
+                                    // an external power source.
+                                    start.get_or_insert_with(Instant::now);
+                                    wake_lease = new_lease;
+                                    pauser.set_pause(false);
+                                }
+                                PowerSource::Battery => {
+                                    // Pause trimming and drop the wake lease as soon as notified
+                                    // off charger.
+                                    pauser.set_pause(true);
+                                    wake_lease = None;
+                                }
                             }
                         }
                     }
@@ -1224,10 +1233,12 @@ impl FxFilesystem {
                 // Now that trim has completed, we don't need to watch the power source any more, so
                 // we just drop the pauser and the future monitoring the power source.
             } else {
+                fasync::Timer::new(next_timer.clone()).await;
+                start = Some(Instant::now());
                 self.do_trim(None).await
             };
 
-            let duration = start.elapsed();
+            let duration = start.map_or(Duration::ZERO, |s| s.elapsed());
             match result {
                 Ok(bytes_trimmed) => info!(
                     "Trimmed {bytes_trimmed} bytes in {duration:?}.  Next trim in \
@@ -1552,6 +1563,8 @@ mod tests {
     use crate::testing::AsyncPausePoint;
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
+    #[cfg(target_os = "fuchsia")]
+    use futures::StreamExt;
     use futures::channel::oneshot;
     use futures::future::{Shared, join_all};
     use futures::stream::{FuturesUnordered, TryStreamExt};
@@ -2845,130 +2858,151 @@ mod tests {
     }
 
     #[cfg(target_os = "fuchsia")]
-    #[fuchsia::test(allow_stalls = false)]
-    async fn test_trim_with_power_manager() {
-        use anyhow::Error;
-        use async_trait::async_trait;
-        use fuchsia_async::TestExecutor;
-        use futures::StreamExt;
+    struct MockPowerManager {
+        on_battery: Mutex<bool>,
+        grant_wake_lease: bool,
+        event: event_listener::Event,
+        wake_lease: Mutex<Option<zx::EventPair>>,
+    }
 
-        TestExecutor::advance_to(fasync::MonotonicInstant::ZERO).await;
-
-        #[derive(Default)]
-        struct MockPowerManager {
-            on_battery: Mutex<bool>,
-            event: event_listener::Event,
-            wake_lease: Mutex<Option<zx::EventPair>>,
-        }
-
-        impl MockPowerManager {
-            fn set_on_battery(&self, v: bool) {
-                *self.on_battery.lock() = v;
-                self.event.notify(usize::MAX);
-            }
-
-            fn is_lease_held(&self) -> bool {
-                self.wake_lease.lock().as_ref().is_some_and(|handle| {
-                    handle
-                        .wait_one(
-                            zx::Signals::EVENTPAIR_PEER_CLOSED,
-                            zx::MonotonicInstant::INFINITE_PAST,
-                        )
-                        .is_err()
-                })
+    #[cfg(target_os = "fuchsia")]
+    impl MockPowerManager {
+        fn new(grant_wake_lease: bool) -> Self {
+            Self {
+                on_battery: Mutex::new(false),
+                grant_wake_lease,
+                event: event_listener::Event::new(),
+                wake_lease: Mutex::new(None),
             }
         }
 
-        impl super::PowerManager for MockPowerManager {
-            fn watch_battery(
-                self: Arc<Self>,
-            ) -> futures::stream::BoxStream<'static, (bool, Option<super::WakeLease>)> {
-                futures::stream::unfold(true, move |first| {
-                    let this = self.clone();
-                    async move {
-                        if !first {
-                            this.event.listen().await;
-                        }
-                        let val = *this.on_battery.lock();
-                        let handle = if val {
-                            None
-                        } else {
-                            let (h1, h2) = zx::EventPair::create();
-                            *this.wake_lease.lock() = Some(h2);
-                            Some(super::WakeLease::new(h1))
-                        };
-                        Some(((val, handle), false))
+        fn set_on_battery(&self, v: bool) {
+            *self.on_battery.lock() = v;
+            self.event.notify(usize::MAX);
+        }
+
+        fn is_lease_held(&self) -> bool {
+            self.wake_lease.lock().as_ref().is_some_and(|handle| {
+                handle
+                    .wait_one(
+                        zx::Signals::EVENTPAIR_PEER_CLOSED,
+                        zx::MonotonicInstant::INFINITE_PAST,
+                    )
+                    .is_err()
+            })
+        }
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    impl super::PowerManager for MockPowerManager {
+        fn watch_power_source(
+            self: Arc<Self>,
+            delay: Duration,
+        ) -> futures::stream::BoxStream<'static, super::PowerSource> {
+            futures::stream::unfold(true, move |first| {
+                let this = self.clone();
+                async move {
+                    if first {
+                        fasync::Timer::new(delay).await;
+                    } else {
+                        this.event.listen().await;
                     }
-                })
-                .boxed()
-            }
+                    let on_battery = *this.on_battery.lock();
+                    let source = if on_battery {
+                        super::PowerSource::Battery
+                    } else if this.grant_wake_lease {
+                        let (lease_token, lease_peer) = zx::EventPair::create();
+                        *this.wake_lease.lock() = Some(lease_peer);
+                        super::PowerSource::External(Some(super::WakeLease::new(lease_token)))
+                    } else {
+                        super::PowerSource::External(None)
+                    };
+                    Some((source, false))
+                }
+            })
+            .boxed()
         }
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    struct TrimTrackingDevice {
+        inner: DeviceHolder,
+        trim_count: Arc<AtomicU32>,
+        power_manager: Arc<MockPowerManager>,
+        trim_pause: AsyncPausePoint,
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[async_trait::async_trait]
+    impl storage_device::Device for TrimTrackingDevice {
+        fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+            self.inner.allocate_buffer(size)
+        }
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+        async fn read_with_opts(
+            &self,
+            offset: u64,
+            buffer: storage_device::buffer::MutableBufferRef<'_>,
+            opts: storage_device::ReadOptions,
+        ) -> Result<(), anyhow::Error> {
+            self.inner.read_with_opts(offset, buffer, opts).await
+        }
+        async fn write_with_opts(
+            &self,
+            offset: u64,
+            buffer: storage_device::buffer::BufferRef<'_>,
+            opts: storage_device::WriteOptions,
+        ) -> Result<(), anyhow::Error> {
+            self.inner.write_with_opts(offset, buffer, opts).await
+        }
+        async fn trim(&self, range: std::ops::Range<u64>) -> Result<(), anyhow::Error> {
+            if self.power_manager.grant_wake_lease {
+                assert!(self.power_manager.is_lease_held());
+            }
+            self.trim_count.fetch_add(1, Ordering::SeqCst);
+            self.trim_pause.pause().await;
+            self.inner.trim(range).await
+        }
+        async fn flush(&self) -> Result<(), anyhow::Error> {
+            self.inner.flush().await
+        }
+        async fn close(&self) -> Result<(), anyhow::Error> {
+            self.inner.close().await
+        }
+        fn supports_trim(&self) -> bool {
+            true
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+        fn snapshot(&self) -> Result<DeviceHolder, anyhow::Error> {
+            Ok(DeviceHolder::new(TrimTrackingDevice {
+                inner: self.inner.snapshot()?,
+                trim_count: self.trim_count.clone(),
+                power_manager: self.power_manager.clone(),
+                trim_pause: self.trim_pause.clone(),
+            }))
+        }
+        fn reopen(&self, read_only: bool) {
+            self.inner.reopen(read_only)
+        }
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[test_case(true; "with_wake_lease")]
+    #[test_case(false; "without_wake_lease")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_trim_with_power_manager(grant_wake_lease: bool) {
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::ZERO).await;
 
         let trim_count = Arc::new(AtomicU32::new(0));
-
-        struct TrimTrackingDevice {
-            inner: DeviceHolder,
-            trim_count: Arc<AtomicU32>,
-            power_manager: Arc<MockPowerManager>,
-        }
-
-        #[async_trait]
-        impl storage_device::Device for TrimTrackingDevice {
-            fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
-                self.inner.allocate_buffer(size)
-            }
-            fn block_size(&self) -> u32 {
-                self.inner.block_size()
-            }
-            fn block_count(&self) -> u64 {
-                self.inner.block_count()
-            }
-            async fn read_with_opts(
-                &self,
-                offset: u64,
-                buffer: storage_device::buffer::MutableBufferRef<'_>,
-                opts: storage_device::ReadOptions,
-            ) -> Result<(), Error> {
-                self.inner.read_with_opts(offset, buffer, opts).await
-            }
-            async fn write_with_opts(
-                &self,
-                offset: u64,
-                buffer: storage_device::buffer::BufferRef<'_>,
-                opts: storage_device::WriteOptions,
-            ) -> Result<(), Error> {
-                self.inner.write_with_opts(offset, buffer, opts).await
-            }
-            async fn trim(&self, range: std::ops::Range<u64>) -> Result<(), Error> {
-                assert!(self.power_manager.is_lease_held());
-                self.trim_count.fetch_add(1, Ordering::SeqCst);
-                self.inner.trim(range).await
-            }
-            async fn flush(&self) -> Result<(), Error> {
-                self.inner.flush().await
-            }
-            async fn close(&self) -> Result<(), Error> {
-                self.inner.close().await
-            }
-            fn supports_trim(&self) -> bool {
-                true
-            }
-            fn is_read_only(&self) -> bool {
-                self.inner.is_read_only()
-            }
-            fn snapshot(&self) -> Result<DeviceHolder, Error> {
-                Ok(DeviceHolder::new(TrimTrackingDevice {
-                    inner: self.inner.snapshot()?,
-                    trim_count: self.trim_count.clone(),
-                    power_manager: self.power_manager.clone(),
-                }))
-            }
-            fn reopen(&self, read_only: bool) {
-                self.inner.reopen(read_only)
-            }
-        }
-
-        let pm = Arc::new(MockPowerManager::default());
+        let trim_pause = AsyncPausePoint::default();
+        let pm = Arc::new(MockPowerManager::new(grant_wake_lease));
 
         // Start on battery.
         pm.set_on_battery(true);
@@ -2978,6 +3012,7 @@ mod tests {
             inner: DeviceHolder::new(fake_device),
             trim_count: trim_count.clone(),
             power_manager: pm.clone(),
+            trim_pause: trim_pause.clone(),
         });
 
         let fs = FxFilesystemBuilder::new()
@@ -2989,11 +3024,11 @@ mod tests {
             .expect("format failed");
 
         // Initially on battery, so no trim should happen.
-        TestExecutor::advance_to(fasync::MonotonicInstant::after(
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(
             Duration::from_millis(500).into(),
         ))
         .await;
-        let _ = TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
 
         assert_eq!(trim_count.load(Ordering::SeqCst), 0);
 
@@ -3043,30 +3078,62 @@ mod tests {
                 .expect("tombstone failed");
         }
 
+        // Arm a pause point on the first extent so we can unplug mid-trim.
+        let (mut trim_paused, resume_trim) = trim_pause.arm();
+
         // Put on external power source.
         pm.set_on_battery(false);
 
-        // Trim should start after 10ms.
-        TestExecutor::advance_to(fasync::MonotonicInstant::after(Duration::from_millis(10).into()))
-            .await;
+        // Trim should start after 10ms and pause inside the first extent.
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(
+            Duration::from_millis(10).into(),
+        ))
+        .await;
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
 
-        let _ = TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        assert_eq!(trim_paused.try_recv(), Ok(Some(())));
+        assert_eq!(trim_count.load(Ordering::SeqCst), 1);
+        if grant_wake_lease {
+            assert!(pm.is_lease_held());
+        }
 
-        assert!(trim_count.load(Ordering::SeqCst) > 0);
-
-        // Reset trim count and take off charger.
-        trim_count.store(0, Ordering::SeqCst);
+        // Unplug mid-trim: any held wake lease must be dropped immediately.
         pm.set_on_battery(true);
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        if grant_wake_lease {
+            assert!(!pm.is_lease_held());
+        }
 
-        // Wait and ensure no more trims.
-        TestExecutor::advance_to(fasync::MonotonicInstant::after(
+        // Release the in-flight trim extent. `do_trim` pauses before the next extent while on
+        // battery.
+        resume_trim.send(()).unwrap();
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        let count_while_paused = trim_count.load(Ordering::SeqCst);
+        assert_eq!(count_while_paused, 1);
+
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(
             Duration::from_millis(500).into(),
         ))
         .await;
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        assert_eq!(trim_count.load(Ordering::SeqCst), count_while_paused);
+        if grant_wake_lease {
+            assert!(!pm.is_lease_held());
+        }
 
-        let _ = TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        // Plug back in: trimming resumes and finishes the remaining extents, then releases any
+        // held wake lease upon completion.
+        pm.set_on_battery(false);
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(
+            Duration::from_millis(10).into(),
+        ))
+        .await;
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
 
-        assert_eq!(trim_count.load(Ordering::SeqCst), 0);
+        assert!(trim_count.load(Ordering::SeqCst) > count_while_paused);
+        if grant_wake_lease {
+            assert!(!pm.is_lease_held());
+        }
 
         fs.close().await.expect("close failed");
     }

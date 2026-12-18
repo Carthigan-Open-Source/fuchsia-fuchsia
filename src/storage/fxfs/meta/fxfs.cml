@@ -47,7 +47,7 @@
                 "fuchsia.feedback.CrashReporter",
                 "fuchsia.memory.attribution.PagerStatsSink",
                 "fuchsia.memorypressure.Provider",
-                "fuchsia.power.battery.BatteryManager",
+                "fuchsia.power.battery.PowerSourceWaiter",
                 "fuchsia.scheduler.RoleManager",
             ],
             availability: "optional",

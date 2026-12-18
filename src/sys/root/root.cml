@@ -247,7 +247,7 @@
         },
         {
             protocol: [
-                "fuchsia.power.battery.BatteryManager",
+                "fuchsia.power.battery.PowerSourceWaiter",
                 "fuchsia.power.topology.test.SystemActivityControl",
             ],
             from: "#core",

@@ -80,7 +80,7 @@
             protocol: [
                 "fuchsia.feedback.CrashReporter",
                 "fuchsia.memorypressure.Provider",
-                "fuchsia.power.battery.BatteryManager",
+                "fuchsia.power.battery.PowerSourceWaiter",
                 "fuchsia.scheduler.RoleManager",
             ],
             from: "parent",
