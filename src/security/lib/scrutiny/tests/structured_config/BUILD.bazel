@@ -28,6 +28,10 @@ load(
     "//build/bazel/rules/packages:fx_package.bzl",
     "fx_package",
 )
+load(
+    "//build/bazel/rules/python:py_zipapp_binary.bzl",
+    "py_zipapp_binary",
+)
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -38,12 +42,14 @@ package(
 # scrutiny.
 fx_component_manifest(
     name = "packaged_config_component_manifest",
+    testonly = True,
     component_name = "packaged_config_component",
     manifest = "meta/packaged_config_component.cml",
 )
 
 fx_component(
     name = "packaged_config_component",
+    testonly = True,
     compiled_manifest = ":packaged_config_component_manifest",
 )
 
@@ -51,6 +57,8 @@ fx_component(
 # `fuchsia_structured_config_values` Bazel rule once available under
 # `//build/bazel/rules/components` (loading it from `@rules_fuchsia` is
 # disallowed in platform code by the `bazel_repository_paths` shac check).
+# Consumes @gn_targets//... output solely for Bazel fx_package("package").
+# @bazel2gn:skip
 resource(
     name = "packaged_config_values",
     src = "@gn_targets//src/security/lib/scrutiny/tests/structured_config:packaged_config_cvf",
@@ -60,6 +68,7 @@ resource(
 fx_package(
     name = "package",
     package_name = "package_for_scrutiny_testing",
+    testonly = True,
     components = [
         ":packaged_config_component",
     ],
@@ -68,6 +77,8 @@ fx_package(
     ],
 )
 
+# Bazel-only board configuration for product_bundle.
+# @bazel2gn:skip
 fuchsia_board_configuration(
     name = "board_config",
     board_name = "test",
@@ -75,8 +86,11 @@ fuchsia_board_configuration(
     version = "fake_version",
 )
 
+# Bazel-only product configuration for product_bundle.
+# @bazel2gn:skip
 product_configuration(
     name = "product_config",
+    testonly = True,
     base_packages = [
         ":package",
     ],
@@ -92,13 +106,18 @@ product_configuration(
     },
 )
 
+# Bazel-only product image for product_bundle.
+# @bazel2gn:skip
 fuchsia_product(
     name = "main_image",
+    testonly = True,
     board_config = ":board_config",
     platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_user",
     product_config = ":product_config",
 )
 
+# Bazel-only product bundle wrapped by GN bazel_product_bundle("product_bundle").
+# @bazel2gn:skip
 fuchsia_product_bundle(
     name = "product_bundle",
     testonly = True,
@@ -109,4 +128,16 @@ fuchsia_product_bundle(
     product_bundle_name = "scrutiny-structured-config-test",
     repository_keys = "//src/sys/pkg/repositories/devhost/keys:keys",
     update_epoch = "1",
+)
+
+py_zipapp_binary(
+    name = "check_extracted_config_bin",
+    srcs = ["check_extracted_structured_config.py"],
+    main = "check_extracted_structured_config.py",
+)
+
+py_zipapp_binary(
+    name = "check_failed_verifier_bin",
+    srcs = ["check_failed_verifier_policy.py"],
+    main = "check_failed_verifier_policy.py",
 )
