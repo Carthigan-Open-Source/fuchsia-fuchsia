@@ -61,4 +61,5 @@ fx_package(
     name = "stub_adr_pkg",
     testonly = True,
     components = [":stub_audio_device_registry"],
+    visibility = ["//src/starnix/tests:starnix_test_subpackages_users"],
 )
