@@ -27,6 +27,7 @@ rustc_library(
     lint_config = "//src/starnix/build:kernel_library_config",
     visibility = ["//src/starnix/modules:__subpackages__"],
     deps = [
+        "//sdk/fidl/fuchsia.power.cpu:fuchsia.power.cpu_rust",
         "//sdk/fidl/fuchsia.power.cpu.manager:fuchsia.power.cpu.manager_rust",
         "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
         "//sdk/rust/zx",
@@ -54,7 +55,9 @@ rustc_test(
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
     ],
 )
 
