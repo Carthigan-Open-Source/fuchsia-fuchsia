@@ -991,13 +991,13 @@
     },
     {
         "package": "perfetto/trace_processor_shell/linux-amd64",
-        "version": "git_revision:9ae7547be039ac8d6f3091819096930682a053ee",
-        "instance_id": "uHXdrwCsB8-H2HR7A1Sp17IO8B9yLc_OQciOlOn-t0EC"
+        "version": "git_tag:v60.0",
+        "instance_id": "zNJnaCWkNw690kjAilCcmEFL56K0uDvcuKVioJ4haJAC"
     },
     {
         "package": "perfetto/trace_processor_shell/linux-arm64",
-        "version": "git_revision:9ae7547be039ac8d6f3091819096930682a053ee",
-        "instance_id": "ybB1c5GaHTXdHrNuWiBLFyBFtv8C1qCCx_CGkm1ZOKMC"
+        "version": "git_tag:v60.0",
+        "instance_id": "7mVpbEsrXQ0wFOvpYS-nM2gZpnSwy8vyOINtY9H9zWoC"
     },
     {
         "package": "pigweed/ghish/linux-amd64",
