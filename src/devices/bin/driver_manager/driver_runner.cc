@@ -856,11 +856,18 @@ void DriverRunner::Bind(Resource& resource, std::shared_ptr<BindResultTracker> r
 }
 
 void DriverRunner::TryResolvePendingNodes() {
-  if (!pending_node_manager_.HasPendingNodes()) {
-    return;
+  if (pending_node_manager_.HasPendingNodes()) {
+    pending_node_manager_.TryResolvePendingNodes(
+        bind_manager_.bind_resource_set().CurrentMultibindResources());
   }
-  pending_node_manager_.TryResolvePendingNodes(
-      bind_manager_.bind_resource_set().CurrentMultibindResources());
+  for (const auto& [_, spec] : composite_node_spec_manager_.specs()) {
+    if (auto node = spec ? spec->TryAssemblePending() : nullptr; node && spec->matched_driver()) {
+      if (const auto& drv = spec->matched_driver()->composite_driver(); drv && drv->driver_info()) {
+        fidl::Arena arena;
+        (void)StartDriver(*node, fidl::ToWire(arena, *drv->driver_info()));
+      }
+    }
+  }
 }
 
 void DriverRunner::BindToUrl(Node& node, std::string_view driver_url_suffix,

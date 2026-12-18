@@ -568,8 +568,16 @@ zx::result<std::shared_ptr<Node>> Node::CreateCompositeNode(
       fdf_log::error("Parent resource freed before use");
       return zx::error(ZX_ERR_INTERNAL);
     }
+    auto parent = parent_resource->owner().lock();
+    if (!parent || parent->IsShuttingDown() || parent->IsUnbindingChildren()) {
+      fdf_log::warn(
+          "Parent node '{}' is shutting down or unbinding children before composite '{}' could be "
+          "created",
+          parent ? parent->name() : "<freed>", node_name);
+      return zx::error(ZX_ERR_BAD_STATE);
+    }
     received_resources.push_back(parent_resource);
-    parents_map[parents_names[i]] = parent_resource->owner().lock();
+    parents_map[parents_names[i]] = parent;
   }
 
   // Create the node token overrides. The logic here uses the passed in
@@ -1090,6 +1098,9 @@ void Node::RemoveChild(const std::shared_ptr<Node>& child) {
       completer.ReplySuccess();
     }
     unbinding_children_completers_.clear();
+    if (!IsShuttingDown() && node_manager_.has_value()) {
+      (*node_manager_)->TryResolvePendingNodes();
+    }
   }
   GetNodeShutdownCoordinator().CheckNodeState();
 }

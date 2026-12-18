@@ -300,24 +300,21 @@ TEST_F(CompositeNodeSpecTest, SpecBindParentNameProperty) {
   std::vector<fuchsia_driver_framework::ParentSpec2> parents;
   parents.push_back(fuchsia_driver_framework::ParentSpec2{{
       .bind_rules = {},
-      .properties =
-          {
-              fuchsia_driver_framework::NodeProperty2{{
-                  .key = "fuchsia.NAME",
-                  .value = fuchsia_driver_framework::NodePropertyValue::WithStringValue("node-0"),
-              }},
-          },
+      .properties = {
+          fuchsia_driver_framework::NodeProperty2{{
+              .key = "fuchsia.NAME",
+              .value = fuchsia_driver_framework::NodePropertyValue::WithStringValue("node-0"),
+          }},
+      },
   }});
   parents.push_back(fuchsia_driver_framework::ParentSpec2{{
       .bind_rules = {},
-      .properties =
-          {
-              fuchsia_driver_framework::NodeProperty2{{
-                  .key = "fuchsia.NAME",
-                  .value =
-                      fuchsia_driver_framework::NodePropertyValue::WithStringValue("wrong-node-1"),
-              }},
-          },
+      .properties = {
+          fuchsia_driver_framework::NodeProperty2{{
+              .key = "fuchsia.NAME",
+              .value = fuchsia_driver_framework::NodePropertyValue::WithStringValue("wrong-node-1"),
+          }},
+      },
   }});
   driver_manager::CompositeNodeSpec spec(
       driver_manager::CompositeNodeSpecCreateInfo{
@@ -334,4 +331,57 @@ TEST_F(CompositeNodeSpecTest, SpecBindParentNameProperty) {
   result = MatchAndBindParentSpec(spec, parent_2, {"node-0", "node-1"}, 1);
   ASSERT_TRUE(result.is_error());
   ASSERT_EQ(ZX_ERR_INVALID_ARGS, result.status_value());
+}
+
+TEST_F(CompositeNodeSpecTest, ShuttingDownParentDoesNotAssembleComposite) {
+  auto spec = CreateCompositeNodeSpec("spec", 2);
+
+  std::shared_ptr parent_1 = CreateNode("spec_parent_1");
+  auto result = MatchAndBindParentSpec(spec, parent_1, {"node-0", "node-1"}, 0);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_FALSE(result.value());
+
+  // Hold parent_1 in kWaitingOnChildren via a child waiting on component destroy.
+  std::shared_ptr existing_child = CreateNode("existing_child", parent_1);
+  auto [controller_client, controller_server] =
+      fidl::Endpoints<fuchsia_component::Controller>::Create();
+  existing_child->SetController(std::move(controller_client));
+
+  parent_1->Remove(driver_manager::RemovalSet::kAll, nullptr);
+  RunLoopUntilIdle();
+  ASSERT_EQ(driver_manager::NodeState::kWaitingOnChildren, parent_1->GetNodeState());
+  ASSERT_EQ(1u, parent_1->children().size());
+
+  std::shared_ptr parent_2 = CreateNode("spec_parent_2");
+
+  // Direct CreateCompositeNode must refuse a shutting-down parent.
+  auto direct_result = driver_manager::Node::CreateCompositeNode(
+      "direct_composite",
+      {parent_1->GetSelfResource().value(), parent_2->GetSelfResource().value()},
+      {"node-0", "node-1"}, {{}, {}}, GetNodeManager(), dispatcher(), "", 0);
+  EXPECT_EQ(ZX_ERR_BAD_STATE, direct_result.status_value());
+
+  // Binding a shutting-down node to a new spec slot must be rejected.
+  auto other_spec = CreateCompositeNodeSpec("other_spec", 2);
+  auto shutting_down_bind = MatchAndBindParentSpec(other_spec, parent_1, {"node-0", "node-1"}, 0);
+  EXPECT_EQ(ZX_ERR_BAD_STATE, shutting_down_bind.status_value());
+
+  // Completing the original spec while parent_1 is shutting down must not attach a composite to
+  // parent_1, and must keep healthy parent_2 parked for a replacement parent.
+  result = MatchAndBindParentSpec(spec, parent_2, {"node-0", "node-1"}, 1);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_FALSE(result.value());
+  EXPECT_EQ(1u, parent_1->children().size());
+
+  // Once the pre-existing child finishes shutdown, parent_1 must reach kDestroyed.
+  controller_server.reset();
+  RunLoopUntilIdle();
+  EXPECT_EQ(driver_manager::NodeState::kDestroyed, parent_1->GetNodeState());
+
+  // A replacement parent_1 now assembles the composite with the parked parent_2.
+  std::shared_ptr parent_1_new = CreateNode("spec_parent_1_new");
+  result = MatchAndBindParentSpec(spec, parent_1_new, {"node-0", "node-1"}, 0);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_TRUE(result.value());
+  VerifyCompositeNode(result.value().value(), {"spec_parent_1_new", "spec_parent_2"}, 0);
 }

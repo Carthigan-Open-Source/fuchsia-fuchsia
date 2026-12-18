@@ -2055,6 +2055,130 @@ TEST_P(DriverRunnerTest, CreateAndBindCompositeNodeSpec) {
                                    CreateChildRef("dev.dev-group-1.test-group", "boot-drivers")});
 }
 
+TEST_P(DriverRunnerTest, CompositeNodeSpecDefersAssemblyWhileParentUnbindingChildren) {
+  SetupDriverRunner();
+
+  std::string name("test-group");
+  const std::vector<fuchsia_driver_framework::ParentSpec2> parents = {
+      fuchsia_driver_framework::ParentSpec2({
+          .bind_rules = {fdf::MakeAcceptBindRule("dev_group_id", 0u)},
+          .properties = {fdf::MakeProperty2("dev_group_id", 0u)},
+      }),
+      fuchsia_driver_framework::ParentSpec2({
+          .bind_rules = {fdf::MakeAcceptBindRule("dev_group_id", 1u)},
+          .properties = {fdf::MakeProperty2("dev_group_id", 1u)},
+      }),
+  };
+  const fuchsia_driver_framework::CompositeNodeSpec fidl_spec({
+      .name = name,
+      .parents2 = parents,
+  });
+  auto spec = std::make_unique<driver_manager::CompositeNodeSpec>(
+      driver_manager::CompositeNodeSpecCreateInfo{
+          .name = name,
+          .parents = parents,
+      },
+      dispatcher(), &driver_runner());
+  fidl::Arena<> arena;
+  driver_runner().composite_node_spec_manager().AddSpec(
+      fidl::ToWire(arena, fidl_spec), std::move(spec),
+      [](fit::result<fuchsia_driver_framework::CompositeNodeSpecError> result) {
+        ASSERT_TRUE(result.is_ok());
+      });
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  auto root_driver = StartRootDriver();
+  ASSERT_EQ(ZX_OK, root_driver.status_value());
+
+  // Park parent 0 in the spec, then hold it in UnbindChildren() via an existing child.
+  std::shared_ptr<CreatedChild> child_0 =
+      root_driver->driver->AddChild(fdfw::NodeAddArgs({
+                                        .name = "dev-group-0",
+                                        .properties2 = {{fdf::MakeProperty2("dev_group_id", 0u)}},
+                                    }),
+                                    false, false);
+  EXPECT_TRUE(RunLoopUntilIdle());
+  auto* spec_ptr = driver_runner().composite_node_spec_manager().specs().at(name).get();
+  ASSERT_TRUE(spec_ptr->GetParentResources().at(0).has_value());
+
+  std::shared_ptr<driver_manager::Node> parent_0 = driver_runner().root_node()->children().front();
+  auto existing_child =
+      std::make_shared<driver_manager::Node>("existing", parent_0, &driver_runner(), dispatcher());
+  existing_child->AddToParents();
+  auto [comp_client, comp_server] = fidl::Endpoints<fuchsia_component::Controller>::Create();
+  existing_child->SetController(std::move(comp_client));
+
+  auto [dev_client, dev_server] = fidl::Endpoints<fuchsia_device::Controller>::Create();
+  fidl::ServerBindingGroup<fuchsia_device::Controller> dev_bindings;
+  dev_bindings.AddBinding(dispatcher(), std::move(dev_server), parent_0.get(),
+                          fidl::kIgnoreBindingClosure);
+  fidl::WireClient<fuchsia_device::Controller> dev_controller(std::move(dev_client), dispatcher());
+
+  bool unbind_completed = false;
+  dev_controller->UnbindChildren().ThenExactlyOnce([&unbind_completed](auto& result) {
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_ok());
+    unbind_completed = true;
+  });
+  EXPECT_TRUE(RunLoopUntilIdle());
+  ASSERT_FALSE(unbind_completed);
+  ASSERT_TRUE(parent_0->IsUnbindingChildren());
+  ASSERT_FALSE(parent_0->IsShuttingDown());
+
+  // Bind healthy sibling parent 1 while parent 0 is still unbinding children: must not assemble
+  // or attach a composite during UnbindChildren().
+  std::shared_ptr<CreatedChild> child_1 =
+      root_driver->driver->AddChild(fdfw::NodeAddArgs({
+                                        .name = "dev-group-1",
+                                        .properties2 = {{fdf::MakeProperty2("dev_group_id", 1u)}},
+                                    }),
+                                    false, false);
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_FALSE(unbind_completed);
+  EXPECT_EQ(1u, parent_0->children().size());
+  EXPECT_FALSE(spec_ptr->completed_composite_node().has_value());
+
+  // Finishing UnbindChildren() must automatically assemble the deferred composite and start it.
+  PrepareRealmForDriverComponentStart("dev.dev-group-1.test-group",
+                                      "fuchsia-boot:///#meta/composite-driver.cm");
+  comp_server.reset();
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  EXPECT_TRUE(unbind_completed);
+  ASSERT_TRUE(spec_ptr->completed_composite_node().has_value());
+  ASSERT_FALSE(spec_ptr->completed_composite_node()->expired());
+
+  auto composite_driver_config = kDefaultCompositeDriverPkgConfig;
+  auto composite_driver = StartDriverWithConfig(
+      "dev.dev-group-1.test-group",
+      {
+          .url = "fuchsia-boot:///#meta/composite-driver.cm",
+          .binary = std::string(composite_driver_config.main_module.open_path),
+          .colocate = true,
+          .use_dynamic_linker = use_dynamic_linker(),
+      },
+      [](TestDriver*, fdfw::DriverStartArgs) {}, composite_driver_config);
+  ServeStopListener(std::move(composite_driver.controller));
+
+  // Unbinding children after assembly must destroy the composite without rebuilding it.
+  bool second_unbind_completed = false;
+  dev_controller->UnbindChildren().ThenExactlyOnce([&second_unbind_completed](auto& result) {
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_ok());
+    second_unbind_completed = true;
+  });
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(second_unbind_completed);
+  EXPECT_TRUE(parent_0->children().empty());
+  EXPECT_TRUE(spec_ptr->completed_composite_node()->expired());
+
+  StopDriverComponent(std::move(root_driver->controller));
+  realm().AssertDestroyedChildren({
+      CreateChildRef("root", "boot-drivers"),
+      CreateChildRef("dev.dev-group-1.test-group", "boot-drivers"),
+  });
+}
+
 // Start a driver and inspect the driver runner.
 TEST_P(DriverRunnerTest, StartAndInspect) {
   SetupDriverRunner();
