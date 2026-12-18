@@ -16,12 +16,7 @@ config("binder_config") {
     "//third_party/android/platform/frameworks/native/libs/binder/ndk/include_cpp",
   ]
 
-  configs = [
-    "//src/lib/android:android_config",
-
-    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-    "//build/config:Wno-vla-cxx-extension",
-  ]
+  configs = [ "//src/lib/android:android_config" ]
 
   # LINT.IfChange(binder_config_defines)
   defines = [
