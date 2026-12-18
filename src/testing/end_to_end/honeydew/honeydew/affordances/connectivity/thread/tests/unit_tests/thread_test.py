@@ -307,7 +307,10 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
             await self.thread.add_on_mesh_prefix(prefix, flags="paros\nreset")
         with self.assertRaises(ValueError):
             await self.thread.add_on_mesh_prefix(
-                prefix, prf="invalid"  # type: ignore[arg-type]
+                prefix,
+                # Deliberately invalid, to test validation.
+                # pyrefly: ignore[bad-argument-type]
+                prf="invalid",
             )
 
 
