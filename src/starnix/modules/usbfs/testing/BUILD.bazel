@@ -4,11 +4,10 @@
 
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
-# Dual-build with BUILD.gn via bazel2gn; `usbfs_linux_trace_exec` and
-# `usbfs_trace_recorder` remain in BUILD.gn above the bazel2gn sentinel until
-# the Bazel `linux_starnix` toolchains support linking std Rust binaries.
+# Dual-build with BUILD.gn via bazel2gn.
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -105,5 +104,42 @@ host_rustc_test(
     data = [
         ":copy_schema_sources",
         ":generate_scenarios_rs",
+    ],
+)
+
+rustc_library(
+    name = "usbfs_linux_trace_exec",
+    testonly = True,
+    srcs = [
+        "linux_exec.rs",
+        "linux_ffs_daemon.rs",
+    ],
+    crate_root = "linux_exec.rs",
+    edition = "2024",
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = [
+        "//src/starnix/modules/usbfs:__subpackages__",
+        "//src/starnix/tests/syscalls/rust:__subpackages__",
+    ],
+    deps = [
+        ":usbfs_trace_schema",
+        "//src/starnix/lib/linux_uapi",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_binary(
+    name = "usbfs_trace_recorder",
+    testonly = True,
+    srcs = ["recorder_main.rs"],
+    crate_root = "recorder_main.rs",
+    edition = "2024",
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    deps = [
+        ":usbfs_linux_trace_exec",
+        ":usbfs_trace_schema",
+        "//third_party/rust_crates/vendor:serde_json",
     ],
 )

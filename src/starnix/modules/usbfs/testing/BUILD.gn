@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/rust/rustc_binary.gni")
-import("//build/rust/rustc_library.gni")
 import("//src/starnix/kernel/starnix.gni")
 
 # Generate `scenarios.rs` embedding all golden trace files listed in
@@ -42,45 +40,6 @@ copy("copy_schema_sources") {
   visibility = [ ":*" ]
   sources = [ "schema.rs" ]
   outputs = [ "$target_gen_dir/{{source_file_part}}" ]
-}
-
-# `usbfs_linux_trace_exec` and `usbfs_trace_recorder` remain in GN above the
-# sentinel because the Bazel `linux_starnix` toolchains only support -nostdlib
-# targets today and cannot link std Rust binaries.
-if (is_linux) {
-  rustc_library("usbfs_linux_trace_exec") {
-    testonly = true
-    edition = "2024"
-    source_root = "linux_exec.rs"
-    sources = [
-      "linux_exec.rs",
-      "linux_ffs_daemon.rs",
-    ]
-    deps = [
-      ":usbfs_trace_schema",
-      "//src/starnix/lib/linux_uapi",
-      "//third_party/rust_crates:libc",
-      "//third_party/rust_crates:serde_json",
-      "//third_party/rust_crates:zerocopy",
-    ]
-    visibility = [
-      "//src/starnix/modules/usbfs/*",
-      "//src/starnix/tests/syscalls/rust/*",
-    ]
-  }
-
-  rustc_binary("usbfs_trace_recorder") {
-    testonly = true
-    edition = "2024"
-    output_name = "usbfs_trace_recorder"
-    source_root = "recorder_main.rs"
-    sources = [ "recorder_main.rs" ]
-    deps = [
-      ":usbfs_linux_trace_exec",
-      ":usbfs_trace_schema",
-      "//third_party/rust_crates:serde_json",
-    ]
-  }
 }
 
 group("tests") {
@@ -154,6 +113,42 @@ if (is_host) {
     non_rust_deps = [
       ":copy_schema_sources",
       ":generate_scenarios_rs",
+    ]
+  }
+}
+if (is_linux && !is_host) {
+  rustc_library("usbfs_linux_trace_exec") {
+    testonly = true
+    sources = [
+      "linux_exec.rs",
+      "linux_ffs_daemon.rs",
+    ]
+    source_root = "linux_exec.rs"
+    edition = "2024"
+    visibility = [
+      ":*",
+      "//src/starnix/modules/usbfs/*",
+      "//src/starnix/tests/syscalls/rust/*",
+    ]
+    deps = [
+      ":usbfs_trace_schema",
+      "//src/starnix/lib/linux_uapi",
+      "//third_party/rust_crates:libc",
+      "//third_party/rust_crates:serde_json",
+      "//third_party/rust_crates:zerocopy",
+    ]
+  }
+}
+if (is_linux && !is_host) {
+  rustc_binary("usbfs_trace_recorder") {
+    testonly = true
+    sources = [ "recorder_main.rs" ]
+    source_root = "recorder_main.rs"
+    edition = "2024"
+    deps = [
+      ":usbfs_linux_trace_exec",
+      ":usbfs_trace_schema",
+      "//third_party/rust_crates:serde_json",
     ]
   }
 }
