@@ -83,6 +83,10 @@ fuchsia_component_manifest("psi_provider-manifest") {
 
 fuchsia_component("psi_provider") {
   cm_label = ":psi_provider-manifest"
+  visibility = [
+    ":*",
+    "//src/starnix/runner:*",
+  ]
   deps = [ ":psi_provider-bin" ]
 }
 

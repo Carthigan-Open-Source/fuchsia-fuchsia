@@ -67,6 +67,7 @@ fx_component_manifest(
 fx_component(
     name = "psi_provider",
     compiled_manifest = ":psi_provider-manifest",
+    visibility = ["//src/starnix/runner:__pkg__"],
     deps = [":psi_provider_packaged_bin"],
 )
 

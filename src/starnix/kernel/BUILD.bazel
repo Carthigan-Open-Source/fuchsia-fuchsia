@@ -244,10 +244,19 @@ fx_component(
     ],
 )
 
-# `starnix_kernel_package` stays a hand-written GN `fuchsia_package()` above
-# the sentinel in BUILD.gn, and has no Bazel target: the GN package forwards
-# `experimental_libc_package_args`, and the new libc
-# (//sdk/lib/c:new-libc-bundle) is only available in GN.
+# The GN `fuchsia_package("starnix_kernel_package")` stays hand-written above
+# the sentinel in BUILD.gn because it forwards `experimental_libc_package_args`
+# and the new libc (//sdk/lib/c:new-libc-bundle) is only available in GN. This
+# Bazel target mirrors it for non-`experimental_libc_opt_in` builds (matching
+# the unit test packages below).
+# TODO(https://fxbug.dev/492249787): Revisit once new libc rollout is complete.
+fx_package(
+    name = "starnix_kernel_package",
+    package_name = "starnix_kernel",
+    components = [":starnix_kernel"],
+    resources = ["//src/starnix/containers:default_init"],
+    visibility = ["//src/starnix:__subpackages__"],
+)
 
 # Unit test packages.
 #
