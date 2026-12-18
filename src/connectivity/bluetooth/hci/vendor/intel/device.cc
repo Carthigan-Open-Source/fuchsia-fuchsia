@@ -4,14 +4,18 @@
 
 #include "device.h"
 
-#include <fuchsia/hardware/usb/cpp/banjo.h>
-#include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/zx/vmo.h>
 #include <zircon/process.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
 
+#include <algorithm>
+#include <limits>
+#include <span>
+#include <utility>
+
+#include <bind/fuchsia/usb/cpp/bind.h>
 #include <fbl/string_printf.h>
 
 #include "firmware_loader.h"
@@ -38,36 +42,44 @@ static constexpr uint16_t legacy_firmware_loading_ids[] = {
     0x0026,  // Harrison Peak (AX201)
 };
 
+namespace {
+
+zx::result<uint16_t> GetUsbProductId(
+    std::span<const fuchsia_driver_framework::NodeProperty2> properties) {
+  for (const fuchsia_driver_framework::NodeProperty2& prop : properties) {
+    if (prop.key() != bind_fuchsia_usb::PID) {
+      continue;
+    }
+    if (!prop.value().int_value().has_value()) {
+      errorf("Node property '{}' has non-integer value (tag={})", bind_fuchsia_usb::PID,
+             std::to_underlying(prop.value().Which()));
+      return zx::error(ZX_ERR_INVALID_ARGS);
+    }
+    const uint32_t pid = prop.value().int_value().value();
+    if (pid > std::numeric_limits<uint16_t>::max()) {
+      errorf("Node property '{}' out of uint16_t range: 0x{:x}", bind_fuchsia_usb::PID, pid);
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
+    }
+    return zx::ok(static_cast<uint16_t>(pid));
+  }
+  errorf("Missing '{}' node property ({} properties present)", bind_fuchsia_usb::PID,
+         properties.size());
+  return zx::error(ZX_ERR_NOT_FOUND);
+}
+
+}  // namespace
+
 zx::result<> Device::Start(fdf::DriverContext context) {
   incoming_ = std::shared_ptr<fdf::Namespace>(context.take_incoming());
 
-  zx::result<ddk::UsbProtocolClient> usb_client =
-      compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming());
-
-  if (usb_client.is_error()) {
-    errorf("Failed to connect usb client: {}", usb_client);
-    return zx::error(usb_client.status_value());
-  }
-  ddk::UsbProtocolClient usb = *usb_client;
-
-  usb_device_descriptor_t dev_desc;
-  usb.GetDeviceDescriptor(&dev_desc);
-
-  // Whether this device uses the "secure" firmware method.
-  for (uint16_t id : sfi_product_ids) {
-    if (dev_desc.id_product == id) {
-      secure_ = true;
-      break;
-    }
+  zx::result<uint16_t> product_id = GetUsbProductId(context.node_properties());
+  if (product_id.is_error()) {
+    return product_id.take_error();
   }
 
-  // Whether this device uses the "legacy" firmware loading method.
-  for (uint16_t id : legacy_firmware_loading_ids) {
-    if (dev_desc.id_product == id) {
-      legacy_firmware_loading_ = true;
-      break;
-    }
-  }
+  secure_ = std::ranges::contains(sfi_product_ids, *product_id);
+  legacy_firmware_loading_ = std::ranges::contains(legacy_firmware_loading_ids, *product_id);
+  infof("Resolved USB PID 0x{:04x}", *product_id);
 
   auto dispatcher =
       fdf::SynchronizedDispatcher::Create({}, "", [](fdf_dispatcher_t* dispatcher) {});

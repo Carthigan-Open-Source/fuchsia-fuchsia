@@ -37,7 +37,6 @@ fidl("fuchsia.hardware.usb") {
     ":*",
     "//src/camera/drivers/usb_video:*",
     "//src/connectivity/bluetooth/hci/transport/usb:*",
-    "//src/connectivity/bluetooth/hci/vendor/intel:*",
     "//src/connectivity/ethernet/drivers/*",
     "//src/devices/block/drivers/usb-mass-storage:*",
     "//src/devices/serial/drivers/*",
