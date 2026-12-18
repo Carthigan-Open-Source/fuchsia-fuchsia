@@ -57,11 +57,6 @@ pub fn dispatch_syscall(
     use starnix_core::bpf::syscalls::sys_bpf;
     use starnix_core::signals::signal_handling::sys_restart_syscall;
     use starnix_core::task::syscalls::sys_syslog;
-    use starnix_core::vfs::socket::syscalls::{
-        sys_accept, sys_accept4, sys_bind, sys_connect, sys_getpeername, sys_getsockname,
-        sys_getsockopt, sys_listen, sys_recvfrom, sys_recvmmsg, sys_recvmsg, sys_sendmmsg,
-        sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair,
-    };
     use starnix_modules_inotify::syscalls::{
         sys_inotify_add_watch, sys_inotify_init1, sys_inotify_rm_watch,
     };
@@ -70,6 +65,11 @@ pub fn dispatch_syscall(
     };
     use starnix_modules_perf::sys_perf_event_open;
     use starnix_modules_signalfd::syscalls::sys_signalfd4;
+    use starnix_modules_socket_syscalls::{
+        sys_accept, sys_accept4, sys_bind, sys_connect, sys_getpeername, sys_getsockname,
+        sys_getsockopt, sys_listen, sys_recvfrom, sys_recvmmsg, sys_recvmsg, sys_sendmmsg,
+        sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair,
+    };
     use starnix_modules_syscalls::access::{
         sys_faccessat, sys_faccessat2, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat,
         sys_umask,

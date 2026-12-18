@@ -40,6 +40,7 @@ group("tests") {
     "selinuxfs:tests",
     "signalfd:tests",
     "socket_qipcrtr:tests",
+    "socket_syscalls:tests",
     "socket_vsock:tests",
     "syscalls:tests",
     "system_mode:tests",
