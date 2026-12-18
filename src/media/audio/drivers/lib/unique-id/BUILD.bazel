@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -26,4 +28,20 @@ fx_cc_library(
         "//conditions:default": [],
     }),
     alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "unittest-bin",
+    srcs = ["unique-id-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":unique-id",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "unique_id_unittests",
+    parallel = 4,
+    unit_tests = [":unittest-bin"],
 )
