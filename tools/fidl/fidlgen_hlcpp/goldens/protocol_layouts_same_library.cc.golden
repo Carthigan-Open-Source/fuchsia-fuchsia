@@ -241,7 +241,6 @@ void UnionPayload::Decode(::fidl::Decoder* _decoder, UnionPayload* value, size_t
   break;
     }
   }
-
 }
 
 zx_status_t UnionPayload::Clone(UnionPayload* result) const {
@@ -519,7 +518,6 @@ void ComposedProtocolTwoWayAnonComposedRequest::Decode(::fidl::Decoder* _decoder
   break;
     }
   }
-
 }
 
 zx_status_t ComposedProtocolTwoWayAnonComposedRequest::Clone(ComposedProtocolTwoWayAnonComposedRequest* result) const {
@@ -925,7 +923,6 @@ void ComposedProtocol_TwoWayAnonComposedWithError_Response::Decode(::fidl::Decod
   break;
     }
   }
-
 }
 
 zx_status_t ComposedProtocol_TwoWayAnonComposedWithError_Response::Clone(ComposedProtocol_TwoWayAnonComposedWithError_Response* result) const {
@@ -1117,7 +1114,6 @@ void ComposedProtocol_TwoWayAnonComposedWithError_Result::Decode(::fidl::Decoder
   break;
     }
   }
-
 }
 
 zx_status_t ComposedProtocol_TwoWayAnonComposedWithError_Result::Clone(ComposedProtocol_TwoWayAnonComposedWithError_Result* result) const {
@@ -1282,7 +1278,6 @@ void ComposedProtocolOnAnonComposedRequest::Decode(::fidl::Decoder* _decoder, Co
   break;
     }
   }
-
 }
 
 zx_status_t ComposedProtocolOnAnonComposedRequest::Clone(ComposedProtocolOnAnonComposedRequest* result) const {
@@ -1474,7 +1469,6 @@ void ComposedProtocol_TwoWayNamedComposedWithError_Result::Decode(::fidl::Decode
   break;
     }
   }
-
 }
 
 zx_status_t ComposedProtocol_TwoWayNamedComposedWithError_Result::Clone(ComposedProtocol_TwoWayNamedComposedWithError_Result* result) const {
@@ -1681,7 +1675,6 @@ void MainProtocol_TwoWayLocalWithError_Result::Decode(::fidl::Decoder* _decoder,
   break;
     }
   }
-
 }
 
 zx_status_t MainProtocol_TwoWayLocalWithError_Result::Clone(MainProtocol_TwoWayLocalWithError_Result* result) const {
@@ -1987,10 +1980,10 @@ void MainProtocolTwoWayAnonRequest::Decode(::fidl::Decoder* _decoder, MainProtoc
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t MainProtocolTwoWayAnonRequest::Clone(MainProtocolTwoWayAnonRequest* result) const {
@@ -2422,10 +2415,10 @@ void MainProtocol_TwoWayAnonWithError_Response::Decode(::fidl::Decoder* _decoder
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t MainProtocol_TwoWayAnonWithError_Response::Clone(MainProtocol_TwoWayAnonWithError_Response* result) const {
@@ -2630,7 +2623,6 @@ void MainProtocol_TwoWayAnonWithError_Result::Decode(::fidl::Decoder* _decoder, 
   break;
     }
   }
-
 }
 
 zx_status_t MainProtocol_TwoWayAnonWithError_Result::Clone(MainProtocol_TwoWayAnonWithError_Result* result) const {
@@ -2808,10 +2800,10 @@ void MainProtocolOnAnonRequest::Decode(::fidl::Decoder* _decoder, MainProtocolOn
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t MainProtocolOnAnonRequest::Clone(MainProtocolOnAnonRequest* result) const {

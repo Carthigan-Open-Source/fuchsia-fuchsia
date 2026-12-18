@@ -1029,7 +1029,7 @@ decode_failure("EnvelopeHandleCountExceedsMessageHandleCountUnknown") {
 decode_success("EmptyFlexibleUnionDecodesUnknownSmallValueStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of
     // EmptyFlexibleUnionDecodesUnknownSmallValue.
-    bindings_allowlist = [dart, lean_curry],
+    bindings_allowlist = [dart, hlcpp, lean_curry],
     value = StructOfEmptyFlexibleUnion{
         empty: EmptyFlexibleUnion{
             1: {
@@ -1067,7 +1067,7 @@ decode_success("EmptyFlexibleUnionDecodesUnknownSmallValue") {
 decode_success("EmptyFlexibleUnionDecodesUnknownLargeValueStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of
     // EmptyFlexibleUnionDecodesUnknownLargeValue.
-    bindings_allowlist = [dart, lean_curry],
+    bindings_allowlist = [dart, hlcpp, lean_curry],
     value = StructOfEmptyFlexibleUnion{
         empty: EmptyFlexibleUnion{
             1: {
@@ -2877,4 +2877,443 @@ decode_failure("UnionOuterEnvelopeHandleOverclaimOnInnerTableUnknownHandle") {
         v2 = [#0, #1],
     },
     err = INVALID_NUM_HANDLES_IN_ENVELOPE,
+}
+
+// Flexible value union with an unknown handle followed by a flexible resource
+// union with an unknown handle. HLCPP must advance its handle cursor past the
+// value union's already-closed unknown handle #0 so `second` claims #1.
+decode_success("FlexibleValueUnionUnknownHandleThenResourceUnionUnknownHandleStored") {
+    // TODO(https://fxbug.dev/42166276): Remove in favor of
+    // FlexibleValueUnionUnknownHandleThenResourceUnionUnknownHandle.
+    bindings_allowlist = [hlcpp],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+    },
+    value = ValueUnionThenResourceUnion{
+        first: SampleUnion{
+            99: {
+                bytes = [repeat(0xff):4, padding:4],
+            },
+        },
+        second: SampleResourceUnion{
+            77: {
+                bytes = [repeat(0xff):4],
+                handles = [#1],
+            },
+        },
+    },
+    bytes = {
+        v2 = [
+            num(99):8, // first: unknown ordinal
+            num(8):4, num(1):2, num(0):2, // first: unknown OOL 8B + #0
+            num(77):8, // second: unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // second: unknown inline 4B + #1
+            repeat(0xff):4, padding:4, // first payload
+        ],
+    },
+    handles = {
+        v2 = [#0, #1],
+    },
+}
+
+decode_success("FlexibleValueUnionUnknownHandleThenResourceUnionUnknownHandle") {
+    // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+    },
+    value = ValueUnionThenResourceUnion{
+        first: SampleUnion{
+            99: null,
+        },
+        second: SampleResourceUnion{
+            77: null,
+        },
+    },
+    bytes = {
+        v2 = [
+            num(99):8, // first: unknown ordinal
+            num(8):4, num(1):2, num(0):2, // first: unknown OOL 8B + #0
+            num(77):8, // second: unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // second: unknown inline 4B + #1
+            repeat(0xff):4, padding:4, // first payload
+        ],
+    },
+    handles = {
+        v2 = [#0, #1],
+    },
+}
+
+// Flexible value union with two unknown out-of-line handles (#0, #1) followed
+// by a flexible resource table with a known handle (#2) and inline (#3) and
+// out-of-line (#4) unknown handles. HLCPP must advance its handle cursor past
+// #0 and #1 so `second` closes #3 and #4 via CloseUnknownHandlesInEnvelope
+// instead of the stale slot #1 and live known handle #2.
+decode_success("FlexibleValueUnionUnknownHandlesThenResourceTableUnknownHandlesStored") {
+    // TODO(https://fxbug.dev/42166276): Remove in favor of
+    // FlexibleValueUnionUnknownHandlesThenResourceTableUnknownHandles.
+    bindings_allowlist = [hlcpp],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+        #2 = channel(),
+        #3 = event(),
+        #4 = event(),
+    },
+    value = ValueUnionThenResourceTable{
+        first: SampleUnion{
+            99: {
+                bytes = [repeat(0xff):8],
+            },
+        },
+        second: TableFieldInlinedHandle{
+            f: #2,
+        },
+    },
+    bytes = {
+        v2 = [
+            // primary object: first (SampleUnion)
+            num(99):8, // unknown ordinal
+            num(8):4, num(2):2, num(0):2, // unknown OOL 8B + #0, #1
+            // primary object: second (TableFieldInlinedHandle) header
+            num(3):8, // max ordinal
+            repeat(0xff):8, // alloc present
+            // first out-of-line payload
+            repeat(0xff):8, // #0, #1
+            // second envelopes
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 1 (f: #2)
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 2 (unknown inline handle #3)
+            num(8):4, num(1):2, num(0):2, // envelope 3 (unknown OOL handle #4)
+            // second out-of-line payload for envelope 3
+            repeat(0xff):4, padding:4,
+        ],
+    },
+    handles = {
+        v2 = [#0, #1, #2, #3, #4],
+    },
+}
+
+decode_success("FlexibleValueUnionUnknownHandlesThenResourceTableUnknownHandles") {
+    // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+        #2 = channel(),
+        #3 = event(),
+        #4 = event(),
+    },
+    value = ValueUnionThenResourceTable{
+        first: SampleUnion{
+            99: null,
+        },
+        second: TableFieldInlinedHandle{
+            f: #2,
+        },
+    },
+    bytes = {
+        v2 = [
+            // primary object: first (SampleUnion)
+            num(99):8, // unknown ordinal
+            num(8):4, num(2):2, num(0):2, // unknown OOL 8B + #0, #1
+            // primary object: second (TableFieldInlinedHandle) header
+            num(3):8, // max ordinal
+            repeat(0xff):8, // alloc present
+            // first out-of-line payload
+            repeat(0xff):8, // #0, #1
+            // second envelopes
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 1 (f: #2)
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 2 (unknown inline handle #3)
+            num(8):4, num(1):2, num(0):2, // envelope 3 (unknown OOL handle #4)
+            // second out-of-line payload for envelope 3
+            repeat(0xff):4, padding:4,
+        ],
+    },
+    handles = {
+        v2 = [#0, #1, #2, #3, #4],
+    },
+}
+
+// Vector of flexible value unions with an inline unknown handle (#0) and an
+// out-of-line unknown handle (#1), followed by a flexible resource union with
+// an unknown handle (#2) and a trailing known handle (#3). HLCPP must advance
+// its handle cursor for each nested element so `unknown_after` claims #2
+// rather than stale #0.
+decode_success("VectorOfFlexibleValueUnionsUnknownHandlesThenResourceUnionStored") {
+    // TODO(https://fxbug.dev/42166276): Remove in favor of
+    // VectorOfFlexibleValueUnionsUnknownHandlesThenResourceUnion.
+    bindings_allowlist = [hlcpp],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+        #2 = event(),
+        #3 = channel(),
+    },
+    value = VectorOfValueUnionsThenResourceUnion{
+        unions: [
+            SampleUnion{
+                99: {
+                    bytes = [repeat(0xff):4],
+                },
+            },
+            SampleUnion{
+                98: {
+                    bytes = [repeat(0xff):4, padding:4],
+                },
+            },
+        ],
+        unknown_after: SampleResourceUnion{
+            77: {
+                bytes = [repeat(0xff):4],
+                handles = [#2],
+            },
+        },
+        known_after: #3,
+    },
+    bytes = {
+        v2 = [
+            // primary object: unions (vector<SampleUnion>) header
+            num(2):8, // count
+            repeat(0xff):8, // alloc present
+            // primary object: unknown_after (SampleResourceUnion)
+            num(77):8, // unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // unknown inline 4B + #2
+            // primary object: known_after (handle:CHANNEL)
+            repeat(0xff):4, padding:4, // #3
+            // unions vector elements
+            num(99):8, // unions[0]: unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // unions[0]: unknown inline 4B + #0
+            num(98):8, // unions[1]: unknown ordinal
+            num(8):4, num(1):2, num(0):2, // unions[1]: unknown OOL 8B + #1
+            // unions[1] out-of-line payload
+            repeat(0xff):4, padding:4, // #1
+        ],
+    },
+    handles = {
+        v2 = [#0, #1, #2, #3],
+    },
+}
+
+decode_success("VectorOfFlexibleValueUnionsUnknownHandlesThenResourceUnion") {
+    // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
+    // Omit rust_curry: its generated SampleUnionVec::next (VecViews.lean)
+    // re-decodes elements with an empty handle slice after decode_at already
+    // consumed and closed unknown handles.
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+        #2 = event(),
+        #3 = channel(),
+    },
+    value = VectorOfValueUnionsThenResourceUnion{
+        unions: [
+            SampleUnion{
+                99: null,
+            },
+            SampleUnion{
+                98: null,
+            },
+        ],
+        unknown_after: SampleResourceUnion{
+            77: null,
+        },
+        known_after: #3,
+    },
+    bytes = {
+        v2 = [
+            // primary object: unions (vector<SampleUnion>) header
+            num(2):8, // count
+            repeat(0xff):8, // alloc present
+            // primary object: unknown_after (SampleResourceUnion)
+            num(77):8, // unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // unknown inline 4B + #2
+            // primary object: known_after (handle:CHANNEL)
+            repeat(0xff):4, padding:4, // #3
+            // unions vector elements
+            num(99):8, // unions[0]: unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // unions[0]: unknown inline 4B + #0
+            num(98):8, // unions[1]: unknown ordinal
+            num(8):4, num(1):2, num(0):2, // unions[1]: unknown OOL 8B + #1
+            // unions[1] out-of-line payload
+            repeat(0xff):4, padding:4, // #1
+        ],
+    },
+    handles = {
+        v2 = [#0, #1, #2, #3],
+    },
+}
+
+// Empty flexible resource union storing unknown out-of-line bytes and handle #0
+// before a known handle #1. This verifies stored unknown bytes and handle #0,
+// not the unknown-handle cursor: HLCPP decodes known handles such as `after`
+// from the in-place bytes via Decoder::DecodeHandle rather than `body_.handles()`.
+decode_success("EmptyFlexibleResourceUnionUnknownHandleThenKnownHandleStored") {
+    // TODO(https://fxbug.dev/42166276): Remove in favor of
+    // EmptyFlexibleResourceUnionUnknownHandleThenKnownHandle.
+    bindings_allowlist = [hlcpp],
+    handle_defs = {
+        #0 = event(),
+        #1 = channel(),
+    },
+    value = EmptyFlexibleResourceUnionThenHandle{
+        u: EmptyFlexibleResourceUnion{
+            1: {
+                bytes = [repeat(0xff):4, padding:4],
+                handles = [#0],
+            },
+        },
+        valid: true,
+        after: #1,
+    },
+    bytes = {
+        v2 = [
+            num(1):8,
+            num(8):4, num(1):2, num(0):2, // u: unknown OOL 8B + #0
+            0x01, padding:3, // valid = true
+            repeat(0xff):4, // after: #1
+            repeat(0xff):4, padding:4, // u payload
+        ],
+    },
+    handles = {
+        v2 = [#0, #1],
+    },
+}
+
+// Empty flexible value union with an unknown out-of-line handle followed by an
+// empty flexible resource union with an unknown out-of-line handle. HLCPP must
+// decode the empty value union's unknown bytes and advance its handle cursor
+// past #0 so `empty_resource` claims #1.
+decode_success("EmptyFlexibleUnionUnknownOutOfLineHandleThenEmptyResourceUnionStored") {
+    // TODO(https://fxbug.dev/42166276): Remove in favor of
+    // EmptyFlexibleUnionUnknownOutOfLineHandleThenEmptyResourceUnion.
+    bindings_allowlist = [hlcpp],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+    },
+    value = EmptyFlexibleUnionThenEmptyResourceUnion{
+        empty_value: EmptyFlexibleUnion{
+            1: {
+                bytes = [repeat(0xff):4, 0x01, 0x02, 0x03, 0x04],
+            },
+        },
+        empty_resource: EmptyFlexibleResourceUnion{
+            2: {
+                bytes = [repeat(0xff):4, 0x05, 0x06, 0x07, 0x08],
+                handles = [#1],
+            },
+        },
+    },
+    bytes = {
+        v2 = [
+            num(1):8, // empty_value: unknown ordinal
+            num(8):4, num(1):2, num(0):2, // empty_value: unknown OOL 8B + #0
+            num(2):8, // empty_resource: unknown ordinal
+            num(8):4, num(1):2, num(0):2, // empty_resource: unknown OOL 8B + #1
+            repeat(0xff):4, 0x01, 0x02, 0x03, 0x04, // empty_value payload
+            repeat(0xff):4, 0x05, 0x06, 0x07, 0x08, // empty_resource payload
+        ],
+    },
+    handles = {
+        v2 = [#0, #1],
+    },
+}
+
+decode_success("EmptyFlexibleUnionUnknownOutOfLineHandleThenEmptyResourceUnion") {
+    // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+    },
+    value = EmptyFlexibleUnionThenEmptyResourceUnion{
+        empty_value: EmptyFlexibleUnion{
+            1: null,
+        },
+        empty_resource: EmptyFlexibleResourceUnion{
+            2: null,
+        },
+    },
+    bytes = {
+        v2 = [
+            num(1):8, // empty_value: unknown ordinal
+            num(8):4, num(1):2, num(0):2, // empty_value: unknown OOL 8B + #0
+            num(2):8, // empty_resource: unknown ordinal
+            num(8):4, num(1):2, num(0):2, // empty_resource: unknown OOL 8B + #1
+            repeat(0xff):4, 0x01, 0x02, 0x03, 0x04, // empty_value payload
+            repeat(0xff):4, 0x05, 0x06, 0x07, 0x08, // empty_resource payload
+        ],
+    },
+    handles = {
+        v2 = [#0, #1],
+    },
+}
+
+// Empty flexible value union with an unknown inline handle followed by an empty
+// flexible resource union with an unknown inline handle. HLCPP must decode the
+// empty value union's unknown bytes and advance its handle cursor past #0 so
+// `empty_resource` claims #1.
+decode_success("EmptyFlexibleUnionUnknownInlineHandleThenEmptyResourceUnionStored") {
+    // TODO(https://fxbug.dev/42166276): Remove in favor of
+    // EmptyFlexibleUnionUnknownInlineHandleThenEmptyResourceUnion.
+    bindings_allowlist = [hlcpp],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+    },
+    value = EmptyFlexibleUnionThenEmptyResourceUnion{
+        empty_value: EmptyFlexibleUnion{
+            3: {
+                bytes = [repeat(0xff):4],
+            },
+        },
+        empty_resource: EmptyFlexibleResourceUnion{
+            4: {
+                bytes = [repeat(0xff):4],
+                handles = [#1],
+            },
+        },
+    },
+    bytes = {
+        v2 = [
+            num(3):8, // empty_value: unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // empty_value: unknown inline 4B + #0
+            num(4):8, // empty_resource: unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // empty_resource: unknown inline 4B + #1
+        ],
+    },
+    handles = {
+        v2 = [#0, #1],
+    },
+}
+
+decode_success("EmptyFlexibleUnionUnknownInlineHandleThenEmptyResourceUnion") {
+    // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+    },
+    value = EmptyFlexibleUnionThenEmptyResourceUnion{
+        empty_value: EmptyFlexibleUnion{
+            3: null,
+        },
+        empty_resource: EmptyFlexibleResourceUnion{
+            4: null,
+        },
+    },
+    bytes = {
+        v2 = [
+            num(3):8, // empty_value: unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // empty_value: unknown inline 4B + #0
+            num(4):8, // empty_resource: unknown ordinal
+            repeat(0xff):4, num(1):2, num(1):2, // empty_resource: unknown inline 4B + #1
+        ],
+    },
+    handles = {
+        v2 = [#0, #1],
+    },
 }

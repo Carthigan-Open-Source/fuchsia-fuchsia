@@ -373,7 +373,6 @@ void WithErrorSyntax_ResponseAsStruct_Result::Decode(::fidl::Decoder* _decoder, 
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ResponseAsStruct_Result::Clone(WithErrorSyntax_ResponseAsStruct_Result* result) const {
@@ -609,7 +608,6 @@ void WithErrorSyntax_ErrorAsPrimitive_Result::Decode(::fidl::Decoder* _decoder, 
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ErrorAsPrimitive_Result::Clone(WithErrorSyntax_ErrorAsPrimitive_Result* result) const {
@@ -849,7 +847,6 @@ void WithErrorSyntax_ErrorAsEnum_Result::Decode(::fidl::Decoder* _decoder, WithE
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ErrorAsEnum_Result::Clone(WithErrorSyntax_ErrorAsEnum_Result* result) const {
@@ -1091,7 +1088,6 @@ void WithErrorSyntax_ErrorAsFlexibleEnum_Result::Decode(::fidl::Decoder* _decode
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ErrorAsFlexibleEnum_Result::Clone(WithErrorSyntax_ErrorAsFlexibleEnum_Result* result) const {
@@ -1336,7 +1332,6 @@ void WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Decode(::fidl::Decoder* _d
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Clone(WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result* result) const {
@@ -1582,7 +1577,6 @@ void WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Decode(::fidl::Decoder* _d
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Clone(WithErrorSyntax_ErrorAsGeneratedNameEnum_Result* result) const {
@@ -1826,7 +1820,6 @@ void WithErrorSyntax_HandleInResult_Result::Decode(::fidl::Decoder* _decoder, Wi
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_HandleInResult_Result::Clone(WithErrorSyntax_HandleInResult_Result* result) const {
@@ -2167,7 +2160,6 @@ void WithErrorSyntax_ResourceTableInResult_Result::Decode(::fidl::Decoder* _deco
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ResourceTableInResult_Result::Clone(WithErrorSyntax_ResourceTableInResult_Result* result) const {
@@ -2359,7 +2351,6 @@ void WithErrorSyntax_ResourceUnionInResult_Response::Decode(::fidl::Decoder* _de
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ResourceUnionInResult_Response::Clone(WithErrorSyntax_ResourceUnionInResult_Response* result) const {
@@ -2567,7 +2558,6 @@ void WithErrorSyntax_ResourceUnionInResult_Result::Decode(::fidl::Decoder* _deco
   break;
     }
   }
-
 }
 
 zx_status_t WithErrorSyntax_ResourceUnionInResult_Result::Clone(WithErrorSyntax_ResourceUnionInResult_Result* result) const {
@@ -3500,10 +3490,10 @@ void TheUnion::Decode(::fidl::Decoder* _decoder, TheUnion* value, size_t offset)
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t TheUnion::Clone(TheUnion* result) const {

@@ -217,7 +217,6 @@ void PizzaOrPasta::Decode(::fidl::Decoder* _decoder, PizzaOrPasta* value, size_t
   break;
     }
   }
-
 }
 
 zx_status_t PizzaOrPasta::Clone(PizzaOrPasta* result) const {
@@ -430,7 +429,6 @@ void ExplicitPizzaOrPasta::Decode(::fidl::Decoder* _decoder, ExplicitPizzaOrPast
   break;
     }
   }
-
 }
 
 zx_status_t ExplicitPizzaOrPasta::Clone(ExplicitPizzaOrPasta* result) const {
@@ -656,10 +654,10 @@ void FlexiblePizzaOrPasta::Decode(::fidl::Decoder* _decoder, FlexiblePizzaOrPast
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t FlexiblePizzaOrPasta::Clone(FlexiblePizzaOrPasta* result) const {
@@ -885,7 +883,6 @@ void StrictPizzaOrPasta::Decode(::fidl::Decoder* _decoder, StrictPizzaOrPasta* v
   break;
     }
   }
-
 }
 
 zx_status_t StrictPizzaOrPasta::Clone(StrictPizzaOrPasta* result) const {
@@ -1136,7 +1133,6 @@ void Union::Decode(::fidl::Decoder* _decoder, Union* value, size_t offset) {
   break;
     }
   }
-
 }
 
 zx_status_t Union::Clone(Union* result) const {
@@ -1413,10 +1409,10 @@ void FlexibleUnion::Decode(::fidl::Decoder* _decoder, FlexibleUnion* value, size
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t FlexibleUnion::Clone(FlexibleUnion* result) const {
@@ -1693,7 +1689,6 @@ void StrictUnion::Decode(::fidl::Decoder* _decoder, StrictUnion* value, size_t o
   break;
     }
   }
-
 }
 
 zx_status_t StrictUnion::Clone(StrictUnion* result) const {
@@ -1873,7 +1868,6 @@ void FieldCollision::Decode(::fidl::Decoder* _decoder, FieldCollision* value, si
   break;
     }
   }
-
 }
 
 zx_status_t FieldCollision::Clone(FieldCollision* result) const {
@@ -2065,7 +2059,6 @@ void ExplicitUnion::Decode(::fidl::Decoder* _decoder, ExplicitUnion* value, size
   break;
     }
   }
-
 }
 
 zx_status_t ExplicitUnion::Clone(ExplicitUnion* result) const {
@@ -2268,7 +2261,6 @@ void ReverseOrdinalUnion::Decode(::fidl::Decoder* _decoder, ReverseOrdinalUnion*
   break;
     }
   }
-
 }
 
 zx_status_t ReverseOrdinalUnion::Clone(ReverseOrdinalUnion* result) const {
@@ -2515,10 +2507,10 @@ void FlexibleFoo::Decode(::fidl::Decoder* _decoder, FlexibleFoo* value, size_t o
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t FlexibleFoo::Clone(FlexibleFoo* result) const {
@@ -2738,7 +2730,6 @@ void StrictFoo::Decode(::fidl::Decoder* _decoder, StrictFoo* value, size_t offse
   break;
     }
   }
-
 }
 
 zx_status_t StrictFoo::Clone(StrictFoo* result) const {
@@ -2958,10 +2949,10 @@ void ExplicitFoo::Decode(::fidl::Decoder* _decoder, ExplicitFoo* value, size_t o
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t ExplicitFoo::Clone(ExplicitFoo* result) const {
@@ -3181,7 +3172,6 @@ void ExplicitStrictFoo::Decode(::fidl::Decoder* _decoder, ExplicitStrictFoo* val
   break;
     }
   }
-
 }
 
 zx_status_t ExplicitStrictFoo::Clone(ExplicitStrictFoo* result) const {
@@ -3397,10 +3387,10 @@ void OlderSimpleUnion::Decode(::fidl::Decoder* _decoder, OlderSimpleUnion* value
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t OlderSimpleUnion::Clone(OlderSimpleUnion* result) const {
@@ -3673,10 +3663,10 @@ void NewerSimpleUnion::Decode(::fidl::Decoder* _decoder, NewerSimpleUnion* value
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t NewerSimpleUnion::Clone(NewerSimpleUnion* result) const {
@@ -3949,7 +3939,6 @@ void StrictSimpleUnion::Decode(::fidl::Decoder* _decoder, StrictSimpleUnion* val
   break;
     }
   }
-
 }
 
 zx_status_t StrictSimpleUnion::Clone(StrictSimpleUnion* result) const {
@@ -4173,10 +4162,10 @@ void UnionContainingEmptyStruct::Decode(::fidl::Decoder* _decoder, UnionContaini
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnionContainingEmptyStruct::Clone(UnionContainingEmptyStruct* result) const {
@@ -4345,7 +4334,6 @@ void StrictBoundedUnion::Decode(::fidl::Decoder* _decoder, StrictBoundedUnion* v
   break;
     }
   }
-
 }
 
 zx_status_t StrictBoundedUnion::Clone(StrictBoundedUnion* result) const {
@@ -4635,10 +4623,10 @@ void ExplicitFlexibleUnion::Decode(::fidl::Decoder* _decoder, ExplicitFlexibleUn
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t ExplicitFlexibleUnion::Clone(ExplicitFlexibleUnion* result) const {
@@ -4866,10 +4854,10 @@ void UnionWithAttributes::Decode(::fidl::Decoder* _decoder, UnionWithAttributes*
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnionWithAttributes::Clone(UnionWithAttributes* result) const {
@@ -4995,6 +4983,17 @@ void EmptyFlexibleUnion::Decode(::fidl::Decoder* _decoder, EmptyFlexibleUnion* v
 
   value->EnsureStorageInitialized(_union->tag);
 
+  switch (value->tag_) {
+    case static_cast<fidl_union_tag_t>(::test::union_::EmptyFlexibleUnion::Tag::Invalid):
+      break;
+    default: {
+  auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
+      value->unknown_data_.resize(unknown_info.num_bytes);
+      ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
+  break;
+    }
+  }
 }
 
 zx_status_t EmptyFlexibleUnion::Clone(EmptyFlexibleUnion* result) const {

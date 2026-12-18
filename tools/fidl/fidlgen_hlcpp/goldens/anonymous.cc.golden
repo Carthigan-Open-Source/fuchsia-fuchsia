@@ -527,6 +527,7 @@ void Expression::Decode(::fidl::Decoder* _decoder, Expression* value, size_t off
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
       break;
     }
   }
@@ -734,6 +735,7 @@ void UnionMember::Decode(::fidl::Decoder* _decoder, UnionMember* value, size_t o
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
       break;
     }
   }
@@ -1487,6 +1489,7 @@ void InnerChoice::Decode(::fidl::Decoder* _decoder, InnerChoice* value, size_t o
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
       break;
     }
   }
@@ -1670,6 +1673,7 @@ void OuterChoice::Decode(::fidl::Decoder* _decoder, OuterChoice* value, size_t o
       auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
       break;
     }
   }
