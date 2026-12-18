@@ -3975,13 +3975,10 @@ class ProcTaskSymlinkAccessTest : public ProcTestBase,
 };
 
 TEST_P(ProcTaskSymlinkAccessTest, UnprivilegedCrossUidDenied) {
-  if (!test_helper::IsStarnix() && (getuid() != 0 || !test_helper::HasCapability(CAP_SETUID) ||
-                                    !test_helper::HasCapability(CAP_SETGID))) {
-    GTEST_SKIP() << "Requires root with CAP_SETUID and CAP_SETGID, skipping.";
-  }
-  ASSERT_EQ(getuid(), 0u);
-  ASSERT_TRUE(test_helper::HasCapability(CAP_SETUID));
-  ASSERT_TRUE(test_helper::HasCapability(CAP_SETGID));
+  SKIP_UNLESS_PRIVILEGED(getuid() == 0);
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SETUID, CAP_SETGID}));
+  SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids(kOtherUserId))
+      << "Cannot switch UIDs in this environment.";
 
   TargetProcess target;
   ASSERT_NO_FATAL_FAILURE(target.Start({.dumpable = 1}));
@@ -4000,12 +3997,9 @@ TEST_P(ProcTaskSymlinkAccessTest, UnprivilegedCrossUidDenied) {
 TEST_P(ProcTaskSymlinkAccessTest, SameUidNonDumpableDenied) {
   const bool drop_from_root = getuid() == 0;
   if (drop_from_root) {
-    if (!test_helper::IsStarnix() &&
-        (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID))) {
-      GTEST_SKIP() << "Requires CAP_SETUID and CAP_SETGID when running as root, skipping.";
-    }
-    ASSERT_TRUE(test_helper::HasCapability(CAP_SETUID));
-    ASSERT_TRUE(test_helper::HasCapability(CAP_SETGID));
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SETUID, CAP_SETGID}));
+    SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids(kSameUserId))
+        << "Cannot switch UIDs in this environment.";
   }
 
   TargetConfig target_config = {.drop_caps = !drop_from_root, .dumpable = 0};
@@ -4031,12 +4025,9 @@ TEST_P(ProcTaskSymlinkAccessTest, SameUidNonDumpableDenied) {
 TEST_P(ProcTaskSymlinkAccessTest, SameUidDumpableAllowed) {
   const bool drop_from_root = getuid() == 0;
   if (drop_from_root) {
-    if (!test_helper::IsStarnix() &&
-        (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID))) {
-      GTEST_SKIP() << "Requires CAP_SETUID and CAP_SETGID when running as root, skipping.";
-    }
-    ASSERT_TRUE(test_helper::HasCapability(CAP_SETUID));
-    ASSERT_TRUE(test_helper::HasCapability(CAP_SETGID));
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SETUID, CAP_SETGID}));
+    SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids(kSameUserId))
+        << "Cannot switch UIDs in this environment.";
   }
 
   TargetConfig target_config = {.drop_caps = !drop_from_root, .dumpable = 1};
@@ -4059,15 +4050,11 @@ TEST_P(ProcTaskSymlinkAccessTest, SameUidDumpableAllowed) {
 }
 
 TEST_P(ProcTaskSymlinkAccessTest, CrossUidWithCapSysPtraceAllowed) {
-  if (!test_helper::IsStarnix() && (getuid() != 0 || !test_helper::HasCapability(CAP_SETUID) ||
-                                    !test_helper::HasCapability(CAP_SETGID) ||
-                                    !test_helper::HasCapabilityPermitted(CAP_SYS_PTRACE))) {
-    GTEST_SKIP() << "Requires root with CAP_SETUID, CAP_SETGID, and CAP_SYS_PTRACE, skipping.";
-  }
-  ASSERT_EQ(getuid(), 0u);
-  ASSERT_TRUE(test_helper::HasCapability(CAP_SETUID));
-  ASSERT_TRUE(test_helper::HasCapability(CAP_SETGID));
-  ASSERT_TRUE(test_helper::HasCapabilityPermitted(CAP_SYS_PTRACE));
+  SKIP_UNLESS_PRIVILEGED(getuid() == 0);
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SETUID, CAP_SETGID}));
+  SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids(kOtherUserId))
+      << "Cannot switch UIDs in this environment.";
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasPermittedCapabilities({CAP_SYS_PTRACE}));
 
   // Mark target non-dumpable as well so CAP_SYS_PTRACE is exercised against both UID mismatch and
   // PR_SET_DUMPABLE=0.

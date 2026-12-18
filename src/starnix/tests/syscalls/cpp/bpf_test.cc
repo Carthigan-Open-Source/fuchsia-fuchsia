@@ -120,9 +120,7 @@
 namespace {
 
 TEST(BpfTest, ProgRun) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   struct bpf_insn prog[] = {
       {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 42},
@@ -201,26 +199,31 @@ void TestMapCreationFail(uint32_t type, uint32_t key_size, uint32_t value_size,
   };
   int result = bpf(BPF_MAP_CREATE, &attr);
   EXPECT_EQ(result, -1);
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (errno == EPERM) {
-    GTEST_SKIP() << "Permission denied.";
-  }
   EXPECT_EQ(errno, expected_errno);
 }
 
 TEST(BpfTest, ArraySizeOverflow) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
   TestMapCreationFail(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, INT_MAX / 8, ENOMEM);
 }
 
 TEST(BpfTest, ArraySizeZero) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
   TestMapCreationFail(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, 0, EINVAL);
 }
 
-TEST(BpfTest, HashMapSizeZero) { TestMapCreationFail(BPF_MAP_TYPE_HASH, 1, 1024, 0, EINVAL); }
+TEST(BpfTest, HashMapSizeZero) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
+  TestMapCreationFail(BPF_MAP_TYPE_HASH, 1, 1024, 0, EINVAL);
+}
 
-TEST(BpfTest, HashMapZeroKeySize) { TestMapCreationFail(BPF_MAP_TYPE_HASH, 0, 1024, 10, EINVAL); }
+TEST(BpfTest, HashMapZeroKeySize) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
+  TestMapCreationFail(BPF_MAP_TYPE_HASH, 0, 1024, 10, EINVAL);
+}
 
 TEST(BpfTest, LpmTrieSizeOverflow) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
   TestMapCreationFail(BPF_MAP_TYPE_LPM_TRIE, 8, UINT32_MAX, UINT32_MAX, EINVAL, BPF_F_NO_PREALLOC);
   TestMapCreationFail(BPF_MAP_TYPE_LPM_TRIE, 5, 0xffffffd0, 0xfffffff8, EINVAL, BPF_F_NO_PREALLOC);
 }
@@ -230,9 +233,7 @@ class BpfTestBase : public testing::Test {
   void SetUp() override {
     testing::Test::SetUp();
 
-    if (!test_helper::HasSysAdmin()) {
-      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
-    }
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
   }
 
   fbl::unique_fd LoadProgram(const bpf_insn* program, size_t len, uint32_t prog_type,
@@ -522,8 +523,9 @@ class BpfMapTest : public BpfTestBase {
   void SetUp() override {
     BpfTestBase::SetUp();
 
-    if (IsSkipped())
+    if (IsSkipped() || HasFatalFailure()) {
       return;
+    }
 
     array_fd_ = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), kArrayMapValueSize, 10);
     map_fd_ = CreateMap(BPF_MAP_TYPE_HASH, sizeof(int), sizeof(int), 10);
@@ -1942,7 +1944,7 @@ class BpfPinTest : public BpfMapTest {
  protected:
   void SetUp() override {
     BpfMapTest::SetUp();
-    if (IsSkipped()) {
+    if (IsSkipped() || HasFatalFailure()) {
       return;
     }
     auto mount_res = test_helper::ScopedMount::Mount("bpf", bpffs_dir_.path(), "bpf");
@@ -2642,9 +2644,11 @@ class BpfMapCapabilityTest
       public ::testing::WithParamInterface<std::tuple<uint32_t, bool, bool, bool, bool>> {
  protected:
   void SetUp() override {
-    if (!test_helper::HasSysAdmin()) {
-      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+    BpfTestBase::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
     }
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_BPF, CAP_NET_ADMIN}));
   }
 };
 
@@ -2779,9 +2783,11 @@ class BpfProgramCapabilityTest
       public ::testing::WithParamInterface<std::tuple<uint32_t, bool, bool, bool, bool, bool>> {
  protected:
   void SetUp() override {
-    if (!test_helper::HasSysAdmin()) {
-      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+    BpfTestBase::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
     }
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN}));
   }
 };
 
@@ -3067,12 +3073,18 @@ class BpfCgroupTest : public BpfTestBase {
   const uint16_t BLOCKED_PORT = 1236;
 
   void SetUp() override {
-    ASSERT_FALSE(temp_dir_.path().empty());
-    int mount_result = mount(nullptr, temp_dir_.path().c_str(), "cgroup2", 0, nullptr);
-    if (mount_result == -1 && errno == EPERM) {
-      GTEST_SKIP() << "Can't mount cgroup2.";
+    BpfTestBase::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
     }
-    ASSERT_EQ(mount_result, 0);
+    ASSERT_FALSE(temp_dir_.path().empty());
+    if (mount(nullptr, temp_dir_.path().c_str(), "cgroup2", 0, nullptr) == -1) {
+      const int err = errno;
+      if (err == EPERM) {
+        SKIP_UNLESS_PRIVILEGED(false) << "Can't mount cgroup2.";
+      }
+      FAIL() << "mount(cgroup2) failed: " << strerror(err);
+    }
 
     root_cgroup_.reset(open(temp_dir_.path().c_str(), O_RDONLY));
     assert(root_cgroup_);
@@ -3292,9 +3304,7 @@ TEST_F(BpfCgroupTest, BindBypassCapNetBindService) {
   if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(5, 12)) {
     GTEST_SKIP() << "BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE requires Linux >= 5.12.";
   }
-  if (!test_helper::HasCapability(CAP_NET_BIND_SERVICE)) {
-    GTEST_SKIP() << "Test requires CAP_NET_BIND_SERVICE initially.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_BIND_SERVICE}));
 
   int unprivileged_port_start = 1024;
   if (!test_helper::IsStarnix()) {
@@ -3540,10 +3550,6 @@ TEST_F(BpfIdTest, MapIds) {
 }
 
 TEST_F(BpfIdTest, RequiresSysAdmin) {
-  if (!test_helper::HasCapability(CAP_SYS_ADMIN)) {
-    GTEST_SKIP() << "Test expects CAP_SYS_ADMIN";
-  }
-
   // Create a BPF program and a map while capabilities are still present.
   bpf_insn program_insns[] = {
       BPF_MOV_IMM(0, 1),
@@ -3776,10 +3782,15 @@ TEST(BpfTest, SocketFilterDiamondBranchingBounded) {
                 SyscallSucceeds());
     verified_on_at_least_one_socket = true;
   } else {
-    EXPECT_TRUE(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT)
-        << "Unexpected errno: " << strerror(errno);
-    if (!verified_on_at_least_one_socket) {
-      GTEST_SKIP() << "CAP_NET_RAW required for AF_PACKET socket";
+    const int err = errno;
+    EXPECT_TRUE(err == EPERM || err == EACCES || err == EAFNOSUPPORT)
+        << "Unexpected errno: " << strerror(err);
+    if (err == EPERM || err == EACCES) {
+      if (!verified_on_at_least_one_socket || test_helper::IsPrivilegedTestEnvironment()) {
+        SKIP_UNLESS_PRIVILEGED(false) << "CAP_NET_RAW required for AF_PACKET socket";
+      }
+    } else if (err == EAFNOSUPPORT && !verified_on_at_least_one_socket) {
+      GTEST_SKIP() << "AF_PACKET socket not supported";
     }
   }
 
@@ -3826,10 +3837,15 @@ TEST_F(BpfTestBase, SocketFilterSoAttachBpf) {
           SyscallFailsWithErrno(EINVAL));
     }
   } else {
-    EXPECT_TRUE(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT)
-        << "Unexpected errno: " << strerror(errno);
-    if (!verified_on_at_least_one_socket) {
-      GTEST_SKIP() << "CAP_NET_RAW required for AF_PACKET socket";
+    const int err = errno;
+    EXPECT_TRUE(err == EPERM || err == EACCES || err == EAFNOSUPPORT)
+        << "Unexpected errno: " << strerror(err);
+    if (err == EPERM || err == EACCES) {
+      if (!verified_on_at_least_one_socket || test_helper::IsPrivilegedTestEnvironment()) {
+        SKIP_UNLESS_PRIVILEGED(false) << "CAP_NET_RAW required for AF_PACKET socket";
+      }
+    } else if (err == EAFNOSUPPORT && !verified_on_at_least_one_socket) {
+      GTEST_SKIP() << "AF_PACKET socket not supported";
     }
   }
 
@@ -4203,12 +4219,7 @@ TEST_F(BpfTestBase, ProgLoadChecksCapabilitiesBeforeCopy) {
 TEST_F(BpfTestBase, ProgLoadChecksPerTypeCapabilitiesBeforeCopy) {
   // Per-program-type capability checks (e.g., CAP_NET_ADMIN for SCHED_CLS) run after the
   // instruction count check and before validating `prog_name` or copying `insns`.
-  if (!test_helper::HasCapability(CAP_BPF)) {
-    if (test_helper::IsStarnix()) {
-      FAIL() << "CAP_BPF is required on Starnix";
-    }
-    GTEST_SKIP() << "Skipping per-type capability ordering check without CAP_BPF";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_BPF}));
 
   auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
   ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
@@ -4317,12 +4328,7 @@ TEST_F(BpfTestBase, UnprivilegedProgLoadEnforcesMaxInsnsBeforeCopy) {
   });
   ASSERT_TRUE(fork_helper.WaitForChildren());
 
-  if (!test_helper::HasCapability(CAP_BPF)) {
-    if (test_helper::IsStarnix()) {
-      FAIL() << "CAP_BPF is required on Starnix";
-    }
-    GTEST_SKIP() << "Skipping privileged BPF_MAXINSNS bypass check without CAP_BPF";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_BPF}));
 
   fork_helper.RunInForkedProcess([]() {
     test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
