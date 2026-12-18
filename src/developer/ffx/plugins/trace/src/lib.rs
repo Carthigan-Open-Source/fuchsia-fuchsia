@@ -3402,6 +3402,56 @@ Triggers:
     }
 
     #[fuchsia::test]
+    async fn test_finalize_trace_uncompressed_with_zst_output_path() {
+        let env = ffx_config::test_init().unwrap();
+        let test_buffers = TestBuffers::default();
+        let writer = Writer::new_test(None, &test_buffers);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw_trace = fxt::FXT_MAGIC_BYTES.to_vec();
+        raw_trace.extend_from_slice(&dump::test_helpers::event(
+            dump::test_helpers::INSTANT,
+            "gfx",
+            "Present",
+        ));
+        let output_path = dump::test_helpers::write_temp(&dir, "trace.fxt.zst", &raw_trace);
+        let output_file = output_path.to_str().unwrap().to_string();
+
+        let stop_opts = Stop {
+            output: Some(output_file.clone()),
+            compressed: false,
+            no_verify_trace: false,
+            ..Default::default()
+        };
+
+        let trace_data = TraceData {
+            output_file: output_file.clone(),
+            categories: vec!["gfx".to_string()],
+            stop_result: StopResult::default(),
+        };
+
+        finalize_trace_impl(
+            &env.context,
+            trace_data,
+            &stop_opts,
+            vec![],
+            writer,
+            |_path, _bucket, _viewer| async { Ok("".to_string()) },
+        )
+        .await
+        .expect("uncompressed finalize_trace_impl with .zst output path should succeed");
+
+        let output = test_buffers.into_stdout_str();
+        assert_eq!(
+            output,
+            format!(
+                "Post Processing Trace...\nResults written to {output_file}\nUpload to https://ui.perfetto.dev/#!/ to view.\n"
+            )
+        );
+        assert_eq!(std::fs::read(&output_path).unwrap(), raw_trace);
+    }
+
+    #[fuchsia::test]
     async fn test_start_legacy_starnix_atrace_warnings_machine() {
         let client = fdomain_local::local_client_empty();
         let env = ffx_config::test_init().unwrap();
