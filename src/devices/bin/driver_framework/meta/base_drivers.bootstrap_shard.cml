@@ -261,6 +261,21 @@
             availability: "optional",
             source_availability: "unknown",
         },
+        {
+            config: [
+                "fuchsia.androidboot.slot_suffix",
+                "fuchsia.zvb.current_slot",
+            ],
+            from: "#kernel-args-forwarder/boot_args",
+            to: "#base-drivers",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+        {
+            protocol: "fuchsia.boot.Items",
+            from: "parent",
+            to: "#base-drivers",
+        },
     ],
     expose: [
         {
