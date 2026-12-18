@@ -772,7 +772,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 
     /// Returns the smaller of `timeout` and `self.command_timeout()`.
     ///
-    /// A lower `command_timeout_sec` (structured config) or `set_timeout` (tests) shortens
+    /// A lower `command_timeout_sec` (driver config) or `set_timeout` (tests) shortens
     /// admin-slot waits. Raising `command_timeout_sec` above 10 s does not lengthen the shorter
     /// per-command defaults.
     fn effective_admin_timeout(&self, timeout: zx::MonotonicDuration) -> zx::MonotonicDuration {
