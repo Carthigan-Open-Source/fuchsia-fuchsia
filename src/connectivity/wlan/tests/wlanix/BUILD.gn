@@ -81,7 +81,6 @@ _sched_scan_odpm_data_sources = [
 python_mobly_test("sched_scan_test") {
   main_source = "//src/connectivity/wlan/tests/wlanix/SchedScanTest.py"
   libraries = [
-    "//src/connectivity/wlan/tests/common",
     "//src/connectivity/wlan/tests/utils:wlan_test_utils",
     "//src/connectivity/wlan/tests/wlanix/wlanix_testing",
     "//src/testing/end_to_end/honeydew",
@@ -98,7 +97,6 @@ python_mobly_test("sched_scan_test") {
 python_mobly_test("sched_scan_odpm_test") {
   main_source = "//src/connectivity/wlan/tests/wlanix/SchedScanTest.py"
   libraries = [
-    "//src/connectivity/wlan/tests/common",
     "//src/connectivity/wlan/tests/utils:wlan_test_utils",
     "//src/connectivity/wlan/tests/wlanix/wlanix_testing",
     "//src/testing/end_to_end/honeydew",
@@ -112,6 +110,16 @@ python_mobly_test("sched_scan_odpm_test") {
   data_sources = _sched_scan_odpm_data_sources
 
   produces_perf_results = true
+}
+
+python_mobly_test("wake_on_wlan_test") {
+  main_source = "//src/connectivity/wlan/tests/wlanix/WakeOnWlanTest.py"
+  libraries = [
+    "//src/connectivity/wlan/tests/wlanix/wlanix_testing",
+    "//src/connectivity/wlan/wlanix:fuchsia.wlan.wlanix_python",
+    "//src/testing/end_to_end/honeydew",
+    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+  ]
 }
 
 # TODO(https://fxbug.dev/490145504): Plumb this test through to a builder with performance capture enabled.
