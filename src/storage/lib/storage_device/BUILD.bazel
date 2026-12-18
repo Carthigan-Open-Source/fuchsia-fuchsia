@@ -2,12 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# The unit tests (`:storage_device_test`) stay in BUILD.gn because they
-# depend on //sdk/lib/driver/fake-bti/rust, which has no Bazel build yet.
 rustc_library(
     name = "storage_device",
     srcs = [
@@ -60,4 +68,58 @@ rustc_library(
         ],
         "//conditions:default": [],
     }),
+)
+
+rustc_test(
+    name = "storage_device_test",
+    crate = ":storage_device",
+    # Matches meta/storage_device_test.cml's program.binary in GN.
+    crate_name = "storage_device_lib_test",
+    tags = ["manual"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/lib/driver/fake-bti/rust",
+            "//src/storage/lib/block_client/rust:fake-block-client",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+wrap_host_rust_test(
+    name = "storage_device_host_test",
+    binary_name = "storage_device_test",
+)
+
+fx_packaged_binary(
+    name = "storage_device_test_packaged_bin",
+    testonly = True,
+    binary = ":storage_device_test",
+    binary_name = "storage_device_lib_test",
+)
+
+fx_component_manifest(
+    name = "storage-device-test-manifest",
+    testonly = True,
+    component_name = "storage-device-test",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/storage_device_test.cml",
+)
+
+fx_test_component(
+    name = "storage-device-test",
+    compiled_manifest = ":storage-device-test-manifest",
+    deps = [":storage_device_test_packaged_bin"],
+)
+
+fx_package(
+    name = "storage-device-tests",
+    test_components = [":storage-device-test"],
+)
+
+fx_test(
+    name = "storage-device-tests_test",
+    package = ":storage-device-tests",
 )
