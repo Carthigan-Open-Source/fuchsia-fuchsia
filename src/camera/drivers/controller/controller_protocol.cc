@@ -8,6 +8,7 @@
 #include <lib/ddk/debug.h>
 #include <lib/fit/defer.h>
 #include <lib/trace/event.h>
+#include <zircon/assert.h>
 
 #include "src/camera/drivers/controller/configs/product_config.h"
 
@@ -58,7 +59,9 @@ void ControllerImpl::GetNextConfig(GetNextConfigCallback callback) {
   config_count_++;
 }
 
+// Returns the related koid for a valid |handle|, or ZX_KOID_INVALID on error.
 zx_koid_t GetRelatedKoid(zx_handle_t handle) {
+  ZX_DEBUG_ASSERT(handle != ZX_HANDLE_INVALID);
   zx_info_handle_basic_t info;
   zx_status_t status =
       zx_object_get_info(handle, ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
@@ -70,8 +73,10 @@ void ControllerImpl::CreateStream(uint32_t config_index, uint32_t stream_index,
                                   fidl::InterfaceRequest<fuchsia::camera2::Stream> stream) {
   TRACE_DURATION("camera", "ControllerImpl::CreateStream");
 
-  zxlogf(INFO, "new request from remote channel koid %lu for c%us%uf%u",
-         GetRelatedKoid(stream.channel().get()), config_index, stream_index, image_format_index);
+  const zx_koid_t related_koid =
+      stream.channel().is_valid() ? GetRelatedKoid(stream.channel().get()) : ZX_KOID_INVALID;
+  zxlogf(INFO, "new request from remote channel koid %lu for c%us%uf%u", related_koid, config_index,
+         stream_index, image_format_index);
 
   if (config_index >= configs_.size()) {
     stream.Close(ZX_ERR_INVALID_ARGS);

@@ -52,15 +52,15 @@ class ControllerDeviceTest : public gtest::TestLoopFixture {
     ADD_FAILURE() << "Channel Failure: " << status;
   }
 
+  // Waits for peer closure on a valid |channel|.
+  // TODO(https://fxbug.dev/42114317): allow unidirectional message processing
+  // Currently, running a loop associated with fidl::InterfacePtr handles both inbound and
+  // outbound messages. Depending on how quickly the server handles such requests, the
+  // channel may or may not already be closed by the time a single call to RunUntilIdle returns,
+  // so callers must check |channel.is_valid()| before calling this helper.
   static void WaitForChannelClosure(const zx::channel& channel) {
-    // TODO(https://fxbug.dev/42114317): allow unidirectional message processing
-    // Currently, running a loop associated with fidl::InterfacePtr handles both inbound and
-    // outbound messages. Depending on how quickly the server handles such requests, the
-    // channel may or may not be closed by the time a single call to RunUntilIdle returns.
-    zx_status_t status = channel.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), nullptr);
-    if (status != ZX_OK) {
-      EXPECT_EQ(status, ZX_ERR_BAD_HANDLE);
-    }
+    ASSERT_TRUE(channel.is_valid());
+    EXPECT_EQ(channel.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), nullptr), ZX_OK);
   }
 
   template <class T>
@@ -72,7 +72,9 @@ class ControllerDeviceTest : public gtest::TestLoopFixture {
       epitaph_received = true;
       epitaph_status = status;
     });
-    WaitForChannelClosure(ptr.channel());
+    if (ptr.channel().is_valid()) {
+      WaitForChannelClosure(ptr.channel());
+    }
     RunLoopUntilIdle();
     if (epitaph_received) {  // Epitaphs are not guaranteed to be returned.
       EXPECT_EQ(epitaph_status, expected_epitaph);
@@ -120,7 +122,9 @@ TEST_F(ControllerDeviceTest, GetChannel) {
   ASSERT_EQ(camera_protocol_.Bind(endpoints.client.TakeChannel()), ZX_OK);
   camera_protocol_->GetChannel(controller_protocol_.NewRequest().TakeChannel());
   RunLoopUntilIdle();
-  WaitForChannelClosure(controller_protocol_.channel());
+  if (controller_protocol_.channel().is_valid()) {
+    WaitForChannelClosure(controller_protocol_.channel());
+  }
   WaitForInterfaceClosure(camera_protocol_, ZX_ERR_NOT_SUPPORTED);
 }
 
@@ -146,7 +150,9 @@ TEST_F(ControllerDeviceTest, GetChannel2InvokeTwice) {
   fuchsia::camera2::hal::ControllerPtr other_controller_protocol;
   camera_protocol_->GetChannel2(other_controller_protocol.NewRequest());
   RunLoopUntilIdle();
-  WaitForChannelClosure(other_controller_protocol.channel());
+  if (other_controller_protocol.channel().is_valid()) {
+    WaitForChannelClosure(other_controller_protocol.channel());
+  }
 }
 
 // Verifies sanity of returned device info.
