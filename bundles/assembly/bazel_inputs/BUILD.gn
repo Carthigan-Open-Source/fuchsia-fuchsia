@@ -1021,11 +1021,11 @@ group("virtualization_support") {
 }
 
 group("vsock_service") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service" ]
+  deps = []
 }
 
 group("vsock_service_bootstrap") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service" ]
+  deps = []
 }
 
 group("socket-proxy-enabled") {

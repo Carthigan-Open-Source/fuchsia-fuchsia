@@ -3912,7 +3912,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "vsock_service",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service",
+        "//src/paravirtualization/vsock:vsock_service",
     ],
     core_shards = [
         "//src/paravirtualization/vsock:meta/vsock_service.core_shard.cml",
@@ -3928,7 +3928,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service",
+        "//src/paravirtualization/vsock:vsock_service",
     ],
     bootstrap_shards = [
         "//src/paravirtualization/vsock:meta/vsock_service.bootstrap_shard.cml",
