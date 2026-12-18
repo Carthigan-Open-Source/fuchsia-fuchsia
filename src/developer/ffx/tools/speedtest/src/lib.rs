@@ -10,7 +10,7 @@ use errors::ffx_error;
 use fdomain_fuchsia_developer_ffx_speedtest as fspeedtest;
 use ffx_speedtest_args::{Ping, Socket, SpeedtestCommand, Subcommand};
 use ffx_writer::{ToolIO as _, VerifiedMachineWriter};
-use fho::{Deferred, FfxMain, FfxTool};
+use fho::{FfxMain, FfxTool};
 use fuchsia_async as fasync;
 use fuchsia_url::fuchsia_pkg::AbsoluteComponentUrl;
 use moniker::Moniker;
@@ -18,10 +18,8 @@ use speedtest_fdomain::client;
 use target_holders::RemoteControlProxyHolder;
 
 #[derive(FfxTool)]
-// Always requires a target (deferred only to reject the removed --overnet flag first).
-#[target(Required)]
 pub struct SpeedtestTool {
-    remote_control: Deferred<RemoteControlProxyHolder>,
+    remote_control: RemoteControlProxyHolder,
     #[command]
     cmd: SpeedtestCommand,
 }
@@ -36,13 +34,9 @@ impl FfxMain for SpeedtestTool {
     async fn main(self, mut writer: Self::Writer) -> fho::Result<()> {
         let Self { cmd, remote_control } = self;
         let moniker = Moniker::parse_str("/core/ffx-laboratory:speedtest").unwrap();
-        let SpeedtestCommand { overnet, mut repeat, delay, cmd } = cmd;
-        let client = if overnet {
-            return Err(fho::user_error!("Overnet no longer supported"));
-        } else {
-            let proxy = start_speedtest_component(&moniker, &remote_control.await?).await?;
-            client::Client::new(proxy).await.map_err(|e| fho::bug!(e))?
-        };
+        let SpeedtestCommand { mut repeat, delay, cmd } = cmd;
+        let proxy = start_speedtest_component(&moniker, &remote_control).await?;
+        let client = client::Client::new(proxy).await.map_err(|e| fho::bug!(e))?;
 
         let mut reports = Vec::new();
         loop {
