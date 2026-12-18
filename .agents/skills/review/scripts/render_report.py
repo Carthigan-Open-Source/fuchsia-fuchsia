@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import types
+import urllib.parse
 
 DECISIONS = {
     "approved": "🟢 **Approved**",
@@ -324,8 +325,9 @@ def _longest_backtick_run(text):
 
 
 def _file_uri(file_path, workspace_root):
-    full_path = os.path.join(workspace_root, file_path.lstrip("/"))
-    return f"file:///{full_path.lstrip('/')}"
+    base = os.path.abspath(workspace_root)
+    full_path = os.path.join(base, file_path.lstrip("/"))
+    return f"file:///{urllib.parse.quote(full_path.lstrip('/'), safe='/')}"
 
 
 def _initial_suffix_index(parts, workspace_root):
@@ -419,6 +421,16 @@ def _short_location_link(finding, workspace_root, short_paths):
     return f"[{label}]({target}#{anchor})"
 
 
+def _encode_file_rule_link(link):
+    parts = urllib.parse.urlsplit(link)
+    if parts.scheme != "file":
+        return link
+    path = urllib.parse.quote(urllib.parse.unquote(parts.path), safe="/")
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, path, parts.query, parts.fragment)
+    )
+
+
 def _render_rule(finding, workspace_root):
     reference = finding.get("rule_reference")
     link = finding.get("rule_link")
@@ -427,7 +439,7 @@ def _render_rule(finding, workspace_root):
         and link
         and (workspace_root or not link.lower().startswith("file:"))
     ):
-        return f" ([**{reference}**]({link}))"
+        return f" ([**{reference}**]({_encode_file_rule_link(link)}))"
     if reference:
         return f" (*{reference}*)"
     return ""

@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -1178,6 +1179,53 @@ Reviewed library changes.
                 },
                 "",
             )
+
+    def test_file_uri_percent_encodes_special_chars(self):
+        payload = {
+            "decision": "approved_with_suggestions",
+            "findings": [
+                {
+                    "severity": "suggestion",
+                    "comment": "Special chars in path.",
+                    "file_path": "docs/my file (1).md",
+                    "line_start": 7,
+                    "rule_reference": "rust/style",
+                    "rule_link": (
+                        "file:///my repo (1)/.agents/skills/r/SKILL.md#L10-L20"
+                    ),
+                },
+                {
+                    "severity": "suggestion",
+                    "comment": "Already encoded rule link.",
+                    "file_path": "docs/other.md",
+                    "line_start": 3,
+                    "rule_reference": "rust/encoded",
+                    "rule_link": "file:///my%20repo%20%281%29/SKILL.md#L5",
+                },
+            ],
+        }
+        rendered = render_report.render(payload, "/my repo (1)")
+        self.assertIn(
+            "[docs/my file (1).md:7]"
+            "(file:///my%20repo%20%281%29/docs/my%20file%20%281%29.md#L7)",
+            rendered,
+        )
+        self.assertIn(
+            "([**rust/style**]"
+            "(file:///my%20repo%20%281%29/.agents/skills/r/SKILL.md#L10-L20))",
+            rendered,
+        )
+        self.assertIn(
+            "([**rust/encoded**](file:///my%20repo%20%281%29/SKILL.md#L5))",
+            rendered,
+        )
+        rel_root = urllib.parse.quote(
+            os.path.abspath("rel repo").lstrip("/"), safe="/"
+        )
+        self.assertIn(
+            f"(file:///{rel_root}/docs/my%20file%20%281%29.md#L7)",
+            render_report.render(payload, "rel repo"),
+        )
 
 
 if __name__ == "__main__":
