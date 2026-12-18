@@ -235,10 +235,7 @@ if (is_host) {
     # Aggregates gn_targets inputs for the GN-built ffx binary and subtools
     # consumed by Bazel host tests (such as host-target-testing / system-tests).
     group("host_test_data_bazel_inputs") {
-      public_deps = [
-        ":test_data.bazel_input",
-        "//src/developer/ffx/plugins/emulator:ffx_emulator_tool_test_data.bazel_input",
-      ]
+      public_deps = [ ":test_data.bazel_input" ]
     }
   } else {
     group("host_test_data_bazel_inputs") {
