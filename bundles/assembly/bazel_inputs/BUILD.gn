@@ -1161,9 +1161,7 @@ group("video_development_support") {
 }
 
 group("display_driver_development_tools") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/graphics/display/bin/display-tool",
-  ]
+  deps = []
 }
 
 group("media_sessions") {

@@ -2,6 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -45,6 +55,37 @@ rustc_binary(
         "//third_party/rust_crates/vendor:euclid",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "display-tool",
+)
+
+fx_component_manifest(
+    name = "display_tool_manifest",
+    component_name = "display-tool",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/display-tool.cml",
+)
+
+# Only packaged by fx_package("display-tool"); GN consumers use the package directly.
+# @bazel2gn:skip
+fx_component(
+    name = "display_tool_component",
+    compiled_manifest = ":display_tool_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "display-tool",
+    components = [":display_tool_component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

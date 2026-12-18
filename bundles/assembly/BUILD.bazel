@@ -4406,7 +4406,7 @@ assembly_input_bundle(
         "eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/graphics/display/bin/display-tool",
+        "//src/graphics/display/bin/display-tool:display-tool",
         "//src/graphics/display/bin/display-tweak:display-tweak",
     ],
     shell_commands = [
