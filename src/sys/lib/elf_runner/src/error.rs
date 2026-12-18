@@ -31,6 +31,8 @@ pub enum StartComponentError {
     ProcessLauncherFidlError(#[source] fidl::Error),
     #[error("fuchsia.process.Launcher failed to create process: {_0}")]
     CreateProcessFailed(#[source] zx::Status),
+    #[error("failed to start process: {_0}")]
+    StartProcessFailed(#[source] zx::Status),
     #[error("failed to duplicate UTC clock: {_0}")]
     UtcClockDuplicateFailed(#[source] zx::Status),
     #[error("failed to process the component's config data: {_0}")]
