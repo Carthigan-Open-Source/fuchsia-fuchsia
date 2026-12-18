@@ -20,6 +20,7 @@ load(
 
 visibility([
     "//build/bazel/...",
+    "//src/virtualization/buildtools",
 ])
 
 # Attributes required by rules that invoke `strip_host_binary_action()`.

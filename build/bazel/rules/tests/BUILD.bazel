@@ -168,6 +168,9 @@ filegroup(
             "//src/starnix/tests/syscalls/cpp/tests:build_only_tests",
             "//src/starnix/tests/syscalls/rust/tests",
             "//src/starnix/tests/syscalls/rust/tests:build_only_tests",
+            # Tests `romfs_image()`.
+            "//src/virtualization/buildtools/tests",
+            "//src/virtualization/buildtools/tests:build_only_tests",
         ],
     }),
     # This target is only intended to be built in Fuchsia configurations.
@@ -209,6 +212,7 @@ filegroup(
         "//build/config/sanitizers/tests:analysis_tests",
         "//build/rbe:type_checked_scripts",
         "//src/testing/end_to_end/honeydew/build/tests:analysis_tests",
+        "//src/virtualization/buildtools/tests:static_romfs",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
