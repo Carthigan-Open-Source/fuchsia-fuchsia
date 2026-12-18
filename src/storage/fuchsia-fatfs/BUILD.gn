@@ -35,6 +35,7 @@ fatfs_sources = [
   "src/directory.rs",
   "src/file.rs",
   "src/filesystem.rs",
+  "src/fuzzer.rs",
   "src/lib.rs",
   "src/node.rs",
   "src/refs.rs",
@@ -47,7 +48,7 @@ rustc_fuzzer("fat-fuzzer") {
   edition = "2024"
   rustfunction = "fuzz_fatfs"
 
-  sources = [ "src/fuzzer.rs" ] + fatfs_sources
+  sources = fatfs_sources
   deps = fatfs_deps + [
            "//src/lib/fuzzing/rust:fuzz",
            "//third_party/rust_crates:futures",
@@ -202,6 +203,7 @@ rustc_library("lib") {
     "src/directory.rs",
     "src/file.rs",
     "src/filesystem.rs",
+    "src/fuzzer.rs",
     "src/lib.rs",
     "src/node.rs",
     "src/refs.rs",
@@ -238,6 +240,7 @@ if (is_fuchsia) {
       "src/directory.rs",
       "src/file.rs",
       "src/filesystem.rs",
+      "src/fuzzer.rs",
       "src/lib.rs",
       "src/node.rs",
       "src/refs.rs",

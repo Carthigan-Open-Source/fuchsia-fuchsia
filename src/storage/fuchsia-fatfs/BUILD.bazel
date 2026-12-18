@@ -23,6 +23,7 @@ rustc_library(
         "src/directory.rs",
         "src/file.rs",
         "src/filesystem.rs",
+        "src/fuzzer.rs",
         "src/lib.rs",
         "src/node.rs",
         "src/refs.rs",
