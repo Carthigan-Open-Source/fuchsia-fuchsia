@@ -828,13 +828,17 @@ struct RawIpSocketOptions<'a, I: Ip> {
     marks: &'a Marks,
 }
 
-impl<I: Ip> RouteResolutionOptions<I> for RawIpSocketOptions<'_, I> {
+impl<I: IpExt> RouteResolutionOptions<I> for RawIpSocketOptions<'_, I> {
     fn transparent(&self) -> bool {
         false
     }
 
     fn marks(&self) -> &Marks {
         self.marks
+    }
+
+    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
+        None
     }
 }
 
@@ -845,10 +849,6 @@ impl<I: IpExt> SendOptions<I> for RawIpSocketOptions<'_, I> {
 
     fn multicast_loop(&self) -> bool {
         self.multicast_loop
-    }
-
-    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
-        None
     }
 
     fn dscp_and_ecn(&self) -> DscpAndEcn {

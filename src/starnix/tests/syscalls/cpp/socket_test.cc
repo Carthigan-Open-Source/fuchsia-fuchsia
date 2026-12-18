@@ -3777,6 +3777,128 @@ TEST_F(ReusePortSharingTest, ReusePortSharing) {
   EXPECT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
 }
 
+TEST(InetSocket, UdpLocalBroadcast) {
+  auto set_int_sockopt = [](int fd, int level, int optname, int val) {
+    ASSERT_THAT(setsockopt(fd, level, optname, &val, sizeof(val)), SyscallSucceeds());
+  };
+  auto set_recv_timeout = [](int fd) {
+    timeval tv = {.tv_sec = 5, .tv_usec = 0};
+    ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)), SyscallSucceeds());
+  };
+
+  // Bind two UDP sockets to 0.0.0.0:<port> with SO_REUSEADDR and SO_BROADCAST.
+  fbl::unique_fd receiver1(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(receiver1.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(receiver1.get(), SOL_SOCKET, SO_REUSEADDR, 1));
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(receiver1.get(), SOL_SOCKET, SO_BROADCAST, 1));
+  ASSERT_NO_FATAL_FAILURE(set_recv_timeout(receiver1.get()));
+
+  sockaddr_in bind_addr = {
+      .sin_family = AF_INET,
+      .sin_port = 0,
+      .sin_addr = {.s_addr = htonl(INADDR_ANY)},
+  };
+  ASSERT_THAT(
+      bind(receiver1.get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
+      SyscallSucceeds());
+  socklen_t bind_addr_len = sizeof(bind_addr);
+  ASSERT_THAT(getsockname(receiver1.get(), reinterpret_cast<sockaddr*>(&bind_addr), &bind_addr_len),
+              SyscallSucceeds());
+  ASSERT_EQ(bind_addr_len, sizeof(bind_addr));
+  ASSERT_NE(bind_addr.sin_port, 0);
+
+  fbl::unique_fd receiver2(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(receiver2.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(receiver2.get(), SOL_SOCKET, SO_REUSEADDR, 1));
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(receiver2.get(), SOL_SOCKET, SO_BROADCAST, 1));
+  ASSERT_NO_FATAL_FAILURE(set_recv_timeout(receiver2.get()));
+  ASSERT_THAT(
+      bind(receiver2.get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
+      SyscallSucceeds());
+
+  sockaddr_in bcast_addr = {
+      .sin_family = AF_INET,
+      .sin_port = bind_addr.sin_port,
+  };
+  ASSERT_EQ(inet_pton(AF_INET, "127.255.255.255", &bcast_addr.sin_addr), 1);
+
+  sockaddr_in6 bcast_addr6 = {
+      .sin6_family = AF_INET6,
+      .sin6_port = bind_addr.sin_port,
+  };
+  ASSERT_EQ(inet_pton(AF_INET6, "::ffff:127.255.255.255", &bcast_addr6.sin6_addr), 1);
+
+  auto expect_received_by_both = [&](std::string_view expected_payload) {
+    for (int fd : {receiver1.get(), receiver2.get()}) {
+      char buf[64] = {};
+      sockaddr_in src_addr = {};
+      socklen_t src_addr_len = sizeof(src_addr);
+      ssize_t n =
+          recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&src_addr), &src_addr_len);
+      ASSERT_EQ(n, static_cast<ssize_t>(expected_payload.size())) << strerror(errno);
+      EXPECT_EQ(std::string_view(buf, static_cast<size_t>(n)), expected_payload);
+      EXPECT_EQ(src_addr_len, sizeof(src_addr));
+      EXPECT_EQ(src_addr.sin_family, AF_INET);
+      EXPECT_EQ(src_addr.sin_addr.s_addr, htonl(INADDR_LOOPBACK));
+    }
+  };
+
+  fbl::unique_fd sender(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(sender.is_valid()) << strerror(errno);
+
+  // Sending or connecting to the loopback subnet broadcast address without
+  // SO_BROADCAST must fail with EACCES.
+  constexpr std::string_view kSendtoPayload = "local-broadcast-sendto";
+  EXPECT_THAT(sendto(sender.get(), kSendtoPayload.data(), kSendtoPayload.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(
+      connect(sender.get(), reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+      SyscallFailsWithErrno(EACCES));
+
+  // Enable SO_BROADCAST and verify both receivers get datagrams sent via
+  // unconnected sendto() as well as connect() + send().
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(sender.get(), SOL_SOCKET, SO_BROADCAST, 1));
+
+  ASSERT_THAT(sendto(sender.get(), kSendtoPayload.data(), kSendtoPayload.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kSendtoPayload.size())));
+  ASSERT_NO_FATAL_FAILURE(expect_received_by_both(kSendtoPayload));
+
+  ASSERT_THAT(
+      connect(sender.get(), reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+      SyscallSucceeds());
+  constexpr std::string_view kConnectPayload = "local-broadcast-connect";
+  ASSERT_THAT(send(sender.get(), kConnectPayload.data(), kConnectPayload.size(), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kConnectPayload.size())));
+  ASSERT_NO_FATAL_FAILURE(expect_received_by_both(kConnectPayload));
+
+  // Self-broadcast from one of the 0.0.0.0:<port> receivers must be delivered
+  // to both itself and the peer socket.
+  constexpr std::string_view kSelfPayload = "local-broadcast-self";
+  ASSERT_THAT(sendto(receiver1.get(), kSelfPayload.data(), kSelfPayload.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kSelfPayload.size())));
+  ASSERT_NO_FATAL_FAILURE(expect_received_by_both(kSelfPayload));
+
+  // Dual-stack IPv6 sockets also enforce SO_BROADCAST on connect() to an
+  // IPv4-mapped broadcast address and deliver to both IPv4 receivers once enabled.
+  fbl::unique_fd sender6(socket(AF_INET6, SOCK_DGRAM, 0));
+  ASSERT_TRUE(sender6.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(sender6.get(), IPPROTO_IPV6, IPV6_V6ONLY, 0));
+  EXPECT_THAT(
+      connect(sender6.get(), reinterpret_cast<const sockaddr*>(&bcast_addr6), sizeof(bcast_addr6)),
+      SyscallFailsWithErrno(EACCES));
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(sender6.get(), SOL_SOCKET, SO_BROADCAST, 1));
+  ASSERT_THAT(
+      connect(sender6.get(), reinterpret_cast<const sockaddr*>(&bcast_addr6), sizeof(bcast_addr6)),
+      SyscallSucceeds());
+  constexpr std::string_view kDualStackPayload = "local-broadcast-v6ds";
+  ASSERT_THAT(send(sender6.get(), kDualStackPayload.data(), kDualStackPayload.size(), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kDualStackPayload.size())));
+  ASSERT_NO_FATAL_FAILURE(expect_received_by_both(kDualStackPayload));
+}
+
 TEST(Socket, GetSockOptZeroSize) {
   fbl::unique_fd fd;
   ASSERT_TRUE(fd = fbl::unique_fd(socket(AF_INET, SOCK_STREAM, 0))) << strerror(errno);
