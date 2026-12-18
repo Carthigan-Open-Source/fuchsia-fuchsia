@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# Transitively #includes headers from dependencies without declaring direct
+# dependencies on them.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_test_binary(
+    name = "child-driver-test",
+    srcs = [
+        "child-driver-test.cc",
+        "//examples/drivers/transport/banjo/v2:child-driver.cc",
+        "//examples/drivers/transport/banjo/v2:child-driver.h",
+    ],
+    gn_output_name = "banjo_transport_example_test",
+    deps = [
+        "//examples/drivers/transport/banjo:fuchsia.examples.gizmo_banjo_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "child-driver-hermetic-test-pkg",
+    package_name = "banjo_transport_example_test",
+    unit_tests = [":child-driver-test"],
+)
