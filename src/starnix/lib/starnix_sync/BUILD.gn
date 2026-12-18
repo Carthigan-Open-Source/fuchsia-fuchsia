@@ -135,8 +135,18 @@ rustc_test("starnix_sync_lib_test") {
   ]
 }
 
-fuchsia_unittest_package("starnix_sync-tests") {
-  package_name = "starnix_sync-tests-gn"
+fuchsia_component_manifest("starnix_sync-tests-manifest") {
+  testonly = true
   component_name = "starnix_sync-tests"
+  manifest = "meta/starnix_sync_tests.cml"
+}
+
+fuchsia_test_component("starnix_sync-tests-component") {
+  cm_label = ":starnix_sync-tests-manifest"
   deps = [ ":starnix_sync_lib_test" ]
+}
+
+fuchsia_test_package("starnix_sync-tests") {
+  package_name = "starnix_sync-tests-gn"
+  test_components = [ ":starnix_sync-tests-component" ]
 }

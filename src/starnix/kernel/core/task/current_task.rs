@@ -32,7 +32,10 @@ use futures::FutureExt;
 use linux_uapi::CLONE_PIDFD;
 use starnix_logging::{CATEGORY_STARNIX, log_error, log_warn, track_file_not_found, track_stub};
 use starnix_registers::{HeapRegs, RegisterStorageEnum};
-use starnix_sync::{EventWaitGuard, UninterruptibleLock, Unlocked, WakeReason, assert_lock_level};
+use starnix_sync::{
+    EventWaitGuard, InterruptibleEvent, UninterruptibleLock, Unlocked, WakeReason,
+    assert_lock_level,
+};
 use starnix_syscalls::SyscallResult;
 use starnix_syscalls::decls::Syscall;
 use starnix_task_command::TaskCommand;
@@ -858,6 +861,33 @@ impl CurrentTask {
                 })
             })
         }
+    }
+
+    pub fn notify_and_block_with_optional_owner_until(
+        &self,
+        guard: EventWaitGuard<'_>,
+        wake_event: &InterruptibleEvent,
+        new_owner: Option<&zx::Thread>,
+        deadline: zx::MonotonicInstant,
+    ) -> Result<(), Errno> {
+        let mut notified = false;
+        // SAFETY: `guard.event()` outlives this `run_in_state_internal` call, which resets
+        // `run_state` back to `RunState::Running` under `self.write()` (via `scopeguard::guard`)
+        // before returning.
+        let result = unsafe {
+            let run_state = RunState::Event(crate::task::EventRef::new(guard.event()));
+            self.run_in_state_internal(run_state, || {
+                notified = true;
+                guard.notify_and_block_until(wake_event, new_owner, deadline).map_err(|e| match e {
+                    WakeReason::Interrupted => errno!(EINTR),
+                    WakeReason::DeadlineExpired => errno!(ETIMEDOUT),
+                })
+            })
+        };
+        if !notified {
+            wake_event.notify();
+        }
+        result
     }
 
     /// Determine namespace node indicated by the dir_fd.
@@ -4247,6 +4277,118 @@ mod tests {
             );
 
             std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_notify_and_block_with_optional_owner_until() {
+        fn wait_until_futex_blocked(thread: &zx::Thread) {
+            while thread.info().unwrap().state
+                != zx::ThreadState::Blocked(zx::ThreadBlockType::Futex)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        spawn_kernel_and_run(async move |current_task| {
+            // 1. Round-trip wake-and-block swaps into a futex-blocked peer and wakes cleanly.
+            let caller_event = InterruptibleEvent::new();
+            let server_event = InterruptibleEvent::new();
+            let server_guard = server_event.begin_wait();
+            let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+
+            std::thread::scope(|s| {
+                let server_thread = s.spawn(|| {
+                    let server_handle = fuchsia_runtime::with_thread_self(|thread| {
+                        thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+                    });
+                    handle_tx.send(server_handle).unwrap();
+                    server_guard.block_until(None, zx::MonotonicInstant::INFINITE).unwrap();
+                    let repark_guard = server_event.begin_wait();
+                    server_event.notify_and_wait(
+                        &caller_event,
+                        repark_guard,
+                        None,
+                        zx::MonotonicInstant::INFINITE,
+                    )
+                });
+
+                let server_handle = handle_rx.recv().unwrap();
+                wait_until_futex_blocked(&server_handle);
+
+                let caller_guard = caller_event.begin_wait();
+                assert_eq!(
+                    current_task.notify_and_block_with_optional_owner_until(
+                        caller_guard,
+                        &server_event,
+                        Some(&server_handle),
+                        zx::MonotonicInstant::INFINITE,
+                    ),
+                    Ok(())
+                );
+                server_event.notify();
+                assert_eq!(server_thread.join().unwrap(), Ok(()));
+            });
+
+            // 2. Deadline expiry still wakes `wake_event`.
+            let wake_event = InterruptibleEvent::new();
+            let waiter_event = Arc::clone(&wake_event);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let waiter_handle = fuchsia_runtime::with_thread_self(|thread| {
+                    thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+                });
+                let guard = waiter_event.begin_wait();
+                ready_tx.send(waiter_handle).unwrap();
+                guard.block_until(None, zx::MonotonicInstant::INFINITE)
+            });
+            let waiter_handle = ready_rx.recv().unwrap();
+            wait_until_futex_blocked(&waiter_handle);
+
+            let guard = caller_event.begin_wait();
+            assert_eq!(
+                current_task.notify_and_block_with_optional_owner_until(
+                    guard,
+                    &wake_event,
+                    None,
+                    zx::MonotonicInstant::ZERO,
+                ),
+                error!(ETIMEDOUT)
+            );
+            assert_eq!(waiter.join().unwrap(), Ok(()));
+
+            // 3. Pending signal aborts `run_in_state_internal` with EINTR before invoking the
+            // callback, yet `wake_event` is still notified.
+            let waiter_event = Arc::clone(&wake_event);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let waiter_handle = fuchsia_runtime::with_thread_self(|thread| {
+                    thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+                });
+                let guard = waiter_event.begin_wait();
+                ready_tx.send(waiter_handle).unwrap();
+                guard.block_until(None, zx::MonotonicInstant::INFINITE)
+            });
+            let waiter_handle = ready_rx.recv().unwrap();
+            wait_until_futex_blocked(&waiter_handle);
+
+            {
+                let mut task_state = current_task.write();
+                task_state.enqueue_signal(SignalInfo::kernel(starnix_uapi::signals::SIGUSR1));
+                task_state.set_flags(TaskFlags::SIGNALS_AVAILABLE, true);
+            }
+            let guard = caller_event.begin_wait();
+            assert_eq!(
+                current_task.notify_and_block_with_optional_owner_until(
+                    guard,
+                    &wake_event,
+                    None,
+                    zx::MonotonicInstant::INFINITE,
+                ),
+                error!(EINTR)
+            );
+            assert_eq!(waiter.join().unwrap(), Ok(()));
         })
         .await;
     }
