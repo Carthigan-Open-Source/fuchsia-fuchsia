@@ -81,6 +81,8 @@ fidl::serversuite::TeardownReason GetTeardownReason(zx_status_t error) {
              fidl::serversuite::TeardownReason::DECODE_FAILURE;
     case ZX_ERR_PROTOCOL_NOT_SUPPORTED:
       return fidl::serversuite::TeardownReason::INCOMPATIBLE_FORMAT;
+    case ZX_ERR_BUFFER_TOO_SMALL:
+      return fidl::serversuite::TeardownReason::DECODE_FAILURE;
     default:
       ZX_PANIC("GetTeardownReason: missing a case for this error: %d (%s)", error,
                zx_status_get_string(error));
