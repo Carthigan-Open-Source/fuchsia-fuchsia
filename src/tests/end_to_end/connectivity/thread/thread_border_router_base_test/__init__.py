@@ -200,6 +200,40 @@ class ThreadBorderRouterBaseTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.omr_route = None
             await super().teardown_test()
 
+    async def wait_for_dut_wlan_ipv6_in_prefix(
+        self,
+        prefix: ipaddress.IPv6Interface | ipaddress.IPv6Network,
+    ) -> ipaddress.IPv6Address:
+        """Waits for the DUT WLAN interface to acquire an IPv6 address in `prefix`."""
+        if self.wlan_iface_id is None:
+            raise signals.TestError("WLAN interface is not initialized on DUT.")
+        target_net = (
+            prefix.network
+            if isinstance(prefix, ipaddress.IPv6Interface)
+            else prefix
+        )
+        wlan_iface_id = self.wlan_iface_id
+
+        # TODO(https://fxbug.dev/598394512): Replace snapshot polling with a
+        # fuchsia.net.interfaces/Watcher hanging get.
+        async def _check_wlan_addr() -> ipaddress.IPv6Address:
+            interfaces = await self.dut.netstack.list_interfaces()
+            for iface in interfaces:
+                if iface.id_ != wlan_iface_id:
+                    continue
+                for addr in iface.ipv6_addresses:
+                    if addr in target_net:
+                        return addr
+            raise RuntimeError(
+                f"DUT WLAN interface {wlan_iface_id} has no IPv6 address in {target_net} yet"
+            )
+
+        return await control_flows.retry_for_duration(
+            _check_wlan_addr,
+            duration=CONVERGENCE_TIMEOUT,
+            retry_delay=POLL_INTERVAL,
+        )
+
     async def form_thread_network(self) -> ipaddress.IPv6Network:
         """Forms a Thread network on the Fuchsia BR and returns the favored OMR prefix."""
         default_channel = int(
