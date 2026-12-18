@@ -552,7 +552,7 @@ async fn create_interface(
 /// interface control worker, spawning a link state worker, and cleaning up the interface on
 /// deletion.
 async fn run_netdevice_interface_control<
-    S: futures::Stream<Item = netdevice_client::Result<netdevice_client::client::PortStatus>>,
+    S: futures::Stream<Item = netdevice_client::Result<netdevice_client::PortStatusWithLease>>,
 >(
     ctx: Ctx,
     id: BindingId,
@@ -564,9 +564,13 @@ async fn run_netdevice_interface_control<
 ) {
     let status_stream = status_stream.scan((), |(), status| {
         futures::future::ready(match status {
-            Ok(netdevice_client::client::PortStatus { flags, mtu: _ }) => {
-                Some(DeviceState { online: flags.contains(fhardware_network::StatusFlags::ONLINE) })
-            }
+            Ok(netdevice_client::PortStatusWithLease {
+                status: netdevice_client::client::PortStatus { flags, mtu: _ },
+                wake_lease,
+            }) => Some(DeviceState {
+                online: flags.contains(fhardware_network::StatusFlags::ONLINE),
+                wake_lease,
+            }),
             Err(e) => {
                 match e {
                     netdevice_client::Error::Fidl(e) if e.is_closed() => {
@@ -673,6 +677,7 @@ async fn run_netdevice_interface_control<
 
 pub(crate) struct DeviceState {
     online: bool,
+    wake_lease: Option<netdevice_client::StatusLease>,
 }
 
 /// Runs a worker to serve incoming `fuchsia.net.interfaces.admin/Control`
@@ -770,8 +775,8 @@ pub(crate) async fn run_interface_control<S: futures::Stream<Item = DeviceState>
 
     let device_state = {
         device_state
-            .then(|DeviceState { online }| async move {
-                enabled_controller.set_phy_up(online).await;
+            .then(|DeviceState { online, wake_lease }| async move {
+                enabled_controller.set_phy_up(online, wake_lease).await;
             })
             .fuse()
             .collect::<()>()
@@ -2160,8 +2165,19 @@ mod enabled {
             true
         }
 
-        /// Sets this controller's interface to `phy_up = online`.
-        pub(super) async fn set_phy_up(&self, online: bool) {
+        /// Sets this controller's interface to `phy_up = online`, holding any
+        /// `wake_lease` until IP state updates (such as arming IPv6 DAD and
+        /// router solicitation wake timers) have completed.
+        pub(super) async fn set_phy_up(
+            &self,
+            online: bool,
+            wake_lease: Option<netdevice_client::StatusLease>,
+        ) {
+            self.set_phy_up_internal(online).await;
+            drop(wake_lease);
+        }
+
+        async fn set_phy_up_internal(&self, online: bool) {
             let Self { id, ctx } = self;
             let mut ctx = ctx.lock().await;
             let core_id = ctx.bindings_ctx().devices.get_core_id(*id).expect("device not present");
