@@ -778,32 +778,41 @@ TEST_P(GetRobustListTest, DifferentUserRequiresCapSysPtrace) {
   // Start the tracer process.
   tracer_helper.RunInForkedProcess([&]() {
     test_helper::ForkHelper tracee_helper;
+    // Kill the tracee on early ASSERT_* return so ~ForkHelper() does not hang on pause().
+    tracee_helper.KillChildrenOnDestroy();
 
     int pipe_fds[2];
-    SAFE_SYSCALL(pipe(pipe_fds));
+    ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
     fbl::unique_fd wait_fd(pipe_fds[0]);
     fbl::unique_fd signal_fd(pipe_fds[1]);
 
     // Start the tracee process as a child of the tracer.
     pid_t tracee_pid = tracee_helper.RunInForkedProcess([&]() {
+      // Close the unused read end in the tracee.
+      wait_fd.reset();
       if (!params.same_user) {
-        SAFE_SYSCALL(setresuid(kUser1Uid, kUser1Uid, kUser1Uid));
+        ASSERT_THAT(setresuid(kUser1Uid, kUser1Uid, kUser1Uid), SyscallSucceeds());
       }
 
-      struct robust_list_head head;
-      SAFE_SYSCALL(syscall(SYS_set_robust_list, &head, sizeof(head)));
+      struct robust_list_head head = {};
+      ASSERT_THAT(syscall(SYS_set_robust_list, &head, sizeof(head)), SyscallSucceeds());
 
-      // Signal that the tracee has done initializing.
-      char buf = 'a';
-      SAFE_SYSCALL(write(signal_fd.get(), &buf, sizeof(buf)));
+      // Send the tracee's robust list head address and signal that initialization is complete.
+      uintptr_t expected_head = reinterpret_cast<uintptr_t>(&head);
+      ASSERT_THAT(HANDLE_EINTR(write(signal_fd.get(), &expected_head, sizeof(expected_head))),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(expected_head))));
 
       // Wait until the tracer is done.
       pause();
     });
+    // Close the write end in the tracer so read() gets EOF instead of hanging if an ASSERT_THAT in
+    // the tracee returns early.
+    signal_fd.reset();
 
-    // Wait for the tracee to be ready.
-    char buf;
-    SAFE_SYSCALL(read(wait_fd.get(), &buf, sizeof(buf)));
+    // Wait for the tracee to be ready and receive its robust list head address.
+    uintptr_t expected_head = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(wait_fd.get(), &expected_head, sizeof(expected_head))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(expected_head))));
 
     if (!params.has_cap) {
       test_helper::UnsetCapabilityEffective(CAP_SYS_PTRACE);
@@ -815,9 +824,13 @@ TEST_P(GetRobustListTest, DifferentUserRequiresCapSysPtrace) {
     long ret = syscall(SYS_get_robust_list, tracee_pid, &read_head, &read_len);
 
     EXPECT_THAT(ret, SyscallMatchesResult(params.expected_result));
+    if (params.expected_result.is_ok()) {
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(read_head), expected_head);
+      EXPECT_EQ(read_len, sizeof(struct robust_list_head));
+    }
 
     // Teardown the tracee.
-    SAFE_SYSCALL(kill(tracee_pid, SIGKILL));
+    ASSERT_THAT(kill(tracee_pid, SIGKILL), SyscallSucceeds());
     tracee_helper.ExpectSignal(SIGKILL);
 
     EXPECT_TRUE(tracee_helper.WaitForChildren());

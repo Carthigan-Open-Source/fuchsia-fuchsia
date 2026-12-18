@@ -2008,21 +2008,23 @@ pub fn ptrace_traceme(current_task: &CurrentTask, parent_tracer_task: &Task) -> 
     })
 }
 
-/// Checks whether the current `current_task` is allowed to trace `tracee_task`.
+/// Checks whether the current `current_task` is allowed to trace `tracee_task`, using the
+/// provided `tracee_creds` snapshot for credential-based checks.
 /// Corresponds to the `ptrace_access_check()` LSM hook.
 pub fn ptrace_access_check(
     current_task: &CurrentTask,
     tracee_task: &Task,
+    tracee_creds: &Credentials,
     mode: PtraceAccessMode,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.ptrace_access_check");
     yama::ptrace_access_check(current_task, tracee_task, mode)?;
-    common_cap::ptrace_access_check(current_task, tracee_task, mode)?;
+    common_cap::ptrace_access_check(current_task, tracee_creds, mode)?;
     if_selinux_else_default_ok(current_task, |security_server| {
         selinux_hooks::task::ptrace_access_check(
             &selinux_hooks::build_permission_check(current_task, security_server),
             current_task,
-            tracee_task,
+            tracee_creds,
             mode,
         )
     })
@@ -3105,7 +3107,12 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let another_task = create_task(&current_task.kernel(), "another-task");
             assert_eq!(
-                ptrace_access_check(current_task, &another_task, PTRACE_MODE_ATTACH),
+                ptrace_access_check(
+                    current_task,
+                    &another_task,
+                    &another_task.real_creds(),
+                    PTRACE_MODE_ATTACH,
+                ),
                 Ok(())
             );
         })
@@ -3117,12 +3124,22 @@ mod tests {
         spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
             let another_task = create_task(&current_task.kernel(), "another-task");
             assert_eq!(
-                ptrace_access_check(current_task, &another_task, PTRACE_MODE_ATTACH),
+                ptrace_access_check(
+                    current_task,
+                    &another_task,
+                    &another_task.real_creds(),
+                    PTRACE_MODE_ATTACH,
+                ),
                 error!(EACCES)
             );
             security_server.set_enforcing(false);
             assert_eq!(
-                ptrace_access_check(current_task, &another_task, PTRACE_MODE_ATTACH),
+                ptrace_access_check(
+                    current_task,
+                    &another_task,
+                    &another_task.real_creds(),
+                    PTRACE_MODE_ATTACH,
+                ),
                 Ok(())
             );
         })
@@ -3888,16 +3905,20 @@ mod tests {
             // 1. Same UID/GID and dumpable: fails in `selinux_hooks::task::ptrace_access_check`.
             let initial_audits = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(
-                    PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
-                    &tracee_task
-                ),
+                tracer_task
+                    .check_ptrace_access_mode(
+                        PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
+                        &tracee_task,
+                    )
+                    .map(|_| ()),
                 error!(EACCES)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), initial_audits);
 
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task),
+                tracer_task
+                    .check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task)
+                    .map(|_| ()),
                 error!(EACCES)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), initial_audits + 1);
@@ -3911,16 +3932,20 @@ mod tests {
 
             let audits_before_uid = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(
-                    PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
-                    &tracee_task
-                ),
+                tracer_task
+                    .check_ptrace_access_mode(
+                        PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
+                        &tracee_task,
+                    )
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_uid);
 
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task),
+                tracer_task
+                    .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task)
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_uid + 1);
@@ -3931,16 +3956,20 @@ mod tests {
             tracee_task.mm().unwrap().dumpable.store(DumpPolicy::Disable);
             let audits_before_dumpable = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(
-                    PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
-                    &tracee_task
-                ),
+                tracer_task
+                    .check_ptrace_access_mode(
+                        PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
+                        &tracee_task,
+                    )
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_dumpable);
 
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task),
+                tracer_task
+                    .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task)
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(
@@ -3958,10 +3987,12 @@ mod tests {
 
             let audits_before_common_cap = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(
-                    PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
-                    &tracee_task
-                ),
+                tracer_task
+                    .check_ptrace_access_mode(
+                        PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
+                        &tracee_task,
+                    )
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(
@@ -3970,7 +4001,9 @@ mod tests {
             );
 
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task),
+                tracer_task
+                    .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task)
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(
@@ -3985,17 +4018,20 @@ mod tests {
                 current_task.kernel().ptrace_scope.store(scope, Ordering::Relaxed);
                 let audits_before_yama = current_task.kernel().audit_logger().audit_count();
                 assert_eq!(
-                    tracer_task.check_ptrace_access_mode(
-                        PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
-                        &tracee_task
-                    ),
+                    tracer_task
+                        .check_ptrace_access_mode(
+                            PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
+                            &tracee_task,
+                        )
+                        .map(|_| ()),
                     error!(EPERM)
                 );
                 assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_yama);
 
                 assert_eq!(
                     tracer_task
-                        .check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task),
+                        .check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task)
+                        .map(|_| ()),
                     error!(EPERM)
                 );
                 assert_eq!(

@@ -868,16 +868,17 @@ pub(in crate::security) fn ptrace_traceme(
     )
 }
 
-/// Checks if the `current_task` is permitted the to p-trace `target` with the specified `mode.
+/// Checks if `current_task` is permitted to ptrace a tracee with credentials `tracee_creds` under
+/// the specified `mode`.
 pub(in crate::security) fn ptrace_access_check(
     permission_check: &PermissionCheck<'_>,
     current_task: &CurrentTask,
-    target: &Task,
+    tracee_creds: &Credentials,
     mode: PtraceAccessMode,
 ) -> Result<(), Errno> {
     let audit_context = current_task.into();
     let tracer_sid = current_task_state(current_task).current_sid;
-    let tracee_sid = target.real_creds().security_state.current_sid;
+    let tracee_sid = tracee_creds.security_state.current_sid;
     let permission: KernelPermission =
         if mode.contains(PTRACE_MODE_READ) && !mode.contains(PTRACE_MODE_ATTACH) {
             CommonFsNodePermission::Read.for_class(FileClass::File).into()
@@ -1850,7 +1851,7 @@ mod tests {
                 ptrace_access_check(
                     &build_permission_check(&current_task, &security_server),
                     &current_task,
-                    &tracee_task,
+                    &tracee_task.real_creds(),
                     PTRACE_MODE_ATTACH
                 ),
                 Ok(())
@@ -1878,7 +1879,7 @@ mod tests {
                 ptrace_access_check(
                     &build_permission_check(&current_task, &security_server),
                     &current_task,
-                    &tracee_task,
+                    &tracee_task.real_creds(),
                     PTRACE_MODE_ATTACH
                 ),
                 error!(EACCES)

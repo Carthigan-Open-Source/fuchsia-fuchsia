@@ -16,6 +16,7 @@ use crate::task::{
     ExitStatus, Kernel, NormalPriority, Pid, SchedulerState, SeccompFilterContainer, SeccompState,
     SeccompStateValue, TaskRunningState, ThreadGroup, ThreadGroupStateRef, ThreadGroupWriteGuard,
     ThreadState, UtsNamespaceHandle, WaitCanceler, Waiter, ZombieProcess, ZombieState,
+    register_delayed_call,
 };
 use crate::vfs::rw_queue::{RwQueueReadGuard, RwQueueWriteGuard};
 use crate::vfs::{FdTable, FsContext, FsString, SharedFdTable, SharedFsContext};
@@ -1034,6 +1035,169 @@ impl std::hash::Hash for TaskPersistentInfoState {
 
 pub type TaskPersistentInfo = Arc<TaskPersistentInfoState>;
 
+/// Consistent snapshot of a `Task`'s credentials and memory manager, taken while holding the
+/// exec update lock of the task's thread group for reading. See [`Task::exec_snapshot`].
+///
+/// `execve` publishes the new memory manager and commits the new credentials while holding the
+/// exec update lock for writing, so the captured credentials always belong to the captured memory
+/// manager. Holding a snapshot does not prevent the task from exec'ing afterwards. In that case
+/// the captured memory manager is the pre-exec one, which `execve` tears down (it no longer maps
+/// any memory once the exec has replaced it), so it never gives access to the new program.
+///
+/// Callers that check access against a snapshot must only operate on state captured in that
+/// snapshot (for example `mm()`), not re-read it from `task()`.
+///
+/// Dropping the final [`MemoryManager`] reference held by a `TaskExecSnapshot` defers teardown via
+/// [`register_delayed_call`], so callers must drop snapshots on a thread that drains
+/// `DelayedReleaser` before `finalize()`.
+pub struct TaskExecSnapshot<'a> {
+    task: &'a Task,
+    creds: Arc<Credentials>,
+    mm: Result<Arc<MemoryManager>, Errno>,
+    is_kthread: bool,
+}
+
+impl<'a> TaskExecSnapshot<'a> {
+    /// Task from which this snapshot was taken.
+    pub fn task(&self) -> &'a Task {
+        self.task
+    }
+
+    /// Task's real credentials at the time of the snapshot.
+    pub fn creds(&self) -> &Credentials {
+        &self.creds
+    }
+
+    /// Task's memory manager at the time of the snapshot.
+    ///
+    /// Returns the same errors as [`Task::mm`] did when the snapshot was taken.
+    pub fn mm(&self) -> Result<&Arc<MemoryManager>, Errno> {
+        self.mm.as_ref().map_err(Errno::clone)
+    }
+
+    /// Whether the task was a running kernel thread at the time of the snapshot.
+    pub(in crate::task) fn is_kthread(&self) -> bool {
+        self.is_kthread
+    }
+
+    /// Consumes the snapshot and returns its captured memory manager, transferring ownership of
+    /// the strong reference to the caller.
+    pub(in crate::task) fn into_mm(mut self) -> Result<Arc<MemoryManager>, Errno> {
+        std::mem::replace(&mut self.mm, error!(EINVAL))
+    }
+}
+
+impl Drop for TaskExecSnapshot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mm) = std::mem::replace(&mut self.mm, error!(EINVAL)) {
+            // Defer dropping the final `MemoryManager` reference so callers holding locks ordered
+            // above `TaskExecUpdateLock` never tear down mappings, executable nodes, or AIO
+            // contexts synchronously if the target task exits concurrently.
+            if let Some(mm) = Arc::into_inner(mm) {
+                register_delayed_call(move |_| drop(mm));
+            }
+        }
+    }
+}
+
+/// Scope passed to the capture closure of [`Task::exec_snapshot_with`] and
+/// [`CurrentTask::check_ptrace_access_with`].
+///
+/// Exposes `task()` along with accessors for running-state resources (`mm()`, `files()`, `fs()`)
+/// whose `Arc` references are retained until after `TaskExecUpdateLock` is released (and whose
+/// final `MemoryManager` / `FsContext` drops are deferred via [`register_delayed_call`]).
+///
+/// On [`Task::exec_snapshot_with`], the scope holds `TaskExecUpdateLock` for reading and captures
+/// `mm` eagerly before running the closure. On the same-thread-group fast path of
+/// [`CurrentTask::check_ptrace_access_with`], the scope skips `TaskExecUpdateLock` and loads
+/// `running_state`, `mm`, `files`, and `fs` lazily on demand.
+pub struct TaskExecReadScope<'a> {
+    task: &'a Task,
+    running_state: &'a mut Option<Result<Arc<TaskRunningState>, Errno>>,
+    mm: &'a mut Option<Result<Arc<MemoryManager>, Errno>>,
+    files: &'a mut Option<Result<Arc<FdTable>, Errno>>,
+    fs: &'a mut Option<Result<Arc<FsContext>, Errno>>,
+}
+
+impl<'a> TaskExecReadScope<'a> {
+    /// Task being inspected in this scope.
+    pub fn task(&self) -> &'a Task {
+        self.task
+    }
+
+    /// Returns the task's memory manager, caching the `Arc` for the duration of the scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ESRCH` if the task has exited, or `EINVAL` if the task has no memory manager
+    /// (for example, a kernel thread or a task mid-exit).
+    pub fn mm(&mut self) -> Result<&Arc<MemoryManager>, Errno> {
+        let running_state = &mut self.running_state;
+        let task = self.task;
+        let mm = self.mm.get_or_insert_with(|| {
+            let rs = running_state.get_or_insert_with(|| task.running_state());
+            rs.as_ref().map_err(Errno::clone).and_then(|rs| rs.mm())
+        });
+        mm.as_ref().map_err(Errno::clone)
+    }
+
+    /// Returns the task's file descriptor table, caching the `Arc` so it drops after
+    /// `TaskExecUpdateLock` is released.
+    ///
+    /// Acquires `TaskFilesLock` on the first call.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ESRCH` if the task has exited or released its file descriptor table.
+    pub fn files(&mut self) -> Result<&Arc<FdTable>, Errno> {
+        let running_state = &mut self.running_state;
+        let task = self.task;
+        let files = self.files.get_or_insert_with(|| {
+            let rs = running_state.get_or_insert_with(|| task.running_state());
+            rs.as_ref().map_err(Errno::clone).and_then(|rs| rs.files())
+        });
+        files.as_ref().map_err(Errno::clone)
+    }
+
+    /// Returns the task's filesystem context, caching the `Arc` so it drops after
+    /// `TaskExecUpdateLock` is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ESRCH` if the task has exited or released its filesystem context.
+    pub fn fs(&mut self) -> Result<&Arc<FsContext>, Errno> {
+        let running_state = &mut self.running_state;
+        let task = self.task;
+        let fs = self.fs.get_or_insert_with(|| {
+            let rs = running_state.get_or_insert_with(|| task.running_state());
+            rs.as_ref().map_err(Errno::clone).and_then(|rs| rs.fs())
+        });
+        fs.as_ref().map_err(Errno::clone)
+    }
+}
+
+impl fmt::Debug for TaskExecReadScope<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskExecReadScope")
+            .field("task", &self.task)
+            .field("mm", &self.mm.as_ref().map(|r| r.as_ref().map(Arc::as_ptr)))
+            .field("files", &self.files.as_ref().map(|r| r.as_ref().map(Arc::as_ptr)))
+            .field("fs", &self.fs.as_ref().map(|r| r.as_ref().map(Arc::as_ptr)))
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for TaskExecSnapshot<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskExecSnapshot")
+            .field("task", &self.task)
+            .field("creds", &self.creds)
+            .field("mm", &self.mm.as_ref().map(Arc::as_ptr))
+            .field("is_kthread", &self.is_kthread)
+            .finish()
+    }
+}
+
 /// A unit of execution.
 ///
 /// A task is the primary unit of execution in the Starnix kernel. Most tasks are *user* tasks,
@@ -1408,6 +1572,114 @@ impl Task {
         assert_eq!(self, current_task.task.as_ref());
         assert!(!current_task.has_overridden_creds());
         self.thread_group.creds_lock.write(current_task)
+    }
+
+    /// Takes a consistent snapshot of the task's credentials and memory manager, serialized
+    /// against `execve(2)`. See [`TaskExecSnapshot`].
+    pub fn exec_snapshot(&self) -> TaskExecSnapshot<'_> {
+        self.exec_snapshot_with(|_| ()).0
+    }
+
+    /// Like [`Self::exec_snapshot`], but also runs `capture` while holding the exec update lock
+    /// for reading so state that the new program can mutate after `execve(2)` commits new
+    /// credentials (such as opening new file descriptors, changing mount namespaces, or updating
+    /// `robust_list_head`) is read consistently with the snapshot's credentials.
+    ///
+    /// `capture` must not block, and must only acquire locks ordered after `TaskExecUpdateLock`
+    /// (such as `TaskFilesLock`, `TaskMutableStateLock`, or `FsContextStateLock`). It must not
+    /// drop the last reference to anything whose destructor may acquire locks (such as a
+    /// `DirEntry` or `Namespace`), so it should access `mm()` / `files()` / `fs()` through
+    /// [`TaskExecReadScope`] and return owning references to any other objects it obtains.
+    /// Permission checks against the snapshot should be done after this returns (or via
+    /// [`CurrentTask::check_ptrace_access_with`]).
+    ///
+    /// Dropping final [`MemoryManager`] or [`FsContext`] references defers teardown via
+    /// [`register_delayed_call`], so callers must invoke this method and drop the returned
+    /// [`TaskExecSnapshot`] on a thread that drains `DelayedReleaser` before `finalize()`.
+    pub fn exec_snapshot_with<R>(
+        &self,
+        capture: impl FnOnce(&mut TaskExecReadScope<'_>) -> R,
+    ) -> (TaskExecSnapshot<'_>, R) {
+        // Pin `running_state` before taking `_lock` so that if the task exits concurrently, its
+        // destructor runs after `TaskExecUpdateLock` is released.
+        let mut running_state = Some(self.running_state());
+        let mut mm;
+        let mut files = None;
+        let mut fs = None;
+        let snapshot;
+        let captured;
+        {
+            let _lock = self.thread_group().exec_update_lock.read();
+            // Load `mm` (`Acquire`) before running `capture` so reading `files` inside `capture`
+            // pairs with `release_running_state()`, which clears `files` before detaching `mm`
+            // (`AcqRel`).
+            let (captured_mm, is_kthread) = match running_state.as_ref().unwrap().as_ref() {
+                Ok(rs) => (rs.mm(), rs.kernel_thread.is_some()),
+                Err(e) => (Err(e.clone()), false),
+            };
+            mm = Some(captured_mm);
+            let mut scope = TaskExecReadScope {
+                task: self,
+                running_state: &mut running_state,
+                mm: &mut mm,
+                files: &mut files,
+                fs: &mut fs,
+            };
+            captured = capture(&mut scope);
+            // Sample `creds` after `capture` (while still holding `TaskExecUpdateLock`) so a
+            // concurrent non-exec `set_creds()` followed by publishing new state (such as opening
+            // a descriptor) cannot be paired with stale credentials, while remaining atomic with
+            // `execve(2)`.
+            let creds = self.clone_creds();
+            snapshot = TaskExecSnapshot { task: self, creds, mm: mm.take().unwrap(), is_kthread };
+        }
+        // Release `TaskExecUpdateLock` before dropping any `FdTable` or `FsContext` pinned by
+        // `capture`. Defer dropping the final `FsContext` reference so callers holding locks
+        // ordered above `TaskExecUpdateLock` never tear down a mount namespace synchronously.
+        drop(files);
+        if let Some(Ok(fs)) = fs {
+            if let Some(fs) = Arc::into_inner(fs) {
+                register_delayed_call(move |_| drop(fs));
+            }
+        }
+        (snapshot, captured)
+    }
+
+    /// Runs `capture` in a [`TaskExecReadScope`] without acquiring `TaskExecUpdateLock` or cloning
+    /// credentials.
+    ///
+    /// Used by the same-thread-group fast path of [`CurrentTask::check_ptrace_access_with`], where
+    /// `execve(2)` cannot race with a sibling thread in the same thread group. Resources
+    /// (`running_state`, `mm`, `files`, `fs`) are loaded lazily on demand, and final
+    /// [`MemoryManager`] / [`FsContext`] drops defer via [`register_delayed_call`].
+    pub(in crate::task) fn with_exec_read_scope_unlocked<R>(
+        &self,
+        capture: impl FnOnce(&mut TaskExecReadScope<'_>) -> R,
+    ) -> R {
+        let mut running_state = None;
+        let mut mm = None;
+        let mut files = None;
+        let mut fs = None;
+        let mut scope = TaskExecReadScope {
+            task: self,
+            running_state: &mut running_state,
+            mm: &mut mm,
+            files: &mut files,
+            fs: &mut fs,
+        };
+        let captured = capture(&mut scope);
+        drop(files);
+        if let Some(Ok(mm)) = mm {
+            if let Some(mm) = Arc::into_inner(mm) {
+                register_delayed_call(move |_| drop(mm));
+            }
+        }
+        if let Some(Ok(fs)) = fs {
+            if let Some(fs) = Arc::into_inner(fs) {
+                register_delayed_call(move |_| drop(fs));
+            }
+        }
+        captured
     }
 
     pub fn ptracer_task(&self) -> Option<Arc<Task>> {
@@ -2008,15 +2280,19 @@ impl cmp::Eq for Task {}
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::mm::PAGE_SIZE;
+    use crate::mm::{DesiredAddress, MappingOptions, PAGE_SIZE, ProtectionFlags};
     use crate::security;
     use crate::signals::{send_freeze_signal, send_signal};
     use crate::task::{SchedulerManager, SchedulingPolicy};
     use crate::testing::*;
+    use crate::vfs::new_memfd;
     use fidl_fuchsia_scheduler::RoleManagerMarker;
     use role_overrides::RoleOverrides;
+    use starnix_sync::{DirEntryChildrenLevel, LockDepRwLock};
     use starnix_uapi::auth::{CAP_SYS_ADMIN, Capabilities};
+    use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::resource_limits::Resource;
+    use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::signals::{SIGCHLD, SIGUSR1, SIGUSR2};
     use starnix_uapi::{CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, rlimit};
     use std::sync::mpsc::sync_channel;
@@ -2064,6 +2340,108 @@ mod test {
 
             current_task.set_creds(Credentials::with_ids(1, 1));
             assert!(!security::is_task_capable_noaudit(current_task, CAP_SYS_ADMIN));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_snapshot() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let task = create_task(&kernel, "task");
+            task.set_creds(Credentials::with_ids(1000, 1000));
+
+            // `capture` may access `files()`, `task().read()`, and `fs().namespace()` while the
+            // exec update lock is held (`TaskExecUpdateLock` => `TaskFilesLock`,
+            // `TaskMutableStateLock`, and `FsContextStateLock`).
+            let (snapshot, (fds, robust_head, mount_ns)) = task.exec_snapshot_with(|scope| {
+                let files = scope.files().expect("files");
+                assert!(Arc::ptr_eq(files, &task.files()));
+                let fds = files.get_all_fds();
+                let robust_head = scope.task().read().robust_list_head.addr();
+                let mount_ns = scope.fs().expect("fs").namespace();
+                (fds, robust_head, mount_ns)
+            });
+            assert!(fds.is_empty());
+            assert_eq!(robust_head, UserAddress::NULL);
+            assert!(Arc::ptr_eq(&mount_ns, &task.fs().namespace()));
+            assert_eq!(snapshot.task().tid, task.tid);
+            assert_eq!(snapshot.creds().uid, 1000);
+            assert!(!snapshot.is_kthread());
+            assert!(Arc::ptr_eq(snapshot.mm().unwrap(), &task.mm().unwrap()));
+
+            let system_task = kernel.kthreads.system_thread_group().leader.get_task().unwrap();
+            let kthread_snapshot = system_task.exec_snapshot();
+            assert!(kthread_snapshot.is_kthread());
+            assert_eq!(kthread_snapshot.mm().err(), Some(errno!(EINVAL)));
+
+            // Non-FD callers do not acquire `TaskFilesLock` inside `exec_snapshot_with`.
+            let running_state = Arc::clone(task.running_state());
+            std::thread::scope(|s| {
+                let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                s.spawn(move || {
+                    let _files_guard = running_state.files.lock();
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv();
+                });
+                locked_rx.recv().unwrap();
+                let (_snapshot, non_fd_head) =
+                    task.exec_snapshot_with(|scope| scope.task().read().robust_list_head.addr());
+                assert_eq!(non_fd_head, UserAddress::NULL);
+                release_tx.send(()).unwrap();
+            });
+
+            // The snapshot is not affected by later credential changes.
+            task.set_creds(Credentials::with_ids(2000, 2000));
+            assert_eq!(snapshot.creds().uid, 1000);
+            assert_eq!(task.exec_snapshot().creds().uid, 2000);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_snapshot_defers_last_mm_drop() {
+        spawn_kernel_and_run(async |current_task| {
+            let target = create_task(current_task.kernel(), "target");
+            let mapped_file =
+                new_memfd(&target, b"snapshot_drop".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            mapped_file.ftruncate(&target, *PAGE_SIZE).expect("ftruncate");
+            mapped_file
+                .mmap(
+                    &target,
+                    DesiredAddress::Any,
+                    0,
+                    *PAGE_SIZE as usize,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                )
+                .expect("mmap");
+            let weak_node = Arc::downgrade(&mapped_file.node());
+            drop(mapped_file);
+
+            let target_task = Arc::clone(&target.task);
+            let snapshot = target_task.exec_snapshot();
+            // Exiting `target` releases its own `MemoryManager` reference, leaving `snapshot` as
+            // the final owner.
+            drop(target);
+            assert!(weak_node.upgrade().is_some(), "snapshot should still keep mapped node alive");
+
+            // Dropping `snapshot` under a caller lock ordered above `TaskExecUpdateLock` must
+            // defer tearing down the final `MemoryManager` until `Unlocked`.
+            {
+                let lock = LockDepRwLock::<(), DirEntryChildrenLevel>::new(());
+                let _guard = lock.write();
+                drop(snapshot);
+                assert!(
+                    weak_node.upgrade().is_some(),
+                    "TaskExecSnapshot::drop must defer tearing down the final MemoryManager"
+                );
+            }
+
+            current_task.trigger_delayed_releaser();
+            assert!(weak_node.upgrade().is_none());
         })
         .await;
     }

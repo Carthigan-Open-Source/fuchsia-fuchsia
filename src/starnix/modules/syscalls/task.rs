@@ -10,11 +10,10 @@ use starnix_core::ptrace::{
 use starnix_core::security;
 use starnix_core::task::syscalls::do_clone;
 use starnix_core::task::{
-    CurrentTask, ExitStatus, RUsagePtr, SeccompAction, SeccompStateValue, Task, ThreadGroup,
+    CurrentTask, ExitStatus, RUsagePtr, SeccompAction, SeccompStateValue, Task, TaskExecReadScope,
+    ThreadGroup,
 };
-use starnix_core::vfs::{
-    FdNumber, FileHandle, MountNamespaceFile, PidFdFileObject, VecOutputBuffer,
-};
+use starnix_core::vfs::{FdNumber, MountNamespaceFile, PidFdFileObject, VecOutputBuffer};
 use starnix_logging::{log_info, log_trace, track_stub};
 use starnix_syscalls::SyscallResult;
 use starnix_types::time::timeval_from_duration;
@@ -1542,10 +1541,69 @@ pub fn sys_kcmp(
     let task1 = current_task.get_task(pid1)?;
     let task2 = current_task.get_task(pid2)?;
 
-    current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task1)?;
-    current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task2)?;
+    // Validated after the access checks, so that access errors take precedence.
+    let resource_type = KcmpResource::from_raw(resource_type);
 
-    let resource_type = KcmpResource::from_raw(resource_type)?;
+    // Returns an obfuscated identifier for the resource of the scoped task (identified by
+    // `index` if applicable) to compare, together with an owning reference to the resource. The
+    // reference keeps the resource alive until the comparison is done, so that its identifier
+    // cannot be reused by another resource in the meantime, and ensures that the resource is not
+    // released while holding the exec update lock.
+    let get_resource = |scope: &mut TaskExecReadScope<'_>,
+                        index: u64|
+     -> Result<(usize, Arc<dyn Send + Sync>), Errno> {
+        match resource_type.clone()? {
+            KcmpResource::FILE => {
+                // TODO: Test whether O_PATH is allowed here. Conceptually, seems like
+                //       O_PATH should be allowed, but we haven't tested it yet.
+                let fd = FdNumber::from_raw(index.try_into().map_err(|_| errno!(EBADF))?);
+                let file = scope.files()?.get_allowing_opath(fd)?;
+                Ok((obfuscate_arc(&file), file as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::FILES => {
+                let files = scope.files()?;
+                Ok((obfuscate_value(files.id().raw()), files.clone() as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::FS => {
+                let fs = scope.fs()?;
+                Ok((obfuscate_arc(fs), fs.clone() as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::SIGHAND => {
+                let signal_actions = scope.task().thread_group().clone_signal_actions();
+                Ok((obfuscate_arc(&signal_actions), signal_actions as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::VM => {
+                let mm = scope.mm()?;
+                Ok((obfuscate_arc(mm), mm.clone() as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::SYSVSEM => error!(EOPNOTSUPP),
+            _ => error!(EINVAL),
+        }
+    };
+
+    // `execve(2)` replaces the memory manager, modifies the file descriptor table, and resets
+    // signal handlers, so capture each task's resource consistently with the credentials that are
+    // checked. The two captures are taken one at a time, rather than holding both tasks' exec
+    // update locks, which would require ordering them. As a result, if one of the tasks execs
+    // between the two captures, a resource that was shared may compare as different. This never
+    // reveals more than either capture alone.
+    let resource1 =
+        current_task.check_ptrace_access_with(PTRACE_MODE_READ_REALCREDS, &task1, |scope| {
+            get_resource(scope, index1)
+        })?;
+    let (id1, _resource1) = match resource1 {
+        Ok(resource1) => resource1,
+        Err(err) => {
+            // Preserve ptrace `EPERM` precedence for `task2` before returning a resource error
+            // from `task1`, without performing a discarded resource lookup.
+            current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task2)?;
+            return Err(err);
+        }
+    };
+    let (id2, _resource2) =
+        current_task.check_ptrace_access_with(PTRACE_MODE_READ_REALCREDS, &task2, |scope| {
+            get_resource(scope, index2)
+        })??;
 
     // Output encoding (see <https://man7.org/linux/man-pages/man2/kcmp.2.html>):
     //
@@ -1562,42 +1620,7 @@ pub fn sys_kcmp(
         }
     }
 
-    match resource_type {
-        KcmpResource::FILE => {
-            fn get_file(task: &Task, index: u64) -> Result<FileHandle, Errno> {
-                // TODO: Test whether O_PATH is allowed here. Conceptually, seems like
-                //       O_PATH should be allowed, but we haven't tested it yet.
-                task.files()?.get_allowing_opath(FdNumber::from_raw(
-                    index.try_into().map_err(|_| errno!(EBADF))?,
-                ))
-            }
-            let file1 = get_file(&task1, index1)?;
-            let file2 = get_file(&task2, index2)?;
-            Ok(encode_ordering(obfuscate_arc(&file1).cmp(&obfuscate_arc(&file2))))
-        }
-        KcmpResource::FILES => {
-            let files1 = task1.files()?.id();
-            let files2 = task2.files()?.id();
-            Ok(encode_ordering(obfuscate_value(files1.raw()).cmp(&obfuscate_value(files2.raw()))))
-        }
-        KcmpResource::FS => {
-            let fs1 = task1.fs()?;
-            let fs2 = task2.fs()?;
-            Ok(encode_ordering(obfuscate_arc(&fs1).cmp(&obfuscate_arc(&fs2))))
-        }
-        KcmpResource::SIGHAND => {
-            let sighand1 = task1.thread_group().signal_actions();
-            let sighand2 = task2.thread_group().signal_actions();
-            Ok(encode_ordering(
-                obfuscate_ptr(sighand1.as_ptr()).cmp(&obfuscate_ptr(sighand2.as_ptr())),
-            ))
-        }
-        KcmpResource::VM => {
-            Ok(encode_ordering(obfuscate_arc(&task1.mm()?).cmp(&obfuscate_arc(&task2.mm()?))))
-        }
-        KcmpResource::SYSVSEM => error!(EOPNOTSUPP),
-        _ => error!(EINVAL),
-    }
+    Ok(encode_ordering(id1.cmp(&id2)))
 }
 
 pub fn sys_vhangup(current_task: &CurrentTask) -> Result<(), Errno> {

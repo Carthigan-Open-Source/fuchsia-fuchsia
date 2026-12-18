@@ -10,7 +10,8 @@ use starnix_core::mm::{
 };
 use starnix_core::security;
 use starnix_core::task::{
-    CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, path_from_root, register_delayed_call,
+    CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, TaskExecReadScope, path_from_root,
+    register_delayed_call,
 };
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
@@ -494,13 +495,30 @@ impl FsNodeOps for TaskSymlinkNode {
 
     fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
-        check_ptrace_read_access(current_task, &task)?;
         let node = match self.kind {
-            TaskSymlinkKind::Cwd => task.fs().map_err(|_| errno!(ENOENT))?.cwd(),
             TaskSymlinkKind::Exe => {
-                task.mm().ok().and_then(|mm| mm.executable_node()).ok_or_else(|| errno!(ENOENT))?
+                let snapshot = current_task
+                    .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &task)
+                    .map_err(|_| errno!(EACCES))?;
+                snapshot
+                    .mm()
+                    .ok()
+                    .and_then(|mm| mm.executable_node())
+                    .ok_or_else(|| errno!(ENOENT))?
             }
-            TaskSymlinkKind::Root => task.fs().map_err(|_| errno!(ENOENT))?.root(),
+            TaskSymlinkKind::Cwd | TaskSymlinkKind::Root => {
+                let node = current_task
+                    .check_ptrace_access_with(PTRACE_MODE_READ_FSCREDS, &task, |scope| {
+                        let fs = scope.fs().ok()?;
+                        Some(match self.kind {
+                            TaskSymlinkKind::Cwd => fs.cwd(),
+                            TaskSymlinkKind::Root => fs.root(),
+                            TaskSymlinkKind::Exe => unreachable!(),
+                        })
+                    })
+                    .map_err(|_| errno!(EACCES))?;
+                node.ok_or_else(|| errno!(ENOENT))?
+            }
         };
         Ok(SymlinkTarget::Node(node))
     }
@@ -727,25 +745,49 @@ impl NsType {
         }
     }
 
-    /// Returns the ID of `task`'s namespace of this type, or `ENOENT` if `task` has exited
-    /// (including zombies).
+    /// Captures the ID (and [`Namespace`] handle for `NsType::Mnt`) of the scoped task's
+    /// namespace of this type, or returns `None` if the task has exited (including zombies).
     ///
     /// Namespace types without per-namespace IDs in Starnix use fixed placeholder IDs from the
     /// `0xEFFF_FFF9..=0xEFFF_FFFF` range that Linux uses for initial namespaces, which does not
     /// collide with `Namespace::id` (counting up from 1).
     /// TODO(https://fxbug.dev/297313673): Report real per-namespace `nsfs` inode IDs.
-    fn namespace_id(self, task: &Task) -> Result<u64, Errno> {
-        let fs = task.fs().map_err(|_| errno!(ENOENT))?;
-        Ok(match self {
-            NsType::Mnt => fs.namespace().id,
-            NsType::Net => 0xEFFF_FFF9,
-            NsType::Time | NsType::TimeForChildren => 0xEFFF_FFFA,
-            NsType::Cgroup => 0xEFFF_FFFB,
-            NsType::Pid | NsType::PidForChildren => 0xEFFF_FFFC,
-            NsType::User => 0xEFFF_FFFD,
-            NsType::Uts => 0xEFFF_FFFE,
-            NsType::Ipc => 0xEFFF_FFFF,
-        })
+    fn capture(self, scope: &mut TaskExecReadScope<'_>) -> Option<CapturedNs> {
+        let fs = scope.fs().ok()?;
+        let (id, mount_namespace) = match self {
+            NsType::Mnt => {
+                let mount_namespace = fs.namespace();
+                (mount_namespace.id, Some(mount_namespace))
+            }
+            NsType::Net => (0xEFFF_FFF9, None),
+            NsType::Time | NsType::TimeForChildren => (0xEFFF_FFFA, None),
+            NsType::Cgroup => (0xEFFF_FFFB, None),
+            NsType::Pid | NsType::PidForChildren => (0xEFFF_FFFC, None),
+            NsType::User => (0xEFFF_FFFD, None),
+            NsType::Uts => (0xEFFF_FFFE, None),
+            NsType::Ipc => (0xEFFF_FFFF, None),
+        };
+        Some(CapturedNs { id, mount_namespace })
+    }
+}
+
+/// Namespace ID (and mount namespace handle for `NsType::Mnt`) captured from a
+/// [`TaskExecReadScope`].
+struct CapturedNs {
+    id: u64,
+    mount_namespace: Option<Arc<Namespace>>,
+}
+
+impl Drop for CapturedNs {
+    fn drop(&mut self) {
+        if let Some(mount_namespace) = self.mount_namespace.take() {
+            // Defer dropping the final `Namespace` reference so callers holding directory locks
+            // (such as `NsDirectory::lookup` under `DirEntryChildrenLevel`) never tear down mounts
+            // or filesystems synchronously if the target task exits or unshares concurrently.
+            if let Some(mount_namespace) = Arc::into_inner(mount_namespace) {
+                register_delayed_call(move |_| drop(mount_namespace));
+            }
+        }
     }
 }
 
@@ -929,15 +971,22 @@ impl FileOps for AttrNode {
     }
 }
 
-/// Checks `PTRACE_MODE_READ_FSCREDS` access to `task` for `/proc/<pid>/{cwd,exe,root}`,
-/// `/proc/<pid>/ns`, and `/proc/<pid>/fdinfo` operations.
+/// Checks `PTRACE_MODE_READ_FSCREDS` access to `task` for `/proc/<pid>/ns` operations and
+/// captures `ns_type`'s namespace state from the same exec snapshot.
 ///
-/// Unlike `PtraceCheckedNode` (which exempts kernel threads without an `mm`), these operations
-/// enforce ptrace read access unconditionally so unprivileged callers cannot inspect a kernel
-/// thread's namespace IDs, list its `fdinfo` directory, or follow its magic links.
-fn check_ptrace_read_access(current_task: &CurrentTask, task: &Task) -> Result<(), Errno> {
+/// Returns `Err(EACCES)` if ptrace access is denied, `Ok(None)` if `task` has exited, or
+/// `Ok(Some(captured))` with the captured namespace ID and handle.
+///
+/// Unlike `PtraceCheckedNode` (which exempts kernel threads without an `mm`), `/proc/<pid>/ns`
+/// enforces ptrace read access unconditionally so unprivileged callers cannot read a kernel
+/// thread's namespace IDs or follow its namespace links.
+fn capture_ns_with_ptrace_access(
+    current_task: &CurrentTask,
+    task: &Task,
+    ns_type: NsType,
+) -> Result<Option<CapturedNs>, Errno> {
     current_task
-        .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, task)
+        .check_ptrace_access_with(PTRACE_MODE_READ_FSCREDS, task, |scope| ns_type.capture(scope))
         .map_err(|_| errno!(EACCES))
 }
 
@@ -984,10 +1033,10 @@ impl FsNodeOps for NsSymlinkNode {
 
     fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
-        check_ptrace_read_access(current_task, &task)?;
         let link_type = self.ns_type.link_type();
-        let id = link_type.namespace_id(&task)?;
-        Ok(SymlinkTarget::Path(format!("{}:[{id}]", link_type.name()).into()))
+        let ns = capture_ns_with_ptrace_access(current_task, &task, link_type)?
+            .ok_or_else(|| errno!(ENOENT))?;
+        Ok(SymlinkTarget::Path(format!("{}:[{}]", link_type.name(), ns.id).into()))
     }
 }
 
@@ -1022,8 +1071,8 @@ impl DirEntryOps for NsDirEntryOps {
                 // to look up the link itself (e.g. `lstat`). Starnix follows the link by looking
                 // up its `<ns>:[<id>]` target in this directory, so such entries require the same
                 // access.
-                check_ptrace_read_access(current_task, &task)?;
-                if ns_type.namespace_id(&task).is_ok_and(|current_id| current_id == id) {
+                let ns = capture_ns_with_ptrace_access(current_task, &task, ns_type)?;
+                if ns.is_some_and(|ns| ns.id == id) {
                     Ok(RevalidateResult::Valid)
                 } else {
                     Ok(RevalidateResult::Destroy)
@@ -1090,28 +1139,25 @@ impl FsNodeOps for NsDirectory {
         };
 
         // See `NsDirEntryOps::revalidate`.
-        check_ptrace_read_access(current_task, &task)?;
+        let ns = capture_ns_with_ptrace_access(current_task, &task, ns_type)?
+            .ok_or_else(|| errno!(ENOENT))?;
+        // The ID must be the target's current one, so a stale name (e.g. after the target
+        // unshares) is not resolved and cached as if it were current.
+        if ns.id != id {
+            return error!(ENOENT);
+        }
         // Unlike the `/proc/<pid>/ns/<name>` link, the namespace file it resolves to is owned by
         // root, whichever task it was reached through, as on Linux.
         let node_info = FsNodeInfo::new(mode!(IFREG, 0o444), FsCred::root());
-        // The ID must be the target's current one, so a stale name (e.g. after the target
-        // unshares) is not resolved and cached as if it were current.
-        match ns_type {
-            NsType::Mnt => {
+        match ns.mount_namespace.as_ref() {
+            Some(mount_namespace) => {
                 // TODO(https://fxbug.dev/297313673): Implement `nsfs`.
-                let mount_namespace = task.fs().map_err(|_| errno!(ENOENT))?.namespace();
-                if mount_namespace.id != id {
-                    return error!(ENOENT);
-                }
                 Ok(entry.node.fs().create_node_and_allocate_node_id(
-                    MountNamespaceNode { mount_namespace: Arc::downgrade(&mount_namespace) },
+                    MountNamespaceNode { mount_namespace: Arc::downgrade(mount_namespace) },
                     node_info,
                 ))
             }
-            _ => {
-                if ns_type.namespace_id(&task)? != id {
-                    return error!(ENOENT);
-                }
+            None => {
                 track_stub!(TODO("https://fxbug.dev/297313673"), ns_type.name());
                 Ok(entry
                     .node
@@ -1171,7 +1217,9 @@ impl FsNodeOps for FdInfoDirectory {
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
         let task = self.target.get_task()?;
-        check_ptrace_read_access(current_task, &task)?;
+        current_task
+            .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &task)
+            .map_err(|_| errno!(EACCES))?;
 
         Ok(Box::new(FdDirectoryFileOps {
             target: self.target.clone(),
@@ -1206,7 +1254,9 @@ impl FdInfoFile {
     fn new_node(target: TaskContainer, fd: FdNumber) -> impl FsNodeOps {
         SimpleFileNode::new(move |current_task: &CurrentTask| {
             let task = target.get_task()?;
-            check_ptrace_read_access(current_task, &task)?;
+            current_task
+                .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &task)
+                .map_err(|_| errno!(EACCES))?;
             Ok(DynamicFile::new(Self { target: target.clone(), fd }))
         })
     }
@@ -1215,6 +1265,8 @@ impl FdInfoFile {
 impl DynamicFileSource for FdInfoFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        // Linux enforces ptrace access for `/proc/<pid>/fdinfo/<fd>` on open rather than
+        // re-checking on `read(2)` of an already-open descriptor.
         let (file, fd_flags) = task
             .files()
             .map_err(|_| errno!(ENOENT))?
@@ -1249,6 +1301,8 @@ impl FileOps for FdDirectoryFileOps {
         _current_task: &CurrentTask,
         sink: &mut dyn DirentSink,
     ) -> Result<(), Errno> {
+        // Linux enforces ptrace access for `/proc/<pid>/fdinfo` on open rather than re-checking
+        // on `getdents64(2)` of an already-open directory descriptor.
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
         emit_dotdot(file, sink)?;
 
@@ -1732,7 +1786,7 @@ impl DynamicFileSource for LimitsFile {
 pub struct MemFile {
     mm: Weak<MemoryManager>,
 
-    // TODO: https://fxbug.dev/442459337 - Tear-down MemoryManager internals on process exit, to
+    // TODO(https://fxbug.dev/592561999): Tear-down MemoryManager internals on process exit, to
     // avoid extension of the MM lifetime prolonging access to memory via "/proc/pid/mem", etc
     // beyond that of the actual process/address-space.
     target: TaskContainer,
@@ -1902,13 +1956,13 @@ impl DynamicFileSource for StatFile {
         let mut startcode: u64 = 0;
         let mut endcode: u64 = 0;
         let mut startstack: usize = 0;
-        let mut kstkesp: u64 = 0;
-        let mut kstkeip: u64 = 0; // 30
+        let kstkesp: u64 = 0;
+        let kstkeip: u64 = 0; // 30
         let signal: u64 = 0;
         let blocked: u64 = 0;
         let siginore: u64 = 0;
         let sigcatch: u64 = 0;
-        let mut wchan: u64 = 0; // 35
+        let wchan: u64 = 0; // 35
         let nswap: u64 = 0;
         let cnswap: u64 = 0;
         let exit_signal: i32 = 0;
@@ -1918,14 +1972,14 @@ impl DynamicFileSource for StatFile {
         let delayacct_blkio_ticks: u64 = 0;
         let guest_time: u64 = 0;
         let cguest_time: i64 = 0;
-        let mut start_data: u64 = 0; // 45
-        let mut end_data: u64 = 0;
-        let mut start_brk: u64 = 0;
+        let start_data: u64 = 0; // 45
+        let end_data: u64 = 0;
+        let start_brk: u64 = 0;
         let mut arg_start: usize = 0;
         let mut arg_end: usize = 0;
         let mut env_start: usize = 0; // 50
         let mut env_end: usize = 0;
-        let mut exit_code: i32 = 0;
+        let exit_code: i32 = 0;
 
         pid = self.target.tid.id;
         comm = task.command();
@@ -1970,15 +2024,31 @@ impl DynamicFileSource for StatFile {
             ) as u64;
         }
 
-        if let Ok(mm) = task.mm() {
+        // The man page describes that pointer/address fields have "... values displayed as 0" if
+        // the caller does not have ptrace read access to the target. In practice `startcode` and
+        // `endcode` appear to be displayed as 1. Take a single exec snapshot so both branches
+        // borrow the same `MemoryManager` (deferring any final teardown via `TaskExecSnapshot`'s
+        // `Drop` instead of tearing down mappings under `DynamicFileStateLock`) and gated fields
+        // cannot come from a post-exec image the check did not cover.
+        let snapshot = task.exec_snapshot();
+        let allowed = current_task
+            .check_ptrace_access_snapshot(PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT, &snapshot)
+            .is_ok();
+        if !allowed {
+            startcode = 1;
+            endcode = 1;
+        }
+        if let Ok(mm) = snapshot.mm() {
             let page_size = *PAGE_SIZE as usize;
             {
                 let mm_state = mm.state.read();
-                startstack = mm_state.stack_start.ptr();
-                arg_start = mm_state.argv_start.ptr();
-                arg_end = mm_state.argv_end.ptr();
-                env_start = mm_state.environ_start.ptr();
-                env_end = mm_state.environ_end.ptr();
+                if allowed {
+                    startstack = mm_state.stack_start.ptr();
+                    arg_start = mm_state.argv_start.ptr();
+                    arg_end = mm_state.argv_end.ptr();
+                    env_start = mm_state.environ_start.ptr();
+                    env_end = mm_state.environ_end.ptr();
+                }
                 let (vm_size, vm_rss) = if should_skip_memory_stats(current_task) {
                     mm.get_stat_vsize_and_rss(&mm_state)
                 } else {
@@ -1994,29 +2064,6 @@ impl DynamicFileSource for StatFile {
                 rss = vm_rss / page_size;
             }
             rsslim = task.thread_group().limits.lock().get(Resource::RSS).rlim_max;
-        }
-
-        // The man page describes that the following fields have "... values displayed as 0" if the
-        // caller does not have ptrace read access to the target.
-        // In practice the `startcode` and `endcode` fields appear to be displayed as 1.
-        if !current_task
-            .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT, &task)
-            .is_ok()
-        {
-            startcode = 1;
-            endcode = 1;
-            startstack = 0;
-            kstkesp = 0;
-            kstkeip = 0;
-            wchan = 0;
-            start_data = 0;
-            end_data = 0;
-            start_brk = 0;
-            arg_start = 0;
-            arg_end = 0;
-            env_start = 0;
-            env_end = 0;
-            exit_code = 0;
         }
 
         sink.reserve(512);
@@ -2083,6 +2130,7 @@ impl DynamicFileSource for StatusFile {
         let start_monotonic = zx::MonotonicInstant::get();
         let start_boot = zx::BootInstant::get();
         let task = self.target.get_task()?;
+        let snapshot = task.exec_snapshot();
 
         // Typical `/proc/<pid>/status` output fits in 1024 bytes; grow the buffer once.
         sink.reserve(1024);
@@ -2130,7 +2178,7 @@ impl DynamicFileSource for StatusFile {
 
         {
             // Since version 3.8 all nonexistent capabilities are reported as not-enabled.
-            let creds = task.real_creds();
+            let creds = snapshot.creds();
             writeln!(sink, "CapInh:\t{:016x}", creds.cap_inheritable)?;
             writeln!(sink, "CapPrm:\t{:016x}", creds.cap_permitted)?;
             writeln!(sink, "CapEff:\t{:016x}", creds.cap_effective)?;
@@ -2166,7 +2214,7 @@ impl DynamicFileSource for StatusFile {
             sink.write(b"\n");
         }
 
-        if let Ok(mm) = task.mm() {
+        if let Ok(mm) = snapshot.mm() {
             // TODO(b/525059309): Bypassed for traced_probes due to VMAR walk slowness. Re-enable when optimized.
             let mem_stats = if should_skip_memory_stats(current_task) {
                 stub_memory_stats()
@@ -2391,10 +2439,11 @@ impl PersonalityFile {
 impl DynamicFileSource for PersonalityFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         let task = self.target.get_task()?;
-        current_task
-            .check_ptrace_access_mode(PTRACE_MODE_ATTACH_FSCREDS, &task)
+        let personality = current_task
+            .check_ptrace_access_with(PTRACE_MODE_ATTACH_FSCREDS, &task, |scope| {
+                scope.task().read().personality.bits()
+            })
             .map_err(|_| errno!(EPERM))?;
-        let personality = task.read().personality.bits();
         writeln!(sink, "{personality:08x}")?;
         Ok(())
     }
