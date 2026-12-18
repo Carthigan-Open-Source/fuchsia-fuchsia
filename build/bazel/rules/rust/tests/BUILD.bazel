@@ -4,10 +4,12 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_bindgen.bzl", "rustc_bindgen")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//third_party/github.com/google/experimental-emboss-rust:emboss_rust_library.bzl", "emboss_rust_library")
 load(":binary_crate_name_test.bzl", "binary_crate_name_test_suite")
 load(":cdylib_soname_test.bzl", "cdylib_soname_test_suite")
 load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
@@ -117,6 +119,32 @@ rustc_test(
     deps = [":test_bindgen_defs"],
 )
 
+emboss_rust_library(
+    name = "test_pkt_common_emb",
+    testonly = True,
+    srcs = ["emboss_test_data/test_pkt/common.emb"],
+)
+
+emboss_rust_library(
+    name = "test_pkt_cmd_emb",
+    testonly = True,
+    srcs = ["emboss_test_data/test_pkt/cmd.emb"],
+    import_dirs = ["emboss_test_data"],
+    imports = ["emboss_test_data/test_pkt/common.emb"],
+    deps = [":test_pkt_common_emb"],
+)
+
+host_rustc_test(
+    name = "test_emboss_host_test",
+    srcs = ["test_emboss_user.rs"],
+    edition = "2024",
+    deps = [
+        ":test_pkt_cmd_emb",
+        ":test_pkt_common_emb",
+        "//third_party/github.com/google/experimental-emboss-rust:emboss_runtime",
+    ],
+)
+
 # Targets for which building (i.e. linking) successfully on Fuchsia is the test.
 filegroup(
     name = "build_only_tests",
@@ -126,6 +154,8 @@ filegroup(
         ":staticlib_dynamic_libstd_tests",
         ":test_bindgen_defs",
         ":test_bindgen_gen",
+        ":test_pkt_cmd_emb",
+        ":test_pkt_common_emb",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
@@ -139,6 +169,8 @@ filegroup(
         ":shlib_with_rust_staticlib",
         ":test_bindgen_defs",
         ":test_bindgen_gen",
+        ":test_pkt_cmd_emb",
+        ":test_pkt_common_emb",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/bazel/rules/tests:__pkg__"],
@@ -154,6 +186,7 @@ test_suite(
         ":dylib_link_boundary_tests",
         ":staticlib_shared_link_deps_tests",
         ":test_bindgen_host_test",
+        ":test_emboss_host_test",
         ":transition_tests",
         ":unit_test_build_flags_tests",
     ],
