@@ -84,5 +84,11 @@
             as: "fuchsia.component.DetectBinder",
             source_availability: "unknown",
         },
+        {
+            directory: "log-storage",
+            from: "#log-storage",
+            availability: "optional",
+            source_availability: "unknown",
+        },
     ],
 }

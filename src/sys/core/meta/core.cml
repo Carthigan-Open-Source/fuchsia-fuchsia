@@ -973,5 +973,11 @@
             from: "#battery_manager",
             source_availability: "unknown",
         },
+        {
+            directory: "log-storage",
+            from: "#diagnostics",
+            availability: "optional",
+            source_availability: "unknown",
+        },
     ],
 }

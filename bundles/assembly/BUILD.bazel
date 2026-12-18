@@ -2679,6 +2679,31 @@ assembly_input_bundle(
     ],
 )
 
+# Dedicated cache-backed directory capability for Archivist persistent logs.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "archivist_log_storage",
+    allowed_in = [
+        "standard",
+    ],
+    base_packages = [
+        "//src/diagnostics/log_storage:log-storage",
+    ],
+    compiled_packages = [
+        {
+            "name": "diagnostics",
+            "components": [
+                {
+                    "component_name": "diagnostics",
+                    "shards": [
+                        "//src/diagnostics/log_storage:meta/log-storage.realm_shard.cml",
+                    ],
+                },
+            ],
+        },
+    ],
+)
+
 ########
 #
 # Feature- and Subsystem-specific AIBs

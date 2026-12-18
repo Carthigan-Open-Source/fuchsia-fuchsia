@@ -229,6 +229,7 @@ platform_aib_names = bringup_platform_aib_names + [
     "media_sessions",
 
     # Diagnostics
+    "archivist_log_storage",
     "diagnostics_triage_detect_mali",
     "detect_user",
 

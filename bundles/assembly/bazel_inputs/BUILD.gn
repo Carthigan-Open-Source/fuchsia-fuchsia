@@ -729,6 +729,10 @@ group("memory_monitor_page_refaults") {
   deps = []
 }
 
+group("archivist_log_storage") {
+  deps = []
+}
+
 group("detect_user") {
   deps = []
 }
