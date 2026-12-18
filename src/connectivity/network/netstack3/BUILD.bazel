@@ -102,6 +102,7 @@ _COMMON_DEPS = [
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
     "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
     "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
+    "//sdk/lib/async/rust/scope_dispatcher",
     "//sdk/rust/zx",
     "//src/connectivity/lib/fidl_fuchsia_net_neighbor_ext",
     "//src/connectivity/lib/net-declare",
