@@ -2051,7 +2051,7 @@ build_api_module("gerrit_size_report") {
 build_api_module("assembly_manifests") {
   testonly = true
   data_keys = [ "assembly_manifests" ]
-  deps = [ "//build/images" ]
+  deps = [ "//build/images:main_assembly" ]
 }
 
 # Contains information about 0 or 1 product size checker outputs produced by the
@@ -2065,7 +2065,7 @@ build_api_module("assembly_manifests") {
 build_api_module("product_size_checker_output") {
   testonly = true
   data_keys = [ "product_size_checker_output" ]
-  deps = [ "//build/images" ]
+  deps = [ "//build/images:main_assembly" ]
 }
 
 # Contains details about the size checker output
@@ -2079,7 +2079,7 @@ build_api_module("product_size_checker_output") {
 build_api_module("detailed_size_checker_data") {
   testonly = true
   data_keys = [ "detailed_size_checker_data" ]
-  deps = [ "//build/images" ]
+  deps = [ "//build/images:main_assembly" ]
 }
 
 # File of estimated ninja build-graph edge weights (values are in milliseoncds)
@@ -2161,7 +2161,7 @@ build_api_module("licenses") {
 
   # No need to save license artifacts for SDK-only builds.
   if (has_board) {
-    deps = [ "//build/images" ]
+    deps = [ "//build/images:main_assembly" ]
   }
 }
 
