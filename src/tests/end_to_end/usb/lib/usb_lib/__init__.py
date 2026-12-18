@@ -27,6 +27,7 @@ from .fastboot_utils import (
     reboot_to_fastboot_mode,
     recover_to_fuchsia_mode,
 )
+from .honeydew_ring_buffer import HoneydewRingBuffer
 from .irq_storm import (
     DispatcherSnapshot,
     IrqStormSnapshot,
@@ -99,6 +100,7 @@ __all__ = [
     "FUNCTION_INTERFACES",
     "FUNCTION_PIDS",
     "GOOGLE_USB_VID",
+    "HoneydewRingBuffer",
     "HostDevice",
     "IrqStormSnapshot",
     "KERNEL_LOG_RE",

@@ -37,6 +37,7 @@ py_library(
         "usb_lib/driver_restart_hooks.py",
         "usb_lib/dwc3_irq_metrics.py",
         "usb_lib/fastboot_utils.py",
+        "usb_lib/honeydew_ring_buffer.py",
         "usb_lib/irq_storm.py",
         "usb_lib/kernel_memory.py",
         "usb_lib/link_speed.py",
@@ -162,6 +163,19 @@ host_py_test(
     deps = [
         ":usb_lib",
         "//src/testing/end_to_end/honeydew",
+    ],
+)
+
+host_py_test(
+    name = "honeydew_ring_buffer_test",
+    testonly = True,
+    srcs = ["honeydew_ring_buffer_test.py"],
+    main = "honeydew_ring_buffer_test.py",
+    main_callable = "unittest.main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
     ],
 )
 

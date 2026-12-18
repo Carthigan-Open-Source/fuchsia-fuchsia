@@ -46,6 +46,7 @@ if (is_host) {
       "usb_lib/driver_restart_hooks.py",
       "usb_lib/dwc3_irq_metrics.py",
       "usb_lib/fastboot_utils.py",
+      "usb_lib/honeydew_ring_buffer.py",
       "usb_lib/irq_storm.py",
       "usb_lib/kernel_memory.py",
       "usb_lib/link_speed.py",
