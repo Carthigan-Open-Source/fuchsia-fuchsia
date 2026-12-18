@@ -34,7 +34,7 @@ use test_util::assert_gt;
 
 const REFRESHED_CHARGING_CURRENT_UA: i32 = 1_500_000;
 const REFRESHED_DISCHARGING_CURRENT_UA: i32 = -400_000;
-const STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT: usize = 5;
+const STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT: usize = 4;
 
 /// Config bundled in the test package, used by battery-manager when `/config` is not routed.
 const PKG_TEST_CONFIG_PATH: &str = "/pkg/config/test_config.json";
@@ -372,7 +372,7 @@ async fn test_shutdown_offset_scaling() -> Result<()> {
 }
 
 /// Verifies that the startup wake lease is released after the first update, and that charging
-/// holds the suspend-blocking lease until the battery discharges.
+/// does not hold a persistent suspend-blocking wake lease.
 #[fuchsia::test]
 async fn test_charging_wake_lease() -> Result<()> {
     // 1. Setup realm with suspend_enabled = true
@@ -435,11 +435,7 @@ async fn test_charging_wake_lease() -> Result<()> {
         }
     }
 
-    // 5. Verify that fake_sag receives AcquireUnmonitoredWakeLease("charging_block_suspension")
-    let event2 = lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(event2, LeaseEvent::Acquired("charging_block_suspension".to_string()));
-
-    // 6. Unplug the charger (Discharging, no source)
+    // 5. Unplug the charger (Discharging, no source)
     control
         .set_battery_status(&fbattery::Status {
             level_percent: Some(50.0),
@@ -465,9 +461,8 @@ async fn test_charging_wake_lease() -> Result<()> {
         }
     }
 
-    // 7. Verify that the wake lease was dropped (Fake SAG detects PEER_CLOSED)
-    let event3 = lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(event3, LeaseEvent::Dropped("charging_block_suspension".to_string()));
+    // 6. Verify that no persistent charging wake lease was acquired or dropped.
+    assert!(futures::poll!(lease_events.next()).is_pending());
 
     Ok(())
 }
@@ -651,8 +646,8 @@ async fn test_charger_discovery_and_merged_telemetry() -> Result<()> {
     Ok(())
 }
 
-/// Verifies that the suspend-blocking wake lease follows the charger's operating mode: held while
-/// charging, dropped in passthrough and OTG.
+/// Verifies that charger operating modes (Charging, Passthrough, OTG) update `charge_status` and
+/// `charge_source`, and that only startup wake leases are acquired and released.
 #[fuchsia::test]
 async fn test_charger_operating_modes_and_wake_leases() -> Result<()> {
     let fake_charger = FakeCharger::default_usb_charging();
@@ -674,19 +669,15 @@ async fn test_charger_operating_modes_and_wake_leases() -> Result<()> {
     })
     .await?;
 
-    // Both battery and charger watch loops acquire and release their startup wake leases,
-    // and the active charging state acquires the suspension-blocking wake lease.
+    // Both battery and charger watch loops acquire and release their startup wake leases.
     let startup_events =
         collect_lease_events(&mut lease_events, STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT).await?;
     assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager".to_string())));
     assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager".to_string())));
     assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager_charger".to_string())));
     assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager_charger".to_string())));
-    assert!(
-        startup_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
-    );
 
-    // Transition charger to Passthrough (NotCharging) -> wake lease must be dropped.
+    // Transition charger to Passthrough (NotCharging).
     fake_charger.set_status(fcharger::Status {
         online: Some(true),
         source_type: Some(fcharger::SourceType::Usb),
@@ -701,11 +692,7 @@ async fn test_charger_operating_modes_and_wake_leases() -> Result<()> {
     .await?;
     assert_eq!(passthrough_info.charge_source, Some(fpower::ChargeSource::Usb));
 
-    let drop_event =
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(drop_event, LeaseEvent::Dropped("charging_block_suspension".to_string()));
-
-    // Transition charger back to Charging -> wake lease must be re-acquired.
+    // Transition charger back to Charging.
     fake_charger.set_status(fcharger::Status {
         online: Some(true),
         source_type: Some(fcharger::SourceType::Usb),
@@ -720,11 +707,7 @@ async fn test_charger_operating_modes_and_wake_leases() -> Result<()> {
     .await?;
     assert_eq!(resumed_info.charge_source, Some(fpower::ChargeSource::Usb));
 
-    let reacquire_event =
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(reacquire_event, LeaseEvent::Acquired("charging_block_suspension".to_string()));
-
-    // Transition charger to OTG (Discharging) -> wake lease must be dropped again.
+    // Transition charger to OTG (Discharging).
     fake_charger.set_status(fcharger::Status {
         online: Some(true),
         source_type: Some(fcharger::SourceType::Usb),
@@ -738,22 +721,18 @@ async fn test_charger_operating_modes_and_wake_leases() -> Result<()> {
     })
     .await?;
     assert_eq!(otg_info.charge_source, Some(fpower::ChargeSource::None));
-
-    let otg_drop_event =
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(otg_drop_event, LeaseEvent::Dropped("charging_block_suspension".to_string()));
+    assert!(futures::poll!(lease_events.next()).is_pending());
 
     Ok(())
 }
 
 /// Verifies that when the charger disconnects, battery-manager falls back to battery-only
-/// telemetry and drops the suspend-blocking wake lease.
+/// telemetry.
 #[fuchsia::test]
 async fn test_charger_disconnect_fallback() -> Result<()> {
     let fake_charger = FakeCharger::default_usb_charging();
-    let (realm, lease_events) =
-        setup_realm_with_charger(FidlRouteMode::NewOnly, true, Some(fake_charger.clone())).await?;
-    let mut lease_events = without_sample_lease_events(lease_events);
+    let (realm, _lease_events) =
+        setup_realm_with_charger(FidlRouteMode::NewOnly, false, Some(fake_charger.clone())).await?;
 
     let battery_mgr: fpower::BatteryManagerProxy =
         realm.root.connect_to_protocol_at_exposed_dir()?;
@@ -779,12 +758,6 @@ async fn test_charger_disconnect_fallback() -> Result<()> {
     })
     .await?;
 
-    let startup_events =
-        collect_lease_events(&mut lease_events, STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT).await?;
-    assert!(
-        startup_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
-    );
-
     // Put the underlying battery driver into a discharging state while the charger remains active.
     // While the charger channel is open, charger telemetry continues to override charge_source
     // and charge_status.
@@ -806,8 +779,8 @@ async fn test_charger_disconnect_fallback() -> Result<()> {
     // Close the charger FIDL channel (ChargerGone).
     fake_charger.disconnect();
 
-    // Verify battery_manager clears cached charger state/spec, falls back to battery-only
-    // telemetry, and drops the "charging_block_suspension" wake lease.
+    // Verify battery_manager clears cached charger state/spec and falls back to battery-only
+    // telemetry.
     let (fallback_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
         info.charge_status == Some(fpower::ChargeStatus::Discharging)
     })
@@ -822,10 +795,6 @@ async fn test_charger_disconnect_fallback() -> Result<()> {
             ..Default::default()
         })
     );
-
-    let drop_event =
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(drop_event, LeaseEvent::Dropped("charging_block_suspension".to_string()));
 
     Ok(())
 }
@@ -1322,105 +1291,6 @@ async fn test_charger_plug_resets_average_current() -> Result<()> {
             panic!("Expected positive FullCharge after plug-in accumulator reset, got {:?}", other)
         }
     }
-
-    Ok(())
-}
-
-/// Verifies that the suspend-blocking wake lease stays held across Charging -> Full -> Charging.
-#[fuchsia::test]
-async fn test_charger_full_retains_wake_lease() -> Result<()> {
-    let fake_charger = FakeCharger::default_usb_charging();
-    let (realm, lease_events) =
-        setup_realm_with_charger(FidlRouteMode::NewOnly, true, Some(fake_charger.clone())).await?;
-    let mut lease_events = without_sample_lease_events(lease_events);
-
-    let battery_mgr: fpower::BatteryManagerProxy =
-        realm.root.connect_to_protocol_at_exposed_dir()?;
-
-    let (watcher_client, mut watcher_stream) =
-        fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
-    battery_mgr.watch(watcher_client)?;
-
-    let (_initial_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
-        info.status == Some(fpower::BatteryStatus::Ok)
-            && info.charge_source == Some(fpower::ChargeSource::Usb)
-            && info.charge_status == Some(fpower::ChargeStatus::Charging)
-    })
-    .await?;
-
-    let startup_events =
-        collect_lease_events(&mut lease_events, STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT).await?;
-    assert!(
-        startup_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
-    );
-
-    // Transition Charging -> Full -> Charging while still plugged in.
-    // The "charging_block_suspension" wake lease must remain held across both transitions
-    // without being dropped or re-acquired.
-    fake_charger.set_status(fcharger::Status {
-        online: Some(true),
-        source_type: Some(fcharger::SourceType::Usb),
-        operating_mode: Some(fcharger::OperatingMode::Charging),
-        charge_phase: Some(fcharger::ChargePhase::Done),
-        ..Default::default()
-    });
-
-    let (full_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
-        info.charge_status == Some(fpower::ChargeStatus::Full)
-    })
-    .await?;
-    assert_eq!(full_info.charge_source, Some(fpower::ChargeSource::Usb));
-
-    fake_charger.set_status(fcharger::Status {
-        online: Some(true),
-        source_type: Some(fcharger::SourceType::Usb),
-        operating_mode: Some(fcharger::OperatingMode::Charging),
-        charge_phase: Some(fcharger::ChargePhase::Fast),
-        ..Default::default()
-    });
-
-    let (_charging_again_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
-        info.charge_status == Some(fpower::ChargeStatus::Charging)
-    })
-    .await?;
-
-    // Unplug the charger (Discharging) and then plug back in (Charging).
-    // If Full had dropped the lease, `lease_events` would have queued an extra Dropped + Acquired
-    // pair before this unplug; instead, the next two lease events must be the single Dropped from
-    // unplugging followed by the Acquired from re-plugging.
-    fake_charger.set_status(fcharger::Status {
-        online: Some(false),
-        operating_mode: Some(fcharger::OperatingMode::Discharging),
-        charge_phase: Some(fcharger::ChargePhase::None),
-        ..Default::default()
-    });
-
-    let (unplugged_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
-        info.charge_status == Some(fpower::ChargeStatus::Discharging)
-    })
-    .await?;
-    assert_eq!(unplugged_info.charge_source, Some(fpower::ChargeSource::None));
-
-    let drop_event =
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(drop_event, LeaseEvent::Dropped("charging_block_suspension".to_string()));
-
-    fake_charger.set_status(fcharger::Status {
-        online: Some(true),
-        source_type: Some(fcharger::SourceType::Usb),
-        operating_mode: Some(fcharger::OperatingMode::Charging),
-        charge_phase: Some(fcharger::ChargePhase::Fast),
-        ..Default::default()
-    });
-
-    let (_replugged_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
-        info.charge_status == Some(fpower::ChargeStatus::Charging)
-    })
-    .await?;
-
-    let reacquire_event =
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(reacquire_event, LeaseEvent::Acquired("charging_block_suspension".to_string()));
 
     Ok(())
 }
@@ -1944,19 +1814,14 @@ async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
         .await
         .ok_or_else(|| anyhow::anyhow!("suspend_blocker_rx ended without registration"))?;
 
-    // Drain the initial startup lease events ("battery_manager" acquire/drop and
-    // "charging_block_suspension" acquire).
-    let startup_events = collect_lease_events(&mut lease_events, 3).await?;
+    // Drain the initial startup lease events ("battery_manager" acquire/drop).
+    let startup_events = collect_lease_events(&mut lease_events, 2).await?;
     assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager".to_string())));
     assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager".to_string())));
-    assert!(
-        startup_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
-    );
 
     // 1. Advance 1000s. The software timer is due and polls `Battery::GetStatus` under a
     //    `"battery_manager_sample"` wake lease, which it releases since nothing changed. Then
-    //    transition to discharging at 2% (raw 4.0% -> scaled 2.0%) and drain the dropped charging
-    //    wake lease.
+    //    transition to discharging at 2% (raw 4.0% -> scaled 2.0%).
     fake_clock_control
         .advance(&ftesting::Increment::Determined(
             zx::MonotonicDuration::from_seconds(1000).into_nanos(),
@@ -1977,9 +1842,6 @@ async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
     })
     .await?;
     assert_eq!(info_2pct.level_percent, Some(2.0));
-    let drop_charging =
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
-    assert_eq!(drop_charging, LeaseEvent::Dropped("charging_block_suspension".to_string()));
     assert!(alarm_rx.try_recv().is_err(), "Internal sampler must not arm WakeAlarms");
 
     // 2. Update `voltage_uv` on the battery driver (which is not in `supported_options.interest`,
@@ -2177,9 +2039,6 @@ async fn test_wait_for_power_source_lifecycle() -> Result<()> {
     assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager".to_string())));
     assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager_charger".to_string())));
     assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager_charger".to_string())));
-    assert!(
-        startup_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
-    );
 
     // Transition to off-charger before calling `WaitForPowerSource`.
     fake_charger.set_status(fcharger::Status {
@@ -2192,10 +2051,6 @@ async fn test_wait_for_power_source_lifecycle() -> Result<()> {
         info.charge_status == Some(fpower::ChargeStatus::Discharging)
     })
     .await?;
-    assert_eq!(
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
-        LeaseEvent::Dropped("charging_block_suspension".to_string())
-    );
 
     let t0 = initial_info.timestamp.expect("timestamp missing from initial info");
     let deadline = zx::BootInstant::from_nanos(t0) + zx::BootDuration::from_hours(1);
@@ -2222,10 +2077,6 @@ async fn test_wait_for_power_source_lifecycle() -> Result<()> {
         info.charge_status == Some(fpower::ChargeStatus::Charging)
     })
     .await?;
-    assert_eq!(
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
-        LeaseEvent::Acquired("charging_block_suspension".to_string())
-    );
     advance_fake_clock(&fake_clock_control, zx::MonotonicDuration::from_minutes(30)).await?;
     assert!(futures::poll!(&mut wait_on_charger).is_pending());
 
@@ -2239,10 +2090,7 @@ async fn test_wait_for_power_source_lifecycle() -> Result<()> {
         info.charge_status == Some(fpower::ChargeStatus::Discharging)
     })
     .await?;
-    assert_eq!(
-        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
-        LeaseEvent::Dropped("charging_block_suspension".to_string())
-    );
+    assert!(futures::poll!(&mut wait_on_charger).is_pending());
 
     // Advance past `deadline` while off charger: `wait_on_charger` must remain pending until
     // external power is connected.
@@ -2269,13 +2117,10 @@ async fn test_wait_for_power_source_lifecycle() -> Result<()> {
         .wake_lease
         .expect("expected attributed wake lease when on external power");
 
-    // Both `charging_block_suspension` and the attributed `"fxfs-trim"` wake lease must be
-    // acquired from SAG.
-    let plug_lease_events = collect_lease_events(&mut lease_events, 2).await?;
-    assert!(
-        plug_lease_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Acquired("fxfs-trim".to_string())
     );
-    assert!(plug_lease_events.contains(&LeaseEvent::Acquired("fxfs-trim".to_string())));
 
     // Step 2: While holding `wake_lease` and running trim, call
     // `WaitForPowerSource("fxfs-trim", BATTERY, None)` to wait for charger unplug.
@@ -2306,11 +2151,10 @@ async fn test_wait_for_power_source_lifecycle() -> Result<()> {
 
     // Client pauses work and drops its `"fxfs-trim"` wake lease token.
     drop(wake_lease);
-    let unplug_lease_events = collect_lease_events(&mut lease_events, 2).await?;
-    assert!(
-        unplug_lease_events.contains(&LeaseEvent::Dropped("charging_block_suspension".to_string()))
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Dropped("fxfs-trim".to_string())
     );
-    assert!(unplug_lease_events.contains(&LeaseEvent::Dropped("fxfs-trim".to_string())));
 
     // Step 3: While paused off charger, client calls
     // `WaitForPowerSource("fxfs-trim", EXTERNAL_POWER, None)` to resume as soon as external power
@@ -2339,18 +2183,17 @@ async fn test_wait_for_power_source_lifecycle() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("WaitForPowerSource reconnect failed: {e:?}"))?
         .wake_lease
         .expect("expected attributed wake lease on charger reconnect");
-    let reconnect_lease_events = collect_lease_events(&mut lease_events, 2).await?;
-    assert!(
-        reconnect_lease_events
-            .contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
+    assert_eq!(
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
+        LeaseEvent::Acquired("fxfs-trim".to_string())
     );
-    assert!(reconnect_lease_events.contains(&LeaseEvent::Acquired("fxfs-trim".to_string())));
 
     drop(wake_lease2);
     assert_eq!(
         lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?,
         LeaseEvent::Dropped("fxfs-trim".to_string())
     );
+    assert!(futures::poll!(lease_events.next()).is_pending());
 
     // Step 4: Trim finishes while still on charger -> client schedules the next 24h cycle.
     drop(watcher_stream);

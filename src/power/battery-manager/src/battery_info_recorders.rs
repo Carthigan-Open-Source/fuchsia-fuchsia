@@ -7,8 +7,8 @@ use fidl_fuchsia_hardware_power_charger as fcharger;
 use fidl_fuchsia_power_battery::{self as fpower, ChargeStatus};
 use fuchsia_async as fasync;
 use fuchsia_inspect::{
-    self as inspect, BoolProperty, DoubleProperty, ExponentialHistogramParams, HistogramProperty,
-    IntProperty, Node, NumericProperty, Property, StringProperty, UintExponentialHistogramProperty,
+    self as inspect, DoubleProperty, ExponentialHistogramParams, HistogramProperty, IntProperty,
+    Node, NumericProperty, Property, StringProperty, UintExponentialHistogramProperty,
     UintProperty,
 };
 use log::{error, warn};
@@ -423,7 +423,7 @@ pub struct BatteryInfoRecorders {
     previous_charge_phase: RefCell<Option<BatteryChargePhase>>,
     fault_detector: Rc<FaultDetector>,
 
-    // Diagnostics Inspect node for transport/FIDL reliability counters, wake-lease state,
+    // Diagnostics Inspect node for transport/FIDL reliability counters,
     // state-vs-reality anomaly counters, and update processing latency histogram.
     _diagnostics_root: Node,
     _fidl_errors_node: Node,
@@ -444,8 +444,6 @@ pub struct BatteryInfoRecorders {
     latest_full_capacity_uah: IntProperty,
     latest_design_capacity_uah: IntProperty,
     latest_state_of_health_percent: DoubleProperty,
-    charging_wake_lease_active: BoolProperty,
-    wake_lease_acquisitions: UintProperty,
     last_update_timestamp_ns: IntProperty,
     _anomalies_node: Node,
     charging_zero_or_negative_current_count: UintProperty,
@@ -618,9 +616,6 @@ impl BatteryInfoRecorders {
         let latest_design_capacity_uah = state_node.create_int("design_capacity_uah", 0);
         let latest_state_of_health_percent =
             state_node.create_double("state_of_health_percent", 0.0);
-        let charging_wake_lease_active =
-            state_node.create_bool("charging_wake_lease_active", false);
-        let wake_lease_acquisitions = state_node.create_uint("wake_lease_acquisitions", 0);
         let last_update_timestamp_ns = state_node.create_int("last_update_timestamp_ns", 0);
 
         let anomalies_node = diagnostics_root.create_child("anomalies");
@@ -690,8 +685,6 @@ impl BatteryInfoRecorders {
             latest_full_capacity_uah,
             latest_design_capacity_uah,
             latest_state_of_health_percent,
-            charging_wake_lease_active,
-            wake_lease_acquisitions,
             last_update_timestamp_ns,
             _anomalies_node: anomalies_node,
             charging_zero_or_negative_current_count,
@@ -993,13 +986,6 @@ impl BatteryInfoRecorders {
         if event.started_flapping {
             self.last_anomaly_timestamp_ns.set(timestamp_ns);
             self.last_anomaly_reason.set("charger_flapping");
-        }
-    }
-
-    pub fn record_wake_lease_state(&self, active: bool, newly_acquired: bool) {
-        self.charging_wake_lease_active.set(active);
-        if newly_acquired {
-            self.wake_lease_acquisitions.add(1);
         }
     }
 
@@ -1428,7 +1414,6 @@ mod tests {
         recorders.record_watcher_send_error();
         recorders.record_disconnected();
         recorders.record_charger_disconnect();
-        recorders.record_wake_lease_state(true, true);
         // Two flaps that do not start flapping, and an update that is not a flap.
         let flap = ChargerFlapEvent { flapped: true, started_flapping: false };
         recorders.record_charger_flap_event(flap, 100_000_000);
@@ -1487,8 +1472,6 @@ mod tests {
                     full_capacity_uah: 4_500_000i64,
                     design_capacity_uah: 5_000_000i64,
                     state_of_health_percent: 90.0f64,
-                    charging_wake_lease_active: true,
-                    wake_lease_acquisitions: 1u64,
                     last_update_timestamp_ns: 123_456_789i64,
                 },
                 anomalies: {

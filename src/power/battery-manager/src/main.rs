@@ -360,9 +360,8 @@ async fn main() -> Result<(), Error> {
     });
 
     let battery_manager_for_updates = battery_manager.clone();
-    let sag_updates = sag.clone();
     let _update_task = fasync::Task::local(async move {
-        battery_manager_for_updates.run_update_consumer(update_rx, sag_updates).await;
+        battery_manager_for_updates.run_update_consumer(update_rx).await;
     });
     let _suspend_blocker_task = sag.clone().map(|sag| {
         let battery_manager = battery_manager.clone();
