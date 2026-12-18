@@ -98,9 +98,6 @@ fx_cc_library(
         "upiu/upiu_transactions.h",
     ],
     build_flags = ["//build/config:all_source"],
-    implementation_deps = [
-        "//zircon/system/ulib/sync:sync-cpp",
-    ],
     deps = [
         ":ufs-config",
         "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
@@ -127,12 +124,13 @@ fx_cc_library(
         "//src/devices/block/lib/scsi",
         "//src/devices/lib/dma-buffer",
         "//src/devices/lib/driver:driver_runtime",
-        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/kernel/lib/arch:headers",
+        "//zircon/system/public",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/trace",
         "//zircon/system/ulib/zircon-internal",
         "//zircon/system/ulib/zx",
@@ -264,6 +262,14 @@ fuchsia_prebuilt_package(
         "meta/ufs-pdev.cm",
     ],
     visibility = ["//vendor/google/boards:__subpackages__"],
+)
+
+fx_package(
+    name = "ufs-pci-package",
+    package_name = "ufs-pci",
+    components = [":ufs-pci"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_package(

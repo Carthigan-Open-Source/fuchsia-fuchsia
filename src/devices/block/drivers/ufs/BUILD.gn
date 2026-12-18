@@ -23,9 +23,9 @@ bazel_test_suite("bazel_e2e_tests") {
   tests = [ "//src/devices/block/drivers/ufs/test/e2e/..." ]
 }
 
-fuchsia_driver_package("ufs-pci-package") {
+bazel_fuchsia_package("ufs-pci-package") {
+  bazel_config = "fuchsia_platform"
   package_name = "ufs-pci"
-  driver_components = [ ":ufs-pci" ]
 }
 
 fuchsia_driver_package("ufs-pdev-package") {
@@ -146,7 +146,6 @@ source_set("ufs-common") {
     "upiu/upiu_transactions.h",
   ]
   configs += [ "//build/config:all_source" ]
-  deps = [ "//zircon/system/ulib/sync:sync-cpp" ]
   public_deps = [
     ":ufs-config",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
@@ -179,6 +178,7 @@ source_set("ufs-common") {
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",

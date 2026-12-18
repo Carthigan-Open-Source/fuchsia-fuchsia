@@ -306,7 +306,7 @@ group("cqhci_driver") {
 }
 
 group("ufs_pci_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pci-package" ]
+  deps = []
 }
 
 group("ufs_pdev_driver") {

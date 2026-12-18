@@ -10,11 +10,6 @@ package(
 )
 
 prebuilt_package(
-    name = "ufs-pci-package",
-    archive = "@gn_targets//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pci-package",
-)
-
-prebuilt_package(
     name = "ufs-pdev-package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pdev-package",
 )
