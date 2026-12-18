@@ -4,6 +4,8 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -49,4 +51,16 @@ fx_cc_binary(
         "//sdk/lib/fdio",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "resetctl_packaged",
+    binary = ":resetctl",
+    binary_name = "resetctl",
+)
+
+fx_package(
+    name = "resetctl-pkg",
+    package_name = "resetctl",
+    resources = [":resetctl_packaged"],
 )
