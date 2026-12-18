@@ -650,12 +650,8 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
       .Then([this, is_out, fail, length, setup,
              setup_gen](fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDciInterface::Control>&
                             result) {
-        if (!power_on_ || !controller_started_ || stopping_) {
-          // Return in case the core was powered off or disabled between the setup event and
-          // the reply from our child.
-          return;
-        }
-
+        // Check setup_generation first so stale replies during a disconnect drain, controller
+        // stop, or power-off log at debug without touching hardware.
         if (ep0_.setup_generation != setup_gen) {
           const char* status_str = "ZX_OK";
           if (!result.ok()) {
@@ -671,6 +667,12 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
           return;
         }
         ep0_.control_in_flight = false;
+
+        if (!is_active() || stopping_) {
+          // Return if the core powered off, stopped, or started draining a disconnect between the
+          // setup event and the reply from the child.
+          return;
+        }
 
         if (!result.ok()) {
           fdf::error("(framework) Control() length = {}: {}", length, result.FormatDescription());

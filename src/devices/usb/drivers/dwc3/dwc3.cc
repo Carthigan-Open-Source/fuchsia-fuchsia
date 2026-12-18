@@ -1321,6 +1321,10 @@ void Dwc3::HandleDisconnectedEvent() {
   TRACE_DURATION("dwc3", "Dwc3::HandleDisconnectedEvent");
   fdf::info("Dwc3::HandleDisconnectedEvent");
 
+  // Reset endpoints before SetConnected(false) so any Control() reply triggered by the disconnect
+  // sees the incremented setup_generation.
+  ResetEndpointsForBusTransition();
+
   if (dci_intf_.is_valid()) {
     fidl::Arena arena;
     dci_intf_.buffer(arena)->SetConnected(false).Then(
@@ -1334,8 +1338,6 @@ void Dwc3::HandleDisconnectedEvent() {
           }
         });
   }
-
-  ResetEndpointsForBusTransition();
 
   connection_speed_ = fdescriptor::UsbSpeed::kUndefined;
   if (platform_extension_) {
@@ -2165,6 +2167,7 @@ void Dwc3::Ep0ResetToSetup() {
   }
 
   ep0_.setup_generation++;
+  ep0_.control_in_flight = false;
   ep0_.cur_setup = {};
   ep0_.cur_speed = fdescriptor::wire::UsbSpeed::kUndefined;
   ep0_.test_mode = 0;
