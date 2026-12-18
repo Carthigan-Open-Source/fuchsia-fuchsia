@@ -4,6 +4,7 @@
 
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -31,5 +32,20 @@ py_library(
     deps = [
         "//scripts/lib/async_utils",
         "//scripts/lib/build_dir",
+    ],
+)
+
+host_py_test(
+    name = "fx_cmd_test",
+    srcs = ["tests/test_fx_cmd.py"],
+    main = "tests/test_fx_cmd.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
+    # tests/test_fx_cmd.py (implicit-any-lambda) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    test_args = ["-v"],
+    deps = [
+        ":fx_cmd",
+        # Direct import in tests/test_fx_cmd.py.
+        "//scripts/lib/async_utils",
     ],
 )
