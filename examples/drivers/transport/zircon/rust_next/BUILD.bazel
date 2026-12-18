@@ -9,6 +9,11 @@ load(
     "//build/bazel/rules/testing:fx_unittest_component.bzl",
     "fx_unittest_component",
 )
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -57,21 +62,10 @@ fx_package(
         # Parent and child driver
         "//examples/drivers/transport/zircon/rust_next/child:component",
         "//examples/drivers/transport/zircon/rust_next/parent:component",
-        "//sdk/lib/driver_test_realm:driver_manager_test",
-        "//sdk/lib/driver_test_realm:driver_test_realm_component",
-        "//sdk/lib/driver_test_realm:dtr_support_component",
-        "//sdk/lib/driver_test_realm:fake_resolver",
-        "//sdk/lib/driver_test_realm:manifest_provider",
-        "//src/devices/bin/devfs:component-for-test",
-        "//src/devices/bin/driver-host:component",
-        "//src/devices/bin/driver-host:next_component",
-        "//src/devices/bin/driver-index:component",
-        "//src/devices/bin/driver_manager/devfs:component",
         # Test root
         "//src/devices/misc/drivers/test-parent",
-        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-    ],
-    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
     test_components = [
         # Test component
         ":realm-test-component",

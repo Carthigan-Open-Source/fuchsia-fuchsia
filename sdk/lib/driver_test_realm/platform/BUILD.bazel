@@ -116,8 +116,6 @@ fx_unittest_component(
     component_name = "platform_driver_test_realm_test",
 )
 
-# Needs reviewer attention (bazel2gn skip): uses DriverTestRealm component/resource lists.
-# @bazel2gn:skip
 fx_package(
     name = "platform_driver_test_realm_test.package",
     package_name = "platform_driver_test_realm_test",

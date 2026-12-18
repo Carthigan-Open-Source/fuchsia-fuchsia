@@ -420,6 +420,17 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `fx_test_component` + `fx_package(test_components = [...])` + `fx_test` (`max_log_severity` /
   `min_log_severity` from `log_settings.max_severity` / `log_settings.min_severity`, `parallel`
   from `test_specs.parallel`).
+- **DriverTestRealm and test-fshost packages**: For a test `fx_package` that runs DriverTestRealm,
+  load `DRIVER_TEST_REALM_COMPONENTS` and `DRIVER_TEST_REALM_RESOURCES` from
+  `//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl` and write
+  `components = [<own components>] + DRIVER_TEST_REALM_COMPONENTS` and
+  `resources = DRIVER_TEST_REALM_RESOURCES`; with the Rust driver manager, list
+  `//sdk/lib/driver_test_realm:driver_manager_test_rust` in `<own components>` (nothing checks it)
+  and use `DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER`. Likewise use `TEST_FSHOST_COMPONENTS` from
+  `//src/storage/fshost/testing:defs.bzl` for test-fshost. Never spell out their labels. `bazel2gn`
+  maps these constants to GN groups, so never `# @bazel2gn:skip` the package for them or define GN
+  `<CONSTANT> = []` stubs above the sentinel. `fx_package` analysis fails when a component that
+  DriverTestRealm requires is missing.
 - **Host tests**: Use `host_rustc_test` (including `ffx_plugin` unit tests via `crate = ":<name>"`
   or `":<name>_args"`), `wrap_host_rust_test`, `host_cc_test` (host-only C++), `host_py_test`,
   or `host_go_test`; map GN `args` to `test_args`. Stage `host_test_data` with

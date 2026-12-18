@@ -813,7 +813,11 @@ so `bazel2gn` translates test rules too:
     passed through, `renamed_subpackages` (a dictionary literal or `select()`
     of dictionary literals mapping subpackage name overrides to package labels)
     converts to GN's `renameable_subpackages` list of `{ name, package }`
-    scopes, and `components` and `resources` map to `deps`. For package
+    scopes, and `components` and `resources` map to `deps`. In `components`
+    and `resources`, the list constants in `bazelPackageListVarsToGNDeps` in
+    [constants.go](./constants.go) (such as `DRIVER_TEST_REALM_COMPONENTS` and
+    `TEST_FSHOST_COMPONENTS`) map to the GN groups that bring in the same
+    targets, so packages that use them need no `# @bazel2gn:skip`. For package
     validations, `validate_elf_binaries` (`True` or `False`) maps to GN
     `disable_elf_binaries_checks` with the value inverted, and
     `validate_structured_config` (`True` or `False`) is passed through. Any

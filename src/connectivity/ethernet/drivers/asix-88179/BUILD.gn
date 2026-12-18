@@ -208,26 +208,15 @@ fuchsia_test_package("asix-88179-integration-test-package") {
   deps = [
     ":asix-88179",
     ":fake-asix-88179",
-    "//sdk/lib/driver_test_realm:driver_manager_test",
-    "//sdk/lib/driver_test_realm:driver_test_realm_component",
-    "//sdk/lib/driver_test_realm:dtr_support_component",
-    "//sdk/lib/driver_test_realm:fake_resolver",
-    "//sdk/lib/driver_test_realm:manifest_provider",
+    "//sdk/lib/driver_test_realm",
     "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration",
     "//src/connectivity/network/drivers/network-device",
-    "//src/devices/bin/devfs:component-for-test",
-    "//src/devices/bin/driver-host:component",
-    "//src/devices/bin/driver-host:next_component",
-    "//src/devices/bin/driver-index:component",
-    "//src/devices/bin/driver_manager:driver_shared_libraries",
-    "//src/devices/bin/driver_manager/devfs:component",
     "//src/devices/board/drivers/integration-test",
     "//src/devices/bus/drivers/platform",
     "//src/devices/usb/drivers/usb-bus",
     "//src/devices/usb/drivers/usb-composite",
     "//src/devices/usb/drivers/usb-peripheral:driver",
     "//src/devices/usb/drivers/usb-virtual-bus",
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
   ]
   test_specs = {
     log_settings = {

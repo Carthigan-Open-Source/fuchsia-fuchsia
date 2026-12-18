@@ -94,3 +94,23 @@ if (is_fuchsia) {
     ]
   }
 }
+
+fuchsia_unittest_component("realm-test-component") {
+  deps = [ ":realm-test" ]
+  component_name = "power-rust-driver-realm-test"
+}
+
+fuchsia_test_package("realm-test-pkg") {
+  package_name = "power-rust-driver-realm-test-gn"
+  test_components = [ ":realm-test-component" ]
+  deps = [
+    ":component",
+    "//sdk/lib/driver_test_realm",
+  ]
+  test_specs = {
+    build_only = true
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}

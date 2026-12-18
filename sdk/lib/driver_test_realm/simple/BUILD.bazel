@@ -150,10 +150,6 @@ fx_unittest_component(
     component_name = "simple_driver_test_realm_test",
 )
 
-# DRIVER_TEST_REALM_COMPONENTS and DRIVER_TEST_REALM_RESOURCES are Bazel-only
-# constants that bazel2gn cannot translate; GN test package is kept above the
-# sentinel.
-# @bazel2gn:skip
 fx_package(
     name = "simple_driver_test_realm_test.package",
     package_name = "simple_driver_test_realm_test",

@@ -1032,6 +1032,28 @@ var bazelConstraintListVarsToGNConditions = map[string]string{
 	"HOST_OS_CONSTRAINTS": "is_host",
 }
 
+// bazelPackageListVarsToGNDeps maps Bazel list constants used in the
+// `components` and `resources` of `fx_package()` to the GN dependencies that
+// bring in the same targets.
+//
+// Bazel packages list every component and resource they contain, so these
+// constants spell out the targets one by one. GN packages collect them
+// through the metadata of their dependencies, so a group that depends on them
+// is enough.
+var bazelPackageListVarsToGNDeps = map[string][]string{
+	// From //sdk/lib/driver_test_realm:driver_test_realm_deps.bzl. The GN
+	// groups bundle the same components plus `driver_shared_libraries`, and
+	// GN gets the Realm Builder server through the DriverTestRealm component.
+	"DRIVER_TEST_REALM_COMPONENTS":                   {"//sdk/lib/driver_test_realm"},
+	"DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER": {"//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager"},
+	// Elided by expandPackageListVars when either DriverTestRealm component
+	// constant above is also present (those GN groups already include it).
+	"DRIVER_TEST_REALM_RESOURCES": {"//src/devices/bin/driver_manager:driver_shared_libraries"},
+	// From //src/storage/fshost/testing:defs.bzl. GN `test-fshost` depends on
+	// the filesystem components that its configuration launches.
+	"TEST_FSHOST_COMPONENTS": {"//src/storage/fshost/testing:test-fshost"},
+}
+
 // thirdPartyRustCrateVendoredRE matches Bazel third-party Rust crate dependency prefixes for purely
 // vendored crates. It is used to extract the crate name from the dependency path.
 var thirdPartyRustCrateVendoredRE = regexp.MustCompile(`^"\/\/third_party\/rust_crates\/vendor:`)

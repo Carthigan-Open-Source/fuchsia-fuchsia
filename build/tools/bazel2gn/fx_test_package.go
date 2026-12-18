@@ -377,26 +377,20 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		packageName = name
 	}
 
-	var depsArg *syntax.BinaryExpr
+	// Bazel-only list constants in `components` and `resources` become their
+	// GN dependencies.
+	var depsExpr syntax.Expr
 	switch {
 	case components != nil && resources != nil:
-		cList, cOk := unwrapParenExpr(components.Y).(*syntax.ListExpr)
-		rList, rOk := unwrapParenExpr(resources.Y).(*syntax.ListExpr)
-		if cOk && rOk {
-			depsArg = attrExpr("deps", &syntax.ListExpr{
-				List: append(slices.Clone(cList.List), rList.List...),
-			})
-		} else {
-			depsArg = attrExpr("deps", &syntax.BinaryExpr{
-				X:  components.Y,
-				Op: syntax.PLUS,
-				Y:  resources.Y,
-			})
-		}
+		depsExpr = &syntax.BinaryExpr{X: components.Y, Op: syntax.PLUS, Y: resources.Y}
 	case components != nil:
-		depsArg = components
+		depsExpr = components.Y
 	case resources != nil:
-		depsArg = resources
+		depsExpr = resources.Y
+	}
+	var depsArg *syntax.BinaryExpr
+	if depsExpr != nil {
+		depsArg = attrExpr("deps", expandPackageListVars(depsExpr))
 	}
 
 	body := []string{fmt.Sprintf("package_name = %s", strconv.Quote(packageName+gnTestPackageNameSuffix))}

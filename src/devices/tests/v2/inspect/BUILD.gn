@@ -117,25 +117,6 @@ _TEST_MANIFEST_INCLUDES = [
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "_TEST_MANIFEST_INCLUDES" ])
 
-_COMMON_TEST_COMPONENTS = [
-  ":root",
-  "//sdk/lib/driver_test_realm:driver_test_realm_component",
-  "//sdk/lib/driver_test_realm:dtr_support_component",
-  "//sdk/lib/driver_test_realm:fake_resolver",
-  "//sdk/lib/driver_test_realm:manifest_provider",
-  "//src/devices/bin/devfs:component-for-test",
-  "//src/devices/bin/driver-host:component",
-  "//src/devices/bin/driver-host:next_component",
-  "//src/devices/bin/driver-index:component",
-  "//src/devices/bin/driver_manager/devfs:component",
-  "//src/devices/misc/drivers/test-parent",
-  "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-]
-
-# To avoid "Assignment had no effect" from GN.
-# It's possible this variable is only used in if conditions (e.g. is_host).
-not_needed([ "_COMMON_TEST_COMPONENTS" ])
-
 fuchsia_component_manifest("package_manifest") {
   testonly = true
   component_name = "compat-driver-inspect-test"
@@ -150,9 +131,11 @@ fuchsia_test_component("package_component") {
 fuchsia_test_package("package") {
   package_name = "compat-driver-inspect-test-gn"
   test_components = [ ":package_component" ]
-  deps = _COMMON_TEST_COMPONENTS +
-         [ "//sdk/lib/driver_test_realm:driver_manager_test" ] +
-         [ "//src/devices/bin/driver_manager:driver_shared_libraries" ]
+  deps = [
+    ":root",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/misc/drivers/test-parent",
+  ]
 }
 
 fuchsia_component_manifest("package_rust_manifest") {
@@ -169,7 +152,10 @@ fuchsia_test_component("package_rust_component") {
 fuchsia_test_package("package-rust") {
   package_name = "compat-driver-inspect-test-rustdm-gn"
   test_components = [ ":package_rust_component" ]
-  deps = _COMMON_TEST_COMPONENTS +
-         [ "//sdk/lib/driver_test_realm:driver_manager_test_rust" ] +
-         [ "//src/devices/bin/driver_manager:driver_shared_libraries" ]
+  deps = [
+    ":root",
+    "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+    "//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager",
+    "//src/devices/misc/drivers/test-parent",
+  ]
 }

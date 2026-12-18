@@ -33,7 +33,8 @@ group("static") {
 # component that configures the realm, as well as the inner components that are
 # part of the inner realm. Generally this should not be depended on directly,
 # instead either the static target or the realm_builder libraries should be
-# depended on and they bring in this dependency.
+# depended on and they bring in this dependency. bazel2gn maps the Bazel
+# `DRIVER_TEST_REALM_COMPONENTS` package list to this group.
 group("driver_test_realm") {
   deps = [
     ":driver_manager_test",

@@ -2,11 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# GN pulls DriverTestRealm runtime components/shared libraries through
-# //sdk/lib/driver_test_realm/realm_builder/rust's non_sdk_public_deps.
-DRIVER_TEST_REALM_COMPONENTS = []
-DRIVER_TEST_REALM_RESOURCES = []
-
 group("tests") {
   testonly = true
   deps = [ ":ddk-topology-test-package" ]
@@ -106,7 +101,8 @@ fuchsia_test_package("ddk-topology-test-package") {
   package_name = "ddk-topology-test-gn"
   test_components = [ ":ddk-topology-test-component" ]
   deps = [
-           ":ddk-topology-test-driver",
-           "//src/devices/misc/drivers/test-parent",
-         ] + DRIVER_TEST_REALM_COMPONENTS + DRIVER_TEST_REALM_RESOURCES
+    ":ddk-topology-test-driver",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/misc/drivers/test-parent",
+  ]
 }

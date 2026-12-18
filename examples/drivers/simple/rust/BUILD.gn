@@ -3,31 +3,11 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_fuchsia_package.gni")
-import("//build/components.gni")
 
 # Bridged in GN because //examples/drivers:drivers still consumes this package.
 bazel_fuchsia_package("pkg") {
   bazel_config = "fuchsia_platform"
   package_name = "simple_rust_driver"
-}
-
-fuchsia_unittest_package("realm-test-pkg") {
-  package_name = "simple-rust-driver-realm-test-gn"
-  component_name = "simple-rust-driver-realm-test"
-  deps = [
-    # Test component
-    ":simple-rust-driver-realm-test",
-
-    # The driver
-    ":component",
-  ]
-
-  # There's expected error logs that happen due to races in driver enumeration.
-  test_specs = {
-    log_settings = {
-      max_severity = "ERROR"
-    }
-  }
 }
 
 group("hermetic_tests") {
@@ -120,6 +100,25 @@ if (is_fuchsia) {
       "//src/lib/fuchsia-component-test",
       "//third_party/rust_crates:anyhow",
     ]
+  }
+}
+
+fuchsia_unittest_component("realm-test-component") {
+  deps = [ ":simple-rust-driver-realm-test" ]
+  component_name = "simple-rust-driver-realm-test"
+}
+
+fuchsia_test_package("realm-test-pkg") {
+  package_name = "simple-rust-driver-realm-test-gn"
+  test_components = [ ":realm-test-component" ]
+  deps = [
+    ":component",
+    "//sdk/lib/driver_test_realm",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
   }
 }
 

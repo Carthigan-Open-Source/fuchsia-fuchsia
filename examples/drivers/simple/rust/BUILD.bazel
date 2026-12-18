@@ -99,11 +99,7 @@ fx_unittest_component(
     component_name = "simple-rust-driver-realm-test",
 )
 
-# DRIVER_TEST_REALM_COMPONENTS and DRIVER_TEST_REALM_RESOURCES are Bazel-only
-# constants that bazel2gn cannot translate; the Bazel test runs via
-# //examples:bazel_target_tests.
 # Test component
-# @bazel2gn:skip
 fx_package(
     name = "realm-test-pkg",
     package_name = "simple-rust-driver-realm-test",

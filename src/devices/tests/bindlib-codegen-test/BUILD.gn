@@ -2,11 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# GN pulls DriverTestRealm runtime components/shared libraries through
-# //sdk/lib/driver_test_realm/realm_builder/cpp's non_sdk_public_deps.
-DRIVER_TEST_REALM_COMPONENTS = []
-DRIVER_TEST_REALM_RESOURCES = []
-
 group("bindlib-codegen-test") {
   testonly = true
   deps = [
@@ -169,10 +164,11 @@ fuchsia_test_package("bindlib-codegen-test-pkg_package") {
   package_name = "bindlib-codegen-test-pkg-gn"
   test_components = [ ":bindlib-codegen-test-component" ]
   deps = [
-           ":child-driver",
-           ":parent-driver",
-           "//src/devices/misc/drivers/test-parent",
-         ] + DRIVER_TEST_REALM_COMPONENTS + DRIVER_TEST_REALM_RESOURCES
+    ":child-driver",
+    ":parent-driver",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/misc/drivers/test-parent",
+  ]
 }
 if (is_fuchsia) {
   rustc_test("bindlib-codegen-rust-test") {

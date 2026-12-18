@@ -22,6 +22,12 @@ load(
 )
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -109,21 +115,6 @@ _TEST_MANIFEST_INCLUDES = [
     "//src/sys/test_runners/rust:default.shard.cml",
 ]
 
-_COMMON_TEST_COMPONENTS = [
-    ":root",
-    "//sdk/lib/driver_test_realm:driver_test_realm_component",
-    "//sdk/lib/driver_test_realm:dtr_support_component",
-    "//sdk/lib/driver_test_realm:fake_resolver",
-    "//sdk/lib/driver_test_realm:manifest_provider",
-    "//src/devices/bin/devfs:component-for-test",
-    "//src/devices/bin/driver-host:component",
-    "//src/devices/bin/driver-host:next_component",
-    "//src/devices/bin/driver-index:component",
-    "//src/devices/bin/driver_manager/devfs:component",
-    "//src/devices/misc/drivers/test-parent",
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-]
-
 fx_component_manifest(
     name = "package_manifest",
     testonly = True,
@@ -142,12 +133,11 @@ fx_package(
     name = "package",
     package_name = "compat-driver-inspect-test",
     testonly = True,
-    components = _COMMON_TEST_COMPONENTS + [
-        "//sdk/lib/driver_test_realm:driver_manager_test",
-    ],
-    resources = [
-        "//src/devices/bin/driver_manager:driver_shared_libraries",
-    ],
+    components = [
+        ":root",
+        "//src/devices/misc/drivers/test-parent",
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
     test_components = [":package_component"],
 )
 
@@ -174,12 +164,12 @@ fx_package(
     name = "package-rust",
     package_name = "compat-driver-inspect-test-rustdm",
     testonly = True,
-    components = _COMMON_TEST_COMPONENTS + [
+    components = [
+        ":root",
         "//sdk/lib/driver_test_realm:driver_manager_test_rust",
-    ],
-    resources = [
-        "//src/devices/bin/driver_manager:driver_shared_libraries",
-    ],
+        "//src/devices/misc/drivers/test-parent",
+    ] + DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER,
+    resources = DRIVER_TEST_REALM_RESOURCES,
     test_components = [":package_rust_component"],
 )
 
