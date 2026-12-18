@@ -39,7 +39,7 @@ pub enum FfxFastbootError {
     Interface(#[from] ffx_fastboot_interface::fastboot_interface::FastbootError),
 
     #[error("Flash manifest error: {0}")]
-    FlashManifest(#[from] ffx_flash_manifest::FlashManifestError),
+    FlashManifest(#[source] ffx_flash_manifest::FlashManifestError),
 
     /// File resolution error from [`ffx_fastboot_plan::FileResolveError`].
     ///
@@ -242,6 +242,26 @@ pub enum FfxFastbootError {
 
     #[error("File path '{path}' is outside the allowed directory '{root}'")]
     PathOutsideDirectory { path: PathBuf, root: PathBuf },
+}
+
+impl From<ffx_flash_manifest::FlashManifestError> for FfxFastbootError {
+    fn from(err: ffx_flash_manifest::FlashManifestError) -> Self {
+        match err {
+            ffx_flash_manifest::FlashManifestError::MissingProduct(p) => Self::MissingProduct(p),
+            ffx_flash_manifest::FlashManifestError::SlottedSkipPartition { name, base_name } => {
+                Self::SlottedSkipPartition { name, base_name }
+            }
+            ffx_flash_manifest::FlashManifestError::UnknownSkipPartition { name, available } => {
+                Self::UnknownSkipPartition { name, available }
+            }
+            ffx_flash_manifest::FlashManifestError::MatchingPartitionsNotFound {
+                slot,
+                missing,
+            } => Self::MatchingPartitionsNotFound { slot, missing },
+            ffx_flash_manifest::FlashManifestError::UnlockNotSupported => Self::UnlockNotSupported,
+            other => Self::FlashManifest(other),
+        }
+    }
 }
 
 #[cfg(test)]

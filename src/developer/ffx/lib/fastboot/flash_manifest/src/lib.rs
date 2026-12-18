@@ -15,10 +15,13 @@ use std::default::Default;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+pub mod plan;
 pub mod v1;
 pub mod v2;
 pub mod v3;
 pub mod v4;
+
+pub use plan::{FlashPlanOptions, convert_upload_method};
 
 pub const UNKNOWN_VERSION: &str = "Unknown flash manifest version";
 
@@ -47,6 +50,26 @@ pub enum FlashManifestError {
 
     #[error("Partition image mapper error: {0}")]
     PartitionMapper(String),
+
+    #[error("Manifest does not contain product: {0}")]
+    MissingProduct(String),
+
+    #[error(
+        "--skip-partition '{name}' has a slot suffix; pass the base name '{base_name}' instead, \
+         which skips every slot"
+    )]
+    SlottedSkipPartition { name: String, base_name: String },
+
+    #[error("--skip-partition '{name}' does not match any partition. Partitions: {available:?}")]
+    UnknownSkipPartition { name: String, available: Vec<String> },
+
+    #[error("Could not find matching partition {missing} for slot {slot}")]
+    MatchingPartitionsNotFound { slot: String, missing: String },
+
+    #[error(
+        "This manifest does not support unlocking target devices. \nPlease update to a newer version of manifest and try again."
+    )]
+    UnlockNotSupported,
 }
 
 #[derive()]

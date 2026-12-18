@@ -2237,8 +2237,9 @@ mod test {
         )
         .await?;
 
-        // Checked once for bootloader_partitions and once for product partitions.
-        assert_eq!(state.lock().unwrap().get_var_call_count(STREAM_SEGMENT_SIZE), (false, 2));
+        // Only checked once for the non-empty product partitions batch; empty
+        // bootloader_partitions does not emit a FlashPartitions operation.
+        assert_eq!(state.lock().unwrap().get_var_call_count(STREAM_SEGMENT_SIZE), (false, 1));
         server.close();
         let mut messages = vec![];
         while let Some(m) = server.recv().await {
