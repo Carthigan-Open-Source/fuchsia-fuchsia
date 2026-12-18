@@ -143,12 +143,9 @@ group("functional_tests") {
       ":bazel_functional_tests",
       ":bazel_hello_fuchsia_functional_tests",
       ":cpu_load_functional_tests",
-      "honeydew/affordances/android_settings/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
       "honeydew/affordances/drivers/charger/tests/functional_tests:tests",
-      "honeydew/affordances/hello_world/tests/functional_tests:tests",
       "honeydew/affordances/location/tests:functional_tests($host_toolchain)",
-      "honeydew/affordances/media/tests/functional_tests:tests",
       "honeydew/affordances/power/battery_manager/tests/functional_tests:tests",
       "honeydew/affordances/rtc/tests/functional_tests:tests",
       "honeydew/affordances/session/tests/functional_tests:tests",
@@ -177,9 +174,12 @@ bazel_test_suite("bazel_functional_tests") {
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_idle/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_session/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_settings/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/bluetooth/gap/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_world/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/media/tests/functional_tests/test_media/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/power/system_power_state_controller/tests/functional_tests/test_system_power_state_controller/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/trace_session/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/functional_tests/...",
@@ -204,6 +204,10 @@ bazel_test_suite("usb_power_hub_test") {
 
 bazel_test_suite("usb_power_hub_test_using_cable_breaker") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test_using_cable_breaker" ]
+}
+
+bazel_test_suite("bazel_core_x64_stable_tests") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_world/tests/functional_tests:hello_world_test" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

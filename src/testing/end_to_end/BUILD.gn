@@ -55,14 +55,14 @@ template("group_with_no_dir_target_deps") {
 group_with_no_dir_target_deps("core_x64_stable_tests") {
   testonly = true
   public_deps = [
-    "examples/power_cycle_test($host_toolchain)",
+    "examples:bazel_power_cycle_test",
     "examples/test_case_revive_example:run_wo_test_case_revive($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_soft_reboot($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test.hermetic($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test_with_ffx_monitor($host_toolchain)",
-    "honeydew/honeydew/affordances/hello_world/tests/functional_tests:hello_world_test($host_toolchain)",
+    "honeydew:bazel_core_x64_stable_tests",
     "honeydew/honeydew/affordances/tracing/tests/functional_tests:tracing_test($host_toolchain)",
     "honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests:power_switch_dmc_test($host_toolchain)",
     "honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_emu_test($host_toolchain)",
@@ -95,7 +95,7 @@ group("core_x64_staging_tests") {
 group_with_no_dir_target_deps("workbench_x64_stable_tests") {
   testonly = true
   public_deps = [
-    "examples/power_cycle_test($host_toolchain)",
+    "examples:bazel_power_cycle_test",
     "examples/test_case_revive_example:run_wo_test_case_revive($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_soft_reboot($host_toolchain)",
@@ -131,7 +131,7 @@ group("workbench_x64_staging_tests") {
 group_with_no_dir_target_deps("core_vim3_stable_tests") {
   testonly = true
   public_deps = [
-    "examples/power_cycle_test($host_toolchain)",
+    "examples:bazel_power_cycle_test",
     "examples/test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
     "honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests:power_switch_dmc_test($host_toolchain)",
     "honeydew/honeydew/fuchsia_device/tests/functional_tests:vim3_test($host_toolchain)",
@@ -158,7 +158,7 @@ group("core_vim3_staging_tests") {
 group_with_no_dir_target_deps("workbench_vim3_stable_tests") {
   testonly = true
   public_deps = [
-    "examples/power_cycle_test($host_toolchain)",
+    "examples:bazel_power_cycle_test",
     "examples/test_case_revive_example:run_wo_test_case_revive($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_soft_reboot($host_toolchain)",
