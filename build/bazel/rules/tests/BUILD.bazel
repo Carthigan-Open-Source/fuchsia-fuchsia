@@ -156,6 +156,9 @@ filegroup(
             # Tests C/C++ sysroot/runtime linking and Rust compilation on
             # linux_starnix_{x64,arm64}.
             "//build/bazel/toolchains/tests:build_only_tests",
+            # Tests `starnix_linux_executable()`.
+            "//src/starnix/build/tests:build_only_tests",
+            "//src/starnix/build/tests:starnix_linux_executable_tests",
             "//src/starnix/containers/tests",
             # Tests `starnix_linux_test_component()`, `rust_syscall_test()`, and `syscall_test()`.
             "//src/starnix/tests/build/tests",
