@@ -1,0 +1,60 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "metadata-example-test",
+    srcs = ["metadata_example_test.cc"],
+    # Uses Fuchsia-only DriverTestRealm, device-watcher, and FIDL headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//examples/drivers/metadata/fuchsia.examples.metadata:fuchsia.examples.metadata_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_component(
+    name = "metadata-example-test-component",
+    binary = ":metadata-example-test",
+    component_name = "metadata_example_test",
+)
+
+fx_package(
+    name = "metadata_example_test.package",
+    package_name = "metadata_example_test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//examples/drivers/metadata/forwarder:component",
+        "//examples/drivers/metadata/retriever:component",
+        "//examples/drivers/metadata/sender:component",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":metadata-example-test-component"],
+)
+
+fx_test(
+    name = "metadata_example_test",
+    package = ":metadata_example_test.package",
+)

@@ -2,11 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("tests") {
-  testonly = true
-  deps = [ "test:metadata_example_test" ]
-}
-
 group("drivers") {
   testonly = true
   deps = [
@@ -14,11 +9,6 @@ group("drivers") {
     "retriever:component",
     "sender:component",
   ]
-}
-
-group("hermetic_tests") {
-  testonly = true
-  deps = [ "test:metadata_example_test" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
