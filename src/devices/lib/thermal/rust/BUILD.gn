@@ -39,6 +39,10 @@ rustc_library("rust") {
   ]
   crate_name = "thermal"
   edition = "2024"
+  visibility = [
+    ":*",
+    "//vendor/google/*",
+  ]
   with_unit_tests = true
   deps = [ "//third_party/rust_crates:thiserror" ]
 }
