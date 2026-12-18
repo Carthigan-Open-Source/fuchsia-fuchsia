@@ -1823,17 +1823,25 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
     }
 
     /// Runs `DME_LINKSTARTUP` up to [`LINK_STARTUP_ATTEMPTS`] times until it succeeds and
-    /// `HCS.DP` reads 1, then clears `UECPA`, `UECDL`, and `IS.UE` left over from link training.
+    /// `HCS.DP` reads 1, clears `UECPA`, `UECDL`, and `IS.UE` left over from link training, and
+    /// waits [`crate::quirks::HostQuirks::post_link_startup_delay`] when non-zero before returning.
     ///
     /// Repeats the command without a controller reset only on `UicError`, or on `HCS.DP == 0`
-    /// (UFSHCI 4.0 section 7.1.1 step 9). `Timeout` and other errors return immediately so the
-    /// caller can reset the controller.
+    /// (UFSHCI 4.0 section 7.1.1 step 9). `Timeout` and other errors return immediately without
+    /// waiting so the caller can reset the controller.
     ///
     /// # Errors
     ///
     /// Returns `Timeout`, the last `UicError`, or `IoError` if the device never became present.
     pub async fn link_startup(&mut self) -> Result<(), UfsError> {
-        self.controller().link_startup().await
+        self.controller().link_startup().await?;
+        let delay = self.quirks.post_link_startup_delay();
+        if delay > zx::MonotonicDuration::ZERO {
+            // Some host controllers need settle time after link startup succeeds to avoid
+            // connection errors on the first UTP command (`NOP OUT`).
+            fasync::Timer::new(delay).await;
+        }
+        Ok(())
     }
 }
 
@@ -1997,6 +2005,7 @@ mod tests {
             Poll::Ready(guard) => guard,
             Poll::Pending => panic!("power lock should be uncontended"),
         };
+        guard.quirks = guard.quirks.with_post_link_startup_delay_us(5_000);
         guard.block_register_access();
         let mut link_fut = pin!(guard.link_startup());
         assert_eq!(exec.run_until_stalled(&mut link_fut), Poll::Ready(Err(UfsError::IoError)));

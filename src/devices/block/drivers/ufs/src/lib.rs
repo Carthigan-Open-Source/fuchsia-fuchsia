@@ -557,6 +557,7 @@ impl UfsDriver {
         let pdev_config = Self::read_pdev_config(&pdev).await?;
         let io_coherent_dma = pdev_config.io_coherent_dma.unwrap_or(false);
         let bump_host_tactivate = pdev_config.bump_host_tactivate.unwrap_or(false);
+        let post_link_startup_delay_us = pdev_config.post_link_startup_delay_us.unwrap_or(0);
 
         let phy_service = context
             .incoming
@@ -580,7 +581,9 @@ impl UfsDriver {
             phy_proxy,
             inline_crypto,
             bus: Bus::Pdev { interconnect_path },
-            quirks: HostQuirks::for_pdev().with_bump_host_tactivate(bump_host_tactivate),
+            quirks: HostQuirks::for_pdev()
+                .with_bump_host_tactivate(bump_host_tactivate)
+                .with_post_link_startup_delay_us(post_link_startup_delay_us),
             io_coherent_dma,
             controller_config: ControllerConfig::from_pdev_config(&pdev_config),
         }))
@@ -1231,6 +1234,10 @@ impl UfsDriver {
         ufs_node.record_child("config", |node| {
             config.record_inspect(node);
             controller_config.record_inspect(node);
+            node.record_uint(
+                "post_link_startup_delay_us",
+                u64::from(guard.quirks.post_link_startup_delay_us),
+            );
         });
         processor.record_inspect(&ufs_node);
         guard.auto_hibernate_timer_us = 0;
@@ -3983,9 +3990,9 @@ mod tests {
             async fn stop(self) {}
         }
 
-        for (metadata, expected_bump, expected_coherent) in [
-            (Err(zx::Status::NOT_FOUND), false, false),
-            (Ok(encode_pdev_config(vec![])), false, false),
+        for (metadata, expected_bump, expected_coherent, expected_delay_us) in [
+            (Err(zx::Status::NOT_FOUND), false, false, 0),
+            (Ok(encode_pdev_config(vec![])), false, false, 0),
             (
                 Ok(encode_pdev_config(vec![(
                     "bump_host_tactivate",
@@ -3993,6 +4000,7 @@ mod tests {
                 )])),
                 false,
                 false,
+                0,
             ),
             (
                 Ok(encode_pdev_config(vec![(
@@ -4001,14 +4009,26 @@ mod tests {
                 )])),
                 true,
                 false,
+                0,
             ),
             (
                 Ok(encode_pdev_config(vec![
                     ("io_coherent_dma", fdr::DictionaryValue::Boolean(true)),
                     ("bump_host_tactivate", fdr::DictionaryValue::Boolean(true)),
+                    ("post_link_startup_delay_us", fdr::DictionaryValue::Int64(5_000)),
                 ])),
                 true,
                 true,
+                5_000,
+            ),
+            (
+                Ok(encode_pdev_config(vec![(
+                    "post_link_startup_delay_us",
+                    fdr::DictionaryValue::Int64(0),
+                )])),
+                false,
+                false,
+                0,
             ),
         ] {
             let mmio_vmo = Arc::new(zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap());
@@ -4064,6 +4084,7 @@ mod tests {
             let (quirks, io_coherent_dma) =
                 dut.run_on_driver(async |probe| (probe.quirks, probe.io_coherent_dma)).await;
             assert_eq!(quirks.increment_host_pa_tactivate, expected_bump);
+            assert_eq!(quirks.post_link_startup_delay_us, expected_delay_us);
             assert_eq!(io_coherent_dma, expected_coherent);
 
             dut.stop_driver().await;
@@ -4133,20 +4154,22 @@ mod tests {
         use fidl_fuchsia_inspect as finspect;
 
         let defaults = ControllerConfig::default();
-        for (metadata, expected) in [
-            (Err(zx::Status::NOT_FOUND), defaults),
-            (Ok(encode_pdev_config(vec![])), defaults),
+        for (metadata, expected, expected_delay_us) in [
+            (Err(zx::Status::NOT_FOUND), defaults, 0u32),
+            (Ok(encode_pdev_config(vec![])), defaults, 0u32),
             (
                 Ok(encode_pdev_config(vec![
                     ("enable_auto_hibernate", fdr::DictionaryValue::Boolean(false)),
                     ("auto_hibernate_timer_us", fdr::DictionaryValue::Int64(5_000)),
                     ("command_timeout_sec", fdr::DictionaryValue::Int64(25)),
+                    ("post_link_startup_delay_us", fdr::DictionaryValue::Int64(500)),
                 ])),
                 ControllerConfig {
                     enable_auto_hibernate: false,
                     auto_hibernate_timer_us: 5_000,
                     command_timeout_sec: 25,
                 },
+                500u32,
             ),
         ] {
             let metadata = metadata.map_err(zx::Status::into_raw);
@@ -4262,6 +4285,7 @@ mod tests {
                         enable_auto_hibernate: expected.enable_auto_hibernate,
                         auto_hibernate_timer_us: u64::from(expected.auto_hibernate_timer_us),
                         command_timeout_sec: u64::from(expected.command_timeout_sec),
+                        post_link_startup_delay_us: u64::from(expected_delay_us),
                     },
                 },
             });

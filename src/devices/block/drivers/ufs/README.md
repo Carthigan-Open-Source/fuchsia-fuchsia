@@ -255,6 +255,10 @@ nodes use defaults):
   with CPU caches.
 * `bump_host_tactivate` (default `false`): Increment local `PA_TActivate` by 1
   `PA_Granularity` unit after link startup.
+* `post_link_startup_delay_us` (default `0`): Minimum delay in microseconds to
+  wait asynchronously after `DME_LINKSTARTUP` succeeds before issuing `NOP OUT`
+  (`0` disables). Set on host controllers that need settle time after link
+  startup to avoid first-command connection errors. Values are not clamped.
 
 ## Building and testing {:#building-and-testing}
 

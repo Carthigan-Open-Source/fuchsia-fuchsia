@@ -30,6 +30,17 @@
                     description: "Increment local PA_TActivate by 1 PA_Granularity unit.",
                 },
 
+                // Minimum delay in microseconds to wait after DME_LINKSTARTUP succeeds before
+                // issuing the first UTP command (NOP OUT). Absent or 0 skips the wait. Some host
+                // controllers need settle time after link startup to avoid connection errors on
+                // the first command. Values are not clamped; a very large value (up to u32::MAX
+                // us, about 71.6 minutes) delays bring-up or PowerDown/reset resume asynchronously
+                // while holding the power lock.
+                post_link_startup_delay_us: {
+                    type: "uint32",
+                    description: "Post-link-startup delay in us before NOP OUT (0 disables).",
+                },
+
                 // Enable hardware Auto-Hibernate (defaults to true). Set to false on host
                 // controllers that miss transfer completion interrupts in single-doorbell mode
                 // while Auto-Hibernate is active.
