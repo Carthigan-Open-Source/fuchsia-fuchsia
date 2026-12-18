@@ -46,11 +46,13 @@ unsafe {
 
 ### Fallible `Box`
 
-`kalloc` provides a custom `Box` type that supports fallible allocation for
-both sized types and slices.
+`kalloc` provides a custom `Box` type. Its fallible constructors, for both sized
+types and slices, are extension traits that callers import with
+`use kalloc::prelude::*;`.
 
 ```rust
-use kalloc::boxed::Box;
+use kalloc::Box;
+use kalloc::prelude::*;
 
 // Sized type
 if let Ok(b) = Box::<u32>::try_new(42) {

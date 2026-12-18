@@ -51,8 +51,9 @@ fn allocate_zeroed_slice<T, A: Allocator>(
 ///
 /// # Safety
 ///
-/// The caller must guarantee that `ptr` was allocated by this allocator
-/// with a layout matching `ptr.len()` elements of `T`.
+/// `Layout::array::<T>(ptr.len())` must be valid, and when
+/// `ptr.len() > 0 && core::mem::size_of::<T>() > 0`, `ptr` must have been allocated by `allocator`
+/// with that layout.
 unsafe fn deallocate_slice<T, A: Allocator>(allocator: &A, ptr: NonNull<[MaybeUninit<T>]>) {
     let len = ptr.len();
     // SAFETY: The caller must guarantee that `ptr` was allocated by this allocator.
@@ -69,8 +70,8 @@ unsafe fn deallocate_slice<T, A: Allocator>(allocator: &A, ptr: NonNull<[MaybeUn
 ///
 /// # Safety
 ///
-/// The caller must guarantee that `ptr` was allocated by this allocator
-/// with a layout matching `ptr.len()` elements of `T`.
+/// When `ptr.len() > 0 && core::mem::size_of::<T>() > 0`, `ptr` must have been allocated by
+/// `allocator` with a layout matching `ptr.len()` elements of `T`.
 unsafe fn grow_slice<T, A: Allocator>(
     allocator: &A,
     ptr: NonNull<[MaybeUninit<T>]>,
@@ -95,8 +96,8 @@ unsafe fn grow_slice<T, A: Allocator>(
 ///
 /// # Safety
 ///
-/// The caller must guarantee that `ptr` was allocated by this allocator
-/// with a layout matching `ptr.len()` elements of `T`.
+/// When `ptr.len() > 0 && core::mem::size_of::<T>() > 0`, `ptr` must have been allocated by
+/// `allocator` with a layout matching `ptr.len()` elements of `T`.
 unsafe fn shrink_slice<T, A: Allocator>(
     allocator: &A,
     ptr: NonNull<[MaybeUninit<T>]>,
@@ -296,7 +297,7 @@ impl<T, A: Allocator> Box<[T], A> {
     }
 
     /// Tries to allocate a new slice of the given length.
-    pub fn try_new_uninit_slice_in(
+    fn try_new_uninit_slice_in(
         len: usize,
         allocator: A,
     ) -> Result<Box<[MaybeUninit<T>], A>, AllocError> {
@@ -306,7 +307,7 @@ impl<T, A: Allocator> Box<[T], A> {
     }
 
     /// Tries to allocate a new zeroed slice of the given length.
-    pub fn try_new_zeroed_slice_in(
+    fn try_new_zeroed_slice_in(
         len: usize,
         allocator: A,
     ) -> Result<Box<[MaybeUninit<T>], A>, AllocError> {
@@ -320,7 +321,7 @@ impl<T, A: Allocator> Box<[T], A> {
     /// If allocation fails, `f` is never called and `Err(E::from(AllocError))` is returned. If
     /// `f(i)` returns `Err` or unwinds, all previously initialized elements `0..i` are dropped in
     /// order and the backing allocation is freed.
-    pub fn try_from_fn_in<E, F>(len: usize, allocator: A, mut f: F) -> Result<Self, E>
+    fn try_from_fn_in<E, F>(len: usize, allocator: A, mut f: F) -> Result<Self, E>
     where
         E: From<AllocError>,
         F: FnMut(usize) -> Result<T, E>,
@@ -350,7 +351,7 @@ impl<T, A: Allocator> Box<[T], A> {
     }
 
     /// Tries to allocate a new slice of the given length with every element `T::default()`.
-    pub fn try_new_default_slice_in(len: usize, allocator: A) -> Result<Self, AllocError>
+    fn try_new_default_slice_in(len: usize, allocator: A) -> Result<Self, AllocError>
     where
         T: Default,
     {
@@ -362,7 +363,7 @@ impl<T, A: Allocator> Box<[T], A> {
     ///
     /// If an initializer panics, the elements initialized so far are dropped in place before the
     /// storage is freed, so pinned elements are never deallocated without being dropped first.
-    pub fn try_pin_init_slice_in<I, F>(
+    fn try_pin_init_slice_in<I, F>(
         len: usize,
         mut init: F,
         allocator: A,
@@ -419,60 +420,18 @@ impl<T> Box<[T], DefaultAllocator> {
     pub const fn empty_slice() -> Self {
         Self::empty_slice_in(DefaultAllocator)
     }
-
-    pub fn try_new_uninit_slice(
-        len: usize,
-    ) -> Result<Box<[MaybeUninit<T>], DefaultAllocator>, AllocError> {
-        Self::try_new_uninit_slice_in(len, DefaultAllocator)
-    }
-
-    /// Tries to allocate a new zeroed slice of the given length.
-    pub fn try_new_zeroed_slice(
-        len: usize,
-    ) -> Result<Box<[MaybeUninit<T>], DefaultAllocator>, AllocError> {
-        Self::try_new_zeroed_slice_in(len, DefaultAllocator)
-    }
-
-    /// Tries to allocate a new slice of length `len` in the default allocator and initialize each
-    /// element with `f(index)`.
-    ///
-    /// If allocation fails, `f` is never called and `Err(E::from(AllocError))` is returned. If
-    /// `f(i)` returns `Err` or unwinds, all previously initialized elements `0..i` are dropped in
-    /// order and the backing allocation is freed. See [`Self::try_from_fn_in`] for details.
-    pub fn try_from_fn<E, F>(len: usize, f: F) -> Result<Self, E>
-    where
-        E: From<AllocError>,
-        F: FnMut(usize) -> Result<T, E>,
-    {
-        Self::try_from_fn_in(len, DefaultAllocator, f)
-    }
-
-    /// Tries to allocate a new slice of the given length with every element `T::default()`.
-    pub fn try_new_default_slice(len: usize) -> Result<Self, AllocError>
-    where
-        T: Default,
-    {
-        Self::try_new_default_slice_in(len, DefaultAllocator)
-    }
-
-    /// Tries to allocate a new pinned slice of length `len` and initialize each element in place
-    /// with the initializer `init()` returns.
-    pub fn try_pin_init_slice<I, F>(len: usize, init: F) -> Result<Pin<Self>, AllocError>
-    where
-        F: FnMut() -> I,
-        I: PinInit<T, Infallible>,
-    {
-        Self::try_pin_init_slice_in(len, init, DefaultAllocator)
-    }
 }
 
 impl<T: Clone, A: Allocator> Box<[T], A> {
     /// Tries to allocate a new slice and clone all elements from `src` into it.
-    pub fn try_clone_from_slice_in(src: &[T], allocator: A) -> Result<Self, AllocError> {
+    fn try_clone_from_slice_in(src: &[T], allocator: A) -> Result<Self, AllocError> {
         Self::try_from_fn_in(src.len(), allocator, |i| Ok(src[i].clone()))
     }
 }
 
+// TODO: Remove this impl once its test callers use
+// `BoxSliceExt::try_clone_from_slice`; the orphan rules will reject it once `Box` aliases
+// `alloc::boxed::Box`.
 impl<T: Clone> TryFrom<&[T]> for Box<[T]> {
     type Error = AllocError;
 
@@ -483,20 +442,13 @@ impl<T: Clone> TryFrom<&[T]> for Box<[T]> {
 
 impl<T: FromZeros, A: Allocator> Box<[T], A> {
     /// Tries to allocate a new zeroed slice of the given length.
-    pub fn try_new_zeroed_init_slice_in(len: usize, allocator: A) -> Result<Self, AllocError> {
+    fn try_new_zeroed_init_slice_in(len: usize, allocator: A) -> Result<Self, AllocError> {
         let fat_ptr = allocate_zeroed_slice::<T, A>(&allocator, len)?;
         // SAFETY: `fat_ptr` points to a valid zero-initialized allocation.
         // Since T implements FromZeros, all zeroes is a valid bit pattern for T.
         let ptr = fat_ptr.as_ptr() as *mut [T];
         // SAFETY: `ptr` is non-null because it comes from a successful non-null allocation.
         Ok(unsafe { Self::from_non_null_in(NonNull::new_unchecked(ptr), allocator) })
-    }
-}
-
-impl<T: FromZeros> Box<[T], DefaultAllocator> {
-    /// Tries to allocate a new zeroed slice of the given length.
-    pub fn try_new_zeroed_init_slice(len: usize) -> Result<Self, AllocError> {
-        Self::try_new_zeroed_init_slice_in(len, DefaultAllocator)
     }
 }
 
@@ -515,8 +467,10 @@ impl<T, A: Allocator> Box<[MaybeUninit<T>], A> {
 
     /// Tries to grow the slice to a new length.
     /// Returns Err if allocation fails, and the box is unchanged.
-    pub fn try_grow(this: &mut Self, new_len: usize) -> Result<(), AllocError> {
-        // SAFETY: `this.ptr` was allocated by this allocator.
+    fn try_grow(this: &mut Self, new_len: usize) -> Result<(), AllocError> {
+        // SAFETY: By `Box`'s invariant, `Layout::array::<T>(this.ptr.len())` is valid, and when
+        // `this.ptr.len() > 0 && core::mem::size_of::<T>() > 0`, `this.ptr` was allocated by
+        // `this.allocator` with that layout.
         this.ptr = unsafe { grow_slice::<T, A>(&this.allocator, this.ptr, new_len)? };
         Ok(())
     }
@@ -527,18 +481,20 @@ impl<T, A: Allocator> Box<[MaybeUninit<T>], A> {
     ///
     /// # Safety
     ///
-    /// The caller must guarantee that any elements above `new_len` are either
+    /// The caller must guarantee that all elements at indices `new_len..` are either
     /// uninitialized or have already been dropped. This method discards them
     /// without running their destructors.
-    pub unsafe fn try_shrink(this: &mut Self, new_len: usize) -> Result<(), AllocError> {
-        // SAFETY: `this.ptr` was allocated by this allocator.
+    unsafe fn try_shrink(this: &mut Self, new_len: usize) -> Result<(), AllocError> {
+        // SAFETY: By `Box`'s invariant, `Layout::array::<T>(this.ptr.len())` is valid, and when
+        // `this.ptr.len() > 0 && core::mem::size_of::<T>() > 0`, `this.ptr` was allocated by
+        // `this.allocator` with that layout.
         this.ptr = unsafe { shrink_slice::<T, A>(&this.allocator, this.ptr, new_len)? };
         Ok(())
     }
 }
 
 /// Maps a [`PinInit<T, E>`] error type `E` and heap allocation failure ([`AllocError`]) into a
-/// unified error type returned by [`Box::try_pin_init`] and [`Box::try_pin_init_in`].
+/// unified error type returned by [`BoxExt::try_pin_init`] and [`BoxInExt::try_pin_init_in`].
 pub trait PinInitError {
     /// Combined error type returned when either heap allocation or in-place initialization fails.
     type Error;
@@ -599,14 +555,14 @@ impl<T, A: Allocator> Box<T, A> {
     }
 
     /// Tries to allocate a new instance of T and move the value into it.
-    pub fn try_new_in(value: T, allocator: A) -> Result<Self, AllocError> {
+    fn try_new_in(value: T, allocator: A) -> Result<Self, AllocError> {
         let mut b = Self::try_new_uninit_in(allocator)?;
         b.write(value);
         Ok(unsafe { b.assume_init() })
     }
 
     /// Tries to allocate a new instance of `T` and pin-initialize it in place.
-    pub fn try_pin_init_in<E: PinInitError>(
+    fn try_pin_init_in<E: PinInitError>(
         init: impl PinInit<T, E>,
         allocator: A,
     ) -> Result<Pin<Self>, E::Error>
@@ -624,7 +580,8 @@ impl<T, A: Allocator> Box<T, A> {
         // SAFETY: `raw` points to valid, aligned, uninitialized storage for `T`, `guard` frees it
         // without running `T::drop` if `__pinned_init` fails or panics, and on `Ok(())` the value
         // stays pinned in `Box::into_pin` (with `A: PinSafeAllocator`) until dropped in place.
-        unsafe { init.__pinned_init(raw.cast::<T>().as_ptr()).map_err(E::into_error)? };
+        let res = unsafe { init.__pinned_init(raw.cast::<T>().as_ptr()) };
+        res.map_err(E::into_error)?;
         let (raw, allocator) = DropGuard::dismiss(guard);
         // SAFETY: `raw` and `allocator` came from `Box::into_non_null_with_allocator` (or `raw`
         // is `NonNull::dangling()` for a ZST), `raw` is uniquely owned, and `__pinned_init`
@@ -634,7 +591,7 @@ impl<T, A: Allocator> Box<T, A> {
     }
 
     /// Constructs a new box with uninitialized contents on the heap.
-    pub fn try_new_uninit_in(allocator: A) -> Result<Box<MaybeUninit<T>, A>, AllocError> {
+    fn try_new_uninit_in(allocator: A) -> Result<Box<MaybeUninit<T>, A>, AllocError> {
         if core::mem::size_of::<T>() == 0 {
             return Ok(Box::<MaybeUninit<T>, A>::new_zst_in(allocator));
         }
@@ -645,7 +602,7 @@ impl<T, A: Allocator> Box<T, A> {
     }
 
     /// Constructs a new box with uninitialized contents, filled with 0 bytes.
-    pub fn try_new_zeroed_in(allocator: A) -> Result<Box<MaybeUninit<T>, A>, AllocError> {
+    fn try_new_zeroed_in(allocator: A) -> Result<Box<MaybeUninit<T>, A>, AllocError> {
         if core::mem::size_of::<T>() == 0 {
             return Ok(Box::<MaybeUninit<T>, A>::new_zst_in(allocator));
         }
@@ -653,24 +610,6 @@ impl<T, A: Allocator> Box<T, A> {
         let ptr = allocator.allocate_zeroed(layout)?.cast::<MaybeUninit<T>>();
         // SAFETY: `ptr` points to a valid allocation.
         Ok(unsafe { Box::from_non_null_in(ptr, allocator) })
-    }
-}
-
-impl<T> Box<T, DefaultAllocator> {
-    pub fn try_new(value: T) -> Result<Self, AllocError> {
-        Self::try_new_in(value, DefaultAllocator)
-    }
-
-    pub fn try_pin_init<E: PinInitError>(init: impl PinInit<T, E>) -> Result<Pin<Self>, E::Error> {
-        Self::try_pin_init_in(init, DefaultAllocator)
-    }
-
-    pub fn try_new_uninit() -> Result<Box<MaybeUninit<T>>, AllocError> {
-        Self::try_new_uninit_in(DefaultAllocator)
-    }
-
-    pub fn try_new_zeroed() -> Result<Box<MaybeUninit<T>>, AllocError> {
-        Self::try_new_zeroed_in(DefaultAllocator)
     }
 }
 
@@ -743,6 +682,348 @@ unsafe impl<T: ?Sized + Send, A: Allocator + Send> Send for Box<T, A> {}
 // shared accesses to live blocks are free of data races, and `A: Sync` guarantees (by `Allocator`
 // Clause 4) that concurrent `&A` operations across threads are free of data races.
 unsafe impl<T: ?Sized + Sync, A: Allocator + Sync> Sync for Box<T, A> {}
+
+/// The extension traits, imported anonymously: `use kalloc::prelude::*;`.
+pub mod prelude {
+    pub use super::{
+        BoxExt as _, BoxInExt as _, BoxSliceExt as _, BoxSliceInExt as _, BoxUninitSliceExt as _,
+    };
+}
+
+/// Fallible constructors of `Box<T>` in the default allocator.
+pub trait BoxExt<T>: Sized {
+    /// Tries to allocate a new instance of T and move the value into it.
+    fn try_new(value: T) -> Result<Self, AllocError>;
+
+    /// Tries to allocate a new instance of `T` and pin-initialize it in place.
+    fn try_pin_init<E: PinInitError>(init: impl PinInit<T, E>) -> Result<Pin<Self>, E::Error>;
+
+    /// Constructs a new box with uninitialized contents on the heap.
+    fn try_new_uninit() -> Result<Box<MaybeUninit<T>>, AllocError>;
+
+    /// Constructs a new box with uninitialized contents, filled with 0 bytes.
+    fn try_new_zeroed() -> Result<Box<MaybeUninit<T>>, AllocError>;
+}
+
+/// Fallible constructors of `Box<T, A>`.
+pub trait BoxInExt<T, A: Allocator>: Sized {
+    /// Tries to allocate a new instance of T and move the value into it.
+    fn try_new_in(value: T, allocator: A) -> Result<Self, AllocError>;
+
+    /// Tries to allocate a new instance of `T` and pin-initialize it in place.
+    fn try_pin_init_in<E: PinInitError>(
+        init: impl PinInit<T, E>,
+        allocator: A,
+    ) -> Result<Pin<Self>, E::Error>
+    where
+        A: PinSafeAllocator;
+
+    /// Constructs a new box with uninitialized contents on the heap.
+    fn try_new_uninit_in(allocator: A) -> Result<Box<MaybeUninit<T>, A>, AllocError>;
+
+    /// Constructs a new box with uninitialized contents, filled with 0 bytes.
+    fn try_new_zeroed_in(allocator: A) -> Result<Box<MaybeUninit<T>, A>, AllocError>;
+}
+
+/// Constructors of `Box<[T]>` in the default allocator.
+pub trait BoxSliceExt<T>: Sized {
+    /// Creates an empty slice Box.
+    ///
+    /// Infallible because it doesn't allocate memory.
+    fn empty_slice() -> Self;
+
+    /// Tries to allocate a new slice of the given length.
+    fn try_new_uninit_slice(len: usize) -> Result<Box<[MaybeUninit<T>]>, AllocError>;
+
+    /// Tries to allocate a new zeroed slice of the given length.
+    fn try_new_zeroed_slice(len: usize) -> Result<Box<[MaybeUninit<T>]>, AllocError>;
+
+    /// Tries to allocate a new slice of length `len` in the default allocator and initialize each
+    /// element with `f(index)`.
+    ///
+    /// If allocation fails, `f` is never called and `Err(E::from(AllocError))` is returned. If
+    /// `f(i)` returns `Err` or unwinds, all previously initialized elements `0..i` are dropped in
+    /// order and the backing allocation is freed. See [`BoxSliceInExt::try_from_fn_in`].
+    fn try_from_fn<E, F>(len: usize, f: F) -> Result<Self, E>
+    where
+        E: From<AllocError>,
+        F: FnMut(usize) -> Result<T, E>;
+
+    /// Tries to allocate a new slice and clone all elements from `src` into it.
+    fn try_clone_from_slice(src: &[T]) -> Result<Self, AllocError>
+    where
+        T: Clone;
+
+    /// Tries to allocate a new zeroed slice of the given length.
+    fn try_new_zeroed_init_slice(len: usize) -> Result<Self, AllocError>
+    where
+        T: FromZeros;
+
+    /// Tries to allocate a new slice of the given length with every element `T::default()`.
+    fn try_new_default_slice(len: usize) -> Result<Self, AllocError>
+    where
+        T: Default;
+
+    /// Tries to allocate a new pinned slice of length `len` and initialize each element in place
+    /// with the initializer `init()` returns.
+    ///
+    /// If an initializer panics, the elements initialized so far are dropped in place before the
+    /// storage is freed. See [`BoxSliceInExt::try_pin_init_slice_in`].
+    fn try_pin_init_slice<I, F>(len: usize, init: F) -> Result<Pin<Self>, AllocError>
+    where
+        F: FnMut() -> I,
+        I: PinInit<T, Infallible>;
+}
+
+/// Constructors of `Box<[T], A>`.
+pub trait BoxSliceInExt<T, A: Allocator>: Sized {
+    /// Creates an empty slice Box.
+    ///
+    /// Infallible because it doesn't allocate memory.
+    fn empty_slice_in(allocator: A) -> Self;
+
+    /// Tries to allocate a new slice of the given length.
+    fn try_new_uninit_slice_in(
+        len: usize,
+        allocator: A,
+    ) -> Result<Box<[MaybeUninit<T>], A>, AllocError>;
+
+    /// Tries to allocate a new zeroed slice of the given length.
+    fn try_new_zeroed_slice_in(
+        len: usize,
+        allocator: A,
+    ) -> Result<Box<[MaybeUninit<T>], A>, AllocError>;
+
+    /// Tries to allocate a new slice of length `len` and initialize each element with `f(index)`.
+    ///
+    /// If allocation fails, `f` is never called and `Err(E::from(AllocError))` is returned. If
+    /// `f(i)` returns `Err` or unwinds, all previously initialized elements `0..i` are dropped in
+    /// order and the backing allocation is freed.
+    fn try_from_fn_in<E, F>(len: usize, allocator: A, f: F) -> Result<Self, E>
+    where
+        E: From<AllocError>,
+        F: FnMut(usize) -> Result<T, E>;
+
+    /// Tries to allocate a new slice and clone all elements from `src` into it.
+    fn try_clone_from_slice_in(src: &[T], allocator: A) -> Result<Self, AllocError>
+    where
+        T: Clone;
+
+    /// Tries to allocate a new zeroed slice of the given length.
+    fn try_new_zeroed_init_slice_in(len: usize, allocator: A) -> Result<Self, AllocError>
+    where
+        T: FromZeros;
+
+    /// Tries to allocate a new slice of the given length with every element `T::default()`.
+    fn try_new_default_slice_in(len: usize, allocator: A) -> Result<Self, AllocError>
+    where
+        T: Default;
+
+    /// Tries to allocate a new pinned slice of length `len` and initialize each element in place
+    /// with the initializer `init()` returns.
+    ///
+    /// If an initializer panics, the elements initialized so far are dropped in place before the
+    /// storage is freed, so pinned elements are never deallocated without being dropped first.
+    fn try_pin_init_slice_in<I, F>(
+        len: usize,
+        init: F,
+        allocator: A,
+    ) -> Result<Pin<Self>, AllocError>
+    where
+        A: PinSafeAllocator,
+        F: FnMut() -> I,
+        I: PinInit<T, Infallible>;
+}
+
+/// Resizing of `Box<[MaybeUninit<T>], A>`.
+pub trait BoxUninitSliceExt {
+    /// Tries to grow the slice to a new length.
+    /// Returns Err if allocation fails, and the box is unchanged.
+    fn try_grow(this: &mut Self, new_len: usize) -> Result<(), AllocError>;
+
+    /// Tries to shrink the slice to a new length.
+    /// If `new_len` is 0, the box becomes empty and memory is freed.
+    /// Returns Err if allocation fails, and the box is unchanged.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that all elements at indices `new_len..` are either
+    /// uninitialized or have already been dropped. This method discards them
+    /// without running their destructors.
+    unsafe fn try_shrink(this: &mut Self, new_len: usize) -> Result<(), AllocError>;
+}
+
+impl<T> BoxExt<T> for Box<T> {
+    #[inline]
+    fn try_new(value: T) -> Result<Self, AllocError> {
+        Box::try_new_in(value, DefaultAllocator)
+    }
+    #[inline]
+    fn try_pin_init<E: PinInitError>(init: impl PinInit<T, E>) -> Result<Pin<Self>, E::Error> {
+        Box::try_pin_init_in(init, DefaultAllocator)
+    }
+    #[inline]
+    fn try_new_uninit() -> Result<Box<MaybeUninit<T>>, AllocError> {
+        Box::try_new_uninit_in(DefaultAllocator)
+    }
+    #[inline]
+    fn try_new_zeroed() -> Result<Box<MaybeUninit<T>>, AllocError> {
+        Box::try_new_zeroed_in(DefaultAllocator)
+    }
+}
+
+impl<T, A: Allocator> BoxInExt<T, A> for Box<T, A> {
+    #[inline]
+    fn try_new_in(value: T, allocator: A) -> Result<Self, AllocError> {
+        Box::try_new_in(value, allocator)
+    }
+    #[inline]
+    fn try_pin_init_in<E: PinInitError>(
+        init: impl PinInit<T, E>,
+        allocator: A,
+    ) -> Result<Pin<Self>, E::Error>
+    where
+        A: PinSafeAllocator,
+    {
+        Box::try_pin_init_in(init, allocator)
+    }
+    #[inline]
+    fn try_new_uninit_in(allocator: A) -> Result<Box<MaybeUninit<T>, A>, AllocError> {
+        Box::try_new_uninit_in(allocator)
+    }
+    #[inline]
+    fn try_new_zeroed_in(allocator: A) -> Result<Box<MaybeUninit<T>, A>, AllocError> {
+        Box::try_new_zeroed_in(allocator)
+    }
+}
+
+impl<T> BoxSliceExt<T> for Box<[T]> {
+    #[inline]
+    fn empty_slice() -> Self {
+        Box::empty_slice()
+    }
+    #[inline]
+    fn try_new_uninit_slice(len: usize) -> Result<Box<[MaybeUninit<T>]>, AllocError> {
+        Box::try_new_uninit_slice_in(len, DefaultAllocator)
+    }
+    #[inline]
+    fn try_new_zeroed_slice(len: usize) -> Result<Box<[MaybeUninit<T>]>, AllocError> {
+        Box::try_new_zeroed_slice_in(len, DefaultAllocator)
+    }
+    #[inline]
+    fn try_from_fn<E, F>(len: usize, f: F) -> Result<Self, E>
+    where
+        E: From<AllocError>,
+        F: FnMut(usize) -> Result<T, E>,
+    {
+        Box::try_from_fn_in(len, DefaultAllocator, f)
+    }
+    #[inline]
+    fn try_clone_from_slice(src: &[T]) -> Result<Self, AllocError>
+    where
+        T: Clone,
+    {
+        Box::try_clone_from_slice_in(src, DefaultAllocator)
+    }
+    #[inline]
+    fn try_new_zeroed_init_slice(len: usize) -> Result<Self, AllocError>
+    where
+        T: FromZeros,
+    {
+        Box::try_new_zeroed_init_slice_in(len, DefaultAllocator)
+    }
+    #[inline]
+    fn try_new_default_slice(len: usize) -> Result<Self, AllocError>
+    where
+        T: Default,
+    {
+        Box::try_new_default_slice_in(len, DefaultAllocator)
+    }
+    #[inline]
+    fn try_pin_init_slice<I, F>(len: usize, init: F) -> Result<Pin<Self>, AllocError>
+    where
+        F: FnMut() -> I,
+        I: PinInit<T, Infallible>,
+    {
+        Box::try_pin_init_slice_in(len, init, DefaultAllocator)
+    }
+}
+
+impl<T, A: Allocator> BoxSliceInExt<T, A> for Box<[T], A> {
+    #[inline]
+    fn empty_slice_in(allocator: A) -> Self {
+        Box::empty_slice_in(allocator)
+    }
+    #[inline]
+    fn try_new_uninit_slice_in(
+        len: usize,
+        allocator: A,
+    ) -> Result<Box<[MaybeUninit<T>], A>, AllocError> {
+        Box::try_new_uninit_slice_in(len, allocator)
+    }
+    #[inline]
+    fn try_new_zeroed_slice_in(
+        len: usize,
+        allocator: A,
+    ) -> Result<Box<[MaybeUninit<T>], A>, AllocError> {
+        Box::try_new_zeroed_slice_in(len, allocator)
+    }
+    #[inline]
+    fn try_from_fn_in<E, F>(len: usize, allocator: A, f: F) -> Result<Self, E>
+    where
+        E: From<AllocError>,
+        F: FnMut(usize) -> Result<T, E>,
+    {
+        Box::try_from_fn_in(len, allocator, f)
+    }
+    #[inline]
+    fn try_clone_from_slice_in(src: &[T], allocator: A) -> Result<Self, AllocError>
+    where
+        T: Clone,
+    {
+        Box::try_clone_from_slice_in(src, allocator)
+    }
+    #[inline]
+    fn try_new_zeroed_init_slice_in(len: usize, allocator: A) -> Result<Self, AllocError>
+    where
+        T: FromZeros,
+    {
+        Box::try_new_zeroed_init_slice_in(len, allocator)
+    }
+    #[inline]
+    fn try_new_default_slice_in(len: usize, allocator: A) -> Result<Self, AllocError>
+    where
+        T: Default,
+    {
+        Box::try_new_default_slice_in(len, allocator)
+    }
+    #[inline]
+    fn try_pin_init_slice_in<I, F>(
+        len: usize,
+        init: F,
+        allocator: A,
+    ) -> Result<Pin<Self>, AllocError>
+    where
+        A: PinSafeAllocator,
+        F: FnMut() -> I,
+        I: PinInit<T, Infallible>,
+    {
+        Box::try_pin_init_slice_in(len, init, allocator)
+    }
+}
+
+impl<T, A: Allocator> BoxUninitSliceExt for Box<[MaybeUninit<T>], A> {
+    #[inline]
+    fn try_grow(this: &mut Self, new_len: usize) -> Result<(), AllocError> {
+        Box::try_grow(this, new_len)
+    }
+    #[inline]
+    unsafe fn try_shrink(this: &mut Self, new_len: usize) -> Result<(), AllocError> {
+        // SAFETY: The caller upholds the contract of `Box::try_shrink`, which this trait method
+        // restates.
+        unsafe { Box::try_shrink(this, new_len) }
+    }
+}
 
 #[cfg(test)]
 mod tests {
