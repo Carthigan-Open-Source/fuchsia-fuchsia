@@ -11,6 +11,7 @@
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
+#include <algorithm>
 #include <mutex>
 #include <optional>
 
@@ -273,7 +274,7 @@ void Dwc3::HandleEp0TransferCompleteEvent(uint8_t ep_num) {
         ep0_.state = Ep0::State::DataOut;
       } else {
         ep0_.state = Ep0::State::DataIn;
-        HandleEp0Setup(ep0_.buffer->size());
+        HandleEp0Setup(std::min<size_t>(ep0_.cur_setup.w_length, ep0_.buffer->size()));
       }
       break;
     }
@@ -723,8 +724,19 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
             if (!is_out) {
               // A lightweight byte-span is used to make it easier to process the read data.
               cpp20::span<uint8_t> read_data{result.value()->read.get()};
-              // Don't blow out caller's buffer.
+              // Do not exceed the host's requested w_length or the EP0 buffer size.
               if (read_data.size_bytes() > length) {
+                fdf::error(
+                    "DataIn overflow: response size {}, allowed {} "
+                    "(setup: req_type=0x{:02x}, req=0x{:02x}, val=0x{:04x}, idx=0x{:04x}, len={})",
+                    read_data.size_bytes(), length, setup.bm_request_type, setup.b_request,
+                    setup.w_value, setup.w_index, setup.w_length);
+                metrics_.RecordEvent(std::format(
+                    "ep0: Stalled DataIn overflow "
+                    "[type=0x{:02x} req=0x{:02x} val=0x{:04x} idx=0x{:04x} len={} allowed={} "
+                    "response={}]",
+                    setup.bm_request_type, setup.b_request, setup.w_value, setup.w_index,
+                    setup.w_length, length, read_data.size_bytes()));
                 fail();
                 return;
               }
