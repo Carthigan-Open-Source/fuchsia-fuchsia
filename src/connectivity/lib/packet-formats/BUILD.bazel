@@ -2,6 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -89,4 +92,38 @@ wrap_host_rust_test(
 fx_unittest_package(
     name = "packet-formats-test",
     unit_tests = [":packet-formats_test"],
+)
+
+rustc_fuzzer(
+    name = "fuzz-parse-packet",
+    srcs = ["fuzz/parse_packet.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "fuzz/parse_packet.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    rustfunction = "fuzz_parse_packet",
+    deps = [
+        ":packet-formats",
+        "//src/connectivity/lib/fuzz-util",
+        "//src/connectivity/lib/net-types",
+        "//src/connectivity/lib/packet-formats-dhcp",
+        "//src/connectivity/network/dhcpv4/protocol",
+        "//src/lib/mdns/rust:mdns",
+        "//src/lib/network/netsvc-proto",
+        "//src/lib/network/packet",
+        "//third_party/rust_crates/vendor:arbitrary",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+fuzzer_component(
+    name = "fuzz-parse-packet-component",
+    manifest = "meta/fuzz-parse-packet.cml",
+    deps = [":fuzz-parse-packet"],
+)
+
+fuzzer_package(
+    name = "packet-formats-fuzzers",
+    rust_fuzzer_components = [":fuzz-parse-packet-component"],
 )
