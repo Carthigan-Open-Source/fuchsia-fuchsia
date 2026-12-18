@@ -35,5 +35,6 @@ fidl("fuchsia.net.tun") {
     "//sdk/fidl/fuchsia.hardware.network",
     "//sdk/fidl/fuchsia.net",
     "//sdk/fidl/fuchsia.power.broker",
+    "//sdk/fidl/fuchsia.power.system",
   ]
 }
