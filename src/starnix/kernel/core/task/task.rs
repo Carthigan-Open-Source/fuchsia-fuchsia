@@ -52,6 +52,9 @@ atomic_bitflags! {
         const EXITED                   = 1 << 0;
         const SIGNALS_AVAILABLE        = 1 << 1;
         const TEMPORARY_SIGNAL_MASK    = 1 << 2;
+        /// Whether any per-task `SignalState` field (queue, mask, saved mask, or `sigaltstack`)
+        /// may differ from its default.
+        const SIGNAL_STATE_MODIFIED    = 1 << 3;
         const KERNEL_SIGNALS_AVAILABLE = 1 << 4;
         /// Whether the executor has successfully spawned a thread for this task.
         const SPAWNED                  = 1 << 5;
@@ -70,6 +73,20 @@ atomic_bitflags! {
         /// - It isn't set for crashes that started before shutdown.
         const IN_CORE_DUMP_SIGNAL_HANDLER = 1 << 7;
     }
+}
+
+impl TaskFlags {
+    /// Signal-related flags cleared when per-task signal state is reset to default.
+    ///
+    /// Includes [`Self::SIGNAL_STATE_MODIFIED`] alongside [`Self::SIGNALS_AVAILABLE`] and
+    /// [`Self::TEMPORARY_SIGNAL_MASK`] because masked queued signals leave
+    /// [`Self::SIGNALS_AVAILABLE`] unset, and signal mask, saved mask, or `sigaltstack` edits set
+    /// neither [`Self::SIGNALS_AVAILABLE`] nor [`Self::TEMPORARY_SIGNAL_MASK`].
+    pub(crate) const SIGNAL_STATE_FLAGS: Self = Self::from_bits_retain(
+        Self::SIGNALS_AVAILABLE.bits()
+            | Self::TEMPORARY_SIGNAL_MASK.bits()
+            | Self::SIGNAL_STATE_MODIFIED.bits(),
+    );
 }
 
 /// This contains thread state that tracers can inspect and modify.  It is
@@ -348,20 +365,16 @@ impl TaskMutableState {
             .unwrap_or(false)
     }
 
-    pub fn set_sigaltstack(&mut self, stack: Option<sigaltstack>) {
-        self.signals.alt_stack = stack;
-    }
-
     pub fn sigaltstack(&self) -> Option<sigaltstack> {
         self.signals.alt_stack
     }
 
-    pub fn wait_on_signal(&mut self, waiter: &Waiter) {
-        self.signals.signal_wait.wait_async(waiter);
+    pub fn saved_signal_mask(&self) -> Option<SigSet> {
+        self.signals.saved_mask()
     }
 
-    pub fn signals_mut(&mut self) -> &mut SignalState {
-        &mut self.signals
+    pub fn wait_on_signal(&mut self, waiter: &Waiter) {
+        self.signals.signal_wait.wait_async(waiter);
     }
 
     pub fn wait_on_signal_fd_events(
@@ -526,12 +539,36 @@ impl TaskMutableState<Base = Task> {
         }
     }
 
+    fn update_signal_flags(&mut self, clear: TaskFlags, set: TaskFlags) {
+        let (avail_clear, avail_set) = if self.signals.is_any_pending() {
+            (TaskFlags::empty(), TaskFlags::SIGNALS_AVAILABLE)
+        } else {
+            (TaskFlags::SIGNALS_AVAILABLE, TaskFlags::empty())
+        };
+        let (mod_clear, mod_set) = if self.signals.is_default() {
+            (TaskFlags::SIGNAL_STATE_MODIFIED, TaskFlags::empty())
+        } else {
+            (TaskFlags::empty(), TaskFlags::SIGNAL_STATE_MODIFIED)
+        };
+        self.update_flags(clear | avail_clear | mod_clear, set | avail_set | mod_set);
+    }
+
+    pub fn set_sigaltstack(&mut self, stack: Option<sigaltstack>) {
+        self.signals.alt_stack = stack;
+        self.set_flags(TaskFlags::SIGNAL_STATE_MODIFIED, !self.signals.is_default());
+    }
+
+    pub fn signals_mut(&mut self) -> &mut SignalState {
+        self.set_flags(TaskFlags::SIGNAL_STATE_MODIFIED, true);
+        &mut self.signals
+    }
+
     /// Enqueues a signal at the back of the task's signal queue, returning whether a new entry
     /// was added.
     pub fn enqueue_signal(&mut self, signal: SignalInfo) -> bool {
         let enqueued = self.signals.enqueue(signal);
         if enqueued {
-            self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+            self.update_signal_flags(TaskFlags::empty(), TaskFlags::empty());
         }
         enqueued
     }
@@ -541,13 +578,13 @@ impl TaskMutableState<Base = Task> {
     /// [`Self::enqueue_signal`] is the more common API to use.
     pub fn enqueue_signal_front(&mut self, signal: SignalInfo) {
         self.signals.jump_queue(signal);
-        self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+        self.update_signal_flags(TaskFlags::empty(), TaskFlags::empty());
     }
 
     /// Sets the current signal mask of the task.
     pub fn set_signal_mask(&mut self, mask: SigSet) {
         self.signals.set_mask(mask);
-        self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+        self.update_signal_flags(TaskFlags::empty(), TaskFlags::empty());
     }
 
     /// Sets a temporary signal mask for the task.
@@ -555,24 +592,21 @@ impl TaskMutableState<Base = Task> {
     /// This mask should be removed by a matching call to `restore_signal_mask`.
     pub fn set_temporary_signal_mask(&mut self, mask: SigSet) {
         self.signals.set_temporary_mask(mask);
-        let (signals_clear, signals_set) = if self.signals.is_any_pending() {
-            (TaskFlags::empty(), TaskFlags::SIGNALS_AVAILABLE)
-        } else {
-            (TaskFlags::SIGNALS_AVAILABLE, TaskFlags::empty())
-        };
-        self.update_flags(signals_clear, signals_set | TaskFlags::TEMPORARY_SIGNAL_MASK);
+        self.update_signal_flags(TaskFlags::empty(), TaskFlags::TEMPORARY_SIGNAL_MASK);
     }
 
     /// Removes the currently active, temporary, signal mask and restores the
     /// previously active signal mask.
     pub fn restore_signal_mask(&mut self) {
         self.signals.restore_mask();
-        let (signals_clear, signals_set) = if self.signals.is_any_pending() {
-            (TaskFlags::empty(), TaskFlags::SIGNALS_AVAILABLE)
-        } else {
-            (TaskFlags::SIGNALS_AVAILABLE, TaskFlags::empty())
-        };
-        self.update_flags(signals_clear | TaskFlags::TEMPORARY_SIGNAL_MASK, signals_set);
+        self.update_signal_flags(TaskFlags::TEMPORARY_SIGNAL_MASK, TaskFlags::empty());
+    }
+
+    /// Resets per-task signal state to default and clears the corresponding signal flags,
+    /// leaving unrelated flags (including internal kernel signals) intact.
+    pub fn reset_signal_state(&mut self) {
+        self.signals.reset_to_default();
+        self.update_flags(TaskFlags::SIGNAL_STATE_FLAGS, TaskFlags::empty());
     }
 
     /// Returns the number of pending signals for this task, without considering the signal mask.
@@ -657,10 +691,13 @@ impl TaskMutableState<Base = Task> {
             "EXITED must only be set after the lifecycle state has left Running",
         );
         let observed = self.base.flags();
+        let next = (observed | set) & !clear;
+        if next == observed {
+            return;
+        }
         // `Release` pairs with the `Acquire` load in `Task::exit_status()` so that a reader that
         // observes `EXITED` also observes the lifecycle state published before it.
-        let swapped =
-            self.base.flags.write(self).swap((observed | set) & !clear, Ordering::Release);
+        let swapped = self.base.flags.write(self).swap(next, Ordering::Release);
         debug_assert_eq!(swapped, observed);
     }
 
@@ -756,7 +793,7 @@ impl TaskMutableState<Base = Task> {
         F: Fn(&SignalInfo) -> bool,
     {
         self.signals.remove_where(predicate);
-        self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+        self.update_signal_flags(TaskFlags::empty(), TaskFlags::empty());
     }
 
     /// Returns `true` if any signal queued for this task or its thread group passes `predicate`.
@@ -796,7 +833,7 @@ impl TaskMutableState<Base = Task> {
         F: Fn(&SignalInfo) -> bool,
     {
         let signal = self.signals.take_next_where(&predicate);
-        self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+        self.update_signal_flags(TaskFlags::empty(), TaskFlags::empty());
         signal.or_else(|| self.base.thread_group().take_next_signal_where(&predicate))
     }
 
@@ -1264,6 +1301,12 @@ impl Task {
         // The Zircon thread that runs this task when it is a kernel thread, `None` otherwise.
         kernel_thread: Option<zx::Thread>,
     ) -> Arc<Self> {
+        let signals = SignalState::with_mask(signal_mask);
+        let initial_flags = if signals.is_default() {
+            TaskFlags::empty()
+        } else {
+            TaskFlags::SIGNAL_STATE_MODIFIED
+        };
         let pid = thread_group.leader.clone();
         Arc::new_cyclic(|weak_self| {
             let task = Task {
@@ -1287,10 +1330,10 @@ impl Task {
                 )))),
                 vfork_event,
                 stop_state: LockGuarded::new(AtomicStopState::new(StopState::Awake)),
-                flags: LockGuarded::new(AtomicTaskFlags::new(TaskFlags::empty())),
+                flags: LockGuarded::new(AtomicTaskFlags::new(initial_flags)),
                 mutable_state: TaskMutableState {
                     clear_child_tid: UserRef::default(),
-                    signals: SignalState::with_mask(signal_mask),
+                    signals,
                     run_state: RunState::default(),
                     kernel_signals: VecDeque::new(),
                     active_freeze_waiter: None,
@@ -1821,6 +1864,15 @@ impl Task {
         ) || self.thread_group.has_pending_signals.load(Ordering::Relaxed)
     }
 
+    /// Resets any modified per-task signal state (queued signals including masked ones, signal
+    /// masks, saved masks, and alternate stacks) back to default, while staying lock-free when no
+    /// per-task signal state has been modified.
+    pub fn reset_signal_state_if_flagged(&self) {
+        if self.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS) {
+            self.write().reset_signal_state();
+        }
+    }
+
     /// Returns whether a deliverable signal or a task/thread-group stop is pending for this task.
     pub fn is_interrupt_pending(&self) -> bool {
         // Assert lock ordering upfront so LockDep catches callers holding higher-level locks even
@@ -1965,7 +2017,7 @@ mod test {
     use role_overrides::RoleOverrides;
     use starnix_uapi::auth::{CAP_SYS_ADMIN, Capabilities};
     use starnix_uapi::resource_limits::Resource;
-    use starnix_uapi::signals::{SIGCHLD, SIGUSR1};
+    use starnix_uapi::signals::{SIGCHLD, SIGUSR1, SIGUSR2};
     use starnix_uapi::{CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, rlimit};
     use std::sync::mpsc::sync_channel;
 
@@ -2489,16 +2541,15 @@ mod test {
     #[::fuchsia::test]
     async fn test_temporary_signal_mask_without_pending_signals() {
         spawn_kernel_and_run(async |current_task| {
-            assert!(!current_task.flags().contains(TaskFlags::TEMPORARY_SIGNAL_MASK));
-            assert!(!current_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+            assert!(!current_task.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS));
 
             current_task.write().set_temporary_signal_mask(SigSet::from(SIGUSR1));
             assert!(current_task.flags().contains(TaskFlags::TEMPORARY_SIGNAL_MASK));
+            assert!(current_task.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
             assert!(!current_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
 
             current_task.write().restore_signal_mask();
-            assert!(!current_task.flags().contains(TaskFlags::TEMPORARY_SIGNAL_MASK));
-            assert!(!current_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+            assert!(!current_task.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS));
         })
         .await;
     }
@@ -2536,6 +2587,158 @@ mod test {
             current_task.write().restore_signal_mask();
             assert!(!current_task.flags().contains(TaskFlags::TEMPORARY_SIGNAL_MASK));
             assert!(!current_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_reset_signal_state_clears_signal_state_and_preserves_unrelated_flags() {
+        spawn_kernel_and_run(async |current_task| {
+            current_task.write().set_spawned();
+            send_freeze_signal(&current_task.task).expect("send_freeze_signal should succeed");
+            {
+                let mut state = current_task.write();
+                state.set_signal_mask(SigSet::from(SIGUSR2));
+                state.set_temporary_signal_mask(SigSet::default());
+                state.set_sigaltstack(Some(sigaltstack { ss_size: 4096, ..Default::default() }));
+                state.enqueue_signal(SignalInfo::kernel(SIGUSR1));
+            }
+
+            assert!(current_task.flags().contains(TaskFlags::SPAWNED));
+            assert!(current_task.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+            assert!(current_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+            assert!(current_task.flags().contains(TaskFlags::TEMPORARY_SIGNAL_MASK));
+            assert!(current_task.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
+            assert!(current_task.is_interrupt_pending());
+            assert!(current_task.read().sigaltstack().is_some());
+
+            current_task.write().reset_signal_state();
+
+            assert!(!current_task.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+            assert!(current_task.flags().contains(TaskFlags::SPAWNED));
+            assert!(current_task.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+            assert!(current_task.has_pending_kernel_signal());
+            assert!(!current_task.is_interrupt_pending());
+            {
+                let state = current_task.read();
+                assert_eq!(state.task_specific_pending_signals(), SigSet::default());
+                assert_eq!(state.signal_mask(), SigSet::default());
+                assert!(state.sigaltstack().is_none());
+                assert!(state.saved_signal_mask().is_none());
+            }
+            {
+                let mut state = current_task.write();
+                // Setting a new temporary mask succeeds, proving `saved_mask` was cleared.
+                state.set_temporary_signal_mask(SigSet::from(SIGUSR1));
+                state.restore_signal_mask();
+                // Calling `reset_signal_state` when signal flags are already clear leaves
+                // unrelated flags intact.
+                state.reset_signal_state();
+                assert!(!state.base.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+                assert!(state.base.flags().contains(TaskFlags::SPAWNED));
+                assert!(state.base.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+                assert!(state.take_kernel_signal().is_some());
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_reset_signal_state_if_flagged() {
+        spawn_kernel_and_run(async |current_task| {
+            current_task.write().set_spawned();
+            send_freeze_signal(&current_task.task).expect("send_freeze_signal should succeed");
+
+            let assert_lock_free_noop_and_unrelated_preserved = || {
+                assert!(!current_task.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+                run_while_task_write_locked(&current_task.task, || {
+                    current_task.reset_signal_state_if_flagged();
+                });
+                assert!(current_task.flags().contains(TaskFlags::SPAWNED));
+                assert!(current_task.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+                assert!(current_task.has_pending_kernel_signal());
+            };
+
+            // Unflagged initial state stays on the lock-free fast path.
+            assert_lock_free_noop_and_unrelated_preserved();
+
+            // Mask-only edit sets `SIGNAL_STATE_MODIFIED` without `SIGNALS_AVAILABLE` or
+            // `TEMPORARY_SIGNAL_MASK`, and `reset_signal_state_if_flagged()` clears it.
+            current_task.write().set_signal_mask(SigSet::from(SIGUSR1));
+            assert!(
+                !current_task
+                    .flags()
+                    .intersects(TaskFlags::SIGNALS_AVAILABLE | TaskFlags::TEMPORARY_SIGNAL_MASK)
+            );
+            assert!(current_task.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
+            current_task.reset_signal_state_if_flagged();
+            assert_eq!(current_task.read().signal_mask(), SigSet::default());
+            assert_lock_free_noop_and_unrelated_preserved();
+
+            // Clearing the mask explicitly returns to the lock-free fast path.
+            current_task.write().set_signal_mask(SigSet::from(SIGUSR1));
+            current_task.write().set_signal_mask(SigSet::default());
+            assert_lock_free_noop_and_unrelated_preserved();
+
+            // `sigaltstack`-only edit sets `SIGNAL_STATE_MODIFIED`, and
+            // `reset_signal_state_if_flagged()` clears it.
+            current_task
+                .write()
+                .set_sigaltstack(Some(sigaltstack { ss_size: 4096, ..Default::default() }));
+            assert!(
+                !current_task
+                    .flags()
+                    .intersects(TaskFlags::SIGNALS_AVAILABLE | TaskFlags::TEMPORARY_SIGNAL_MASK)
+            );
+            assert!(current_task.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
+            current_task.reset_signal_state_if_flagged();
+            assert!(current_task.read().sigaltstack().is_none());
+            assert_lock_free_noop_and_unrelated_preserved();
+
+            // Clearing `sigaltstack` explicitly returns to the lock-free fast path.
+            current_task
+                .write()
+                .set_sigaltstack(Some(sigaltstack { ss_size: 4096, ..Default::default() }));
+            current_task.write().set_sigaltstack(None);
+            assert_lock_free_noop_and_unrelated_preserved();
+
+            // A signal queued while masked leaves `SIGNALS_AVAILABLE` unset, yet
+            // `SIGNAL_STATE_MODIFIED` ensures `reset_signal_state_if_flagged()` still clears it.
+            {
+                let mut state = current_task.write();
+                state.set_signal_mask(SigSet::from(SIGUSR1));
+                assert!(state.enqueue_signal(SignalInfo::kernel(SIGUSR1)));
+            }
+            assert!(
+                !current_task
+                    .flags()
+                    .intersects(TaskFlags::SIGNALS_AVAILABLE | TaskFlags::TEMPORARY_SIGNAL_MASK)
+            );
+            assert!(current_task.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
+            current_task.reset_signal_state_if_flagged();
+            assert_eq!(current_task.read().signal_mask(), SigSet::default());
+            assert_eq!(current_task.read().task_specific_pending_signals(), SigSet::default());
+            assert_lock_free_noop_and_unrelated_preserved();
+
+            // Direct `signals_mut()` mutation sets `SIGNAL_STATE_MODIFIED`.
+            current_task.write().signals_mut().alt_stack =
+                Some(sigaltstack { ss_size: 4096, ..Default::default() });
+            assert!(current_task.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
+            current_task.reset_signal_state_if_flagged();
+            assert!(current_task.read().sigaltstack().is_none());
+            assert_lock_free_noop_and_unrelated_preserved();
+
+            // Cloned task inheriting a non-empty signal mask starts flagged with
+            // `SIGNAL_STATE_MODIFIED`.
+            current_task.write().set_signal_mask(SigSet::from(SIGUSR2));
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            assert!(child.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
+            child.reset_signal_state_if_flagged();
+            assert!(!child.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+            assert_eq!(child.read().signal_mask(), SigSet::default());
+            current_task.reset_signal_state_if_flagged();
+
+            assert!(current_task.write().take_kernel_signal().is_some());
         })
         .await;
     }

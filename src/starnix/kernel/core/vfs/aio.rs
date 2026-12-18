@@ -459,12 +459,16 @@ impl AioContextInner {
         while let Ok(IoAction::Op(mut op)) =
             self.operations.block_until_dequeue(current_task, worker_type)
         {
+            current_task.reset_signal_state_if_flagged();
             let result = op.execute(current_task);
             // Reclaim the in-flight sync slot before publishing the completion event so
             // `max_operations` reflects completed work immediately. This also clears the active
             // worker task and resets `WORK_CANCELLED` for both read and write workers before
             // eventfd notifications and `trigger_delayed_releaser()` / `FileOps::close`.
             let should_emit = self.operations.finish_active_sync_op(current_task, worker_type);
+            // Clear any per-task signal state left by `op.execute` before eventfd notifications,
+            // delayed release, or blocking for the next operation.
+            current_task.reset_signal_state_if_flagged();
             if should_emit {
                 if let Some(result) = result {
                     let event = op.complete(result);
@@ -474,6 +478,7 @@ impl AioContextInner {
             drop(op);
             // Release closed files immediately instead of waiting for the worker thread to exit.
             current_task.trigger_delayed_releaser();
+            current_task.reset_signal_state_if_flagged();
         }
     }
 }
@@ -1240,6 +1245,7 @@ impl OperationQueue {
             if let Some(action) = self.dequeue(current_task, worker_type) {
                 return Ok(action);
             }
+            current_task.reset_signal_state_if_flagged();
             match current_task.block_until(guard, zx::MonotonicInstant::INFINITE) {
                 Err(err) if err == EINTR => continue,
                 result => result?,
@@ -1273,15 +1279,20 @@ mod tests {
     use crate::mm::{
         DesiredAddress, MappingName, MappingOptions, MemoryAccessor, PAGE_SIZE, ProtectionFlags,
     };
+    use crate::signals::{SignalInfo, send_standard_signal};
     use crate::task::Waiter;
     use crate::testing::{map_memory, spawn_kernel_and_run};
     use crate::vfs::eventfd::{EventFdType, new_eventfd};
+    use crate::vfs::pipe::new_pipe;
     use crate::vfs::{
         Anon, FdFlags, FileObject, FileObjectState, FileOps, OutputBuffer, VecOutputBuffer,
         fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekless, with_iovec_segments,
     };
+    use futures::StreamExt;
     use starnix_sync::{Mutex, PipeLock};
+    use starnix_uapi::errors::EPIPE;
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::signals::{SIGPIPE, SigSet};
     use starnix_uapi::user_address::{UserAddress, UserRef};
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, MADV_DONTFORK};
     use zerocopy::IntoBytes;
@@ -4483,6 +4494,178 @@ mod tests {
             assert!(weak_blocked_file.upgrade().is_none());
             assert_eq!(*close_saw_cancelled.lock(), Some(false));
             assert!(written.lock().is_empty(), "cancelled write must not be performed");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_aio_worker_resets_signal_state_between_operations() {
+        spawn_kernel_and_run(async |current_task| {
+            struct TestBlockUntilWriteFile {
+                obs_tx: futures::channel::mpsc::UnboundedSender<(
+                    starnix_uapi::pid_t,
+                    Weak<Task>,
+                    TaskFlags,
+                    bool,
+                    SigSet,
+                )>,
+            }
+
+            impl FileOps for TestBlockUntilWriteFile {
+                fileops_impl_seekless!();
+                fileops_impl_noop_sync!();
+
+                fn read(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn OutputBuffer,
+                ) -> Result<usize, Errno> {
+                    error!(EINVAL)
+                }
+
+                fn write(
+                    &self,
+                    _file: &FileObject,
+                    current_task: &CurrentTask,
+                    _offset: usize,
+                    data: &mut dyn InputBuffer,
+                ) -> Result<usize, Errno> {
+                    let tid = current_task.get_tid();
+                    let weak_task = current_task.weak_task();
+                    let flags = current_task.flags();
+                    let interrupt_pending = current_task.is_interrupt_pending();
+                    let pending_signals = current_task.read().task_specific_pending_signals();
+                    self.obs_tx
+                        .unbounded_send((tid, weak_task, flags, interrupt_pending, pending_signals))
+                        .expect("send write obs");
+                    let event = InterruptibleEvent::new();
+                    let guard = event.begin_wait();
+                    event.notify();
+                    current_task.block_until(
+                        guard,
+                        zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(30)),
+                    )?;
+                    Ok(data.read_all()?.len())
+                }
+            }
+
+            let user_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            current_task.write_memory(user_buf, b"ping").expect("write payload");
+            let iocb_page = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let iocb_ref1 = IocbPtr::new(iocb_page);
+            let iocb_ref2 = IocbPtr::new((iocb_page + std::mem::size_of::<iocb>()).unwrap());
+            let iocb_ref3 = IocbPtr::new((iocb_page + 2 * std::mem::size_of::<iocb>()).unwrap());
+
+            let (obs_tx, mut obs_rx) = futures::channel::mpsc::unbounded();
+            let block_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestBlockUntilWriteFile { obs_tx }),
+                OpenFlags::WRONLY,
+                "[test-aio-block-write]",
+            );
+            let block_fd = current_task.add_file(block_file, FdFlags::empty()).expect("block_fd");
+
+            let (pipe_read, pipe_write) = new_pipe(current_task).expect("new_pipe");
+            drop(pipe_read);
+            current_task.trigger_delayed_releaser();
+            let pipe_fd = current_task.add_file(pipe_write, FdFlags::empty()).expect("pipe_fd");
+
+            let ctx_id = AioContext::create(current_task, 16).expect("create aio context");
+            let aio_ctx =
+                current_task.mm().expect("mm").get_aio_context(ctx_id.into()).expect("aio_ctx");
+
+            let timeout = || zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(30));
+
+            // 1. Run an initial write to capture the persistent AIO write worker task.
+            let cb1 = iocb {
+                aio_fildes: block_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: user_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 1,
+                ..Default::default()
+            };
+            aio_ctx.submit(current_task, cb1, iocb_ref1).expect("submit probe write");
+            let events = aio_ctx.get_events(current_task, 1, 1, timeout()).expect("get event 1");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, 1);
+            assert_eq!(events[0].res, 4);
+            let (first_tid, worker_weak, _, _, _) = obs_rx.next().await.expect("probe obs");
+            let worker_task = worker_weak.upgrade().expect("aio write worker alive");
+
+            // 2. Write to a broken pipe on the same AIO write worker, triggering `EPIPE` +
+            // `SIGPIPE`.
+            let cb2 = iocb {
+                aio_fildes: pipe_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: user_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 2,
+                ..Default::default()
+            };
+            aio_ctx.submit(current_task, cb2, iocb_ref2).expect("submit broken pipe write");
+            let events = aio_ctx.get_events(current_task, 1, 1, timeout()).expect("get event 2");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, 2);
+            assert_eq!(events[0].res, -(EPIPE.error_code() as i64));
+
+            // Wait for the worker to park in `block_until_dequeue` without busy-spinning on
+            // `EINTR`, and verify its per-task signal state was reset.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !worker_task.read().is_blocked() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for AIO worker to block in block_until_dequeue"
+                );
+                fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(!worker_task.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+            assert!(!worker_task.is_interrupt_pending());
+            assert_eq!(worker_task.read().task_specific_pending_signals(), SigSet::default());
+
+            // 3. Queue a signal while the worker is blocked in `block_until_dequeue` and verify
+            // it clears the signal and returns to a blocked wait instead of spinning.
+            send_standard_signal(&worker_task, SignalInfo::kernel(SIGPIPE));
+            let idle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if worker_task.read().is_blocked()
+                    && !worker_task.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS)
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < idle_deadline,
+                    "timed out waiting for AIO worker to clear idle signal and re-block"
+                );
+                fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
+            }
+
+            // 4. A subsequent blocking write on the same AIO worker must observe clean signal
+            // state and complete `block_until` without `EINTR`.
+            let cb3 = iocb {
+                aio_fildes: block_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: user_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 3,
+                ..Default::default()
+            };
+            aio_ctx.submit(current_task, cb3, iocb_ref3).expect("submit follow-up write");
+            let events = aio_ctx.get_events(current_task, 1, 1, timeout()).expect("get event 3");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, 3);
+            assert_eq!(events[0].res, 4);
+
+            let (second_tid, _, flags, interrupt_pending, pending_signals) =
+                obs_rx.next().await.expect("follow-up obs");
+            assert_eq!(second_tid, first_tid);
+            assert!(!flags.intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+            assert!(!interrupt_pending);
+            assert_eq!(pending_signals, SigSet::default());
+
+            aio_ctx.destroy();
         })
         .await;
     }

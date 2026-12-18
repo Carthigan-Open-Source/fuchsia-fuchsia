@@ -203,7 +203,7 @@ fn maybe_reset_signal_state(
     let mut thread_group_signal_queue = current_task.thread_group().pending_signals.lock();
 
     // Clear the task-local signal state (except for pending internal Starnix signals).
-    task_mutable_state.signals_mut().reset_to_default();
+    task_mutable_state.reset_signal_state();
 
     // Clear the thread group's pending signals.
     thread_group_signal_queue.clear();

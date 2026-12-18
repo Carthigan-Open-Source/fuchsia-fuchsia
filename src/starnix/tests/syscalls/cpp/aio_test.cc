@@ -98,6 +98,11 @@ class AioWriteTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    // Drain any still-blocked pipe write on Starnix before `io_destroy(ctx_)` if a test aborts
+    // early (for example on an `ASSERT_*` failure) before calling `UnblockFirstWrite()`.
+    if (test_helper::IsStarnix() && block_pipe_read_fd_.is_valid()) {
+      UnblockFirstWrite();
+    }
     if (ctx_ != 0) {
       EXPECT_THAT(io_destroy(ctx_), SyscallSucceeds());
     }
@@ -207,6 +212,56 @@ TEST_F(AioWriteTest, PWriteVSnapshotsVectoredBuffersAtSubmitTime) {
         std::fill(part2.begin(), part2.end(), 'Y');
       },
       "aio-pwritev-header:vectored-payload-body");
+}
+
+// Validates that an `IOCB_CMD_PWRITE` to a broken pipe (which raises `SIGPIPE` on the Starnix
+// background AIO worker) does not poison the worker and cause a subsequent blocking write on the
+// same AIO context to fail with `-EINTR`.
+TEST_F(AioWriteTest, BrokenPipeWriteDoesNotInterruptSubsequentWrite) {
+  struct sigaction ign = {};
+  ign.sa_handler = SIG_IGN;
+  sigemptyset(&ign.sa_mask);
+  struct sigaction prev_sigaction = {};
+  ASSERT_THAT(sigaction(SIGPIPE, &ign, &prev_sigaction), SyscallSucceeds());
+  auto restore_sigpipe = fit::defer(
+      [&] { EXPECT_THAT(sigaction(SIGPIPE, &prev_sigaction, nullptr), SyscallSucceeds()); });
+
+  test_helper::ScopedPipe broken_pipe;
+  broken_pipe.ReadSide().reset();
+
+  char payload = 'P';
+  struct iocb broken_cb = {};
+  broken_cb.aio_fildes = static_cast<uint32_t>(broken_pipe.WriteSide().get());
+  broken_cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+  broken_cb.aio_buf = ToAioBuf(&payload);
+  broken_cb.aio_nbytes = 1;
+  broken_cb.aio_data = 0x1003;
+  struct iocb* broken_ptrs[1] = {&broken_cb};
+
+  ASSERT_THAT(io_submit(ctx_, 1, broken_ptrs), SyscallSucceedsWithValue(1));
+
+  struct io_event broken_ev = {};
+  ASSERT_THAT(io_getevents(ctx_, 1, 1, &broken_ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(broken_ev.data, 0x1003u);
+  EXPECT_EQ(broken_ev.res, -EPIPE);
+
+  char block_byte = 'B';
+  struct iocb block_cb = MakeBlockedWriteIocb(&block_byte);
+  struct iocb* block_ptrs[1] = {&block_cb};
+  ASSERT_THAT(io_submit(ctx_, 1, block_ptrs), SyscallSucceedsWithValue(1));
+
+  struct io_event block_ev = {};
+  if (test_helper::IsStarnix()) {
+    // `block_pipe_write_fd_` is full, so the AIO worker must remain blocked rather than failing
+    // immediately with `-EINTR` from stale `SIGPIPE` state left by the broken-pipe write.
+    struct timespec short_timeout = {.tv_sec = 0, .tv_nsec = 50L * 1000L * 1000L};
+    ASSERT_THAT(io_getevents(ctx_, 1, 1, &block_ev, &short_timeout), SyscallSucceedsWithValue(0));
+    UnblockFirstWrite();
+  }
+
+  ASSERT_THAT(io_getevents(ctx_, 1, 1, &block_ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(block_ev.data, kBlockOpData);
+  EXPECT_EQ(block_ev.res, 1);
 }
 
 struct ChildSubmitArgs {
