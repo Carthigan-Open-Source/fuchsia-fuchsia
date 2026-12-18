@@ -1094,6 +1094,113 @@ def eval_starlark(node, top_vars):
     return []
 
 
+_GN_STR_LIT_RE_SRC = r'"(?:\\.|[^"\\])*"'
+_GN_STR_CAPTURE_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+_GN_REBASE_CALL_RE = re.compile(r"rebase_path\s*\(")
+_GN_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+_GN_DYNAMIC_CONCAT_RE = re.compile(
+    rf"(?:{_GN_STR_LIT_RE_SRC}\s*\+\s*)*\x00(?:\s*\+\s*(?:{_GN_STR_LIT_RE_SRC}|\x00))*|({_GN_STR_LIT_RE_SRC})"
+)
+_GN_INTERP_RE = re.compile(r"(?<!\\)(?:\\\\)*\$(?:\{[^}]+\}|[A-Za-z_]\w*)")
+_GN_UNESCAPE_RE = re.compile(r'\\([\\"$])')
+
+
+def _gn_string_end(text, start):
+    """Return index just past the closing quote of a GN string at `start`."""
+    i = start + 1
+    n = len(text)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            return i + 1
+        i += 1
+    return n
+
+
+def _gn_delim_delta(text):
+    delta = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i = _gn_string_end(text, i)
+            continue
+        if ch in "[(":
+            delta += 1
+        elif ch in "])":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _strip_gn_dynamic_exprs(rhs, top_list_vars=None):
+    """Strip dynamic GN path/interpolation expressions and `+`-joined affixes.
+
+    Replaces `rebase_path(...)` calls, quoted strings containing unescaped GN
+    `${...}` / `$var` interpolations, and unquoted identifiers absent from
+    `top_list_vars` (such as variables whose values were stripped) with a NUL
+    sentinel, then removes any string literals directly `+`-concatenated to a
+    sentinel so fragments like `"--input="` do not leak as standalone args.
+    """
+    out = []
+    i = 0
+    n = len(rhs)
+    has_sentinel = False
+    while i < n:
+        ch = rhs[i]
+        if ch == '"':
+            end = _gn_string_end(rhs, i)
+            lit = rhs[i:end]
+            inner = lit[1:-1] if len(lit) >= 2 and lit.endswith('"') else lit[1:]
+            if _GN_INTERP_RE.search(inner):
+                out.append(" \x00 ")
+                has_sentinel = True
+            else:
+                out.append(lit)
+            i = end
+            continue
+        if ch.isalpha() or ch == "_":
+            if ch == "r":
+                m_rebase = _GN_REBASE_CALL_RE.match(rhs, i)
+                if m_rebase:
+                    depth = 1
+                    i = m_rebase.end()
+                    while i < n and depth > 0:
+                        c = rhs[i]
+                        if c == '"':
+                            i = _gn_string_end(rhs, i)
+                            continue
+                        if c == "(":
+                            depth += 1
+                        elif c == ")":
+                            depth -= 1
+                        i += 1
+                    out.append(" \x00 ")
+                    has_sentinel = True
+                    continue
+            m_ident = _GN_IDENT_RE.match(rhs, i)
+            ident = m_ident.group(0)
+            i = m_ident.end()
+            if top_list_vars and ident in top_list_vars:
+                out.append(ident)
+            else:
+                out.append(" \x00 ")
+                has_sentinel = True
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    if has_sentinel:
+        cleaned = _GN_DYNAMIC_CONCAT_RE.sub(
+            lambda m: m.group(1) if m.group(1) is not None else " ",
+            cleaned,
+        )
+    return cleaned
+
+
 def parse_gn_top_attrs(body, top_list_vars=None):
     attrs = {}
     lines = body.splitlines()
@@ -1109,19 +1216,27 @@ def parse_gn_top_attrs(body, top_list_vars=None):
             i += 1
             continue
         attr_name, op, rhs = m.group(1), m.group(2), m.group(3).strip()
-        balance = rhs.count("[") - rhs.count("]")
+        balance = _gn_delim_delta(rhs)
         while (balance > 0 or rhs.rstrip().endswith("+")) and i + 1 < len(lines):
             i += 1
             nxt = re.sub(r"#.*$", "", lines[i]).strip()
             rhs += " " + nxt
-            balance += nxt.count("[") - nxt.count("]")
+            balance += _gn_delim_delta(nxt)
+        # Ignore `rebase_path(...)` calls, GN `${...}` / `$var` interpolations,
+        # and unresolved identifiers (plus directly `+`-concatenated string
+        # affixes such as `"--flag=" + rebase_path(...)` or `"--out=" +
+        # "${target_gen_dir}/out"`) so dynamic GN paths (e.g. legacy `host_test`
+        # wrapper scripts) are not treated as static literal values.
+        clean_rhs = _strip_gn_dynamic_exprs(rhs, top_list_vars)
         vals = []
         if top_list_vars:
-            unquoted_rhs = re.sub(r'"[^"]*"', " ", rhs)
-            for ident in re.findall(r"\b([A-Za-z_]\w*)\b", unquoted_rhs):
+            unquoted_rhs = re.sub(_GN_STR_LIT_RE_SRC, " ", clean_rhs)
+            for ident in _GN_IDENT_RE.findall(unquoted_rhs):
                 if ident in top_list_vars:
                     vals.extend(top_list_vars[ident])
-        vals.extend(re.findall(r'"([^"]+)"', rhs))
+        for raw_v in _GN_STR_CAPTURE_RE.findall(clean_rhs):
+            if raw_v:
+                vals.append(_GN_UNESCAPE_RE.sub(r"\1", raw_v))
         # Preserve unquoted GN config variable references such as `_concurrent_jobs.configs`.
         if not vals and attr_name == "configs":
             tok = rhs.strip()
