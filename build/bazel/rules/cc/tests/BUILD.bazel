@@ -17,6 +17,11 @@ load(
     "//build/bazel/rules/cc:fx_cc_shared_library_no_import.bzl",
     "fx_cc_shared_library_no_import",
 )
+load(
+    "//build/bazel/rules/cc:imported_symbols.bzl",
+    "extract_imported_symbols",
+    "verify_imported_symbols",
+)
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
 load(
     "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
@@ -36,6 +41,11 @@ load(
     "fx_cc_shared_library_no_import_info_test",
 )
 load(
+    ":imported_symbols_test.bzl",
+    "extract_imported_symbols_test",
+    "verify_imported_symbols_test",
+)
+load(
     ":shared_library_test.bzl",
     "cc_link_stub_from_ifs_file_name_test",
     "cc_shared_library_transitive_features_test",
@@ -53,6 +63,137 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_shared_library_only(
     name = "test_empty_shared_library",
     shared_lib_name = "libtest_empty_shared.so",
+)
+
+fx_cc_shared_library_only(
+    name = "test_empty_uninstrumented_shared_library",
+    exclude_toolchain_tags = ["instrumented"],
+    shared_lib_name = "libtest_empty_uninstrumented_shared.so",
+)
+
+write_file(
+    name = "test_empty_allowlist",
+    testonly = True,
+    out = "test_empty.allowlist",
+    content = [""],
+)
+
+extract_imported_symbols(
+    name = "test_empty_extract_imported_symbols",
+    testonly = True,
+    library = ":test_empty_uninstrumented_shared_library",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+extract_imported_symbols(
+    name = "test_custom_name_extract_imported_symbols",
+    testonly = True,
+    library = ":test_empty_uninstrumented_shared_library",
+    output_name = "custom.symbols.list",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+verify_imported_symbols(
+    name = "test_empty_verify_imported_symbols",
+    testonly = True,
+    allowlist = ":test_empty_allowlist",
+    current = ":test_empty_extract_imported_symbols",
+    library_name = "libtest_empty_uninstrumented_shared.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+write_file(
+    name = "test_non_empty_imported_symbols_c",
+    testonly = True,
+    out = "test_non_empty_imported_symbols.c",
+    content = [
+        "extern void test_stub_function(void);",
+        '__attribute__((visibility("default"))) void call_test_stub_for_symbols(void) { test_stub_function(); }',
+        "",
+    ],
+)
+
+fx_cc_library(
+    name = "test_non_empty_imported_symbols_lib",
+    testonly = True,
+    srcs = [":test_non_empty_imported_symbols_c"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_stub_without_lib_prefix"],
+)
+
+fx_cc_shared_library_only(
+    name = "test_non_empty_uninstrumented_shared_library",
+    testonly = True,
+    exclude_toolchain_tags = ["instrumented"],
+    shared_lib_name = "libtest_non_empty_uninstrumented_shared.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_non_empty_imported_symbols_lib"],
+)
+
+write_file(
+    name = "test_non_empty_allowlist",
+    testonly = True,
+    out = "test_non_empty.allowlist",
+    content = [
+        "test_stub_function",
+        "",
+    ],
+)
+
+extract_imported_symbols(
+    name = "test_non_empty_extract_imported_symbols",
+    testonly = True,
+    library = ":test_non_empty_uninstrumented_shared_library",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+verify_imported_symbols(
+    name = "test_non_empty_verify_imported_symbols",
+    testonly = True,
+    allowlist = ":test_non_empty_allowlist",
+    current = ":test_non_empty_extract_imported_symbols",
+    library_name = "libtest_non_empty_uninstrumented_shared.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+verify_imported_symbols(
+    name = "test_warn_verify_imported_symbols",
+    testonly = True,
+    allowlist = ":test_empty_allowlist",
+    current = ":test_non_empty_extract_imported_symbols",
+    library_name = "libtest_non_empty_uninstrumented_shared.so",
+    only_warn_on_changes = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+extract_imported_symbols_test(
+    name = "test_empty_extract_imported_symbols_test",
+    expected_output_basename = "test_empty_extract_imported_symbols.imported_symbols.list",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_empty_extract_imported_symbols",
+)
+
+extract_imported_symbols_test(
+    name = "test_custom_name_extract_imported_symbols_test",
+    expected_output_basename = "custom.symbols.list",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_custom_name_extract_imported_symbols",
+)
+
+verify_imported_symbols_test(
+    name = "test_empty_verify_imported_symbols_test",
+    expected_stamp_basename = "test_empty_verify_imported_symbols.imported_symbols.verified.stamp",
+    expected_warn = False,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_empty_verify_imported_symbols",
+)
+
+verify_imported_symbols_test(
+    name = "test_warn_verify_imported_symbols_test",
+    expected_stamp_basename = "test_warn_verify_imported_symbols.imported_symbols.verified.stamp",
+    expected_warn = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_warn_verify_imported_symbols",
 )
 
 fx_cc_shared_library_only(
@@ -449,11 +590,15 @@ test_suite(
         ":platform_overlap_propagation_test",
         ":raw_cc_import_dep_shlib_info_test",
         ":subdir_fx_shlib_info_test",
+        ":test_custom_name_extract_imported_symbols_test",
+        ":test_empty_extract_imported_symbols_test",
+        ":test_empty_verify_imported_symbols_test",
         ":test_stub_eager_name_test",
         ":test_stub_with_lib_prefix_name_test",
         ":test_stub_with_stub_name_name_test",
         ":test_stub_without_lib_prefix_name_test",
         ":test_transitive_features_shared_library_test",
+        ":test_warn_verify_imported_symbols_test",
         ":top_shlib_info_test",
         ":zx_library_utils_test",
         ":zx_shlib_info_test",
@@ -636,10 +781,14 @@ filegroup(
         ":test_bin_with_dynamic_dep_on_as_needed_shlib",
         ":test_bin_with_dynamic_dep_on_as_needed_shlib_dt_needed",
         ":test_empty_deps_shared_library",
+        ":test_empty_extract_imported_symbols",
         ":test_empty_fx_cc_shared_library",
         ":test_empty_shared_library",
+        ":test_empty_verify_imported_symbols",
         ":test_no_import_shared_library",
         ":test_no_import_version_script_shared_library",
+        ":test_non_empty_extract_imported_symbols",
+        ":test_non_empty_verify_imported_symbols",
         ":test_shlib_with_as_needed_stub",
         ":test_shlib_with_as_needed_stub_dt_needed",
         ":test_shlib_with_dynamic_dep_on_as_needed_shlib",
@@ -652,6 +801,7 @@ filegroup(
         ":test_stub_with_stub_name.link_stub",
         ":test_stub_without_lib_prefix.link_stub",
         ":test_subdir_fx_cc_shared_library",
+        ":test_warn_verify_imported_symbols",
         "//build/bazel/rules/cc/tests/src/fx_shlib",
         "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs",
         "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs.novariant",
