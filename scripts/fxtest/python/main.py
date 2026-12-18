@@ -1119,6 +1119,20 @@ class AsyncMain:
                 ):
                     await end_execution(pb_error)
                     return 1
+            elif (
+                not need_temporary_target
+                and flags.temporary_gce_nested_virtualization is not False
+                and flags.preflight
+                and selections.has_device_test()
+            ):
+                if mismatch_error := await gce.check_active_gce_nested_virtualization(
+                    exec_env,
+                    recorder,
+                    flags,
+                    get_active_devices=self._get_active_devices,
+                ):
+                    await end_execution(mismatch_error)
+                    return 1
 
             # If enabled, try to build and update the selected tests.
             if flags.build and not await self._do_build(selections):
@@ -3571,6 +3585,12 @@ class AsyncMain:
                 "--temporary-target-lifetime=session is only supported with "
                 "--temporary-target-backend=gce; the temporary emulator will "
                 "still be stopped on exit."
+            )
+        if self._flags.temporary_gce_nested_virtualization is True:
+            recorder.emit_warning_message(
+                "--temporary-gce-nested-virtualization is only supported with "
+                "--temporary-target-backend=gce; ignoring it for the temporary "
+                "emulator."
             )
 
         # Configure `ffx emu` to use an anonymous instance directory and --net user so that
