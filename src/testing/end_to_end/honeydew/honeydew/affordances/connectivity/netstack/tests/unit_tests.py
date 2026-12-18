@@ -4,6 +4,7 @@
 """Unit tests for honeydew.affordances.connectivity.netstack."""
 
 import asyncio
+import functools
 import subprocess
 import types
 import unittest
@@ -43,6 +44,15 @@ _T = TypeVar("_T")
 
 
 async def _async_response(response: _T) -> _T:
+    return response
+
+
+async def _async_mac_response(
+    response: f_net_root.InterfacesGetMacResult,
+    /,
+    *_args: object,
+    **_kwargs: object,
+) -> f_net_root.InterfacesGetMacResult:
     return response
 
 
@@ -274,7 +284,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            lambda *args, **kwargs: _async_response(mac_result)
+            functools.partial(_async_mac_response, mac_result)
         )
 
         addr_v4 = await self.netstack_obj.wait_for_ipv4_addr(
@@ -339,7 +349,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            lambda *args, **kwargs: _async_response(mac_result)
+            functools.partial(_async_mac_response, mac_result)
         )
 
         addr_v6 = await self.netstack_obj.wait_for_ipv6_addr(
@@ -408,7 +418,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            lambda *args, **kwargs: _async_response(mac_result)
+            functools.partial(_async_mac_response, mac_result)
         )
 
         addr_v6 = await self.netstack_obj.wait_for_ipv6_addr(
@@ -459,7 +469,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            lambda *args, **kwargs: _async_response(mac_result)
+            functools.partial(_async_mac_response, mac_result)
         )
 
         with self.assertRaises(NetstackError) as context:
@@ -515,7 +525,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            lambda *args, **kwargs: _async_response(mac_result)
+            functools.partial(_async_mac_response, mac_result)
         )
 
         with self.assertRaises(NetstackError) as context:
@@ -565,7 +575,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            lambda *args, **kwargs: _async_response(mac_result)
+            functools.partial(_async_mac_response, mac_result)
         )
 
         iface = await self.netstack_obj.wait_for_interface(
@@ -618,7 +628,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            lambda *args, **kwargs: _async_response(mac_result)
+            functools.partial(_async_mac_response, mac_result)
         )
 
         with self.assertRaises(NetstackError) as context:
