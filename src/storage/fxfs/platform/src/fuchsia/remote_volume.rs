@@ -6,7 +6,7 @@ use crate::fuchsia::background::{BackgroundFlushTarget, spawn_volume_background_
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::file::FlushType;
 use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
-use crate::fuchsia::node::{FxNode, OpenedNode};
+use crate::fuchsia::node::{FxNode, OpenedNode, TryOpenResult};
 use crate::fuchsia::paged_object_handle::PagerOwner;
 use crate::fuchsia::pager::Pager;
 use crate::fuchsia::volume::{
@@ -15,6 +15,7 @@ use crate::fuchsia::volume::{
 use crate::fuchsia::volumes_directory::VolumesDirectory;
 use anyhow::{Context, Error, anyhow, bail, ensure};
 use async_trait::async_trait;
+use event_listener::Event;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
 use fs_inspect::{FsInspectVolume, VolumeData};
@@ -45,6 +46,7 @@ use fxfs::object_store::{
 };
 use fxfs::serialized_types::{ALLOCATED_SIZE_SPLIT_VERSION, Version};
 use fxfs_trace::{TraceFutureExt, trace_future_args};
+use mapping::fsverity::MAX_FSVERITY_METADATA_SIZE;
 use node_cache::{NodeGetResult, RemoteNodeCache, RemoteVmo};
 use refaults_vmo::PageFaultCounter;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -209,6 +211,7 @@ pub struct FxRemoteVolume {
     node_cache: RemoteNodeCache,
     closing: AtomicBool,
     object_id_leases: Mutex<ObjectIdLeaseState>,
+    verity_transition_event: Event,
 }
 
 impl fmt::Debug for FxRemoteVolume {
@@ -340,6 +343,7 @@ impl FxRemoteVolume {
             node_cache,
             closing: AtomicBool::new(false),
             object_id_leases: Mutex::new(ObjectIdLeaseState::default()),
+            verity_transition_event: Event::new(),
         });
 
         {
@@ -422,6 +426,20 @@ impl FxRemoteVolume {
 
     pub fn page_fault_counter(&self) -> &Arc<PageFaultCounter> {
         &self.page_fault_counter
+    }
+
+    pub(super) fn notify_verity_transition(&self) {
+        self.verity_transition_event.notify(usize::MAX);
+    }
+
+    async fn wait_for_verity_transition(&self, vmo: Arc<RemoteVmo>) {
+        let listener = self.verity_transition_event.listen();
+        let still_transitioning =
+            vmo.is_verity_transition() && self.node_cache.is_cached(vmo.as_ref());
+        drop(vmo);
+        if still_transitioning {
+            listener.await;
+        }
     }
 
     /// Spawns a short-term task for this remote volume with a guard that delays storage
@@ -1152,19 +1170,21 @@ impl FxRemoteVolume {
         self: &Arc<Self>,
         object_id: u64,
     ) -> Result<OpenedNode<RemoteVmo>, zx::Status> {
-        self.get_or_load_vmo_locked_inner(object_id, None).await
+        match self.try_get_or_load_vmo_locked_inner(object_id, None).await? {
+            TryOpenResult::Opened(vmo) => Ok(vmo),
+            TryOpenResult::VerityTransition(_) => Err(zx::Status::SHOULD_WAIT),
+        }
     }
 
-    /// Looks up or loads `object_id`'s `AttributeId::DATA` VMO into `self.node_cache`, returning an
-    /// `OpenedNode<RemoteVmo>` (with `open_count >= 1`).
+    /// Looks up or loads `object_id`'s `AttributeId::DATA` VMO into `self.node_cache`.
     ///
     /// When `reject_verity` is `Some(status)`, verified files fail with `status` without calling
     /// `RemoteVmo::open_verity` or inserting a cache entry.
-    async fn get_or_load_vmo_locked_inner(
+    async fn try_get_or_load_vmo_locked_inner(
         self: &Arc<Self>,
         object_id: u64,
         reject_verity: Option<zx::Status>,
-    ) -> Result<OpenedNode<RemoteVmo>, zx::Status> {
+    ) -> Result<TryOpenResult<RemoteVmo>, zx::Status> {
         match self.node_cache.get_or_reserve(object_id).await? {
             NodeGetResult::Vmo(opened) => {
                 if let Some(status) = reject_verity
@@ -1172,8 +1192,9 @@ impl FxRemoteVolume {
                 {
                     return Err(status);
                 }
-                Ok(opened)
+                Ok(TryOpenResult::Opened(opened))
             }
+            NodeGetResult::VerityTransition(vmo) => Ok(TryOpenResult::VerityTransition(vmo)),
             NodeGetResult::Placeholder(placeholder) => {
                 let Some(ObjectValue::Object { kind, .. }) = self
                     .store
@@ -1194,12 +1215,20 @@ impl FxRemoteVolume {
                     if let Some(status) = reject_verity {
                         return Err(status);
                     }
-                    RemoteVmo::open_verity(handle).await.map_err(map_to_status)?
+                    if handle
+                        .supports_driver_fsverity(MAX_FSVERITY_METADATA_SIZE)
+                        .await
+                        .map_err(map_to_status)?
+                    {
+                        RemoteVmo::open_verity(handle).await.map_err(map_to_status)?
+                    } else {
+                        RemoteVmo::new(handle)
+                    }
                 } else {
                     RemoteVmo::new(handle)
                 };
                 placeholder.commit(&vmo);
-                Ok(vmo)
+                Ok(TryOpenResult::Opened(vmo))
             }
         }
     }
@@ -1228,7 +1257,14 @@ impl FxRemoteVolume {
         self.validate_remote_object_id(object_id)?;
         self.drain_all_pending().await?;
         let scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
-        let vmo = self.get_or_load_vmo_locked_inner(object_id, Some(verity_error)).await?;
+        let vmo = loop {
+            match self.try_get_or_load_vmo_locked_inner(object_id, Some(verity_error)).await? {
+                TryOpenResult::Opened(vmo) => break vmo,
+                TryOpenResult::VerityTransition(transitioning) => {
+                    self.wait_for_verity_transition(transitioning).await;
+                }
+            }
+        };
         Ok((scope_guard, vmo))
     }
 
@@ -1322,8 +1358,53 @@ impl FxRemoteVolume {
         } else {
             None
         };
-        let vmo = self.get_or_load_vmo_locked_inner(object_id, reject_verity).await?;
-        let child_vmo = vmo.get_child_vmo(flags)?;
+        let (vmo, child_vmo) = loop {
+            let vmo = match self.try_get_or_load_vmo_locked_inner(object_id, reject_verity).await? {
+                TryOpenResult::Opened(vmo) => vmo,
+                TryOpenResult::VerityTransition(transitioning) => {
+                    self.wait_for_verity_transition(transitioning).await;
+                    continue;
+                }
+            };
+            if vmo.is_verity_transition() {
+                let transitioning = (*vmo).clone();
+                drop(vmo);
+                self.wait_for_verity_transition(transitioning).await;
+                continue;
+            }
+            let child_vmo = match vmo.get_child_vmo(flags) {
+                Ok(child_vmo) => child_vmo,
+                Err(zx::Status::ACCESS_DENIED | zx::Status::BAD_STATE)
+                    if vmo.is_verity_transition() =>
+                {
+                    // `enable_verity` may have set `read_only` or detached the VMO after the check
+                    // above; wait for the transition so a rollback does not surface a spurious
+                    // error.
+                    let transitioning = (*vmo).clone();
+                    drop(vmo);
+                    self.wait_for_verity_transition(transitioning).await;
+                    continue;
+                }
+                Err(status) => return Err(status),
+            };
+            // Re-check `is_verity_transition()` after creating the child VMO to close the TOCTOU
+            // window with `enable_verity` (which transitions `verity_transition` before checking
+            // `vmo.info()?.num_children > 0`). Today in Zircon, both `zx_vmo_create_child` and
+            // `zx_object_get_info` serialize on the kernel's internal `VmObject::ChildListLock`
+            // (an implementation detail rather than a syscall contract), so either `enable_verity`
+            // observes the new child and fails with `UNAVAILABLE`, or this check observes
+            // `verity_transition`, drops `child_vmo`, and retries on the replacement VMO. (Under a
+            // concurrent race, both may observe the other, causing `enable_verity` to fail
+            // spuriously with `UNAVAILABLE` while this call retries.)
+            if vmo.is_verity_transition() {
+                drop(child_vmo);
+                let transitioning = (*vmo).clone();
+                drop(vmo);
+                self.wait_for_verity_transition(transitioning).await;
+                continue;
+            }
+            break (vmo, child_vmo);
+        };
 
         if flags.intersects(fio::VmoFlags::READ | fio::VmoFlags::WRITE) {
             if let Some(fut) = vmo.paged_handle().and_then(|h| h.pre_fetch_keys()) {
@@ -1396,6 +1477,11 @@ impl FxRemoteVolume {
         let attr_id = if is_file {
             match self.node_cache.get_or_reserve(object_id).await? {
                 NodeGetResult::Vmo(vmo) => {
+                    vmo.store_handle()
+                        .create_graveyarded_extended_attribute(&mut transaction, value, |_| true)
+                        .await
+                }
+                NodeGetResult::VerityTransition(vmo) => {
                     vmo.store_handle()
                         .create_graveyarded_extended_attribute(&mut transaction, value, |_| true)
                         .await
@@ -1549,6 +1635,7 @@ impl FxRemoteVolume {
         } else {
             let buf = match self.node_cache.get_or_reserve(object_id).await? {
                 NodeGetResult::Vmo(vmo) => vmo.store_handle().read_attr(attr_id).await,
+                NodeGetResult::VerityTransition(vmo) => vmo.store_handle().read_attr(attr_id).await,
                 NodeGetResult::Placeholder(_placeholder) => {
                     self.store_handle(object_id).read_attr(attr_id).await
                 }
@@ -1620,21 +1707,26 @@ impl FxRemoteVolume {
         let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
 
         let read_only = self.store.filesystem().options().read_only;
-        let cached_vmo = {
-            let cached = self.node_cache.get_if_cached(object_id);
-            if cached.is_none()
-                && !matches!(
-                    self.store
-                        .tree()
-                        .find_value(&ObjectKey::object(object_id))
-                        .await
-                        .map_err(map_to_status)?,
-                    Some(ObjectValue::Object { .. })
-                )
-            {
-                return Err(zx::Status::NOT_FOUND);
+        let cached_vmo = loop {
+            match self.node_cache.get_if_cached(object_id) {
+                Some(TryOpenResult::Opened(opened)) => break Some(opened),
+                Some(TryOpenResult::VerityTransition(transitioning)) => {
+                    self.wait_for_verity_transition(transitioning).await;
+                }
+                None => {
+                    if !matches!(
+                        self.store
+                            .tree()
+                            .find_value(&ObjectKey::object(object_id))
+                            .await
+                            .map_err(map_to_status)?,
+                        Some(ObjectValue::Object { .. })
+                    ) {
+                        return Err(zx::Status::NOT_FOUND);
+                    }
+                    break None;
+                }
             }
-            cached
         };
 
         // Succeed as a no-op on read-only mounts (after verifying `object_id` exists) to match
@@ -1663,10 +1755,7 @@ impl FxRemoteVolume {
     ) -> Result<(), zx::Status> {
         let (_scope_guard, vmo) =
             self.open_data_vmo_for_mutation(object_id, zx::Status::ALREADY_EXISTS).await?;
-        let res = match vmo.paged_handle() {
-            Some(handle) => handle.enable_verity(options).await.map_err(map_to_status),
-            None => Err(zx::Status::ALREADY_EXISTS),
-        };
+        let res = vmo.enable_verity_inner(options).await.map(|_opened_verity| ());
         drop(vmo);
         res
     }

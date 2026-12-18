@@ -6,8 +6,9 @@ use crate::fuchsia::device::BlockServer;
 use crate::fuchsia::dirent_cache::DirentCacheKey;
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::file::{FlushType, FxFile};
-use crate::fuchsia::node::{FxNode, GetResult, OpenedNode};
+use crate::fuchsia::node::{FxNode, GetResult, OpenedNode, TryOpenResult};
 use crate::fuchsia::symlink::FxSymlink;
+use crate::fuchsia::verity_file::FxFsVerityFile;
 use crate::fuchsia::volume::{FxVolume, PurgeAction, RootDir};
 use anyhow::{Error, bail};
 use either::{Left, Right};
@@ -135,155 +136,186 @@ impl FxDirectory {
                 current_node.into_any().downcast::<FxDirectory>().map_err(|_| FxfsError::NotDir)?;
             let name = path.next().unwrap();
 
-            // Create the transaction here if we might need to create the object so that we have a
-            // lock in place.
-            let keys = lock_keys![LockKey::object(
-                store.store_object_id(),
-                current_dir.directory.object_id()
-            )];
             let create_object = last_segment
                 && matches!(
                     protocols.creation_mode(),
                     vfs::CreationMode::AllowExisting | vfs::CreationMode::Always
                 );
-            let transaction_or_guard = if create_object {
-                Left(store.new_transaction(keys, Options::default()).await?)
-            } else {
-                // When child objects are created, the object is created along with the
-                // directory entry in the same transaction, and so we need to hold a read lock
-                // over the lookup and open calls.
-                Right(fs.lock_manager().read_lock(keys).await)
-            };
-
             let is_casefold = current_dir.directory.dir_type().is_casefold();
-            let child_descriptor = {
-                match self.directory.owner().dirent_cache().lookup(&(
-                    current_dir.object_id(),
-                    name,
-                    is_casefold,
-                )) {
-                    Some(node) => {
-                        let desc = node.object_descriptor();
-                        Some((node, desc))
+            current_node = loop {
+                // Create the transaction here if we might need to create the object so that we have
+                // a lock in place.
+                let keys = lock_keys![LockKey::object(
+                    store.store_object_id(),
+                    current_dir.directory.object_id()
+                )];
+                let transaction_or_guard = if create_object {
+                    Left(store.new_transaction(keys, Options::default()).await?)
+                } else {
+                    // When child objects are created, the object is created along with the
+                    // directory entry in the same transaction, and so we need to hold a read lock
+                    // over the lookup and open calls.
+                    Right(fs.lock_manager().read_lock(keys).await)
+                };
+
+                let child_descriptor = {
+                    match self.directory.owner().dirent_cache().lookup(&(
+                        current_dir.object_id(),
+                        name,
+                        is_casefold,
+                    )) {
+                        Some(node) => {
+                            let desc = node.object_descriptor();
+                            Some((node, desc))
+                        }
+                        None => {
+                            if let Some((object_id, object_descriptor, locked)) =
+                                current_dir.directory.lookup(name).await?
+                            {
+                                let child_node = self
+                                    .volume()
+                                    .get_or_load_node(
+                                        object_id,
+                                        object_descriptor.clone(),
+                                        Some(current_dir.clone()),
+                                    )
+                                    .await?;
+                                // Do not add a locked encrypted child to the dirent cache. That
+                                // way, if a user opens a locked directory, unlocks the directory,
+                                // and then reopens the directory, fxfs does not return the cached
+                                // locked node.
+                                if !locked {
+                                    self.directory.owner().dirent_cache().insert(
+                                        DirentCacheKey::new(
+                                            current_dir.object_id(),
+                                            name.to_owned(),
+                                            is_casefold,
+                                        ),
+                                        child_node.clone(),
+                                    );
+                                }
+                                Some((child_node, object_descriptor))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+
+                match child_descriptor {
+                    Some((child_node, object_descriptor)) => {
+                        if transaction_or_guard.is_left()
+                            && protocols.creation_mode() == vfs::CreationMode::Always
+                        {
+                            bail!(FxfsError::AlreadyExists);
+                        }
+                        if last_segment {
+                            if protocols.create_unnamed_temporary_in_directory_path() {
+                                if !matches!(object_descriptor, ObjectDescriptor::Directory) {
+                                    bail!(FxfsError::WrongType);
+                                }
+                                let dir = child_node
+                                    .into_any()
+                                    .downcast::<FxDirectory>()
+                                    .map_err(|_| FxfsError::Inconsistent)?;
+                                return dir
+                                    .create_unnamed_temporary_file(request.create_attributes())
+                                    .await;
+                            }
+
+                            match object_descriptor {
+                                ObjectDescriptor::Directory => {
+                                    if !protocols.is_node() && !protocols.is_dir_allowed() {
+                                        if protocols.is_file_allowed() {
+                                            bail!(FxfsError::NotFile)
+                                        } else {
+                                            bail!(FxfsError::WrongType)
+                                        }
+                                    }
+                                }
+                                ObjectDescriptor::File => {
+                                    if !protocols.is_node() && !protocols.is_file_allowed() {
+                                        if protocols.is_dir_allowed() {
+                                            bail!(FxfsError::NotDir)
+                                        } else {
+                                            bail!(FxfsError::WrongType)
+                                        }
+                                    }
+                                }
+                                ObjectDescriptor::Symlink => {
+                                    if !protocols.is_node() && !protocols.is_symlink_allowed() {
+                                        bail!(FxfsError::WrongType)
+                                    }
+                                }
+                                ObjectDescriptor::Volume => bail!(FxfsError::Inconsistent),
+                            }
+
+                            // We must make sure to take an open-count whilst we are holding a read
+                            // lock.
+                            match OpenedNode::try_new(child_node) {
+                                TryOpenResult::Opened(opened) => return Ok(opened),
+                                TryOpenResult::VerityTransition(child_node) => {
+                                    // `child_node` is an `FxFile` with `VERITY_TRANSITION` set:
+                                    // either `enable_verity` is in progress or it just finished
+                                    // replacing the cached node with `FxFsVerityFile`. Release the
+                                    // directory lock/transaction before waiting so we do not block
+                                    // unrelated directory operations during Merkle-tree hashing,
+                                    // then wait for the transition (if still active) and retry the
+                                    // lookup to pick up the replacement `FxFsVerityFile` (or the
+                                    // original `FxFile` if `enable_verity` failed and rolled back).
+                                    //
+                                    // We intentionally do not swap a `NodeCache` `Placeholder` in
+                                    // for the `FxFile` during `enable_verity`:
+                                    // - Callers such as `open_file_by_id` and `rename_impl` call
+                                    //   `NodeCache::get_or_reserve(object_id)` while holding
+                                    //   `LockKey::object(object_id)`, whereas `enable_verity`
+                                    //   acquires `LockKey::object(object_id)` for its flush and
+                                    //   verity transactions, which would AB-BA deadlock against a
+                                    //   placeholder.
+                                    // - `NodeCache::get` (used by `unlink` / `rename` commit
+                                    //   callbacks to mark open files `TO_BE_PURGED`) panics if it
+                                    //   encounters a `Placeholder`. Leaving `FxFile` in `NodeCache`
+                                    //   until `commit_with_callback` lets concurrent unlinks mark
+                                    //   it normally and preserves cache state on rollback.
+                                    drop(transaction_or_guard);
+                                    self.volume().wait_for_verity_transition(child_node).await;
+                                    continue;
+                                }
+                            }
+                        }
+                        break child_node;
                     }
                     None => {
-                        if let Some((object_id, object_descriptor, locked)) =
-                            current_dir.directory.lookup(name).await?
-                        {
-                            let child_node = self
-                                .volume()
-                                .get_or_load_node(
-                                    object_id,
-                                    object_descriptor.clone(),
-                                    Some(current_dir.clone()),
+                        if let Left(mut transaction) = transaction_or_guard {
+                            let new_node = current_dir
+                                .create_child(
+                                    &mut transaction,
+                                    name,
+                                    protocols.create_directory(),
+                                    request.create_attributes(),
                                 )
                                 .await?;
-                            // Do not add a locked encrypted child to the dirent cache. That way, if
-                            // a user opens a locked directory, unlocks the directory, and then
-                            // reopens the directory, fxfs does not return the cached locked node.
-                            if !locked {
-                                self.directory.owner().dirent_cache().insert(
-                                    DirentCacheKey::new(
-                                        current_dir.object_id(),
-                                        name.to_owned(),
-                                        is_casefold,
-                                    ),
-                                    child_node.clone(),
-                                );
+                            if let GetResult::Placeholder(p) =
+                                self.volume().cache().get_or_reserve(new_node.object_id()).await
+                            {
+                                return transaction
+                                    .commit_with_callback(|_| {
+                                        p.commit(&new_node);
+                                        current_dir.did_add(name, Some(new_node.clone()));
+                                        // NOTE: We don't take the open count until here in case the
+                                        // transaction fails.
+                                        OpenedNode::new(new_node)
+                                    })
+                                    .await;
+                            } else {
+                                // We created a node, but the object ID was already used in the
+                                // cache, which suggests a object ID was reused (which would either
+                                // be a bug or corruption).
+                                bail!(FxfsError::Inconsistent);
                             }
-                            Some((child_node, object_descriptor))
                         } else {
-                            None
+                            bail!(FxfsError::NotFound);
                         }
-                    }
-                }
-            };
-
-            match child_descriptor {
-                Some((child_node, object_descriptor)) => {
-                    if transaction_or_guard.is_left()
-                        && protocols.creation_mode() == vfs::CreationMode::Always
-                    {
-                        bail!(FxfsError::AlreadyExists);
-                    }
-                    if last_segment {
-                        if protocols.create_unnamed_temporary_in_directory_path() {
-                            if !matches!(object_descriptor, ObjectDescriptor::Directory) {
-                                bail!(FxfsError::WrongType);
-                            }
-                            let dir = child_node
-                                .into_any()
-                                .downcast::<FxDirectory>()
-                                .map_err(|_| FxfsError::Inconsistent)?;
-                            return dir
-                                .create_unnamed_temporary_file(request.create_attributes())
-                                .await;
-                        }
-
-                        match object_descriptor {
-                            ObjectDescriptor::Directory => {
-                                if !protocols.is_node() && !protocols.is_dir_allowed() {
-                                    if protocols.is_file_allowed() {
-                                        bail!(FxfsError::NotFile)
-                                    } else {
-                                        bail!(FxfsError::WrongType)
-                                    }
-                                }
-                            }
-                            ObjectDescriptor::File => {
-                                if !protocols.is_node() && !protocols.is_file_allowed() {
-                                    if protocols.is_dir_allowed() {
-                                        bail!(FxfsError::NotDir)
-                                    } else {
-                                        bail!(FxfsError::WrongType)
-                                    }
-                                }
-                            }
-                            ObjectDescriptor::Symlink => {
-                                if !protocols.is_node() && !protocols.is_symlink_allowed() {
-                                    bail!(FxfsError::WrongType)
-                                }
-                            }
-                            ObjectDescriptor::Volume => bail!(FxfsError::Inconsistent),
-                        }
-                    }
-                    current_node = child_node;
-                    if last_segment {
-                        // We must make sure to take an open-count whilst we are holding a read
-                        // lock.
-                        return Ok(OpenedNode::new(current_node));
-                    }
-                }
-                None => {
-                    if let Left(mut transaction) = transaction_or_guard {
-                        let new_node = current_dir
-                            .create_child(
-                                &mut transaction,
-                                name,
-                                protocols.create_directory(),
-                                request.create_attributes(),
-                            )
-                            .await?;
-                        if let GetResult::Placeholder(p) =
-                            self.volume().cache().get_or_reserve(new_node.object_id()).await
-                        {
-                            return transaction
-                                .commit_with_callback(|_| {
-                                    p.commit(&new_node);
-                                    current_dir.did_add(name, Some(new_node.clone()));
-                                    // NOTE: We don't take the open count until here in case the
-                                    // transaction fails.
-                                    OpenedNode::new(new_node)
-                                })
-                                .await;
-                        } else {
-                            // We created a node, but the object ID was already used in the cache,
-                            // which suggests a object ID was reused (which would either be a bug or
-                            // corruption).
-                            bail!(FxfsError::Inconsistent);
-                        }
-                    } else {
-                        bail!(FxfsError::NotFound);
                     }
                 }
             };
@@ -543,13 +575,22 @@ impl FxDirectory {
     }
 
     async fn flush_cached_file_if_dirty(&self, object_id: u64) -> Result<(), zx::Status> {
-        if let Some(file) = self.volume().cache().get_file(object_id)
-            && file.needs_flush()
-            && let Some(opened) = file.into_opened_node()
-        {
-            FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
+        loop {
+            let Some(file) = self.volume().cache().get_file(object_id) else {
+                return Ok(());
+            };
+            if !file.needs_flush() {
+                return Ok(());
+            }
+            if let Some(opened) = file.clone().into_opened_node() {
+                FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
+                return Ok(());
+            }
+            if !file.is_verity_transition() {
+                return Ok(());
+            }
+            self.volume().wait_for_verity_transition(file).await;
         }
-        Ok(())
     }
 
     async fn link_impl(
@@ -692,16 +733,25 @@ impl FxDirectory {
                 if flushed_src_id != Some(moved_id)
                     && let Ok(file) = moved_node.clone().into_any().downcast::<FxFile>()
                     && file.needs_flush()
-                    && let Some(opened) = file.into_opened_node()
                 {
-                    // Flush dirty data before replacing so a rename-over-existing sequence cannot
-                    // leave a zero-length destination after a power loss. Drop `replace_context`
-                    // (transaction locks and `truncate_guard`) first because
-                    // `PagedObjectHandle::flush` acquires `TruncateGuard` before `LockKey::object`.
-                    drop(replace_context);
-                    FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
-                    flushed_src_id = Some(moved_id);
-                    continue;
+                    if let Some(opened) = file.clone().into_opened_node() {
+                        // Flush dirty data before replacing so a rename-over-existing sequence
+                        // cannot leave a zero-length destination after a power loss. Drop
+                        // `replace_context` (transaction locks and `truncate_guard`) first because
+                        // `PagedObjectHandle::flush` acquires `TruncateGuard` before
+                        // `LockKey::object`.
+                        drop(replace_context);
+                        FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
+                        flushed_src_id = Some(moved_id);
+                        continue;
+                    } else if file.is_verity_transition() {
+                        // An in-flight `enable_verity` is flushing dirty data before committing
+                        // (or rolling back). Drop `replace_context` first so `enable_verity` can
+                        // acquire `LockKey::object`, wait for the transition to finish, and retry.
+                        drop(replace_context);
+                        src_dir.volume().wait_for_verity_transition(moved_node).await;
+                        continue;
+                    }
                 }
 
                 if let ObjectDescriptor::Directory = moved_descriptor {
@@ -881,6 +931,9 @@ impl FxDirectory {
                     let server = BlockServer::new(file, request.take().into_channel());
                     scope.spawn(server.run());
                     Ok(())
+                } else if node.is::<FxFsVerityFile>() {
+                    log::error!("Tried to expose a verified file as a block device.");
+                    Err(zx::Status::NOT_SUPPORTED)
                 } else {
                     Err(zx::Status::NOT_FILE)
                 }
@@ -1231,6 +1284,9 @@ impl VfsDirectory for FxDirectory {
         } else if node.is::<FxFile>() {
             let file = node.downcast::<FxFile>().unwrap_or_else(|_| unreachable!());
             FxFile::create_connection_async(file, scope, flags, object_request).await
+        } else if node.is::<FxFsVerityFile>() {
+            let file = node.downcast::<FxFsVerityFile>().unwrap_or_else(|_| unreachable!());
+            FxFsVerityFile::create_connection_async(file, scope, flags, object_request).await
         } else if node.is::<FxSymlink>() {
             let symlink = node.downcast::<FxSymlink>().unwrap_or_else(|_| unreachable!());
             object_request

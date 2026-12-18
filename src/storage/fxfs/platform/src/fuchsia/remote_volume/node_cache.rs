@@ -4,14 +4,18 @@
 
 use super::FxRemoteVolume;
 use crate::fuchsia::directory::FxDirectory;
+use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::file::FlushType;
-use crate::fuchsia::node::{FxNode, OpenedNode};
+use crate::fuchsia::node::{FxNode, OpenedNode, TryOpenResult};
 use crate::fuchsia::paged_object_handle::{BACKGROUND_FLUSH_THRESHOLD, PagedObjectHandle};
 use crate::fuchsia::pager::{
     MarkDirtyRange, PageInRange, Pager, PagerBacked, PagerPacketReceiverRegistration,
     create_child_vmo, default_page_in,
 };
-use crate::fuchsia::verity_file::{register_verity_handle, unregister_verity_from_driver_pager};
+use crate::fuchsia::verity_file::{
+    try_register_verity_handle, try_register_verity_with_driver_pager,
+    unregister_verity_from_driver_pager,
+};
 use crate::fuchsia::volume::READ_AHEAD_SIZE;
 use anyhow::Error;
 use fidl_fuchsia_io as fio;
@@ -20,17 +24,31 @@ use futures::future::poll_fn;
 use fxfs::filesystem::MAX_FILE_SIZE;
 use fxfs::log::warn;
 use fxfs::object_handle::ReadObjectHandle as _;
+use fxfs::object_store::data_object_handle::FsverityDriverInfo;
 use fxfs::object_store::{
-    DataObjectHandle, KeyManager, ObjectDescriptor, ObjectStore, StoreObjectHandle,
+    DataObjectHandle, HandleOptions, KeyManager, ObjectDescriptor, ObjectStore, StoreObjectHandle,
 };
 use fxfs_macros::ToWeakNode;
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry as HashEntry;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Poll, Waker};
 use storage_device::buffer;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerityTransitionState {
+    None,
+    Transitioning,
+    Replaced,
+}
+
+#[derive(Clone, Copy)]
+struct RemoteVmoState {
+    open_count: u64,
+    verity_transition: VerityTransitionState,
+}
 
 // `RemoteVmo` is already heap-allocated inside `Arc`, and the common case is `Paged`; boxing
 // `PagedObjectHandle` would add an extra allocation to every regular file.
@@ -48,7 +66,7 @@ enum RemoteVmoBacking {
 #[derive(ToWeakNode)]
 pub(super) struct RemoteVmo {
     backing: RemoteVmoBacking,
-    open_count: AtomicU64,
+    state: Mutex<RemoteVmoState>,
     pager_packet_receiver_registration: PagerPacketReceiverRegistration<Self>,
     background_flush_running: AtomicBool,
 }
@@ -71,7 +89,10 @@ impl RemoteVmo {
             vmo.set_name(&zx::Name::new("fxfs-remote-file").unwrap()).unwrap();
             Self {
                 backing: RemoteVmoBacking::Paged(PagedObjectHandle::new(handle, vmo)),
-                open_count: AtomicU64::new(1),
+                state: Mutex::new(RemoteVmoState {
+                    open_count: 1,
+                    verity_transition: VerityTransitionState::None,
+                }),
                 pager_packet_receiver_registration,
                 background_flush_running: AtomicBool::new(false),
             }
@@ -79,11 +100,14 @@ impl RemoteVmo {
     }
 
     /// Creates a driver-paged `RemoteVmo` for an fsverity-enabled file with initial
-    /// `open_count == 1`.
+    /// `open_count == 1`, falling back to a paged `RemoteVmo` if a driver pager is present but
+    /// this file's format or extent count exceeds driver-pager support.
     pub(super) async fn open_verity(
         handle: DataObjectHandle<FxRemoteVolume>,
     ) -> Result<OpenedNode<Self>, Error> {
-        let (mapper_key, vmo, size) = register_verity_handle(&handle).await?;
+        let Some((mapper_key, vmo, size)) = try_register_verity_handle(&handle).await? else {
+            return Ok(Self::new(handle));
+        };
         Ok(OpenedNode(Arc::new_cyclic(|weak| {
             let pager_packet_receiver_registration =
                 handle.owner().pager().register_external_vmo(weak.clone());
@@ -94,11 +118,49 @@ impl RemoteVmo {
                     mapper_key,
                     size,
                 },
-                open_count: AtomicU64::new(1),
+                state: Mutex::new(RemoteVmoState {
+                    open_count: 1,
+                    verity_transition: VerityTransitionState::None,
+                }),
                 pager_packet_receiver_registration,
                 background_flush_running: AtomicBool::new(false),
             }
         })))
+    }
+
+    /// Creates a driver-paged `RemoteVmo` from precomputed [`FsverityDriverInfo`] before
+    /// committing `enable_verity` on an open paged `RemoteVmo`, with initial `open_count == 1`, or
+    /// returns `Ok(None)` if a driver pager is present but this file exceeds driver-pager support.
+    async fn open_verity_with_driver_info(
+        owner: Arc<FxRemoteVolume>,
+        object_id: u64,
+        size: u64,
+        driver_info: Option<FsverityDriverInfo>,
+    ) -> Result<Option<OpenedNode<Self>>, Error> {
+        let Some((mapper_key, vmo)) = try_register_verity_with_driver_pager(
+            owner.store().filesystem().as_ref(),
+            size,
+            driver_info.as_ref(),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let store_handle =
+            StoreObjectHandle::new(owner, object_id, HandleOptions::default(), false);
+        Ok(Some(OpenedNode(Arc::new_cyclic(|weak| {
+            let pager_packet_receiver_registration =
+                store_handle.owner().pager().register_external_vmo(weak.clone());
+            Self {
+                backing: RemoteVmoBacking::Verity { handle: store_handle, vmo, mapper_key, size },
+                state: Mutex::new(RemoteVmoState {
+                    open_count: 1,
+                    verity_transition: VerityTransitionState::None,
+                }),
+                pager_packet_receiver_registration,
+                background_flush_running: AtomicBool::new(false),
+            }
+        }))))
     }
 
     pub(super) fn store_handle(&self) -> &StoreObjectHandle<FxRemoteVolume> {
@@ -120,11 +182,43 @@ impl RemoteVmo {
     }
 
     pub(super) fn is_verity(&self) -> bool {
-        matches!(self.backing, RemoteVmoBacking::Verity { .. })
+        match &self.backing {
+            RemoteVmoBacking::Verity { .. } => true,
+            RemoteVmoBacking::Paged(handle) => handle.uncached_handle().is_verified_file(),
+        }
     }
 
+    #[cfg(test)]
     pub(super) fn open_count(&self) -> u64 {
-        self.open_count.load(Ordering::Acquire)
+        self.state.lock().open_count
+    }
+
+    pub(super) fn is_verity_transition(&self) -> bool {
+        self.state.lock().verity_transition != VerityTransitionState::None
+    }
+
+    fn claim_verity_transition(&self) -> Result<(), zx::Status> {
+        let mut state = self.state.lock();
+        match state.verity_transition {
+            VerityTransitionState::None => {
+                state.verity_transition = VerityTransitionState::Transitioning;
+                Ok(())
+            }
+            VerityTransitionState::Transitioning => Err(zx::Status::UNAVAILABLE),
+            VerityTransitionState::Replaced => Err(zx::Status::ALREADY_EXISTS),
+        }
+    }
+
+    fn commit_verity_transition(&self) {
+        let mut state = self.state.lock();
+        assert_eq!(state.verity_transition, VerityTransitionState::Transitioning);
+        state.verity_transition = VerityTransitionState::Replaced;
+    }
+
+    fn abort_verity_transition(&self) {
+        let mut state = self.state.lock();
+        assert_eq!(state.verity_transition, VerityTransitionState::Transitioning);
+        state.verity_transition = VerityTransitionState::None;
     }
 
     fn is_read_only(&self) -> bool {
@@ -140,6 +234,73 @@ impl RemoteVmo {
 
     fn needs_flush(&self) -> bool {
         self.paged_handle().is_some_and(|handle| handle.needs_flush())
+    }
+
+    pub(super) async fn enable_verity_inner(
+        &self,
+        options: fio::VerificationOptions,
+    ) -> Result<Option<OpenedNode<Self>>, zx::Status> {
+        let Some(handle) = self.paged_handle() else {
+            return Err(zx::Status::ALREADY_EXISTS);
+        };
+        if handle.uncached_handle().is_verified_file() {
+            return Err(zx::Status::ALREADY_EXISTS);
+        }
+        if self.store_handle().store().filesystem().options().read_only {
+            return Err(zx::Status::ACCESS_DENIED);
+        }
+        // Fail fast before `claim_verity_transition()` so calling `enable_verity` on an
+        // already-mapped file does not momentarily block concurrent opens.
+        if handle.vmo().info()?.num_children > 0 {
+            return Err(zx::Status::UNAVAILABLE);
+        }
+
+        let owner = self.owner();
+        let object_id = self.object_id();
+
+        // Atomically transition to `Transitioning` so concurrent opens wait for the transition.
+        self.claim_verity_transition()?;
+        let committed_replacement = AtomicBool::new(false);
+        let transition = scopeguard::guard((), |()| {
+            if committed_replacement.load(Ordering::Relaxed) {
+                // Detach outside `on_commit` (off `commit_mutex` and `LockKey::object`) so
+                // `O(resident_pages)` kernel teardown does not stall concurrent transactions.
+                // `VerityTransitionState::Replaced` already blocks new pager faults in
+                // `try_keep_open`, `is_verity_transition()` blocks concurrent `get_backing_memory`,
+                // and the caller's `OpenedNode` keeps `open_count >= 1` until this guard finishes.
+                self.pager().detach_vmo(self);
+            } else {
+                self.abort_verity_transition();
+            }
+            owner.notify_verity_transition();
+        });
+
+        let opened_verity = handle
+            .enable_verity(
+                options,
+                |driver_info| async move {
+                    let size = handle.uncached_size();
+                    RemoteVmo::open_verity_with_driver_info(
+                        owner.clone(),
+                        object_id,
+                        size,
+                        driver_info,
+                    )
+                    .await
+                },
+                |opened_verity| {
+                    if let Some(opened_verity) = opened_verity {
+                        self.commit_verity_transition();
+                        owner.node_cache.replace(self, &**opened_verity);
+                        committed_replacement.store(true, Ordering::Relaxed);
+                    }
+                },
+            )
+            .await
+            .map_err(map_to_status)?;
+
+        drop(transition);
+        Ok(opened_verity)
     }
 
     pub(super) fn get_child_vmo(&self, flags: fio::VmoFlags) -> Result<zx::Vmo, zx::Status> {
@@ -171,17 +332,30 @@ impl FxNode for RemoteVmo {
     }
 
     fn open_count_add_one(&self) {
-        let prev = self.open_count.fetch_add(1, Ordering::AcqRel);
-        assert!(prev < u64::MAX);
+        let mut state = self.state.lock();
+        state.open_count = state.open_count.checked_add(1).expect("RemoteVmo open count overflow");
     }
 
     fn open_count_sub_one(self: Arc<Self>) {
-        let prev = self.open_count.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0);
-        if prev == 1 {
+        let hit_zero = {
+            let mut state = self.state.lock();
+            debug_assert!(state.open_count > 0);
+            state.open_count -= 1;
+            state.open_count == 0
+        };
+        if hit_zero {
             let owner = self.owner().clone();
             owner.node_cache.on_open_count_zero(self);
         }
+    }
+
+    fn try_open_count_add_one(&self) -> bool {
+        let mut state = self.state.lock();
+        if state.verity_transition != VerityTransitionState::None {
+            return false;
+        }
+        state.open_count = state.open_count.checked_add(1).expect("RemoteVmo open count overflow");
+        true
     }
 
     fn object_descriptor(&self) -> ObjectDescriptor {
@@ -196,22 +370,16 @@ impl FxNode for RemoteVmo {
 #[fxfs_trace::trace]
 impl PagerBacked for RemoteVmo {
     fn try_keep_open(self: Arc<Self>) -> Result<OpenedNode<Self>, Arc<Self>> {
-        let mut old = self.open_count();
-        loop {
-            if old == 0 {
+        {
+            let mut state = self.state.lock();
+            if state.open_count == 0 || state.verity_transition == VerityTransitionState::Replaced {
+                drop(state);
                 return Err(self);
             }
-            assert!(old < u64::MAX);
-            match self.open_count.compare_exchange_weak(
-                old,
-                old + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(OpenedNode(self)),
-                Err(new_value) => old = new_value,
-            }
+            state.open_count =
+                state.open_count.checked_add(1).expect("RemoteVmo open count overflow");
         }
+        Ok(OpenedNode(self))
     }
 
     fn pager(&self) -> &Pager {
@@ -230,7 +398,7 @@ impl PagerBacked for RemoteVmo {
     }
 
     fn page_in(self: Arc<Self>, range: PageInRange<Self>) {
-        if self.is_verity() {
+        if self.paged_handle().is_none() {
             unreachable!("driver-paged verity VMO does not receive Fxfs pager read packets");
         }
         default_page_in(self, range, READ_AHEAD_SIZE);
@@ -255,9 +423,11 @@ impl PagerBacked for RemoteVmo {
             match handle.mark_dirty(range) {
                 Ok(dirty_bytes) => {
                     if dirty_bytes > BACKGROUND_FLUSH_THRESHOLD
+                        && !self.background_flush_running.load(Ordering::Relaxed)
+                        && let TryOpenResult::Opened(opened) = OpenedNode::try_new(self.clone())
                         && !self.background_flush_running.swap(true, Ordering::AcqRel)
                     {
-                        let opened = scopeguard::guard(OpenedNode::new(self.clone()), |opened| {
+                        let opened = scopeguard::guard(opened, |opened| {
                             opened.background_flush_running.store(false, Ordering::Release);
                         });
                         let owner = self.owner().clone();
@@ -352,15 +522,17 @@ impl Drop for RemoteNodePlaceholder<'_> {
 pub(super) enum NodeGetResult<'a> {
     Vmo(OpenedNode<RemoteVmo>),
     Placeholder(RemoteNodePlaceholder<'a>),
+    VerityTransition(Arc<RemoteVmo>),
 }
 
 /// Coordinates node lifecycle, cached `AttributeId::DATA` VMOs, and in-flight reservations per
 /// `object_id` for a remote volume.
 ///
 /// Lock ordering:
+/// - `PagerPacketReceiver::state` -> `RemoteNodeCache::inner` -> `RemoteVmo::state`.
 /// - Never drop an `Arc<RemoteVmo>` while holding `self.inner` (its `Drop` acquires `self.inner`).
-/// - Never acquire `PagerPacketReceiver::file` while holding `self.inner` (`on_zero_children`
-///   acquires `self.inner` while `PagerPacketReceiver::file` is held).
+/// - Never acquire `PagerPacketReceiver::state` while holding `self.inner` (`on_zero_children`
+///   acquires `self.inner` while `PagerPacketReceiver::state` is held).
 pub(super) struct RemoteNodeCache {
     store: Arc<ObjectStore>,
     key_manager: Option<KeyManager>,
@@ -394,7 +566,12 @@ impl RemoteNodeCache {
                     }
                     CacheSlot::Entry { weak, .. } => {
                         if let Some(vmo) = weak.upgrade() {
-                            return Poll::Ready(Ok(NodeGetResult::Vmo(OpenedNode::new(vmo))));
+                            return Poll::Ready(Ok(match OpenedNode::try_new(vmo) {
+                                TryOpenResult::Opened(opened) => NodeGetResult::Vmo(opened),
+                                TryOpenResult::VerityTransition(vmo) => {
+                                    NodeGetResult::VerityTransition(vmo)
+                                }
+                            }));
                         }
                     }
                 }
@@ -409,11 +586,15 @@ impl RemoteNodeCache {
         .await
     }
 
-    pub(super) fn get_if_cached(&self, object_id: u64) -> Option<OpenedNode<RemoteVmo>> {
-        match self.inner.lock().map.get(&object_id) {
-            Some(CacheSlot::Entry { weak, .. }) => weak.upgrade().map(OpenedNode::new),
-            _ => None,
-        }
+    pub(super) fn get_if_cached(&self, object_id: u64) -> Option<TryOpenResult<RemoteVmo>> {
+        let vmo = {
+            let inner = self.inner.lock();
+            match inner.map.get(&object_id) {
+                Some(CacheSlot::Entry { weak, .. }) => weak.upgrade(),
+                _ => None,
+            }
+        }?;
+        Some(OpenedNode::try_new(vmo))
     }
 
     #[cfg(test)]
@@ -443,12 +624,62 @@ impl RemoteNodeCache {
         )
     }
 
+    pub(super) fn is_cached(&self, vmo: &RemoteVmo) -> bool {
+        let inner = self.inner.lock();
+        matches!(
+            inner.map.get(&vmo.object_id()),
+            Some(CacheSlot::Entry { weak, .. }) if std::ptr::eq(weak.as_ptr(), vmo)
+        )
+    }
+
+    pub(super) fn replace(&self, old: &RemoteVmo, replacement: &Arc<RemoteVmo>) {
+        let object_id = old.object_id();
+        let drop_dirty = {
+            let mut inner = self.inner.lock();
+            let drop_dirty = match inner.map.get_mut(&object_id) {
+                Some(CacheSlot::Entry { weak, dirty }) => {
+                    *weak = Arc::downgrade(replacement);
+                    dirty.take()
+                }
+                None => {
+                    inner.map.insert(
+                        object_id,
+                        CacheSlot::Entry { weak: Arc::downgrade(replacement), dirty: None },
+                    );
+                    None
+                }
+                Some(CacheSlot::Placeholder(_)) => {
+                    unreachable!("cannot replace a placeholder slot for object {object_id}");
+                }
+            };
+            if let Some(key_manager) = &self.key_manager {
+                key_manager.evict(object_id);
+            }
+            drop_dirty
+        };
+        drop(drop_dirty);
+    }
+
     fn on_open_count_zero(&self, vmo: Arc<RemoteVmo>) {
         let mut drop_dirty: Option<Arc<RemoteVmo>> = None;
+        let mut abandon_dirty = false;
         {
             let mut inner = self.inner.lock();
-            if vmo.open_count() == 0 {
-                if let Some(CacheSlot::Entry { weak, dirty }) = inner.map.get_mut(&vmo.object_id())
+            // Load `open_count` and `verity_transition` together under `inner.lock()` ->
+            // `vmo.state.lock()` so a concurrent `enable_verity` that reopened `vmo`
+            // (`open_count >= 1`) cannot have its dirty pages discarded.
+            let state = *vmo.state.lock();
+            if state.open_count == 0 {
+                if state.verity_transition == VerityTransitionState::Replaced {
+                    if let Some(CacheSlot::Entry { weak, dirty }) =
+                        inner.map.get_mut(&vmo.object_id())
+                        && weak.as_ptr() == Arc::as_ptr(&vmo)
+                    {
+                        drop_dirty = dirty.take();
+                    }
+                    abandon_dirty = true;
+                } else if let Some(CacheSlot::Entry { weak, dirty }) =
+                    inner.map.get_mut(&vmo.object_id())
                     && weak.as_ptr() == Arc::as_ptr(&vmo)
                 {
                     // Checking `needs_flush()` under `inner.lock()` prevents an ABA race with
@@ -460,6 +691,12 @@ impl RemoteNodeCache {
                     }
                 }
             }
+        }
+        if abandon_dirty
+            && let Some(handle) = vmo.paged_handle()
+            && handle.needs_flush()
+        {
+            handle.forget_dirty_pages();
         }
         drop(drop_dirty);
         drop(vmo);
@@ -513,13 +750,25 @@ impl RemoteNodeCache {
     }
 
     pub(super) fn open_cached_vmos(&self) -> Vec<OpenedNode<RemoteVmo>> {
-        self.inner
-            .lock()
-            .map
-            .values()
-            .filter_map(|slot| match slot {
-                CacheSlot::Entry { weak, .. } => weak.upgrade().map(OpenedNode::new),
-                CacheSlot::Placeholder(_) => None,
+        // Collect live VMOs under `self.inner` and release the lock before filtering or attempting
+        // to open them, since dropping an `Arc<RemoteVmo>` invokes `RemoteNodeCache::remove` which
+        // acquires `self.inner`.
+        let vmos: Vec<Arc<RemoteVmo>> = {
+            let inner = self.inner.lock();
+            inner
+                .map
+                .values()
+                .filter_map(|slot| match slot {
+                    CacheSlot::Entry { weak, .. } => weak.upgrade(),
+                    CacheSlot::Placeholder(_) => None,
+                })
+                .collect()
+        };
+        vmos.into_iter()
+            .filter(|vmo| !vmo.is_verity())
+            .filter_map(|vmo| match OpenedNode::try_new(vmo) {
+                TryOpenResult::Opened(opened) => Some(opened),
+                TryOpenResult::VerityTransition(_) => None,
             })
             .collect()
     }

@@ -86,7 +86,18 @@ impl DirentCache {
     /// Insert an object id for a directory entry.
     pub(crate) fn insert(&self, key: DirentCacheKey, node: Arc<dyn FxNode>) {
         assert_ne!(key.dir_id, INVALID_OBJECT_ID, "Looked up dirent key reserved for timer.");
-        let _dropped = self.inner.lock().insert_internal(key, CacheHolder::Node(node));
+
+        // Check `is_verity_transition` while holding `self.inner.lock()` so this serializes
+        // with `remove_by_object_id` and cannot re-insert an `FxFile` that is transitioning to
+        // `FxFsVerityFile`. Any skipped `node` or evicted entry drops outside the lock.
+        let _dropped = {
+            let mut this = self.inner.lock();
+            if node.is_verity_transition() {
+                None
+            } else {
+                this.insert_internal(key, CacheHolder::Node(node))
+            }
+        };
     }
 
     /// Remove an entry from the cache. Key is (object_id, &filename, is_casefold).

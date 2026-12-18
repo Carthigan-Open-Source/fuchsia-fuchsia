@@ -407,6 +407,9 @@ closed protocol FileBackedVolumeProvider {
     /// `parent_directory_token` is a token obtained via `fuchsia.io.Directory/DeprecatedGetToken`.  The
     /// directory connection must have the `MODIFY_DIRECTORY` right.
     ///
+    /// fs-verity files are not supported, and concurrently modifying or enabling fs-verity on a
+    /// file via `fuchsia.io.File` while it is exposed as a block device is not supported.
+    ///
     /// Errors will be sent as an epitaph on `server_end`.
     strict Open(resource struct {
         parent_directory_token zx.Handle;

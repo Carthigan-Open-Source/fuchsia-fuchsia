@@ -12,6 +12,7 @@ use block_server_testing::DeviceMapper;
 use fidl::endpoints::create_proxy;
 use fxfs::filesystem::{FlushReason, ForceMajor, FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck;
+use fxfs::hooks::Hooks;
 use fxfs::lsm_tree::Query;
 use fxfs::lsm_tree::persistent_layer::SyncPersistentLayer;
 use fxfs::lsm_tree::types::{BoxedLayerIterator, Existence, Item, Layer, LayerIterator};
@@ -525,7 +526,9 @@ async fn test_node_cache_placeholder_contention() {
 
     let p1 = match remote_vol.node_cache.get_or_reserve(file_id).await.unwrap() {
         NodeGetResult::Placeholder(p) => p,
-        NodeGetResult::Vmo(_) => panic!("expected placeholder"),
+        NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+            panic!("expected placeholder")
+        }
     };
 
     let mut waiter_a = std::pin::pin!(remote_vol.node_cache.get_or_reserve(file_id));
@@ -538,7 +541,9 @@ async fn test_node_cache_placeholder_contention() {
     drop(p1);
     let p2 = match waiter_a.await.unwrap() {
         NodeGetResult::Placeholder(p) => p,
-        NodeGetResult::Vmo(_) => panic!("expected replacement placeholder after drop"),
+        NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+            panic!("expected replacement placeholder after drop")
+        }
     };
     assert!(futures::poll!(waiter_b.as_mut()).is_pending());
 
@@ -550,7 +555,9 @@ async fn test_node_cache_placeholder_contention() {
     // Committing `p2` wakes `waiter_b` with a handle to the committed `RemoteVmo`.
     let vmo_b = match waiter_b.await.unwrap() {
         NodeGetResult::Vmo(opened) => opened,
-        NodeGetResult::Placeholder(_) => panic!("expected committed VMO"),
+        NodeGetResult::Placeholder(_) | NodeGetResult::VerityTransition(_) => {
+            panic!("expected committed VMO")
+        }
     };
     assert!(Arc::ptr_eq(&*vmo, &*vmo_b));
 
@@ -597,7 +604,9 @@ async fn test_node_cache_evicts_key_unless_superseded() {
     // Dropping a committed `RemoteVmo` removes its cache slot and evicts its cached key.
     let p0 = match remote_vol.node_cache.get_or_reserve(file_id).await.unwrap() {
         NodeGetResult::Placeholder(p) => p,
-        NodeGetResult::Vmo(_) => panic!("expected placeholder"),
+        NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+            panic!("expected placeholder")
+        }
     };
     let handle0 =
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
@@ -626,7 +635,9 @@ async fn test_node_cache_evicts_key_unless_superseded() {
 
     let p1 = match remote_vol.node_cache.get_or_reserve(file_id).await.unwrap() {
         NodeGetResult::Placeholder(p) => p,
-        NodeGetResult::Vmo(_) => panic!("expected placeholder over dead weak entry"),
+        NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+            panic!("expected placeholder over dead weak entry")
+        }
     };
     let stale_handle =
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
@@ -654,7 +665,9 @@ async fn test_node_cache_evicts_key_unless_superseded() {
     // `store_info`) must not panic in `RemoteNodeCache::remove`.
     let p2 = match remote_vol.node_cache.get_or_reserve(file_id).await.unwrap() {
         NodeGetResult::Placeholder(p) => p,
-        NodeGetResult::Vmo(_) => panic!("expected placeholder"),
+        NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+            panic!("expected placeholder")
+        }
     };
     let after_lock_handle =
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
@@ -2092,7 +2105,9 @@ async fn test_concurrent_fidl_requests_do_not_head_of_line_block() {
 
     let placeholder = match env.remote_vol.node_cache.get_or_reserve(slow_id).await.unwrap() {
         NodeGetResult::Placeholder(p) => p,
-        NodeGetResult::Vmo(_) => panic!("expected placeholder for slow_id"),
+        NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+            panic!("expected placeholder for slow_id")
+        }
     };
 
     let mut slow_fut = std::pin::pin!(env.proxy.get_backing_memory(slow_id, fio::VmoFlags::READ));
@@ -2120,7 +2135,9 @@ async fn test_close_and_terminate_drain_in_flight_rpcs() {
         let file_id = env.create_file("close_drain").await;
         let placeholder = match env.remote_vol.node_cache.get_or_reserve(file_id).await.unwrap() {
             NodeGetResult::Placeholder(p) => p,
-            NodeGetResult::Vmo(_) => panic!("expected placeholder"),
+            NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+                panic!("expected placeholder")
+            }
         };
 
         let mut trunc_fut = std::pin::pin!(env.proxy.truncate(file_id, 1234));
@@ -2154,7 +2171,9 @@ async fn test_close_and_terminate_drain_in_flight_rpcs() {
         let file_id = env.create_file("terminate_drain").await;
         let placeholder = match env.remote_vol.node_cache.get_or_reserve(file_id).await.unwrap() {
             NodeGetResult::Placeholder(p) => p,
-            NodeGetResult::Vmo(_) => panic!("expected placeholder"),
+            NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+                panic!("expected placeholder")
+            }
         };
 
         let mut trunc_fut = std::pin::pin!(env.proxy.truncate(file_id, 2345));
@@ -2446,7 +2465,7 @@ async fn test_remote_vmo_operations_preserve_timestamps() {
         }
     }
 
-    let env = TestEnv::new().await;
+    let env = TestEnv::new_with_driver_pager().await;
 
     let file_a = create_file_with_timestamps(
         &env.store,
@@ -2684,8 +2703,11 @@ async fn test_remote_volume_page_fault_and_refault_metrics() {
     assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), 0);
 
     // Simulate kernel eviction and resupply of chunk 0 via `PagerBacked::page_in`.
-    let cached_remote_vmo =
-        remote_volume.node_cache.get_if_cached(object_id).expect("expected cached RemoteVmo");
+    let TryOpenResult::Opened(cached_remote_vmo) =
+        remote_volume.node_cache.get_if_cached(object_id).expect("expected cached RemoteVmo")
+    else {
+        panic!("expected opened RemoteVmo");
+    };
     cached_remote_vmo.0.clone().page_in(PageInRange::new(
         0..page_size_bytes,
         cached_remote_vmo.dup(),
@@ -4563,4 +4585,346 @@ async fn test_get_layer_set_clears_matching_pending_layer_set() {
 
     drop((layer_set, next_set));
     env.close_and_fsck().await;
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_remote_volume_enable_verity_with_internal_refs_and_cache_sweep() {
+    let (fs, mapper) = format_test_fs_with_driver_pager(16384).await;
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.new_volume("test_remote_internal_refs", Default::default()).await.unwrap();
+
+    let mut transaction =
+        store.new_transaction(LockKeys::default(), Options::default()).await.unwrap();
+    let handle =
+        ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+            .await
+            .unwrap();
+    let object_id = handle.object_id();
+    transaction.commit().await.unwrap();
+    drop(handle);
+
+    let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
+    let (proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+    remote_vol.serve(server_end.into_stream());
+
+    let write_vmo = proxy
+        .get_backing_memory(object_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+        .await
+        .unwrap()
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_backing_memory failed");
+
+    let payload = b"remote volume verity with internal refs";
+    let write_vmo = fasync::unblock(move || {
+        let stream = zx::Stream::create(
+            zx::StreamOptions::MODE_READ | zx::StreamOptions::MODE_WRITE,
+            &write_vmo,
+            0,
+        )
+        .expect("Stream::create failed");
+        stream.write_at(zx::StreamWriteOptions::empty(), 0, payload).expect("stream write failed");
+        write_vmo
+    })
+    .await;
+
+    // Hold internal references matching `flush_all`/`minimize_memory` (`open_cached_vmos`) and an
+    // in-flight pager request (`try_keep_open`).
+    let cached_nodes = remote_vol.node_cache.open_cached_vmos();
+    assert_eq!(cached_nodes.len(), 1);
+    let old_vmo = (*cached_nodes[0]).clone();
+    let pager_ref = old_vmo.clone().try_keep_open().ok().expect("try_keep_open failed");
+
+    let verity_options = fio::VerificationOptions {
+        hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+        salt: Some(vec![1, 2, 3, 4]),
+        ..Default::default()
+    };
+
+    // `enable_verity` must fail with `UNAVAILABLE` while a child VMO is still alive.
+    assert_eq!(
+        proxy
+            .enable_verity(object_id, &verity_options)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::UNAVAILABLE)
+    );
+    drop(write_vmo);
+
+    // Once all child VMOs are dropped, `enable_verity` must succeed even while concurrent internal
+    // `OpenedNode` references are held.
+    proxy
+        .enable_verity(object_id, &verity_options)
+        .await
+        .unwrap()
+        .map_err(zx::Status::err_from_raw)
+        .expect("enable_verity must succeed despite internal refs");
+
+    // Duplicating an existing `OpenedNode` after `verity_transition` is `Replaced` must not panic.
+    let pager_ref_dup = pager_ref.dup();
+    drop(pager_ref_dup);
+
+    // Late flushes on the replaced `RemoteVmo` must no-op cleanly.
+    cached_nodes[0]
+        .paged_handle()
+        .unwrap()
+        .flush(FlushType::Sync)
+        .await
+        .expect("late flush should no-op");
+
+    // `open_cached_vmos` must skip the verity `RemoteVmo` cleanly without deadlocking even when
+    // releasing `Arc<RemoteVmo>` outside `self.inner.lock()`.
+    assert!(remote_vol.node_cache.open_cached_vmos().is_empty());
+
+    // Fetch the driver-paged VMO via `GetBackingMemory` and verify the data reads back.
+    let verity_vmo = proxy
+        .get_backing_memory(object_id, fio::VmoFlags::READ)
+        .await
+        .unwrap()
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_backing_memory after enable_verity failed");
+    let read_bytes = fasync::unblock(move || {
+        let mut buf = vec![0u8; payload.len()];
+        verity_vmo.read(&mut buf, 0).expect("verity VMO read failed");
+        buf
+    })
+    .await;
+    assert_eq!(&read_bytes, payload);
+
+    drop(pager_ref);
+    drop(cached_nodes);
+    drop(old_vmo);
+
+    // Exercise `open_cached_vmos` again while the verity `RemoteVmo` is closed.
+    assert!(remote_vol.node_cache.open_cached_vmos().is_empty());
+
+    proxy.close().await.unwrap().unwrap();
+    remote_vol.wait().await;
+    fs.close().await.expect("close failed");
+    mapper.close().await;
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
+    let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+    let mapper = DeviceMapper::new((*device).clone()).expect("DeviceMapper::new");
+    let driver_pager =
+        Arc::new(DriverPagerImpl::new(mapper.proxy()).await.expect("DriverPagerImpl::new"));
+    let (mut hooks, fs_hooks) = Hooks::new();
+    let fs = FxFilesystemBuilder::new()
+        .driver_pager(Some(driver_pager))
+        .hooks(fs_hooks)
+        .format(device)
+        .await
+        .unwrap();
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol
+        .new_volume("test_remote_wait_verity_transition", Default::default())
+        .await
+        .unwrap();
+
+    let mut transaction =
+        store.new_transaction(LockKeys::default(), Options::default()).await.unwrap();
+    let handle1 =
+        ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+            .await
+            .unwrap();
+    let commit_oid = handle1.object_id();
+    let handle2 =
+        ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+            .await
+            .unwrap();
+    let rollback_oid = handle2.object_id();
+    transaction.commit().await.unwrap();
+    drop((handle1, handle2));
+
+    let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
+    let (proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+    remote_vol.serve(server_end.into_stream());
+
+    let verity_options = fio::VerificationOptions {
+        hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+        salt: Some(vec![9, 8, 7, 6]),
+        ..Default::default()
+    };
+
+    // Write and flush both files so `enable_verity` enters its verity commit without needing an
+    // earlier flush transaction while `lock_commits()` is held.
+    let payload_commit = b"remote volume wait_for_verity_transition commit";
+    let payload_rollback = b"remote volume wait_for_verity_transition rollback";
+    let mut cached_vmos = Vec::new();
+    for (oid, payload) in [(commit_oid, &payload_commit[..]), (rollback_oid, &payload_rollback[..])]
+    {
+        let write_vmo = proxy
+            .get_backing_memory(oid, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        let data = payload.to_vec();
+        let write_vmo = fasync::unblock(move || {
+            let stream = zx::Stream::create(
+                zx::StreamOptions::MODE_READ | zx::StreamOptions::MODE_WRITE,
+                &write_vmo,
+                0,
+            )
+            .expect("Stream::create failed");
+            stream.write_at(zx::StreamWriteOptions::empty(), 0, &data).expect("stream write");
+            write_vmo
+        })
+        .await;
+        proxy.sync(oid).await.unwrap().map_err(zx::Status::err_from_raw).expect("sync failed");
+        let vmo_arc = {
+            let opened = remote_vol.node_cache.open_cached_vmos();
+            opened
+                .into_iter()
+                .find(|v| v.object_id() == oid)
+                .map(|v| (*v).clone())
+                .expect("expected cached RemoteVmo")
+        };
+        drop(write_vmo);
+        while vmo_arc.open_count() > 0 {
+            fasync::Timer::new(Duration::from_millis(1)).await;
+        }
+        cached_vmos.push(vmo_arc);
+    }
+    let rollback_vmo = cached_vmos.pop().expect("rollback_vmo");
+    let commit_vmo = cached_vmos.pop().expect("commit_vmo");
+
+    // Part 1: Pause `enable_verity` before commit and verify concurrent `GetBackingMemory`
+    // (READ and WRITE), `Sync`, and `Truncate` wait in `wait_for_verity_transition`, then observe
+    // the committed driver-paged verity VMO once released.
+    {
+        let commit_guard = fs.lock_commits().await;
+        let enable_fut = proxy.enable_verity(commit_oid, &verity_options);
+        let enable_task = fasync::Task::spawn(async move {
+            enable_fut.await.unwrap().map_err(zx::Status::err_from_raw)
+        });
+
+        while !commit_vmo.is_verity_transition() {
+            fasync::Timer::new(Duration::from_millis(1)).await;
+        }
+
+        // Pre-commit `try_keep_open` must succeed while `Transitioning` (and fail once `Replaced`).
+        let pre_commit_pager_ref =
+            commit_vmo.clone().try_keep_open().ok().expect("pre-commit try_keep_open should work");
+        drop(pre_commit_pager_ref);
+
+        let mut get_read_fut = pin!(proxy.get_backing_memory(commit_oid, fio::VmoFlags::READ));
+        let mut get_write_fut =
+            pin!(proxy.get_backing_memory(commit_oid, fio::VmoFlags::READ | fio::VmoFlags::WRITE));
+        let mut sync_fut = pin!(proxy.sync(commit_oid));
+        let mut truncate_fut = pin!(proxy.truncate(commit_oid, 0));
+
+        assert!(futures::poll!(&mut get_read_fut).is_pending());
+        assert!(futures::poll!(&mut get_write_fut).is_pending());
+        assert!(futures::poll!(&mut sync_fut).is_pending());
+        assert!(futures::poll!(&mut truncate_fut).is_pending());
+
+        // Give the server tasks time to enter `wait_for_verity_transition` and verify they remain
+        // parked until `enable_verity` finishes.
+        fasync::Timer::new(Duration::from_millis(20)).await;
+        assert!(futures::poll!(&mut get_read_fut).is_pending());
+        assert!(futures::poll!(&mut get_write_fut).is_pending());
+        assert!(futures::poll!(&mut sync_fut).is_pending());
+        assert!(futures::poll!(&mut truncate_fut).is_pending());
+
+        drop(commit_guard);
+
+        enable_task.await.expect("enable_verity commit should succeed");
+        assert!(commit_vmo.clone().try_keep_open().is_err());
+
+        let verity_vmo = get_read_fut
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("parked GetBackingMemory(READ) should succeed");
+        let read_bytes = fasync::unblock(move || {
+            let mut buf = vec![0u8; payload_commit.len()];
+            verity_vmo.read(&mut buf, 0).expect("verity VMO read failed");
+            buf
+        })
+        .await;
+        assert_eq!(&read_bytes, payload_commit);
+
+        assert_eq!(
+            get_write_fut.await.unwrap().map_err(zx::Status::err_from_raw),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+        sync_fut
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("parked Sync should succeed");
+        assert_eq!(
+            truncate_fut.await.unwrap().map_err(zx::Status::err_from_raw),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+    }
+
+    // Part 2: Fail `enable_verity` on commit and verify parked `GetBackingMemory(READ | WRITE)`
+    // and `Truncate` waiters unblock on `abort_verity_transition` and succeed on the restored file.
+    {
+        let fail_next_commit = Arc::new(AtomicBool::new(true));
+        let fail_flag = fail_next_commit.clone();
+        hooks.set_pre_commit(move |_| {
+            if fail_flag.swap(false, Ordering::Relaxed) {
+                return Err(anyhow!(FxfsError::NoSpace));
+            }
+            Ok(())
+        });
+
+        // Hold `LockKey::object` so `enable_verity` parks in `VerityTransitionState::Transitioning`
+        // before attempting its transaction commit (and hitting `pre_commit`).
+        let lock_txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), rollback_oid)],
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        let enable_fut = proxy.enable_verity(rollback_oid, &verity_options);
+        let enable_task = fasync::Task::spawn(async move {
+            enable_fut.await.unwrap().map_err(zx::Status::err_from_raw)
+        });
+
+        while !rollback_vmo.is_verity_transition() {
+            fasync::Timer::new(Duration::from_millis(1)).await;
+        }
+
+        let mut get_write_fut = pin!(
+            proxy.get_backing_memory(rollback_oid, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+        );
+        let mut truncate_fut = pin!(proxy.truncate(rollback_oid, 16));
+
+        assert!(futures::poll!(&mut get_write_fut).is_pending());
+        assert!(futures::poll!(&mut truncate_fut).is_pending());
+        fasync::Timer::new(Duration::from_millis(20)).await;
+        assert!(futures::poll!(&mut get_write_fut).is_pending());
+        assert!(futures::poll!(&mut truncate_fut).is_pending());
+
+        drop(lock_txn);
+
+        assert_eq!(enable_task.await, Err(zx::Status::NO_SPACE));
+        assert!(!fail_next_commit.load(Ordering::Relaxed));
+        assert!(!rollback_vmo.is_verity_transition());
+
+        let restored_vmo = get_write_fut
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("parked GetBackingMemory(WRITE) should succeed after rollback");
+        truncate_fut
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("parked Truncate should succeed after rollback");
+        drop(restored_vmo);
+    }
+
+    drop((commit_vmo, rollback_vmo));
+    proxy.close().await.unwrap().unwrap();
+    remote_vol.wait().await;
+    fs.close().await.expect("close failed");
+    mapper.close().await;
 }

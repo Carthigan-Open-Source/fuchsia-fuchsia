@@ -16,6 +16,7 @@ use fxfs::filesystem::{MAX_FILE_SIZE, TruncateGuard};
 use fxfs::log::*;
 use fxfs::object_handle::{ObjectHandle, ObjectProperties, ReadObjectHandle};
 use fxfs::object_store::allocator::{Allocator, Reservation, ReservationOwner};
+use fxfs::object_store::data_object_handle::FsverityDriverInfo;
 use fxfs::object_store::transaction::{
     LockKey, Options, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT, Transaction, lock_keys,
 };
@@ -704,13 +705,19 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         self.owner().pager()
     }
 
-    pub async fn enable_verity(&self, options: fio::VerificationOptions) -> Result<(), Error> {
-        // `read_only` MUST be set before acquiring `truncate_guard`. Acquiring and releasing
-        // `truncate_guard` acts as a barrier ensuring any in-flight `truncate()` or `allocate()`
-        // completes first, and any subsequent `truncate()` or `allocate()` will observe
-        // `read_only == true` under `truncate_guard` and fail.
+    pub async fn enable_verity<T, Fut>(
+        &self,
+        options: fio::VerificationOptions,
+        prepare: impl FnOnce(Option<FsverityDriverInfo>) -> Fut,
+        on_commit: impl FnOnce(&T) + Send,
+    ) -> Result<T, Error>
+    where
+        T: Send,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        // Fast-path pre-check before acquiring `truncate_guard`.
         {
-            let mut inner = self.inner.lock();
+            let inner = self.inner.lock();
             if inner.read_only {
                 if self.handle.is_verified_file() {
                     bail!(FxfsError::AlreadyExists);
@@ -718,23 +725,61 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
                     bail!(FxfsError::Unavailable);
                 }
             }
-            inner.read_only = true;
+            if self.vmo.info()?.num_children > 0 {
+                bail!(FxfsError::Unavailable);
+            }
+            if self.get_size() > 0 && self.store().filesystem().driver_pager().is_none() {
+                bail!(FxfsError::NotSupported);
+            }
         }
-        let guard = scopeguard::guard((), |()| {
-            self.inner.lock().read_only = false;
-        });
-        {
+        // Acquire `truncate_guard` before setting `inner.read_only = true` so a concurrent
+        // `flush(FlushType::Sync)` cannot observe `read_only == true` and return `Ok(())` while
+        // dirty pages are still unflushed. Declare `flush_guard` *after* `truncate_guard` so on
+        // flush error or cancellation `read_only` is reset before `truncate_guard` is released.
+        let guard = {
             let store = self.handle.store();
             let fs = store.filesystem();
             let truncate_guard =
                 fs.truncate_guard(store.store_object_id(), self.handle.object_id()).await;
-            self.flush_locked(&truncate_guard, FlushType::Sync)
+            {
+                let mut inner = self.inner.lock();
+                if inner.read_only {
+                    if self.handle.is_verified_file() {
+                        bail!(FxfsError::AlreadyExists);
+                    } else {
+                        bail!(FxfsError::Unavailable);
+                    }
+                }
+                if self.vmo.info()?.num_children > 0 {
+                    bail!(FxfsError::Unavailable);
+                }
+                if self.get_size() > 0 && self.store().filesystem().driver_pager().is_none() {
+                    bail!(FxfsError::NotSupported);
+                }
+                inner.read_only = true;
+            }
+            let flush_guard = scopeguard::guard((), |()| {
+                if !self.handle.is_verified_file() {
+                    self.inner.lock().read_only = false;
+                }
+            });
+            self.flush_locked_inner(&truncate_guard, FlushType::Sync, true)
                 .await
                 .inspect_err(|error| error!(error:?; "Failed to flush"))?;
+            flush_guard
+        };
+
+        if self.vmo.info()?.num_children > 0 {
+            bail!(FxfsError::Unavailable);
         }
-        self.handle.enable_verity(options).await?;
+        let prepared =
+            self.handle.enable_verity_with_driver_info(options, prepare, on_commit).await?;
         scopeguard::ScopeGuard::into_inner(guard);
-        Ok(())
+        // Drain any pre-commit `ZX_PAGER_VMO_READ` tasks (including read-ahead chunks) after
+        // `on_commit` has transitioned the node to `Replaced` (so no new pager requests can start
+        // on the replaced VMO) and before `enable_verity` detaches the VMO or returns.
+        Pager::page_in_barrier().await;
+        Ok(prepared)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -1235,8 +1280,21 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         truncate_guard: &TruncateGuard<'a>,
         flush_type: FlushType,
     ) -> Result<(), Error> {
+        self.flush_locked_inner(truncate_guard, flush_type, false).await
+    }
+
+    async fn flush_locked_inner<'a>(
+        &self,
+        truncate_guard: &TruncateGuard<'a>,
+        flush_type: FlushType,
+        allow_read_only: bool,
+    ) -> Result<(), Error> {
         {
             let mut inner = self.inner.lock();
+            if !allow_read_only && inner.read_only {
+                return Ok(());
+            }
+
             // Before setting `flushing` to true, double check that a flush is actually required
             // (whilst a lock is held).  We do this because `needs_flush` checks `flushing` and will
             // return `true` whilst we are flushing.
@@ -5862,7 +5920,10 @@ mod tests {
                 salt: Some(vec![0u8; 8]),
                 ..Default::default()
             };
-            handle.enable_verity(verity_opts).await.expect("enable_verity failed");
+            handle
+                .enable_verity(verity_opts, |_| async { Ok(()) }, |_| {})
+                .await
+                .expect("enable_verity failed");
             assert!(handle.is_read_only());
             assert!(FxfsError::AccessDenied.matches(&handle.allocate(0..8192).await.unwrap_err()));
             assert_eq!(handle.get_size(), 4096);

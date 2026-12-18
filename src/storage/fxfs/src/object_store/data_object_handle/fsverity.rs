@@ -5,15 +5,18 @@
 use crate::drop_event::DropEvent;
 use crate::errors::FxfsError;
 use crate::lsm_tree::merge::Merger;
+use crate::lsm_tree::types::Item;
 use crate::object_handle::{ObjectHandle, ReadObjectHandle};
 use crate::object_store::data_object_handle::{
     AllocatedRanges, DataObjectHandle, DataObjectState, FileExtent,
 };
 use crate::object_store::extent_record::{ExtentMode, ExtentValue};
-use crate::object_store::object_record::{AttributeKey, FsverityMetadata, ObjectKey, ObjectValue};
-use crate::object_store::transaction::{AssocObj, Mutation};
+use crate::object_store::object_record::{
+    AttributeKey, FsverityMetadata, ObjectKey, ObjectKeyData, ObjectValue,
+};
+use crate::object_store::transaction::{AssocObj, Mutation, ObjectStoreMutation, Transaction};
 use crate::object_store::{
-    AttributeId, FxfsDataKey, LocalHandleOwner, RootDigest, VOLUME_DATA_KEY_ID,
+    AttributeId, FxfsDataKey, LocalHandleOwner, RootDigest, StoreObjectHandle, VOLUME_DATA_KEY_ID,
 };
 use crate::range::RangeExt;
 use anyhow::{Error, anyhow, bail, ensure};
@@ -516,9 +519,44 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// ObjectValue::VerifiedAttribute, which stores the `descriptor` inline.
     #[trace]
     pub async fn enable_verity(&self, options: fio::VerificationOptions) -> Result<(), Error> {
+        self.enable_verity_impl(options, false, |_| async { Ok(()) }, |_| {}).await
+    }
+
+    /// Like [`Self::enable_verity`], but collects [`FsverityDriverInfo`] from the uncommitted
+    /// transaction and runs `prepare` before committing, then invokes `on_commit` synchronously
+    /// inside `Transaction::commit_with_callback` while holding the object write lock.
+    ///
+    /// If `prepare` or the final commit fails, the transaction is aborted and `on_commit` is never
+    /// called.
+    #[trace]
+    pub async fn enable_verity_with_driver_info<T, Fut>(
+        &self,
+        options: fio::VerificationOptions,
+        prepare: impl FnOnce(Option<FsverityDriverInfo>) -> Fut,
+        on_commit: impl FnOnce(&T) + Send,
+    ) -> Result<T, Error>
+    where
+        T: Send,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        self.enable_verity_impl(options, true, prepare, on_commit).await
+    }
+
+    async fn enable_verity_impl<T, Fut>(
+        &self,
+        options: fio::VerificationOptions,
+        collect_driver_info: bool,
+        prepare: impl FnOnce(Option<FsverityDriverInfo>) -> Fut,
+        on_commit: impl FnOnce(&T) + Send,
+    ) -> Result<T, Error>
+    where
+        T: Send,
+        Fut: Future<Output = Result<T, Error>>,
+    {
         // Driver-paged fsverity currently requires 4KiB blocks; reject unsupported block sizes
         // here rather than enabling verity on files that cannot be served by the driver pager.
         ensure!(self.block_size() == BlockSize::SIZE_4KIB, FxfsError::NotSupported);
+
         self.set_fsverity_state_started()?;
         let state_guard = scopeguard::guard((), |()| {
             self.reset_fsverity_state();
@@ -575,7 +613,8 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             .handle
             .write_new_attr(transaction, AttributeId::FSVERITY_MERKLE, &merkle_tree)
             .await?;
-        let fsverity_metadata = FsverityMetadata::F2fs(0..merkle_tree.len() as u64);
+        let metadata_size = merkle_tree.len() as u64;
+        let fsverity_metadata = FsverityMetadata::F2fs(0..metadata_size);
         let descriptor_decoded =
             FsVerityDescriptor::new(&merkle_tree[..], self.block_size().get() as usize)?;
         let descriptor = FsverityStateInner {
@@ -593,9 +632,82 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             ),
             AssocObj::Borrowed(self),
         );
-        transaction.commit().await?;
+
+        let driver_info = if collect_driver_info {
+            self.handle
+                .collect_fsverity_driver_info(
+                    self.attribute_id(),
+                    self.get_size(),
+                    metadata_size,
+                    Some(&transaction),
+                )
+                .await?
+        } else {
+            None
+        };
+        let prepared = prepare(driver_info).await?;
+        let prepared = transaction
+            .commit_with_callback(move |_| {
+                on_commit(&prepared);
+                prepared
+            })
+            .await?;
         scopeguard::ScopeGuard::into_inner(state_guard);
-        Ok(())
+        Ok(prepared)
+    }
+
+    /// Returns the number of 4 KiB blocks in this verified file's `FsverityMetadata::F2fs(0..end)`
+    /// metadata attribute (`Some(0)` for an empty verified file), or `None` if the file is not
+    /// verified or does not use block-aligned 4 KiB `F2fs` metadata starting at offset 0.
+    pub fn fsverity_f2fs_metadata_blocks(&self) -> Option<u32> {
+        if !self.is_verified_file() {
+            return None;
+        }
+        if self.get_size() == 0 {
+            return Some(0);
+        }
+        let block_size = self.block_size();
+        if block_size != BlockSize::SIZE_4KIB {
+            return None;
+        }
+        let state = self.state.lock();
+        let metadata = match &*state {
+            DataObjectState::Verity(inner) => &inner.metadata,
+            DataObjectState::VerityUnloaded(metadata, _) => metadata.as_ref(),
+            _ => return None,
+        };
+        match metadata {
+            FsverityMetadata::F2fs(range)
+                if range.start == 0 && range.end > 0 && block_size.is_aligned(range.end) =>
+            {
+                u32::try_from(range.end / block_size.get()).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns whether this verified file uses a metadata and encryption key format supported by
+    /// the block driver pager (`4 KiB` blocks, `FsverityMetadata::F2fs(0..end)` within
+    /// `max_metadata_size` or empty file, and unencrypted or two-key `EncryptionKey::Fxfs`).
+    ///
+    /// Does not unwrap keys, so this can be called on locked fscrypt files without failing. Legacy
+    /// pre-v69 `FxfsSingleKey`, `FscryptInoLblk*`, oversized metadata, and
+    /// `FsverityMetadata::Internal` files return `Ok(false)` so callers can fall back to in-process
+    /// verification.
+    ///
+    /// TODO(https://fxbug.dev/596715773): Remove fallback once single-key XTS is removed (and
+    /// inline-encrypted fsverity is supported by the driver pager).
+    pub async fn supports_driver_fsverity(&self, max_metadata_size: u64) -> Result<bool, Error> {
+        let Some(metadata_blocks) = self.fsverity_f2fs_metadata_blocks() else {
+            return Ok(false);
+        };
+        if metadata_blocks == 0 {
+            return Ok(true);
+        }
+        if u64::from(metadata_blocks) * self.block_size().get() > max_metadata_size {
+            return Ok(false);
+        }
+        self.handle.has_fxfs_two_key().await
     }
 
     /// Returns data and Merkle extent mappings needed to register this verified file with the block
@@ -603,39 +715,44 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// by the driver pager (e.g. non-4KiB blocks, empty file, legacy/F2FS-offset verity metadata,
     /// or inline encryption).
     pub async fn fsverity_driver_info(&self) -> Result<Option<FsverityDriverInfo>, Error> {
-        // Driver-paged fsverity currently requires 4KiB blocks.
-        let block_size = self.block_size();
-        if block_size != BlockSize::SIZE_4KIB {
-            return Ok(None);
-        }
-
         // Check `DataObjectState` first. Once a file reaches `Verity`, its size, data extents,
         // Merkle attribute extents, and encryption key are immutable for the lifetime of the
         // object, so we can query the LSM tree without acquiring `LockKey::object` (which callers
         // such as `FxVolume::open_file_by_id` may already hold as a non-reentrant read lock).
-        let metadata_size = {
-            let state = self.state.lock();
-            let metadata = match &*state {
-                DataObjectState::Verity(inner) => &inner.metadata,
-                DataObjectState::VerityUnloaded(metadata, _) => metadata.as_ref(),
-                _ => return Ok(None),
-            };
-            match metadata {
-                FsverityMetadata::F2fs(range)
-                    if range.start == 0 && range.end > 0 && block_size.is_aligned(range.end) =>
-                {
-                    range.end
-                }
-                _ => return Ok(None),
-            }
+        let Some(metadata_blocks) = self.fsverity_f2fs_metadata_blocks() else {
+            return Ok(None);
         };
+        if metadata_blocks == 0 {
+            return Ok(None);
+        }
+        let metadata_size = u64::from(metadata_blocks) * self.block_size().get();
+        self.handle
+            .collect_fsverity_driver_info(self.attribute_id(), self.get_size(), metadata_size, None)
+            .await
+    }
+}
 
-        let size = self.get_size();
-        if size == 0 {
+impl<S: LocalHandleOwner> StoreObjectHandle<S> {
+    /// Collects [`FsverityDriverInfo`] for `size` bytes of `data_attribute_id` and `metadata_size`
+    /// bytes of `AttributeId::FSVERITY_MERKLE`, folding in any uncommitted Merkle extent mutations
+    /// staged in `transaction` when called before committing `enable_verity`.
+    pub async fn collect_fsverity_driver_info(
+        &self,
+        data_attribute_id: AttributeId,
+        size: u64,
+        metadata_size: u64,
+        transaction: Option<&Transaction<'_>>,
+    ) -> Result<Option<FsverityDriverInfo>, Error> {
+        let block_size = self.block_size();
+        if block_size != BlockSize::SIZE_4KIB
+            || size == 0
+            || metadata_size == 0
+            || !block_size.is_aligned(metadata_size)
+        {
             return Ok(None);
         }
 
-        let (expected_key_id, raw_key) = match self.handle.unwrap_fxfs_data_key().await? {
+        let (expected_key_id, raw_key) = match self.unwrap_fxfs_data_key().await? {
             FxfsDataKey::Unencrypted => (VOLUME_DATA_KEY_ID, None),
             FxfsDataKey::Encrypted { key_id, key } => (key_id, Some(key)),
             FxfsDataKey::Unsupported => return Ok(None),
@@ -647,7 +764,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         let Some(data_extents) = self
             .collect_driver_extents(
                 &mut merger,
-                self.attribute_id(),
+                data_attribute_id,
                 aligned_data_size,
                 expected_key_id,
             )
@@ -655,7 +772,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         else {
             return Ok(None);
         };
-        let Some(metadata_extents) = self
+        let Some(mut metadata_extents) = self
             .collect_driver_extents(
                 &mut merger,
                 AttributeId::FSVERITY_MERKLE,
@@ -666,6 +783,46 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         else {
             return Ok(None);
         };
+
+        if let Some(transaction) = transaction {
+            let store_object_id = self.store().store_object_id();
+            for txn_mutation in transaction.mutations() {
+                if txn_mutation.object_id != store_object_id {
+                    continue;
+                }
+                if let Mutation::ObjectStore(ObjectStoreMutation {
+                    item:
+                        Item {
+                            key:
+                                ObjectKey {
+                                    object_id,
+                                    data:
+                                        ObjectKeyData::Attribute(
+                                            AttributeId::FSVERITY_MERKLE,
+                                            AttributeKey::Extent(extent_key),
+                                        ),
+                                },
+                            value: ObjectValue::Extent(extent_value),
+                            ..
+                        },
+                    ..
+                }) = &txn_mutation.mutation
+                {
+                    if *object_id != self.object_id() || extent_key.start >= metadata_size {
+                        continue;
+                    }
+                    if !self.push_driver_extent(
+                        &mut metadata_extents,
+                        &extent_key.0,
+                        extent_value,
+                        metadata_size,
+                        expected_key_id,
+                    )? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
 
         // Ensure `AttributeId::FSVERITY_MERKLE` is contiguously backed over `0..metadata_size`.
         let mut expected_offset = 0;
@@ -697,7 +854,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         aligned_limit: u64,
         expected_key_id: u64,
     ) -> Result<Option<Vec<FileExtent>>, Error> {
-        let stream = self.handle.extent_stream(merger, attribute_id).await?;
+        let stream = self.extent_stream(merger, attribute_id).await?;
         let mut stream = std::pin::pin!(stream);
         let mut extents = Vec::new();
         while let Some((logical_range, extent_value)) = stream.try_next().await? {
@@ -787,8 +944,8 @@ mod tests {
     use crate::fsck::{fsck, fsck_volume};
     use crate::hooks::Hooks;
     use crate::object_handle::{ObjectHandle, ReadObjectHandle, WriteObjectHandle};
-    use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
     use crate::object_store::data_object_handle::tests::{TEST_DEVICE_BLOCK_SIZE, test_filesystem};
+    use crate::object_store::data_object_handle::{FileExtent, WRITE_ATTR_BATCH_SIZE};
     use crate::object_store::object_record::{FsverityMetadata, ObjectKey, ObjectValue};
     use crate::object_store::transaction::{Mutation, Options, lock_keys};
     use crate::object_store::volume::root_volume;
@@ -796,6 +953,7 @@ mod tests {
         AttributeId, AttributeKey, Directory, HandleOptions, LockKey, NewChildStoreOptions,
         ObjectStore, StoreOptions,
     };
+    use anyhow::anyhow;
     use fidl_fuchsia_io as fio;
     use fsverity_merkle::{
         FsVerityDescriptor, FsVerityDescriptorRaw, FsVerityHasher, FsVerityHasherOptions,
@@ -2396,5 +2554,101 @@ mod tests {
             drop(handle);
         }
         fs.close().await.expect("Close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_verity_with_driver_info_multi_chunk_and_rollback() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_store = fs.root_store();
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let handle = ObjectStore::create_object(
+            &root_store,
+            &mut transaction,
+            HandleOptions::default(),
+            None,
+        )
+        .await
+        .expect("create_object failed");
+        transaction.commit().await.expect("commit failed");
+
+        // A 33 MiB sparse file with SHA-512 produces > `WRITE_ATTR_BATCH_SIZE` of Merkle metadata
+        // across multiple transactions (committed chunks in `store.tree` plus the uncommitted tail
+        // chunk in `transaction.mutations()`).
+        let file_size = 33 * 1024 * 1024;
+        handle.truncate(file_size).await.expect("truncate failed");
+        let mut buf = handle.allocate_buffer(TEST_DEVICE_BLOCK_SIZE as usize).await;
+        buf.fill(0x3C);
+        handle.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
+
+        let options = || fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha512),
+            salt: Some(vec![7, 8, 9]),
+            ..Default::default()
+        };
+
+        // Returning an error from `prepare` must abort the transaction without invoking
+        // `on_commit` and clean up already-committed Merkle chunks via the graveyard.
+        let mut on_commit_called = false;
+        handle
+            .enable_verity_with_driver_info(
+                options(),
+                |driver_info| async move {
+                    let info = driver_info.expect("expected driver info before commit");
+                    assert!(info.metadata_size > WRITE_ATTR_BATCH_SIZE as u64);
+                    Err::<(), _>(anyhow!(FxfsError::NotSupported))
+                },
+                |_| {
+                    on_commit_called = true;
+                },
+            )
+            .await
+            .expect_err("prepare error must abort enable_verity");
+        assert!(!on_commit_called);
+        assert!(!handle.is_verified_file());
+        fs.graveyard().flush().await;
+        assert!(handle.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().is_none());
+
+        // Succeeding must deliver the exact same `FsverityDriverInfo` to `prepare` (stitched from
+        // committed + uncommitted Merkle extents) as `fsverity_driver_info()` returns post-commit.
+        let pre_commit_info = handle
+            .enable_verity_with_driver_info(
+                options(),
+                |driver_info| async move { Ok(driver_info.expect("expected driver info")) },
+                |_| {
+                    on_commit_called = true;
+                },
+            )
+            .await
+            .expect("enable_verity_with_driver_info failed");
+        assert!(on_commit_called);
+        assert!(handle.is_verified_file());
+        assert!(pre_commit_info.metadata_size > WRITE_ATTR_BATCH_SIZE as u64);
+
+        let post_commit_info = handle
+            .fsverity_driver_info()
+            .await
+            .expect("fsverity_driver_info failed")
+            .expect("expected post-commit driver info");
+        let to_ranges = |extents: &[FileExtent]| -> Vec<_> {
+            extents.iter().map(|ext| (ext.logical_range(), ext.device_range().clone())).collect()
+        };
+        assert_eq!(pre_commit_info.size, post_commit_info.size);
+        assert_eq!(
+            to_ranges(&pre_commit_info.data_extents),
+            to_ranges(&post_commit_info.data_extents)
+        );
+        assert_eq!(pre_commit_info.metadata_size, post_commit_info.metadata_size);
+        assert_eq!(
+            to_ranges(&pre_commit_info.metadata_extents),
+            to_ranges(&post_commit_info.metadata_extents)
+        );
+        assert_eq!(pre_commit_info.raw_key, post_commit_info.raw_key);
+
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
     }
 }

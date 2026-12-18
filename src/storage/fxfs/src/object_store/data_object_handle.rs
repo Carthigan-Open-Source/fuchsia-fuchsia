@@ -772,6 +772,10 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         // The transaction only ends up being used if allow_allocations is true
         let mut transaction =
             if options.allow_allocations { Some(self.new_transaction().await?) } else { None };
+        ensure!(
+            matches!(*self.state.lock(), DataObjectState::Standard(_)),
+            FxfsError::AccessDenied
+        );
         let old_size = self.get_size();
         if end > old_size {
             if let Some(txn) = transaction.take() {
