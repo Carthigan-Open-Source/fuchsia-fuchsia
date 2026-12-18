@@ -106,12 +106,6 @@ fx_package(
 
 fx_test(
     name = "fuchsia-hwinfo-tests-package_test",
-    # fuchsia.hwinfo.Architecture does not define a RISCV64 value yet, so
-    # HwinfoTest.BoardInfoTest fails unconditionally on riscv64.
-    build_only = select({
-        "@platforms//cpu:riscv64": True,
-        "//conditions:default": False,
-    }),
     max_log_severity = "ERROR",
     package = ":fuchsia-hwinfo-tests-package",
 )

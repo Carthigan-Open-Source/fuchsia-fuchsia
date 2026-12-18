@@ -26,6 +26,14 @@ TEST_F(HwinfoTest, BoardInfoTest) {
   EXPECT_EQ(fuchsia::hwinfo::Architecture::X64, info.cpu_architecture());
 #elif defined(__aarch64__)
   EXPECT_EQ(fuchsia::hwinfo::Architecture::ARM64, info.cpu_architecture());
+#elif defined(__riscv)
+  // fuchsia.hwinfo.Architecture does not define a RISC-V variant, so hwinfo
+  // leaves `cpu_architecture` unset on RISC-V. Accept unset or an unknown
+  // flexible enum value so this frozen CTF test remains compatible if a future
+  // API level adds a RISC-V Architecture variant.
+  if (info.has_cpu_architecture()) {
+    EXPECT_TRUE(info.cpu_architecture().IsUnknown());
+  }
 #else
   // Unsupported and shouldn't happen. Fail out.
   EXPECT_TRUE(false);
