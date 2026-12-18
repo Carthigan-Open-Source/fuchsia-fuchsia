@@ -51,7 +51,7 @@ def _fidl_rust_flavor_file_name(name, flavor):
     if flavor == "fidl":
         return "%s.rs" % base
     elif flavor == "common":
-        return "%s_common.rs" % base
+        return "%s__common.rs" % base
     elif flavor == "fdomain":
         return "%s__fdomain.rs" % base
     else:
@@ -78,10 +78,25 @@ def _fidl_rust_library_flavor(flavor, name, fidl_library_name, fidl_ir_json, dep
 
     fidlgen_label = flavor_label + "_fidlgen"
 
+    common_crate_name = _fidl_rust_flavor_crate_name(fidl_library_name, "common")
+    common_dep_label = ":" + _fidl_rust_flavor_label_name(name, "common")
+    aliases = {}
+
     if flavor == "common":
         use_common = ""
+    elif flavor == "fidl" and any([
+        _fidl_rust_flavor_crate_name(Label(dep).name, "fidl") == common_crate_name
+        for dep in deps
+    ]):
+        # Avoid E0464 when a library `foo` depends on `foo.common`, whose
+        # primary Rust crate shares the `fidl_foo_common` name with `foo`'s own
+        # common crate. Alias the self-common crate locally instead of renaming
+        # the exported `fidl_<lib>_common` crate (which preserves existing
+        # callers). Keep in sync with //build/rust/fidl_rust.gni.
+        use_common = "self_common"
+        aliases = {common_dep_label: use_common}
     else:
-        use_common = _fidl_rust_flavor_crate_name(fidl_library_name, "common")
+        use_common = common_crate_name
 
     _fidlgen_rust(
         name = fidlgen_label,
@@ -116,7 +131,7 @@ def _fidl_rust_library_flavor(flavor, name, fidl_library_name, fidl_ir_json, dep
         library_deps.append("//sdk/rust/zx-types")
 
     if flavor != "common":
-        library_deps.append(":" + _fidl_rust_flavor_label_name(name, "common"))
+        library_deps.append(common_dep_label)
 
     # `select()` must be appended last.
     library_deps += select({
@@ -128,6 +143,7 @@ def _fidl_rust_library_flavor(flavor, name, fidl_library_name, fidl_ir_json, dep
         name = flavor_label,
         crate_name = _fidl_rust_flavor_crate_name(fidl_library_name, flavor),
         srcs = [fidlgen_label],
+        aliases = aliases,
         deps = library_deps,
         edition = "2018",
         disable_clippy = True,

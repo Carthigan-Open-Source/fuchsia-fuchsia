@@ -17,36 +17,53 @@ from sys import argv
 from zipfile import ZipFile
 
 
-def label_to_crate_name(label: str) -> str:
+def get_aliases(args: Namespace) -> tuple[dict[str, str], dict[Path, str]]:
     """
-    This function is not robust, but in the context of
-    //third_party/rust_crates it is fine (ethanws@)
-    """
-    match = re.match(r"^:(.+?)-v\d+_\d+_\d+\.actual$", label)
-    assert (
-        match is not None
-    ), f"rustdoc_wrapper: the crate name could not be extacted from {label}"
-    return match.group(1).replace("-", "_")
+    Returns `(crate_name_aliases, target_dir_aliases)`.
 
-
-def get_aliases(args: Namespace) -> dict[str, str]:
-    """
-    Returns a map from the original crate name to the new crate name.
+    Versioned `//third_party/rust_crates` labels (`:<name>-vX_Y_Z.actual`) are
+    matched by crate name (sufficient in `//third_party/rust_crates`). Other
+    local `:<target>.actual` labels (such as FIDL bindings whose crate name may
+    collide with another dependency's) are matched by their output directory
+    under `--target-out-dir` so only the aliased target is renamed.
     """
     if args.aliased_deps_map is None:
-        return dict()
+        return {}, {}
     aliases = json.loads(args.aliased_deps_map.read_text())
-    return {label_to_crate_name(v): k for k, v in aliases.items()}
+    crate_name_aliases: dict[str, str] = {}
+    target_dir_aliases: dict[Path, str] = {}
+    for alias, label in aliases.items():
+        versioned = re.match(r"^:(.+?)-v\d+_\d+_\d+\.actual$", label)
+        if versioned is not None:
+            crate_name_aliases[versioned.group(1).replace("-", "_")] = alias
+            continue
+        local = re.match(r"^:([^/]+?)\.actual$", label)
+        if local is not None and args.target_out_dir is not None:
+            target = local.group(1)
+            target_dir_aliases[args.target_out_dir / target] = alias
+            target_dir_aliases[args.target_out_dir / f"{target}.actual"] = alias
+            continue
+        raise AssertionError(
+            f"rustdoc_wrapper: the crate name could not be extracted from {label}"
+        )
+    return crate_name_aliases, target_dir_aliases
 
 
-def fixup_extern(extern: str, aliases: dict[str, str]) -> tuple[str, str]:
+def fixup_extern(
+    extern: str,
+    crate_name_aliases: dict[str, str],
+    target_dir_aliases: dict[Path, str],
+) -> tuple[str, str]:
     """
     Adjusts the crate name in an --extern or --extern-html-root-url
-    to respect the alias map.
+    to respect the alias maps.
     """
     crate_name, path = extern.split("=")
-    if crate_name in aliases:
-        crate_name = aliases[crate_name]
+    parent = Path(path).parent
+    if parent in target_dir_aliases:
+        crate_name = target_dir_aliases[parent]
+    elif crate_name in crate_name_aliases:
+        crate_name = crate_name_aliases[crate_name]
     return crate_name, path
 
 
@@ -71,12 +88,13 @@ def main(args: Namespace, rustdoc_invocation: list[str]) -> int:
         (args.zip_from is None) ^ (args.zip_to is None)
     ), "must provide either neither or both of --zip-from and --zip-to"
 
-    aliases = get_aliases(args)
+    crate_name_aliases, target_dir_aliases = get_aliases(args)
     extern = (
-        f'--extern={"=".join(fixup_extern(e, aliases))}' for e in args.extern
+        f'--extern={"=".join(fixup_extern(e, crate_name_aliases, target_dir_aliases))}'
+        for e in args.extern
     )
     extern_html_root_urls = (
-        f"--extern-html-root-url={fixup_extern(e, aliases)[0]}={args.extern_html_root_url}"
+        f"--extern-html-root-url={fixup_extern(e, crate_name_aliases, target_dir_aliases)[0]}={args.extern_html_root_url}"
         for e in args.extern
     )
     flags = [
@@ -170,6 +188,11 @@ def _main_arg_parser() -> ArgumentParser:
         "--aliased-deps-map",
         type=Path,
         help="rename aliases",
+    )
+    parser.add_argument(
+        "--target-out-dir",
+        type=Path,
+        help="target_out_dir relative to the build directory, for matching local aliased_deps",
     )
     parser.add_argument(
         "--zip-from", type=Path, help="--out-dir of rustdoc invocation"

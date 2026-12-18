@@ -36,6 +36,13 @@ fn main() {
             fidl_fuchsia_examples::LocationType::Museum,
         );
         assert_eq!(loc_next, fidl_next_fuchsia_examples::LocationType::Museum);
+
+        let wrapped = fidl_test_rust_collision::Wrapper {
+            inner: fidl_test_rust_collision_common::CommonValue { value: 42 },
+        };
+        assert_eq!(wrapped.inner.value, 42);
+        use fidl_next_convert_test_rust_collision as _;
+        use fidl_next_test_rust_collision as _;
     }
 
     #[cfg(fuchsia_api_level_at_least = "PLATFORM")]
