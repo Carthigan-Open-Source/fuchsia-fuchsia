@@ -51,6 +51,7 @@ rustc_library(
     srcs = [
         "arch/mod.rs",
         "bpf/attachments.rs",
+        "bpf/btf.rs",
         "bpf/context.rs",
         "bpf/fs.rs",
         "bpf/map.rs",

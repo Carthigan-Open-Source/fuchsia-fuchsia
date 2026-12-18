@@ -3504,6 +3504,28 @@ class BpfIdTest : public BpfTestBase {
 
   std::vector<int> GetProgIds() { return GetObjectList(BPF_PROG_GET_NEXT_ID); }
   std::vector<int> GetMapIds() { return GetObjectList(BPF_MAP_GET_NEXT_ID); }
+  std::vector<int> GetBtfIds() { return GetObjectList(BPF_BTF_GET_NEXT_ID); }
+
+  static fbl::unique_fd BtfGetFdById(uint32_t btf_id, uint32_t open_flags = 0,
+                                     uint32_t next_id = 0) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.btf_id = btf_id;
+    attr.open_flags = open_flags;
+    attr.next_id = next_id;
+    return fbl::unique_fd(bpf(BPF_BTF_GET_FD_BY_ID, &attr));
+  }
+
+  static uint32_t BpfGetBtfId(int fd) {
+    bpf_btf_info info = {};
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.info.bpf_fd = static_cast<uint32_t>(fd);
+    attr.info.info_len = sizeof(info);
+    attr.info.info = reinterpret_cast<uint64_t>(&info);
+    EXPECT_THAT(bpf(BPF_OBJ_GET_INFO_BY_FD, &attr), SyscallSucceeds());
+    return info.id;
+  }
 };
 
 TEST_F(BpfIdTest, ProgIds) {
@@ -3549,8 +3571,101 @@ TEST_F(BpfIdTest, MapIds) {
   ASSERT_TRUE(std::find(maps_after.begin(), maps_after.end(), map_id) == maps_after.end());
 }
 
+TEST_F(BpfIdTest, BtfIds) {
+  auto btfs_before = GetBtfIds();
+
+  fbl::unique_fd btf = LoadIntBtf();
+  ASSERT_THAT(btf.get(), SyscallSucceeds());
+  uint32_t btf_id = BpfGetBtfId(btf.get());
+  ASSERT_GT(btf_id, 0u);
+  int btf_id_int = static_cast<int>(btf_id);
+
+  // Hold a second live BTF object simultaneously so GetBtfIds() steps between user BTF IDs.
+  fbl::unique_fd btf2 = LoadIntBtf();
+  ASSERT_THAT(btf2.get(), SyscallSucceeds());
+  uint32_t btf_id2 = BpfGetBtfId(btf2.get());
+  ASSERT_GT(btf_id2, 0u);
+  ASSERT_NE(btf_id, btf_id2);
+  int btf_id2_int = static_cast<int>(btf_id2);
+
+  auto btfs_after = GetBtfIds();
+  ASSERT_EQ(std::ranges::find(btfs_before, btf_id_int), btfs_before.end());
+  ASSERT_EQ(std::ranges::find(btfs_before, btf_id2_int), btfs_before.end());
+  ASSERT_NE(std::ranges::find(btfs_after, btf_id_int), btfs_after.end());
+  ASSERT_NE(std::ranges::find(btfs_after, btf_id2_int), btfs_after.end());
+
+  // BPF_BTF_GET_NEXT_ID accepts an 8-byte attr_size (start_id + next_id), preserves start_id,
+  // accepts a non-zero input next_id, and leaves bytes past next_id untouched.
+  struct ShortNextIdAttr {
+    uint32_t start_id;
+    uint32_t next_id;
+    uint32_t sentinel;
+  };
+  static_assert(offsetof(bpf_attr, next_id) == 4);
+  static_assert(offsetof(ShortNextIdAttr, sentinel) == 8);
+  const uint32_t low_id = std::min(btf_id, btf_id2);
+  const uint32_t high_id = std::max(btf_id, btf_id2);
+  ShortNextIdAttr short_attr = {
+      .start_id = low_id,
+      .next_id = 0xdeadbeef,
+      .sentinel = 0xa5a5a5a5,
+  };
+  ASSERT_THAT(syscall(__NR_bpf, BPF_BTF_GET_NEXT_ID, &short_attr, 8), SyscallSucceeds());
+  EXPECT_EQ(short_attr.start_id, low_id);
+  EXPECT_GT(short_attr.next_id, low_id);
+  EXPECT_LE(short_attr.next_id, high_id);
+  EXPECT_EQ(short_attr.sentinel, 0xa5a5a5a5u);
+
+  // Re-opening by ID succeeds, opens read-only, matches the ID, and keeps the BTF object alive.
+  fbl::unique_fd reopened = BtfGetFdById(btf_id);
+  ASSERT_THAT(reopened.get(), SyscallSucceeds());
+  EXPECT_EQ(fcntl(reopened.get(), F_GETFL) & O_ACCMODE, O_RDONLY);
+  uint8_t byte = 0;
+  EXPECT_THAT(write(reopened.get(), &byte, sizeof(byte)), SyscallFailsWithErrno(EBADF));
+  EXPECT_EQ(BpfGetBtfId(reopened.get()), btf_id);
+
+  // Non-zero open_flags is rejected on BPF_BTF_GET_FD_BY_ID; non-zero next_id is rejected prior
+  // to Linux 6.15 (which extended the command with BPF token fields).
+  EXPECT_THAT(BtfGetFdById(btf_id, BPF_F_RDONLY).get(), SyscallFailsWithErrno(EINVAL));
+  if (!test_helper::IsKernelVersionAtLeast(6, 15)) {
+    EXPECT_THAT(BtfGetFdById(btf_id, 0, 1).get(), SyscallFailsWithErrno(EINVAL));
+  }
+
+  // Non-zero open_flags are rejected on BPF_BTF_GET_NEXT_ID.
+  bpf_attr next_attr;
+  memset(&next_attr, 0, sizeof(next_attr));
+  next_attr.open_flags = 1;
+  EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &next_attr), SyscallFailsWithErrno(EINVAL));
+
+  // Querying at INT32_MAX - 1 returns ENOENT; start_id >= INT32_MAX fails with EINVAL.
+  memset(&next_attr, 0, sizeof(next_attr));
+  next_attr.start_id = static_cast<uint32_t>(INT32_MAX) - 1u;
+  EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &next_attr), SyscallFailsWithErrno(ENOENT));
+  memset(&next_attr, 0, sizeof(next_attr));
+  next_attr.start_id = static_cast<uint32_t>(INT32_MAX);
+  EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &next_attr), SyscallFailsWithErrno(EINVAL));
+  memset(&next_attr, 0, sizeof(next_attr));
+  next_attr.start_id = UINT32_MAX;
+  EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &next_attr), SyscallFailsWithErrno(EINVAL));
+
+  btf.reset();
+  btfs_after = GetBtfIds();
+  ASSERT_NE(std::ranges::find(btfs_after, btf_id_int), btfs_after.end());
+
+  reopened.reset();
+  btfs_after = GetBtfIds();
+  ASSERT_EQ(std::ranges::find(btfs_after, btf_id_int), btfs_after.end());
+  ASSERT_NE(std::ranges::find(btfs_after, btf_id2_int), btfs_after.end());
+  EXPECT_THAT(BtfGetFdById(btf_id).get(), SyscallFailsWithErrno(ENOENT));
+
+  btf2.reset();
+  btfs_after = GetBtfIds();
+  ASSERT_EQ(std::ranges::find(btfs_after, btf_id2_int), btfs_after.end());
+  EXPECT_THAT(BtfGetFdById(btf_id2).get(), SyscallFailsWithErrno(ENOENT));
+}
+
 TEST_F(BpfIdTest, RequiresSysAdmin) {
-  // Create a BPF program and a map while capabilities are still present.
+  // Create a BPF program, a map, and a BTF object while capabilities are still present.
   bpf_insn program_insns[] = {
       BPF_MOV_IMM(0, 1),
       BPF_RETURN(),
@@ -3562,8 +3677,12 @@ TEST_F(BpfIdTest, RequiresSysAdmin) {
   auto map = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, 10);
   int map_id = BpfGetMapId(map.get());
 
+  fbl::unique_fd btf = LoadIntBtf();
+  ASSERT_THAT(btf.get(), SyscallSucceeds());
+  uint32_t btf_id = BpfGetBtfId(btf.get());
+
   test_helper::ForkHelper fork_helper;
-  fork_helper.RunInForkedProcess([prog_id, map_id] {
+  fork_helper.RunInForkedProcess([prog_id, map_id, btf_id] {
     test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
 
     bpf_attr attr;
@@ -3580,6 +3699,12 @@ TEST_F(BpfIdTest, RequiresSysAdmin) {
     EXPECT_EQ(bpf(BPF_MAP_GET_NEXT_ID, &attr), -1);
     EXPECT_EQ(errno, EPERM);
 
+    // BPF_BTF_GET_NEXT_ID
+    memset(&attr, 0, sizeof(attr));
+    attr.start_id = 0;
+    EXPECT_EQ(bpf(BPF_BTF_GET_NEXT_ID, &attr), -1);
+    EXPECT_EQ(errno, EPERM);
+
     // BPF_PROG_GET_FD_BY_ID
     memset(&attr, 0, sizeof(attr));
     attr.prog_id = prog_id;
@@ -3591,6 +3716,26 @@ TEST_F(BpfIdTest, RequiresSysAdmin) {
     attr.map_id = map_id;
     EXPECT_EQ(bpf(BPF_MAP_GET_FD_BY_ID, &attr), -1);
     EXPECT_EQ(errno, EPERM);
+
+    // BPF_BTF_GET_FD_BY_ID
+    memset(&attr, 0, sizeof(attr));
+    attr.btf_id = btf_id;
+    EXPECT_EQ(bpf(BPF_BTF_GET_FD_BY_ID, &attr), -1);
+    EXPECT_EQ(errno, EPERM);
+
+    // Malformed BTF ID attributes fail with EINVAL before CAP_SYS_ADMIN is checked.
+    memset(&attr, 0, sizeof(attr));
+    attr.open_flags = 1;
+    EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &attr), SyscallFailsWithErrno(EINVAL));
+
+    memset(&attr, 0, sizeof(attr));
+    attr.start_id = static_cast<uint32_t>(INT32_MAX);
+    EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &attr), SyscallFailsWithErrno(EINVAL));
+
+    memset(&attr, 0, sizeof(attr));
+    attr.btf_id = btf_id;
+    attr.open_flags = BPF_F_RDONLY;
+    EXPECT_THAT(bpf(BPF_BTF_GET_FD_BY_ID, &attr), SyscallFailsWithErrno(EINVAL));
   });
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
@@ -4095,11 +4240,18 @@ TEST_F(BpfTestBase, BtfLoadChecksMaxSizeBeforeCopy) {
   attr.btf_size = (16 * 1024 * 1024) + 1;
   EXPECT_THAT(fbl::unique_fd(bpf(BPF_BTF_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
 
-  // Capability checks must precede the BTF size limit (EPERM rather than E2BIG).
+  // Flag validation precedes capability checks (EINVAL), which precede the BTF size limit
+  // (EPERM rather than E2BIG).
   test_helper::ForkHelper fork_helper;
   fork_helper.RunInForkedProcess([&]() {
     test_helper::DropAllCapabilities();
     EXPECT_THAT(fbl::unique_fd(bpf(BPF_BTF_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+    bpf_attr bad_flags_attr;
+    memset(&bad_flags_attr, 0, sizeof(bad_flags_attr));
+    bad_flags_attr.btf_flags = 1u << 31;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_BTF_LOAD, &bad_flags_attr)).get(),
+                SyscallFailsWithErrno(EINVAL));
   });
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
