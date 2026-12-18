@@ -87,6 +87,10 @@ source_set("guid-test") {
   if (is_fuchsia) {
     deps += [ "//src/storage/gpt" ]
   }
+  visibility = [
+    ":*",
+    "//src/storage/volume_image:*",
+  ]
 }
 
 source_set("path") {
@@ -120,6 +124,10 @@ source_set("io-interfaces-test") {
   deps = [
     ":io-interfaces",
     "//third_party/googletest:gtest",
+  ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image:*",
   ]
 }
 
@@ -170,6 +178,10 @@ source_set("block-io-test") {
     ":block-utils",
     "//third_party/googletest:gtest",
   ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image:*",
+  ]
 }
 
 source_set("fd-test-helper") {
@@ -196,6 +208,10 @@ source_set("fd-io-test") {
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/fbl",
   ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image:*",
+  ]
 }
 
 source_set("block-utils") {
@@ -216,6 +232,10 @@ source_set("block-utils-test") {
     ":block-utils",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/fbl",
+  ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image:*",
   ]
 }
 
@@ -253,6 +273,10 @@ source_set("lz4-compression-test") {
     ":lz4-compression",
     "//third_party/googletest:gtest",
   ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image:*",
+  ]
 }
 
 source_set("lz4-decompress-reader") {
@@ -286,5 +310,9 @@ source_set("lz4-decompress-reader-test") {
     ":lz4-decompress-reader",
     "//src/storage/volume_image/fvm:fvm-sparse-image",
     "//third_party/googletest:gtest",
+  ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image:*",
   ]
 }

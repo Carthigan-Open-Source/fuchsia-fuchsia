@@ -56,6 +56,7 @@ fx_cc_library(
         "@platforms//os:fuchsia": ["//src/storage/gpt"],
         "//conditions:default": [],
     }),
+    visibility = ["//src/storage/volume_image:__pkg__"],
     alwayslink = True,
 )
 
@@ -90,6 +91,7 @@ fx_cc_library(
         ":io-interfaces",
         "@com_google_googletest//:gtest",
     ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
     alwayslink = True,
 )
 
@@ -141,6 +143,7 @@ fx_cc_library(
         ":block-utils",
         "@com_google_googletest//:gtest",
     ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
     alwayslink = True,
 )
 
@@ -168,6 +171,7 @@ fx_cc_library(
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
     ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
     alwayslink = True,
 )
 
@@ -192,6 +196,7 @@ fx_cc_library(
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
     ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
     alwayslink = True,
 )
 
@@ -231,6 +236,7 @@ fx_cc_library(
         ":lz4-compression",
         "@com_google_googletest//:gtest",
     ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
     alwayslink = True,
 )
 
@@ -267,5 +273,6 @@ fx_cc_library(
         "//src/storage/volume_image/fvm:fvm-sparse-image",
         "@com_google_googletest//:gtest",
     ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
     alwayslink = True,
 )

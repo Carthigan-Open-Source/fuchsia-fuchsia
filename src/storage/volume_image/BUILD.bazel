@@ -2,7 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -77,4 +87,128 @@ fx_cc_library(
         "@com_google_googletest//:gtest",
     ],
     alwayslink = True,
+)
+
+resource(
+    name = "serialization-schemas",
+    srcs = [
+        "//src/storage/volume_image/serialization:address_descriptor.schema.json",
+        "//src/storage/volume_image/serialization:blob_manifest.schema.json",
+        "//src/storage/volume_image/serialization:volume_descriptor.schema.json",
+        "//src/storage/volume_image/serialization:volume_image.schema.json",
+    ],
+    outputs = ["data/schema/{{source_file_part}}"],
+)
+
+fx_cc_test_binary(
+    name = "storage-volume-image-test",
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        ":volume-descriptor-test",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/volume_image/ftl:ftl-test",
+        "//src/storage/volume_image/fvm:fvm-test",
+        "//src/storage/volume_image/serialization:schema-test",
+    ],
+)
+
+host_test(
+    name = "storage-volume-image-test_host_test",
+    binary = ":storage-volume-image-test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_cc_test_binary(
+    name = "storage-volume-image-adapter-test",
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/storage/volume_image/adapter:adapter-tests"],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_test_binary(
+    name = "storage-volume-image-utils-test",
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/volume_image/utils:block-io-test",
+        "//src/storage/volume_image/utils:block-utils-test",
+        "//src/storage/volume_image/utils:fd-io-test",
+        "//src/storage/volume_image/utils:guid-test",
+        "//src/storage/volume_image/utils:io-interfaces-test",
+        "//src/storage/volume_image/utils:lz4-compression-test",
+        "//src/storage/volume_image/utils:lz4-decompress-reader-test",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "storage-volume-image-integration-test",
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/volume_image/ftl:ftl-integration-test",
+    ],
+)
+
+host_test(
+    name = "storage-volume-image-integration-test_host_test",
+    binary = ":storage-volume-image-integration-test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_unittest_component(
+    name = "storage-volume-image-test-component",
+    binary = ":storage-volume-image-test",
+)
+
+fx_unittest_component(
+    name = "storage-volume-image-integration-test-component",
+    binary = ":storage-volume-image-integration-test",
+)
+
+fx_unittest_component(
+    name = "storage-volume-image-adapter-test-component",
+    binary = ":storage-volume-image-adapter-test",
+)
+
+fx_unittest_component(
+    name = "storage-volume-image-utils-test-component",
+    binary = ":storage-volume-image-utils-test",
+)
+
+fx_package(
+    name = "storage-volume-image-tests-package",
+    package_name = "storage-volume-image-tests",
+    testonly = True,
+    resources = [
+        ":serialization-schemas",
+        "//src/storage/volume_image/adapter:adapter-test-images",
+    ],
+    test_components = [
+        ":storage-volume-image-test-component",
+        ":storage-volume-image-integration-test-component",
+        ":storage-volume-image-utils-test-component",
+    ],
+)
+
+fx_test(
+    name = "storage-volume-image-tests",
+    package = ":storage-volume-image-tests-package",
+)
+
+fx_package(
+    name = "storage-volume-image-adapter-tests-package",
+    package_name = "storage-volume-image-adapter-tests",
+    testonly = True,
+    resources = ["//src/storage/volume_image/adapter:adapter-test-images"],
+    test_components = [":storage-volume-image-adapter-test-component"],
+)
+
+fx_test(
+    name = "storage-volume-image-adapter-tests",
+    max_log_severity = "ERROR",
+    package = ":storage-volume-image-adapter-tests-package",
 )

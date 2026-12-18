@@ -49,6 +49,16 @@ host_test_data_files(
 )
 # LINT.ThenChange(BUILD.gn:schema_json)
 
+exports_files(
+    [
+        "address_descriptor.schema.json",
+        "blob_manifest.schema.json",
+        "volume_descriptor.schema.json",
+        "volume_image.schema.json",
+    ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
+)
+
 fx_cc_library(
     name = "schema-test",
     testonly = True,
