@@ -20,7 +20,7 @@ build target to generate the library to access the configuration:
 * {C++}
 
     ```gn
-    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/config/cpp/BUILD.gn" region_tag="manifest_declaration" adjust_indentation="auto" %}
+    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/config/cpp/BUILD.bazel" region_tag="manifest_declaration" adjust_indentation="auto" %}
     ```
 
 * {Rust}
