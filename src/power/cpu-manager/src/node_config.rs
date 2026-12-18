@@ -49,6 +49,10 @@ pub enum NodeConfig {
         name: String,
         dependencies: DomainControllerDependencies,
     },
+    CpuIdleStats {
+        name: String,
+        config: CpuIdleStatsConfig,
+    },
     SyscallHandler {
         name: String,
         #[serde(default)]
@@ -68,6 +72,7 @@ impl NodeConfig {
             | NodeConfig::CpuStatsHandler { name, .. }
             | NodeConfig::CpuStatsRecorder { name, .. }
             | NodeConfig::DomainController { name, .. }
+            | NodeConfig::CpuIdleStats { name, .. }
             | NodeConfig::SyscallHandler { name, .. } => name,
         }
     }
@@ -183,6 +188,13 @@ pub struct CpuStatsRecorderConfig {
 #[serde(deny_unknown_fields)]
 pub struct DomainControllerDependencies {
     pub cpu_manager_main_node: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuIdleStatsConfig {
+    /// Name of the `fuchsia.hardware.power.stats` entity reporting per-CPU C2 residency.
+    pub c2_entity: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]

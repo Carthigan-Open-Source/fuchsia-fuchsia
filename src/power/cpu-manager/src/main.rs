@@ -17,6 +17,7 @@ mod types;
 // nodes
 mod cpu_control_handler;
 mod cpu_device_handler;
+mod cpu_idle_stats;
 mod cpu_manager_main;
 mod cpu_stats_handler;
 mod cpu_stats_recorder;

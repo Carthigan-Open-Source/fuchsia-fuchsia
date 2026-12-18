@@ -10,9 +10,11 @@ fidl_library(
     name = "fuchsia.power.cpu",
     srcs = [
         "domain.fidl",
+        "idle.fidl",
     ],
     visibility = ["//visibility:public"],
     deps = [
         "//sdk/fidl/fuchsia.power.broker",
+        "//zircon/vdso/zx",
     ],
 )

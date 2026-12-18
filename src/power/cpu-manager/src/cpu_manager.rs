@@ -22,7 +22,7 @@ use zx;
 
 // nodes
 use crate::{
-    cpu_control_handler, cpu_device_handler, cpu_manager_main, cpu_stats_handler,
+    cpu_control_handler, cpu_device_handler, cpu_idle_stats, cpu_manager_main, cpu_stats_handler,
     cpu_stats_recorder, domain_controller, powercap_watcher, syscall_handler, thermal_watcher,
     trippoint_watcher,
 };
@@ -193,6 +193,9 @@ impl CpuManager {
                 service_fs,
             )
             .build()?,
+            "CpuIdleStats" => {
+                cpu_idle_stats::CpuIdleStatsBuilder::new_from_json(json_data, service_fs).build()?
+            }
 
             // TODO(fxbug.dev/42062455): Remove async node creation
             "SyscallHandler" => {
