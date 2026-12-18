@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fuchsia_bluetooth::types::Channel;
+use bt_channel::Channel;
+use futures::SinkExt;
 use futures::future::Future;
 use futures::stream::StreamExt;
 use log::{info, trace, warn};
@@ -15,7 +16,6 @@ use crate::header::{
 use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket, SetPathFlags};
 pub use crate::transport::TransportType;
 use crate::transport::max_packet_size_from_transport;
-use futures::SinkExt;
 
 /// Defines an interface for handling OBEX requests. All profiles & services should implement this
 /// interface.
@@ -167,7 +167,7 @@ impl ConnectionStatus {
 /// Implements the Server role for the OBEX protocol.
 /// Provides an interface for receiving and responding to OBEX requests made by a remote OBEX client
 /// service. Supports the operations defined in OBEX 1.5.
-pub struct ObexServer {
+pub struct ObexServer<C> {
     /// The current connection status of the server.
     connected: ConnectionStatus,
     /// The maximum OBEX packet length for this OBEX session.
@@ -180,7 +180,7 @@ pub struct ObexServer {
     /// received, or eagerly when an ABORT request is received.
     active_operation: Option<Box<dyn ServerOperation>>,
     /// The data channel that is used to read & write OBEX packets.
-    channel: Channel,
+    channel: C,
     /// The type of transport used for the OBEX connection (RFCOMM or L2CAP).
     type_: TransportType,
     /// The handler provided by the application profile. This handler should implement the
@@ -189,7 +189,7 @@ pub struct ObexServer {
     handler: Box<dyn ObexServerHandler>,
 }
 
-impl ObexServer {
+impl<C: Channel> ObexServer<C> {
     /// The default Connection Identifier used for directed OBEX connections.
     /// Because a single `ObexServer` services a single transport (L2CAP or RFCOMM), this
     /// identifier does not multiplex anything and is only sent in the CONNECT response.
@@ -197,12 +197,8 @@ impl ObexServer {
     /// the remote OBEX Client.
     const DIRECTED_CONNECTION_ID: ConnectionIdentifier = ConnectionIdentifier(1);
 
-    pub fn new(
-        channel: Channel,
-        type_: TransportType,
-        handler: Box<dyn ObexServerHandler>,
-    ) -> Self {
-        let max_packet_size = max_packet_size_from_transport(channel.max_tx_size());
+    pub fn new(channel: C, type_: TransportType, handler: Box<dyn ObexServerHandler>) -> Self {
+        let max_packet_size = max_packet_size_from_transport(channel.max_tx_packet_size());
         Self {
             connected: ConnectionStatus::default(),
             max_packet_size,
@@ -238,7 +234,7 @@ impl ObexServer {
         }
 
         data.encode(&mut buf[..])?;
-        self.channel.send(buf).await?;
+        self.channel.send(buf).await.map_err(Error::io)?;
         Ok(())
     }
 
@@ -257,7 +253,7 @@ impl ObexServer {
                 ResponsePacket::new_no_data(code, headers)
             }
         };
-        let max_size = usize::from(self.max_packet_size).min(self.channel.max_tx_size());
+        let max_size = usize::from(self.max_packet_size).min(self.channel.max_tx_packet_size());
         let response = new_response(headers);
         if response.encoded_len() <= max_size {
             return response;
@@ -529,6 +525,7 @@ mod tests {
     use async_test_helpers::{expect_stream_item, expect_stream_pending};
     use async_utils::PollExt;
     use fuchsia_async as fasync;
+    use fuchsia_bluetooth::types::Channel;
     use std::pin::pin;
     use std::task::Poll;
 
@@ -541,7 +538,7 @@ mod tests {
     fn new_obex_server(
         transport: Transport,
         srm: bool,
-    ) -> (ObexServer, TestApplicationProfile, Channel) {
+    ) -> (ObexServer<Channel>, TestApplicationProfile, Channel) {
         let (local, remote) = create_test_channels(transport);
         let app = TestApplicationProfile::new();
         let type_ = if srm { TransportType::L2cap } else { TransportType::Rfcomm };
@@ -563,6 +560,18 @@ mod tests {
         drop(remote);
         let result = exec.run_until_stalled(&mut server_fut).expect("server finished");
         assert_matches!(result, Ok(_));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    async fn obex_server_send_when_channel_closed_is_io_error(transport: Transport) {
+        let (mut obex_server, _test_app, remote) = new_obex_server(transport, /*srm=*/ false);
+        drop(remote);
+
+        let response = ResponsePacket::new_no_data(ResponseCode::Ok, HeaderSet::new());
+        let result = obex_server.send(response).await;
+        assert_matches!(result, Err(Error::IOError(_)));
     }
 
     #[test_case(Transport::Socket ; "socket")]

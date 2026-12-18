@@ -25,7 +25,7 @@ const NOTIFICATION_TYPE: &str = "x-bt/MAP-NotificationRegistration";
 const PUT_FILLER_BYTES: &'static [u8] = &[0x30];
 
 struct MasState {
-    obex_client: ObexClient,
+    obex_client: ObexClient<Channel>,
     // Whether or not SetNotificationRegistration is turned 'on'
     notification_registered: bool,
 }

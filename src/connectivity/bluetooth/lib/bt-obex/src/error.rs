@@ -90,14 +90,6 @@ impl Error {
     }
 }
 
-// TODO(https://fxbug.dev/595294910): Remove once ObexTransport is generic over the channel type.
-#[cfg(target_os = "fuchsia")]
-impl From<zx::Status> for Error {
-    fn from(status: zx::Status) -> Self {
-        Self::io(status)
-    }
-}
-
 /// Errors that occur during the encoding & decoding of OBEX packets.
 #[derive(Error, Debug)]
 pub enum PacketError {
