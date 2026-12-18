@@ -278,6 +278,16 @@ def _lean_roles_test_impl(ctx):
             "expected `{}` in allowed_axioms to fail".format(banned_ax),
         )
 
+    # Optional `--require-theorem` flags serialize deterministically when provided.
+    ext_args, ext_err = build_lean_env_audit_args(
+        "//pkg:test",
+        [("sdk.vx.tcb.unicode.Utf8", "trusted", "sdk/vx/tcb/unicode/Utf8.olean")],
+        DEFAULT_ALLOWED_AXIOMS,
+        required_theorems = ["Sdk.Vx.Tcb.Unicode.isValidUtf8"],
+    )
+    asserts.equals(env, None, ext_err)
+    asserts.true(env, "--require-theorem=Sdk.Vx.Tcb.Unicode.isValidUtf8" in ext_args)
+
     valid_module_paths = [
         ("sdk/vx/tcb/unicode", "Utf8", "", "sdk.vx.tcb.unicode.Utf8", "sdk/vx/tcb/unicode/Utf8.lean", ""),
         (

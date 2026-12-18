@@ -442,6 +442,36 @@ const _: () = assert!(core::mem::offset_of!(zx_channel_call_args_t, wr_num_handl
 const _: () = assert!(core::mem::offset_of!(zx_channel_call_args_t, rd_num_bytes) == 40);
 const _: () = assert!(core::mem::offset_of!(zx_channel_call_args_t, rd_num_handles) == 44);
 
+/// 48-byte `zx_channel_call_etc_args_t` (`zircon/types.h`; `zx.fidl.json` declares
+/// `ChannelCallEtcArgs` as an opaque empty struct).
+#[curry::stable]
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Copy, Clone)]
+pub struct zx_channel_call_etc_args_t {
+    pub wr_bytes: *const u8,
+    pub wr_handles: *mut ZxHandleDisposition,
+    pub rd_bytes: *mut u8,
+    pub rd_handles: *mut ZxHandleInfo,
+    pub wr_num_bytes: u32,
+    pub wr_num_handles: u32,
+    pub rd_num_bytes: u32,
+    pub rd_num_handles: u32,
+}
+
+pub type ZxChannelCallEtcArgs = zx_channel_call_etc_args_t;
+
+const _: () = assert!(core::mem::size_of::<zx_channel_call_etc_args_t>() == 48);
+const _: () = assert!(core::mem::align_of::<zx_channel_call_etc_args_t>() == 8);
+const _: () = assert!(core::mem::offset_of!(zx_channel_call_etc_args_t, wr_bytes) == 0);
+const _: () = assert!(core::mem::offset_of!(zx_channel_call_etc_args_t, wr_handles) == 8);
+const _: () = assert!(core::mem::offset_of!(zx_channel_call_etc_args_t, rd_bytes) == 16);
+const _: () = assert!(core::mem::offset_of!(zx_channel_call_etc_args_t, rd_handles) == 24);
+const _: () = assert!(core::mem::offset_of!(zx_channel_call_etc_args_t, wr_num_bytes) == 32);
+const _: () = assert!(core::mem::offset_of!(zx_channel_call_etc_args_t, wr_num_handles) == 36);
+const _: () = assert!(core::mem::offset_of!(zx_channel_call_etc_args_t, rd_num_bytes) == 40);
+const _: () = assert!(core::mem::offset_of!(zx_channel_call_etc_args_t, rd_num_handles) == 44);
+
 /// 24-byte `zx_sched_deadline_params_t` (`zircon/syscalls/scheduler.h`).
 #[curry::stable]
 #[repr(C)]

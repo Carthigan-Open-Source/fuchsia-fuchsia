@@ -27,6 +27,7 @@ filegroup(
 lean_library(
     name = "names",
     src = "Names.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -35,6 +36,7 @@ lean_library(
 lean_library(
     name = "ast",
     src = "Ast.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -43,6 +45,7 @@ lean_library(
 lean_library(
     name = "sdk_paths",
     src = "SdkPaths.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -52,6 +55,7 @@ lean_library(
 lean_library(
     name = "builders",
     src = "Builders.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -65,6 +69,7 @@ lean_library(
 lean_library(
     name = "ir_analysis",
     src = "IrAnalysis.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -82,6 +87,7 @@ lean_library(
 lean_library(
     name = "imports",
     src = "Imports.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -91,6 +97,7 @@ lean_library(
 lean_library(
     name = "print",
     src = "Print.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],

@@ -253,6 +253,7 @@ def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)
   let mut allowedAxioms : Array Name := #[]
   let mut auditedModules : Array (Name × String) := #[]
+  let mut requiredTheorems : Array Name := #[]
   for arg in args do
     if let some ax := arg.dropPrefix? "--allow-axiom=" then
       let axName := ax.toString.toName
@@ -263,6 +264,8 @@ def main (args : List String) : IO Unit := do
       match entry.toString.splitOn ":" with
       | [modStr, role] => auditedModules := auditedModules.push (modStr.toName, role)
       | _ => throw (IO.userError s!"invalid --module entry: {entry}")
+    else if let some thm := arg.dropPrefix? "--require-theorem=" then
+      requiredTheorems := requiredTheorems.push thm.toString.toName
     else
       throw (IO.userError s!"unrecognized argument: {arg}")
   if auditedModules.isEmpty then
@@ -319,3 +322,20 @@ def main (args : List String) : IO Unit := do
       throw (IO.userError s!"Forbidden `initialize` / `@[init]` hook (`Lean.regularInitAttr`) in `{modName}` (role = {role})")
     if hasInitExtension md `Lean.builtinInitAttr then
       throw (IO.userError s!"Forbidden `builtin_initialize` / `@[builtin_init]` hook (`Lean.builtinInitAttr`) in `{modName}` (role = {role})")
+
+  let auditedModuleSet : Std.HashSet Name :=
+    auditedModules.foldl (fun acc (m, _) => acc.insert m) {}
+  for thm in requiredTheorems do
+    match env.find? thm with
+    | none =>
+      throw (IO.userError s!"Required theorem `{thm}` is missing from Lean environment")
+    | some (.thmInfo _) =>
+      match env.getModuleIdxFor? thm with
+      | some modIdx =>
+        let defMod := env.header.moduleNames[modIdx]!
+        if !auditedModuleSet.contains defMod then
+          throw (IO.userError s!"Required theorem `{thm}` is defined in unaudited module `{defMod}`")
+      | none =>
+        throw (IO.userError s!"Required theorem `{thm}` is not defined in an audited module")
+    | some _ =>
+      throw (IO.userError s!"Required theorem `{thm}` is not a `theorem` declaration")

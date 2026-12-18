@@ -26,6 +26,7 @@ filegroup(
 lean_library(
     name = "model",
     src = "CodingTable.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
@@ -43,6 +44,7 @@ lean_library(
 lean_library(
     name = "lower_to_table",
     src = "LowerToTable.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -59,6 +61,7 @@ lean_library(
 lean_library(
     name = "emit_rust_table",
     src = "EmitRustTable.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -73,6 +76,7 @@ lean_library(
 lean_library(
     name = "emit_lean_table_helpers",
     src = "EmitLeanTableHelpers.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -86,6 +90,7 @@ lean_library(
 lean_library(
     name = "emit_lean_table",
     src = "EmitLeanTable.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],

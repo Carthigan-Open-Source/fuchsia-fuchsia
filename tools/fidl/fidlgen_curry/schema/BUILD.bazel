@@ -38,6 +38,7 @@ filegroup(
 lean_library(
     name = "lower",
     src = "Lower.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -50,6 +51,7 @@ lean_library(
 lean_library(
     name = "common",
     src = "Common.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -63,6 +65,7 @@ lean_library(
 lean_library(
     name = "schema",
     src = "Schema.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -78,6 +81,7 @@ lean_library(
 lean_library(
     name = "decoders",
     src = "Decoders.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -95,6 +99,7 @@ lean_library(
 lean_library(
     name = "ir_conformance_helpers",
     src = "IrConformanceHelpers.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -103,6 +108,7 @@ lean_library(
 lean_library(
     name = "ir_conformance",
     src = "IrConformance.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -199,6 +205,7 @@ genrule(
         name = "golden_{}_schema".format(stem.lower()),
         testonly = True,
         src = ":golden_decoders/{}Schema.lean".format(stem),
+        is_module = False,
         role = "test",
         target_compatible_with = HOST_OS_CONSTRAINTS,
         deps = ["//sdk/vx/tcb/fidl:schema"],
@@ -211,6 +218,7 @@ genrule(
         name = "golden_{}_decoders".format(stem.lower()),
         testonly = True,
         src = ":golden_decoders/{}Decoders.lean".format(stem),
+        is_module = False,
         role = "test",
         target_compatible_with = HOST_OS_CONSTRAINTS,
         deps = [

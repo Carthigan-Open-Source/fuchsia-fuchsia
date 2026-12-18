@@ -8,7 +8,11 @@ found in the LICENSE file.
 -- platform tool.
 -- Definitions only (zero theorems, zero tactics) -- safe for `role = "trusted"`.
 
+module
+
 namespace Sdk.Vx.Tcb.Zircon.Types
+
+@[expose] public section
 
 def libraryName : String := "zx"
 
@@ -16,13 +20,13 @@ def libraryName : String := "zx"
 inductive RegWidth where
   | w32
   | x64
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- AAPCS64 argument passing location (`x0..x7` for `0..7`, caller stack `[sp + off]` for `>= 8`). -/
 inductive ParamLoc where
   | reg (index : Nat)
   | stack (byteOffset : Nat)
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Declarative C-ABI parameter descriptor for one Zircon syscall argument. -/
 structure ParamAbi where
@@ -30,7 +34,7 @@ structure ParamAbi where
   rustType : String
   width : RegWidth
   loc : ParamLoc
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Declarative C-ABI field descriptor for a representable Zircon struct. -/
 structure StructFieldAbi where
@@ -38,7 +42,7 @@ structure StructFieldAbi where
   rustType : String
   offset : Nat
   size : Nat
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Declarative C-ABI layout descriptor for a representable Zircon struct. -/
 structure StructAbi where
@@ -48,7 +52,7 @@ structure StructAbi where
   size : Nat
   alignment : Nat
   fields : List StructFieldAbi
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Syscall ABI category matching `zither`'s `SyscallCategory`. -/
 inductive SyscallCategory where
@@ -57,7 +61,7 @@ inductive SyscallCategory where
   | next
   | testCategory1
   | testCategory2
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Declarative Zircon vDSO syscall ABI descriptor generated from `zx.fidl.json`. -/
 structure SyscallAbi where
@@ -73,7 +77,7 @@ structure SyscallAbi where
   isTestonly : Bool
   noreturn : Bool
   blocking : Bool
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Convert a signed Zircon status integer to two's-complement `BitVec 32`. -/
 def zxErrOfInt (n : Int) : BitVec 32 :=
@@ -754,8 +758,192 @@ def abi_zx_vmar_protect : SyscallAbi :=
   { cName := "zx_vmar_protect", shortSuffix := "vmar_protect", upperName := "ZX_VMAR_PROTECT", slot := 48, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "ZxVmOption", width := .w32, loc := .reg 1 }, { name := "addr", rustType := "ZxVaddr", width := .x64, loc := .reg 2 }, { name := "len", rustType := "usize", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 def abi_zx_cprng_draw : SyscallAbi :=
   { cName := "zx_cprng_draw", shortSuffix := "cprng_draw", upperName := "ZX_CPRNG_DRAW", slot := 49, params := [{ name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 0 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 1 }], rustRet := "()", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_port_queue : SyscallAbi :=
+  { cName := "zx_port_queue", shortSuffix := "port_queue", upperName := "ZX_PORT_QUEUE", slot := 50, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "packet", rustType := "*const ZxPortPacket", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_thread_start : SyscallAbi :=
+  { cName := "zx_thread_start", shortSuffix := "thread_start", upperName := "ZX_THREAD_START", slot := 51, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "thread_entry", rustType := "ZxVaddr", width := .x64, loc := .reg 1 }, { name := "stack", rustType := "ZxVaddr", width := .x64, loc := .reg 2 }, { name := "arg1", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "arg2", rustType := "usize", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_thread_exit : SyscallAbi :=
+  { cName := "zx_thread_exit", shortSuffix := "thread_exit", upperName := "ZX_THREAD_EXIT", slot := 52, params := [], rustRet := "!", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := true, blocking := false }
+def abi_zx_object_get_info : SyscallAbi :=
+  { cName := "zx_object_get_info", shortSuffix := "object_get_info", upperName := "ZX_OBJECT_GET_INFO", slot := 53, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "topic", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 2 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "actual", rustType := "*mut usize", width := .x64, loc := .reg 4 }, { name := "avail", rustType := "*mut usize", width := .x64, loc := .reg 5 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_object_get_child : SyscallAbi :=
+  { cName := "zx_object_get_child", shortSuffix := "object_get_child", upperName := "ZX_OBJECT_GET_CHILD", slot := 54, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "koid", rustType := "u64", width := .x64, loc := .reg 1 }, { name := "rights", rustType := "ZxRights", width := .w32, loc := .reg 2 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_object_wait_many : SyscallAbi :=
+  { cName := "zx_object_wait_many", shortSuffix := "object_wait_many", upperName := "ZX_OBJECT_WAIT_MANY", slot := 55, params := [{ name := "items", rustType := "*mut ZxWaitItem", width := .x64, loc := .reg 0 }, { name := "num_items", rustType := "usize", width := .x64, loc := .reg 1 }, { name := "deadline", rustType := "ZxInstantMono", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_job_create : SyscallAbi :=
+  { cName := "zx_job_create", shortSuffix := "job_create", upperName := "ZX_JOB_CREATE", slot := 56, params := [{ name := "parent_job", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_job_set_policy : SyscallAbi :=
+  { cName := "zx_job_set_policy", shortSuffix := "job_set_policy", upperName := "ZX_JOB_SET_POLICY", slot := 57, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "topic", rustType := "u32", width := .w32, loc := .reg 2 }, { name := "policy", rustType := "*const u8", width := .x64, loc := .reg 3 }, { name := "policy_size", rustType := "u32", width := .w32, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_job_set_critical : SyscallAbi :=
+  { cName := "zx_job_set_critical", shortSuffix := "job_set_critical", upperName := "ZX_JOB_SET_CRITICAL", slot := 58, params := [{ name := "job", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "process", rustType := "ZxHandle", width := .w32, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_task_kill : SyscallAbi :=
+  { cName := "zx_task_kill", shortSuffix := "task_kill", upperName := "ZX_TASK_KILL", slot := 59, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_task_suspend : SyscallAbi :=
+  { cName := "zx_task_suspend", shortSuffix := "task_suspend", upperName := "ZX_TASK_SUSPEND", slot := 60, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "token", rustType := "*mut ZxHandle", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_task_create_exception_channel : SyscallAbi :=
+  { cName := "zx_task_create_exception_channel", shortSuffix := "task_create_exception_channel", upperName := "ZX_TASK_CREATE_EXCEPTION_CHANNEL", slot := 61, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_exception_get_thread : SyscallAbi :=
+  { cName := "zx_exception_get_thread", shortSuffix := "exception_get_thread", upperName := "ZX_EXCEPTION_GET_THREAD", slot := 62, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_exception_get_process : SyscallAbi :=
+  { cName := "zx_exception_get_process", shortSuffix := "exception_get_process", upperName := "ZX_EXCEPTION_GET_PROCESS", slot := 63, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_process_read_memory : SyscallAbi :=
+  { cName := "zx_process_read_memory", shortSuffix := "process_read_memory", upperName := "ZX_PROCESS_READ_MEMORY", slot := 64, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "vaddr", rustType := "ZxVaddr", width := .x64, loc := .reg 1 }, { name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 2 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "actual", rustType := "*mut usize", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_process_write_memory : SyscallAbi :=
+  { cName := "zx_process_write_memory", shortSuffix := "process_write_memory", upperName := "ZX_PROCESS_WRITE_MEMORY", slot := 65, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "vaddr", rustType := "ZxVaddr", width := .x64, loc := .reg 1 }, { name := "buffer", rustType := "*const u8", width := .x64, loc := .reg 2 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "actual", rustType := "*mut usize", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_socket_create : SyscallAbi :=
+  { cName := "zx_socket_create", shortSuffix := "socket_create", upperName := "ZX_SOCKET_CREATE", slot := 66, params := [{ name := "options", rustType := "u32", width := .w32, loc := .reg 0 }, { name := "out0", rustType := "*mut ZxHandle", width := .x64, loc := .reg 1 }, { name := "out1", rustType := "*mut ZxHandle", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_socket_read : SyscallAbi :=
+  { cName := "zx_socket_read", shortSuffix := "socket_read", upperName := "ZX_SOCKET_READ", slot := 67, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 2 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "actual", rustType := "*mut usize", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_socket_write : SyscallAbi :=
+  { cName := "zx_socket_write", shortSuffix := "socket_write", upperName := "ZX_SOCKET_WRITE", slot := 68, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "buffer", rustType := "*const u8", width := .x64, loc := .reg 2 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "actual", rustType := "*mut usize", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_socket_set_disposition : SyscallAbi :=
+  { cName := "zx_socket_set_disposition", shortSuffix := "socket_set_disposition", upperName := "ZX_SOCKET_SET_DISPOSITION", slot := 69, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "disposition", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "disposition_peer", rustType := "u32", width := .w32, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_fifo_create : SyscallAbi :=
+  { cName := "zx_fifo_create", shortSuffix := "fifo_create", upperName := "ZX_FIFO_CREATE", slot := 70, params := [{ name := "elem_count", rustType := "usize", width := .x64, loc := .reg 0 }, { name := "elem_size", rustType := "usize", width := .x64, loc := .reg 1 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 2 }, { name := "out0", rustType := "*mut ZxHandle", width := .x64, loc := .reg 3 }, { name := "out1", rustType := "*mut ZxHandle", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_fifo_read : SyscallAbi :=
+  { cName := "zx_fifo_read", shortSuffix := "fifo_read", upperName := "ZX_FIFO_READ", slot := 71, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "elem_size", rustType := "usize", width := .x64, loc := .reg 1 }, { name := "data", rustType := "*mut u8", width := .x64, loc := .reg 2 }, { name := "data_size", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "actual_count", rustType := "*mut usize", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_fifo_write : SyscallAbi :=
+  { cName := "zx_fifo_write", shortSuffix := "fifo_write", upperName := "ZX_FIFO_WRITE", slot := 72, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "elem_size", rustType := "usize", width := .x64, loc := .reg 1 }, { name := "data", rustType := "*const u8", width := .x64, loc := .reg 2 }, { name := "count", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "actual_count", rustType := "*mut usize", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_iob_create : SyscallAbi :=
+  { cName := "zx_iob_create", shortSuffix := "iob_create", upperName := "ZX_IOB_CREATE", slot := 73, params := [{ name := "options", rustType := "u64", width := .x64, loc := .reg 0 }, { name := "regions", rustType := "*const u8", width := .x64, loc := .reg 1 }, { name := "num_regions", rustType := "usize", width := .x64, loc := .reg 2 }, { name := "ep0_out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 3 }, { name := "ep1_out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_counter_create : SyscallAbi :=
+  { cName := "zx_counter_create", shortSuffix := "counter_create", upperName := "ZX_COUNTER_CREATE", slot := 74, params := [{ name := "options", rustType := "u32", width := .w32, loc := .reg 0 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_counter_add : SyscallAbi :=
+  { cName := "zx_counter_add", shortSuffix := "counter_add", upperName := "ZX_COUNTER_ADD", slot := 75, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "value", rustType := "i64", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_counter_read : SyscallAbi :=
+  { cName := "zx_counter_read", shortSuffix := "counter_read", upperName := "ZX_COUNTER_READ", slot := 76, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "value", rustType := "*mut i64", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_counter_write : SyscallAbi :=
+  { cName := "zx_counter_write", shortSuffix := "counter_write", upperName := "ZX_COUNTER_WRITE", slot := 77, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "value", rustType := "i64", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_channel_call_etc : SyscallAbi :=
+  { cName := "zx_channel_call_etc", shortSuffix := "channel_call_etc", upperName := "ZX_CHANNEL_CALL_ETC", slot := 78, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "deadline", rustType := "ZxInstantMono", width := .x64, loc := .reg 2 }, { name := "args", rustType := "*mut ZxChannelCallEtcArgs", width := .x64, loc := .reg 3 }, { name := "actual_bytes", rustType := "*mut u32", width := .x64, loc := .reg 4 }, { name := "actual_handles", rustType := "*mut u32", width := .x64, loc := .reg 5 }], rustRet := "ZxStatus", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_handle_close_many : SyscallAbi :=
+  { cName := "zx_handle_close_many", shortSuffix := "handle_close_many", upperName := "ZX_HANDLE_CLOSE_MANY", slot := 79, params := [{ name := "handles", rustType := "*const ZxHandle", width := .x64, loc := .reg 0 }, { name := "num_handles", rustType := "usize", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_handle_check_valid : SyscallAbi :=
+  { cName := "zx_handle_check_valid", shortSuffix := "handle_check_valid", upperName := "ZX_HANDLE_CHECK_VALID", slot := 80, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_timer_create : SyscallAbi :=
+  { cName := "zx_timer_create", shortSuffix := "timer_create", upperName := "ZX_TIMER_CREATE", slot := 81, params := [{ name := "options", rustType := "u32", width := .w32, loc := .reg 0 }, { name := "clock_id", rustType := "ZxClock", width := .w32, loc := .reg 1 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_timer_set : SyscallAbi :=
+  { cName := "zx_timer_set", shortSuffix := "timer_set", upperName := "ZX_TIMER_SET", slot := 82, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "deadline", rustType := "ZxTime", width := .x64, loc := .reg 1 }, { name := "slack", rustType := "ZxDuration", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_timer_cancel : SyscallAbi :=
+  { cName := "zx_timer_cancel", shortSuffix := "timer_cancel", upperName := "ZX_TIMER_CANCEL", slot := 83, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_clock_create : SyscallAbi :=
+  { cName := "zx_clock_create", shortSuffix := "clock_create", upperName := "ZX_CLOCK_CREATE", slot := 84, params := [{ name := "options", rustType := "u64", width := .x64, loc := .reg 0 }, { name := "args", rustType := "*const u8", width := .x64, loc := .reg 1 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_clock_read : SyscallAbi :=
+  { cName := "zx_clock_read", shortSuffix := "clock_read", upperName := "ZX_CLOCK_READ", slot := 85, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "now", rustType := "*mut ZxTime", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_clock_update : SyscallAbi :=
+  { cName := "zx_clock_update", shortSuffix := "clock_update", upperName := "ZX_CLOCK_UPDATE", slot := 86, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u64", width := .x64, loc := .reg 1 }, { name := "args", rustType := "*const u8", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_clock_get_details : SyscallAbi :=
+  { cName := "zx_clock_get_details", shortSuffix := "clock_get_details", upperName := "ZX_CLOCK_GET_DETAILS", slot := 87, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u64", width := .x64, loc := .reg 1 }, { name := "details", rustType := "*mut u8", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_nanosleep : SyscallAbi :=
+  { cName := "zx_nanosleep", shortSuffix := "nanosleep", upperName := "ZX_NANOSLEEP", slot := 88, params := [{ name := "deadline", rustType := "ZxInstantMono", width := .x64, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_deadline_after : SyscallAbi :=
+  { cName := "zx_deadline_after", shortSuffix := "deadline_after", upperName := "ZX_DEADLINE_AFTER", slot := 89, params := [{ name := "nanoseconds", rustType := "ZxDurationMono", width := .x64, loc := .reg 0 }], rustRet := "ZxInstantMono", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_ticks_get : SyscallAbi :=
+  { cName := "zx_ticks_get", shortSuffix := "ticks_get", upperName := "ZX_TICKS_GET", slot := 90, params := [], rustRet := "ZxInstantMonoTicks", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_ticks_get_boot : SyscallAbi :=
+  { cName := "zx_ticks_get_boot", shortSuffix := "ticks_get_boot", upperName := "ZX_TICKS_GET_BOOT", slot := 91, params := [], rustRet := "ZxInstantBootTicks", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_ticks_per_second : SyscallAbi :=
+  { cName := "zx_ticks_per_second", shortSuffix := "ticks_per_second", upperName := "ZX_TICKS_PER_SECOND", slot := 92, params := [], rustRet := "ZxTicks", category := .basic, isVdsocall := true, isConst := true, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_debuglog_create : SyscallAbi :=
+  { cName := "zx_debuglog_create", shortSuffix := "debuglog_create", upperName := "ZX_DEBUGLOG_CREATE", slot := 93, params := [{ name := "resource", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_debuglog_write : SyscallAbi :=
+  { cName := "zx_debuglog_write", shortSuffix := "debuglog_write", upperName := "ZX_DEBUGLOG_WRITE", slot := 94, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "buffer", rustType := "*const u8", width := .x64, loc := .reg 2 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_debuglog_read : SyscallAbi :=
+  { cName := "zx_debuglog_read", shortSuffix := "debuglog_read", upperName := "ZX_DEBUGLOG_READ", slot := 95, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 2 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmo_set_size : SyscallAbi :=
+  { cName := "zx_vmo_set_size", shortSuffix := "vmo_set_size", upperName := "ZX_VMO_SET_SIZE", slot := 96, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "size", rustType := "u64", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmo_get_stream_size : SyscallAbi :=
+  { cName := "zx_vmo_get_stream_size", shortSuffix := "vmo_get_stream_size", upperName := "ZX_VMO_GET_STREAM_SIZE", slot := 97, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "size", rustType := "*mut u64", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmo_set_stream_size : SyscallAbi :=
+  { cName := "zx_vmo_set_stream_size", shortSuffix := "vmo_set_stream_size", upperName := "ZX_VMO_SET_STREAM_SIZE", slot := 98, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "size", rustType := "u64", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmo_op_range : SyscallAbi :=
+  { cName := "zx_vmo_op_range", shortSuffix := "vmo_op_range", upperName := "ZX_VMO_OP_RANGE", slot := 99, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "op", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "offset", rustType := "u64", width := .x64, loc := .reg 2 }, { name := "size", rustType := "u64", width := .x64, loc := .reg 3 }, { name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 4 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 5 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_vmo_transfer_data : SyscallAbi :=
+  { cName := "zx_vmo_transfer_data", shortSuffix := "vmo_transfer_data", upperName := "ZX_VMO_TRANSFER_DATA", slot := 100, params := [{ name := "dst_vmo", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "offset", rustType := "u64", width := .x64, loc := .reg 2 }, { name := "length", rustType := "u64", width := .x64, loc := .reg 3 }, { name := "src_vmo", rustType := "ZxHandle", width := .w32, loc := .reg 4 }, { name := "src_offset", rustType := "u64", width := .x64, loc := .reg 5 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmar_op_range : SyscallAbi :=
+  { cName := "zx_vmar_op_range", shortSuffix := "vmar_op_range", upperName := "ZX_VMAR_OP_RANGE", slot := 101, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "op", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "address", rustType := "ZxVaddr", width := .x64, loc := .reg 2 }, { name := "size", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 4 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 5 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmar_map_clock : SyscallAbi :=
+  { cName := "zx_vmar_map_clock", shortSuffix := "vmar_map_clock", upperName := "ZX_VMAR_MAP_CLOCK", slot := 102, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "ZxVmOption", width := .w32, loc := .reg 1 }, { name := "vmar_offset", rustType := "usize", width := .x64, loc := .reg 2 }, { name := "clock", rustType := "ZxHandle", width := .w32, loc := .reg 3 }, { name := "len", rustType := "usize", width := .x64, loc := .reg 4 }, { name := "mapped_addr", rustType := "*mut ZxVaddr", width := .x64, loc := .reg 5 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmar_map_iob : SyscallAbi :=
+  { cName := "zx_vmar_map_iob", shortSuffix := "vmar_map_iob", upperName := "ZX_VMAR_MAP_IOB", slot := 103, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "ZxVmOption", width := .w32, loc := .reg 1 }, { name := "vmar_offset", rustType := "usize", width := .x64, loc := .reg 2 }, { name := "ep", rustType := "ZxHandle", width := .w32, loc := .reg 3 }, { name := "region_index", rustType := "u32", width := .w32, loc := .reg 4 }, { name := "region_offset", rustType := "u64", width := .x64, loc := .reg 5 }, { name := "region_length", rustType := "usize", width := .x64, loc := .reg 6 }, { name := "mapped_addr", rustType := "*mut ZxVaddr", width := .x64, loc := .reg 7 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_system_powerctl : SyscallAbi :=
+  { cName := "zx_system_powerctl", shortSuffix := "system_powerctl", upperName := "ZX_SYSTEM_POWERCTL", slot := 104, params := [{ name := "resource", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "cmd", rustType := "u32", width := .w32, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_system_get_num_cpus : SyscallAbi :=
+  { cName := "zx_system_get_num_cpus", shortSuffix := "system_get_num_cpus", upperName := "ZX_SYSTEM_GET_NUM_CPUS", slot := 105, params := [], rustRet := "u32", category := .basic, isVdsocall := true, isConst := true, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_system_get_physmem : SyscallAbi :=
+  { cName := "zx_system_get_physmem", shortSuffix := "system_get_physmem", upperName := "ZX_SYSTEM_GET_PHYSMEM", slot := 106, params := [], rustRet := "u64", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_system_get_features : SyscallAbi :=
+  { cName := "zx_system_get_features", shortSuffix := "system_get_features", upperName := "ZX_SYSTEM_GET_FEATURES", slot := 107, params := [{ name := "kind", rustType := "u32", width := .w32, loc := .reg 0 }, { name := "features", rustType := "*mut u32", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_system_get_dcache_line_size : SyscallAbi :=
+  { cName := "zx_system_get_dcache_line_size", shortSuffix := "system_get_dcache_line_size", upperName := "ZX_SYSTEM_GET_DCACHE_LINE_SIZE", slot := 108, params := [], rustRet := "u32", category := .basic, isVdsocall := true, isConst := true, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_system_get_version_string : SyscallAbi :=
+  { cName := "zx_system_get_version_string", shortSuffix := "system_get_version_string", upperName := "ZX_SYSTEM_GET_VERSION_STRING", slot := 109, params := [], rustRet := "ZxStringView", category := .basic, isVdsocall := true, isConst := true, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_system_watch_memory_stall : SyscallAbi :=
+  { cName := "zx_system_watch_memory_stall", shortSuffix := "system_watch_memory_stall", upperName := "ZX_SYSTEM_WATCH_MEMORY_STALL", slot := 110, params := [{ name := "resource", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "kind", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "threshold", rustType := "ZxDuration", width := .x64, loc := .reg 2 }, { name := "window", rustType := "ZxDuration", width := .x64, loc := .reg 3 }, { name := "event", rustType := "*mut ZxHandle", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_cache_flush : SyscallAbi :=
+  { cName := "zx_cache_flush", shortSuffix := "cache_flush", upperName := "ZX_CACHE_FLUSH", slot := 111, params := [{ name := "addr", rustType := "*const u8", width := .x64, loc := .reg 0 }, { name := "size", rustType := "usize", width := .x64, loc := .reg 1 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := true, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_thread_legacy_yield : SyscallAbi :=
+  { cName := "zx_thread_legacy_yield", shortSuffix := "thread_legacy_yield", upperName := "ZX_THREAD_LEGACY_YIELD", slot := 112, params := [{ name := "options", rustType := "u32", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_thread_read_state : SyscallAbi :=
+  { cName := "zx_thread_read_state", shortSuffix := "thread_read_state", upperName := "ZX_THREAD_READ_STATE", slot := 113, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "kind", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 2 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_debug_read : SyscallAbi :=
+  { cName := "zx_debug_read", shortSuffix := "debug_read", upperName := "ZX_DEBUG_READ", slot := 114, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 1 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 2 }, { name := "actual", rustType := "*mut usize", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_debug_write : SyscallAbi :=
+  { cName := "zx_debug_write", shortSuffix := "debug_write", upperName := "ZX_DEBUG_WRITE", slot := 115, params := [{ name := "buffer", rustType := "*const u8", width := .x64, loc := .reg 0 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_futex_wait : SyscallAbi :=
+  { cName := "zx_futex_wait", shortSuffix := "futex_wait", upperName := "ZX_FUTEX_WAIT", slot := 116, params := [{ name := "value_ptr", rustType := "*const ZxFutex", width := .x64, loc := .reg 0 }, { name := "current_value", rustType := "i32", width := .w32, loc := .reg 1 }, { name := "new_futex_owner", rustType := "ZxHandle", width := .w32, loc := .reg 2 }, { name := "deadline", rustType := "ZxInstantMono", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_futex_wake : SyscallAbi :=
+  { cName := "zx_futex_wake", shortSuffix := "futex_wake", upperName := "ZX_FUTEX_WAKE", slot := 117, params := [{ name := "value_ptr", rustType := "*const ZxFutex", width := .x64, loc := .reg 0 }, { name := "wake_count", rustType := "u32", width := .w32, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_futex_requeue : SyscallAbi :=
+  { cName := "zx_futex_requeue", shortSuffix := "futex_requeue", upperName := "ZX_FUTEX_REQUEUE", slot := 118, params := [{ name := "value_ptr", rustType := "*const ZxFutex", width := .x64, loc := .reg 0 }, { name := "wake_count", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "current_value", rustType := "i32", width := .w32, loc := .reg 2 }, { name := "requeue_ptr", rustType := "*const ZxFutex", width := .x64, loc := .reg 3 }, { name := "requeue_count", rustType := "u32", width := .w32, loc := .reg 4 }, { name := "new_requeue_owner", rustType := "ZxHandle", width := .w32, loc := .reg 5 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_futex_wake_single_owner : SyscallAbi :=
+  { cName := "zx_futex_wake_single_owner", shortSuffix := "futex_wake_single_owner", upperName := "ZX_FUTEX_WAKE_SINGLE_OWNER", slot := 119, params := [{ name := "value_ptr", rustType := "*const ZxFutex", width := .x64, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_futex_requeue_single_owner : SyscallAbi :=
+  { cName := "zx_futex_requeue_single_owner", shortSuffix := "futex_requeue_single_owner", upperName := "ZX_FUTEX_REQUEUE_SINGLE_OWNER", slot := 120, params := [{ name := "value_ptr", rustType := "*const ZxFutex", width := .x64, loc := .reg 0 }, { name := "current_value", rustType := "i32", width := .w32, loc := .reg 1 }, { name := "requeue_ptr", rustType := "*const ZxFutex", width := .x64, loc := .reg 2 }, { name := "requeue_count", rustType := "u32", width := .w32, loc := .reg 3 }, { name := "new_requeue_owner", rustType := "ZxHandle", width := .w32, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_futex_get_owner : SyscallAbi :=
+  { cName := "zx_futex_get_owner", shortSuffix := "futex_get_owner", upperName := "ZX_FUTEX_GET_OWNER", slot := 121, params := [{ name := "value_ptr", rustType := "*const ZxFutex", width := .x64, loc := .reg 0 }, { name := "koid", rustType := "*mut ZxKoid", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_thread_start_regs : SyscallAbi :=
+  { cName := "zx_thread_start_regs", shortSuffix := "thread_start_regs", upperName := "ZX_THREAD_START_REGS", slot := 122, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "pc", rustType := "u64", width := .x64, loc := .reg 1 }, { name := "sp", rustType := "u64", width := .x64, loc := .reg 2 }, { name := "arg1", rustType := "u64", width := .x64, loc := .reg 3 }, { name := "arg2", rustType := "u64", width := .x64, loc := .reg 4 }, { name := "tp", rustType := "u64", width := .x64, loc := .reg 5 }, { name := "abi_reg", rustType := "u64", width := .x64, loc := .reg 6 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_interrupt_create : SyscallAbi :=
+  { cName := "zx_interrupt_create", shortSuffix := "interrupt_create", upperName := "ZX_INTERRUPT_CREATE", slot := 123, params := [{ name := "src_obj", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "src_num", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 2 }, { name := "out_handle", rustType := "*mut ZxHandle", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_interrupt_bind : SyscallAbi :=
+  { cName := "zx_interrupt_bind", shortSuffix := "interrupt_bind", upperName := "ZX_INTERRUPT_BIND", slot := 124, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "port_handle", rustType := "ZxHandle", width := .w32, loc := .reg 1 }, { name := "key", rustType := "u64", width := .x64, loc := .reg 2 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_interrupt_wait : SyscallAbi :=
+  { cName := "zx_interrupt_wait", shortSuffix := "interrupt_wait", upperName := "ZX_INTERRUPT_WAIT", slot := 125, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "out_timestamp", rustType := "*mut ZxTime", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := true }
+def abi_zx_interrupt_ack : SyscallAbi :=
+  { cName := "zx_interrupt_ack", shortSuffix := "interrupt_ack", upperName := "ZX_INTERRUPT_ACK", slot := 126, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_interrupt_trigger : SyscallAbi :=
+  { cName := "zx_interrupt_trigger", shortSuffix := "interrupt_trigger", upperName := "ZX_INTERRUPT_TRIGGER", slot := 127, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "timestamp", rustType := "ZxTime", width := .x64, loc := .reg 2 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_interrupt_destroy : SyscallAbi :=
+  { cName := "zx_interrupt_destroy", shortSuffix := "interrupt_destroy", upperName := "ZX_INTERRUPT_DESTROY", slot := 128, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmo_create_physical : SyscallAbi :=
+  { cName := "zx_vmo_create_physical", shortSuffix := "vmo_create_physical", upperName := "ZX_VMO_CREATE_PHYSICAL", slot := 129, params := [{ name := "resource", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "paddr", rustType := "ZxPaddr", width := .x64, loc := .reg 1 }, { name := "size", rustType := "usize", width := .x64, loc := .reg 2 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmo_set_cache_policy : SyscallAbi :=
+  { cName := "zx_vmo_set_cache_policy", shortSuffix := "vmo_set_cache_policy", upperName := "ZX_VMO_SET_CACHE_POLICY", slot := 130, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "cache_policy", rustType := "u32", width := .w32, loc := .reg 1 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_vmo_create_contiguous : SyscallAbi :=
+  { cName := "zx_vmo_create_contiguous", shortSuffix := "vmo_create_contiguous", upperName := "ZX_VMO_CREATE_CONTIGUOUS", slot := 131, params := [{ name := "bti", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "size", rustType := "usize", width := .x64, loc := .reg 1 }, { name := "alignment_log2", rustType := "u32", width := .w32, loc := .reg 2 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_iommu_create : SyscallAbi :=
+  { cName := "zx_iommu_create", shortSuffix := "iommu_create", upperName := "ZX_IOMMU_CREATE", slot := 132, params := [{ name := "resource", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "type_", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "desc", rustType := "*const u8", width := .x64, loc := .reg 2 }, { name := "desc_size", rustType := "usize", width := .x64, loc := .reg 3 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 4 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_bti_create : SyscallAbi :=
+  { cName := "zx_bti_create", shortSuffix := "bti_create", upperName := "ZX_BTI_CREATE", slot := 133, params := [{ name := "iommu", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "bti_id", rustType := "u64", width := .x64, loc := .reg 2 }, { name := "out", rustType := "*mut ZxHandle", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_bti_pin : SyscallAbi :=
+  { cName := "zx_bti_pin", shortSuffix := "bti_pin", upperName := "ZX_BTI_PIN", slot := 134, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "vmo", rustType := "ZxHandle", width := .w32, loc := .reg 2 }, { name := "offset", rustType := "u64", width := .x64, loc := .reg 3 }, { name := "size", rustType := "u64", width := .x64, loc := .reg 4 }, { name := "addrs", rustType := "*mut ZxPaddr", width := .x64, loc := .reg 5 }, { name := "num_addrs", rustType := "usize", width := .x64, loc := .reg 6 }, { name := "pmt", rustType := "*mut ZxHandle", width := .x64, loc := .reg 7 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_bti_release_quarantine : SyscallAbi :=
+  { cName := "zx_bti_release_quarantine", shortSuffix := "bti_release_quarantine", upperName := "ZX_BTI_RELEASE_QUARANTINE", slot := 135, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_pmt_unpin : SyscallAbi :=
+  { cName := "zx_pmt_unpin", shortSuffix := "pmt_unpin", upperName := "ZX_PMT_UNPIN", slot := 136, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_cprng_draw_once : SyscallAbi :=
+  { cName := "zx_cprng_draw_once", shortSuffix := "cprng_draw_once", upperName := "ZX_CPRNG_DRAW_ONCE", slot := 137, params := [{ name := "buffer", rustType := "*mut u8", width := .x64, loc := .reg 0 }, { name := "buffer_size", rustType := "usize", width := .x64, loc := .reg 1 }], rustRet := "ZxStatus", category := .internal, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_channel_call_noretry : SyscallAbi :=
+  { cName := "zx_channel_call_noretry", shortSuffix := "channel_call_noretry", upperName := "ZX_CHANNEL_CALL_NORETRY", slot := 138, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "deadline", rustType := "ZxInstantMono", width := .x64, loc := .reg 2 }, { name := "args", rustType := "*const ZxChannelCallArgs", width := .x64, loc := .reg 3 }, { name := "actual_bytes", rustType := "*mut u32", width := .x64, loc := .reg 4 }, { name := "actual_handles", rustType := "*mut u32", width := .x64, loc := .reg 5 }], rustRet := "ZxStatus", category := .internal, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_channel_call_finish : SyscallAbi :=
+  { cName := "zx_channel_call_finish", shortSuffix := "channel_call_finish", upperName := "ZX_CHANNEL_CALL_FINISH", slot := 139, params := [{ name := "deadline", rustType := "ZxInstantMono", width := .x64, loc := .reg 0 }, { name := "args", rustType := "*const ZxChannelCallArgs", width := .x64, loc := .reg 1 }, { name := "actual_bytes", rustType := "*mut u32", width := .x64, loc := .reg 2 }, { name := "actual_handles", rustType := "*mut u32", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .internal, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_channel_call_etc_noretry : SyscallAbi :=
+  { cName := "zx_channel_call_etc_noretry", shortSuffix := "channel_call_etc_noretry", upperName := "ZX_CHANNEL_CALL_ETC_NORETRY", slot := 140, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }, { name := "options", rustType := "u32", width := .w32, loc := .reg 1 }, { name := "deadline", rustType := "ZxInstantMono", width := .x64, loc := .reg 2 }, { name := "args", rustType := "*mut ZxChannelCallEtcArgs", width := .x64, loc := .reg 3 }, { name := "actual_bytes", rustType := "*mut u32", width := .x64, loc := .reg 4 }, { name := "actual_handles", rustType := "*mut u32", width := .x64, loc := .reg 5 }], rustRet := "ZxStatus", category := .internal, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
+def abi_zx_channel_call_etc_finish : SyscallAbi :=
+  { cName := "zx_channel_call_etc_finish", shortSuffix := "channel_call_etc_finish", upperName := "ZX_CHANNEL_CALL_ETC_FINISH", slot := 141, params := [{ name := "deadline", rustType := "ZxInstantMono", width := .x64, loc := .reg 0 }, { name := "args", rustType := "*mut ZxChannelCallEtcArgs", width := .x64, loc := .reg 1 }, { name := "actual_bytes", rustType := "*mut u32", width := .x64, loc := .reg 2 }, { name := "actual_handles", rustType := "*mut u32", width := .x64, loc := .reg 3 }], rustRet := "ZxStatus", category := .internal, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }
 
-def syscallCount : Nat := 50
+def syscallCount : Nat := 142
 
 def syscallAbis : List SyscallAbi := [
   abi_zx_process_exit,
@@ -807,7 +995,99 @@ def syscallAbis : List SyscallAbi := [
   abi_zx_clock_get_boot,
   abi_zx_port_cancel_key,
   abi_zx_vmar_protect,
-  abi_zx_cprng_draw
+  abi_zx_cprng_draw,
+  abi_zx_port_queue,
+  abi_zx_thread_start,
+  abi_zx_thread_exit,
+  abi_zx_object_get_info,
+  abi_zx_object_get_child,
+  abi_zx_object_wait_many,
+  abi_zx_job_create,
+  abi_zx_job_set_policy,
+  abi_zx_job_set_critical,
+  abi_zx_task_kill,
+  abi_zx_task_suspend,
+  abi_zx_task_create_exception_channel,
+  abi_zx_exception_get_thread,
+  abi_zx_exception_get_process,
+  abi_zx_process_read_memory,
+  abi_zx_process_write_memory,
+  abi_zx_socket_create,
+  abi_zx_socket_read,
+  abi_zx_socket_write,
+  abi_zx_socket_set_disposition,
+  abi_zx_fifo_create,
+  abi_zx_fifo_read,
+  abi_zx_fifo_write,
+  abi_zx_iob_create,
+  abi_zx_counter_create,
+  abi_zx_counter_add,
+  abi_zx_counter_read,
+  abi_zx_counter_write,
+  abi_zx_channel_call_etc,
+  abi_zx_handle_close_many,
+  abi_zx_handle_check_valid,
+  abi_zx_timer_create,
+  abi_zx_timer_set,
+  abi_zx_timer_cancel,
+  abi_zx_clock_create,
+  abi_zx_clock_read,
+  abi_zx_clock_update,
+  abi_zx_clock_get_details,
+  abi_zx_nanosleep,
+  abi_zx_deadline_after,
+  abi_zx_ticks_get,
+  abi_zx_ticks_get_boot,
+  abi_zx_ticks_per_second,
+  abi_zx_debuglog_create,
+  abi_zx_debuglog_write,
+  abi_zx_debuglog_read,
+  abi_zx_vmo_set_size,
+  abi_zx_vmo_get_stream_size,
+  abi_zx_vmo_set_stream_size,
+  abi_zx_vmo_op_range,
+  abi_zx_vmo_transfer_data,
+  abi_zx_vmar_op_range,
+  abi_zx_vmar_map_clock,
+  abi_zx_vmar_map_iob,
+  abi_zx_system_powerctl,
+  abi_zx_system_get_num_cpus,
+  abi_zx_system_get_physmem,
+  abi_zx_system_get_features,
+  abi_zx_system_get_dcache_line_size,
+  abi_zx_system_get_version_string,
+  abi_zx_system_watch_memory_stall,
+  abi_zx_cache_flush,
+  abi_zx_thread_legacy_yield,
+  abi_zx_thread_read_state,
+  abi_zx_debug_read,
+  abi_zx_debug_write,
+  abi_zx_futex_wait,
+  abi_zx_futex_wake,
+  abi_zx_futex_requeue,
+  abi_zx_futex_wake_single_owner,
+  abi_zx_futex_requeue_single_owner,
+  abi_zx_futex_get_owner,
+  abi_zx_thread_start_regs,
+  abi_zx_interrupt_create,
+  abi_zx_interrupt_bind,
+  abi_zx_interrupt_wait,
+  abi_zx_interrupt_ack,
+  abi_zx_interrupt_trigger,
+  abi_zx_interrupt_destroy,
+  abi_zx_vmo_create_physical,
+  abi_zx_vmo_set_cache_policy,
+  abi_zx_vmo_create_contiguous,
+  abi_zx_iommu_create,
+  abi_zx_bti_create,
+  abi_zx_bti_pin,
+  abi_zx_bti_release_quarantine,
+  abi_zx_pmt_unpin,
+  abi_zx_cprng_draw_once,
+  abi_zx_channel_call_noretry,
+  abi_zx_channel_call_finish,
+  abi_zx_channel_call_etc_noretry,
+  abi_zx_channel_call_etc_finish
 ]
 
 def syscallNames : List String := [
@@ -860,7 +1140,101 @@ def syscallNames : List String := [
   "zx_clock_get_boot",
   "zx_port_cancel_key",
   "zx_vmar_protect",
-  "zx_cprng_draw"
+  "zx_cprng_draw",
+  "zx_port_queue",
+  "zx_thread_start",
+  "zx_thread_exit",
+  "zx_object_get_info",
+  "zx_object_get_child",
+  "zx_object_wait_many",
+  "zx_job_create",
+  "zx_job_set_policy",
+  "zx_job_set_critical",
+  "zx_task_kill",
+  "zx_task_suspend",
+  "zx_task_create_exception_channel",
+  "zx_exception_get_thread",
+  "zx_exception_get_process",
+  "zx_process_read_memory",
+  "zx_process_write_memory",
+  "zx_socket_create",
+  "zx_socket_read",
+  "zx_socket_write",
+  "zx_socket_set_disposition",
+  "zx_fifo_create",
+  "zx_fifo_read",
+  "zx_fifo_write",
+  "zx_iob_create",
+  "zx_counter_create",
+  "zx_counter_add",
+  "zx_counter_read",
+  "zx_counter_write",
+  "zx_channel_call_etc",
+  "zx_handle_close_many",
+  "zx_handle_check_valid",
+  "zx_timer_create",
+  "zx_timer_set",
+  "zx_timer_cancel",
+  "zx_clock_create",
+  "zx_clock_read",
+  "zx_clock_update",
+  "zx_clock_get_details",
+  "zx_nanosleep",
+  "zx_deadline_after",
+  "zx_ticks_get",
+  "zx_ticks_get_boot",
+  "zx_ticks_per_second",
+  "zx_debuglog_create",
+  "zx_debuglog_write",
+  "zx_debuglog_read",
+  "zx_vmo_set_size",
+  "zx_vmo_get_stream_size",
+  "zx_vmo_set_stream_size",
+  "zx_vmo_op_range",
+  "zx_vmo_transfer_data",
+  "zx_vmar_op_range",
+  "zx_vmar_map_clock",
+  "zx_vmar_map_iob",
+  "zx_system_powerctl",
+  "zx_system_get_num_cpus",
+  "zx_system_get_physmem",
+  "zx_system_get_features",
+  "zx_system_get_dcache_line_size",
+  "zx_system_get_version_string",
+  "zx_system_watch_memory_stall",
+  "zx_cache_flush",
+  "zx_thread_legacy_yield",
+  "zx_thread_read_state",
+  "zx_debug_read",
+  "zx_debug_write",
+  "zx_futex_wait",
+  "zx_futex_wake",
+  "zx_futex_requeue",
+  "zx_futex_wake_single_owner",
+  "zx_futex_requeue_single_owner",
+  "zx_futex_get_owner",
+  "zx_thread_start_regs",
+  "zx_interrupt_create",
+  "zx_interrupt_bind",
+  "zx_interrupt_wait",
+  "zx_interrupt_ack",
+  "zx_interrupt_trigger",
+  "zx_interrupt_destroy",
+  "zx_vmo_create_physical",
+  "zx_vmo_set_cache_policy",
+  "zx_vmo_create_contiguous",
+  "zx_iommu_create",
+  "zx_bti_create",
+  "zx_bti_pin",
+  "zx_bti_release_quarantine",
+  "zx_pmt_unpin",
+  "zx_cprng_draw_once",
+  "zx_channel_call_noretry",
+  "zx_channel_call_finish",
+  "zx_channel_call_etc_noretry",
+  "zx_channel_call_etc_finish"
 ]
+
+end
 
 end Sdk.Vx.Tcb.Zircon.Types

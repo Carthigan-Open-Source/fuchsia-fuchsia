@@ -37,6 +37,10 @@ drivers against adversarial `.lean` fixtures to verify that:
   12. Two-root merged `LEAN_PATH` builds succeed with symlinked dependency
       `.olean`s, still reject `skipKernelTC` declarations via `leanchecker`,
       and fail when two roots supply conflicting `.olean`s for the same module.
+  13. `--require-theorem` accepts `theorem` declarations defined in an audited
+      module and rejects missing names, non-theorems (`def`, axioms like
+      `propext`), stdlib theorems (`Nat.add_comm`), and theorems defined in
+      unaudited local imports.
 """
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
@@ -569,6 +573,39 @@ expect_fail "conflicting artifact across merged roots" "conflicting Lean artifac
   "$work/out_a:$work/out_c" "$work/out_a/neg/RootADep.olean:$work/out_c/neg/RootADep.olean" \
   --vx-dep-olean "$work/out_a/neg/RootADep.olean" \
   --vx-dep-olean "$work/out_c/neg/RootADep.olean" -DwarningAsError=true
+
+# 13. `--require-theorem` accepts `theorem`s defined in an audited module and
+#     rejects missing names, `def`s, axioms, stdlib theorems, and unaudited imports.
+cat > "$work/src/neg/UnauditedThm.lean" <<'EOF'
+theorem unauditedLocalThm : 2 = 2 := rfl
+EOF
+compile_mod "neg/UnauditedThm.lean" "neg.UnauditedThm" "test" "0" "" -DwarningAsError=true
+
+cat > "$work/src/neg/RequireThm.lean" <<'EOF'
+import neg.UnauditedThm
+def presentDef : Nat := 1
+theorem presentThm : 1 = 1 := rfl
+EOF
+compile_mod "neg/RequireThm.lean" "neg.RequireThm" "test" "0" \
+  "$work/out/neg/UnauditedThm.olean" -DwarningAsError=true
+
+run_audit --require-theorem=presentThm --module=neg.RequireThm:test
+run_audit --require-theorem=unauditedLocalThm --module=neg.UnauditedThm:test --module=neg.RequireThm:test
+
+expect_fail "missing required theorem" 'Required theorem `Neg.doesNotExist` is missing' \
+  run_audit --require-theorem=Neg.doesNotExist --module=neg.RequireThm:test
+
+expect_fail "required theorem is a def" 'Required theorem `presentDef` is not a `theorem` declaration' \
+  run_audit --require-theorem=presentDef --module=neg.RequireThm:test
+
+expect_fail "required theorem is an axiom" 'Required theorem `propext` is not a `theorem` declaration' \
+  run_audit --require-theorem=propext --module=neg.RequireThm:test
+
+expect_fail "required theorem is in stdlib" 'Required theorem `Nat.add_comm` is defined in unaudited module' \
+  run_audit --require-theorem=Nat.add_comm --module=neg.RequireThm:test
+
+expect_fail "required theorem is in unaudited import" 'Required theorem `unauditedLocalThm` is defined in unaudited module `neg.UnauditedThm`' \
+  run_audit --require-theorem=unauditedLocalThm --module=neg.RequireThm:test
 
 echo "ok" > "$stamp"
 """,

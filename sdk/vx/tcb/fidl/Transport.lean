@@ -15,10 +15,14 @@ Once the Zircon types and component trace-safety TCB modules land, this module
 will also import them to relate channel events to Zircon process traces.
 See `//tools/fidl/fidlgen_curry/README.md`.
 -/
-import sdk.vx.tcb.fidl.Wire
-import sdk.vx.tcb.fidl.Schema
+module
+
+public import sdk.vx.tcb.fidl.Wire
+public import sdk.vx.tcb.fidl.Schema
 
 namespace Sdk.Vx.Tcb.Fidl.Transport
+
+@[expose] public section
 
 /-- Maximum FIDL channel message byte size (`ZX_CHANNEL_MAX_MSG_BYTES`). -/
 def ZX_CHANNEL_MAX_MSG_BYTES : Nat := 65536
@@ -32,5 +36,7 @@ inductive Openness where
   | ajar
   | open_
   deriving BEq, DecidableEq, Repr
+
+end
 
 end Sdk.Vx.Tcb.Fidl.Transport

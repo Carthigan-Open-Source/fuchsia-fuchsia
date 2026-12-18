@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Analysis tests for `lean_binary` and `lean_test` action wiring."""
+"""Analysis tests for `lean_binary`, `lean_test`, and `lean_axiom_test` action wiring."""
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 
@@ -157,6 +157,52 @@ def _lean_binary_analysis_failure_test_impl(ctx):
     if env.failures:
         fail("\n".join(env.failures))
     return analysistest.end(env)
+
+def _lean_axiom_audit_wiring_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    info = target[_LeanBinaryActionsInfo]
+
+    audit_actions = [a for a in info.binary_actions if a.mnemonic == "LeanEnvAudit"]
+    asserts.equals(env, 1, len(audit_actions), "Expected exactly one LeanEnvAudit action.")
+    if audit_actions:
+        audit_argv = audit_actions[0].argv
+        actual_modules = sorted([arg for arg in audit_argv if arg.startswith("--module=")])
+        expected_modules = sorted(["--module=" + m for m in ctx.attr.expected_modules])
+        asserts.equals(
+            env,
+            expected_modules,
+            actual_modules,
+            "Expected LeanEnvAudit --module flags to cover every transitive dep.",
+        )
+        actual_theorems = sorted([arg for arg in audit_argv if arg.startswith("--require-theorem=")])
+        expected_theorems = sorted(["--require-theorem=" + t for t in ctx.attr.expected_theorems])
+        asserts.equals(
+            env,
+            expected_theorems,
+            actual_theorems,
+            "Expected LeanEnvAudit --require-theorem flags to match `theorems`.",
+        )
+
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+lean_axiom_audit_wiring_test = analysistest.make(
+    _lean_axiom_audit_wiring_test_impl,
+    doc = "Verifies that `lean_axiom_test` wires `LeanEnvAudit` over all transitive deps and required theorems.",
+    extra_target_under_test_aspects = [_lean_binary_actions_aspect],
+    attrs = {
+        "expected_modules": attr.string_list(
+            mandatory = True,
+            doc = "Expected `<module>:<role>` pairs passed to `LeanEnvAudit`.",
+        ),
+        "expected_theorems": attr.string_list(
+            default = [],
+            doc = "Expected theorem names passed to `LeanEnvAudit` via `--require-theorem=`.",
+        ),
+    },
+)
 
 lean_binary_analysis_failure_test = analysistest.make(
     _lean_binary_analysis_failure_test_impl,

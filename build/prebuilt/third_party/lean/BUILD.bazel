@@ -8,12 +8,9 @@ load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_directory")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Tagged manual until `prebuilt/third_party/lean` is pinned in the jiri
-# manifests, so that wildcard builds don't try to fetch it.
 cipd_prebuilt_directory(
     name = "lean",
     path = "//prebuilt/third_party/lean/%s" % build_config.host_tag,
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
 )

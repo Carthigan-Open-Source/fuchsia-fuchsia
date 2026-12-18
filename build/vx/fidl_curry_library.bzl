@@ -312,6 +312,7 @@ def _fidl_curry_spec_decoders_impl(
         tags = tags,
     )
     lean_library(
+        is_module = False,
         name = name,
         src = ":" + decoders_lean,
         role = role,
@@ -417,6 +418,7 @@ def _fidl_curry_schema_impl(
         tags = tags,
     )
     lean_library(
+        is_module = False,
         name = name,
         src = ":" + schema_lean,
         role = role,
@@ -614,6 +616,7 @@ def _fidl_curry_library_impl(
 
     if schema == None:
         lean_library(
+            is_module = False,
             name = inline_schema_name,
             src = ":" + schema_lean,
             role = role,
@@ -654,6 +657,7 @@ def _fidl_curry_library_impl(
 
     coding_table_name = name + "_coding_table"
     lean_library(
+        is_module = False,
         name = coding_table_name,
         src = ":" + coding_table_lean,
         role = role,

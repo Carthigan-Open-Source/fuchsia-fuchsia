@@ -13,6 +13,7 @@ package(default_applicable_licenses = ["//:license"])
 lean_library(
     name = "sha256",
     src = "Sha256.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -21,6 +22,7 @@ lean_library(
 lean_library(
     name = "layout_check_core",
     src = "LayoutCheckCore.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -36,6 +38,7 @@ lean_library(
 lean_library(
     name = "layout_check_soundness",
     src = "LayoutCheckSoundness.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -52,6 +55,7 @@ lean_library(
 lean_library(
     name = "layout_check",
     src = "LayoutCheck.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -96,6 +100,7 @@ lean_library(
     name = "real_ir_data",
     testonly = True,
     src = ":RealIrData.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry/verify:__subpackages__"],
@@ -109,6 +114,7 @@ lean_library(
     name = "lower_soundness",
     testonly = True,
     src = "LowerSoundness.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry/verify:__subpackages__"],

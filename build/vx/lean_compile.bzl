@@ -456,7 +456,12 @@ def _validate_lean_ident(label_str, kind, ident):
         if not (ch.isalnum() or ch in ("_", ".", "'")):
             fail("{}: invalid character '{}' in {} '{}'.".format(label_str, ch, kind, ident))
 
-def build_lean_env_audit_args(label_str, module_roles, allowed_axioms):
+def build_lean_env_audit_args(
+        label_str,
+        module_roles,
+        allowed_axioms,
+        *,
+        required_theorems = []):
     """Builds CLI flags for `//build/vx:lean_env_audit.lean`.
 
     Args:
@@ -466,11 +471,13 @@ def build_lean_env_audit_args(label_str, module_roles, allowed_axioms):
         `module_name`.
       allowed_axioms: Sequence of permitted kernel axiom names (`sorryAx` and
         `lcProof` are always rejected).
+      required_theorems: Sequence of fully-qualified Lean `theorem` (or `lemma`)
+        names that must be defined in one of the audited modules.
 
     Returns:
       A `(cli_args, err)` pair where `err` is `None` on success (or an error
-      message string on failure) and `cli_args` is a list of `--allow-axiom=...`
-      and `--module=<mod>:<role>` CLI flags.
+      message string on failure) and `cli_args` is a list of CLI flags for
+      `//build/vx:lean_env_audit.lean`.
     """
     if not module_roles:
         return None, "{}: `module_roles` for environment audit must not be empty.".format(label_str)
@@ -481,6 +488,10 @@ def build_lean_env_audit_args(label_str, module_roles, allowed_axioms):
         if ax in ("sorryAx", "lcProof"):
             return None, "{}: `{}` can never be added to `allowed_axioms`.".format(label_str, ax)
         cli_args.append("--allow-axiom=" + ax)
+
+    for thm in required_theorems:
+        _validate_lean_ident(label_str, "theorem", thm)
+        cli_args.append("--require-theorem=" + thm)
 
     seen = {}
     for mod_name, role, olean_path in module_roles:
@@ -581,7 +592,9 @@ def run_lean_env_audit(
         allowed_axioms,
         oleans,
         olean_roots,
-        audit_stamp):
+        audit_stamp,
+        *,
+        required_theorems = []):
     """Runs `//build/vx:lean_env_audit.lean` via `lean --run` over `oleans`.
 
     Loads audited `.olean`s at runtime via `Lean.importModules` (`loadExts := false`)
@@ -597,11 +610,14 @@ def run_lean_env_audit(
       oleans: Depset of all `.olean` files required by `module_roles`.
       olean_roots: Depset of `LEAN_PATH` root strings for `oleans`.
       audit_stamp: Declared stamp `File` written once the audit succeeds.
+      required_theorems: Optional sequence of fully-qualified `theorem` (or
+        `lemma`) names required to be defined in one of the audited modules.
     """
     cli_flags, err = build_lean_env_audit_args(
         str(ctx.label),
         module_roles,
         allowed_axioms,
+        required_theorems = required_theorems,
     )
     if err != None:
         fail(err)

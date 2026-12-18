@@ -40,6 +40,7 @@ lean_library(
     name = "harness",
     testonly = True,
     src = "Harness.lean",
+    is_module = False,
     role = "test",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
@@ -62,6 +63,7 @@ lean_library(
     name = "generated_tests",
     testonly = True,
     src = ":Generated.lean",
+    is_module = False,
     role = "test",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
