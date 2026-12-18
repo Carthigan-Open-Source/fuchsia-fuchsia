@@ -61,7 +61,15 @@ def test_clang_tidy_filters_to_changed_lines():
                 "col": 10,
                 "end_line": 2,
                 "end_col": 11,
-                "replacements": ["nullptr"],
+                "edits": [
+                    {
+                        "line": 2,
+                        "col": 10,
+                        "end_line": 2,
+                        "end_col": 11,
+                        "replacement": "nullptr",
+                    },
+                ],
                 "message": "use nullptr [modernize-use-nullptr]",
             },
             {
@@ -93,7 +101,15 @@ def test_clang_tidy_filters_to_changed_lines():
                 col = 10,
                 end_line = 2,
                 end_col = 11,
-                replacements = ("nullptr",),
+                edits = (
+                    shac.edit(
+                        "nullptr",
+                        line = 2,
+                        col = 10,
+                        end_line = 2,
+                        end_col = 11,
+                    ),
+                ),
             ),
             testing.finding(
                 level = "warning",
@@ -105,6 +121,10 @@ def test_clang_tidy_filters_to_changed_lines():
                 end_col = 11,
             ),
         ),
+    )
+    asserts.eq(
+        res.files["src/foo/modified.cc"],
+        "int* a = 0;\nint* b = nullptr;\nint* c = 0;\n",
     )
 
 def test_clang_tidy_modified_header_filters_to_changed_lines():
@@ -373,6 +393,248 @@ def test_clang_tidy_multiline_span_filtering():
                 end_col = 4,
             ),
         ),
+    )
+
+def test_clang_tidy_multi_edit_distant_fixit():
+    """Distant multi-edit FixIts apply atomically while filtering on the diagnostic line."""
+    content = (
+        "#include <string>\n" +
+        "// pad\n" +
+        "// pad\n" +
+        "// pad\n" +
+        "// pad\n" +
+        "Foo(const std::string& s);\n"
+    )
+    diagnostics = [
+        {
+            "filepath": "src/foo/bar.cc",
+            "line": 6,
+            "col": 5,
+            "end_line": 6,
+            "end_col": 23,
+            "message": "pass by value [modernize-pass-by-value]",
+            "edits": [
+                {
+                    "line": 2,
+                    "col": 1,
+                    "end_line": 2,
+                    "end_col": 1,
+                    "replacement": "#include <utility>\n",
+                },
+                {
+                    "line": 6,
+                    "col": 5,
+                    "end_line": 6,
+                    "end_col": 23,
+                    "replacement": "std::string",
+                },
+            ],
+        },
+    ]
+
+    res = _run_clang_tidy(
+        files = {
+            "src/foo/bar.cc": testing.file(
+                content = content,
+                action = "M",
+                affected_lines = [(6, "Foo(const std::string& s);")],
+            ),
+        },
+        expected_files = ["src/foo/bar.cc"],
+        diagnostics = diagnostics,
+    )
+    asserts.eq(
+        res.findings,
+        (
+            testing.finding(
+                level = "warning",
+                message = "pass by value [modernize-pass-by-value]",
+                filepath = "src/foo/bar.cc",
+                line = 6,
+                col = 5,
+                end_line = 6,
+                end_col = 23,
+                edits = (
+                    shac.edit(
+                        "#include <utility>\n",
+                        line = 2,
+                        col = 1,
+                        end_line = 2,
+                        end_col = 1,
+                    ),
+                    shac.edit(
+                        "std::string",
+                        line = 6,
+                        col = 5,
+                        end_line = 6,
+                        end_col = 23,
+                    ),
+                ),
+            ),
+        ),
+    )
+    asserts.eq(
+        res.files["src/foo/bar.cc"],
+        "#include <string>\n" +
+        "#include <utility>\n" +
+        "// pad\n" +
+        "// pad\n" +
+        "// pad\n" +
+        "// pad\n" +
+        "Foo(std::string s);\n",
+    )
+
+    # When only the distant edit line is affected (not the diagnostic line), the
+    # finding is filtered out and no edits are applied.
+    res_unaffected = _run_clang_tidy(
+        files = {
+            "src/foo/bar.cc": testing.file(
+                content = content,
+                action = "M",
+                affected_lines = [(2, "// pad")],
+            ),
+        },
+        expected_files = ["src/foo/bar.cc"],
+        diagnostics = diagnostics,
+    )
+    asserts.eq(res_unaffected.findings, ())
+    asserts.eq(res_unaffected.files["src/foo/bar.cc"], content)
+
+def test_clang_tidy_adjacent_line_fixit_and_affected_line_filtering():
+    """FixIts on another line emit iff the diagnostic line is affected."""
+    content = "  virtual void Foo(\n      int x);\n"
+    diagnostics = [
+        {
+            "filepath": "src/foo/bar.h",
+            "line": 1,
+            "col": 16,
+            "end_line": 1,
+            "end_col": 17,
+            "message": "prefer using 'override' [modernize-use-override]",
+            "edits": [
+                {
+                    "line": 2,
+                    "col": 13,
+                    "end_line": 2,
+                    "end_col": 13,
+                    "replacement": " override",
+                },
+            ],
+        },
+    ]
+
+    # Diagnostic line 1 is affected: finding emits and line 2 edit applies.
+    res = _run_clang_tidy(
+        files = {
+            "src/foo/bar.h": testing.file(
+                content = content,
+                action = "M",
+                affected_lines = [(1, "  virtual void Foo(")],
+            ),
+        },
+        expected_files = ["src/foo/bar.h"],
+        diagnostics = diagnostics,
+    )
+    asserts.eq(
+        res.findings,
+        (
+            testing.finding(
+                level = "warning",
+                message = "prefer using 'override' [modernize-use-override]",
+                filepath = "src/foo/bar.h",
+                line = 1,
+                col = 16,
+                end_line = 1,
+                end_col = 17,
+                edits = (
+                    shac.edit(
+                        " override",
+                        line = 2,
+                        col = 13,
+                        end_line = 2,
+                        end_col = 13,
+                    ),
+                ),
+            ),
+        ),
+    )
+    asserts.eq(
+        res.files["src/foo/bar.h"],
+        "  virtual void Foo(\n      int x) override;\n",
+    )
+
+    # Only edit line 2 is affected (not diagnostic line 1): filtered out.
+    res_filtered = _run_clang_tidy(
+        files = {
+            "src/foo/bar.h": testing.file(
+                content = content,
+                action = "M",
+                affected_lines = [(2, "      int x);")],
+            ),
+        },
+        expected_files = ["src/foo/bar.h"],
+        diagnostics = diagnostics,
+    )
+    asserts.eq(res_filtered.findings, ())
+    asserts.eq(res_filtered.files["src/foo/bar.h"], content)
+
+def test_clang_tidy_zero_length_insertions_and_utf8_byte_columns():
+    """Zero-length insertions (including EOF) and UTF-8 byte columns apply cleanly."""
+    res = _run_clang_tidy(
+        files = {
+            "src/foo/bar.cc": testing.file(
+                content = "// \U0001f6a8 x\nFoo(int a);\n",
+                action = "A",
+            ),
+        },
+        expected_files = ["src/foo/bar.cc"],
+        diagnostics = [
+            {
+                "filepath": "src/foo/bar.cc",
+                "line": 1,
+                "col": 9,
+                "end_line": 1,
+                "end_col": 10,
+                "message": "rename x [misc-utf8]",
+                "edits": [
+                    {
+                        "line": 1,
+                        "col": 9,
+                        "end_line": 1,
+                        "end_col": 10,
+                        "replacement": "y",
+                    },
+                ],
+            },
+            {
+                "filepath": "src/foo/bar.cc",
+                "line": 2,
+                "col": 1,
+                "end_line": 2,
+                "end_col": 2,
+                "message": "mark explicit [google-explicit-constructor]",
+                "edits": [
+                    {
+                        "line": 2,
+                        "col": 1,
+                        "end_line": 2,
+                        "end_col": 1,
+                        "replacement": "explicit ",
+                    },
+                    {
+                        "line": 3,
+                        "col": 1,
+                        "end_line": 3,
+                        "end_col": 1,
+                        "replacement": "// eof\n",
+                    },
+                ],
+            },
+        ],
+    )
+    asserts.eq(
+        res.files["src/foo/bar.cc"],
+        "// \U0001f6a8 y\nexplicit Foo(int a);\n// eof\n",
     )
 
 def _run_angled_root_includes(files):

@@ -167,7 +167,15 @@ class TestClangTidy(unittest.TestCase):
                     "col": 10,
                     "end_line": 1,
                     "end_col": 11,
-                    "replacements": ["nullptr"],
+                    "edits": [
+                        {
+                            "line": 1,
+                            "col": 10,
+                            "end_line": 1,
+                            "end_col": 11,
+                            "replacement": "nullptr",
+                        }
+                    ],
                 },
                 {
                     "message": "file-level warning [misc-file-check]",
@@ -176,11 +184,12 @@ class TestClangTidy(unittest.TestCase):
             ),
         )
 
-    def test_parse_clang_tidy_fixes_merges_multi_replacements(self) -> None:
+    def test_parse_clang_tidy_fixes_emits_sorted_multi_edits(self) -> None:
         bar_h = self.root / "src" / "foo" / "bar.h"
         bar_h.parent.mkdir(parents=True, exist_ok=True)
         bar_h.write_text("  virtual void Foo();\n")
 
+        # Put replacements out of offset order to verify deterministic sorting.
         doc = (
             "---\n"
             "Diagnostics:\n"
@@ -191,13 +200,13 @@ class TestClangTidy(unittest.TestCase):
             "      FileOffset: 15\n"
             "      Replacements:\n"
             f"        - FilePath: '{bar_h}'\n"
-            "          Offset: 2\n"
-            "          Length: 8\n"
-            "          ReplacementText: ''\n"
-            f"        - FilePath: '{bar_h}'\n"
             "          Offset: 20\n"
             "          Length: 0\n"
             "          ReplacementText: ' override'\n"
+            f"        - FilePath: '{bar_h}'\n"
+            "          Offset: 2\n"
+            "          Length: 8\n"
+            "          ReplacementText: ''\n"
         )
         findings = clang_tidy.parse_clang_tidy_fixes(
             fixes_docs=[doc],
@@ -212,10 +221,25 @@ class TestClangTidy(unittest.TestCase):
                     "message": "prefer using 'override' [modernize-use-override]",
                     "filepath": "src/foo/bar.h",
                     "line": 1,
-                    "col": 3,
+                    "col": 16,
                     "end_line": 1,
-                    "end_col": 21,
-                    "replacements": ["void Foo() override"],
+                    "end_col": 17,
+                    "edits": [
+                        {
+                            "line": 1,
+                            "col": 3,
+                            "end_line": 1,
+                            "end_col": 11,
+                            "replacement": "",
+                        },
+                        {
+                            "line": 1,
+                            "col": 21,
+                            "end_line": 1,
+                            "end_col": 21,
+                            "replacement": " override",
+                        },
+                    ],
                 },
             ),
         )
@@ -321,20 +345,21 @@ class TestClangTidy(unittest.TestCase):
             ),
         )
 
-    def test_parse_clang_tidy_fixes_skips_distant_and_overlapping_replacements(
+    def test_parse_clang_tidy_fixes_preserves_distant_and_skips_overlapping(
         self,
     ) -> None:
         bar_cc = self.root / "src" / "foo" / "bar.cc"
         bar_cc.parent.mkdir(parents=True, exist_ok=True)
-        # 10 lines so an #include insertion on line 1 is far from the edit on line 10.
+        # 10 lines so an #include insertion on line 2 is far from the edit on line 10.
         lines = (
             ["#include <string>\n"]
             + ["// pad\n"] * 8
-            + ["Foo(std::string s);\n"]
+            + ["Foo(const std::string& s);\n"]
         )
         content = "".join(lines)
         bar_cc.write_text(content)
-        ctor_offset = content.index("std::string")
+        ctor_offset = content.index("const std::string&")
+        ctor_len = len("const std::string&")
 
         doc = (
             "---\n"
@@ -343,20 +368,20 @@ class TestClangTidy(unittest.TestCase):
             "    DiagnosticMessage:\n"
             "      Message: pass by value\n"
             f"      FilePath: '{bar_cc}'\n"
-            f"      FileOffset: {ctor_offset + 5}\n"
+            f"      FileOffset: {ctor_offset + 6}\n"
             "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            f"          Offset: {ctor_offset}\n"
+            f"          Length: {ctor_len}\n"
+            "          ReplacementText: 'std::string'\n"
             f"        - FilePath: '{bar_cc}'\n"
             "          Offset: 18\n"
             "          Length: 0\n"
-            "          ReplacementText: '#include <utility>\\n'\n"
-            f"        - FilePath: '{bar_cc}'\n"
-            f"          Offset: {ctor_offset}\n"
-            "          Length: 11\n"
-            "          ReplacementText: 'std::string'\n"
+            '          ReplacementText: "#include <utility>\\n"\n'
             "      Ranges:\n"
             f"        - FilePath: '{bar_cc}'\n"
             f"          FileOffset: {ctor_offset}\n"
-            "          Length: 11\n"
+            f"          Length: {ctor_len}\n"
             "  - DiagnosticName: misc-overlapping\n"
             "    DiagnosticMessage:\n"
             "      Message: overlapping fix\n"
@@ -371,6 +396,38 @@ class TestClangTidy(unittest.TestCase):
             "          Offset: 2\n"
             "          Length: 4\n"
             "          ReplacementText: 'b'\n"
+            "  - DiagnosticName: misc-duplicate-insertion\n"
+            "    DiagnosticMessage:\n"
+            "      Message: duplicate insertion fix\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 0\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 0\n"
+            "          Length: 0\n"
+            "          ReplacementText: 'a'\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 0\n"
+            "          Length: 0\n"
+            "          ReplacementText: 'b'\n"
+            "  - DiagnosticName: misc-adjacent\n"
+            "    DiagnosticMessage:\n"
+            "      Message: adjacent edits\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 0\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 8\n"
+            "          Length: 10\n"
+            '          ReplacementText: " <vector>\\n"\n'
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 0\n"
+            "          Length: 8\n"
+            "          ReplacementText: '#include'\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 8\n"
+            "          Length: 0\n"
+            "          ReplacementText: '/*x*/'\n"
         )
         findings = clang_tidy.parse_clang_tidy_fixes(
             fixes_docs=[doc],
@@ -387,7 +444,23 @@ class TestClangTidy(unittest.TestCase):
                     "line": 10,
                     "col": 5,
                     "end_line": 10,
-                    "end_col": 16,
+                    "end_col": 23,
+                    "edits": [
+                        {
+                            "line": 2,
+                            "col": 1,
+                            "end_line": 2,
+                            "end_col": 1,
+                            "replacement": "#include <utility>\n",
+                        },
+                        {
+                            "line": 10,
+                            "col": 5,
+                            "end_line": 10,
+                            "end_col": 23,
+                            "replacement": "std::string",
+                        },
+                    ],
                 },
                 {
                     "message": "overlapping fix [misc-overlapping]",
@@ -396,6 +469,38 @@ class TestClangTidy(unittest.TestCase):
                     "col": 1,
                     "end_line": 1,
                     "end_col": 2,
+                },
+                {
+                    "message": "duplicate insertion fix [misc-duplicate-insertion]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 1,
+                    "col": 1,
+                    "end_line": 1,
+                    "end_col": 2,
+                },
+                {
+                    "message": "adjacent edits [misc-adjacent]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 1,
+                    "col": 1,
+                    "end_line": 1,
+                    "end_col": 2,
+                    "edits": [
+                        {
+                            "line": 1,
+                            "col": 9,
+                            "end_line": 1,
+                            "end_col": 9,
+                            "replacement": "/*x*/",
+                        },
+                        {
+                            "line": 1,
+                            "col": 9,
+                            "end_line": 2,
+                            "end_col": 1,
+                            "replacement": " <vector>\n",
+                        },
+                    ],
                 },
             ),
         )
@@ -446,17 +551,33 @@ class TestClangTidy(unittest.TestCase):
                     "line": 1,
                     "col": 1,
                     "end_line": 1,
-                    "end_col": 1,
-                    "replacements": ["explicit "],
+                    "end_col": 2,
+                    "edits": [
+                        {
+                            "line": 1,
+                            "col": 1,
+                            "end_line": 1,
+                            "end_col": 1,
+                            "replacement": "explicit ",
+                        }
+                    ],
                 },
                 {
                     "message": "remove unused line [misc-remove-line]",
                     "filepath": "src/foo/bar.h",
                     "line": 2,
                     "col": 1,
-                    "end_line": 3,
-                    "end_col": 1,
-                    "replacements": [""],
+                    "end_line": 2,
+                    "end_col": 2,
+                    "edits": [
+                        {
+                            "line": 2,
+                            "col": 1,
+                            "end_line": 3,
+                            "end_col": 1,
+                            "replacement": "",
+                        }
+                    ],
                 },
             ),
         )
@@ -514,7 +635,15 @@ class TestClangTidy(unittest.TestCase):
                     "col": 10,
                     "end_line": 1,
                     "end_col": 11,
-                    "replacements": ["nullptr"],
+                    "edits": [
+                        {
+                            "line": 1,
+                            "col": 10,
+                            "end_line": 1,
+                            "end_col": 11,
+                            "replacement": "nullptr",
+                        }
+                    ],
                 },
             ),
         )
@@ -596,7 +725,15 @@ class TestClangTidy(unittest.TestCase):
                     "col": 10,
                     "end_line": 1,
                     "end_col": 11,
-                    "replacements": ["nullptr"],
+                    "edits": [
+                        {
+                            "line": 1,
+                            "col": 10,
+                            "end_line": 1,
+                            "end_col": 11,
+                            "replacement": "nullptr",
+                        }
+                    ],
                 }
             ],
         )
@@ -699,19 +836,38 @@ class TestClangTidy(unittest.TestCase):
             scm_root=str(self.root),
         )
         self.assertEqual(
-            [f.get("replacements") for f in findings],
-            [["on"], ["no"]],
+            [f.get("edits") for f in findings],
+            [
+                [
+                    {
+                        "line": 1,
+                        "col": 5,
+                        "end_line": 1,
+                        "end_col": 15,
+                        "replacement": "on",
+                    }
+                ],
+                [
+                    {
+                        "line": 2,
+                        "col": 5,
+                        "end_line": 2,
+                        "end_col": 15,
+                        "replacement": "no",
+                    }
+                ],
+            ],
         )
 
-    def test_parse_clang_tidy_fixes_skips_fixes_not_covering_diagnostic_line(
+    def test_parse_clang_tidy_fixes_keeps_fixit_on_different_line(
         self,
     ) -> None:
         bar_h = self.root / "src" / "foo" / "bar.h"
         bar_h.parent.mkdir(parents=True, exist_ok=True)
         bar_h.write_text("  virtual void Foo(\n      int x);\n")
 
-        # The diagnostic points at line 1, but the FixIt only edits line 2, so
-        # suggesting it would move the finding off the diagnostic's line.
+        # The diagnostic points at line 1, while the FixIt edits line 2. The
+        # finding span stays on line 1 while the edit targets line 2.
         doc = (
             "---\n"
             "Diagnostics:\n"
@@ -742,6 +898,197 @@ class TestClangTidy(unittest.TestCase):
                     "col": 16,
                     "end_line": 1,
                     "end_col": 17,
+                    "edits": [
+                        {
+                            "line": 2,
+                            "col": 13,
+                            "end_line": 2,
+                            "end_col": 13,
+                            "replacement": " override",
+                        }
+                    ],
+                },
+            ),
+        )
+
+    def test_parse_clang_tidy_fixes_drops_out_of_bounds_and_invalid_utf8_edits(
+        self,
+    ) -> None:
+        bar_cc = self.root / "src" / "foo" / "bar.cc"
+        bar_cc.parent.mkdir(parents=True, exist_ok=True)
+        # Line 1: invalid UTF-8 (8 bytes, offsets 0..7)
+        # Line 2: 4-byte emoji + ASCII (10 bytes, offsets 8..17; emoji at 11..15, 'x' at 16)
+        # Line 3: valid ASCII (12 bytes, offsets 18..29; '0' at 27)
+        bar_cc.write_bytes(b"// caf\xe9\n// \xf0\x9f\x9a\xa8 x\nint* p = 0;\n")
+
+        doc = (
+            "---\n"
+            "Diagnostics:\n"
+            "  - DiagnosticName: misc-invalid-utf8-line\n"
+            "    DiagnosticMessage:\n"
+            "      Message: edit on invalid utf8 line\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 0\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 0\n"
+            "          Length: 2\n"
+            "          ReplacementText: '/*'\n"
+            "  - DiagnosticName: misc-mid-codepoint\n"
+            "    DiagnosticMessage:\n"
+            "      Message: edit inside multibyte char\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 11\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 12\n"
+            "          Length: 1\n"
+            "          ReplacementText: '!'\n"
+            "  - DiagnosticName: misc-utf8-byte-col\n"
+            "    DiagnosticMessage:\n"
+            "      Message: edit after multibyte char\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 16\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 16\n"
+            "          Length: 1\n"
+            "          ReplacementText: 'y'\n"
+            "  - DiagnosticName: modernize-use-nullptr\n"
+            "    DiagnosticMessage:\n"
+            "      Message: use nullptr\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 27\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 27\n"
+            "          Length: 1\n"
+            "          ReplacementText: nullptr\n"
+            "  - DiagnosticName: misc-oob\n"
+            "    DiagnosticMessage:\n"
+            "      Message: out of bounds edit\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 27\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 29\n"
+            "          Length: 5\n"
+            "          ReplacementText: x\n"
+        )
+        findings = clang_tidy.parse_clang_tidy_fixes(
+            fixes_docs=[doc],
+            affected_targets=["src/foo/bar.cc"],
+            build_dir=str(self.root / "out" / "default"),
+            scm_root=str(self.root),
+        )
+        self.assertEqual(
+            findings,
+            (
+                {
+                    "message": "edit on invalid utf8 line [misc-invalid-utf8-line]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 1,
+                    "col": 1,
+                    "end_line": 1,
+                    "end_col": 2,
+                },
+                {
+                    "message": "edit inside multibyte char [misc-mid-codepoint]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 2,
+                    "col": 4,
+                    "end_line": 2,
+                    "end_col": 8,
+                },
+                {
+                    "message": "edit after multibyte char [misc-utf8-byte-col]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 2,
+                    "col": 9,
+                    "end_line": 2,
+                    "end_col": 10,
+                    "edits": [
+                        {
+                            "line": 2,
+                            "col": 9,
+                            "end_line": 2,
+                            "end_col": 10,
+                            "replacement": "y",
+                        }
+                    ],
+                },
+                {
+                    "message": "use nullptr [modernize-use-nullptr]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 3,
+                    "col": 10,
+                    "end_line": 3,
+                    "end_col": 11,
+                    "edits": [
+                        {
+                            "line": 3,
+                            "col": 10,
+                            "end_line": 3,
+                            "end_col": 11,
+                            "replacement": "nullptr",
+                        }
+                    ],
+                },
+                {
+                    "message": "out of bounds edit [misc-oob]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 3,
+                    "col": 10,
+                    "end_line": 3,
+                    "end_col": 11,
+                },
+            ),
+        )
+
+    def test_parse_clang_tidy_fixes_eof_insertion(self) -> None:
+        bar_cc = self.root / "src" / "foo" / "bar.cc"
+        bar_cc.parent.mkdir(parents=True, exist_ok=True)
+        bar_cc.write_text("int x = 1;\n")
+
+        doc = (
+            "---\n"
+            "Diagnostics:\n"
+            "  - DiagnosticName: misc-eof-insert\n"
+            "    DiagnosticMessage:\n"
+            "      Message: append declaration\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 0\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 11\n"
+            "          Length: 0\n"
+            '          ReplacementText: "int y = 2;\\n"\n'
+        )
+        findings = clang_tidy.parse_clang_tidy_fixes(
+            fixes_docs=[doc],
+            affected_targets=["src/foo/bar.cc"],
+            build_dir=str(self.root / "out" / "default"),
+            scm_root=str(self.root),
+        )
+        self.assertEqual(
+            findings,
+            (
+                {
+                    "message": "append declaration [misc-eof-insert]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 1,
+                    "col": 1,
+                    "end_line": 1,
+                    "end_col": 2,
+                    "edits": [
+                        {
+                            "line": 2,
+                            "col": 1,
+                            "end_line": 2,
+                            "end_col": 1,
+                            "replacement": "int y = 2;\n",
+                        }
+                    ],
                 },
             ),
         )
@@ -782,7 +1129,103 @@ class TestClangTidy(unittest.TestCase):
                     "col": 10,
                     "end_line": 1,
                     "end_col": 11,
-                    "replacements": ["nullptr"],
+                    "edits": [
+                        {
+                            "line": 1,
+                            "col": 10,
+                            "end_line": 1,
+                            "end_col": 11,
+                            "replacement": "nullptr",
+                        }
+                    ],
+                },
+            ),
+        )
+
+    def test_parse_clang_tidy_fixes_skips_noop_replacements(self) -> None:
+        bar_cc = self.root / "src" / "foo" / "bar.cc"
+        bar_cc.parent.mkdir(parents=True, exist_ok=True)
+        bar_cc.write_text("int* p = 0;\n")
+
+        doc = (
+            "---\n"
+            "Diagnostics:\n"
+            "  - DiagnosticName: misc-noop-same-text\n"
+            "    DiagnosticMessage:\n"
+            "      Message: identical replacement only\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 0\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 0\n"
+            "          Length: 4\n"
+            "          ReplacementText: 'int*'\n"
+            "  - DiagnosticName: misc-noop-empty-insert\n"
+            "    DiagnosticMessage:\n"
+            "      Message: empty insertion only\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 0\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 0\n"
+            "          Length: 0\n"
+            "          ReplacementText: ''\n"
+            "  - DiagnosticName: misc-noop-mixed-same-line\n"
+            "    DiagnosticMessage:\n"
+            "      Message: noop plus real edit\n"
+            f"      FilePath: '{bar_cc}'\n"
+            "      FileOffset: 9\n"
+            "      Replacements:\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 0\n"
+            "          Length: 4\n"
+            "          ReplacementText: 'int*'\n"
+            f"        - FilePath: '{bar_cc}'\n"
+            "          Offset: 9\n"
+            "          Length: 1\n"
+            "          ReplacementText: 'nullptr'\n"
+        )
+        findings = clang_tidy.parse_clang_tidy_fixes(
+            fixes_docs=[doc],
+            affected_targets=["src/foo/bar.cc"],
+            build_dir=str(self.root / "out" / "default"),
+            scm_root=str(self.root),
+        )
+        self.assertEqual(
+            findings,
+            (
+                {
+                    "message": "identical replacement only [misc-noop-same-text]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 1,
+                    "col": 1,
+                    "end_line": 1,
+                    "end_col": 2,
+                },
+                {
+                    "message": "empty insertion only [misc-noop-empty-insert]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 1,
+                    "col": 1,
+                    "end_line": 1,
+                    "end_col": 2,
+                },
+                {
+                    "message": "noop plus real edit [misc-noop-mixed-same-line]",
+                    "filepath": "src/foo/bar.cc",
+                    "line": 1,
+                    "col": 10,
+                    "end_line": 1,
+                    "end_col": 11,
+                    "edits": [
+                        {
+                            "line": 1,
+                            "col": 10,
+                            "end_line": 1,
+                            "end_col": 11,
+                            "replacement": "nullptr",
+                        },
+                    ],
                 },
             ),
         )

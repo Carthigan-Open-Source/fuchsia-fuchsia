@@ -276,6 +276,16 @@ def _clang_tidy(ctx):
                 affected = affected_lines_by_file[filepath]
                 if not any([n in affected for n in range(line, last_line + 1)]):
                     continue
+            edits = [
+                shac.edit(
+                    e["replacement"],
+                    line = e["line"],
+                    col = e["col"],
+                    end_line = e["end_line"],
+                    end_col = e["end_col"],
+                )
+                for e in finding.get("edits", [])
+            ]
             ctx.emit.finding(
                 level = "warning",
                 message = finding["message"],
@@ -284,7 +294,7 @@ def _clang_tidy(ctx):
                 col = finding.get("col"),
                 end_line = finding.get("end_line"),
                 end_col = finding.get("end_col"),
-                replacements = finding.get("replacements"),
+                edits = edits,
             )
         else:
             ctx.emit.finding(
