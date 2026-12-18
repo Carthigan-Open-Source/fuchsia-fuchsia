@@ -6,7 +6,6 @@ Security Critical: no
 License: Apache-2.0, BSD-2-Clause
 License File: src/LICENSE.txt
 Generated Notice File: NOTICE.fuchsia
-Non-License File: src/scripts/check-license.sh
 
 Description:
   A standalone runtime for the Extended Berkeley Packet Filter (ebpf) format.

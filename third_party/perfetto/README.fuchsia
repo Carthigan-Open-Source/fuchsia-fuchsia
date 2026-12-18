@@ -7,8 +7,6 @@ Security Critical: yes
 License: Apache-2.0, BSD-2-Clause, BSD-3-Clause
 License File: src/LICENSE
 License File: src/python/LICENSE
-Non-License File: src/MODULE_LICENSE_APACHE2
-Non-License File: src/ui/src/plugins/dev.perfetto.TraceInfoPage/tabs/notices.ts
 
 Description:
   System profiling and trace analysis tooling, including the tracing client
