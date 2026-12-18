@@ -360,6 +360,7 @@ mod ebpf_test {
         sk_state: u32,
         socket_uid: u32,
         pkt_type: u32,
+        _padding: u32,
     }
 
     #[repr(C)]
