@@ -1297,7 +1297,7 @@ group("power_test_platform_drivers") {
 }
 
 group("power_framework_development_support") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/tools/cli:package" ]
+  deps = []
 }
 
 group("example_assembly_bundle") {
