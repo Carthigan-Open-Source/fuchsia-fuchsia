@@ -863,6 +863,18 @@ impl FuseNode {
         name: &FsStr,
         entry: &uapi::fuse_entry_out,
     ) -> Result<FsNodeHandle, Errno> {
+        self.fs_node_from_entry_with_options(
+            node, name, entry, /* reject_bound_socket = */ false,
+        )
+    }
+
+    fn fs_node_from_entry_with_options(
+        &self,
+        node: &FsNode,
+        name: &FsStr,
+        entry: &uapi::fuse_entry_out,
+        reject_bound_socket: bool,
+    ) -> Result<FsNodeHandle, Errno> {
         if entry.nodeid == 0 {
             return error!(ENOENT);
         }
@@ -918,6 +930,15 @@ impl FuseNode {
             if !stale_fuse.is_bad() {
                 stale.update_info(|info| stale_fuse.make_bad(WriteProofToken::from(&*info)));
             }
+        }
+        if reject_bound_socket && !created && node.bound_socket().is_some() {
+            // The daemon already incremented its lookup reference count in the successful reply,
+            // so record the lookup count for the eventual `FUSE_FORGET` without updating cached
+            // attributes or `entry_valid_until`.
+            if !DirEntry::is_reserved_name(name) {
+                FuseNode::from_node(&node).state.lock().nlookup += 1;
+            }
+            return error!(EIO);
         }
         // . and .. do not get their lookup count increased, nor a `DirEntry` of their own.
         if !DirEntry::is_reserved_name(name) {
@@ -1856,7 +1877,20 @@ impl FsNodeOps for FuseNode {
         };
 
         let entry = get_entry()?;
-        self.fs_node_from_entry(node, name, &entry)
+        // Reject reusing a cached node that already has a bound socket on every socket `FUSE_MKNOD`
+        // (both `bind(2)` and plain `mknod(2)`) so the reply cannot overwrite cached attributes or
+        // entry validity of the bound socket. `fs_node_from_entry_with_options` only rejects
+        // `!created && node.bound_socket().is_some()` when `reject_bound_socket` is true, so
+        // unbound cached socket nodes (`node.bound_socket().is_none()`, e.g., from a concurrent
+        // `FUSE_READDIRPLUS` or `FUSE_LOOKUP`) and non-socket file types (e.g., case-insensitive
+        // FUSE servers) remain allowed here as well as in `lookup`/`readdirplus` via
+        // `fs_node_from_entry`.
+        self.fs_node_from_entry_with_options(
+            node,
+            name,
+            &entry,
+            /* reject_bound_socket = */ mode.is_sock(),
+        )
     }
 
     fn mkdir(
