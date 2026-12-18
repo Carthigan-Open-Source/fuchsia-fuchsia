@@ -22,6 +22,9 @@ class Device : public fdf::DriverBase2,
   zx::result<> Start(fdf::DriverContext context) override;
   void Stop(fdf::StopCompleter completer) override { completer(zx::ok()); }
 
+  void ControlRequestQueue(ControlRequestQueueRequest& request,
+                           ControlRequestQueueCompleter::Sync& completer) override;
+
  protected:
   ddk::UsbProtocolClient usb_client_ = {};
 

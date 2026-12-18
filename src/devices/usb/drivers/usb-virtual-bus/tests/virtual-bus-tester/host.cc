@@ -7,6 +7,8 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <lib/driver/compat/cpp/compat.h>
 
+#include <limits>
+
 #include <usb/descriptors.h>
 #include <usb/request-cpp.h>
 
@@ -36,6 +38,82 @@ void Device::Control(ControlRequest& request, ControlCompleter::Sync& completer)
     return;
   }
   completer.Reply(zx::ok(std::vector<uint8_t>{}));
+}
+
+void Device::ControlRequestQueue(ControlRequestQueueRequest& request,
+                                 ControlRequestQueueCompleter::Sync& completer) {
+  static constexpr size_t kMaxControlInDataSize = 100;
+  const bool is_in = request.is_in();
+  const size_t length = is_in ? kMaxControlInDataSize : request.out_data().size();
+  if (length > std::numeric_limits<uint16_t>::max()) {
+    completer.Reply(zx::error(ZX_ERR_OUT_OF_RANGE));
+    return;
+  }
+  const size_t parent_req_size = usb_client_.GetRequestSize();
+
+  std::optional<usb::Request<void>> req;
+  zx_status_t status = usb::Request<void>::Alloc(&req, length, 0, parent_req_size);
+  if (status != ZX_OK || !req.has_value()) {
+    completer.Reply(zx::error(status != ZX_OK ? status : ZX_ERR_INTERNAL));
+    return;
+  }
+
+  usb::Request<void>& req_ref = *req;
+  usb_request_t* raw_req = req_ref.request();
+  raw_req->header.ep_address = 0;
+  raw_req->header.length = length;
+  raw_req->direct = request.direct();
+  raw_req->setup.bm_request_type = is_in ? kStandardInterfaceIn : kStandardInterfaceOut;
+  raw_req->setup.b_request = 0xFF;
+  raw_req->setup.w_value = 0xA;
+  raw_req->setup.w_index = 0;
+  raw_req->setup.w_length = static_cast<uint16_t>(length);
+
+  if (!is_in && length > 0) {
+    const size_t copied = req_ref.CopyTo(request.out_data().data(), length, 0);
+    if (copied != length) {
+      completer.Reply(zx::error(ZX_ERR_IO));
+      return;
+    }
+  }
+
+  struct ControlQueueContext {
+    ControlRequestQueueCompleter::Async completer;
+    size_t parent_req_size;
+    bool is_in;
+  };
+  auto* ctx = new ControlQueueContext{
+      .completer = completer.ToAsync(),
+      .parent_req_size = parent_req_size,
+      .is_in = is_in,
+  };
+  const usb_request_complete_callback_t complete_cb = {
+      .callback = [](void* raw_ctx, usb_request_t* completed_req) {
+        std::unique_ptr<ControlQueueContext> ctx(static_cast<ControlQueueContext*>(raw_ctx));
+        usb::Request<void> owned_req(completed_req, ctx->parent_req_size);
+        const zx_status_t status = owned_req.request()->response.status;
+        if (status != ZX_OK) {
+          ctx->completer.Reply(zx::error(status));
+          return;
+        }
+        std::vector<uint8_t> in_data;
+        if (ctx->is_in) {
+          const size_t actual = owned_req.request()->response.actual;
+          in_data.resize(actual);
+          if (actual > 0) {
+            const size_t copied = owned_req.CopyFrom(in_data.data(), actual, 0);
+            if (copied != actual) {
+              ctx->completer.Reply(zx::error(ZX_ERR_IO));
+              return;
+            }
+          }
+        }
+        ctx->completer.Reply(zx::ok(std::move(in_data)));
+      },
+      .ctx = ctx,
+  };
+
+  usb_client_.RequestQueue(req_ref.take(), &complete_cb);
 }
 
 void Device::Out(OutRequest& request, OutCompleter::Sync& completer) {

@@ -23,6 +23,21 @@ closed protocol BusTest {
         in_data vector<uint8>:MAX_DATA_SIZE;
     }) error zx.Status;
 
+    /// Performs a control transfer by submitting a Banjo `usb_request_t` via `RequestQueue` on EP0.
+    ///
+    /// * error Returns a status code indicating success or failure.
+    strict ControlRequestQueue(struct {
+        /// Indicates direction of transfer (true if IN, false if OUT).
+        is_in bool;
+        /// Sets `usb_request_t.direct` when true.
+        direct bool;
+        /// Data payload for OUT control transfers.
+        out_data vector<uint8>:MAX_DATA_SIZE;
+    }) -> (struct {
+        /// Data payload returned by IN control transfers.
+        in_data vector<uint8>:MAX_DATA_SIZE;
+    }) error zx.Status;
+
     /// Performs a bulk OUT transfer.
     ///
     /// * error Returns a status code indicating success or failure.

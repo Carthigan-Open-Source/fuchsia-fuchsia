@@ -89,7 +89,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
                 public fidl::Server<fuchsia_hardware_usb_hci::UsbHci> {
  public:
   FakeHci(async_dispatcher_t* dispatcher);
-  virtual ~FakeHci() = default;
+  virtual ~FakeHci();
 
   virtual uint64_t UsbHciGetCurrentFrame() { return kCurrentFrame; }
 
@@ -191,6 +191,36 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
       }
     }
   }
+  bool WaitUntilPendingRequestQueued(zx::duration timeout = zx::duration::infinite()) {
+    const zx::time deadline = zx::deadline_after(timeout);
+    while (true) {
+      sync_completion_reset(&request_queued_completion_);
+      if (!pending_requests_.is_empty()) {
+        return true;
+      }
+      if (sync_completion_wait_deadline(&request_queued_completion_, deadline.get()) ==
+          ZX_ERR_TIMED_OUT) {
+        return false;
+      }
+    }
+  }
+  bool WaitUntilPendingEnqueuedCount(size_t target_count,
+                                     zx::duration timeout = zx::duration::infinite()) {
+    const zx::time deadline = zx::deadline_after(timeout);
+    while (true) {
+      sync_completion_reset(&request_queued_completion_);
+      if (pending_enqueued_count_.load(std::memory_order_acquire) >= target_count) {
+        return true;
+      }
+      if (sync_completion_wait_deadline(&request_queued_completion_, deadline.get()) ==
+          ZX_ERR_TIMED_OUT) {
+        return false;
+      }
+    }
+  }
+  size_t pending_enqueued_count() const {
+    return pending_enqueued_count_.load(std::memory_order_acquire);
+  }
   void set_custom_control_handling(bool enabled) { custom_control_.store(enabled); }
   void set_include_endpoints_in_config(bool enabled) {
     include_endpoints_in_config_.store(enabled);
@@ -269,6 +299,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   mutable fbl::Mutex cancel_all_lock_;
   std::optional<std::pair<uint32_t, uint8_t>> last_cancel_all_ __TA_GUARDED(cancel_all_lock_);
   std::atomic<size_t> request_queue_count_ = 0;
+  std::atomic<size_t> pending_enqueued_count_ = 0;
   std::atomic<size_t> connect_to_endpoint_count_ = 0;
   ThreadSafeHook<zx_status_t(uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
                              const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable)>

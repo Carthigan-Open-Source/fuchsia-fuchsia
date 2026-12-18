@@ -96,9 +96,10 @@ class UsbXhci : public fdf::DriverBase2,
   // times out with active hardware state.
   void Shutdown(zx_status_t status);
 
-  // fuchsia_hardware_usb_new.UsbHciNew protocol implementation.
+  // fuchsia_hardware_usb_hci.UsbHci protocol implementation.
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
+  void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
   // Stubs for FIDL HCI
   void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override {
     fdf::error("{} unexpected call", __func__);
@@ -148,10 +149,6 @@ class UsbXhci : public fdf::DriverBase2,
   void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                           GetMaxTransferSizeCompleter::Sync& completer) override {
     ZX_DEBUG_ASSERT_MSG(false, "%s unexpected call", __func__);
-    completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
-  }
-  void Control(ControlRequest& request, ControlCompleter::Sync& completer) override {
-    fdf::error("{} unexpected call", __func__);
     completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
   }
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,

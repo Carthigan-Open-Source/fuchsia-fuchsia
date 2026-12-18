@@ -42,9 +42,11 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fbl/alloc_checker.h>
 #include <fbl/intrusive_double_list.h>
+#include <usb/descriptors.h>
 #include <usb/usb-request.h>
 
 #include "src/devices/usb/drivers/xhci/registers.h"
@@ -2856,6 +2858,122 @@ void UsbXhci::ConnectToEndpoint(ConnectToEndpointRequest& request,
   auto& ep = state->GetEndpoint(index - 1);
   zx_status_t status = ep.Connect(dispatcher(), std::move(request.ep()), state);
   completer.Reply(zx::make_result(status));
+}
+
+void UsbXhci::Control(ControlRequest& request, ControlCompleter::Sync& completer) {
+  const uint32_t device_id = request.device_id();
+  if (!running_) {
+    fdf::debug("Control(device_id={}): controller is not running", device_id);
+    completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+  if (!IsValidDeviceId(device_id)) {
+    fdf::debug("Control(device_id={}): invalid device_id (max_slots={})", device_id, max_slots_);
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  const auto& setup = request.setup();
+  const bool is_in = usb_request_is_in(setup.bm_request_type());
+  const uint16_t length = setup.w_length();
+  if (is_in) {
+    if (!request.write().empty()) {
+      fdf::debug("Control(device_id={}): IN transfer provided non-empty write payload ({} bytes)",
+                 device_id, request.write().size());
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+    if (length > fuchsia_hardware_usb_hci::kMaxControlRequestLen) {
+      fdf::debug("Control(device_id={}): IN transfer w_length {} exceeds max {}", device_id, length,
+                 fuchsia_hardware_usb_hci::kMaxControlRequestLen);
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+  } else if (request.write().size() != length) {
+    fdf::debug("Control(device_id={}): OUT transfer write size {} does not match w_length {}",
+               device_id, request.write().size(), length);
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  std::optional<OwnedRequest> request_wrapper;
+  zx_status_t status = OwnedRequest::Alloc(&request_wrapper, length, 0, UsbHciGetRequestSize());
+  if (status != ZX_OK) {
+    fdf::error("Control(device_id={}): failed to allocate USB request (length={}): {}", device_id,
+               length, zx_status_get_string(status));
+    completer.Reply(fit::as_error(status));
+    return;
+  }
+
+  usb_request_t* req = request_wrapper->request();
+  req->header.device_id = device_id;
+  req->header.ep_address = 0;
+  req->setup.bm_request_type = setup.bm_request_type();
+  req->setup.b_request = setup.b_request();
+  req->setup.w_value = setup.w_value();
+  req->setup.w_index = setup.w_index();
+  req->setup.w_length = length;
+
+  if (!is_in && length > 0) {
+    const size_t copied = request_wrapper->CopyTo(request.write().data(), length, 0);
+    if (copied != length) {
+      fdf::error("Control(device_id={}): failed to copy OUT payload (copied {} of {} bytes)",
+                 device_id, copied, length);
+      completer.Reply(fit::as_error(ZX_ERR_IO));
+      return;
+    }
+  }
+
+  struct ControlContext {
+    ControlCompleter::Async completer;
+    uint32_t device_id;
+    bool is_in;
+    uint16_t length;
+  };
+  auto* ctx = new ControlContext{
+      .completer = completer.ToAsync(),
+      .device_id = device_id,
+      .is_in = is_in,
+      .length = length,
+  };
+  const usb_request_complete_callback_t complete_cb = {
+      .callback = [](void* raw_ctx, usb_request_t* completed_req) {
+        std::unique_ptr<ControlContext> ctx(static_cast<ControlContext*>(raw_ctx));
+        OwnedRequest owned_req(completed_req, Request::RequestSize(sizeof(usb_request_t)));
+        const zx_status_t status = owned_req.request()->response.status;
+        if (status != ZX_OK) {
+          if (status == ZX_ERR_IO_REFUSED || status == ZX_ERR_CANCELED ||
+              status == ZX_ERR_IO_NOT_PRESENT) {
+            fdf::debug("Control(device_id={}): transfer completed with status: {}", ctx->device_id,
+                       zx_status_get_string(status));
+          } else {
+            fdf::error("Control(device_id={}): transfer completed with error: {}", ctx->device_id,
+                       zx_status_get_string(status));
+          }
+          ctx->completer.Reply(fit::as_error(status));
+          return;
+        }
+        std::vector<uint8_t> read_data;
+        if (ctx->is_in && ctx->length > 0) {
+          const size_t actual = std::min<size_t>(owned_req.request()->response.actual, ctx->length);
+          if (actual > 0) {
+            read_data.resize(actual);
+            const size_t copied = owned_req.CopyFrom(read_data.data(), actual, 0);
+            if (copied != actual) {
+              fdf::error("Control(device_id={}): failed to copy IN payload (copied {} of {} bytes)",
+                         ctx->device_id, copied, actual);
+              ctx->completer.Reply(fit::as_error(ZX_ERR_IO));
+              return;
+            }
+          }
+        }
+        ctx->completer.Reply(fit::ok(
+            fuchsia_hardware_usb_hci::UsbHciControlResponse{{.read = std::move(read_data)}}));
+      },
+      .ctx = ctx,
+  };
+
+  UsbHciRequestQueue(request_wrapper->take(), &complete_cb);
 }
 
 zx::result<TRBPromise> UsbXhci::TrySubmitCommand(const TRB& command,
