@@ -136,6 +136,15 @@ class Bus : public fdf::DriverBase2,
                                                pci::Device* device);
 
  private:
+  struct CamRegion {
+    fdf::MmioBuffer mmio;
+    uint8_t start_bus;
+    uint8_t end_bus;
+    bool is_extended;
+  };
+
+  const CamRegion* FindCam(uint8_t bus) const;
+
   // Creates a Config object for accessing the config space of the device at |bdf|.
   zx::result<std::unique_ptr<Config>> MakeConfig(fuchsia_hardware_pci::wire::Bdf bdf);
   // Scan all buses downstream from the root within the start and end
@@ -172,8 +181,7 @@ class Bus : public fdf::DriverBase2,
   fidl::SyncClient<fuchsia_driver_framework::CompositeNodeManager> composite_manager_;
   fidl::WireSyncClient<fuchsia_hardware_pci_root::Root> root_client_;
   fuchsia_hardware_pci_root::PlatformInfo info_{};
-  std::optional<fdf::MmioBuffer> ecam_;
-  bool is_extended_{false};
+  std::vector<CamRegion> cams_;
   fdf::WireSyncClient<fuchsia_hardware_pci_root::Config> config_client_;
   PciFidl::BoardConfiguration board_config_;
 

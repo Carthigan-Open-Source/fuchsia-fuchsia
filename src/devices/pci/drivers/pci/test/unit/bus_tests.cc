@@ -96,6 +96,21 @@ class PciBusTestEnvironment : public fdf_testing::Environment {
     config_server_.set_ecam(*ecam_);
   }
 
+  void SetEcams(std::vector<std::shared_ptr<FakeEcam>> ecams) {
+    ecams_ = std::move(ecams);
+    std::vector<FakeEcam*> raw_ecams;
+    raw_ecams.reserve(ecams_.size());
+    for (const auto& ecam : ecams_) {
+      raw_ecams.push_back(ecam.get());
+    }
+    root_server_.set_ecams(std::move(raw_ecams));
+  }
+
+  void set_bus_range(uint8_t start_bus, uint8_t end_bus) {
+    start_bus_num_ = start_bus;
+    end_bus_num_ = end_bus;
+  }
+
   void SetMetadata(fuchsia_hardware_pci::BoardConfiguration metadata) {
     metadata_ = std::move(metadata);
   }
@@ -120,8 +135,8 @@ class PciBusTestEnvironment : public fdf_testing::Environment {
     }
     return fuchsia_hardware_pci_root::PlatformInfo{{
         .name = "fakeroot",
-        .start_bus_num = 0,
-        .end_bus_num = 2,
+        .start_bus_num = start_bus_num_,
+        .end_bus_num = end_bus_num_,
         .segment_group = 0,
         .irq_routing = routing_entries_,
         .parent_bdfs = std::move(parent_bdfs),
@@ -173,7 +188,10 @@ class PciBusTestEnvironment : public fdf_testing::Environment {
   }
 
  private:
+  uint8_t start_bus_num_ = 0;
+  uint8_t end_bus_num_ = 2;
   std::shared_ptr<FakeEcam> ecam_ = std::make_shared<FakeEcam>(0, 2, /*is_extended=*/true);
+  std::vector<std::shared_ptr<FakeEcam>> ecams_;
   FakeRootServer root_server_{ecam_.get()};
   FakeConfigServer config_server_{*ecam_};
   FakeCompositeNodeManager composite_manager_;
@@ -269,6 +287,30 @@ class PciBusTests : public ::testing::Test {
           [](PciBusTestEnvironment& env) { return env.shared_ecam(); });
     }
     return *ecam_;
+  }
+
+  std::vector<fuchsia_hardware_pci::DeviceSnapshot> FetchDeviceSnapshots() {
+    zx::result debug_client_end = driver_test_.Connect<fuchsia_hardware_pci::DebugService::Debug>();
+    EXPECT_OK(debug_client_end);
+    if (debug_client_end.is_error()) {
+      return {};
+    }
+
+    std::vector<fuchsia_hardware_pci::DeviceSnapshot> devices;
+    EXPECT_OK(driver_test_.RunOnBackgroundDispatcherSync([&] {
+      fidl::WireSyncClient client(std::move(*debug_client_end));
+      auto [iter_client, iter_server] =
+          fidl::Endpoints<fuchsia_hardware_pci::DeviceIterator>::Create();
+      ASSERT_OK(client->GetDevices(std::move(iter_server)).status());
+      fidl::WireSyncClient iter(std::move(iter_client));
+
+      auto batch = iter->GetNext();
+      ASSERT_OK(batch.status());
+      auto natural_devices = fidl::ToNatural(batch->devices);
+      ASSERT_TRUE(natural_devices.has_value());
+      devices = std::move(*natural_devices);
+    }));
+    return devices;
   }
 
   zx_info_bti_t GetRootBtiInfo() {
@@ -1542,7 +1584,7 @@ TEST_F(PciBusTests, DebugGetDevicesPaginationAndConfig) {
                    static_cast<fidl::WireServer<fuchsia_hardware_pci::Debug>*>(bus));
 
   std::vector<fuchsia_hardware_pci::DeviceSnapshot> devices;
-  driver_test().runtime().PerformBlockingWork([&, client_end = std::move(client_end)]() mutable {
+  driver_test().runtime().PerformBlockingWork([&, client_end = std::move(client_end)] mutable {
     fidl::WireSyncClient client(std::move(client_end));
     {
       auto info = client->GetRootInfo();
@@ -1743,5 +1785,235 @@ TEST_F(PciBusTests, DebugReadBarMsixPageProtection) {
   });
   ASSERT_OK(run_result);
 }
+
+TEST_F(PciBusTests, TwoRegionsDisjointRanges) {
+  // Region 0: ECAM covering bus 0..0. Region 1: ECAM covering bus 1..1.
+  auto ecam0 = std::make_shared<FakeEcam>(/*bus_start=*/0, /*bus_cnt=*/1, /*is_extended=*/true);
+  auto ecam1 = std::make_shared<FakeEcam>(/*bus_start=*/1, /*bus_cnt=*/1, /*is_extended=*/true);
+
+  // Set up 00:00.0 as a bridge to secondary bus 1.
+  constexpr fuchsia_hardware_pci::wire::Bdf kBridgeBdf = {
+      .bus_id = 0,
+      .device_id = 0,
+      .function_id = 0,
+  };
+  ecam0->get_bridge(kBridgeBdf)
+      ->set_vendor_id(0x8086)
+      .set_device_id(0x1234)
+      .set_header_type(kHeaderTypePciBridge)
+      .set_primary_bus_number(0)
+      .set_secondary_bus_number(1)
+      .set_subordinate_bus_number(1);
+
+  // Set up 01:00.0 as an endpoint device.
+  constexpr fuchsia_hardware_pci::wire::Bdf kEndpointBdf = {
+      .bus_id = 1,
+      .device_id = 0,
+      .function_id = 0,
+  };
+  ecam1->get_device(kEndpointBdf)->set_vendor_id(0x8086).set_device_id(0x5678);
+
+  driver_test().RunInEnvironmentTypeContext(
+      [&](PciBusTestEnvironment& env) { env.SetEcams({ecam0, ecam1}); });
+
+  ASSERT_OK(StartDriver());
+  auto* bus = this->bus();
+  ASSERT_EQ(bus->GetDeviceCount(), 2u);
+
+  pci::Device* bridge = bus->GetDevice(kBridgeBdf);
+  ASSERT_NE(bridge, nullptr);
+  EXPECT_EQ(bridge->vendor_id(), 0x8086u);
+  EXPECT_EQ(bridge->device_id(), 0x1234u);
+
+  pci::Device* endpoint = bus->GetDevice(kEndpointBdf);
+  ASSERT_NE(endpoint, nullptr);
+  EXPECT_EQ(endpoint->vendor_id(), 0x8086u);
+  EXPECT_EQ(endpoint->device_id(), 0x5678u);
+}
+
+TEST_F(PciBusTests, BusWithNoRegionHasNoDevices) {
+  // Region 0 covers bus 0..0. Region 2 covers bus 2..2. Bus 1 has no ECAM region.
+  auto ecam0 = std::make_shared<FakeEcam>(/*bus_start=*/0, /*bus_cnt=*/1, /*is_extended=*/true);
+  auto ecam2 = std::make_shared<FakeEcam>(/*bus_start=*/2, /*bus_cnt=*/1, /*is_extended=*/true);
+
+  // Set up 00:00.0 as a bridge to secondary bus 1.
+  constexpr fuchsia_hardware_pci::wire::Bdf kBridgeBdf = {
+      .bus_id = 0,
+      .device_id = 0,
+      .function_id = 0,
+  };
+  ecam0->get_bridge(kBridgeBdf)
+      ->set_vendor_id(0x8086)
+      .set_device_id(0x1234)
+      .set_header_type(kHeaderTypePciBridge)
+      .set_primary_bus_number(0)
+      .set_secondary_bus_number(1)
+      .set_subordinate_bus_number(1);
+
+  driver_test().RunInEnvironmentTypeContext(
+      [&](PciBusTestEnvironment& env) { env.SetEcams({ecam0, ecam2}); });
+
+  ASSERT_OK(StartDriver());
+  auto* bus = this->bus();
+  // Only the root bridge exists; bus 1 has no region, so no devices can be found on it.
+  ASSERT_EQ(bus->GetDeviceCount(), 1u);
+  EXPECT_NE(bus->GetDevice(kBridgeBdf), nullptr);
+  EXPECT_EQ(bus->GetDevice({.bus_id = 1, .device_id = 0, .function_id = 0}), nullptr);
+}
+
+TEST_F(PciBusTests, StartFailsWhenCamsOverlap) {
+  auto ecam0 = std::make_shared<FakeEcam>(/*bus_start=*/0, /*bus_cnt=*/2, /*is_extended=*/true);
+  auto ecam1 = std::make_shared<FakeEcam>(/*bus_start=*/1, /*bus_cnt=*/2, /*is_extended=*/true);
+  driver_test().RunInEnvironmentTypeContext(
+      [&](PciBusTestEnvironment& env) { env.SetEcams({ecam0, ecam1}); });
+  EXPECT_STATUS(StartDriver().status_value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(PciBusTests, StartFailsWhenCamOutOfRange) {
+  // Region end falls outside PlatformInfo end (PlatformInfo is 0..2, region is 0..3).
+  auto ecam = std::make_shared<FakeEcam>(/*bus_start=*/0, /*bus_cnt=*/1, /*is_extended=*/true);
+  ecam->set_bus_end(3);
+  driver_test().RunInEnvironmentTypeContext([&](PciBusTestEnvironment& env) {
+    env.set_bus_range(0, 2);
+    env.SetEcams({ecam});
+  });
+  EXPECT_STATUS(StartDriver().status_value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(PciBusTests, StartFailsWhenCamOutOfRangeLow) {
+  // Region start falls outside PlatformInfo start (PlatformInfo is 1..2, region is 0..1).
+  auto ecam = std::make_shared<FakeEcam>(/*bus_start=*/0, /*bus_cnt=*/2, /*is_extended=*/true);
+  driver_test().RunInEnvironmentTypeContext([&](PciBusTestEnvironment& env) {
+    env.set_bus_range(1, 2);
+    env.SetEcams({ecam});
+  });
+  EXPECT_STATUS(StartDriver().status_value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(PciBusTests, StartFailsWhenCamInverted) {
+  auto ecam = std::make_shared<FakeEcam>(/*bus_start=*/2, /*bus_cnt=*/1, /*is_extended=*/true);
+  ecam->set_bus_end(1);
+  driver_test().RunInEnvironmentTypeContext([&](PciBusTestEnvironment& env) {
+    env.set_bus_range(0, 2);
+    env.SetEcams({ecam});
+  });
+  EXPECT_STATUS(StartDriver().status_value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(PciBusTests, StartFailsWhenCamsEmpty) {
+  driver_test().RunInEnvironmentTypeContext([&](PciBusTestEnvironment& env) { env.SetEcams({}); });
+  EXPECT_STATUS(StartDriver().status_value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(PciBusTests, StartFailsWhenCamsUnordered) {
+  auto ecam0 = std::make_shared<FakeEcam>(/*bus_start=*/2, /*bus_cnt=*/1, /*is_extended=*/true);
+  auto ecam1 = std::make_shared<FakeEcam>(/*bus_start=*/0, /*bus_cnt=*/1, /*is_extended=*/true);
+  driver_test().RunInEnvironmentTypeContext([&](PciBusTestEnvironment& env) {
+    env.set_bus_range(0, 2);
+    env.SetEcams({ecam0, ecam1});
+  });
+  EXPECT_STATUS(StartDriver().status_value(), ZX_ERR_INVALID_ARGS);
+}
+
+void AddPcieCapability(FakeEcam& ecam, fuchsia_hardware_pci::wire::Bdf bdf) {
+  constexpr uint8_t kPcieCapOffset = 0x40;
+  constexpr uint16_t kPcieCapVersion2 = 0x0002;
+  constexpr uint16_t kPcieCapId = std::to_underlying(Capability::Id::kPciExpress);
+
+  auto view = ecam.get_config_view(bdf);
+  view.Write16(view.Read16(kConfigStatus) | kStatusNewCaps, kConfigStatus);
+  view.Write8(kPcieCapOffset, kConfigCapabilities);
+  view.Write16(kPcieCapId, kPcieCapOffset);
+  view.Write16(kPcieCapVersion2, kPcieCapOffset + 2);
+}
+
+TEST_F(PciBusTests, LspciSnapshotsReport4KiBConfigForExtendedRegion) {
+  constexpr uint16_t kExtendedTrailerOffset = 0xffc;
+  constexpr uint32_t kExtendedTrailerSentinel = 0xdeadbeef;
+
+  // Region 0: legacy CAM (is_extended = false, 256 bytes/function) covering bus 0..0.
+  auto ecam0 = std::make_shared<FakeEcam>(/*bus_start=*/0, /*bus_cnt=*/1, /*is_extended=*/false);
+  // Region 1: ECAM (is_extended = true, 4 KiB/function) covering bus 1..1.
+  auto ecam1 = std::make_shared<FakeEcam>(/*bus_start=*/1, /*bus_cnt=*/1, /*is_extended=*/true);
+
+  // Set up 00:00.0 on bus 0 as a PCIe endpoint device. Even though it advertises PCIe caps,
+  // its config space in Region 0 is only 256 bytes.
+  constexpr fuchsia_hardware_pci::wire::Bdf kBus0Bdf = {
+      .bus_id = 0,
+      .device_id = 0,
+      .function_id = 0,
+  };
+  ecam0->get_device(kBus0Bdf)->set_vendor_id(0x8086).set_device_id(0x1111);
+  AddPcieCapability(*ecam0, kBus0Bdf);
+
+  // Set up 00:01.0 as a bridge to secondary bus 1.
+  constexpr fuchsia_hardware_pci::wire::Bdf kBridgeBdf = {
+      .bus_id = 0,
+      .device_id = 1,
+      .function_id = 0,
+  };
+  ecam0->get_bridge(kBridgeBdf)
+      ->set_vendor_id(0x8086)
+      .set_device_id(0x1234)
+      .set_header_type(kHeaderTypePciBridge)
+      .set_primary_bus_number(0)
+      .set_secondary_bus_number(1)
+      .set_subordinate_bus_number(1);
+
+  // Set up 01:00.0 on bus 1 as a PCIe endpoint device in the extended ECAM region.
+  constexpr fuchsia_hardware_pci::wire::Bdf kBus1Bdf = {
+      .bus_id = 1,
+      .device_id = 0,
+      .function_id = 0,
+  };
+  ecam1->get_device(kBus1Bdf)->set_vendor_id(0x8086).set_device_id(0x2222);
+  AddPcieCapability(*ecam1, kBus1Bdf);
+  ecam1->get_config_view(kBus1Bdf).Write32(kExtendedTrailerSentinel, kExtendedTrailerOffset);
+
+  driver_test().RunInEnvironmentTypeContext(
+      [&](PciBusTestEnvironment& env) { env.SetEcams({ecam0, ecam1}); });
+
+  ASSERT_OK(StartDriver());
+  ASSERT_EQ(bus()->GetDeviceCount(), 3u);
+
+  const std::vector<fuchsia_hardware_pci::DeviceSnapshot> devices = FetchDeviceSnapshots();
+  ASSERT_EQ(devices.size(), 3u);
+  // Device on bus 0 (legacy CAM region) reports 256 bytes config snapshot.
+  EXPECT_EQ(devices[0].bdf().bus_id(), 0u);
+  EXPECT_EQ(devices[0].bdf().device_id(), 0u);
+  EXPECT_EQ(devices[0].config().size(), kBaseConfigSize);
+
+  // Device on bus 1 (extended ECAM region) reports 4096 bytes config snapshot.
+  EXPECT_EQ(devices[2].bdf().bus_id(), 1u);
+  EXPECT_EQ(devices[2].bdf().device_id(), 0u);
+  ASSERT_EQ(devices[2].config().size(), kExtendedConfigSize);
+  EXPECT_EQ(devices[2].config()[0xffc], 0xef);
+  EXPECT_EQ(devices[2].config()[0xffd], 0xbe);
+  EXPECT_EQ(devices[2].config()[0xffe], 0xad);
+  EXPECT_EQ(devices[2].config()[0xfff], 0xde);
+}
+
+TEST_F(PciBusTests, LspciSnapshotsReportBaseConfigForProxyConfig) {
+  constexpr fuchsia_hardware_pci::wire::Bdf kDevBdf = {
+      .bus_id = 0,
+      .device_id = 0,
+      .function_id = 0,
+  };
+
+  driver_test().RunInEnvironmentTypeContext([&](PciBusTestEnvironment& env) {
+    env.root_server().set_enable_cam(false);
+    env.ecam().get_device(kDevBdf)->set_vendor_id(0x8086).set_device_id(0x3333);
+    AddPcieCapability(env.ecam(), kDevBdf);
+  });
+
+  ASSERT_OK(StartDriver());
+  ASSERT_EQ(bus()->GetDeviceCount(), 1u);
+
+  const std::vector<fuchsia_hardware_pci::DeviceSnapshot> devices = FetchDeviceSnapshots();
+  ASSERT_EQ(devices.size(), 1u);
+  EXPECT_EQ(devices[0].bdf().bus_id(), 0u);
+  EXPECT_EQ(devices[0].config().size(), kBaseConfigSize);
+}
+
 }  // namespace
 }  // namespace pci

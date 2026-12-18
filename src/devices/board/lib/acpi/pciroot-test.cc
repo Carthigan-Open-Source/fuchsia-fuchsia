@@ -186,8 +186,11 @@ TEST_F(AcpiPciRootTest, GetCamWithEcam) {
   fidl::WireResult ecam_cam = root->GetCam();
   ASSERT_OK(ecam_cam.status());
   ASSERT_TRUE(ecam_cam->is_ok());
-  EXPECT_TRUE(ecam_cam->value()->vmo.is_valid());
-  EXPECT_TRUE(ecam_cam->value()->is_extended);
+  ASSERT_EQ(ecam_cam->value()->cams.size(), 1u);
+  EXPECT_TRUE(ecam_cam->value()->cams[0].vmo.is_valid());
+  EXPECT_EQ(ecam_cam->value()->cams[0].start_bus, 0u);
+  EXPECT_EQ(ecam_cam->value()->cams[0].end_bus, 0x7fu);
+  EXPECT_TRUE(ecam_cam->value()->cams[0].is_extended);
 
   fdf::Arena arena('PCIR');
   const fpci::wire::Bdf bdf = {.bus_id = 0, .device_id = 1, .function_id = 0};
@@ -195,6 +198,23 @@ TEST_F(AcpiPciRootTest, GetCamWithEcam) {
   auto read_closed = config.buffer(arena)->Read8(bdf, 0);
   EXPECT_FALSE(read_closed.ok());
   EXPECT_STATUS(read_closed.status(), ZX_ERR_PEER_CLOSED);
+}
+
+TEST_F(AcpiPciRootTest, GetCamNonZeroStartBus) {
+  acpi::PciRootInfo info = MakeInfo();
+  info.start_bus_num = 4;
+  info.end_bus_num = 0x10;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &info.ecam.emplace()));
+  ASSERT_NO_FATAL_FAILURE(Publish(std::move(info)));
+
+  fidl::WireSyncClient root = ConnectRoot();
+  fidl::WireResult ecam_cam = root->GetCam();
+  ASSERT_OK(ecam_cam.status());
+  ASSERT_TRUE(ecam_cam->is_ok());
+  ASSERT_EQ(ecam_cam->value()->cams.size(), 1u);
+  EXPECT_EQ(ecam_cam->value()->cams[0].start_bus, 4u);
+  EXPECT_EQ(ecam_cam->value()->cams[0].end_bus, 0x10u);
+  EXPECT_TRUE(ecam_cam->value()->cams[0].is_extended);
 }
 
 TEST_F(AcpiPciRootTest, ConfigValidatesBdfAndHeaderBounds) {

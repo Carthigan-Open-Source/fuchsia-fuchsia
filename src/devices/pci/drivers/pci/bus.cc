@@ -66,13 +66,42 @@ zx::result<> Bus::Start(fdf::DriverContext context) {
   }
 
   if (cam_result->is_ok()) {
-    zx::result mmio_result = pci::Bus::MapConfigRegion(std::move(cam_result->value()->vmo));
-    if (mmio_result.is_error()) {
-      fdf::error("failed to map cam vmo: {}", mmio_result);
-      return mmio_result.take_error();
+    const auto& wire_cams = cam_result->value()->cams;
+    if (wire_cams.empty()) {
+      fdf::error("GetCam returned empty cams list");
+      return zx::error(ZX_ERR_INVALID_ARGS);
     }
-    ecam_ = std::move(*mmio_result);
-    is_extended_ = cam_result->value()->is_extended;
+    uint8_t prev_end_bus = 0;
+    for (size_t i = 0; i < wire_cams.size(); ++i) {
+      auto& cam = wire_cams[i];
+      if (cam.start_bus > cam.end_bus) {
+        fdf::error("Cam region {} has inverted range: {}..{}", i, cam.start_bus, cam.end_bus);
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+      if (cam.start_bus < info_.start_bus_num() || cam.end_bus > info_.end_bus_num()) {
+        fdf::error("Cam region {} range {}..{} outside PlatformInfo range {}..{}", i, cam.start_bus,
+                   cam.end_bus, info_.start_bus_num(), info_.end_bus_num());
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+      if (i > 0 && cam.start_bus <= prev_end_bus) {
+        fdf::error("Cam region {} range {}..{} overlaps or is not ordered after previous end {}", i,
+                   cam.start_bus, cam.end_bus, prev_end_bus);
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+      prev_end_bus = cam.end_bus;
+
+      zx::result mmio_result = pci::Bus::MapConfigRegion(std::move(cam.vmo));
+      if (mmio_result.is_error()) {
+        fdf::error("failed to map cam vmo: {}", mmio_result);
+        return mmio_result.take_error();
+      }
+      cams_.push_back(CamRegion{
+          .mmio = std::move(*mmio_result),
+          .start_bus = cam.start_bus,
+          .end_bus = cam.end_bus,
+          .is_extended = cam.is_extended,
+      });
+    }
   } else if (cam_result->error_value() == ZX_ERR_NOT_SUPPORTED) {
     zx::result config_client_end =
         context.incoming().Connect<fuchsia_hardware_pci_root::ConfigService::Config>();
@@ -249,10 +278,22 @@ zx::result<fdf::MmioBuffer> Bus::MapConfigRegion(zx::vmo cam_vmo) {
   return zx::ok(std::move(*result));
 }
 
+const Bus::CamRegion* Bus::FindCam(uint8_t bus) const {
+  for (const auto& cam : cams_) {
+    if (bus >= cam.start_bus && bus <= cam.end_bus) {
+      return &cam;
+    }
+  }
+  return nullptr;
+}
+
 zx::result<std::unique_ptr<Config>> Bus::MakeConfig(fuchsia_hardware_pci::wire::Bdf bdf) {
-  if (ecam_) {
-    return MmioConfig::Create(bdf, ecam_.value(), info_.start_bus_num(), info_.end_bus_num(),
-                              is_extended_);
+  if (!cams_.empty()) {
+    const CamRegion* cam = FindCam(bdf.bus_id);
+    if (cam == nullptr) {
+      return zx::error(ZX_ERR_NOT_FOUND);
+    }
+    return MmioConfig::Create(bdf, cam->mmio, cam->start_bus, cam->end_bus, cam->is_extended);
   }
 
   ZX_ASSERT(config_client_.is_valid());
