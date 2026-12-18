@@ -25,6 +25,7 @@ filegroup(
         "Common.lean",
         "Decoders.lean",
         "IrConformance.lean",
+        "IrConformanceHelpers.lean",
         "Lower.lean",
         "Schema.lean",
         "SchemaProofTest.lean",
@@ -92,6 +93,14 @@ lean_library(
 )
 
 lean_library(
+    name = "ir_conformance_helpers",
+    src = "IrConformanceHelpers.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_library(
     name = "ir_conformance",
     src = "IrConformance.lean",
     role = "proof",
@@ -99,6 +108,7 @@ lean_library(
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
         ":common",
+        ":ir_conformance_helpers",
         ":lower",
         ":schema",
         "//sdk/vx/tcb/fidl:ir",
@@ -126,6 +136,7 @@ lean_binary(
     deps = [
         ":decoders",
         ":ir_conformance",
+        ":ir_conformance_helpers",
         ":lower",
         ":schema",
         "//sdk/vx/tcb/fidl:schema",
@@ -290,6 +301,54 @@ lean_proof_test(
         "//sdk/vx/tcb/fidl:wire",
         "//tools/fidl/fidlgen_curry/codegen/rust:names",
         "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+genrule(
+    name = "golden_examples_fast_ir_conformance_gen",
+    testonly = True,
+    srcs = ["//examples/fidl/fuchsia.examples"],
+    outs = ["golden_decoders/ExamplesFastIrConformance.lean"],
+    cmd = " ".join([
+        "$(execpath :schema_test_bin)",
+        "--emit-fast-ir-conformance",
+        "$(execpath //examples/fidl/fuchsia.examples)",
+        "FidlGen.SchemaGoldenTest.Examples",
+        "tools.fidl.fidlgen_curry.schema.golden_decoders.ExamplesSchema",
+        "$@",
+    ]),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":schema_test_bin"],
+)
+
+lean_proof_test(
+    name = "golden_examples_fast_ir_conformance_test",
+    size = "small",
+    src = ":golden_decoders/ExamplesFastIrConformance.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":golden_examples_schema",
+        "//sdk/vx/tcb/fidl:ir",
+        "//sdk/vx/tcb/fidl:schema",
+    ],
+)
+
+host_test(
+    name = "golden_examples_fast_ir_json_verify_test",
+    size = "small",
+    binary = ":verify_ir_literal",
+    data = [
+        ":golden_decoders/ExamplesFastIrConformance.lean",
+        "//examples/fidl/fuchsia.examples",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "--ir",
+        "$(rootpath //examples/fidl/fuchsia.examples)",
+        "--ir-conformance",
+        "$(rootpath :golden_decoders/ExamplesFastIrConformance.lean)",
+        "--namespace",
+        "FidlGen.SchemaGoldenTest.Examples",
     ],
 )
 

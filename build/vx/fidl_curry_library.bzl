@@ -83,17 +83,15 @@ def _collect_dep_irs(fidl_json_target, explicit_dep_ir_files):
     )
     return depset(direct = explicit_dep_ir_files, transitive = transitive)
 
-def _validate_extra_types(protocols, extra_types):
+def _validate_extra_types(extra_types):
     if not extra_types:
         return
-    if not protocols:
-        fail("fidl_curry_library: extra_types requires non-empty protocols")
     for tok in extra_types:
         if not tok.strip() or "," in tok or "'" in tok:
             fail("fidl_curry_library: invalid extra_types entry {}".format(repr(tok)))
 
 def _fidlgen_curry_run_impl(ctx):
-    _validate_extra_types(ctx.attr.protocols, ctx.attr.extra_types)
+    _validate_extra_types(ctx.attr.extra_types)
     dep_irs = _collect_dep_irs(ctx.attr.fidl_json, ctx.files.dep_irs)
     args = ctx.actions.args()
     args.add("--ir", ctx.file.fidl_json)
@@ -214,7 +212,7 @@ def _emit_ir_conformance_tests(
         tags = tags,
         target_compatible_with = HOST_OS_CONSTRAINTS,
     )
-    _validate_extra_types(protocols, extra_types)
+    _validate_extra_types(extra_types)
     verify_args = [
         "--ir",
         "$(rootpath {})".format(fidl_json),
@@ -364,7 +362,7 @@ fidl_curry_spec_decoders = macro(
         "extra_types": attr.string_list(
             default = [],
             configurable = False,
-            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain alongside `protocols`.",
+            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain (alongside `protocols`, or standalone when `protocols` is empty).",
         ),
         "decoders_namespace": attr.string(
             default = "",
@@ -499,7 +497,7 @@ fidl_curry_schema = macro(
         "extra_types": attr.string_list(
             default = [],
             configurable = False,
-            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain alongside `protocols`.",
+            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain (alongside `protocols`, or standalone when `protocols` is empty).",
         ),
         "emit_decoders": attr.bool(
             default = False,
@@ -725,7 +723,7 @@ _fidl_curry_library = macro(
         "extra_types": attr.string_list(
             default = [],
             configurable = False,
-            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain alongside `protocols`.",
+            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain (alongside `protocols`, or standalone when `protocols` is empty).",
         ),
         "crate_name": attr.string(
             default = "",

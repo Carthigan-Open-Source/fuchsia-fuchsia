@@ -1064,15 +1064,16 @@ def _extract_emitted_ir_section(lean_text: str) -> str:
             "IrConformance.lean missing `open Sdk.Vx.Tcb.Fidl.Ir` header"
         )
     body = lean_text[start + len(start_marker) :]
-    end_marker = (
-        "\n/-- All generated protocols, named types, and recursive `typeEnv`"
+    end_markers = (
+        "\n/-! ### IR Conformance Proof Helpers -/\n",
+        "\n/-- All generated protocols, named types, and recursive `typeEnv`",
     )
-    end = body.find(end_marker)
-    if end < 0:
+    hits = [idx for marker in end_markers if (idx := body.find(marker)) >= 0]
+    if not hits:
         raise ValueError(
             "IrConformance.lean missing `library_matches_ir` section delimiter"
         )
-    return body[:end]
+    return body[: min(hits)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1101,7 +1102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--extra-types",
         action="append",
         default=[],
-        help="Optional comma-separated extra local type filter matching fidlgen_curry --extra-types (repeatable)",
+        help="Optional comma-separated extra local type filter matching fidlgen_curry --extra-types (repeatable; may be used without --protocols)",
     )
     parser.add_argument(
         "--ir-conformance",
@@ -1141,9 +1142,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             extra_types_list.append(stripped)
     extra_types = tuple(extra_types_list)
-    if extra_types and not wanted:
-        parser.error("--extra-types requires non-empty --protocols")
-    if wanted:
+    if wanted or extra_types:
         lib = _filter_by_protocols(parsed_lib, wanted, extra_types)
     else:
         lib = parsed_lib

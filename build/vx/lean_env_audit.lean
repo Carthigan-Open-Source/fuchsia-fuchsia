@@ -16,11 +16,109 @@ import Lean
 
 open Lean
 
-private def runCollectAxioms (env : Environment) (decl : Name) : IO (Array Name) := do
-  let ctx : Core.Context := { fileName := "<lean_env_audit>", fileMap := default }
-  let st : Core.State := { env := env }
-  let (axs, _) ← Core.CoreM.toIO (collectAxioms decl) ctx st
+private structure AxiomAuditState where
+  /-- Memoized exact transitive axiom sets (sorted) for completed SCCs. -/
+  cache : NameMap (Array Name) := {}
+  /-- Tarjan DFS discovery index for declarations currently on `stack`. -/
+  index : NameMap Nat := {}
+  /-- Tarjan low-link value for declarations currently on `stack`. -/
+  lowlink : NameMap Nat := {}
+  /-- Stack of active SCC candidates in discovery order. -/
+  stack : Array Name := #[]
+  nextIdx : Nat := 0
+
+private abbrev AxiomAuditM := StateM AxiomAuditState
+
+/-- Collect all axioms transitively reachable from `c` using Tarjan's SCC
+    algorithm over `env.checked.get` without consulting `exportedAxiomsExt`
+    (extensions are disabled via `loadExts := false`). Every declaration is
+    visited at most once (`O(V + E)`), and mutually recursive declarations
+    (such as inductives and constructors) all receive the exact union of
+    axioms reachable from their SCC before being inserted into `cache`. -/
+private partial def collectAxiomsRec (env : Environment) (c : Name) :
+    AxiomAuditM NameSet := do
+  let st ← get
+  if let some axs := st.cache.find? c then
+    return axs.foldl (init := {}) (·.insert ·)
+  let idx := st.nextIdx
+  set { st with
+    nextIdx := idx + 1
+    index := st.index.insert c idx
+    lowlink := st.lowlink.insert c idx
+    stack := st.stack.push c
+  }
+  let mut axs : NameSet := {}
+  let visitName (dep : Name) (acc : NameSet) : AxiomAuditM NameSet := do
+    let s ← get
+    if let some cached := s.cache.find? dep then
+      return cached.foldl (init := acc) (·.insert ·)
+    if let some depIdx := s.index.find? dep then
+      let curLow := (s.lowlink.find? c).getD idx
+      if depIdx < curLow then
+        modify fun s => { s with lowlink := s.lowlink.insert c depIdx }
+      return acc
+    let depAxs ← collectAxiomsRec env dep
+    let s' ← get
+    -- If `dep` closed its own SCC it was already evicted from `lowlink` and
+    -- cannot reach any ancestor of `c`, so defaulting to `idx` leaves `curLow` intact.
+    let depLow := (s'.lowlink.find? dep).getD idx
+    let curLow := (s'.lowlink.find? c).getD idx
+    if depLow < curLow then
+      modify fun s => { s with lowlink := s.lowlink.insert c depLow }
+    return depAxs.foldl (init := acc) (·.insert ·)
+  let visitExpr (e : Expr) (acc : NameSet) : AxiomAuditM NameSet := do
+    let mut a := acc
+    for dep in e.getUsedConstants do
+      a ← visitName dep a
+    return a
+  match env.checked.get.find? c with
+  | some (.axiomInfo v) =>
+      axs ← visitExpr v.type (axs.insert c)
+  | some (.defnInfo v) =>
+      axs ← visitExpr v.type axs
+      axs ← visitExpr v.value axs
+  | some (.thmInfo v) =>
+      axs ← visitExpr v.type axs
+      axs ← visitExpr v.value axs
+  | some (.opaqueInfo v) =>
+      axs ← visitExpr v.type axs
+      axs ← visitExpr v.value axs
+  | some (.ctorInfo v) =>
+      axs ← visitExpr v.type axs
+  | some (.recInfo v) =>
+      axs ← visitExpr v.type axs
+  | some (.inductInfo v) =>
+      axs ← visitExpr v.type axs
+      for ctor in v.ctors do
+        axs ← visitName ctor axs
+  | some (.quotInfo _) | none => pure ()
+  let sDone ← get
+  let low := (sDone.lowlink.find? c).getD idx
+  if low == idx then
+    let res := axs.toArray.qsort Name.lt
+    let mut stack := sDone.stack
+    let mut cache := sDone.cache
+    let mut index := sDone.index
+    let mut lowlink := sDone.lowlink
+    let mut done := false
+    while !done do
+      match stack.back? with
+      | none => done := true
+      | some w =>
+        stack := stack.pop
+        cache := cache.insert w res
+        index := index.erase w
+        lowlink := lowlink.erase w
+        if w == c then
+          done := true
+    set { sDone with stack, cache, index, lowlink }
   return axs
+
+private def collectAxiomsMemo (env : Environment) (decl : Name) : AxiomAuditM (Array Name) := do
+  if let some cached := (← get).cache.find? decl then
+    return cached
+  let _ ← collectAxiomsRec env decl
+  return ((← get).cache.find? decl).getD #[]
 
 private def isPropInductiveType : Expr → Bool
   | .forallE _ _ body _ => isPropInductiveType body
@@ -176,6 +274,8 @@ def main (args : List String) : IO Unit := do
   let imports : Array Import := auditedModules.map fun (m, _) =>
     { module := m, importAll := true }
   let env ← importModules imports {} (loadExts := false)
+  let privateEnv := env.setExporting false
+  let mut axState : AxiomAuditState := {}
 
   for (modName, role) in auditedModules do
     let some modIdx := env.header.moduleNames.idxOf? modName
@@ -210,7 +310,8 @@ def main (args : List String) : IO Unit := do
       if strictRole then
         if ci matches .opaqueInfo _ then
           throw (IO.userError s!"Forbidden `opaque` or `partial` declaration `{decl}` in `{modName}` (role = {role})")
-      let axioms ← runCollectAxioms env decl
+      let (axioms, nextAxState) := (collectAxiomsMemo privateEnv decl).run axState
+      axState := nextAxState
       for ax in axioms do
         if !allowedAxioms.contains ax then
           throw (IO.userError s!"Disallowed axiom `{ax}` used by `{decl}` in `{modName}` (role = {role})")

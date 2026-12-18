@@ -5,6 +5,7 @@
 """Integration, CLI, macro, and proof-audit tests for `fidlgen_curry`."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load(
     "//build/vx:fidl_curry_library.bzl",
@@ -60,10 +61,13 @@ lean_proof_test(
 
 host_py_test(
     name = "cli_out_dir_test",
+    testonly = True,
     srcs = ["cli_out_dir_test.py"],
     data = [
+        ":empty_protocols",
         "//examples/components/routing/fidl:echo",
         "//tools/fidl/fidlgen_curry",
+        "//tools/fidl/fidlgen_curry/schema:verify_ir_literal.py",
     ],
     main = "cli_out_dir_test.py",
     main_callable = "main",
@@ -73,10 +77,16 @@ host_py_test(
         "$(rootpath //tools/fidl/fidlgen_curry)",
         "--ir",
         "$(rootpath //examples/components/routing/fidl:echo)",
+        "--empty-ir",
+        "$(rootpath :empty_protocols)",
+        "--verify-ir",
+        "$(rootpath //tools/fidl/fidlgen_curry/schema:verify_ir_literal.py)",
     ],
     test_data = [
+        ":empty_protocols",
         "//examples/components/routing/fidl:echo",
         "//tools/fidl/fidlgen_curry",
+        "//tools/fidl/fidlgen_curry/schema:verify_ir_literal.py",
     ],
 )
 
@@ -170,4 +180,67 @@ lean_proof_test(
         "//sdk/vx/tcb/fidl:wire",
         "//tools/fidl/fidlgen_curry/codegen/coding_table:model",
     ],
+)
+
+fidl_library(
+    name = "empty_protocols",
+    testonly = True,
+    srcs = ["empty_protocols.test.fidl"],
+    enable_cpp = False,
+    enable_rust = False,
+    enable_rust_next = False,
+    library_name = "test.fidlgen.curry.emptyprotocols",
+)
+
+fidl_curry_schema(
+    name = "empty_protocols_schema",
+    testonly = True,
+    emit_ir_conformance = True,
+    fidl_json = ":empty_protocols",
+    namespace = "FidlGen.Tests.EmptyProtocols",
+    role = "test",
+)
+
+fidl_curry_library(
+    name = "empty_protocols_curry",
+    testonly = True,
+    facets = [
+        "types",
+        "coding_table",
+        "server",
+        "async_client",
+        "sync_client",
+        "persist",
+    ],
+    fidl_json = ":empty_protocols",
+    namespace = "FidlGen.Tests.EmptyProtocols",
+    role = "test",
+    schema = ":empty_protocols_schema",
+)
+
+fidl_curry_schema(
+    name = "extra_types_only_schema",
+    testonly = True,
+    emit_ir_conformance = True,
+    extra_types = ["test.fidlgen.curry.emptyprotocols/Standalone"],
+    fidl_json = ":empty_protocols",
+    namespace = "FidlGen.Tests.ExtraTypesOnly",
+    protocols = [],
+    role = "test",
+)
+
+fidl_curry_library(
+    name = "extra_types_only_curry",
+    testonly = True,
+    extra_types = ["test.fidlgen.curry.emptyprotocols/Standalone"],
+    facets = [
+        "types",
+        "coding_table",
+        "persist",
+    ],
+    fidl_json = ":empty_protocols",
+    namespace = "FidlGen.Tests.ExtraTypesOnly",
+    protocols = [],
+    role = "test",
+    schema = ":extra_types_only_schema",
 )
