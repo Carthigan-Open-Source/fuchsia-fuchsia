@@ -465,7 +465,7 @@ group("gce_netboot_fetcher") {
 }
 
 group("netsvc") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/netsvc:package" ]
+  deps = []
 }
 
 group("kernel_args_eng") {

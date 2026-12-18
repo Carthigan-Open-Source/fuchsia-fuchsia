@@ -1260,7 +1260,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/netsvc:package",
+        "//src/bringup/bin/netsvc:package",
     ],
     bootstrap_shards = [
         "//src/bringup/bin/netsvc:meta/netsvc.shard.cml",
