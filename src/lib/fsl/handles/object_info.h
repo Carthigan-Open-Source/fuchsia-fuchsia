@@ -18,7 +18,7 @@
 namespace fsl {
 
 // Gets the kernel object id (koid) of the object associated with the handle.
-// Returns |ZX_KOID_INVALID| if the handle is invalid.
+// |handle| must be valid.
 FXL_EXPORT zx_koid_t GetKoid(zx_handle_t handle);
 
 // Gets the kernel object id (koid) of the object related to the object
@@ -26,7 +26,7 @@ FXL_EXPORT zx_koid_t GetKoid(zx_handle_t handle);
 // handle is a channel, this function returns the koid of the channel object at
 // the opposite end.
 //
-// Returns |ZX_KOID_INVALID| if the handle is invalid or the object associated
+// |handle| must be valid. Returns |ZX_KOID_INVALID| if the object associated
 // with the handle has no related object.
 //
 // Note that closing all of the handles to the related object will not free it
@@ -42,9 +42,8 @@ FXL_EXPORT zx_koid_t GetRelatedKoid(zx_handle_t handle);
 //
 // The return value is as if std::pair(GetKoid(), GetRelatedKoid()) was called.
 //
-// The first slot of the std::pair contains |ZX_KOID_INVALID| if the handle is
-// invalid.   The second slot of the std::pair contains |ZX_KOID_INVALID| if the
-// handle is invalid, or the object associated with the handle has no related
+// |handle| must be valid. The second slot of the std::pair contains
+// |ZX_KOID_INVALID| if the object associated with the handle has no related
 // object.
 //
 // Note that closing all of the handles to the related object will not free it

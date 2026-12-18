@@ -18,8 +18,6 @@
 namespace fsl {
 namespace {
 
-TEST(ObjectInfo, GetKoidOfInvalidHandle) { EXPECT_EQ(ZX_KOID_INVALID, GetKoid(ZX_HANDLE_INVALID)); }
-
 TEST(ObjectInfo, GetKoidOfDistinctObjects) {
   zx::event event1, event2;
   ASSERT_EQ(ZX_OK, zx::event::create(0u, &event1));
@@ -62,17 +60,16 @@ TEST(ObjectInfo, GetType) {
 
 TEST(ObjectInfo, GetRelatedKoidOfChannelWithClosedEndpoint) {
   zx::channel channel1;
-  zx_handle_t invalid_channel2_handle;
+  zx_koid_t channel2_koid = ZX_KOID_INVALID;
   {
     zx::channel channel2;
     ASSERT_EQ(ZX_OK, zx::channel::create(0u, &channel1, &channel2));
-    invalid_channel2_handle = channel2.get();
+    channel2_koid = GetKoid(channel2.get());
+    ASSERT_NE(ZX_KOID_INVALID, channel2_koid);
   }
 
   EXPECT_NE(ZX_KOID_INVALID, GetKoid(channel1.get()));
-  EXPECT_NE(ZX_KOID_INVALID, GetRelatedKoid(channel1.get()));
-  EXPECT_EQ(ZX_KOID_INVALID, GetKoid(invalid_channel2_handle));
-  EXPECT_EQ(ZX_KOID_INVALID, GetRelatedKoid(invalid_channel2_handle));
+  EXPECT_EQ(channel2_koid, GetRelatedKoid(channel1.get()));
 }
 
 TEST(ObjectInfo, GetRelatedKoidOfEvent) {
@@ -80,12 +77,6 @@ TEST(ObjectInfo, GetRelatedKoidOfEvent) {
   ASSERT_EQ(ZX_OK, zx::event::create(0u, &event1));
   EXPECT_NE(ZX_KOID_INVALID, GetKoid(event1.get()));
   EXPECT_EQ(ZX_KOID_INVALID, GetRelatedKoid(event1.get()));
-}
-
-TEST(ObjectInfo, GetKoidsOfInvalidHandle) {
-  constexpr std::pair<zx_koid_t, zx_koid_t> invalid_koids(ZX_KOID_INVALID, ZX_KOID_INVALID);
-
-  EXPECT_EQ(invalid_koids, GetKoids(ZX_HANDLE_INVALID));
 }
 
 TEST(ObjectInfo, GetKoidsOfChannel) {
@@ -102,19 +93,17 @@ TEST(ObjectInfo, GetKoidsOfChannel) {
 
 TEST(ObjectInfo, GetKoidsOfChannelWithClosedEndpoint) {
   zx::channel channel1;
-  zx_handle_t invalid_channel2_handle;
+  zx_koid_t channel2_koid = ZX_KOID_INVALID;
   {
     zx::channel channel2;
     ASSERT_EQ(ZX_OK, zx::channel::create(0u, &channel1, &channel2));
-    invalid_channel2_handle = channel2.get();
+    channel2_koid = GetKoid(channel2.get());
+    ASSERT_NE(ZX_KOID_INVALID, channel2_koid);
   }
 
   const std::pair<zx_koid_t, zx_koid_t> channel1_koids = GetKoids(channel1.get());
-  const std::pair<zx_koid_t, zx_koid_t> channel2_koids = GetKoids(invalid_channel2_handle);
   EXPECT_NE(ZX_KOID_INVALID, channel1_koids.first);
-  EXPECT_NE(ZX_KOID_INVALID, channel1_koids.second);
-  EXPECT_EQ(ZX_KOID_INVALID, channel2_koids.first);
-  EXPECT_EQ(ZX_KOID_INVALID, channel2_koids.second);
+  EXPECT_EQ(channel2_koid, channel1_koids.second);
 }
 
 TEST(ObjectInfo, GetKoidsOfEvent) {
@@ -124,14 +113,6 @@ TEST(ObjectInfo, GetKoidsOfEvent) {
   const std::pair<zx_koid_t, zx_koid_t> event_koids = GetKoids(event.get());
   EXPECT_NE(ZX_KOID_INVALID, event_koids.first);
   EXPECT_EQ(ZX_KOID_INVALID, event_koids.second);
-}
-
-TEST(ObjectInfo, GetNameOfInvalidHandle) {
-  EXPECT_EQ(std::string(), GetObjectName(ZX_HANDLE_INVALID));
-}
-
-TEST(ObjectInfo, SetNameOfInvalidHandle) {
-  EXPECT_EQ(ZX_ERR_BAD_HANDLE, SetObjectName(ZX_HANDLE_INVALID, "foo"));
 }
 
 TEST(ObjectInfo, GetCurrentProcessKoid) { EXPECT_NE(ZX_KOID_INVALID, GetCurrentProcessKoid()); }
