@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use bt_channel::{Channel, ChannelFactory};
 use futures::channel::mpsc;
 use log::{info, trace, warn};
 use std::collections::HashMap;
@@ -14,7 +15,6 @@ use crate::inspect::SessionMultiplexerInspect;
 use crate::session::channel::{
     ChannelRunner, Credits, FlowControlMode, FlowControlledData, SessionChannel,
 };
-use crate::transport::BrEdrChannel;
 use crate::{DLCI, Role};
 
 /// The negotiation parameters associated with a specific DLC.
@@ -74,7 +74,7 @@ impl ParameterNegotiationState {
 /// been established. RFCOMM 5.5.3 states that renegotiation of parameters is optional - this
 /// multiplexer will simply echo the current parameters in the event a negotiation request is
 /// received after the first DLC is opened and established.
-pub struct SessionMultiplexer<C: BrEdrChannel, D: Diagnostics> {
+pub struct SessionMultiplexer<C: Channel + ChannelFactory, D: Diagnostics> {
     /// The role for the multiplexer.
     role: Role,
     /// The maximum RFCOMM packet size that can be sent over the underlying transport. This is the
@@ -90,7 +90,7 @@ pub struct SessionMultiplexer<C: BrEdrChannel, D: Diagnostics> {
     channel_config: C::Config,
 }
 
-impl<C: BrEdrChannel, D: Diagnostics> SessionMultiplexer<C, D> {
+impl<C: Channel + ChannelFactory, D: Diagnostics> SessionMultiplexer<C, D> {
     pub fn create(max_rfcomm_packet_size: u16, channel_config: C::Config) -> Self {
         Self {
             role: Role::Unassigned,
@@ -754,7 +754,7 @@ mod tests {
         // rather than defaulting to CreditBased(0, 0).
         let dlci = DLCI::try_from(8).unwrap();
         let (sender, mut receiver) = mpsc::channel(1);
-        let (mut remote_channel, runner) =
+        let (remote_channel, runner) =
             multiplexer.establish_session_channel(dlci, sender).expect("can establish channel");
 
         let test_fut = async move {

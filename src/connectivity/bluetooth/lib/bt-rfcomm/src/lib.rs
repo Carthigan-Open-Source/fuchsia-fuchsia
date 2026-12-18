@@ -39,10 +39,6 @@ pub use session::OutboundChannelFn;
 #[cfg(test)]
 mod test_util;
 
-/// A generic packet channel interface used by the RFCOMM implementation.
-pub mod transport;
-pub use transport::BrEdrChannel;
-
 /// RFCOMM-specific types.
 mod types;
 pub use types::SecurityRequirements;

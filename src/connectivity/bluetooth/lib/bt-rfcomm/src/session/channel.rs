@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use bt_channel::Channel;
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, Fuse};
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, select};
@@ -16,7 +17,6 @@ use crate::diagnostics::Diagnostics;
 use crate::error::Error;
 use crate::frame::{Frame, UserData};
 use crate::inspect::{FlowControllerInspect, SessionChannelInspect};
-use crate::transport::BrEdrChannel;
 use crate::{DLCI, Role};
 
 /// Upper bound for the number of credits we allow a remote device to have.
@@ -509,7 +509,7 @@ impl ChannelHandle {
     ///
     /// - `application_channel`: The local client channel used to relay RX/TX user data.
     /// - `frame_sender`: Sends outgoing RFCOMM frames (user data and `DISC`) to the remote peer.
-    fn create<C: BrEdrChannel>(
+    fn create<C: Channel>(
         role: Role,
         dlci: DLCI,
         flow_controller: Box<dyn FlowController>,
@@ -652,7 +652,7 @@ impl<D: Diagnostics> SessionChannel<D> {
     /// [`ChannelRunner`] will be canceled and a new runner will be returned for `channel`.
     ///
     /// Returns an error if the channel parameters have not been negotiated.
-    pub fn establish<C: BrEdrChannel>(
+    pub fn establish<C: Channel>(
         &mut self,
         channel: C,
         data_to_peer_sender: mpsc::Sender<Frame>,
