@@ -29,6 +29,10 @@ from mobly import signals
 # pylint: disable=protected-access
 
 
+def _noop_on_failure(_req: Requirement):
+    pass
+
+
 @dataclasses.dataclass(frozen=True)
 class _Tracking(Requirement):
     """Records `ensure` and `release` calls on `test.events`."""
@@ -111,7 +115,9 @@ class RequirementModelTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req, _Tracking("a", secret="hidden", scope=Scope.TEST))
         self.assertNotEqual(req, _Tracking("b"))
         with self.assertRaises(dataclasses.FrozenInstanceError):
-            req.max_tries = 2  # type: ignore[misc]
+            # Deliberately mutating frozen dataclass, to test immutability.
+            # pyrefly: ignore[read-only]
+            req.max_tries = 2
 
     async def test_base_requirement_ensure_raises_not_implemented(self) -> None:
         @dataclasses.dataclass(frozen=True)
@@ -119,7 +125,9 @@ class RequirementModelTest(unittest.IsolatedAsyncioTestCase):
             pass
 
         with self.assertRaises(NotImplementedError):
-            await _Incomplete().ensure(None)  # type: ignore[arg-type]
+            # Deliberately invalid, to test NotImplementedError without a test.
+            # pyrefly: ignore[bad-argument-type]
+            await _Incomplete().ensure(None)
 
     def test_kw_only_subclass_fields_included_in_key(self) -> None:
         @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -218,7 +226,7 @@ class RequirementRunnerTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(err=type(err).__name__):
                 self.harness.attempts = 0
-                on_failure = mock.create_autospec(lambda _req: None)
+                on_failure = mock.create_autospec(_noop_on_failure)
                 runner = RequirementRunner(self.harness, on_failure=on_failure)
 
                 @dataclasses.dataclass(frozen=True)
@@ -287,7 +295,7 @@ class RequirementRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.harness.attempts, 1)
 
     async def test_satisfy_failure_invokes_on_failure(self) -> None:
-        on_failure = mock.create_autospec(lambda _req: None)
+        on_failure = mock.create_autospec(_noop_on_failure)
         runner = RequirementRunner(self.harness, on_failure=on_failure)
         req = _Flaky("a", fail_times=5, max_tries=2)
         with self.assertRaisesRegex(signals.TestError, "failed after 2 tries"):
@@ -643,7 +651,7 @@ class RequirementRunnerTest(unittest.IsolatedAsyncioTestCase):
                     assert isinstance(result, signals.TestError)
                 raise results[0]
 
-        on_failure = mock.create_autospec(lambda _req: None)
+        on_failure = mock.create_autospec(_noop_on_failure)
         runner = RequirementRunner(self.harness, on_failure=on_failure)
         self.harness.runner = runner
         with self.assertRaises(signals.TestError):

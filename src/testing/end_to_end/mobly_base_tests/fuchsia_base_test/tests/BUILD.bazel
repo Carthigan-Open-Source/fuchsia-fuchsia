@@ -16,10 +16,6 @@ host_py_test(
     name = "android_requirements_test",
     testonly = True,
     srcs = ["android_requirements_test.py"],
-    # TODO(https://fxbug.dev/570694755): Fix pre-existing Pyrefly errors
-    # (bad-argument-type, unused-type-ignore, implicit-any-empty-container,
-    # read-only) in android_requirements_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = _LIBRARIES,
 )
 
@@ -27,10 +23,6 @@ host_py_test(
     name = "fuchsia_base_test_test",
     testonly = True,
     srcs = ["fuchsia_base_test_test.py"],
-    # TODO(https://fxbug.dev/570694755): Fix pre-existing Pyrefly errors
-    # (no-any-return-explicit, implicit-any-empty-container) in
-    # fuchsia_base_test_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = _LIBRARIES,
 )
 
@@ -38,10 +30,6 @@ host_py_test(
     name = "fuchsia_base_test_requirements_test",
     testonly = True,
     srcs = ["fuchsia_base_test_requirements_test.py"],
-    # TODO(https://fxbug.dev/570694755): Fix pre-existing Pyrefly errors
-    # (implicit-any-lambda, missing-attribute) in
-    # fuchsia_base_test_requirements_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = _LIBRARIES,
 )
 
@@ -49,10 +37,6 @@ host_py_test(
     name = "requirements_test",
     testonly = True,
     srcs = ["requirements_test.py"],
-    # TODO(https://fxbug.dev/570694755): Fix pre-existing Pyrefly errors
-    # (read-only, bad-argument-type, unused-type-ignore, implicit-any-lambda)
-    # in requirements_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = _LIBRARIES,
 )
 
@@ -60,9 +44,5 @@ host_py_test(
     name = "fuchsia_base_test_android_diagnostics_test",
     testonly = True,
     srcs = ["fuchsia_base_test_android_diagnostics_test.py"],
-    # TODO(https://fxbug.dev/570694755): Fix pre-existing Pyrefly errors
-    # (no-any-return-explicit, implicit-any-empty-container) in
-    # fuchsia_base_test_android_diagnostics_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = _LIBRARIES,
 )

@@ -5,6 +5,7 @@
 
 import pathlib
 import tempfile
+import typing
 import unittest
 from unittest import mock
 
@@ -117,7 +118,7 @@ class AndroidDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         device.ui_navigation = mock.create_autospec(
             ui_navigation.UiNavigation, instance=True
         )
-        return device
+        return typing.cast(mock.Mock, device)
 
     def _test_case_file(self, name: str) -> pathlib.Path:
         return pathlib.Path(self.test_obj.test_case_path) / name
@@ -489,7 +490,10 @@ class AndroidDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         """Test the android_diagnostics_on user param is parsed into
         AndroidDiagnosticsOn."""
         for user_params, expected in [
-            ({}, fuchsia_base_test.AndroidDiagnosticsOn.TEARDOWN_TEST_ON_FAIL),
+            (
+                dict[str, str](),
+                fuchsia_base_test.AndroidDiagnosticsOn.TEARDOWN_TEST_ON_FAIL,
+            ),
             (
                 {"android_diagnostics_on": "never"},
                 fuchsia_base_test.AndroidDiagnosticsOn.NEVER,
