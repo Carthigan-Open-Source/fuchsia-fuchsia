@@ -1,0 +1,253 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/python:py_data_package.bzl", "py_data_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Shared with //src/tests/end_to_end/usb/lib/disconnect/udev.sh. Read by
+# usb_lib/linux_virtual_usb_hub.py via `from . import data`.
+py_data_package(
+    name = "data",
+    testonly = True,
+    srcs = ["fuchsia_usb_pids.json"],
+    package_dir = "usb_lib/data",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# `py_data_package()` is ignored by bazel2gn, so raw_attribute preserves
+# `data_package_name` and `data_sources` for remaining GN consumers.
+# `usb_lib` was not enclosed in `if (is_host)` in GN, but it already depends
+# unconditionally on host-only `//src/tests/end_to_end/usb/lib/testusb`.
+# @bazel2gn:raw_attribute:enable_mypy = true
+# @bazel2gn:raw_attribute:data_package_name = "data"
+# @bazel2gn:raw_attribute:data_sources = [ "fuchsia_usb_pids.json" ]
+py_library(
+    name = "usb_lib",
+    testonly = True,
+    srcs = [
+        "usb_lib/__init__.py",
+        "usb_lib/battery_metrics.py",
+        "usb_lib/cdc_ssh.py",
+        "usb_lib/dmc_virtual_usb_hub.py",
+        "usb_lib/driver_restart_hooks.py",
+        "usb_lib/dwc3_irq_metrics.py",
+        "usb_lib/fastboot_utils.py",
+        "usb_lib/irq_storm.py",
+        "usb_lib/kernel_memory.py",
+        "usb_lib/link_speed.py",
+        "usb_lib/linux_virtual_usb_hub.py",
+        "usb_lib/sysfs_usb.py",
+        "usb_lib/usb_cli_diag.py",
+        "usb_lib/usb_config.py",
+        "usb_lib/usb_power_hub_base_test.py",
+        "usb_lib/usb_reset.py",
+        "usb_lib/usb_traffic.py",
+        "usb_lib/virtual_usb_hub.py",
+    ],
+    imports = ["."],
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (no-any-return-implicit, py_data_package `data` import) and remove.
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/tests/end_to_end/usb:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":data",  # @bazel2gn:skip
+        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_python",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_python",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_python",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_python",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib/testusb",
+    ],
+)
+
+host_py_test(
+    name = "battery_metrics_test",
+    testonly = True,
+    srcs = ["battery_metrics_test.py"],
+    main = "battery_metrics_test.py",
+    main_callable = "unittest.main",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)
+
+host_py_test(
+    name = "cdc_ssh_test",
+    testonly = True,
+    srcs = ["cdc_ssh_test.py"],
+    main = "cdc_ssh_test.py",
+    main_callable = "unittest.main",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+    ],
+)
+
+host_py_test(
+    name = "dmc_virtual_usb_hub_test",
+    testonly = True,
+    srcs = ["dmc_virtual_usb_hub_test.py"],
+    main = "dmc_virtual_usb_hub_test.py",
+    main_callable = "unittest.main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+    ],
+)
+
+host_py_test(
+    name = "driver_restart_hooks_test",
+    testonly = True,
+    srcs = ["driver_restart_hooks_test.py"],
+    main = "driver_restart_hooks_test.py",
+    main_callable = "unittest.main",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//third_party/mobly",
+    ],
+)
+
+host_py_test(
+    name = "dwc3_irq_metrics_test",
+    testonly = True,
+    srcs = ["dwc3_irq_metrics_test.py"],
+    main = "dwc3_irq_metrics_test.py",
+    main_callable = "unittest.main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)
+
+host_py_test(
+    name = "fastboot_utils_test",
+    testonly = True,
+    srcs = ["fastboot_utils_test.py"],
+    main = "fastboot_utils_test.py",
+    main_callable = "unittest.main",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+    ],
+)
+
+host_py_test(
+    name = "irq_storm_test",
+    testonly = True,
+    srcs = ["irq_storm_test.py"],
+    main = "irq_storm_test.py",
+    main_callable = "unittest.main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)
+
+host_py_test(
+    name = "kernel_memory_test",
+    testonly = True,
+    srcs = ["kernel_memory_test.py"],
+    main = "kernel_memory_test.py",
+    main_callable = "unittest.main",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+    ],
+)
+
+host_py_test(
+    name = "linux_virtual_usb_hub_test",
+    testonly = True,
+    srcs = ["linux_virtual_usb_hub_test.py"],
+    main = "linux_virtual_usb_hub_test.py",
+    main_callable = "unittest.main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+    ],
+)
+
+host_py_test(
+    name = "usb_cli_diag_test",
+    testonly = True,
+    srcs = ["usb_cli_diag_test.py"],
+    main = "usb_cli_diag_test.py",
+    main_callable = "unittest.main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+    ],
+)
+
+host_py_test(
+    name = "usb_config_test",
+    testonly = True,
+    srcs = ["usb_config_test.py"],
+    main = "usb_config_test.py",
+    main_callable = "unittest.main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+    ],
+)
+
+host_py_test(
+    name = "usb_traffic_test",
+    testonly = True,
+    srcs = ["usb_traffic_test.py"],
+    main = "usb_traffic_test.py",
+    main_callable = "unittest.main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = ["-v"],
+    deps = [
+        ":usb_lib",
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)
