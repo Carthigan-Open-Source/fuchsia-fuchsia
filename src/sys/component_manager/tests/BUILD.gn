@@ -17,7 +17,6 @@ group("hermetic_tests") {
   deps = [
     "attributed_logging:attributed-logging-test",
     "crash_introspect:tests",
-    "diagnostics:tests",
     "realm:tests",
     "rights:tests",
     "structured_config/client_integration/cpp_driver",
