@@ -9,18 +9,33 @@ load(
     "fuchsia_product_bundle",
     "fuchsia_product_configuration",
 )
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_product_bundle")
+load("//build/bazel/rules/host_tests:test_tags.bzl", "NEEDS_ASSEMBLY_TAG")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(
     default_applicable_licenses = ["//:license"],
 )
 
+_SDK_TARGET_COMPATIBLE_WITH = [
+    "@platforms//os:fuchsia",
+    "//build/bazel/platforms:fuchsia_artifacts_build_with_sdk_rules",
+]
+
+# Bazel-only assembly target for host test data.
+# @bazel2gn:skip
 fuchsia_board_configuration(
     name = "board_config",
     board_name = "test",
     partitions_configuration = "//build/bazel/assembly/partitions_configurations:default",
+    target_compatible_with = _SDK_TARGET_COMPATIBLE_WITH,
     version = "fake_version",
 )
 
+# Bazel-only assembly target for host test data.
+# @bazel2gn:skip
 fuchsia_product_configuration(
     name = "assembly_config",
     product_config_json = {
@@ -29,15 +44,21 @@ fuchsia_product_configuration(
             "feature_set_level": "utility",
         },
     },
+    target_compatible_with = _SDK_TARGET_COMPATIBLE_WITH,
 )
 
+# Bazel-only assembly target for host test data.
+# @bazel2gn:skip
 fuchsia_product(
     name = "main_image",
     board_config = ":board_config",
     platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_eng",
     product_config = ":assembly_config",
+    target_compatible_with = _SDK_TARGET_COMPATIBLE_WITH,
 )
 
+# Bazel-only assembly target for host test data.
+# @bazel2gn:skip
 fuchsia_product_bundle(
     name = "product_bundle",
     testonly = True,
@@ -47,5 +68,89 @@ fuchsia_product_bundle(
     main = ":main_image",
     product_bundle_name = "scrutiny",
     repository_keys = "//src/sys/pkg/repositories/devhost/keys:keys",
+    target_compatible_with = _SDK_TARGET_COMPATIBLE_WITH,
     update_epoch = "1",
+)
+
+rustc_library(
+    name = "collector",
+    srcs = [
+        "src/additional_boot_args.rs",
+        "src/component_model.rs",
+        "src/lib.rs",
+        "src/ota_verification.rs",
+        "src/package.rs",
+        "src/package_reader.rs",
+        "src/package_test_utils.rs",
+        "src/package_types.rs",
+        "src/package_utils.rs",
+        "src/static_packages.rs",
+        "src/unified_collector.rs",
+        "src/zbi.rs",
+    ],
+    crate_name = "scrutiny_collector",
+    edition = "2024",
+    link_deps = ["//src/lib/chunked-compression"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/developer/ffx/plugins/scrutiny/verify:__pkg__",
+        "//src/security/lib/scrutiny:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
+        "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust_common",
+        "//sdk/rust/zbi",
+        "//src/lib/directed_graph",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-url",
+        "//src/security/lib/scrutiny/collection",
+        "//src/security/lib/scrutiny/utils",
+        "//src/sys/lib/cm_config",
+        "//src/sys/lib/cm_fidl_validator",
+        "//src/sys/lib/cm_rust",
+        "//src/sys/lib/cm_types",
+        "//src/sys/lib/component_id_index",
+        "//src/sys/lib/config_encoder",
+        "//src/sys/lib/moniker",
+        "//src/sys/pkg/lib/far/rust:fuchsia-archive",
+        "//src/sys/pkg/lib/fuchsia-hash",
+        "//src/sys/pkg/lib/fuchsia-merkle",
+        "//src/sys/pkg/lib/fuchsia-pkg",
+        "//src/sys/pkg/lib/update-package",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:base64",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:maplit",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json5",
+        "//third_party/rust_crates/vendor:url",
+        "//tools/lib/cm_fidl_analyzer",
+    ],
+)
+
+host_test_data_product_bundle(
+    name = "testdata",
+    testonly = True,
+    dest_dir = "product_bundle",
+    product_bundle = ":product_bundle",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# bazel2gn cannot translate `test_data`, so this test is only run in Bazel.
+# @bazel2gn:skip
+host_rustc_test(
+    name = "scrutiny_collector_lib_test",
+    crate = ":collector",
+    rustc_env = {
+        "PRODUCT_BUNDLE_PATH": "product_bundle",
+    },
+    tags = [NEEDS_ASSEMBLY_TAG],
+    test_data = [":testdata"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/security/lib/scrutiny/testing",
+        "//src/storage/lib/delivery_blob",
+        "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
 )
