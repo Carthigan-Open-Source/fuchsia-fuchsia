@@ -1432,7 +1432,9 @@ impl CurrentTask {
         // Declared before `writable_creds` so old address space mappings drop at `Unlocked` even
         // if `finish_exec` returns an error before committing credentials.
         let mut old_mappings = None;
-        // Serialize against ptrace_attach by holding the credentials write lock.
+        // Serialize against `ptrace_attach` (which holds `Task::lock_creds()` across
+        // `check_ptrace_access_mode`, `do_attach`, and initial `SIGSTOP` delivery) by holding
+        // the credentials write lock across the entire `exec` and `TRACEEXEC` ptrace event setup.
         let task = Arc::clone(&self.task);
         let writable_creds =
             task.write_current_task_creds(self).map_eintr(|| errno!(ERESTARTNOINTR))?;
@@ -1454,16 +1456,36 @@ impl CurrentTask {
         }
 
         // Commit the exec. Failures after this point are unrecoverable.
-        if let Err(err) = self.finish_exec(resolved_program, writable_creds, &mut old_mappings) {
-            drop(old_mappings);
-            log_warn!("unrecoverable error in exec: {err:?}");
+        let exec_result = self.finish_exec(resolved_program, &mut old_mappings);
 
-            send_standard_signal(self, SignalInfo::forced(SIGSEGV));
-            return Err(err);
+        // Prepare the `TRACEEXEC` ptrace event while still holding `writable_creds` to serialize
+        // `exec` and `ptrace` attach operations, then drop the lock and clean up the old address
+        // space at `Unlocked` before delivering `SIGSEGV` or blocking.
+        let block_for_ptrace = exec_result.map(|()| {
+            let tid = self.get_tid() as u64;
+            self.ptrace().prepare_event(PtraceOptions::TRACEEXEC, tid)
+        });
+        drop(writable_creds);
+
+        // Flush any closed `O_CLOEXEC` or inaccessible descriptors before dropping the previous
+        // address space's mappings (and joining any AIO workers) at `Unlocked`. Dropping
+        // `old_mappings` outside `TaskExecUpdateLock` and `TaskCredsLock` ensures that releasing
+        // the old `MemoryManager` (or its executable `DirEntry`) cannot invert lock ordering.
+        self.trigger_delayed_releaser();
+        drop(old_mappings);
+
+        let block_for_ptrace = match block_for_ptrace {
+            Ok(block_for_ptrace) => block_for_ptrace,
+            Err(err) => {
+                log_warn!("unrecoverable error in exec: {err:?}");
+                send_standard_signal(self, SignalInfo::forced(SIGSEGV));
+                return Err(err);
+            }
+        };
+
+        if block_for_ptrace {
+            self.block_if_stopped();
         }
-
-        let tid = self.get_tid() as u64;
-        self.ptrace().on_event(PtraceOptions::TRACEEXEC, tid);
         self.signal_vfork();
         self.task.thread_group.sync_syscall_log_level();
 
@@ -1476,7 +1498,6 @@ impl CurrentTask {
     fn finish_exec(
         &mut self,
         resolved_program: ResolvedProgram,
-        writable_creds: RwQueueWriteGuard<'_>,
         old_mappings: &mut Option<ExecOldMappings>,
     ) -> Result<(), Errno> {
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
@@ -1581,12 +1602,6 @@ impl CurrentTask {
         }
         self.mm = Some(new_mm);
         self.update_proc_pid_directory_ownership();
-        drop(writable_creds);
-
-        // Flush any closed `O_CLOEXEC` or inaccessible descriptors before dropping the previous
-        // address space's mappings (and joining any AIO workers) at `Unlocked`.
-        self.trigger_delayed_releaser();
-        old_mappings.take();
 
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
         //

@@ -21,7 +21,7 @@ use selinux::{
 use starnix_uapi::auth::{
     Credentials, PTRACE_MODE_ATTACH, PTRACE_MODE_NOAUDIT, PTRACE_MODE_READ, PtraceAccessMode,
 };
-use starnix_uapi::errors::Errno;
+use starnix_uapi::errors::{Errno, ErrnoResultExt};
 use starnix_uapi::mount_flags::MountFlags;
 use starnix_uapi::resource_limits::Resource;
 use starnix_uapi::signals::{SIGCHLD, SIGKILL, SIGSTOP, Signal};
@@ -966,6 +966,10 @@ pub(in crate::security) fn set_procattr(
         ProcAttr::Current => {
             // Permission to dynamically transition to the new Context is also required.
             let new_sid = sid.ok_or_else(|| errno!(EINVAL))?;
+
+            // Serialize dynamic transitions against `ptrace_attach`.
+            let _creds_guard = current_task.write_creds().map_eintr(|| errno!(ERESTARTNOINTR))?;
+
             check_permission(
                 &permission_check,
                 current_task,
@@ -1000,6 +1004,10 @@ pub(in crate::security) fn set_procattr(
             }
 
             creds.security_state.current_sid = new_sid;
+            // Commit credentials here rather than falling through so the update happens while
+            // `_creds_guard` is still held.
+            current_task.set_creds(creds);
+            return Ok(());
         }
         ProcAttr::Previous => unreachable!(),
         ProcAttr::Exec => {
@@ -1042,16 +1050,22 @@ mod tests {
 
     use super::*;
 
+    use crate::ptrace::{PtraceAttachType, ptrace_attach};
     use crate::security::selinux_hooks::testing::{
         create_test_executable, mutate_attrs_for_test, open_test_file,
     };
     use crate::security::selinux_hooks::{InitialSid, TaskAttrs, testing};
     use crate::signals::SignalInfo;
+    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::create_task_with_security_context;
+    use futures::executor::block_on;
+    use starnix_syscalls::SUCCESS;
     use starnix_uapi::auth::PTRACE_MODE_ATTACH;
     use starnix_uapi::signals::{SIGTERM, SigSet};
+    use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, error};
     use std::ffi::CString;
+    use std::sync::{Arc, Barrier};
     use testing::spawn_kernel_with_selinux_hooks_test_policy_and_run;
 
     #[fuchsia::test]
@@ -1993,6 +2007,122 @@ mod tests {
                 .security_context_to_sid(UNALLOCATED_VALID_CONTEXT.into())
                 .expect("unallocated test context should be valid");
             assert_eq!(security_server.sid_table_hash_stats().entries, entries_before + 1);
+        })
+        .await;
+    }
+
+    /// Verifies that a dynamic transition is denied when the tracer lacks `ptrace` permission on
+    /// the new domain, and that the denial leaves the task's credentials unchanged.
+    #[fuchsia::test]
+    async fn setcurrent_while_ptraced_denied() {
+        const BINARY_POLICY: &[u8] = selinux_test_policies::BOUNDED_TRANSITION_POLICY;
+        const BOUNDED_CONTEXT: &[u8] = b"test_u:test_r:bounded_t:s0";
+        const UNBOUNDED_CONTEXT: &[u8] = b"test_u:test_r:unbounded_t:s0";
+
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            crate::security::selinuxfs_load_policy(current_task, BINARY_POLICY.to_vec())
+                .expect("load policy");
+
+            let unbounded_sid = security_server
+                .security_context_to_sid(UNBOUNDED_CONTEXT.into())
+                .expect("invalid security context");
+            mutate_attrs_for_test(&current_task, |attrs| {
+                attrs.current_sid = unbounded_sid;
+            });
+
+            let mut tracer_task = create_task_with_security_context(
+                &current_task.kernel(),
+                "tracer_task",
+                &CString::new(UNBOUNDED_CONTEXT).expect("valid CString"),
+            );
+
+            // Attach `tracer_task` while permissive so attachment succeeds without an explicit
+            // `ptrace` rule in `bounded_transition_policy`.
+            security_server.set_enforcing(false);
+            assert_eq!(
+                ptrace_attach(
+                    &mut tracer_task,
+                    &current_task.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                ),
+                Ok(SUCCESS)
+            );
+
+            // In enforcing mode, `set_procattr(ProcAttr::Current)` checks whether the tracer has
+            // `ptrace` permission on the new domain while holding `current_task.write_creds()`.
+            // Without a tracer this transition is allowed (see `setcurrent_bounds`), so the denial
+            // comes from the tracer check.
+            security_server.set_enforcing(true);
+            assert_eq!(
+                set_procattr(&security_server, &current_task, ProcAttr::Current, BOUNDED_CONTEXT),
+                error!(EACCES),
+            );
+
+            // The denied transition must not have been committed.
+            assert_eq!(current_task.real_creds().security_state.current_sid, unbounded_sid);
+        })
+        .await;
+    }
+
+    /// Verifies that `set_procattr(ProcAttr::Current)` acquires the credentials write lock and
+    /// returns `ERESTARTNOINTR` when interrupted by a pending signal while a reader holds
+    /// `lock_creds`.
+    #[fuchsia::test]
+    async fn setcurrent_interrupted_while_creds_locked_returns_erestartnointr() {
+        const BINARY_POLICY: &[u8] = selinux_test_policies::BOUNDED_TRANSITION_POLICY;
+        const BOUNDED_CONTEXT: &[u8] = b"test_u:test_r:bounded_t:s0";
+        const UNBOUNDED_CONTEXT: &[u8] = b"test_u:test_r:unbounded_t:s0";
+
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            crate::security::selinuxfs_load_policy(current_task, BINARY_POLICY.to_vec())
+                .expect("load policy");
+
+            let unbounded_sid = security_server
+                .security_context_to_sid(UNBOUNDED_CONTEXT.into())
+                .expect("invalid security context");
+            let bounded_sid = security_server
+                .security_context_to_sid(BOUNDED_CONTEXT.into())
+                .expect("invalid security context");
+            mutate_attrs_for_test(&current_task, |attrs| {
+                attrs.current_sid = unbounded_sid;
+            });
+
+            // Hold `lock_creds` on a separate thread so acquiring `write_creds()` contends on the
+            // credentials `RwQueue` without triggering same-thread LockDep or deadlock-tracer
+            // checks.
+            let target_task = Arc::clone(&current_task.task);
+            let barrier = Arc::new(Barrier::new(2));
+            let holder_barrier = Arc::clone(&barrier);
+            let (holder, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |holder_task: &CurrentTask| {
+                    let _creds_guard = target_task.lock_creds(holder_task).expect("lock_creds");
+                    holder_barrier.wait();
+                    holder_barrier.wait();
+                })
+                .build_with_async_result();
+            current_task.kernel().kthreads.spawner().spawn_from_request(req);
+
+            barrier.wait();
+            current_task.thread_group().write().send_signal(SignalInfo::kernel(SIGTERM));
+
+            let interrupted_result =
+                set_procattr(&security_server, current_task, ProcAttr::Current, BOUNDED_CONTEXT);
+
+            barrier.wait();
+            block_on(holder).expect("failed to join creds lock holder");
+
+            assert_eq!(interrupted_result, error!(ERESTARTNOINTR));
+            assert_eq!(current_task.real_creds().security_state.current_sid, unbounded_sid);
+
+            // Once the pending signal is cleared and `lock_creds` is released, the transition
+            // succeeds.
+            assert!(current_task.write().take_any_signal().is_some());
+            assert_eq!(
+                set_procattr(&security_server, current_task, ProcAttr::Current, BOUNDED_CONTEXT),
+                Ok(()),
+            );
+            assert_eq!(current_task.real_creds().security_state.current_sid, bounded_sid);
         })
         .await;
     }

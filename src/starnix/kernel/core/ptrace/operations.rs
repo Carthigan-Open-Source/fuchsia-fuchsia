@@ -763,10 +763,13 @@ pub fn ptrace_attach(
     if tracee.thread_group == current_task.thread_group || tracee.mm().is_err() {
         return error!(EPERM);
     }
-    {
-        let _creds_guard = tracee.lock_creds(current_task).map_eintr(|| errno!(ERESTARTNOINTR))?;
-        current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee)?;
-    }
+    // Hold a read lock on the tracee's credentials lock across the access check, `do_attach`, and
+    // initial `SIGSTOP` delivery so that concurrent credential transitions (in particular `execve`,
+    // which checks whether the task is ptraced in `bprm_creds_for_exec` and
+    // `bprm_creds_from_file`, and SELinux `set_procattr` dynamic transitions) cannot race between
+    // the permission check and attachment.
+    let _creds_guard = tracee.lock_creds(current_task).map_eintr(|| errno!(ERESTARTNOINTR))?;
+    current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee)?;
     do_attach(
         &current_task.task,
         &tracee,

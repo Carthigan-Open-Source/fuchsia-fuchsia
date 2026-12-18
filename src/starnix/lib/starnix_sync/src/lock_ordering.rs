@@ -275,6 +275,7 @@ lock_ordering! {
     TaskCredsLock => TaskPtraceesLock,
     TaskCredsLock => TaskSchedulerStateLock,
     TaskCredsLock => ThreadGroupMutableStateLock,
+    TaskCredsLock => TimerTableStateLock,
     TaskCredsLock => UninterruptibleLock,
     TaskExecUpdateLock => FsContextStateLock,
     TaskExecUpdateLock => TaskFilesLock,
