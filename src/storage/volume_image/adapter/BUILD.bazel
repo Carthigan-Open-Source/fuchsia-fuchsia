@@ -189,8 +189,8 @@ genrule(
         ":test-minfs-image-gen",
     ],
     outs = ["test_fvm.sparse.blk"],
-    cmd = "$(execpath @gn_targets//toolchain_host_x64/src/storage/bin/fvm:fvm) $@ sparse --compress lz4 --slice 8388608 --blob $(execpath :test-blobfs-image-gen) --data $(execpath :test-minfs-image-gen) --minimum-inodes 600000 --minimum-data-bytes 10M --maximum-bytes 218103808 --reserve-slices 4",
-    tools = ["@gn_targets//toolchain_host_x64/src/storage/bin/fvm"],
+    cmd = "$(execpath //src/storage/bin/fvm) $@ sparse --compress lz4 --slice 8388608 --blob $(execpath :test-blobfs-image-gen) --data $(execpath :test-minfs-image-gen) --minimum-inodes 600000 --minimum-data-bytes 10M --maximum-bytes 218103808 --reserve-slices 4",
+    tools = ["//src/storage/bin/fvm"],
 )
 
 # @bazel2gn:skip
@@ -202,8 +202,8 @@ genrule(
         ":test-minfs-image-gen",
     ],
     outs = ["test_fvm_small.sparse.blk"],
-    cmd = "$(execpath @gn_targets//toolchain_host_x64/src/storage/bin/fvm:fvm) $@ sparse --compress lz4 --slice 32k --blob $(execpath :test-blobfs-image-gen) --data $(execpath :test-minfs-image-gen) --reserve-slices 4",
-    tools = ["@gn_targets//toolchain_host_x64/src/storage/bin/fvm"],
+    cmd = "$(execpath //src/storage/bin/fvm) $@ sparse --compress lz4 --slice 32k --blob $(execpath :test-blobfs-image-gen) --data $(execpath :test-minfs-image-gen) --reserve-slices 4",
+    tools = ["//src/storage/bin/fvm"],
 )
 
 # Kept above the sentinel in BUILD.gn alongside its compiled_action inputs.
