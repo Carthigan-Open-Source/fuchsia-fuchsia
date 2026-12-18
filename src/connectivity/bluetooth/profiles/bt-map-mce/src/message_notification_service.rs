@@ -27,19 +27,26 @@ use objects::Parser;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::{Uuid, uuid};
 
 const MAS_INSTANCE_ID_TAG_ID: MasInstanceId = 0x0F;
 /// MAP v1.4.2 Section 6.3 Table 6.5.
-const MNS_TARGET_UUID: Uuid = uuid!("bb582b41-420c-11db-b0de-0800200c9a66");
+pub(crate) const MNS_TARGET_UUID: Uuid = uuid!("bb582b41-420c-11db-b0de-0800200c9a66");
 
 pub type MasInstanceId = u8;
+/// Monotonically increasing identifier for a single MNS session registration attempt.
+///
+/// Internal to `bt-map-mce` (not sent on the wire) and stored in transient states so rollbacks
+/// and transitions after an `.await` only mutate the attempt they belong to.
+pub type SessionId = u64;
 
 /// Thread-safe representation of the Message Notification Service session and its
 /// initialization state.
 #[derive(Default)]
 pub struct Session {
     state: Mutex<State>,
+    next_id: AtomicU64,
 }
 
 /// Signal used to send to active Accessor to perform actions based on
@@ -69,6 +76,8 @@ enum State {
     // MNS session was initiated and we're pending for connection request
     // from the remote MSE peer.
     Requested {
+        id: SessionId,
+        initiating_mas_id: MasInstanceId,
         // Map of MAS instances for which we want to establish a MNS
         // session for.
         mas_instances: HashMap<MasInstanceId, MapSupportedFeatures>,
@@ -93,31 +102,60 @@ enum State {
 
 impl Session {
     /// Initializes a [Session] from an Accessor client's request
-    /// to register for notfiications. On success, [Session] should be
-    /// in [State::Requested] state.
-    /// If the initialization fails, `responder` would be consumed to
-    /// respond to register notification request with an error.
+    /// to register for notifications. `initiating_mas_id` must be present in
+    /// `mas_instances`. On success, [Session] is in [State::Requested] state
+    /// and returns its [SessionId].
+    /// If the initialization fails, `responder` is consumed to
+    /// respond to the register notification request with an error.
     pub fn initialize(
         &self,
         mas_instances: HashMap<MasInstanceId, MapSupportedFeatures>,
+        initiating_mas_id: MasInstanceId,
         relayer_client: ClientEnd<NotificationRegistrationMarker>,
         responder: AccessorSetNotificationRegistrationResponder,
         signal_sender: Sender<SessionSignal>,
-    ) -> Result<(), Error> {
+    ) -> Result<SessionId, Error> {
         let mut lock = self.state.lock();
         let State::NotInitialized = *lock else {
             let _ = responder.send(Err(Error::InvalidMnsState.into()));
             return Err(Error::InvalidMnsState);
         };
-        if mas_instances.is_empty() {
+        if !mas_instances.contains_key(&initiating_mas_id) {
+            let _ = responder.send(Err(Error::InvalidParameters.into()));
             return Err(Error::InvalidParameters);
         }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let relayer_proxy = relayer_client.into_proxy();
         *lock = State::Requested {
+            id,
+            initiating_mas_id,
             mas_instances,
             session_material: SessionMaterial { relayer_proxy, responder, signal_sender },
         };
-        Ok(())
+        Ok(id)
+    }
+
+    /// Rolls back a [State::Requested] session matching `session_id` to [State::NotInitialized]
+    /// and replies to its stored FIDL responder with `error`.
+    pub fn fail_requested(&self, session_id: SessionId, error: fidl_fuchsia_bluetooth_map::Error) {
+        let material = {
+            let mut lock = self.state.lock();
+            match std::mem::replace(&mut *lock, State::NotInitialized) {
+                State::Requested { id, session_material, .. } if id == session_id => {
+                    session_material
+                }
+                prev_state => {
+                    // Does nothing if the session has already progressed past [State::Requested]
+                    // or been replaced by a newer session.
+                    *lock = prev_state;
+                    return;
+                }
+            }
+        };
+        let _ = material
+            .responder
+            .send(Err(error))
+            .inspect_err(|e| warn!(e:%; "Failed to send FIDL response"));
     }
 
     /// Set the [Session] as not initialized.
@@ -141,24 +179,26 @@ impl Session {
 
     /// Accepts incoming L2CAP/RFCOMM connection from the remote MSE peer to connect to the
     /// MNS server.
-    /// On success, [Session] should be in [State::Running] and should have started processing
-    /// incoming OBEX requests and returns the future for the active MNS server future.
+    /// On success, [Session] transitions to [State::Running] and returns the MAS instance ID
+    /// that initiated the session.
     /// On failure, the MNS session should be terminated.
     pub async fn run(
         &self,
         protocol: Vec<ProtocolDescriptor>,
         channel: Channel,
-    ) -> Result<(), Error> {
+    ) -> Result<MasInstanceId, Error> {
         // Atomically transition from Requested -> Connecting.
-        let (mas_instances, session_material) = {
+        let (initiating_mas_id, mas_instances, session_material) = {
             let mut lock = self.state.lock();
             let prev_state = std::mem::replace(&mut *lock, State::NotInitialized);
-            let State::Requested { mas_instances, session_material } = prev_state else {
+            let State::Requested { initiating_mas_id, mas_instances, session_material, .. } =
+                prev_state
+            else {
                 *lock = prev_state;
                 return Err(Error::InvalidMnsState);
             };
             *lock = State::Connecting { mas_instances: mas_instances.clone() };
-            (mas_instances, session_material)
+            (initiating_mas_id, mas_instances, session_material)
         };
 
         let SessionMaterial { responder, relayer_proxy, mut signal_sender } = session_material;
@@ -223,7 +263,7 @@ impl Session {
                 return Err(Error::InvalidMnsState);
             }
         }
-        Ok(())
+        Ok(initiating_mas_id)
     }
 }
 
@@ -518,7 +558,13 @@ pub(crate) mod tests {
         ]);
         let session = Session::default();
         let _ = session
-            .initialize(mas_instances, payload.server.unwrap(), responder, session_signal_sender)
+            .initialize(
+                mas_instances,
+                TEST_MAS_ID_1,
+                payload.server.unwrap(),
+                responder,
+                session_signal_sender,
+            )
             .expect("should initialize");
 
         let _ = exec.run_until_stalled(&mut register_fut).expect_pending("should be pending");
@@ -541,7 +587,10 @@ pub(crate) mod tests {
             );
             send_packet(exec, &mut remote, connect_packet);
 
-            exec.run_until_stalled(&mut run_fut).expect("should be ready").expect("no error");
+            assert_eq!(
+                exec.run_until_stalled(&mut run_fut).expect("should be ready").expect("no error"),
+                TEST_MAS_ID_1
+            );
 
             let response_raw = expect_stream_item(exec, &mut remote).expect("response");
             let response = ResponsePacket::decode(&response_raw[..], OpCode::Connect)
@@ -739,5 +788,202 @@ pub(crate) mod tests {
         };
         assert_eq!(payload.notification.and_then(|n| n.mas_instance_id), Some(TEST_MAS_ID_1));
         assert!(responder.send().is_ok());
+    }
+
+    #[fuchsia::test]
+    fn initialize_empty_mas_instances_replies_with_error() {
+        let mut exec = fasync::TestExecutor::new();
+        let (accessor_proxy, mut accessor_requests) = create_proxy_and_stream::<AccessorMarker>();
+        let (relayer_client, _relayer_stream) =
+            create_request_stream::<NotificationRegistrationMarker>();
+        let register_fut = accessor_proxy.set_notification_registration(
+            AccessorSetNotificationRegistrationRequest {
+                mas_instance_ids: Some(vec![]),
+                server: Some(relayer_client),
+                ..Default::default()
+            },
+        );
+        let mut register_fut = pin!(register_fut);
+        let request = expect_stream_item(&mut exec, &mut accessor_requests).unwrap();
+        let AccessorRequest::SetNotificationRegistration { payload, responder } = request else {
+            panic!("expected register for notifications request");
+        };
+
+        let (signal_sender, _signal_receiver) = mpsc::channel(1);
+        let session = Session::default();
+        let err = session
+            .initialize(
+                HashMap::new(),
+                TEST_MAS_ID_1,
+                payload.server.unwrap(),
+                responder,
+                signal_sender,
+            )
+            .expect_err("empty mas_instances should fail");
+        assert!(matches!(err, Error::InvalidParameters));
+
+        let fidl_err = exec
+            .run_until_stalled(&mut register_fut)
+            .expect("responder should reply")
+            .expect("fidl ok")
+            .expect_err("should return map error");
+        assert_eq!(fidl_err, fidl_fuchsia_bluetooth_map::Error::BadRequest);
+        assert!(session.mas_instances().is_empty());
+    }
+
+    #[fuchsia::test]
+    fn initialize_missing_initiating_mas_replies_with_error() {
+        let mut exec = fasync::TestExecutor::new();
+        let (accessor_proxy, mut accessor_requests) = create_proxy_and_stream::<AccessorMarker>();
+        let (relayer_client, _relayer_stream) =
+            create_request_stream::<NotificationRegistrationMarker>();
+        let mut register_fut = pin!(accessor_proxy.set_notification_registration(
+            AccessorSetNotificationRegistrationRequest {
+                mas_instance_ids: Some(vec![TEST_MAS_ID_1]),
+                server: Some(relayer_client),
+                ..Default::default()
+            },
+        ));
+        let AccessorRequest::SetNotificationRegistration { payload, responder } =
+            expect_stream_item(&mut exec, &mut accessor_requests).unwrap()
+        else {
+            panic!("expected register for notifications request");
+        };
+
+        let (signal_sender, _signal_receiver) = mpsc::channel(1);
+        let session = Session::default();
+        let mas_instances = HashMap::from([(
+            TEST_MAS_ID_1,
+            MapSupportedFeatures::NOTIFICATION | MapSupportedFeatures::NOTIFICATION_REGISTRATION,
+        )]);
+        let err = session
+            .initialize(
+                mas_instances,
+                TEST_MAS_ID_2,
+                payload.server.unwrap(),
+                responder,
+                signal_sender,
+            )
+            .expect_err("unknown initiating_mas_id should fail");
+        assert!(matches!(err, Error::InvalidParameters));
+
+        let fidl_err = exec
+            .run_until_stalled(&mut register_fut)
+            .expect("responder should reply")
+            .expect("fidl ok")
+            .expect_err("should return map error");
+        assert_eq!(fidl_err, fidl_fuchsia_bluetooth_map::Error::BadRequest);
+        assert!(session.mas_instances().is_empty());
+    }
+
+    #[fuchsia::test]
+    fn fail_requested_resets_matching_session_and_ignores_stale_or_running() {
+        let mut exec = fasync::TestExecutor::new();
+        let (accessor_proxy, mut accessor_requests) = create_proxy_and_stream::<AccessorMarker>();
+        let session = Session::default();
+        let mas_instances = HashMap::from([(
+            TEST_MAS_ID_1,
+            MapSupportedFeatures::NOTIFICATION | MapSupportedFeatures::NOTIFICATION_REGISTRATION,
+        )]);
+
+        // Initialize session 1 and roll it back via fail_requested.
+        let (relayer_client1, _relayer_stream1) =
+            create_request_stream::<NotificationRegistrationMarker>();
+        let register_fut1 = accessor_proxy.set_notification_registration(
+            AccessorSetNotificationRegistrationRequest {
+                mas_instance_ids: Some(vec![TEST_MAS_ID_1]),
+                server: Some(relayer_client1),
+                ..Default::default()
+            },
+        );
+        let mut register_fut1 = pin!(register_fut1);
+        let AccessorRequest::SetNotificationRegistration { payload, responder } =
+            expect_stream_item(&mut exec, &mut accessor_requests).unwrap()
+        else {
+            panic!("expected register request");
+        };
+        let (signal_sender1, _signal_receiver1) = mpsc::channel(1);
+        let id1 = session
+            .initialize(
+                mas_instances.clone(),
+                TEST_MAS_ID_1,
+                payload.server.unwrap(),
+                responder,
+                signal_sender1,
+            )
+            .expect("first initialize should succeed");
+
+        session.fail_requested(id1, fidl_fuchsia_bluetooth_map::Error::Unknown);
+        let fidl_err = exec
+            .run_until_stalled(&mut register_fut1)
+            .expect("responder should reply")
+            .expect("fidl ok")
+            .expect_err("should return error");
+        assert_eq!(fidl_err, fidl_fuchsia_bluetooth_map::Error::Unknown);
+        assert!(session.mas_instances().is_empty());
+
+        // Initialize session 2; a stale fail_requested(id1) must not disturb session 2.
+        let (relayer_client2, _relayer_stream2) =
+            create_request_stream::<NotificationRegistrationMarker>();
+        let register_fut2 = accessor_proxy.set_notification_registration(
+            AccessorSetNotificationRegistrationRequest {
+                mas_instance_ids: Some(vec![TEST_MAS_ID_1]),
+                server: Some(relayer_client2),
+                ..Default::default()
+            },
+        );
+        let mut register_fut2 = pin!(register_fut2);
+        let AccessorRequest::SetNotificationRegistration { payload, responder } =
+            expect_stream_item(&mut exec, &mut accessor_requests).unwrap()
+        else {
+            panic!("expected register request");
+        };
+        let (signal_sender2, _signal_receiver2) = mpsc::channel(1);
+        let id2 = session
+            .initialize(
+                mas_instances,
+                TEST_MAS_ID_1,
+                payload.server.unwrap(),
+                responder,
+                signal_sender2,
+            )
+            .expect("second initialize should succeed");
+        assert!(id2 > id1);
+
+        session.fail_requested(id1, fidl_fuchsia_bluetooth_map::Error::Unknown);
+        exec.run_until_stalled(&mut register_fut2).expect_pending("session 2 unaffected");
+        assert!(session.mas_instances().contains_key(&TEST_MAS_ID_1));
+
+        // Transition session 2 through Connecting to Running; fail_requested(id2) must be a no-op
+        // in both states.
+        let (local, mut remote) = create_test_channels(Transport::Socket);
+        {
+            let run_fut = session.run(l2cap_protocol(), local);
+            let mut run_fut = pin!(run_fut);
+            exec.run_until_stalled(&mut run_fut).expect_pending("awaiting OBEX CONNECT");
+
+            session.fail_requested(id2, fidl_fuchsia_bluetooth_map::Error::Unknown);
+            exec.run_until_stalled(&mut register_fut2).expect_pending("connecting unaffected");
+            assert!(session.mas_instances().contains_key(&TEST_MAS_ID_1));
+
+            let connect_packet = RequestPacket::new(
+                OpCode::Connect,
+                CONNECTION_RESPONSE_DATA.to_vec(),
+                HeaderSet::from_headers(vec![Header::Target(MNS_TARGET_UUID.as_bytes().to_vec())])
+                    .unwrap(),
+            );
+            send_packet(&mut exec, &mut remote, connect_packet);
+            assert_eq!(
+                exec.run_until_stalled(&mut run_fut).expect("ready").expect("run succeeds"),
+                TEST_MAS_ID_1
+            );
+        }
+        exec.run_until_stalled(&mut register_fut2)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect("session 2 succeeded");
+
+        session.fail_requested(id2, fidl_fuchsia_bluetooth_map::Error::Unknown);
+        assert!(session.mas_instances().contains_key(&TEST_MAS_ID_1));
     }
 }

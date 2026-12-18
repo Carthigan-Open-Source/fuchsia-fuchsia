@@ -362,17 +362,40 @@ impl Accessor {
         }
 
         // Accept the connection to finish MNS session establishment.
-        self.mns_session.run(protocol, channel).await?;
+        let initiating_mas_id = self.mns_session.run(protocol, channel).await?;
 
-        // Now that the MNS session is running, ensure that all
-        // the configured MAS instances have their notifications turned on.
-        // See MAP v1.4.2 Section 6.4.3 for details.
-        let mas_instance_ids = self.mns_session.mas_instances().keys().copied().collect();
-        if let Err(e) = self.register_notifications(mas_instance_ids, true).await {
-            warn!(e:?, peer_id:% = self.peer_id; "Failed to register notifications for all requested MAS instances");
+        // Now that the MNS session is running, ensure that all configured MAS instances have their
+        // notifications turned on (MAP v1.4.2 Section 6.4.3). Place the initiating MAS first and
+        // keep `set_register_notification` on it so we serialize with (and do not resend `ON` for)
+        // its registration; call `refresh_register_notification` on remaining MAS instances so
+        // stale cached flags still send `ON` for the new MNS session.
+        let mas_instance_ids: Vec<u8> = std::iter::once(initiating_mas_id)
+            .chain(
+                self.mns_session.mas_instances().into_keys().filter(|id| *id != initiating_mas_id),
+            )
+            .collect();
+        for instance in self.lookup_mas_instances(mas_instance_ids) {
+            let res = if instance.id() == initiating_mas_id {
+                instance.set_register_notification(true).await
+            } else {
+                instance.refresh_register_notification().await
+            };
+            if let Err(e) = res {
+                warn!(
+                    mas_instance_id = instance.id(),
+                    peer_id:% = self.peer_id,
+                    e:?;
+                    "Failed to register notifications for MAS instance"
+                );
+            }
         }
 
         Ok(())
+    }
+
+    fn lookup_mas_instances(&self, mas_instance_ids: Vec<u8>) -> Vec<Arc<MasInstance>> {
+        let mas_instances = self.mas_instances.lock();
+        mas_instance_ids.into_iter().filter_map(|id| mas_instances.get(&id).cloned()).collect()
     }
 
     async fn register_notifications(
@@ -380,18 +403,8 @@ impl Accessor {
         mas_instance_ids: Vec<u8>,
         notification_on: bool,
     ) -> Result<(), Vec<(u8, Error)>> {
-        let mut need_registration = vec![];
-        {
-            let mas_instances = self.mas_instances.lock();
-            for instance_id in mas_instance_ids {
-                if let Some(mas_instance) = mas_instances.get(&instance_id) {
-                    need_registration.push(mas_instance.clone());
-                }
-            }
-        }
-
         let mut failed = vec![];
-        for instance in need_registration {
+        for instance in self.lookup_mas_instances(mas_instance_ids) {
             if let Err(e) = instance.set_register_notification(notification_on).await {
                 failed.push((instance.id(), e));
             }
@@ -457,7 +470,7 @@ impl Accessor {
 
                 let mut instance_ids = payload.mas_instance_ids.unwrap_or_default();
                 let mut instance_info = HashMap::new();
-                {
+                let first_instance = {
                     let lock = self.mas_instances.lock();
                     if instance_ids.is_empty() {
                         // If instance IDs argument is empty, we assume it's attempting
@@ -470,39 +483,46 @@ impl Accessor {
                             let _ = instance_info.insert(*id, instance.features());
                         }
                     }
-                }
+                    instance_ids.first().and_then(|id| lock.get(id)).cloned()
+                };
 
-                if instance_info.len() != instance_ids.len() {
+                let Some(first_instance) =
+                    first_instance.filter(|_| instance_info.len() == instance_ids.len())
+                else {
                     let _ = responder
                         .send(Err(fidl_fuchsia_bluetooth_map::Error::NotFound))
                         .inspect_err(|e| warn!(e:%; "Failed to send FIDL response"));
                     return;
-                }
+                };
 
-                // At this point, we're starting a process to establish a new MNS connection.
-                // Turn on notifications for the first MAS instance in the list to initiate
-                // the connection procedure as outlined in MAP v1.4.2 Section 4.5.
-                let first_instance_id = instance_ids[0];
-                if let Err(errs) = self.register_notifications(vec![first_instance_id], true).await
-                {
-                    warn!(errs:?, peer_id:%; "Failed to register notifications for MAS {first_instance_id}");
-                    let fidl_err = errs
-                        .first()
-                        .map(|(_, e)| fidl_fuchsia_bluetooth_map::Error::from(e))
-                        .unwrap_or(fidl_fuchsia_bluetooth_map::Error::Unknown);
-                    let _ = responder
-                        .send(Err(fidl_err))
-                        .inspect_err(|e| warn!(e:%; "Failed to send FIDL response"));
-                    return;
-                }
-
-                if let Err(e) = self.mns_session.initialize(
+                // Initialize the MNS session before sending the registration PUT so that a fast
+                // peer connecting immediately after receiving PUT(ON) finds the session in
+                // Requested state, and invalid states fail before sending OBEX traffic.
+                let first_instance_id = first_instance.id();
+                let session_id = match self.mns_session.initialize(
                     instance_info,
+                    first_instance_id,
                     relayer,
                     responder,
                     mns_session_signal_sender,
                 ) {
-                    warn!(e:%, peer_id:%; "Failed to initialize MNS session");
+                    Ok(id) => id,
+                    Err(e) => {
+                        warn!(e:%, peer_id:%; "Failed to initialize MNS session");
+                        return;
+                    }
+                };
+
+                // Turn on notifications for the first MAS instance in the list to initiate
+                // the connection procedure as outlined in MAP v1.4.2 Section 4.5.
+                if let Err(e) = first_instance.refresh_register_notification().await {
+                    warn!(
+                        e:?,
+                        peer_id:%;
+                        "Failed to register notifications for MAS {first_instance_id}"
+                    );
+                    self.mns_session
+                        .fail_requested(session_id, fidl_fuchsia_bluetooth_map::Error::from(&e));
                 }
             }
             unimplemented => {
@@ -516,7 +536,7 @@ impl Accessor {
 mod tests {
     use super::*;
 
-    use async_test_helpers::{expect_stream_item, run_while};
+    use async_test_helpers::{expect_stream_item, expect_stream_pending, run_while};
     use async_utils::PollExt;
     use bt_channel_test_support::{Transport, create_test_channels};
     use bt_map::{MapSupportedFeatures, MessageType};
@@ -524,18 +544,24 @@ mod tests {
     use bt_obex::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket};
     use fidl::endpoints::{create_proxy_and_stream, create_request_stream};
     use fidl_fuchsia_bluetooth_map::{
-        AccessorSetNotificationRegistrationRequest, MasInstance, MessageType as FidlMessageType,
-        MessagingClientProxy, NotificationRegistrationMarker,
+        AccessorProxy, AccessorSetNotificationRegistrationRequest, MasInstance,
+        MessageType as FidlMessageType, MessagingClientProxy, NotificationRegistrationMarker,
+        NotificationRegistrationRequestStream,
     };
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::profile::DataElement;
     use futures::SinkExt;
+    use futures::future::LocalBoxFuture;
     use packet_encoding::{Decodable, Encodable};
     use std::pin::pin;
     use test_case::test_case;
     use test_profile_server::{ConnectChannel, TestProfileServer};
 
-    use crate::message_access_service::tests::send_ok_response;
+    use crate::message_access_service::tests::{
+        expect_notification_put, expect_notification_put_and_respond, send_error_response,
+        send_ok_response,
+    };
+    use crate::message_notification_service::MNS_TARGET_UUID;
     use crate::message_notification_service::tests::send_packet;
 
     const TEST_PEER_ID: u64 = 1;
@@ -652,41 +678,46 @@ mod tests {
         )
     }
 
-    // Fakes an incoming MNS connection from remote peer.
-    // Returns the remote peer end of the MNS connection and the future for the running MNS session.
+    // Starts an incoming MNS connection and sends the OBEX CONNECT packet from the remote peer,
+    // returning the pending connection future and the remote peer end of the channel.
     #[track_caller]
-    fn fake_remote_msn_connection(
+    fn start_remote_mns_connection<'a>(
         exec: &mut fasync::TestExecutor,
-        messaging_client: &mut MessagingClient,
+        messaging_client: &'a mut MessagingClient,
         transport: Transport,
-    ) -> Channel {
+    ) -> (LocalBoxFuture<'a, Result<(), Error>>, Channel) {
         let (local, mut remote_mns) = create_test_channels(transport);
-        let connect_fut = messaging_client.new_mns_connection(
+        let mut connect_fut = Box::pin(messaging_client.new_mns_connection(
             PeerId(TEST_PEER_ID),
             vec![ProtocolDescriptor {
                 protocol: bredr::ProtocolIdentifier::L2Cap,
                 params: vec![DataElement::Uint16(1234)],
             }],
             local,
-        );
+        ));
+        exec.run_until_stalled(&mut connect_fut).expect_pending("awaiting OBEX CONNECT");
 
-        let mut connect_fut = pin!(connect_fut);
-        exec.run_until_stalled(&mut connect_fut).expect_pending("accessor server still running");
-
-        // We should expect an OBEX CONNECT request from remote peer.
         let connect_packet = RequestPacket::new(
             OpCode::Connect,
             vec![0x10, 0x00, 0xff, 0xff],
-            HeaderSet::from_headers(vec![Header::Target(vec![
-                0xbb, 0x58, 0x2b, 0x41, 0x42, 0x0c, 0x11, 0xdb, 0xb0, 0xde, 0x08, 0x00, 0x20, 0x0c,
-                0x9a, 0x66,
-            ])])
-            .unwrap(),
+            HeaderSet::from_headers(vec![Header::Target(MNS_TARGET_UUID.as_bytes().to_vec())])
+                .unwrap(),
         );
         send_packet(exec, &mut remote_mns, connect_packet);
+        (connect_fut, remote_mns)
+    }
 
+    // Fakes an incoming MNS connection from remote peer.
+    // Returns the remote peer end of the MNS connection.
+    #[track_caller]
+    fn fake_remote_msn_connection(
+        exec: &mut fasync::TestExecutor,
+        messaging_client: &mut MessagingClient,
+        transport: Transport,
+    ) -> Channel {
+        let (mut connect_fut, remote_mns) =
+            start_remote_mns_connection(exec, messaging_client, transport);
         exec.run_until_stalled(&mut connect_fut).expect("should not be pending").expect("no error");
-
         remote_mns
     }
 
@@ -1064,5 +1095,343 @@ mod tests {
             request_res.expect("fidl ok"),
             Err(fidl_fuchsia_bluetooth_map::Error::Unauthorized)
         );
+    }
+
+    #[track_caller]
+    fn watch_accessor_for_test(
+        exec: &mut fasync::TestExecutor,
+        messaging_client: &mut MessagingClient,
+        messaging_client_proxy: &MessagingClientProxy,
+    ) -> (AccessorProxy, AccessorTasks) {
+        let mut watch_req_fut = pin!(messaging_client_proxy.watch_accessor());
+        let tasks = expect_stream_item(exec, messaging_client);
+        let response = exec
+            .run_until_stalled(&mut watch_req_fut)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect("watch ok");
+        (response.accessor.expect("accessor").into_proxy(), tasks)
+    }
+
+    fn request_notification_registration(
+        accessor_proxy: &AccessorProxy,
+        mas_instance_ids: Vec<u8>,
+    ) -> (
+        fidl::client::QueryResponseFut<Result<(), fidl_fuchsia_bluetooth_map::Error>>,
+        NotificationRegistrationRequestStream,
+    ) {
+        let (relayer_client, relayer_stream) =
+            create_request_stream::<NotificationRegistrationMarker>();
+        let request_fut = accessor_proxy.set_notification_registration(
+            AccessorSetNotificationRegistrationRequest {
+                mas_instance_ids: Some(mas_instance_ids),
+                server: Some(relayer_client),
+                ..Default::default()
+            },
+        );
+        (request_fut, relayer_stream)
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn set_notification_registration_accepts_fast_peer_before_put_response(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (_profile_requests, mut messaging_client, mut remote_mas, messaging_client_proxy) =
+            test_messaging_client(&mut exec, true, transport);
+        let (accessor_proxy, AccessorTasks { fidl_task, .. }) =
+            watch_accessor_for_test(&mut exec, &mut messaging_client, &messaging_client_proxy);
+        let mut accessor_fut = pin!(fidl_task);
+
+        let (mut request_fut, _relayer_stream) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        exec.run_until_stalled(&mut request_fut).expect_pending("awaiting MNS");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting PUT response");
+        expect_notification_put(&mut exec, &mut remote_mas, true);
+
+        // Peer opens MNS immediately before sending the OBEX PUT(ON) OK response.
+        let (mut connect_fut, _remote_mns) =
+            start_remote_mns_connection(&mut exec, &mut messaging_client, transport);
+        // `Session::run` succeeds even while PUT(ON) is still in flight; `new_mns_connection`
+        // waits on the MAS lock before finishing post-connect registration.
+        exec.run_until_stalled(&mut connect_fut).expect_pending("waiting for MAS lock");
+        exec.run_until_stalled(&mut request_fut)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect("fast peer MNS connection should succeed");
+
+        // Completing PUT(ON) releases the MAS lock without sending a duplicate PUT.
+        exec.run_until_stalled(&mut pin!(send_ok_response(&mut remote_mas, vec![], vec![])))
+            .expect("PUT response sent");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor server still running");
+        exec.run_until_stalled(&mut connect_fut).expect("ready").expect("mns connection ok");
+        expect_stream_pending(&mut exec, &mut remote_mas);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn set_notification_registration_rolls_back_on_put_failure(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (_profile_requests, mut messaging_client, mut remote_mas, messaging_client_proxy) =
+            test_messaging_client(&mut exec, true, transport);
+        let (accessor_proxy, AccessorTasks { fidl_task, .. }) =
+            watch_accessor_for_test(&mut exec, &mut messaging_client, &messaging_client_proxy);
+        let mut accessor_fut = pin!(fidl_task);
+
+        // First attempt: peer rejects PUT(ON).
+        let (mut request_fut1, _relayer_stream1) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        exec.run_until_stalled(&mut request_fut1).expect_pending("awaiting PUT");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting PUT response");
+        expect_notification_put_and_respond(
+            &mut exec,
+            &mut remote_mas,
+            true,
+            ResponseCode::Forbidden,
+        );
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+
+        let err = exec
+            .run_until_stalled(&mut request_fut1)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect_err("PUT failure returns error");
+        assert_eq!(err, fidl_fuchsia_bluetooth_map::Error::Unauthorized);
+
+        // Session was rolled back, so a second attempt can proceed.
+        let (mut request_fut2, _relayer_stream2) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        exec.run_until_stalled(&mut request_fut2).expect_pending("awaiting PUT");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting PUT response");
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas, true, ResponseCode::Ok);
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+
+        let _remote_mns = fake_remote_msn_connection(&mut exec, &mut messaging_client, transport);
+        exec.run_until_stalled(&mut request_fut2)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect("retry succeeds");
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn set_notification_registration_rejects_duplicate_before_sending_put(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (_profile_requests, mut messaging_client, mut remote_mas, messaging_client_proxy) =
+            test_messaging_client(&mut exec, true, transport);
+        let (accessor_proxy, AccessorTasks { fidl_task, .. }) =
+            watch_accessor_for_test(&mut exec, &mut messaging_client, &messaging_client_proxy);
+        let mut accessor_fut = pin!(fidl_task);
+
+        // First request moves Session to Requested.
+        let (mut request_fut1, _relayer_stream1) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        exec.run_until_stalled(&mut request_fut1).expect_pending("awaiting PUT");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting PUT response");
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas, true, ResponseCode::Ok);
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+
+        // Duplicate request while Requested is rejected without sending any OBEX PUT.
+        let (mut request_fut2, _relayer_stream2) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        let err = exec
+            .run_until_stalled(&mut request_fut2)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect_err("duplicate rejected");
+        assert_eq!(err, fidl_fuchsia_bluetooth_map::Error::BadRequest);
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+        exec.run_until_stalled(&mut request_fut1).expect_pending("first request unaffected");
+        expect_stream_pending(&mut exec, &mut remote_mas);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn set_notification_registration_retry_sends_on_when_already_registered(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (_profile_requests, mut messaging_client, mut remote_mas, messaging_client_proxy) =
+            test_messaging_client(&mut exec, true, transport);
+        let (accessor_proxy, AccessorTasks { fidl_task, mut mns_signal_process_task }) =
+            watch_accessor_for_test(&mut exec, &mut messaging_client, &messaging_client_proxy);
+        let mut accessor_fut = pin!(fidl_task);
+
+        // Establish initial MNS session (MAS notification_registered becomes true).
+        let (mut request_fut1, relayer_stream1) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        exec.run_until_stalled(&mut request_fut1).expect_pending("awaiting PUT");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting PUT response");
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas, true, ResponseCode::Ok);
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+
+        let remote_mns1 = fake_remote_msn_connection(&mut exec, &mut messaging_client, transport);
+        exec.run_until_stalled(&mut request_fut1)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect("session 1 ok");
+
+        // Unregister PUT(OFF) fails, then peer closes MNS so Session resets while MAS stays true.
+        drop(relayer_stream1);
+        exec.run_until_stalled(&mut mns_signal_process_task).expect_pending("sending OFF");
+        expect_notification_put_and_respond(
+            &mut exec,
+            &mut remote_mas,
+            false,
+            ResponseCode::Forbidden,
+        );
+        exec.run_until_stalled(&mut mns_signal_process_task).expect_pending("signal processed");
+        drop(remote_mns1);
+        exec.run_until_stalled(&mut mns_signal_process_task).expect_pending("cleaned up");
+
+        // Retry must send PUT(ON) directly instead of skipping it.
+        let (mut request_fut2, _relayer_stream2) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        exec.run_until_stalled(&mut request_fut2).expect_pending("awaiting ON");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting ON response");
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas, true, ResponseCode::Ok);
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+
+        let _remote_mns2 = fake_remote_msn_connection(&mut exec, &mut messaging_client, transport);
+        exec.run_until_stalled(&mut request_fut2)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect("retry succeeds");
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn set_notification_registration_fast_peer_survives_late_put_error(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (_profile_requests, mut messaging_client, mut remote_mas, messaging_client_proxy) =
+            test_messaging_client(&mut exec, true, transport);
+        let (accessor_proxy, AccessorTasks { fidl_task, .. }) =
+            watch_accessor_for_test(&mut exec, &mut messaging_client, &messaging_client_proxy);
+        let mut accessor_fut = pin!(fidl_task);
+
+        let (mut request_fut, _relayer_stream) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        exec.run_until_stalled(&mut request_fut).expect_pending("awaiting MNS");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting PUT response");
+        expect_notification_put(&mut exec, &mut remote_mas, true);
+
+        // Fast peer connects MNS while PUT(ON) is still in flight.
+        let (mut connect_fut, _remote_mns) =
+            start_remote_mns_connection(&mut exec, &mut messaging_client, transport);
+        exec.run_until_stalled(&mut connect_fut).expect_pending("waiting on MAS lock");
+        exec.run_until_stalled(&mut request_fut).expect("ready").expect("fidl ok").expect("ok");
+
+        // Now reject the in-flight PUT(ON). `fail_requested` must be a no-op because the session is
+        // already Running, and `set_mns_connection` retries PUT(ON) on the initiating MAS.
+        exec.run_until_stalled(&mut pin!(send_error_response(
+            &mut remote_mas,
+            ResponseCode::Forbidden
+        )))
+        .expect("error response sent");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+        exec.run_until_stalled(&mut connect_fut).expect_pending("waiting on retry PUT");
+
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas, true, ResponseCode::Ok);
+        exec.run_until_stalled(&mut connect_fut).expect("ready").expect("mns connection ok");
+
+        // Session stays Running (a second registration is rejected as duplicate without PUT).
+        let (mut request_fut2, _relayer_stream2) =
+            request_notification_registration(&accessor_proxy, vec![TEST_MAS_INSTANCE_ID]);
+        let err = exec
+            .run_until_stalled(&mut request_fut2)
+            .expect("ready")
+            .expect("fidl ok")
+            .expect_err("duplicate rejected");
+        assert_eq!(err, fidl_fuchsia_bluetooth_map::Error::BadRequest);
+        expect_stream_pending(&mut exec, &mut remote_mas);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn set_notification_registration_multi_mas_retry_refreshes_remaining_mas(transport: Transport) {
+        const TEST_MAS_INSTANCE_ID_2: u8 = 2;
+        let mut exec = fasync::TestExecutor::new();
+        let (mut profile_server, mut messaging_client, mut remote_mas1, messaging_client_proxy) =
+            test_messaging_client(&mut exec, true, transport);
+
+        // Connect a second MAS instance on the same peer.
+        let mut remote_mas2 = {
+            let mut connect_fut = pin!(messaging_client.connect_new_mas(
+                PeerId(TEST_PEER_ID),
+                MasConfig::new(
+                    TEST_MAS_INSTANCE_ID_2,
+                    "test 2",
+                    vec![MessageType::Email],
+                    bredr::ConnectParameters::L2cap(bredr::L2capParameters {
+                        psm: Some(0x3),
+                        ..Default::default()
+                    }),
+                    MapSupportedFeatures::NOTIFICATION
+                        | MapSupportedFeatures::NOTIFICATION_REGISTRATION,
+                ),
+            ));
+            exec.run_until_stalled(&mut connect_fut).expect_pending("awaiting connect");
+            let mut remote = exec
+                .run_until_stalled(&mut pin!(profile_server.expect_connect_request()))
+                .expect("connect request")
+                .assert_peer(PeerId(TEST_PEER_ID))
+                .assert_channel(ConnectChannel::L2CapPsm(0x3))
+                .accept_with_transport(transport);
+            exec.run_until_stalled(&mut connect_fut).expect_pending("awaiting OBEX CONNECT");
+            verify_and_respond_to_obex_connect_request(&mut exec, &mut remote, true);
+            exec.run_until_stalled(&mut connect_fut).expect("ready").expect("mas 2 connected");
+            remote
+        };
+
+        let (accessor_proxy, AccessorTasks { fidl_task, mut mns_signal_process_task }) =
+            watch_accessor_for_test(&mut exec, &mut messaging_client, &messaging_client_proxy);
+        let mut accessor_fut = pin!(fidl_task);
+
+        // Session 1 registers [1, 2]; both MAS 1 and MAS 2 end up marked registered.
+        let (mut request_fut1, _relayer_stream1) = request_notification_registration(
+            &accessor_proxy,
+            vec![TEST_MAS_INSTANCE_ID, TEST_MAS_INSTANCE_ID_2],
+        );
+        exec.run_until_stalled(&mut request_fut1).expect_pending("awaiting PUT on MAS 1");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting MAS 1 response");
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas1, true, ResponseCode::Ok);
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+
+        let (mut connect_fut1, remote_mns1) =
+            start_remote_mns_connection(&mut exec, &mut messaging_client, transport);
+        exec.run_until_stalled(&mut connect_fut1).expect_pending("awaiting MAS 2 PUT");
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas2, true, ResponseCode::Ok);
+        exec.run_until_stalled(&mut connect_fut1).expect("ready").expect("mns 1 ok");
+        drop(connect_fut1);
+        exec.run_until_stalled(&mut request_fut1).expect("ready").expect("fidl ok").expect("ok");
+
+        // Peer drops MNS directly: Session resets to NotInitialized while MAS 1 and MAS 2 still
+        // have `notification_registered == true`.
+        drop(remote_mns1);
+        exec.run_until_stalled(&mut mns_signal_process_task).expect_pending("cleaned up");
+
+        // Session 2 retries [1, 2]: MAS 1 sends PUT(ON) once to initiate, then MAS 1 does NOT
+        // resend PUT(ON) while MAS 2 sends PUT(ON) directly.
+        let (mut request_fut2, _relayer_stream2) = request_notification_registration(
+            &accessor_proxy,
+            vec![TEST_MAS_INSTANCE_ID, TEST_MAS_INSTANCE_ID_2],
+        );
+        exec.run_until_stalled(&mut request_fut2).expect_pending("awaiting MAS 1 ON");
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("awaiting MAS 1 ON response");
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas1, true, ResponseCode::Ok);
+        exec.run_until_stalled(&mut accessor_fut).expect_pending("accessor running");
+        expect_stream_pending(&mut exec, &mut remote_mas2);
+
+        let (mut connect_fut2, _remote_mns2) =
+            start_remote_mns_connection(&mut exec, &mut messaging_client, transport);
+        exec.run_until_stalled(&mut connect_fut2).expect_pending("awaiting MAS 2 ON");
+        expect_notification_put_and_respond(&mut exec, &mut remote_mas2, true, ResponseCode::Ok);
+
+        exec.run_until_stalled(&mut connect_fut2).expect("ready").expect("mns 2 ok");
+        exec.run_until_stalled(&mut request_fut2).expect("ready").expect("fidl ok").expect("ok");
+        expect_stream_pending(&mut exec, &mut remote_mas1);
     }
 }
