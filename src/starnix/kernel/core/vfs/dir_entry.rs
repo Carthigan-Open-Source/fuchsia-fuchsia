@@ -384,6 +384,9 @@ impl DirEntry {
             if info.uid != current_task.current_creds().fsuid {
                 security::check_task_capable(current_task, CAP_FOWNER)?;
             }
+            if self.node.fs().has_permanent_entries() && children.has_live_children() {
+                return error!(ENOTEMPTY);
+            }
             info.casefold = casefold;
             Ok(())
         })?;
@@ -2180,6 +2183,19 @@ impl DirEntryChildren {
         self.entries.range(range).filter_map(|(k, v)| Some((k, v.as_positive()?)))
     }
 
+    /// Returns true if any cached positive child entry still has a live strong reference.
+    ///
+    /// In `CacheMode::Permanent` filesystems, live children are retained until unlinked, whereas
+    /// stale or dropped entries have `strong_count() == 0`.
+    ///
+    /// Callers hold the parent's `children` write lock, so this checks `strong_count()` instead of
+    /// calling `upgrade()`: upgrading could acquire and drop the last [`DirEntryHandle`] while
+    /// holding the write lock, whose `Drop` re-acquires the parent's `children` write lock and
+    /// would deadlock.
+    fn has_live_children(&self) -> bool {
+        self.iter().any(|(_, weak)| weak.strong_count() > 0)
+    }
+
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -3056,6 +3072,85 @@ mod tests {
             assert!(sub.read_children().is_casefold());
             assert!(sub.node.info().casefold);
             assert!(sub.children.read().is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dir_entry_set_casefold_permanent_non_empty() {
+        spawn_kernel_and_run(async |current_task| {
+            // `CountingTestFs` enables casefold support while leaving `FsNodeOps::update_attributes`
+            // as a no-op, so this directly tests `DirEntry::set_casefold`'s `CacheMode::Permanent`
+            // non-empty guard.
+            let (fs, _) = create_counting_fs_with_options(
+                current_task,
+                CacheMode::Permanent,
+                CountingTestFs::default(),
+            );
+            assert!(fs.has_permanent_entries());
+            let root = Namespace::new(fs).root();
+            let dir = root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            let child = dir
+                .create_node(current_task, "Child".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Child");
+            // Drop the caller handle; `CacheMode::Permanent` retains the child entry.
+            drop(child);
+
+            // An unprivileged non-owner must still receive `EPERM` rather than `ENOTEMPTY` on a
+            // non-empty permanent-cache directory.
+            let unprivileged_creds = Credentials::with_ids(1000, 1000).into();
+            let err = current_task
+                .override_creds(unprivileged_creds, || dir.entry.set_casefold(current_task, true));
+            assert_eq!(err, error!(EPERM));
+            assert!(!dir.entry.read_children().is_casefold());
+            assert!(!dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("Child".into()).is_some());
+
+            assert_eq!(dir.entry.set_casefold(current_task, true), error!(ENOTEMPTY));
+            assert!(!dir.entry.read_children().is_casefold());
+            assert!(!dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("Child".into()).is_some());
+
+            // Even if `info.casefold` already matches the requested value while
+            // `DirEntryFlags::CASEFOLD` is out of sync, `set_casefold` must not clear `children`
+            // or flip `DirEntryFlags::CASEFOLD` while a live child exists.
+            dir.entry.node.update_info(|info| info.casefold = true);
+            assert_eq!(dir.entry.set_casefold(current_task, true), error!(ENOTEMPTY));
+            assert!(!dir.entry.read_children().is_casefold());
+            assert!(dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("Child".into()).is_some());
+            dir.entry.node.update_info(|info| info.casefold = false);
+
+            // Unlinking the child allows enabling casefolding; inserting a new live child blocks
+            // disabling it (both normally and when `info.casefold` is out of sync).
+            dir.unlink(
+                current_task,
+                "Child".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink Child");
+            assert_eq!(dir.entry.set_casefold(current_task, true), Ok(()));
+            assert!(dir.entry.read_children().is_casefold());
+            assert!(dir.entry.node.info().casefold);
+
+            let child2 = dir
+                .create_node(current_task, "Child2".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Child2");
+            drop(child2);
+
+            assert_eq!(dir.entry.set_casefold(current_task, false), error!(ENOTEMPTY));
+            assert!(dir.entry.read_children().is_casefold());
+            assert!(dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("child2".into()).is_some());
+
+            dir.entry.node.update_info(|info| info.casefold = false);
+            assert_eq!(dir.entry.set_casefold(current_task, false), error!(ENOTEMPTY));
+            assert!(dir.entry.read_children().is_casefold());
+            assert!(!dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("child2".into()).is_some());
         })
         .await;
     }
