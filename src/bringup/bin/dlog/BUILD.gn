@@ -35,7 +35,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 executable("dlog") {
   sources = [ "dlog.cc" ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = [
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
     "//sdk/lib/component/incoming/cpp",

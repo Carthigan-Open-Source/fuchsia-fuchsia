@@ -105,31 +105,27 @@ int main(int argc, char** argv) {
     constexpr size_t ts_len = 1 + 5 + 1 + 3 + 2;
     constexpr char endl = '\n';
     const bool has_newline = rec.datalen != 0 && rec.data[rec.datalen - sizeof(endl)] == endl;
-    const size_t cap = [plain, has_newline, datalen = rec.datalen]() {
-      const size_t ts_cap = !plain ? ts_len : 0;
-      const size_t newline_cap = !has_newline ? sizeof(endl) : 0;
-      return ts_cap + datalen + newline_cap;
-    }();
-    char buf[cap];
+    ZX_ASSERT(rec.datalen <= ZX_LOG_RECORD_DATA_MAX);
+    char line[ts_len + ZX_LOG_RECORD_DATA_MAX + sizeof(endl)];
     size_t len = 0;
     if (!plain) {
       const zx_instant_boot_t millis = rec.timestamp / 1000000;
       const zx_instant_boot_t secs = millis / 1000;
       const zx_instant_boot_t ms = millis % 1000;
-      int ret = snprintf(&buf[len], sizeof(buf) - len, "[%05ld.%03ld] ", secs, ms);
+      int ret = snprintf(&line[len], sizeof(line) - len, "[%05ld.%03ld] ", secs, ms);
       ZX_ASSERT_MSG(ret >= 0, "snprintf failed: %d", ret);
       size_t n = static_cast<size_t>(ret);
       ZX_ASSERT_MSG(n == ts_len, "unexpected timestamp length %zu/%zu", n, ts_len);
       len += n;
     }
-    memcpy(&buf[len], rec.data, rec.datalen);
+    memcpy(&line[len], rec.data, rec.datalen);
     len += rec.datalen;
     if (!has_newline) {
-      memcpy(&buf[len], &endl, sizeof(endl));
+      memcpy(&line[len], &endl, sizeof(endl));
       len += sizeof(endl);
     }
 
-    std::string_view view(buf, len);
+    std::string_view view(line, len);
     while (!view.empty()) {
       ssize_t ret = write(STDOUT_FILENO, view.data(), view.size());
       if (ret < 0) {
