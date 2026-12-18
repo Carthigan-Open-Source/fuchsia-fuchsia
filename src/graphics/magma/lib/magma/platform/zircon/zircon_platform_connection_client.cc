@@ -166,6 +166,9 @@ static_assert(static_cast<uint32_t>(magma::PlatformObject::BUFFER) ==
 magma_status_t PrimaryWrapper::ImportObject(zx::handle handle, uint64_t flags,
                                             magma::PlatformObject::Type object_type,
                                             uint64_t object_id) {
+  if (!handle.is_valid())
+    return DRET_MSG(MAGMA_STATUS_INVALID_ARGS, "Invalid handle");
+
   zx_info_handle_basic_t info;
   {
     zx_status_t status =
