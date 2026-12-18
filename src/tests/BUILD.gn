@@ -44,6 +44,13 @@ bazel_test_suite("bazel_tests") {
   ]
 }
 
+# Bringup-only E2E tests, which run from //src/bringup/tests:emulator_tests
+# instead.
+bazel_test_suite("bringup_emulator_tests") {
+  visibility = [ "//src/bringup/tests:*" ]
+  tests = [ "//src/tests/reboot/power_reboot_bringup_test/..." ]
+}
+
 # The FIDL subset of :bazel_tests, for //bundles/fidl:tests_no_e2e, which
 # must not pull in the rest of //src/tests.
 bazel_test_suite("fidl_tests") {

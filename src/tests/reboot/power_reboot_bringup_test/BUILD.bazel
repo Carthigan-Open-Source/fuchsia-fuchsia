@@ -26,6 +26,9 @@ emulator_test_product_bundle(
             },
         },
     },
+    # Built via :power_reboot_bringup_test (which transitions to fuchsia_sdk);
+    # fails under `--config=fuchsia_platform :all` due to sdk_to_platform_transition.
+    tags = ["manual"],
 )
 
 emulator_go_test(
