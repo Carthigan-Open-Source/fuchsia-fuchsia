@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Targeted Rust wire/header/syscall probes relocated from `tests/gidl_upstream`.
+//! Targeted Rust wire, header, and Zircon syscall probes complementing the GIDL suite.
 
 use curry_gidl_util::{
     AlignedBytes, HandleSpec, ZX_DEFAULT_EVENT_RIGHTS, ZX_OBJ_TYPE_EVENT, assert_closed,
