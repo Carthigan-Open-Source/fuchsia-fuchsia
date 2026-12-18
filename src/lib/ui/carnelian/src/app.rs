@@ -467,7 +467,7 @@ pub(crate) enum MessageInternal {
     ImageFreed(ViewKey, u64, u32),
     TargetedMessage(MessageTarget, Message),
     RegisterDevice(DeviceId, Box<fidl_input_report::DeviceDescriptor>),
-    InputReport(DeviceId, fidl_input_report::InputReport),
+    InputReport(DeviceId, Box<fidl_input_report::InputReport>),
     KeyboardAutoRepeat(DeviceId),
     OwnershipChanged(bool),
     DropDisplayResources,
