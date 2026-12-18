@@ -4,6 +4,7 @@
 
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -21,4 +22,17 @@ py_library(
         "//tools/devshell/python/test-category:__pkg__",
     ],
     deps = ["//third_party/colorama"],
+)
+
+# Uses host_py_test()'s default main_callable = "unittest.main" because
+# tests/statusinfo_doctest_test.py has no `__main__` block.
+host_py_test(
+    name = "statusinfo_doctest_tests",
+    srcs = ["tests/statusinfo_doctest_test.py"],
+    main = "tests/statusinfo_doctest_test.py",
+    test_args = ["-v"],
+    deps = [
+        ":statusinfo",
+        "//third_party/colorama",
+    ],
 )
