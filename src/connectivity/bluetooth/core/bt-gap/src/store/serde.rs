@@ -184,9 +184,12 @@ mod connection_role_encoding {
     where
         S: Serializer,
     {
+        // Serialize legacy strings so OTA rollbacks to older builds can still load persisted bonds.
+        // Deserialization accepts both the legacy names and "central"/"peripheral" so writes can
+        // switch in a later release.
         match value {
-            ConnectionRole::Leader => serializer.serialize_str("leader"),
-            ConnectionRole::Follower => serializer.serialize_str("follower"),
+            ConnectionRole::Central => serializer.serialize_str("leader"),
+            ConnectionRole::Peripheral => serializer.serialize_str("follower"),
         }
     }
 
@@ -204,8 +207,8 @@ mod connection_role_encoding {
             E: de::Error,
         {
             match value {
-                "leader" => Ok(ConnectionRole::Leader),
-                "follower" => Ok(ConnectionRole::Follower),
+                "central" | "leader" => Ok(ConnectionRole::Central),
+                "peripheral" | "follower" => Ok(ConnectionRole::Peripheral),
                 v => Err(de::Error::invalid_value(de::Unexpected::Str(v), &self)),
             }
         }
@@ -547,7 +550,7 @@ mod tests {
                     csrk: None,
                 },
                 BredrBondData {
-                    role_preference: Some(bt::ConnectionRole::Follower),
+                    role_preference: Some(bt::ConnectionRole::Peripheral),
                     services: vec![Uuid::new16(0x110a), Uuid::new16(0x110b)],
                     link_key: Some(sys::PeerKey {
                         security: sys::SecurityProperties {
@@ -1009,6 +1012,66 @@ mod tests {
         let json_bytes = PersistentStorageData::to_json_bytes(&hosts, &bonds).unwrap();
         let deserialized = PersistentStorageData::from_json_bytes(&json_bytes).unwrap();
         assert_eq!(PersistentStorageData { host_data: hosts, bonds }, deserialized);
+    }
+
+    #[fuchsia::test]
+    fn serialize_connection_role_preserves_rollback_compatible_strings() {
+        for (role, expected_str) in
+            [(bt::ConnectionRole::Central, "leader"), (bt::ConnectionRole::Peripheral, "follower")]
+        {
+            let mut bond = build_bonding_data();
+            if let OneOrBoth::Both(_, bredr) = &mut bond.data {
+                bredr.role_preference = Some(role);
+            }
+            let serialized = serde_json::to_string(&BondingDataSerializer::new(&bond)).unwrap();
+            assert!(
+                serialized.contains(&format!("\"rolePreference\":\"{expected_str}\"")),
+                "expected rolePreference {expected_str} in {serialized}"
+            );
+            let deserialized = BondingDataDeserializer::from_json(&serialized).unwrap();
+            assert_eq!(bond, deserialized);
+        }
+    }
+
+    fn bredr_bond_json_with_role_preference(role_str: &str) -> String {
+        format!(
+            r#"{{
+                "identifier": 1234,
+                "address": {{ "type": "public", "value": [6,5,4,3,2,1] }},
+                "hostAddress": {{ "type": "public", "value": [255,238,221,204,187,170] }},
+                "name": "Device Name",
+                "le": null,
+                "bredr": {{
+                    "rolePreference": "{role_str}",
+                    "linkKey": null,
+                    "services": []
+                }}
+            }}"#
+        )
+    }
+
+    #[fuchsia::test]
+    fn deserialize_connection_role_strings() {
+        for (role_str, expected_role) in [
+            ("central", bt::ConnectionRole::Central),
+            ("peripheral", bt::ConnectionRole::Peripheral),
+            ("leader", bt::ConnectionRole::Central),
+            ("follower", bt::ConnectionRole::Peripheral),
+        ] {
+            let json_input = bredr_bond_json_with_role_preference(role_str);
+            let deserialized = BondingDataDeserializer::from_json(&json_input).unwrap();
+            assert_eq!(deserialized.bredr().unwrap().role_preference, Some(expected_role));
+        }
+    }
+
+    #[fuchsia::test]
+    fn deserialize_invalid_connection_role_string() {
+        let invalid_json = bredr_bond_json_with_role_preference("invalid");
+        let err = BondingDataDeserializer::from_json(&invalid_json).unwrap_err().to_string();
+        assert!(
+            err.starts_with(r#"invalid value: string "invalid", expected ConnectionRole"#),
+            "unexpected error: {err}"
+        );
     }
 
     mod roundtrip {

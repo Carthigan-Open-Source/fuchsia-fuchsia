@@ -189,7 +189,7 @@ irk (optional)                  | [Peer key](#peer-key)                         
 
 Key                       | Value Type            | Description
 --------------------------|-----------------------|-----------------------------------------------------------
-rolePreference (optional) | String                | `"leader"` or `"follower"`
+rolePreference (optional) | String                | `"leader"` or `"follower"` (written for rollback compatibility; `"central"` and `"peripheral"` are also accepted when reading)
 linkKey (optional)        | [Peer key](#peer-key) | The link encryption key
 services                  | Array of String       | Cached discovered service UUIDs
 

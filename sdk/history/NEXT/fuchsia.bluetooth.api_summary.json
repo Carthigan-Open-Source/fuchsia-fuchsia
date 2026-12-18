@@ -498,13 +498,13 @@
     },
     {
         "kind": "enum/member",
-        "name": "fuchsia.bluetooth/ConnectionRole.FOLLOWER",
-        "value": "2"
+        "name": "fuchsia.bluetooth/ConnectionRole.CENTRAL",
+        "value": "1"
     },
     {
         "kind": "enum/member",
-        "name": "fuchsia.bluetooth/ConnectionRole.LEADER",
-        "value": "1"
+        "name": "fuchsia.bluetooth/ConnectionRole.PERIPHERAL",
+        "value": "2"
     },
     {
         "kind": "enum",
