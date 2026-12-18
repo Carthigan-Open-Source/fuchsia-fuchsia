@@ -105,7 +105,7 @@ cc_library(
     alwayslink = True,
 )
 
-cc_library(
+fx_cc_library(
     name = "cpp",
 
     # Uncomment to enable some debug log messages
@@ -195,6 +195,7 @@ cc_library(
         "//src/storage/conformance/conformance_harness/memfs:__pkg__",
         "//src/storage/conformance/conformance_harness/minfs:__pkg__",
         "//src/storage/f2fs:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
         "//src/storage/fs_test:__pkg__",
         "//src/storage/lib:__pkg__",
         "//src/storage/lib/fs_management/cpp:__pkg__",
