@@ -10,6 +10,8 @@
 
 #include <filesystem>
 #include <string_view>
+#include <system_error>
+#include <utility>
 
 #ifndef __Fuchsia__
 #include <libgen.h>
@@ -50,6 +52,15 @@ std::filesystem::path GetResourcePath() {
 fit::result<std::string, LoadedDtb> LoadDtb(std::string_view dtb_file) {
   std::filesystem::path resource_path = GetResourcePath().append(LIB_DEVICETREE_DATA).string();
   resource_path.append(dtb_file);
+#if !defined(__Fuchsia__)
+  std::error_code ec;
+  if (!std::filesystem::exists(resource_path, ec)) {
+    std::filesystem::path cwd_path = std::filesystem::path(LIB_DEVICETREE_DATA).append(dtb_file);
+    if (std::filesystem::exists(cwd_path, ec)) {
+      resource_path = std::move(cwd_path);
+    }
+  }
+#endif
   FILE* file = fopen(resource_path.c_str(), "r");
   if (!file) {
     std::string err =
