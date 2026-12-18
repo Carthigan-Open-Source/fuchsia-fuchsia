@@ -1598,6 +1598,56 @@ impl Allocator {
             }
         }
 
+        let guard = self.wait_for_free_space(len).await?;
+
+        let Some(result) = self.allocate_from_strategy(&guard, len).await? else {
+            error!("Cannot find additional free space. Corruption?");
+            return Err(FxfsError::Inconsistent.into());
+        };
+
+        debug!(device_range:? = result; "allocate");
+
+        let len = result.length().unwrap();
+        let reservation_owner = reservation.either(
+            // Left means we got an outside reservation.
+            |l| {
+                l.forget_some(len);
+                l.owner_object_id()
+            },
+            |r| {
+                r.forget_some(len);
+                r.owner_object_id()
+            },
+        );
+
+        {
+            let mut inner = self.inner.lock();
+            let owner_entry = inner.owner_bytes.entry(owner_object_id).or_default();
+            owner_entry.uncommitted_allocated_bytes += len;
+            // If the reservation has an owner, ensure they are the same.
+            assert_eq!(owner_object_id, reservation_owner.unwrap_or(owner_object_id));
+            inner.remove_reservation(reservation_owner, len);
+            self.temporary_allocations.insert(AllocatorItem {
+                key: AllocatorKey { device_range: Extent(result.clone()) },
+                value: AllocatorValue::Abs { owner_object_id, count: 1 },
+            })?;
+        }
+
+        let mutation =
+            AllocatorMutation::Allocate { device_range: result.clone().into(), owner_object_id };
+        assert!(transaction.add(self.object_id(), Mutation::Allocator(mutation)).is_none());
+
+        Ok(result)
+    }
+
+    /// Waits until an allocation of up to `len` bytes can be served from immediately usable free
+    /// space: flushes pending volume deletions, syncs if all the free space is tied up with
+    /// deallocations, and waits for trimming that would cut the allocation short.  Returns the
+    /// `allocation_mutex` guard to allocate under.
+    async fn wait_for_free_space(
+        self: &Arc<Self>,
+        len: u64,
+    ) -> Result<futures::lock::MutexGuard<'_, ()>, Error> {
         // If volumes have been deleted, flush the device so that we can use any of the freed space.
         let volumes_deleted = {
             let inner = self.inner.lock();
@@ -1694,44 +1744,36 @@ impl Allocator {
                 .await?;
         };
 
-        let Some(result) = self.allocate_from_strategy(&guard, len).await? else {
-            error!("Cannot find additional free space. Corruption?");
-            return Err(FxfsError::Inconsistent.into());
-        };
+        Ok(guard)
+    }
 
-        debug!(device_range:? = result; "allocate");
-
-        let len = result.length().unwrap();
-        let reservation_owner = reservation.either(
-            // Left means we got an outside reservation.
-            |l| {
-                l.forget_some(len);
-                l.owner_object_id()
-            },
-            |r| {
-                r.forget_some(len);
-                r.owner_object_id()
-            },
-        );
-
+    /// Registers `range` (already carved from `strategy`) in `temporary_allocations`, moving its
+    /// bytes from `reservation` / `reserved_bytes` to `uncommitted_allocated_bytes` for
+    /// `owner_object_id`.  `_guard` encodes that the caller holds `allocation_mutex`.
+    fn record_preallocation<T: Borrow<U> + Clone + Send + Sync, U: ReservationOwner + ?Sized>(
+        self: &Arc<Self>,
+        _guard: &futures::lock::MutexGuard<'_, ()>,
+        owner_object_id: u64,
+        reservation: &ReservationImpl<T, U>,
+        range: Range<u64>,
+    ) -> Result<Preallocation, Error> {
+        debug_assert_eq!(reservation.owner_object_id(), Some(owner_object_id));
+        let preallocated_len = range.length().unwrap();
         {
             let mut inner = self.inner.lock();
-            let owner_entry = inner.owner_bytes.entry(owner_object_id).or_default();
-            owner_entry.uncommitted_allocated_bytes += len;
-            // If the reservation has an owner, ensure they are the same.
-            assert_eq!(owner_object_id, reservation_owner.unwrap_or(owner_object_id));
-            inner.remove_reservation(reservation_owner, len);
             self.temporary_allocations.insert(AllocatorItem {
-                key: AllocatorKey { device_range: Extent(result.clone()) },
+                key: AllocatorKey { device_range: Extent(range.clone()) },
                 value: AllocatorValue::Abs { owner_object_id, count: 1 },
             })?;
+            inner.remove_reservation(Some(owner_object_id), preallocated_len);
+            inner.owner_bytes.entry(owner_object_id).or_default().uncommitted_allocated_bytes +=
+                preallocated_len;
         }
-
-        let mutation =
-            AllocatorMutation::Allocate { device_range: result.clone().into(), owner_object_id };
-        assert!(transaction.add(self.object_id(), Mutation::Allocator(mutation)).is_none());
-
-        Ok(result)
+        // `preallocated_len` has moved into `uncommitted_allocated_bytes` now that `Preallocation`
+        // creation cannot fail; drop `inner` before locking `reservation`.
+        reservation.forget_some(preallocated_len);
+        debug!(device_range:? = range; "preallocate");
+        Ok(Preallocation { allocator: self.clone(), owner_object_id, range })
     }
 
     /// Preallocates a single contiguous extent of up to `len` bytes for `owner_object_id`.  The
@@ -1775,25 +1817,8 @@ impl Allocator {
             return Ok(empty());
         };
 
-        let preallocated_len = result.length().unwrap();
-        {
-            let mut inner = self.inner.lock();
-            self.temporary_allocations.insert(AllocatorItem {
-                key: AllocatorKey { device_range: Extent(result.clone()) },
-                value: AllocatorValue::Abs { owner_object_id, count: 1 },
-            })?;
-            inner.remove_reservation(Some(owner_object_id), preallocated_len);
-            inner.owner_bytes.entry(owner_object_id).or_default().uncommitted_allocated_bytes +=
-                preallocated_len;
-        }
-
-        // `preallocated_len` has moved into `uncommitted_allocated_bytes` now that `Preallocation`
-        // creation cannot fail; `reservation`'s Drop returns any excess.
-        reservation.forget_some(preallocated_len);
-        std::mem::drop(reservation);
-
-        debug!(device_range:? = result; "preallocate");
-        Ok(Preallocation { allocator: self.clone(), owner_object_id, range: result })
+        // `reservation`'s Drop returns any excess not consumed by `record_preallocation`.
+        self.record_preallocation(&guard, owner_object_id, &reservation, result)
     }
 
     /// Marks the given device range as allocated.  The main use case for this at this time is for

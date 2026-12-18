@@ -299,6 +299,117 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         self.handle.zero(transaction, self.attribute_id(), range).await
     }
 
+    /// Checks that the file is not in fs-verity mode, drains any pending graveyard trim when
+    /// growing past the current size, loads the encryption key, and scans extents in `new_range`,
+    /// returning `(transaction, key_id, to_switch, to_allocate)`.
+    async fn trim_and_scan_for_allocate<'a>(
+        &'a self,
+        mut transaction: Transaction<'a>,
+        range_end: u64,
+        mut new_range: Range<u64>,
+    ) -> Result<(Transaction<'a>, u64, Vec<(Range<u64>, u64)>, Vec<Range<u64>>), Error> {
+        // It's safe to check state after acquiring the transaction lock. Note that `enable_verity`
+        // calls `set_fsverity_state_started` before creating its own transaction, which could
+        // transition `self.state` to `VerityStarted` concurrently while this transaction is held.
+        // If that happens, `enable_verity`'s subsequent `new_transaction` call will block until
+        // this allocation transaction finishes, and `will_apply_mutation` will continue to update
+        // the preserved in-memory allocated ranges in case `enable_verity` fails.
+        {
+            let state = self.state.lock();
+            match &*state {
+                DataObjectState::Standard(_) => {}
+                _ => bail!(
+                    anyhow!(FxfsError::AccessDenied).context("Cannot allocate on verity file")
+                ),
+            }
+        }
+        let old_size = self.get_size();
+        if range_end > old_size {
+            transaction =
+                self.trim_before_grow(transaction, self.attribute_id(), Some(old_size)).await?;
+        }
+        let mut to_allocate = Vec::new();
+        let mut to_switch = Vec::new();
+        let key_id = self.get_key(None).await?.0;
+
+        let tree = &self.store().tree;
+        let layer_set = tree.layer_set();
+        let offset_key =
+            ObjectKey::extent(self.object_id(), self.attribute_id(), new_range.clone());
+        let mut merger = layer_set.merger();
+        let mut iter = merger.query(Query::LimitedRange(&offset_key)).await?;
+
+        loop {
+            match iter.get() {
+                Some(ItemRef {
+                    key:
+                        ObjectKey {
+                            object_id,
+                            data:
+                                ObjectKeyData::Attribute(attribute_id, AttributeKey::Extent(extent_key)),
+                        },
+                    value: ObjectValue::Extent(extent_value),
+                    ..
+                }) if *object_id == self.object_id() && *attribute_id == self.attribute_id() => {
+                    // If the start of this extent is beyond the end of the range we are
+                    // allocating, we don't have any more work to do.
+                    if new_range.end <= extent_key.start {
+                        break;
+                    }
+                    // Add any prefix we might need to allocate.
+                    if new_range.start < extent_key.start {
+                        to_allocate.push(new_range.start..extent_key.start);
+                        new_range.start = extent_key.start;
+                    }
+                    let device_offset = match extent_value {
+                        ExtentValue::None => {
+                            // If the extent value is None, it indicates a deleted extent. In
+                            // that case, we just skip it entirely. By keeping the new_range
+                            // where it is, this section will get included in the new
+                            // allocations.
+                            iter.advance().await?;
+                            continue;
+                        }
+                        ExtentValue::Some { mode: ExtentMode::OverwritePartial(_), .. }
+                        | ExtentValue::Some { mode: ExtentMode::Overwrite, .. } => {
+                            // If this extent is already in overwrite mode, we can skip it.
+                            if extent_key.end < new_range.end {
+                                new_range.start = extent_key.end;
+                                iter.advance().await?;
+                                continue;
+                            } else {
+                                new_range.start = new_range.end;
+                                break;
+                            }
+                        }
+                        ExtentValue::Some { device_offset, .. } => *device_offset,
+                    };
+
+                    // Figure out how we have to break up the ranges.
+                    let device_offset = device_offset + (new_range.start - extent_key.start);
+                    if extent_key.end < new_range.end {
+                        to_switch.push((new_range.start..extent_key.end, device_offset));
+                        new_range.start = extent_key.end;
+                    } else {
+                        to_switch.push((new_range.start..new_range.end, device_offset));
+                        new_range.start = new_range.end;
+                        break;
+                    }
+                }
+                // The records are sorted so if we find something that isn't an extent or
+                // doesn't match the object id then there are no more extent records for this
+                // object.
+                _ => break,
+            }
+            iter.advance().await?;
+        }
+
+        if new_range.start < new_range.end {
+            to_allocate.push(new_range);
+        }
+        Ok((transaction, key_id, to_switch, to_allocate))
+    }
+
     /// Pre-allocate disk space for the given logical file range. If any part of the allocation
     /// range is beyond the end of the file, the file size is updated.
     ///
@@ -325,116 +436,11 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         // what was asked for for block alignment purposes. We just need to make sure that the size
         // NB: FxfsError::TooBig turns into EFBIG when passed through starnix, which is the
         // required error code when the requested range is larger than the file size.
-        let mut new_range =
-            self.block_size().align_range_outwards(&range).ok_or(FxfsError::TooBig)?;
+        let new_range = self.block_size().align_range_outwards(&range).ok_or(FxfsError::TooBig)?;
 
-        let mut transaction = self.new_transaction().await?;
-        // It's safe to check state after acquiring the transaction lock. Note that `enable_verity`
-        // calls `set_fsverity_state_started` before creating its own transaction, which could
-        // transition `self.state` to `VerityStarted` concurrently while this transaction is held.
-        // If that happens, `enable_verity`'s subsequent `new_transaction` call will block until
-        // this allocation transaction finishes, and `will_apply_mutation` will continue to update
-        // the preserved in-memory allocated ranges in case `enable_verity` fails.
-        {
-            let state = self.state.lock();
-            match &*state {
-                DataObjectState::Standard(_) => {}
-                _ => bail!(
-                    anyhow!(FxfsError::AccessDenied).context("Cannot allocate on verity file")
-                ),
-            }
-        }
-        let old_size = self.get_size();
-        if range.end > old_size {
-            transaction =
-                self.trim_before_grow(transaction, self.attribute_id(), Some(old_size)).await?;
-        }
-        let mut to_allocate = Vec::new();
-        let mut to_switch = Vec::new();
-        let key_id = self.get_key(None).await?.0;
-
-        {
-            let tree = &self.store().tree;
-            let layer_set = tree.layer_set();
-            let offset_key =
-                ObjectKey::extent(self.object_id(), self.attribute_id(), new_range.clone());
-            let mut merger = layer_set.merger();
-            let mut iter = merger.query(Query::LimitedRange(&offset_key)).await?;
-
-            loop {
-                match iter.get() {
-                    Some(ItemRef {
-                        key:
-                            ObjectKey {
-                                object_id,
-                                data:
-                                    ObjectKeyData::Attribute(
-                                        attribute_id,
-                                        AttributeKey::Extent(extent_key),
-                                    ),
-                            },
-                        value: ObjectValue::Extent(extent_value),
-                        ..
-                    }) if *object_id == self.object_id()
-                        && *attribute_id == self.attribute_id() =>
-                    {
-                        // If the start of this extent is beyond the end of the range we are
-                        // allocating, we don't have any more work to do.
-                        if new_range.end <= extent_key.start {
-                            break;
-                        }
-                        // Add any prefix we might need to allocate.
-                        if new_range.start < extent_key.start {
-                            to_allocate.push(new_range.start..extent_key.start);
-                            new_range.start = extent_key.start;
-                        }
-                        let device_offset = match extent_value {
-                            ExtentValue::None => {
-                                // If the extent value is None, it indicates a deleted extent. In
-                                // that case, we just skip it entirely. By keeping the new_range
-                                // where it is, this section will get included in the new
-                                // allocations.
-                                iter.advance().await?;
-                                continue;
-                            }
-                            ExtentValue::Some { mode: ExtentMode::OverwritePartial(_), .. }
-                            | ExtentValue::Some { mode: ExtentMode::Overwrite, .. } => {
-                                // If this extent is already in overwrite mode, we can skip it.
-                                if extent_key.end < new_range.end {
-                                    new_range.start = extent_key.end;
-                                    iter.advance().await?;
-                                    continue;
-                                } else {
-                                    new_range.start = new_range.end;
-                                    break;
-                                }
-                            }
-                            ExtentValue::Some { device_offset, .. } => *device_offset,
-                        };
-
-                        // Figure out how we have to break up the ranges.
-                        let device_offset = device_offset + (new_range.start - extent_key.start);
-                        if extent_key.end < new_range.end {
-                            to_switch.push((new_range.start..extent_key.end, device_offset));
-                            new_range.start = extent_key.end;
-                        } else {
-                            to_switch.push((new_range.start..new_range.end, device_offset));
-                            new_range.start = new_range.end;
-                            break;
-                        }
-                    }
-                    // The records are sorted so if we find something that isn't an extent or
-                    // doesn't match the object id then there are no more extent records for this
-                    // object.
-                    _ => break,
-                }
-                iter.advance().await?;
-            }
-        }
-
-        if new_range.start < new_range.end {
-            to_allocate.push(new_range.clone());
-        }
+        let transaction = self.new_transaction().await?;
+        let (mut transaction, key_id, to_switch, to_allocate) =
+            self.trim_and_scan_for_allocate(transaction, range.end, new_range).await?;
 
         // We update the size as we go so that overwrite extents are never written past the end of
         // the file (which is an fsck error), while avoiding expanding the file to the full
