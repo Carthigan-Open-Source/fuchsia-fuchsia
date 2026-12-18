@@ -212,3 +212,12 @@ host_py_test(
     main = "tests/fx-internal/fx_completions_py_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
+
+host_py_test(
+    name = "build_forkserver_test",
+    srcs = [
+        "build_forkserver.py",
+        "build_forkserver_test.py",
+    ],
+    deps = ["//build/scripts/python_forkserver:setting"],
+)
