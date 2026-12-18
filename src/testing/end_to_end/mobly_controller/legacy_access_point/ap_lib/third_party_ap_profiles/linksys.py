@@ -287,7 +287,7 @@ def linksys_wrt1900acv2(
         rates.update(hostapd_constants.CCK_AND_OFDM_BASIC_RATES)
         obss_interval = 180
         spectrum_mgmt = False
-        local_pwr_constraint = {}
+        local_pwr_constraint: dict[str, int] = {}
 
     # 5GHz
     else:
