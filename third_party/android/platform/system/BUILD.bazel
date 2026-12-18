@@ -449,3 +449,78 @@ filegroup(
     visibility = ["//src/lib/android/aidl:__pkg__"],
 )
 # LINT.ThenChange(//src/lib/android/aidl/BUILD.gn:aidl_gen)
+
+# Android system hardware interface AIDL files for
+# android.media.audio.common.types v2.
+# third_party/android/platform/system/hardware/interfaces is an external
+# repository with no BUILD.bazel file and is absent in public checkouts, so
+# these files are exposed here without a local license() target referencing
+# hardware/interfaces/NOTICE. Because exports_files() does not accept
+# package_metadata, downstream consumers must supply applicable Apache-2.0
+# license metadata (e.g. via package(default_applicable_licenses = ...)).
+exports_files(
+    [
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/.hash",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioAttributes.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioChannelLayout.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioConfig.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioConfigBase.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioContentType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDevice.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDeviceAddress.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDeviceDescription.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDeviceType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDualMonoMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioEncapsulationMetadataType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioEncapsulationMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioEncapsulationType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioFlag.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioFormatDescription.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioFormatType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioGain.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioGainConfig.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioGainMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalAttributesGroup.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalCapCriterion.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalCapCriterionType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalEngineConfig.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalProductStrategy.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalVolumeCurve.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalVolumeGroup.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioInputFlags.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioIoFlags.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioLatencyMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioMMapPolicy.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioMMapPolicyInfo.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioMMapPolicyType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioOffloadInfo.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioOutputFlags.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPlaybackRate.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPort.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortConfig.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortDeviceExt.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortExt.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortMixExt.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortMixExtUseCase.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioProductStrategyType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioProfile.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioSource.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioStandard.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioStreamType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioUsage.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioUuid.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Boolean.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Byte.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Double.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/ExtraAudioDescriptor.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Float.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Int.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Long.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/MicrophoneDynamicInfo.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/MicrophoneInfo.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/PcmType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Void.aidl",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
