@@ -152,8 +152,13 @@ class CommandBuffer : public Reffable {
     return impl_->Submit(queue, std::move(callback));
   }
 
-  // Wraps vkCmdBeginRenderPass().
+  // Wraps `vkCmdBeginRenderPass()`.
   void BeginRenderPass(impl::FramebufferPtr framebuffer);
+  // Begins a render pass with `render_area` clipped to `[0, framebuffer->extent())`. The clipped
+  // intersection must have non-zero width and height. Sets `renderArea` and the initial scissor
+  // rect to the clipped rect while keeping the initial viewport at full framebuffer size
+  // (`[0, framebuffer->width()] x [0, framebuffer->height()]`).
+  void BeginRenderPass(impl::FramebufferPtr framebuffer, vk::Rect2D render_area);
 
   // Wraps vkCmdEndRenderPass().
   void EndRenderPass();
@@ -575,6 +580,7 @@ class CommandBuffer : public Reffable {
 
   vk::Viewport viewport_ = {};
   vk::Rect2D scissor_ = {};
+  uint32_t draw_count_ = 0;
 
 };  // namespace escher
 

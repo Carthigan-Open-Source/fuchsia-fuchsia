@@ -175,18 +175,30 @@ vk::SampleCountFlagBits SampleCountFlagBitsFromInt(uint32_t sample_count) {
 }
 
 void ClipToRect(vk::Rect2D* clippee, const vk::Rect2D& clipper) {
-  int32_t min_x = std::max(clippee->offset.x, clipper.offset.x);
-  int32_t max_x = std::min((clippee->offset.x + clippee->extent.width),
-                           (clipper.offset.x + clipper.extent.width));
-  int32_t min_y = std::max(clippee->offset.y, clipper.offset.y);
-  int32_t max_y = std::min((clippee->offset.y + clippee->extent.height),
-                           (clipper.offset.y + clipper.extent.height));
+  // Compute bounds in `int64_t` so negative offsets plus unsigned extents cannot wrap around.
+  const int64_t clippee_x0 = clippee->offset.x;
+  const int64_t clippee_y0 = clippee->offset.y;
+  const int64_t clippee_x1 = clippee_x0 + static_cast<int64_t>(clippee->extent.width);
+  const int64_t clippee_y1 = clippee_y0 + static_cast<int64_t>(clippee->extent.height);
 
-  FX_CHECK(max_x >= min_x);
-  FX_CHECK(max_y >= min_y);
+  const int64_t clipper_x0 = clipper.offset.x;
+  const int64_t clipper_y0 = clipper.offset.y;
+  const int64_t clipper_x1 = clipper_x0 + static_cast<int64_t>(clipper.extent.width);
+  const int64_t clipper_y1 = clipper_y0 + static_cast<int64_t>(clipper.extent.height);
 
-  clippee->offset.x = min_x;
-  clippee->offset.y = min_y;
+  const int64_t min_x = std::max(clippee_x0, clipper_x0);
+  const int64_t max_x = std::min(clippee_x1, clipper_x1);
+  const int64_t min_y = std::max(clippee_y0, clipper_y0);
+  const int64_t max_y = std::min(clippee_y1, clipper_y1);
+
+  if (max_x <= min_x || max_y <= min_y) {
+    clippee->offset = clipper.offset;
+    clippee->extent = vk::Extent2D{0, 0};
+    return;
+  }
+
+  clippee->offset.x = static_cast<int32_t>(min_x);
+  clippee->offset.y = static_cast<int32_t>(min_y);
   clippee->extent.width = static_cast<uint32_t>(max_x - min_x);
   clippee->extent.height = static_cast<uint32_t>(max_y - min_y);
 }

@@ -20,6 +20,7 @@
 #include "src/ui/lib/escher/test/common/vk/render_pass_test_utils.h"
 #include "src/ui/lib/escher/test/common/vk/vk_debug_utils_message_callback_registry.h"
 #include "src/ui/lib/escher/test/common/vk/vk_debug_utils_message_collector.h"
+#include "src/ui/lib/escher/test/vk/vulkan_tester.h"
 #include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
 #include "src/ui/lib/escher/types/color.h"
 #include "src/ui/lib/escher/types/color_histogram.h"
@@ -173,6 +174,26 @@ class RectangleCompositorTest : public ReadbackTest {
   static constexpr ColorBgra kGreen = ColorBgra(0, 255, 0, 255);
   static constexpr ColorBgra kBlue = ColorBgra(0, 0, 255, 255);
   static constexpr ColorBgra kBlack = ColorBgra(0, 0, 0, 0);
+  // `ReadbackTest::NewFrame()` pre-blits opaque black `{0, 0, 0, 255}` across the color
+  // attachment, distinct from `RectangleCompositor`'s transparent black clear `{0, 0, 0, 0}`.
+  static constexpr ColorBgra kUntouchedBlack = ColorBgra(0, 0, 0, 255);
+
+ protected:
+  static ColorBgra ReadPixel(const std::vector<uint8_t>& bytes, uint32_t x, uint32_t y) {
+    const size_t idx = (static_cast<size_t>(y) * kFramebufferWidth + x) * kFramebufferBytesPerPixel;
+    // `ColorBgra` stores `{b, g, r, a}` in memory while its constructor takes `(r, g, b, a)`.
+    return ColorBgra(bytes[idx + 2], bytes[idx + 1], bytes[idx], bytes[idx + 3]);
+  }
+
+  static vk::Rect2D AlignedInteriorArea(vk::Extent2D granularity) {
+    const uint32_t gw = std::max(1u, granularity.width);
+    const uint32_t gh = std::max(1u, granularity.height);
+    const uint32_t x = ((128u + gw - 1) / gw) * gw;
+    const uint32_t y = ((128u + gh - 1) / gh) * gh;
+    const uint32_t w = std::min(kFramebufferWidth - x, ((128u + gw - 1) / gw) * gw);
+    const uint32_t h = std::min(kFramebufferHeight - y, ((128u + gh - 1) / gh) * gh);
+    return vk::Rect2D({static_cast<int32_t>(x), static_cast<int32_t>(y)}, {w, h});
+  }
 
  private:
   test::impl::VkDebugUtilsMessageCollector vk_debug_utils_message_collector_;
@@ -877,6 +898,238 @@ VK_TEST_F(RectangleCompositorTest, SetsAFBCCompatibleConstraints) {
   EXPECT_FALSE(constraints.usage & vk::ImageUsageFlagBits::eStorage);
   // - VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT
   EXPECT_FALSE(constraints.usage & vk::ImageUsageFlagBits::eTransientAttachment);
+}
+
+VK_TEST_F(RectangleCompositorTest, PartialRenderAreasEdgeStraddlingAndCulling) {
+  frame_setup();
+  ASSERT_TRUE(ren_);
+
+  auto cmd_buf = frame_data_.frame->cmds();
+  auto depth_texture = CreateDepthBuffer(escher().get(), frame_data_.color_attachment);
+  auto framebuffer = CreateFramebuffer(depth_texture);
+  const vk::Extent2D granularity = framebuffer->render_pass()->render_area_granularity();
+  EXPECT_EQ(granularity,
+            escher()->vk_device().getRenderAreaGranularity(framebuffer->render_pass()->vk()));
+  const vk::Rect2D area = AlignedInteriorArea(granularity);
+  const float rx = static_cast<float>(area.offset.x);
+  const float ry = static_cast<float>(area.offset.y);
+  const float rw = static_cast<float>(area.extent.width);
+  const float rh = static_cast<float>(area.extent.height);
+
+  // Four layers straddling each edge of `area`, one layer completely outside `area`, plus four
+  // edge-touching layers exercising each strict inequality in `IntersectsRenderArea()`.
+  const Rectangle2D left_straddle(vec2(rx - 32.f, ry + 16.f), vec2(48.f, 32.f));
+  const Rectangle2D top_straddle(vec2(rx + 32.f, ry - 32.f), vec2(32.f, 48.f));
+  const Rectangle2D right_straddle(vec2(rx + rw - 16.f, ry + 16.f), vec2(48.f, 32.f));
+  const Rectangle2D bottom_straddle(vec2(rx + 32.f, ry + rh - 16.f), vec2(32.f, 48.f));
+  const Rectangle2D off_area(vec2(0.f, 0.f), vec2(32.f, 32.f));
+  const Rectangle2D left_touching(vec2(rx - 32.f, ry + 16.f), vec2(32.f, 32.f));
+  const Rectangle2D right_touching(vec2(rx + rw, ry + 16.f), vec2(32.f, 32.f));
+  const Rectangle2D top_touching(vec2(rx + 16.f, ry - 32.f), vec2(32.f, 32.f));
+  const Rectangle2D bottom_touching(vec2(rx + 16.f, ry + rh), vec2(32.f, 32.f));
+
+  const RectangleCompositor::ColorData red(vec4(1, 0, 0, 1), RectangleCompositor::Opacity::Opaque);
+  const RectangleCompositor::ColorData green(vec4(0, 1, 0, 1),
+                                             RectangleCompositor::Opacity::Opaque);
+  const RectangleCompositor::ColorData blue(vec4(0, 0, 1, 1), RectangleCompositor::Opacity::Opaque);
+  const RectangleCompositor::ColorData white(vec4(1, 1, 1, 1),
+                                             RectangleCompositor::Opacity::Opaque);
+  const RectangleCompositor::ColorData yellow(vec4(1, 1, 0, 1),
+                                              RectangleCompositor::Opacity::Opaque);
+
+  // Exercise the `std::initializer_list` overload forwarding `render_areas`.
+  const std::array<vk::Rect2D, 1> render_areas = {area};
+  ren_->DrawBatch(
+      cmd_buf,
+      {left_straddle, top_straddle, right_straddle, bottom_straddle, off_area, left_touching,
+       right_touching, top_touching, bottom_touching},
+      {default_texture_, default_texture_, default_texture_, default_texture_, default_texture_,
+       default_texture_, default_texture_, default_texture_, default_texture_},
+      {red, green, blue, white, yellow, yellow, yellow, yellow, yellow}, framebuffer, render_areas);
+  // Only the 4 straddling layers intersect `area`; the off-area and 4 edge-touching layers must be
+  // culled before issuing `Draw()`.
+  EXPECT_EQ(VulkanTester::GetDrawCount(cmd_buf), 4U);
+
+  auto bytes = ReadbackFromColorAttachment(frame_data_.frame,
+                                           frame_data_.color_attachment->swapchain_layout(),
+                                           vk::ImageLayout::eColorAttachmentOptimal);
+
+  const uint32_t ux = static_cast<uint32_t>(area.offset.x);
+  const uint32_t uy = static_cast<uint32_t>(area.offset.y);
+  const uint32_t uw = area.extent.width;
+  const uint32_t uh = area.extent.height;
+  EXPECT_EQ(ReadPixel(bytes, ux + 8, uy + 32), kRed);
+  EXPECT_EQ(ReadPixel(bytes, ux + 48, uy + 8), kGreen);
+  EXPECT_EQ(ReadPixel(bytes, ux + uw - 8, uy + 32), kBlue);
+  EXPECT_EQ(ReadPixel(bytes, ux + 48, uy + uh - 8), kWhite);
+  EXPECT_EQ(ReadPixel(bytes, ux + uw / 2, uy + uh / 2), kBlack);
+
+  // Zero pixels outside `area` may be written or cleared.
+  uint32_t outside_modified = 0;
+  for (uint32_t y = 0; y < kFramebufferHeight; ++y) {
+    for (uint32_t x = 0; x < kFramebufferWidth; ++x) {
+      if (x >= ux && x < ux + uw && y >= uy && y < uy + uh) {
+        continue;
+      }
+      if (ReadPixel(bytes, x, y) != kUntouchedBlack) {
+        ++outside_modified;
+      }
+    }
+  }
+  EXPECT_EQ(outside_modified, 0U);
+}
+
+VK_TEST_F(RectangleCompositorTest, PartialRenderAreasTranslucentAndDepthOrdering) {
+  frame_setup();
+  ASSERT_TRUE(ren_);
+
+  auto cmd_buf = frame_data_.frame->cmds();
+  auto depth_texture = CreateDepthBuffer(escher().get(), frame_data_.color_attachment);
+  auto framebuffer = CreateFramebuffer(depth_texture);
+  const vk::Extent2D granularity = framebuffer->render_pass()->render_area_granularity();
+  EXPECT_EQ(granularity,
+            escher()->vk_device().getRenderAreaGranularity(framebuffer->render_pass()->vk()));
+  const vk::Rect2D area = AlignedInteriorArea(granularity);
+  const float rx = static_cast<float>(area.offset.x);
+  const float ry = static_cast<float>(area.offset.y);
+  const float rw = static_cast<float>(area.extent.width);
+  const float rh = static_cast<float>(area.extent.height);
+
+  // Place off-area layers so dropping `z` stepping on culled layers in either pass breaks
+  // depth ordering: normal depths are `red=6`, `blue=5`, `white=2`, `green=1`. Skipping opaque
+  // culled `z += 1` shifts `red` to `4` (`blue=5 > 4` fails); skipping translucent culled
+  // `z -= 1` shifts `blue` to `7` (`7 > 6` fails) and `green` to `3` (`3 > 2` fails).
+  const std::vector<Rectangle2D> rectangles = {
+      Rectangle2D(vec2(0.f, 0.f), vec2(32.f, 32.f)),               // [0] Off-area premult.
+      Rectangle2D(vec2(0.f, 32.f), vec2(32.f, 32.f)),              // [1] Off-area straight.
+      Rectangle2D(vec2(rx, ry), vec2(rw, rh)),                     // [2] In-area opaque red.
+      Rectangle2D(vec2(rx, ry), vec2(rw, rh)),                     // [3] In-area premult blue.
+      Rectangle2D(vec2(0.f, 64.f), vec2(32.f, 32.f)),              // [4] Off-area opaque.
+      Rectangle2D(vec2(0.f, 96.f), vec2(32.f, 32.f)),              // [5] Off-area opaque.
+      Rectangle2D(vec2(rx + rw * 0.5f, ry), vec2(rw * 0.5f, rh)),  // [6] In-area opaque white.
+      Rectangle2D(vec2(rx, ry), vec2(rw, rh)),                     // [7] In-area straight green.
+  };
+  const std::vector<TexturePtr> textures(rectangles.size(), default_texture_);
+  const std::vector<RectangleCompositor::ColorData> color_datas = {
+      RectangleCompositor::ColorData(vec4(0, 0, 0.5f, 0.5f),
+                                     RectangleCompositor::Opacity::Translucent),
+      RectangleCompositor::ColorData(vec4(0, 1, 0, 0.5f),
+                                     RectangleCompositor::Opacity::NonPremultipliedTranslucent),
+      RectangleCompositor::ColorData(vec4(1, 0, 0, 1), RectangleCompositor::Opacity::Opaque),
+      RectangleCompositor::ColorData(vec4(0, 0, 0.5f, 0.5f),
+                                     RectangleCompositor::Opacity::Translucent),
+      RectangleCompositor::ColorData(vec4(1, 1, 0, 1), RectangleCompositor::Opacity::Opaque),
+      RectangleCompositor::ColorData(vec4(1, 1, 0, 1), RectangleCompositor::Opacity::Opaque),
+      RectangleCompositor::ColorData(vec4(1, 1, 1, 1), RectangleCompositor::Opacity::Opaque),
+      RectangleCompositor::ColorData(vec4(0, 1, 0, 0.5f),
+                                     RectangleCompositor::Opacity::NonPremultipliedTranslucent),
+  };
+
+  const std::array<vk::Rect2D, 1> render_areas = {area};
+  ren_->DrawBatch(cmd_buf, rectangles, textures, color_datas, framebuffer, render_areas);
+  // Only the 4 in-area layers should be drawn; the 4 off-area layers must be culled.
+  EXPECT_EQ(VulkanTester::GetDrawCount(cmd_buf), 4U);
+
+  auto bytes = ReadbackFromColorAttachment(frame_data_.frame,
+                                           frame_data_.color_attachment->swapchain_layout(),
+                                           vk::ImageLayout::eColorAttachmentOptimal);
+
+  const uint32_t ux = static_cast<uint32_t>(area.offset.x);
+  const uint32_t uy = static_cast<uint32_t>(area.offset.y);
+  const uint32_t uw = area.extent.width;
+  const uint32_t uh = area.extent.height;
+
+  // Left half: red (1,0,0,1) -> premult 50% blue (0.5,0,0.5,1) -> straight 50% green
+  // (0.25,0.5,0.25,1) ~= (64, 128, 64, 255).
+  const ColorBgra left_pixel = ReadPixel(bytes, ux + uw / 4, uy + uh / 2);
+  EXPECT_NEAR(left_pixel.r, 64, 2);
+  EXPECT_NEAR(left_pixel.g, 128, 2);
+  EXPECT_NEAR(left_pixel.b, 64, 2);
+  EXPECT_EQ(left_pixel.a, 255);
+
+  // Right half: opaque white (depth 2) occludes behind blue (depth 5), then frontmost straight
+  // 50% green (depth 1) blends over white -> (0.5, 1.0, 0.5, 1.0) ~= (128, 255, 128, 255).
+  const ColorBgra right_pixel = ReadPixel(bytes, ux + (3 * uw) / 4, uy + uh / 2);
+  EXPECT_NEAR(right_pixel.r, 128, 2);
+  EXPECT_NEAR(right_pixel.g, 255, 2);
+  EXPECT_NEAR(right_pixel.b, 128, 2);
+  EXPECT_EQ(right_pixel.a, 255);
+
+  // Pixels outside `area` remain untouched.
+  EXPECT_EQ(ReadPixel(bytes, 16, 16), kUntouchedBlack);
+  EXPECT_EQ(ReadPixel(bytes, 16, 48), kUntouchedBlack);
+  EXPECT_EQ(ReadPixel(bytes, 16, 80), kUntouchedBlack);
+  EXPECT_EQ(ReadPixel(bytes, 16, 112), kUntouchedBlack);
+}
+
+VK_TEST_F(RectangleCompositorTest, PartialRenderAreasZeroExtentAndClippedRects) {
+  // Subcase 1: zero-extent and disjoint offscreen rects are skipped while the oversized rect is
+  // clipped to framebuffer bounds without aborting or mis-clipping.
+  {
+    frame_setup();
+    ASSERT_TRUE(ren_);
+
+    auto cmd_buf = frame_data_.frame->cmds();
+    auto depth_texture = CreateDepthBuffer(escher().get(), frame_data_.color_attachment);
+    auto framebuffer = CreateFramebuffer(depth_texture);
+    const vk::Extent2D granularity = framebuffer->render_pass()->render_area_granularity();
+    const uint32_t gw = std::max(1u, granularity.width);
+    const uint32_t gh = std::max(1u, granularity.height);
+    const uint32_t rx = (384u / gw) * gw;
+    const uint32_t ry = (384u / gh) * gh;
+
+    const std::array<vk::Rect2D, 5> render_areas = {
+        vk::Rect2D({0, 0}, {0, 64}),
+        vk::Rect2D({0, 0}, {64, 0}),
+        vk::Rect2D({600, 0}, {64, 64}),
+        vk::Rect2D({-64, 0}, {32, 32}),
+        vk::Rect2D({static_cast<int32_t>(rx), static_cast<int32_t>(ry)}, {256, 256}),
+    };
+    const Rectangle2D full_rect(vec2(0.f, 0.f), vec2(static_cast<float>(kFramebufferWidth),
+                                                     static_cast<float>(kFramebufferHeight)));
+    const RectangleCompositor::ColorData red(vec4(1, 0, 0, 1),
+                                             RectangleCompositor::Opacity::Opaque);
+    ren_->DrawBatch(cmd_buf, {full_rect}, {default_texture_}, {red}, framebuffer, render_areas);
+
+    auto bytes = ReadbackFromColorAttachment(frame_data_.frame,
+                                             frame_data_.color_attachment->swapchain_layout(),
+                                             vk::ImageLayout::eColorAttachmentOptimal);
+    const ColorHistogram<ColorBgra> histogram(bytes.data(), kFramebufferWidth * kFramebufferHeight);
+    const uint32_t expected_red = (kFramebufferWidth - rx) * (kFramebufferHeight - ry);
+    EXPECT_EQ(histogram.size(), 2U);
+    EXPECT_EQ(histogram[kRed], expected_red);
+    EXPECT_EQ(histogram[kUntouchedBlack], kFramebufferWidth * kFramebufferHeight - expected_red);
+    frame_data_.frame->EndFrame(SemaphorePtr(), []() {});
+  }
+
+  // Subcase 2: a non-empty span containing only zero-extent and offscreen rects executes zero
+  // render passes (unlike an empty span, which executes a full-framebuffer pass).
+  {
+    frame_setup();
+    ASSERT_TRUE(ren_);
+
+    auto cmd_buf = frame_data_.frame->cmds();
+    auto depth_texture = CreateDepthBuffer(escher().get(), frame_data_.color_attachment);
+    auto framebuffer = CreateFramebuffer(depth_texture);
+    const std::array<vk::Rect2D, 2> only_invalid_areas = {
+        vk::Rect2D({0, 0}, {0, 64}),
+        vk::Rect2D({600, 0}, {64, 64}),
+    };
+    const Rectangle2D full_rect(vec2(0.f, 0.f), vec2(static_cast<float>(kFramebufferWidth),
+                                                     static_cast<float>(kFramebufferHeight)));
+    const RectangleCompositor::ColorData red(vec4(1, 0, 0, 1),
+                                             RectangleCompositor::Opacity::Opaque);
+    ren_->DrawBatch(cmd_buf, {full_rect}, {default_texture_}, {red}, framebuffer,
+                    only_invalid_areas);
+
+    auto bytes = ReadbackFromColorAttachment(frame_data_.frame,
+                                             frame_data_.color_attachment->swapchain_layout(),
+                                             vk::ImageLayout::eColorAttachmentOptimal);
+    const ColorHistogram<ColorBgra> histogram(bytes.data(), kFramebufferWidth * kFramebufferHeight);
+    EXPECT_EQ(histogram.size(), 1U);
+    EXPECT_EQ(histogram[kRed], 0U);
+    EXPECT_EQ(histogram[kUntouchedBlack], kFramebufferWidth * kFramebufferHeight);
+  }
 }
 
 }  // namespace escher

@@ -11,12 +11,19 @@
 #include <lib/fit/defer.h>
 #include <zircon/syscalls.h>
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <latch>
+#include <memory_resource>
 #include <thread>
 
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
+#include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
+#include "src/ui/lib/escher/vk/impl/render_pass_cache.h"
+#include "src/ui/lib/escher/vk/render_pass_info.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
@@ -397,6 +404,101 @@ std::vector<ResolvedLayer> MakeLayers(const std::vector<SrcToDest>& rects,
     output.push_back(layer);
   }
   return output;
+}
+
+struct PartialDamageTestTarget {
+  uint32_t tile_w = 0;
+  uint32_t tile_h = 0;
+  uint32_t target_width = 0;
+  uint32_t target_height = 0;
+  uint32_t readback_stride_px = 0;
+  ImageMetadata render_target;
+  fuchsia_sysmem2::BufferCollectionInfo readback_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> readback_ptr;
+};
+
+vk::Extent2D ComputeMaxRenderTargetGranularity(escher::Escher* escher) {
+  const vk::Format depth_format = escher->device()->caps().GetMatchingDepthStencilFormat().value;
+  uint32_t max_w = 1;
+  uint32_t max_h = 1;
+  for (const vk::Format format : {vk::Format::eR8G8B8A8Srgb, vk::Format::eB8G8R8A8Srgb}) {
+    escher::RenderPassInfo::AttachmentInfo output_info{
+        .format = format,
+        .swapchain_layout = vk::ImageLayout::eColorAttachmentOptimal,
+        .sample_count = 1,
+        .is_transient = false,
+    };
+    escher::RenderPassInfo render_pass_info;
+    escher::RenderPassInfo::InitRenderPassInfo(&render_pass_info, output_info, depth_format,
+                                               vk::Format::eUndefined, /*sample_count=*/1,
+                                               /*use_transient_depth_and_msaa=*/false);
+    auto render_pass = escher->render_pass_cache()->ObtainRenderPass(
+        render_pass_info, /*allow_render_pass_creation=*/true);
+    FX_CHECK(render_pass);
+    const vk::Extent2D granularity = render_pass->render_area_granularity();
+    max_w = std::max(max_w, granularity.width);
+    max_h = std::max(max_h, granularity.height);
+  }
+  return vk::Extent2D{max_w, max_h};
+}
+
+void SetupPartialDamageTestTarget(async::TestLoop& loop, escher::Escher* escher,
+                                  VkRenderer* renderer,
+                                  fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
+                                  PartialDamageTestTarget* out, uint32_t min_tile_size = 32u) {
+  const vk::Extent2D granularity = ComputeMaxRenderTargetGranularity(escher);
+  const uint32_t gw = std::max(1u, granularity.width);
+  const uint32_t gh = std::max(1u, granularity.height);
+  out->tile_w = ((min_tile_size + gw - 1) / gw) * gw;
+  out->tile_h = ((min_tile_size + gh - 1) / gh) * gh;
+  out->target_width = 4 * out->tile_w;
+  out->target_height = 4 * out->tile_h;
+
+  allocation::GlobalBufferCollectionId target_id = allocation::GenerateUniqueBufferCollectionId();
+  auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator);
+  ASSERT_TRUE(RunPromise(loop, renderer->ImportBufferCollection(
+                                   target_id, sysmem_allocator, std::move(dup_token),
+                                   BufferCollectionUsage::kRenderTarget,
+                                   fuchsia_math::SizeU{out->target_width, out->target_height})));
+  auto [target_client_end, target_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::Arena arena;
+  ASSERT_TRUE(sysmem_allocator
+                  ->BindSharedCollection(
+                      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+                          .token(std::move(local_token))
+                          .buffer_collection_request(std::move(target_server_end))
+                          .Build())
+                  .ok());
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> target_ptr(std::move(target_client_end));
+  ASSERT_TRUE(
+      target_ptr->SetConstraints(fuchsia_sysmem2::BufferCollectionSetConstraintsRequest{}).is_ok());
+  ASSERT_TRUE(target_ptr->WaitForAllBuffersAllocated().is_ok());
+  EXPECT_TRUE(target_ptr->Release().is_ok());
+
+  auto readback_id = SetupBufferCollection(
+      loop, 1, out->target_width, out->target_height, BufferCollectionUsage::kReadback, renderer,
+      sysmem_allocator, &out->readback_info, out->readback_ptr, target_id);
+  EXPECT_EQ(target_id, readback_id);
+  out->readback_stride_px =
+      utils::GetPixelsPerRow(out->readback_info.settings().value(), out->target_width);
+
+  out->render_target = {.collection_id = target_id,
+                        .identifier = allocation::GenerateUniqueImageId(),
+                        .vmo_index = 0,
+                        .width = out->target_width,
+                        .height = out->target_height};
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(out->render_target, BufferCollectionUsage::kRenderTarget)));
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(out->render_target, BufferCollectionUsage::kReadback)));
+}
+
+std::pmr::vector<vk::Rect2D> ComputeAlignedDamageRenderAreasForTest(
+    std::span<const types::Rectangle> damage_rects, vk::Extent2D fb_extent,
+    vk::Extent2D granularity) {
+  return ComputeAlignedDamageRenderAreas(damage_rects, fb_extent, granularity,
+                                         std::pmr::get_default_resource());
 }
 
 }  // anonymous namespace
@@ -3246,6 +3348,599 @@ VK_TEST_F(VulkanRendererTest, ReadbackTest) {
                  });
 }
 
+VK_TEST_F(VulkanRendererTest, PartialDamagePreservesOutsidePixels) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+
+  // Frame 1: full-frame solid red.
+  ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  // Frame 2: full-screen green layer, but damage restricted to the top-left tile.
+  ResolvedLayer green_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 1.f, 0.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 1> damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.damage_rects = damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eGeneral);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        // Inside damage rect: updated to green.
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        // Far outside damage rect: preserved as red from frame 1.
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  // Frame 3: disjoint rects - top-left has no layer (must clear to black), bottom-right has blue,
+  // untouched outside probe `(2 * tile_w, 2 * tile_h)` must remain red from frame 1.
+  ResolvedLayer blue_corner = {
+      .geometry = SrcToDest(types::RectangleF({.x = static_cast<float>(3 * tile_w),
+                                               .y = static_cast<float>(3 * tile_h),
+                                               .width = static_cast<float>(tile_w),
+                                               .height = static_cast<float>(tile_h)})),
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 0.f, 1.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 2> disjoint_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+      types::Rectangle({.x = static_cast<int32_t>(3 * tile_w),
+                        .y = static_cast<int32_t>(3 * tile_h),
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&blue_corner, 1),
+                   {.damage_rects = disjoint_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eGeneral);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 0, 0, 0));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  // Frame 4: initialize color conversion full-frame with R<->G swap on `green_layer`, turning the
+  // entire target solid red `(255, 0, 0, 255)` (distinct from Frame 3's top-left and bottom-right).
+  renderer->SetColorConversionValues(/*coefficients=*/{0, 1, 0, 1, 0, 0, 0, 0, 1},
+                                     /*preoffsets=*/{0, 0, 0},
+                                     /*postoffsets=*/{0, 0, 0});
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.apply_color_conversion = true});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  // Frame 5: dual-pass color conversion partial update across both disjoint rects (R<->G swap).
+  // Drawing red produces green in both damaged rects while preserving outside red.
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = disjoint_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eGeneral);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageExceedingThresholdFallsBackToFullFrame) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+
+  // Frame 1: full-screen red to initialize the target.
+  ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  // Frame 2: damage covers 75% (> 70% threshold), forcing a full-frame render.
+  ResolvedLayer green_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 1.f, 0.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 1> large_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(4 * tile_w),
+                        .height = static_cast<int32_t>(3 * tile_h)}),
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.damage_rects = large_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+      });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageUninitializedTargetFallsBackToFullFrame) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+  const std::array<types::Rectangle, 1> small_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+
+  // Frame 1: first render on an uninitialized target must ignore `damage_rects` and render full
+  // frame so outside pixels are valid on subsequent partial updates.
+  ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.damage_rects = small_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  // Frame 2: target is now initialized, so partial damage preserves outside pixels.
+  ResolvedLayer green_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 1.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.damage_rects = small_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eGeneral);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageDisabledWithDisplayFrameNumber) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  // `VkRenderer::Render()` blits the debug frame counter at `x_offset = (width - 28)/2 + 100`,
+  // which requires `width >= 228` so the blit stays within the render target bounds.
+  ASSERT_NO_FATAL_FAILURE(SetupPartialDamageTestTarget(
+      loop, escher.get(), renderer.get(), sysmem_allocator, &target, /*min_tile_size=*/64u));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+
+  // Frame 1: full-screen red to initialize the target.
+  ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
+  renderer->WaitIdle();
+
+  // Frame 2: `display_frame_number` disables partial rendering so the full target updates to green.
+  ResolvedLayer green_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 1.f, 0.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 1> small_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.display_frame_number = 1, .damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  const uint32_t x_offset = (target.target_width - 28) / 2 + 100;
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   // Probe outside both `small_damage` and the debug font blit band (y = 40..68).
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(0, 255, 0, 255));
+                   // Verify the debug frame-counter overlay actually blitted pixels outside
+                   // `small_damage`.
+                   bool found_overlay_pixel = false;
+                   for (uint32_t y = 40; y < 68; ++y) {
+                     for (uint32_t x = x_offset; x < x_offset + 28; ++x) {
+                       if (GetPixel(linear_vals.data(), target.readback_stride_px, x, y) !=
+                           glm::ivec4(0, 255, 0, 255)) {
+                         found_overlay_pixel = true;
+                       }
+                     }
+                   }
+                   EXPECT_TRUE(found_overlay_pixel);
+                 });
+
+  // Frame 3: omitting `display_frame_number` with `small_damage` must still run a full-frame render
+  // to clear the debug overlay digits blitted outside `small_damage` in Frame 2.
+  ResolvedLayer blue_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 0.f, 1.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&blue_layer, 1),
+                   {.damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(0, 0, 255, 255));
+                   for (uint32_t y = 40; y < 68; ++y) {
+                     for (uint32_t x = x_offset; x < x_offset + 28; ++x) {
+                       ASSERT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, x, y),
+                                 glm::ivec4(0, 0, 255, 255))
+                           << "at (" << x << ", " << y << ")";
+                     }
+                   }
+                 });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageInvalidatedOnColorConversionChange) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+  const ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 1> small_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+
+  // Frame 1: full-frame solid red without color conversion.
+  renderer->SetColorConversionValues(/*coefficients=*/{0, 1, 0, 1, 0, 0, 0, 0, 1},
+                                     /*preoffsets=*/{0, 0, 0},
+                                     /*postoffsets=*/{0, 0, 0});
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = false});
+  renderer->WaitIdle();
+
+  // Frame 2: enabling `apply_color_conversion` with `small_damage` must invalidate the target and
+  // update the outside probe to green (R<->G swap).
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(0, 255, 0, 255));
+                 });
+
+  // Frame 3: updating color conversion values with `small_damage` must invalidate the target and
+  // update the outside probe to blue (R<->B swap).
+  renderer->SetColorConversionValues(/*coefficients=*/{0, 0, 1, 0, 1, 0, 1, 0, 0},
+                                     /*preoffsets=*/{0, 0, 0},
+                                     /*postoffsets=*/{0, 0, 0});
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(0, 0, 255, 255));
+                 });
+
+  // Frame 4: disabling `apply_color_conversion` with `small_damage` must invalidate the target and
+  // update the outside probe back to red.
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = false, .damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(255, 0, 0, 255));
+                 });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageMultiBufferedTargets) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  // Import both targets before any `Render()` so both sit in `pending_render_targets_` and share
+  // matching dimensions/format for `CanShareTransientImage()`.
+  PartialDamageTestTarget target0;
+  PartialDamageTestTarget target1;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target0));
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target1));
+  const uint32_t tile_w = target0.tile_w;
+  const uint32_t tile_h = target0.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target0.target_width),
+                         .height = static_cast<float>(target0.target_height)}));
+  const auto make_layer = [&](std::array<float, 4> color) {
+    return ResolvedLayer{
+        .geometry = full_rect,
+        .multiply_color = {1.f, 1.f, 1.f, 1.f},
+        .blend_mode = BlendMode::kReplace(),
+        .content = ResolvedLayer::SolidColorContent{.color = color},
+    };
+  };
+  const ResolvedLayer red_layer = make_layer({1.f, 0.f, 0.f, 1.f});
+  const ResolvedLayer green_layer = make_layer({0.f, 1.f, 0.f, 1.f});
+  const ResolvedLayer blue_layer = make_layer({0.f, 0.f, 1.f, 1.f});
+  const ResolvedLayer yellow_layer = make_layer({1.f, 1.f, 0.f, 1.f});
+
+  const std::array<types::Rectangle, 1> top_left_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+  const std::array<types::Rectangle, 1> bottom_right_damage = {
+      types::Rectangle({.x = static_cast<int32_t>(3 * tile_w),
+                        .y = static_cast<int32_t>(3 * tile_h),
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+
+  // Frame 1 (`target0`): full-frame solid red drains `pending_render_targets_` for both targets
+  // while initializing only `target0`.
+  renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
+  renderer->WaitIdle();
+
+  // Frame 2 (`target1`): uninitialized target must fall back to full-frame despite
+  // `pending_render_targets_` already being empty.
+  renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&blue_layer, 1),
+                   {.damage_rects = top_left_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target1.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+      });
+
+  // Frame 3 (`target0`): partial green update in top-left preserves red outside.
+  renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.damage_rects = top_left_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target0.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target0.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target0.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  // Frame 4 (`target1`): partial yellow update in bottom-right preserves blue elsewhere.
+  renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&yellow_layer, 1),
+                   {.damage_rects = bottom_right_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target1.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(255, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(0, 0, 255, 255));
+      });
+
+  // Color conversion with shared `transient_image` across both targets (R<->G swap).
+  renderer->SetColorConversionValues(/*coefficients=*/{0, 1, 0, 1, 0, 0, 0, 0, 1},
+                                     /*preoffsets=*/{0, 0, 0},
+                                     /*postoffsets=*/{0, 0, 0});
+  renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.apply_color_conversion = true});
+  renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&blue_layer, 1),
+                   {.apply_color_conversion = true});
+  renderer->WaitIdle();
+
+  renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = top_left_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target0.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target0.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target0.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = bottom_right_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target1.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(0, 0, 255, 255));
+      });
+}
+
 // Check that rendering a list of layers that includes an image layer with a failed GPU import
 // (`ImportState::kFailed`) does not cause vector size mismatch crashes in
 // `RectangleCompositor::DrawBatch` and omits the failed layer without drawing it.
@@ -3525,6 +4220,390 @@ TEST(VkRendererTest, GetNormalizedUvRect) {
     EXPECT_EQ(uv_rect.clockwise_uvs[1], glm::vec2(1.f, 0.f));
     EXPECT_EQ(uv_rect.clockwise_uvs[2], glm::vec2(1.f, 1.f));
     EXPECT_EQ(uv_rect.clockwise_uvs[3], glm::vec2(0.f, 1.f));
+  }
+}
+
+TEST(VkRendererTest, ComputeAlignedDamageRenderAreasAlignmentAndClamping) {
+  // Non-unit asymmetric granularity snapping.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 5, .y = 7, .width = 10, .height = 10}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{16, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {16, 24})));
+  }
+
+  // Non-multiple non-square `fb_extent` clamps the snapped right/bottom edges to `fb_extent`.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 90, .y = 62, .width = 10, .height = 10}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 70}, vk::Extent2D{16, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({80, 56}, {20, 14})));
+  }
+
+  // Zero-component granularities are treated as 1 along the zero axis.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 5, .y = 7, .width = 10, .height = 12}),
+    };
+    EXPECT_THAT(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{0, 0}),
+        testing::ElementsAre(vk::Rect2D({5, 7}, {10, 12})));
+    EXPECT_THAT(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{0, 8}),
+        testing::ElementsAre(vk::Rect2D({5, 0}, {10, 24})));
+    EXPECT_THAT(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{8, 0}),
+        testing::ElementsAre(vk::Rect2D({0, 7}, {16, 12})));
+  }
+
+  // Zero `fb_extent` dimensions or empty `damage_rects` return empty.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 10, .height = 10}),
+    };
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{0, 0}, vk::Extent2D{1, 1})
+            .empty());
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{0, 200}, vk::Extent2D{1, 1})
+            .empty());
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 0}, vk::Extent2D{1, 1})
+            .empty());
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest({}, vk::Extent2D{200, 200}, vk::Extent2D{1, 1})
+            .empty());
+  }
+
+  // Negative origin clamped to 0 and snapped outward.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = -10, .y = -5, .width = 25, .height = 20}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200}, vk::Extent2D{8, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {16, 16})));
+  }
+
+  // Partially-in-bounds rect extending past non-square `fb_extent` is clamped to `fb_extent`.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 190, .y = 140, .width = 30, .height = 30}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{16, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({176, 136}, {24, 14})));
+  }
+
+  // Zero extents and all-offscreen rects (including Y-only offscreen above and below) return empty.
+  {
+    const std::array<types::Rectangle, 6> damage = {
+        types::Rectangle({.x = 10, .y = 10, .width = 0, .height = 10}),
+        types::Rectangle({.x = 10, .y = 10, .width = 10, .height = 0}),
+        types::Rectangle({.x = -50, .y = -50, .width = 20, .height = 20}),
+        types::Rectangle({.x = 200, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 10, .y = -50, .width = 20, .height = 20}),
+        types::Rectangle({.x = 10, .y = 200, .width = 10, .height = 10}),
+    };
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200}, vk::Extent2D{1, 1})
+            .empty());
+  }
+
+  // Invalid (zero-extent and offscreen, including Y-only offscreen) rects are skipped without
+  // aborting valid rects.
+  {
+    const std::array<types::Rectangle, 7> damage = {
+        types::Rectangle({.x = 10, .y = 10, .width = 0, .height = 10}),
+        types::Rectangle({.x = -50, .y = -50, .width = 20, .height = 20}),
+        types::Rectangle({.x = 10, .y = -50, .width = 20, .height = 20}),
+        types::Rectangle({.x = 20, .y = 12, .width = 10, .height = 10}),
+        types::Rectangle({.x = 10, .y = 10, .width = 10, .height = 0}),
+        types::Rectangle({.x = 200, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 10, .y = 150, .width = 10, .height = 10}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{16, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({16, 8}, {16, 16})));
+  }
+
+  // Result vector uses the caller-provided PMR memory resource.
+  {
+    std::byte buffer[4096];
+    std::pmr::monotonic_buffer_resource stack_resource(buffer, sizeof(buffer));
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 8, .y = 8, .width = 16, .height = 16}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreas(damage, vk::Extent2D{200, 200},
+                                                       vk::Extent2D{8, 8}, &stack_resource);
+    EXPECT_EQ(areas.get_allocator().resource(), &stack_resource);
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({8, 8}, {16, 16})));
+  }
+}
+
+TEST(VkRendererTest, ComputeAlignedDamageRenderAreasOverlapAndAdjacency) {
+  // Overlapping rects merge into their union.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+        types::Rectangle({.x = 20, .y = 20, .width = 20, .height = 20}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({10, 10}, {30, 30})));
+  }
+
+  // Transitive cascading merge: `A` overlaps `B`, and `union(A, B)` overlaps `C`.
+  {
+    const std::array<types::Rectangle, 3> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 20, .height = 20}),
+        types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+        types::Rectangle({.x = 25, .y = 0, .width = 10, .height = 10}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {35, 30})));
+  }
+
+  // Exact full-edge adjacent strips merge with zero waste.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 64, .height = 32}),
+        types::Rectangle({.x = 0, .y = 32, .width = 64, .height = 32}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{256, 256}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {64, 64})));
+  }
+
+  // Corner-touching disjoint rects stay separate.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 64, .height = 64}),
+        types::Rectangle({.x = 64, .y = 64, .width = 64, .height = 64}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{256, 256}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {64, 64}),
+                                                     vk::Rect2D({64, 64}, {64, 64})));
+  }
+
+  // L-shaped partial-edge-touching rects stay separate instead of inflating to full screen.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 1080, .height = 64}),
+        types::Rectangle({.x = 0, .y = 64, .width = 64, .height = 2000}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{1080, 2064},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {1080, 64}),
+                                                     vk::Rect2D({0, 64}, {64, 2000})));
+  }
+
+  // Non-unit granularity snaps disjoint rects into the same tile before merging.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 2, .y = 2, .width = 4, .height = 4}),
+        types::Rectangle({.x = 10, .y = 2, .width = 4, .height = 4}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200},
+                                                              vk::Extent2D{16, 16});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {16, 16})));
+  }
+}
+
+TEST(VkRendererTest, ComputeAlignedDamageRenderAreasCoalescingAndLargeN) {
+  // 4 disjoint rects where one pair has strictly smallest merge waste coalesce to 3 rects.
+  {
+    const std::array<types::Rectangle, 4> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 12, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 500, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 0, .y = 500, .width = 10, .height = 10}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{1000, 1000},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {22, 10}),
+                                                     vk::Rect2D({500, 0}, {10, 10}),
+                                                     vk::Rect2D({0, 500}, {10, 10})));
+  }
+
+  // Post-union re-merge with `best_i == last` after popping `best_j`: merging the unique
+  // lowest-waste pair `[3]` and `[4]` (waste 40) causes their union `[0,24)x[0,10)` to overlap
+  // `[0]` (`k != last`, relocating `idx` from `last` to `0`), and that union overlaps `[1]`.
+  {
+    const std::array<types::Rectangle, 5> damage = {
+        types::Rectangle({.x = 11, .y = 2, .width = 2, .height = 100}),
+        types::Rectangle({.x = 18, .y = 90, .width = 10, .height = 10}),
+        types::Rectangle({.x = 500, .y = 500, .width = 10, .height = 10}),
+        types::Rectangle({.x = 0, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 14, .y = 0, .width = 10, .height = 10}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{1000, 1000},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {28, 102}),
+                                                     vk::Rect2D({500, 500}, {10, 10})));
+  }
+
+  // Cascading incremental ingestion: the 4th rect enters at `idx == last`, absorbs `k = 0`
+  // (`k != last`, relocating `idx` to `0`), then absorbs `k = 1` on the second iteration.
+  {
+    const std::array<types::Rectangle, 4> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 20, .height = 20}),
+        types::Rectangle({.x = 25, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 500, .y = 500, .width = 10, .height = 10}),
+        types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{1000, 1000},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {35, 30}),
+                                                     vk::Rect2D({500, 500}, {10, 10})));
+  }
+
+  // Incremental merge avoids overflow when > 64 input rects collapse into two disjoint clusters.
+  {
+    std::vector<types::Rectangle> damage;
+    damage.reserve(80);
+    for (int32_t i = 0; i < 40; ++i) {
+      damage.emplace_back(types::Rectangle({.x = i, .y = 0, .width = 16, .height = 16}));
+    }
+    for (int32_t i = 0; i < 40; ++i) {
+      damage.emplace_back(types::Rectangle({.x = 1000 + i, .y = 500, .width = 16, .height = 16}));
+    }
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{2560, 1440},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {55, 16}),
+                                                     vk::Rect2D({1000, 500}, {55, 16})));
+  }
+
+  // Large-N (> 64) cap: 65 disjoint rects in the top-left quadrant collapse to 1 bounding box.
+  {
+    std::vector<types::Rectangle> damage;
+    damage.reserve(65);
+    for (int32_t row = 0; row < 5; ++row) {
+      for (int32_t col = 0; col < 13; ++col) {
+        damage.emplace_back(
+            types::Rectangle({.x = col * 32, .y = row * 32, .width = 16, .height = 16}));
+      }
+    }
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{2560, 1440},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {400, 144})));
+  }
+
+  // Large-N (> 64) cap with bounding box > 70% returns empty even when individual area sum < 70%.
+  {
+    std::vector<types::Rectangle> damage;
+    damage.reserve(65);
+    for (int32_t i = 0; i < 64; ++i) {
+      const int32_t row = i / 16;
+      const int32_t col = i % 16;
+      damage.emplace_back(
+          types::Rectangle({.x = col * 32, .y = row * 32, .width = 16, .height = 16}));
+    }
+    damage.emplace_back(types::Rectangle({.x = 2544, .y = 1424, .width = 16, .height = 16}));
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{2560, 1440},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_TRUE(areas.empty());
+  }
+
+  // Large-N (> 64) allocation stays bounded regardless of input count.
+  {
+    class CountingMemoryResource : public std::pmr::memory_resource {
+     public:
+      explicit CountingMemoryResource(std::pmr::memory_resource* upstream) : upstream_(upstream) {}
+      size_t total_allocated_bytes() const { return total_allocated_bytes_; }
+
+     private:
+      void* do_allocate(size_t bytes, size_t alignment) override {
+        total_allocated_bytes_ += bytes;
+        return upstream_->allocate(bytes, alignment);
+      }
+      void do_deallocate(void* p, size_t bytes, size_t alignment) override {
+        upstream_->deallocate(p, bytes, alignment);
+      }
+      bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+        return this == &other;
+      }
+
+      std::pmr::memory_resource* upstream_;
+      size_t total_allocated_bytes_ = 0;
+    };
+
+    std::vector<types::Rectangle> damage;
+    damage.reserve(500);
+    for (int32_t row = 0; row < 25; ++row) {
+      for (int32_t col = 0; col < 20; ++col) {
+        damage.emplace_back(
+            types::Rectangle({.x = col * 32, .y = row * 32, .width = 16, .height = 16}));
+      }
+    }
+    CountingMemoryResource counting_resource(std::pmr::get_default_resource());
+    const auto areas = ComputeAlignedDamageRenderAreas(damage, vk::Extent2D{2560, 1440},
+                                                       vk::Extent2D{1, 1}, &counting_resource);
+    EXPECT_LE(counting_resource.total_allocated_bytes(), 2048u);
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {624, 784})));
+  }
+}
+
+TEST(VkRendererTest, ComputeAlignedDamageRenderAreasAreaThreshold) {
+  // Exact 70% coverage is kept.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 70, .height = 100}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {70, 100})));
+  }
+
+  // Over 70% coverage falls back to full frame (empty).
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 71, .height = 100}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100}, vk::Extent2D{1, 1});
+    EXPECT_TRUE(areas.empty());
+  }
+
+  // Multiple disjoint rects whose combined area exceeds 70% fall back to full frame.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 40, .height = 100}),
+        types::Rectangle({.x = 60, .y = 0, .width = 40, .height = 100}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100}, vk::Extent2D{1, 1});
+    EXPECT_TRUE(areas.empty());
+  }
+
+  // Post-coalescing area exceeding 70% (initial 64% -> 72% after first merge) exits to full frame.
+  {
+    const std::array<types::Rectangle, 4> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 40, .height = 40}),
+        types::Rectangle({.x = 60, .y = 0, .width = 40, .height = 40}),
+        types::Rectangle({.x = 0, .y = 60, .width = 40, .height = 40}),
+        types::Rectangle({.x = 60, .y = 60, .width = 40, .height = 40}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100}, vk::Extent2D{1, 1});
+    EXPECT_TRUE(areas.empty());
+  }
+
+  // Non-unit granularity alignment pushing a rect from <= 70% (65%) to > 70% (80%) falls back
+  // to full frame (empty).
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 65, .height = 100}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100},
+                                                              vk::Extent2D{16, 16});
+    EXPECT_TRUE(areas.empty());
   }
 }
 

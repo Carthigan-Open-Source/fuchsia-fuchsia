@@ -95,7 +95,9 @@ uint32_t SampleCountFlagBitsToInt(vk::SampleCountFlagBits bits);
 // an invalid value is provided.
 vk::SampleCountFlagBits SampleCountFlagBitsFromInt(uint32_t sample_count);
 
-// Clip |clippee| so that it is completely contained within |clipper|.
+// Clip `clippee` so that it is completely contained within `clipper`. If `clippee` and `clipper`
+// are disjoint (or produce a zero-area intersection), `clippee->offset` is clamped to
+// `clipper.offset` and `clippee->extent` is set to `{0, 0}`.
 void ClipToRect(vk::Rect2D* clippee, const vk::Rect2D& clipper);
 
 // Check if an Ycbcr format can be used to create VkSamplerYcbcrConversion

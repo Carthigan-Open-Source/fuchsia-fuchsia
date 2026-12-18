@@ -6,7 +6,9 @@
 
 #include <lib/fit/defer.h>
 
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 #include <vector>
 
@@ -14,8 +16,15 @@
 #include "src/ui/lib/escher/renderer/buffer_cache.h"
 #include "src/ui/lib/escher/renderer/frame.h"
 #include "src/ui/lib/escher/resources/resource.h"
+#include "src/ui/lib/escher/resources/resource_recycler.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/test/vk/vulkan_tester.h"
+#include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
+#include "src/ui/lib/escher/vk/buffer.h"
+#include "src/ui/lib/escher/vk/impl/framebuffer.h"
+#include "src/ui/lib/escher/vk/impl/render_pass_cache.h"
+#include "src/ui/lib/escher/vk/render_pass_info.h"
+#include "src/ui/lib/escher/vk/texture.h"
 
 #ifdef __Fuchsia__
 #include <lib/zx/event.h>
@@ -1086,6 +1095,152 @@ TEST(ResourceSequenceNumberTest, ConcurrentKeepAliveAndSequenceNumberReads) {
     reader.join();
   }
   EXPECT_EQ(kMaxSeq, resource->sequence_number());
+}
+
+class CommandBufferValidationTest : public test::TestWithVkValidationLayer, public VulkanTester {
+ protected:
+  void SetUp() override {
+    TestWithVkValidationLayer::SetUp();
+    auto escher = test::GetEscher();
+    EXPECT_VK_SUCCESS(escher->vk_device().waitIdle());
+    EXPECT_TRUE(escher->Cleanup());
+  }
+
+  void TearDown() override {
+    auto escher = test::GetEscher();
+    EXPECT_VK_SUCCESS(escher->vk_device().waitIdle());
+    EXPECT_TRUE(escher->Cleanup());
+    TestWithVkValidationLayer::TearDown();
+  }
+};
+
+VK_TEST_F(CommandBufferValidationTest, BeginRenderPassWithRenderArea) {
+  auto escher = test::GetEscher();
+
+  RenderPassInfo rp_info;
+  rp_info.num_color_attachments = 1;
+  rp_info.color_attachment_infos[0] = RenderPassInfo::AttachmentInfo{
+      .format = vk::Format::eB8G8R8A8Unorm,
+      .swapchain_layout = vk::ImageLayout::eColorAttachmentOptimal,
+  };
+  rp_info.clear_attachments = 1u;
+  rp_info.store_attachments = 1u;
+  rp_info.op_flags = RenderPassInfo::kOptimalColorLayoutOp;
+  rp_info.clear_color[0].setFloat32({1.f, 0.f, 0.f, 1.f});
+
+  auto render_pass = escher->render_pass_cache()->ObtainRenderPass(rp_info, true);
+  ASSERT_TRUE(render_pass);
+  const vk::Extent2D granularity = render_pass->render_area_granularity();
+  const uint32_t gw = std::max(1u, granularity.width);
+  const uint32_t gh = std::max(1u, granularity.height);
+  const uint32_t tile_w = ((32u + gw - 1) / gw) * gw;
+  const uint32_t tile_h = ((32u + gh - 1) / gh) * gh;
+  const uint32_t fb_w = 4 * tile_w;
+  const uint32_t fb_h = 4 * tile_h;
+
+  TexturePtr color_tex = escher->NewAttachmentTexture(
+      vk::Format::eB8G8R8A8Unorm, fb_w, fb_h, 1, vk::Filter::eNearest,
+      vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst);
+  ASSERT_TRUE(color_tex);
+  color_tex->image()->set_swapchain_layout(vk::ImageLayout::eColorAttachmentOptimal);
+  rp_info.color_attachments[0] = color_tex;
+  RenderPassInfo::InitRenderPassAttachmentInfosFromImages(&rp_info);
+  render_pass = escher->render_pass_cache()->ObtainRenderPass(rp_info, true);
+  ASSERT_TRUE(render_pass);
+
+  auto framebuffer =
+      fxl::MakeRefCounted<impl::Framebuffer>(escher->resource_recycler(), render_pass, rp_info);
+  ASSERT_TRUE(framebuffer);
+
+  auto cb = CommandBuffer::NewForGraphics(escher, false);
+
+  // Pre-fill the attachment with solid blue so readback verifies that only the clipped
+  // `renderArea` rectangles are cleared to red and pixels outside remain untouched.
+  cb->ImageBarrier(color_tex->image(), vk::ImageLayout::eUndefined,
+                   vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits::eTopOfPipe,
+                   vk::AccessFlags(), vk::PipelineStageFlagBits::eTransfer,
+                   vk::AccessFlagBits::eTransferWrite);
+  const vk::ClearColorValue blue(std::array<float, 4>{0.f, 0.f, 1.f, 1.f});
+  const vk::ImageSubresourceRange subresource_range(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+  cb->vk().clearColorImage(color_tex->image()->vk(), vk::ImageLayout::eTransferDstOptimal, &blue, 1,
+                           &subresource_range);
+  cb->ImageBarrier(
+      color_tex->image(), vk::ImageLayout::eTransferDstOptimal,
+      vk::ImageLayout::eColorAttachmentOptimal, vk::PipelineStageFlagBits::eTransfer,
+      vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+      vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite);
+
+  const vk::Viewport expected_viewport(0.0f, 0.0f, static_cast<float>(fb_w),
+                                       static_cast<float>(fb_h), 0.0f, 1.0f);
+
+  // 1. Negative-origin oversized rect must clip to `[0, 0) + (tile_w, tile_h)` while keeping
+  // full-framebuffer viewport.
+  cb->BeginRenderPass(framebuffer, vk::Rect2D({-16, -8}, {tile_w + 16, tile_h + 8}));
+  EXPECT_EQ(VulkanTester::GetScissor(cb), vk::Rect2D({0, 0}, {tile_w, tile_h}));
+  EXPECT_EQ(VulkanTester::GetViewport(cb), expected_viewport);
+  cb->EndRenderPass();
+
+  // 2. Right/bottom overflow must clip to `[3 * tile_w, 3 * tile_h) + (tile_w, tile_h)`.
+  cb->BeginRenderPass(
+      framebuffer, vk::Rect2D({static_cast<int32_t>(3 * tile_w), static_cast<int32_t>(3 * tile_h)},
+                              {2 * tile_w, 2 * tile_h}));
+  EXPECT_EQ(VulkanTester::GetScissor(cb),
+            vk::Rect2D({static_cast<int32_t>(3 * tile_w), static_cast<int32_t>(3 * tile_h)},
+                       {tile_w, tile_h}));
+  EXPECT_EQ(VulkanTester::GetViewport(cb), expected_viewport);
+  cb->EndRenderPass();
+
+  // Read back the attachment to verify `vkBeginRenderPass()` actually clipped `renderArea`.
+  const vk::DeviceSize num_bytes = static_cast<vk::DeviceSize>(fb_w) * fb_h * 4u;
+  BufferPtr readback_buf = escher->buffer_cache()->NewHostBuffer(num_bytes);
+  ASSERT_TRUE(readback_buf);
+  cb->KeepAlive(readback_buf);
+  cb->ImageBarrier(color_tex->image(), vk::ImageLayout::eColorAttachmentOptimal,
+                   vk::ImageLayout::eTransferSrcOptimal,
+                   vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                   vk::AccessFlagBits::eColorAttachmentWrite, vk::PipelineStageFlagBits::eTransfer,
+                   vk::AccessFlagBits::eTransferRead);
+  vk::BufferImageCopy region;
+  region.bufferRowLength = fb_w;
+  region.bufferImageHeight = fb_h;
+  region.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+  region.imageSubresource.layerCount = 1;
+  region.imageExtent = vk::Extent3D(fb_w, fb_h, 1);
+  cb->vk().copyImageToBuffer(color_tex->image()->vk(), vk::ImageLayout::eTransferSrcOptimal,
+                             readback_buf->vk(), 1, &region);
+  cb->BufferBarrier(readback_buf, vk::PipelineStageFlagBits::eTransfer,
+                    vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eHost,
+                    vk::AccessFlagBits::eHostRead);
+
+  EXPECT_TRUE(cb->Submit(nullptr));
+  EXPECT_VK_SUCCESS(escher->vk_device().waitIdle());
+
+  const uint8_t* pixels = readback_buf->host_ptr();
+  ASSERT_NE(pixels, nullptr);
+  constexpr std::array<uint8_t, 4> kBgraRed = {0, 0, 255, 255};
+  constexpr std::array<uint8_t, 4> kBgraBlue = {255, 0, 0, 255};
+  uint32_t cleared_mismatches = 0;
+  uint32_t preserved_mismatches = 0;
+  for (uint32_t y = 0; y < fb_h; ++y) {
+    for (uint32_t x = 0; x < fb_w; ++x) {
+      const size_t idx = (static_cast<size_t>(y) * fb_w + x) * 4u;
+      const std::array<uint8_t, 4> px = {pixels[idx], pixels[idx + 1], pixels[idx + 2],
+                                         pixels[idx + 3]};
+      const bool in_cleared_area =
+          (x < tile_w && y < tile_h) || (x >= 3 * tile_w && y >= 3 * tile_h);
+      if (in_cleared_area) {
+        if (px != kBgraRed) {
+          ++cleared_mismatches;
+        }
+      } else {
+        if (px != kBgraBlue) {
+          ++preserved_mismatches;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(cleared_mismatches, 0U);
+  EXPECT_EQ(preserved_mismatches, 0U);
 }
 
 }  // namespace

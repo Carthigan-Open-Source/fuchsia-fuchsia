@@ -236,4 +236,24 @@ VK_TEST_F(RenderPassTest, LoadedDepthAttachmentHasNoExternalDependency) {
   EXPECT_TRUE(escher->Cleanup());
 }
 
+VK_TEST_F(RenderPassTest, CachesRenderAreaGranularity) {
+  auto escher = test::GetEscher();
+
+  RenderPassInfo info;
+  info.num_color_attachments = 1;
+  info.color_attachment_infos[0] = RenderPassInfo::AttachmentInfo{.format = kColorFormat};
+  info.clear_attachments = 1u;
+  info.store_attachments = 1u;
+  info.op_flags = RenderPassInfo::kOptimalColorLayoutOp;
+
+  auto render_pass = fxl::MakeRefCounted<impl::RenderPass>(escher->resource_recycler(), info);
+  const vk::Extent2D granularity = render_pass->render_area_granularity();
+  EXPECT_EQ(granularity, escher->vk_device().getRenderAreaGranularity(render_pass->vk()));
+  EXPECT_GT(granularity.width, 0u);
+  EXPECT_GT(granularity.height, 0u);
+
+  render_pass = nullptr;
+  EXPECT_TRUE(escher->Cleanup());
+}
+
 }  // namespace

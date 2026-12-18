@@ -52,6 +52,7 @@ cc_test_executable("unittests") {
     "//src/graphics/display/lib/coordinator-getter:client",
     "//src/lib/fsl",
     "//src/lib/testing/loop_fixture:gtest",
+    "//src/ui/lib/escher/test:vulkan_tester",
     "//src/ui/lib/escher/test/common:gtest_escher",
     "//src/ui/lib/escher/test/common:readback_fixtures",
     "//src/ui/scenic/lib/flatland:flatland_types",
