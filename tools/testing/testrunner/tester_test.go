@@ -3254,3 +3254,46 @@ func TestProcessTestResultRunnerFormat(t *testing.T) {
 		})
 	}
 }
+
+func TestFailureReason(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  runtests.TestStatus
+		timeout time.Duration
+		stderr  []string
+		want    string
+	}{
+		{
+			name:   "strips stack backtrace from caseStderr",
+			status: runtests.TestFailure,
+			stderr: []string{"thread 'main' panicked at foo.rs:1:1:\nassertion failed\nstack backtrace:\n   0: frame0\n   1: frame1"},
+			want:   "thread 'main' panicked at foo.rs:1:1:\nassertion failed",
+		},
+		{
+			name:    "TestAborted with backtrace-only stderr falls back to timeout message",
+			status:  runtests.TestAborted,
+			timeout: 5 * time.Second,
+			stderr:  []string{"stack backtrace:\n   0: frame0\n   1: frame1"},
+			want:    "test timed out after 5s",
+		},
+		{
+			name:   "passing test returns nil",
+			status: runtests.TestSuccess,
+			stderr: []string{"some output\nstack backtrace:\n   0: frame0"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := failureReason(tc.status, tc.timeout, tc.stderr...)
+			if tc.want == "" {
+				if fr != nil {
+					t.Errorf("failureReason() = %v, want nil", fr)
+				}
+				return
+			}
+			if fr == nil || len(fr.Errors) != 1 || fr.Errors[0] == nil || fr.Errors[0].Message != tc.want {
+				t.Errorf("failureReason() = %v, want message %q", fr, tc.want)
+			}
+		})
+	}
+}

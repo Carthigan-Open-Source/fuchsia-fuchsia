@@ -1205,10 +1205,8 @@ func failureReason(status runtests.TestStatus, timeout time.Duration, stderr ...
 		return nil
 	}
 	for _, s := range stderr {
-		if msg := strings.TrimSpace(s); msg != "" {
-			return &runtests.FailureReason{
-				Errors: []*runtests.FailureReasonError{{Message: msg}},
-			}
+		if fr := runtests.FailureReasonFromMessage(s); fr != nil {
+			return fr
 		}
 	}
 	if status == runtests.TestAborted {
@@ -1216,9 +1214,7 @@ func failureReason(status runtests.TestStatus, timeout time.Duration, stderr ...
 		if timeout > 0 {
 			msg = fmt.Sprintf("test timed out after %s", timeout)
 		}
-		return &runtests.FailureReason{
-			Errors: []*runtests.FailureReasonError{{Message: msg}},
-		}
+		return runtests.FailureReasonFromMessage(msg)
 	}
 	return nil
 }

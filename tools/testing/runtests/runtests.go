@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -353,10 +354,21 @@ type FailureReason struct {
 	TruncatedErrorsCount int32                 `json:"truncated_errors_count,omitempty"`
 }
 
-// FailureReasonFromMessage does not truncate message length so that full diagnostic output
-// is preserved in summary.json for debugging. Downstream consumers and uploaders (such as resultdb/lib.go)
-// are responsible for truncating error messages to meet specific RPC payload constraints.
+// stackBacktracePattern matches a standalone "stack backtrace" header line
+// (case-insensitive) so it and any following lines can be stripped from failure
+// reasons.
+var stackBacktracePattern = regexp.MustCompile(`(?im)^\s*stack backtrace:?\s*$`)
+
+// FailureReasonFromMessage strips any trailing stack backtrace (starting at a
+// standalone "stack backtrace" header line) and otherwise does not truncate
+// message length so diagnostic output is preserved in summary.json for
+// debugging. Downstream consumers and uploaders (such as resultdb/lib.go) are
+// responsible for truncating error messages to meet specific RPC payload
+// constraints.
 func FailureReasonFromMessage(message string) *FailureReason {
+	if loc := stackBacktracePattern.FindStringIndex(message); loc != nil {
+		message = message[:loc[0]]
+	}
 	msg := strings.TrimSpace(message)
 	if msg == "" {
 		return nil
