@@ -522,6 +522,42 @@ if (is_host) {
         if (defined(invoker.enable_process_leak_gate)) {
           enable_process_leak_gate = invoker.enable_process_leak_gate
         }
+        if (defined(invoker.enable_cpu_stress)) {
+          enable_cpu_stress = invoker.enable_cpu_stress
+        }
+        if (defined(invoker.cpu_load_threads)) {
+          cpu_load_threads = invoker.cpu_load_threads
+        }
+        if (defined(invoker.enable_memory_stress)) {
+          enable_memory_stress = invoker.enable_memory_stress
+        }
+        if (defined(invoker.memory_balloon_mib)) {
+          memory_balloon_mib = invoker.memory_balloon_mib
+        }
+        if (defined(invoker.memory_pressure_fraction)) {
+          memory_pressure_fraction = invoker.memory_pressure_fraction
+        }
+        if (defined(invoker.memory_balloon_min_mib)) {
+          memory_balloon_min_mib = invoker.memory_balloon_min_mib
+        }
+        if (defined(invoker.memory_balloon_max_mib)) {
+          memory_balloon_max_mib = invoker.memory_balloon_max_mib
+        }
+        if (defined(invoker.memory_churn_mib)) {
+          memory_churn_mib = invoker.memory_churn_mib
+        }
+        if (defined(invoker.memory_min_free_bytes_floor)) {
+          memory_min_free_bytes_floor = invoker.memory_min_free_bytes_floor
+        }
+        if (defined(invoker.enable_fs_stress)) {
+          enable_fs_stress = invoker.enable_fs_stress
+        }
+        if (defined(invoker.fs_stress_file_size_kb)) {
+          fs_stress_file_size_kb = invoker.fs_stress_file_size_kb
+        }
+        if (defined(invoker.fs_stress_dir)) {
+          fs_stress_dir = invoker.fs_stress_dir
+        }
         expected_usb_link_speed = "high"
       }
       local_config_source = "UsbDisconnectTestbed.yaml"
@@ -562,6 +598,25 @@ if (is_host) {
     timeout_secs = 115200
   }
 
+  _usb_soak_test("usb_soak_test_system_load") {
+    num_epochs = 3
+    epoch_duration_sec = 15
+    timeout_secs = 900
+    enable_cpu_stress = true
+    enable_memory_stress = true
+    enable_fs_stress = true
+  }
+
+  _usb_soak_test("usb_soak_test_30m_system_load") {
+    num_epochs = 6
+    epoch_duration_sec = 300
+    timeout_secs = 3600
+    enable_process_leak_gate = true
+    enable_cpu_stress = true
+    enable_memory_stress = true
+    enable_fs_stress = true
+  }
+
   python_host_test("test_cdc_stress_unit_test") {
     main_source = "test_cdc_stress_unit_test.py"
     sources = [ "test_cdc_stress.py" ]
@@ -600,6 +655,7 @@ group("soak_tests") {
     ":usb_soak_test_1h($host_toolchain)",
     ":usb_soak_test_24h($host_toolchain)",
     ":usb_soak_test_30m($host_toolchain)",
+    ":usb_soak_test_30m_system_load($host_toolchain)",
     ":usb_soak_test_6h($host_toolchain)",
   ]
 }
@@ -632,6 +688,7 @@ group("tests") {
     ":usb_reset_stress_test($host_toolchain)",
     ":usb_reset_test($host_toolchain)",
     ":usb_soak_test($host_toolchain)",
+    ":usb_soak_test_system_load($host_toolchain)",
     ":usb_virtual_disconnect_stress_test($host_toolchain)",
     ":usb_virtual_disconnect_test($host_toolchain)",
     "zero_function:tests($host_toolchain)",
