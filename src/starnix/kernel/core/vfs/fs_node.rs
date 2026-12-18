@@ -6468,9 +6468,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_set_attributes_enforces_selinux_setattr_on_noop_and_mutating_updates() {
         spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-            let policy_bytes =
-                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                    .to_vec();
+            let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
             security_server.set_enforcing(false);
             security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
@@ -6584,9 +6582,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_set_attributes_checks_selinux_before_dac() {
         spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-            let policy_bytes =
-                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                    .to_vec();
+            let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
             security_server.set_enforcing(false);
             security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 

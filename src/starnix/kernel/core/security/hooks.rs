@@ -4235,10 +4235,8 @@ mod tests {
     #[fuchsia::test]
     async fn container_namespace_access_allowed_without_fuchsia_ns_policy_rules() {
         spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-            let policy_without_fuchsia_ns = include_bytes!(
-                "../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-            )
-            .to_vec();
+            let policy_without_fuchsia_ns =
+                selinux_test_policies::BOUNDED_TRANSITION_POLICY.to_vec();
             security_server.set_enforcing(true);
             selinux_hooks::selinuxfs::selinuxfs_load_policy(
                 current_task,

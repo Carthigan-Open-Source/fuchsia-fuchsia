@@ -1890,9 +1890,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn setcurrent_bounds() {
-        const BINARY_POLICY: &[u8] = include_bytes!(
-            "../../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-        );
+        const BINARY_POLICY: &[u8] = selinux_test_policies::BOUNDED_TRANSITION_POLICY;
         const BOUNDED_CONTEXT: &[u8] = b"test_u:test_r:bounded_t:s0";
         const UNBOUNDED_CONTEXT: &[u8] = b"test_u:test_r:unbounded_t:s0";
 

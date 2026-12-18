@@ -974,8 +974,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_kernfs_init_security_labeling_and_errors() {
-        const POLICY: &[u8] =
-            include_bytes!("../../../../lib/selinux/testdata/micro_policies/hooks_tests_policy");
+        const POLICY: &[u8] = selinux_test_policies::HOOKS_TESTS_POLICY;
         spawn_kernel_with_selinux_and_run(async |task, security_server| {
             security::selinuxfs_load_policy(task, POLICY.to_vec()).unwrap();
             let fs = get_sysfs(task.kernel());

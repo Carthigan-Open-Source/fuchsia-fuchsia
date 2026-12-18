@@ -4452,9 +4452,7 @@ fn auth_basis_intersect_and_allows() {
 #[::fuchsia::test]
 async fn xattr_selinux_denials_precede_support_and_non_dir_default() {
     spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-        let policy_bytes =
-            include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                .to_vec();
+        let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
         security_server.set_enforcing(false);
         security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
@@ -5521,9 +5519,7 @@ async fn create_node_unlinks_child_on_posix_acl_init_failure() {
 #[::fuchsia::test]
 async fn create_node_unlinks_child_on_security_init_failure() {
     spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-        let policy_bytes =
-            include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                .to_vec();
+        let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
         security_server.set_enforcing(false);
         security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 

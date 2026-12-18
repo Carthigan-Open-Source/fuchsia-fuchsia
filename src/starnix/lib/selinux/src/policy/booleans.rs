@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn test_conditional_booleans() {
-        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/conditional_policy");
+        let policy_bytes = selinux_test_policies::CONDITIONAL_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let booleans = policy.conditional_booleans();

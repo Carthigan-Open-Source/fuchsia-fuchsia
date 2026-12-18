@@ -2,23 +2,19 @@
 # Copyright 2024 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-#
-################################################################################
-# WARNING: This script is currently not suitable for use in hermetic builds.   #
-# It depends on the SELinux utility, `checkpolicy`, which is not available in  #
-# the Fuchsia build.                                                           #
-################################################################################
-#
-# Known limitations:
-# - All output policies are `# handle_unknown deny`;
-# - Conditionals are supported, assuming standard formatting where `if (...) {`
-#   begins on the initial line and matching `}` closes the statement block.
+"""Merges SELinux policy fragments and optionally compiles them with checkpolicy.
+
+Known limitations:
+- Conditionals are supported, assuming standard formatting where `if (...) {`
+  begins on the initial line and matching `}` closes the statement block.
+"""
 
 import argparse
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Collection, Sequence
 
 # Merged policy files must not attempt to declare new initial SIDs, which have a fixed set of
@@ -145,36 +141,51 @@ def compile_text_policy_to_binary_policy(
     output_file_path: str,
     handle_unknown: str = "deny",
 ) -> None:
-    subprocess.run(
-        [
-            checkpolicy_executable_path,
-            "--mls",  # Enable Multi-Level Security.
-            "--sort",  # Sort ocontexts consistent with semanage behaviour.
-            "--optimize",  # Optimize out redundant rules.
-            "-c",
-            "33",
-            "--output",
-            output_file_path,
-            "--handle-unknown",
-            handle_unknown,
-            "-t",
-            "selinux",
-            input_file_path,
-        ],
-        check=True,
-    )
+    """Compiles a text SELinux policy to a binary policy using checkpolicy.
+
+    Captures stdout/stderr so expected libsepol warnings about unassigned
+    initial SIDs do not spam build output on success, while still forwarding
+    full diagnostics to stderr on failure.
+    """
+    cmd = [
+        checkpolicy_executable_path,
+        "--mls",  # Enable Multi-Level Security.
+        "--sort",  # Sort ocontexts consistent with semanage behaviour.
+        "--optimize",  # Optimize out redundant rules.
+        "-c",
+        "33",
+        "--output",
+        output_file_path,
+        "--handle-unknown",
+        handle_unknown,
+        "-t",
+        "selinux",
+        input_file_path,
+    ]
+    result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        if result.stdout:
+            sys.stderr.write(result.stdout)
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        raise subprocess.CalledProcessError(
+            result.returncode,
+            cmd,
+            output=result.stdout,
+            stderr=result.stderr,
+        )
 
 
 def merge_text_policies(
     initial_sids_path: str,
-    input_file_paths: list[str],
+    input_file_paths: Sequence[str],
     output_file_path: str,
     handle_unknown: str = "deny",
 ) -> None:
     # Accumulate lines of input from all `input_file_paths` and sort them.
     unsorted_input_lines = set()
     for input_path in input_file_paths:
-        with open(input_path) as input_file:
+        with open(input_path, encoding="utf-8") as input_file:
             unsorted_input_lines.update(extract_statements(input_file.read()))
     input_lines = sorted(unsorted_input_lines)
 
@@ -183,8 +194,8 @@ def merge_text_policies(
         raise ValueError("Policy attempts to define new initial SIDS")
 
     # Fetch the initial SIDs defined by the Reference Policy.
-    with open(initial_sids_path) as initial_sids_file:
-        initial_sids_lines = initial_sids_file.read().splitlines()
+    with open(initial_sids_path, encoding="utf-8") as sids_file:
+        initial_sids_lines = sids_file.read().splitlines()
 
     # Accumulate input lines grouped according to which statement pattern
     # they match. This step is required to ensure that `checkpolicy` will
@@ -228,73 +239,130 @@ def merge_text_policies(
             f"Expected policy with {expected_num_lines} from {input_file_paths}, but filtered policy contains {actual_num_lines} lines"
         )
 
-    with open(output_file_path, mode="w") as output_file:
+    with open(output_file_path, "w", encoding="utf-8") as output_file:
         # All policies must begin with a `# handle_unknown ...` clause. Tests
         # usually implement "default deny" and allow what is necessary.
         output_file.write(f"# handle_unknown {handle_unknown}\n")
 
-        for line in policy_lines_from_input_files:
-            output_file.write(f"{line}\n")
+        output_file.writelines(
+            f"{line}\n" for line in policy_lines_from_input_files
+        )
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Merge SELinux policy fragments."
+        description="Merge SELinux policy fragments and optionally compile them."
     )
     parser.add_argument(
-        "--initial-sids", required=True, help="Path to initial_sids file"
+        "--source",
+        help="Path to a standalone policy .conf file to compile directly.",
+    )
+    parser.add_argument(
+        "--initial-sids",
+        help="Path to initial_sids file (required when merging fragments).",
     )
     parser.add_argument(
         "--fragments-manifest",
-        help="Path to manifest file containing list of fragment paths (one per line)",
+        help="Path to manifest file containing list of fragment paths (one per line).",
     )
     parser.add_argument(
         "--inputs",
         nargs="*",
         default=[],
-        help="Direct policy fragment files",
+        help="Direct policy fragment files.",
+    )
+    parser.add_argument(
+        "--checkpolicy",
+        help="Path to checkpolicy binary. When set, compiles the policy to --output.",
     )
     parser.add_argument(
         "--output",
         required=True,
-        help="Path to write the merged policy .conf",
+        help="Path to write the output (.conf, or binary policy if --checkpolicy is set).",
     )
     parser.add_argument(
         "--handle-unknown",
         default="deny",
         choices=["allow", "deny", "reject"],
-        help="handle_unknown setting",
+        help="handle_unknown setting.",
     )
-    parser.add_argument("--depfile", help="Path to write Ninja depfile")
-    return parser.parse_args(argv)
+    parser.add_argument("--depfile", help="Path to write Ninja depfile.")
+    args = parser.parse_args(argv)
+
+    if args.source is not None:
+        if args.initial_sids or args.fragments_manifest or args.inputs:
+            parser.error(
+                "--source cannot be combined with --initial-sids, "
+                "--fragments-manifest, or --inputs"
+            )
+        if args.checkpolicy is None:
+            parser.error("--source requires --checkpolicy")
+    elif args.initial_sids is None:
+        parser.error("--initial-sids is required unless --source is specified")
+
+    return args
+
+
+def _write_depfile(
+    depfile_path: str, output_path: str, deps: Sequence[str]
+) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(depfile_path)), exist_ok=True)
+    with open(depfile_path, "w", encoding="utf-8") as f:
+        f.write(f"{output_path}: {' '.join(deps)}\n")
 
 
 def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
-
-    fragments = list(args.inputs)
-    if args.fragments_manifest is not None:
-        with open(args.fragments_manifest, encoding="utf-8") as f:
-            for line in f:
-                path = line.strip()
-                if path:
-                    fragments.append(path)
-
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    merge_text_policies(
-        args.initial_sids,
-        fragments,
-        args.output,
-        handle_unknown=args.handle_unknown,
-    )
 
-    if args.depfile:
-        os.makedirs(
-            os.path.dirname(os.path.abspath(args.depfile)), exist_ok=True
-        )
-        all_deps = [args.initial_sids] + sorted(set(fragments))
-        with open(args.depfile, mode="w", encoding="utf-8") as f:
-            f.write(f"{args.output}: {' '.join(all_deps)}\n")
+    try:
+        if args.source is not None:
+            compile_text_policy_to_binary_policy(
+                args.checkpolicy,
+                args.source,
+                args.output,
+                handle_unknown=args.handle_unknown,
+            )
+            if args.depfile:
+                _write_depfile(args.depfile, args.output, [args.source])
+            return 0
+
+        fragments = list(args.inputs)
+        if args.fragments_manifest is not None:
+            with open(args.fragments_manifest, encoding="utf-8") as f:
+                for line in f:
+                    path = line.strip()
+                    if path:
+                        fragments.append(path)
+
+        if args.checkpolicy is not None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                merged_path = os.path.join(tmpdir, "policy.conf")
+                merge_text_policies(
+                    args.initial_sids,
+                    fragments,
+                    merged_path,
+                    handle_unknown=args.handle_unknown,
+                )
+                compile_text_policy_to_binary_policy(
+                    args.checkpolicy,
+                    merged_path,
+                    args.output,
+                    handle_unknown=args.handle_unknown,
+                )
+        else:
+            merge_text_policies(
+                args.initial_sids,
+                fragments,
+                args.output,
+                handle_unknown=args.handle_unknown,
+            )
+
+        if args.depfile:
+            all_deps = [args.initial_sids] + sorted(set(fragments))
+            _write_depfile(args.depfile, args.output, all_deps)
+    except subprocess.CalledProcessError as e:
+        return e.returncode
 
     return 0
 

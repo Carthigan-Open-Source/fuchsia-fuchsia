@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/host_tests:host_shac_test.bzl", "host_shac_test")
@@ -9,23 +10,24 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
+py_binary(
+    name = "merge_policies",
+    srcs = ["merge_policies.py"],
+    main = "merge_policies.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/starnix/lib/selinux:__subpackages__"],
+)
+
 host_test_data_files(
     name = "merge_policies_testdata",
-    srcs = [
-        "//src/starnix/lib/selinux:testdata/scripts/merge_policies/a_policy.conf",
-        "//src/starnix/lib/selinux:testdata/scripts/merge_policies/b_policy.conf",
-        "//src/starnix/lib/selinux:testdata/scripts/merge_policies/golden_a_b_policy.conf",
-        "//src/starnix/lib/selinux:testdata/scripts/merge_policies/invalid_policy.conf",
-    ],
+    srcs = ["//src/starnix/lib/selinux/testdata:merge_policies_testdata"],
     dest_dir = "testdata/scripts/merge_policies",
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
 host_test_data_files(
     name = "merge_policies_initial_sids",
-    srcs = [
-        "//src/starnix/lib/selinux:testdata/policy/base/initial_sids",
-    ],
+    srcs = ["//src/starnix/lib/selinux/testdata:initial_sids"],
     dest_dir = "testdata/scripts/merge_policies",
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
@@ -48,18 +50,6 @@ host_py_test(
         ":merge_policies_initial_sids",
         ":merge_policies_testdata",
     ],
-)
-
-host_py_test(
-    name = "verify_or_compile_policy_test",
-    srcs = [
-        "merge_policies.py",
-        "verify_or_compile_policy.py",
-        "verify_or_compile_policy_test.py",
-    ],
-    imports = ["."],
-    main = "verify_or_compile_policy_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
 host_py_test(

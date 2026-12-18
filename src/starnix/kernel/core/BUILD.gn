@@ -270,10 +270,6 @@ rustc_library("core") {
       "arch/x64/vdso.rs",
     ]
   }
-  inputs = [
-    "//src/starnix/lib/selinux/testdata/micro_policies/hooks_tests_policy",
-    "//src/starnix/lib/selinux/testdata/policies/prebuilt/bounded_transition_policy",
-  ]
   if (compilation_mode != "release" ||
       starnix_enable_trace_and_debug_logs_in_release) {
     features = [ "debug_and_trace_logs_enabled" ]

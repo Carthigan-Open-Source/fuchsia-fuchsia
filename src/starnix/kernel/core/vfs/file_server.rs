@@ -3324,10 +3324,7 @@ mod tests {
                 async |proxy| {
                     // Load a policy that does not grant `setattr` to `kernel_t` on
                     // `unlabeled_file_t`.
-                    let policy_bytes = include_bytes!(
-                        "../../../lib/selinux/testdata/micro_policies/hooks_tests_policy"
-                    )
-                    .to_vec();
+                    let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
                     security_server.set_enforcing(true);
                     security::selinuxfs_load_policy(current_task, policy_bytes)
                         .expect("load policy");
@@ -4090,9 +4087,7 @@ mod tests {
             // `handle_file` reopens the served file with `OpenAccessCheck::skip`, so permissive
             // mode here is just for the initial permissive `get_attributes` check before we toggle
             // enforcing mode.
-            let policy_bytes =
-                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                    .to_vec();
+            let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
             security_server.set_enforcing(false);
             security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
@@ -6224,9 +6219,7 @@ mod tests {
                 .expect("open dir");
 
             // Load a policy that does not grant `open` to `kernel_t` on `unlabeled_file_t`.
-            let policy_bytes =
-                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                    .to_vec();
+            let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
             security_server.set_enforcing(false);
             security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 

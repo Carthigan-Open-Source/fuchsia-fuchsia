@@ -267,10 +267,6 @@ rustc_library(
             "arch/x64/vdso.rs",
         ],
     }),
-    compile_data = [
-        "//src/starnix/lib/selinux:testdata/micro_policies/hooks_tests_policy",
-        "//src/starnix/lib/selinux:testdata/policies/prebuilt/bounded_transition_policy",
-    ],
     # This is normally controlled on the starnix_logging crate, but controlling the
     # features here also allows the kernel to store debug-log-only information on
     # structs without paying any overhead in release.
@@ -435,7 +431,7 @@ rustc_library(
 rustc_test(
     name = "starnix_core_test",
     compile_data = [
-        "//src/starnix/lib/selinux:testdata/policies/aosp_sepolicy",
+        "//src/starnix/lib/selinux/testdata:policies/aosp_sepolicy",
     ],
     crate = ":core",
     crate_features = ["debug_and_trace_logs_enabled"] if (
@@ -459,6 +455,7 @@ rustc_test(
     deps = [
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fuchsia",
+        "//src/starnix/lib/selinux/testdata:selinux_test_policies",
         "//src/storage/fxfs/platform:fxfs-testing",
         "//src/storage/lib/storage_device",
         "//src/sys/time/testing/fake-wake-alarms:lib",

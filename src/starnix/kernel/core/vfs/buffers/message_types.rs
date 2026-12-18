@@ -827,10 +827,7 @@ mod tests {
             // and denies the transfer.
             let data = make_rights(current_task, 2);
 
-            let policy_bytes = include_bytes!(
-                "../../../../lib/selinux/testdata/micro_policies/hooks_tests_policy"
-            )
-            .to_vec();
+            let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
             security_server.set_enforcing(true);
             security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 

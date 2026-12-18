@@ -13,7 +13,6 @@ sepolicy_source_set("userspace_base_policy") {
 template("userspace_policy") {
   sepolicy_binary(target_name) {
     testonly = true
-    prebuilt = "prebuilt/$target_name"
     if (defined(invoker.deps)) {
       deps = invoker.deps
     } else {
@@ -211,7 +210,7 @@ userspace_policy("xattr_access_policy") {
 
 group("policies") {
   testonly = true
-  deps = [
+  public_deps = [
     ":anon_inode_policy",
     ":append_policy",
     ":audit_access_policy",

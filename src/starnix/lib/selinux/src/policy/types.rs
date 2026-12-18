@@ -530,9 +530,7 @@ mod tests {
 
         let mut cursor = PolicyCursor::new(&bytes);
         let parsed = Types::parse(&mut cursor).unwrap();
-        let policy =
-            Policy::parse(include_bytes!("../../testdata/policies/prebuilt/minimal_policy"))
-                .unwrap();
+        let policy = Policy::parse(selinux_test_policies::MINIMAL_POLICY).unwrap();
         // Verify get_by_id works and cyclic bounds are rejected during validation.
         let first = parsed.get_by_id(TypeId::new(NonZeroU16::new(1).unwrap())).unwrap();
         let second = parsed.get_by_id(first.bounded_by().unwrap()).unwrap();
@@ -591,9 +589,7 @@ mod tests {
 
     #[test]
     fn test_types_validate_rejects_invalid_aliases_and_attribute_bounds() {
-        let policy =
-            Policy::parse(include_bytes!("../../testdata/policies/prebuilt/minimal_policy"))
-                .unwrap();
+        let policy = Policy::parse(selinux_test_policies::MINIMAL_POLICY).unwrap();
         let parse_types = |primary_names_count: u32, items: &[Type]| {
             let mut bytes = Vec::new();
             let mut writer = PolicyWriter::new(PolicyVersion::V33, &mut bytes);
@@ -706,8 +702,7 @@ mod tests {
 
     #[test]
     fn test_validate_concrete_type_rejects_attribute() {
-        let policy_bytes =
-            include_bytes!("../../testdata/micro_policies/allow_a_t_b_attr_class0_perm0_policy");
+        let policy_bytes = selinux_test_policies::ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let concrete_id = policy.types().get_by_name(b"a_t").expect("look up a_t").id();

@@ -1,0 +1,393 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_embed_files.bzl", "rustc_embed_files")
+load("//src/starnix/lib/selinux:policy.bzl", "sepolicy_binary", "sepolicy_source_set")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "initial_sids",
+    srcs = ["policy/base/initial_sids"],
+    visibility = ["//src/starnix/lib/selinux:__subpackages__"],
+)
+
+filegroup(
+    name = "merge_policies_testdata",
+    srcs = [
+        "scripts/merge_policies/a_policy.conf",
+        "scripts/merge_policies/b_policy.conf",
+        "scripts/merge_policies/golden_a_b_policy.conf",
+        "scripts/merge_policies/invalid_policy.conf",
+    ],
+    visibility = ["//src/starnix/lib/selinux/scripts:__pkg__"],
+)
+
+# TODO(https://fxbug.dev/597839619): Move `policies/aosp_sepolicy` and the four
+# static files below into `selinux_test_policies` and remove both
+# `exports_files()` blocks once `rustc_embed_files()` handles same-package
+# source files.
+exports_files(
+    ["policies/aosp_sepolicy"],
+    visibility = ["//src/starnix/kernel/core:__pkg__"],
+)
+
+# TODO(https://fxbug.dev/597839619): Remove once `rustc_embed_files()` handles
+# same-package source files.
+exports_files(
+    [
+        "expectations/emulator",
+        "expectations/selinux_testsuite",
+        "policies/emulator",
+        "policies/selinux_testsuite",
+    ],
+    visibility = ["//src/starnix/lib/selinux:__pkg__"],
+)
+
+# LINT.IfChange
+# --- Base Policy Source Sets ---
+# Helper policy targets omit `testonly = True` because `rustc_embed_files()`
+# does not forward `testonly` to its internal codegen rule; the exported
+# `selinux_test_policies` library below is marked `testonly = True`.
+# TODO(https://fxbug.dev/597839619): Mark helper policy targets `testonly = True`
+# once `rustc_embed_files()` forwards `testonly`.
+
+sepolicy_source_set(
+    name = "kernel_classes",
+    srcs = [
+        "policy/base/kernel_classes.conf",
+        "policy/base/kernel_permissions.conf",
+    ],
+)
+
+sepolicy_source_set(
+    name = "mls",
+    srcs = ["policy/base/mls.conf"],
+)
+
+sepolicy_source_set(
+    name = "minimal_base_policy",
+    srcs = ["policy/base/minimal_base.conf"],
+    deps = [
+        ":kernel_classes",
+        ":mls",
+    ],
+)
+
+sepolicy_source_set(
+    name = "base_policy",
+    srcs = ["policy/base/filesystems.conf"],
+    deps = [":minimal_base_policy"],
+)
+
+# --- Composite Policies ---
+
+sepolicy_binary(
+    name = "allow_fork_policy",
+    srcs = [
+        "policies/allow_fork_policy.conf",
+        "policies/minimal_policy.conf",
+    ],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "bounded_transition_policy",
+    srcs = ["policies/bounded_transition_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "class_defaults_policy",
+    srcs = ["policies/class_defaults_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "conditional_policy",
+    srcs = ["policies/conditional_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "genfscon_policy",
+    srcs = ["policies/genfscon_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "genfscon_wildcard_policy",
+    srcs = ["policies/genfscon_wildcard_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "minimal_policy",
+    srcs = ["policies/minimal_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "range_transition_policy",
+    srcs = ["policies/range_transition_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "role_transition_not_allowed_policy",
+    srcs = ["policies/role_transition_not_allowed_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "role_transition_policy",
+    srcs = ["policies/role_transition_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "type_transition_policy",
+    srcs = ["policies/type_transition_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "with_additional_domain_policy",
+    srcs = [
+        "policies/minimal_policy.conf",
+        "policies/with_additional_domain_policy.conf",
+        "policies/with_unlabeled_access_domain_policy.conf",
+    ],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
+    name = "with_unlabeled_access_domain_policy",
+    srcs = [
+        "policies/minimal_policy.conf",
+        "policies/with_unlabeled_access_domain_policy.conf",
+    ],
+    deps = [":base_policy"],
+)
+
+# --- Handle Unknown Variants ---
+
+sepolicy_binary(
+    name = "handle_unknown_policy-allow",
+    srcs = ["policies/handle_unknown_policy.conf"],
+    handle_unknown = "allow",
+)
+
+sepolicy_binary(
+    name = "handle_unknown_policy-deny",
+    srcs = ["policies/handle_unknown_policy.conf"],
+    handle_unknown = "deny",
+)
+
+sepolicy_binary(
+    name = "handle_unknown_policy-reject",
+    srcs = ["policies/handle_unknown_policy.conf"],
+    handle_unknown = "reject",
+)
+
+# --- Standalone / Legacy Micro Policies (Single .conf file) ---
+
+sepolicy_binary(
+    name = "micro_allow_a_attr_b_attr_class0_perm0_policy",
+    src = "micro_policies/allow_a_attr_b_attr_class0_perm0_policy.conf",
+    output_name = "allow_a_attr_b_attr_class0_perm0_policy",
+)
+
+sepolicy_binary(
+    name = "micro_allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy",
+    src = "micro_policies/allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy.conf",
+    output_name = "allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy",
+)
+
+sepolicy_binary(
+    name = "micro_allow_a_t_b_attr_class0_perm0_policy",
+    src = "micro_policies/allow_a_t_b_attr_class0_perm0_policy.conf",
+    output_name = "allow_a_t_b_attr_class0_perm0_policy",
+)
+
+sepolicy_binary(
+    name = "micro_allow_a_t_b_t_class0_perm0_policy",
+    src = "micro_policies/allow_a_t_b_t_class0_perm0_policy.conf",
+    output_name = "allow_a_t_b_t_class0_perm0_policy",
+)
+
+sepolicy_binary(
+    name = "micro_allow_with_constraints_policy",
+    src = "micro_policies/allow_with_constraints_policy.conf",
+    output_name = "allow_with_constraints_policy",
+)
+
+sepolicy_binary(
+    name = "micro_allowxperm_policy",
+    src = "micro_policies/allowxperm_policy.conf",
+    output_name = "allowxperm_policy",
+)
+
+sepolicy_binary(
+    name = "micro_constraints_policy",
+    src = "micro_policies/constraints_policy.conf",
+    output_name = "constraints_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_no_defaults_policy",
+    src = "micro_policies/file_no_defaults_policy.conf",
+    output_name = "file_no_defaults_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_range_source_high_policy",
+    src = "micro_policies/file_range_source_high_policy.conf",
+    output_name = "file_range_source_high_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_range_source_low_high_policy",
+    src = "micro_policies/file_range_source_low_high_policy.conf",
+    output_name = "file_range_source_low_high_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_range_source_low_policy",
+    src = "micro_policies/file_range_source_low_policy.conf",
+    output_name = "file_range_source_low_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_range_target_high_policy",
+    src = "micro_policies/file_range_target_high_policy.conf",
+    output_name = "file_range_target_high_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_range_target_low_high_policy",
+    src = "micro_policies/file_range_target_low_high_policy.conf",
+    output_name = "file_range_target_low_high_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_range_target_low_policy",
+    src = "micro_policies/file_range_target_low_policy.conf",
+    output_name = "file_range_target_low_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_source_defaults_policy",
+    src = "micro_policies/file_source_defaults_policy.conf",
+    output_name = "file_source_defaults_policy",
+)
+
+sepolicy_binary(
+    name = "micro_file_target_defaults_policy",
+    src = "micro_policies/file_target_defaults_policy.conf",
+    output_name = "file_target_defaults_policy",
+)
+
+sepolicy_binary(
+    name = "micro_hooks_tests_policy",
+    src = "micro_policies/hooks_tests_policy.conf",
+    output_name = "hooks_tests_policy",
+)
+
+sepolicy_binary(
+    name = "micro_multiple_levels_and_categories_policy",
+    src = "micro_policies/multiple_levels_and_categories_policy.conf",
+    output_name = "multiple_levels_and_categories_policy",
+)
+
+sepolicy_binary(
+    name = "micro_no_allow_a_attr_b_attr_class0_perm0_policy",
+    src = "micro_policies/no_allow_a_attr_b_attr_class0_perm0_policy.conf",
+    output_name = "no_allow_a_attr_b_attr_class0_perm0_policy",
+)
+
+sepolicy_binary(
+    name = "micro_no_allow_a_t_b_attr_class0_perm0_policy",
+    src = "micro_policies/no_allow_a_t_b_attr_class0_perm0_policy.conf",
+    output_name = "no_allow_a_t_b_attr_class0_perm0_policy",
+)
+
+sepolicy_binary(
+    name = "micro_no_allow_a_t_b_t_class0_perm0_policy",
+    src = "micro_policies/no_allow_a_t_b_t_class0_perm0_policy.conf",
+    output_name = "no_allow_a_t_b_t_class0_perm0_policy",
+)
+
+sepolicy_binary(
+    name = "micro_security_context_tests_policy",
+    src = "micro_policies/security_context_tests_policy.conf",
+    output_name = "security_context_tests_policy",
+)
+
+sepolicy_binary(
+    name = "micro_security_server_tests_policy",
+    src = "micro_policies/security_server_tests_policy.conf",
+    output_name = "security_server_tests_policy",
+)
+
+rustc_embed_files(
+    name = "selinux_test_policies",
+    testonly = True,
+    crate_name = "selinux_test_policies",
+    edition = "2024",
+    files = {
+        ":allow_fork_policy": "ALLOW_FORK_POLICY",
+        ":bounded_transition_policy": "BOUNDED_TRANSITION_POLICY",
+        ":class_defaults_policy": "CLASS_DEFAULTS_POLICY",
+        ":conditional_policy": "CONDITIONAL_POLICY",
+        ":genfscon_policy": "GENFSCON_POLICY",
+        ":genfscon_wildcard_policy": "GENFSCON_WILDCARD_POLICY",
+        ":handle_unknown_policy-allow": "HANDLE_UNKNOWN_POLICY_ALLOW",
+        ":handle_unknown_policy-deny": "HANDLE_UNKNOWN_POLICY_DENY",
+        ":handle_unknown_policy-reject": "HANDLE_UNKNOWN_POLICY_REJECT",
+        ":minimal_policy": "MINIMAL_POLICY",
+        ":range_transition_policy": "RANGE_TRANSITION_POLICY",
+        ":role_transition_not_allowed_policy": "ROLE_TRANSITION_NOT_ALLOWED_POLICY",
+        ":role_transition_policy": "ROLE_TRANSITION_POLICY",
+        ":type_transition_policy": "TYPE_TRANSITION_POLICY",
+        ":with_additional_domain_policy": "WITH_ADDITIONAL_DOMAIN_POLICY",
+        ":with_unlabeled_access_domain_policy": "WITH_UNLABELED_ACCESS_DOMAIN_POLICY",
+        ":micro_allow_a_attr_b_attr_class0_perm0_policy": "ALLOW_A_ATTR_B_ATTR_CLASS0_PERM0_POLICY",
+        ":micro_allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy": "ALLOW_A_T_A1_ATTR_CLASS0_PERM0_A2_ATTR_CLASS0_PERM1_POLICY",
+        ":micro_allow_a_t_b_attr_class0_perm0_policy": "ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY",
+        ":micro_allow_a_t_b_t_class0_perm0_policy": "ALLOW_A_T_B_T_CLASS0_PERM0_POLICY",
+        ":micro_allow_with_constraints_policy": "ALLOW_WITH_CONSTRAINTS_POLICY",
+        ":micro_allowxperm_policy": "ALLOWXPERM_POLICY",
+        ":micro_constraints_policy": "CONSTRAINTS_POLICY",
+        ":micro_file_no_defaults_policy": "FILE_NO_DEFAULTS_POLICY",
+        ":micro_file_range_source_high_policy": "FILE_RANGE_SOURCE_HIGH_POLICY",
+        ":micro_file_range_source_low_high_policy": "FILE_RANGE_SOURCE_LOW_HIGH_POLICY",
+        ":micro_file_range_source_low_policy": "FILE_RANGE_SOURCE_LOW_POLICY",
+        ":micro_file_range_target_high_policy": "FILE_RANGE_TARGET_HIGH_POLICY",
+        ":micro_file_range_target_low_high_policy": "FILE_RANGE_TARGET_LOW_HIGH_POLICY",
+        ":micro_file_range_target_low_policy": "FILE_RANGE_TARGET_LOW_POLICY",
+        ":micro_file_source_defaults_policy": "FILE_SOURCE_DEFAULTS_POLICY",
+        ":micro_file_target_defaults_policy": "FILE_TARGET_DEFAULTS_POLICY",
+        ":micro_hooks_tests_policy": "HOOKS_TESTS_POLICY",
+        ":micro_multiple_levels_and_categories_policy": "MULTIPLE_LEVELS_AND_CATEGORIES_POLICY",
+        ":micro_no_allow_a_attr_b_attr_class0_perm0_policy": "NO_ALLOW_A_ATTR_B_ATTR_CLASS0_PERM0_POLICY",
+        ":micro_no_allow_a_t_b_attr_class0_perm0_policy": "NO_ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY",
+        ":micro_no_allow_a_t_b_t_class0_perm0_policy": "NO_ALLOW_A_T_B_T_CLASS0_PERM0_POLICY",
+        ":micro_security_context_tests_policy": "SECURITY_CONTEXT_TESTS_POLICY",
+        ":micro_security_server_tests_policy": "SECURITY_SERVER_TESTS_POLICY",
+        # TODO(https://fxbug.dev/597839619): Uncomment once `rustc_embed_files()`
+        # handles same-package source files, and remove `exports_files()` above.
+        # "expectations/emulator": "EXPECTATIONS_EMULATOR",
+        # "expectations/selinux_testsuite": "EXPECTATIONS_SELINUX_TESTSUITE",
+        # "policies/aosp_sepolicy": "AOSP_SEPOLICY",
+        # "policies/emulator": "POLICY_EMULATOR",
+        # "policies/selinux_testsuite": "POLICY_SELINUX_TESTSUITE",
+    },
+    visibility = [
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/lib/selinux:__pkg__",
+        "//src/starnix/modules/binderfs:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)

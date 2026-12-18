@@ -350,8 +350,7 @@ mod tests {
 
     #[test]
     fn compute_access_decision_role_transition() {
-        let policy_bytes =
-            include_bytes!("../../testdata/policies/prebuilt/role_transition_policy");
+        let policy_bytes = selinux_test_policies::ROLE_TRANSITION_POLICY;
         let index = parse_and_index(policy_bytes);
         let process_class = index.classes().get_by_name(b"process").expect("process class");
         let source = index
@@ -379,8 +378,7 @@ mod tests {
 
     #[test]
     fn compute_access_decision_role_transition_not_allowed() {
-        let policy_bytes =
-            include_bytes!("../../testdata/policies/prebuilt/role_transition_not_allowed_policy");
+        let policy_bytes = selinux_test_policies::ROLE_TRANSITION_NOT_ALLOWED_POLICY;
         let index = parse_and_index(policy_bytes);
         let process_class = index.classes().get_by_name(b"process").expect("process class");
         let source = index
@@ -408,8 +406,7 @@ mod tests {
 
     #[test]
     fn compute_access_decision_neveraudit() {
-        let policy_bytes =
-            include_bytes!("../../testdata/policies/prebuilt/handle_unknown_policy-deny");
+        let policy_bytes = selinux_test_policies::HANDLE_UNKNOWN_POLICY_DENY;
         let mut policy = Policy::parse_and_validate(policy_bytes);
         let context = policy
             .parse_security_context(b"user0:object_r:type0:s0".into())
@@ -483,9 +480,8 @@ mod tests {
         assert_eq!(process_xperms.auditallow, XpermsBitmap::NONE);
         assert_eq!(process_xperms.auditdeny, XpermsBitmap::NONE);
 
-        let allow_unknown_policy = Policy::parse_and_validate(include_bytes!(
-            "../../testdata/policies/prebuilt/handle_unknown_policy-allow"
-        ));
+        let allow_unknown_policy =
+            Policy::parse_and_validate(selinux_test_policies::HANDLE_UNKNOWN_POLICY_ALLOW);
         let allow_unknown_context = allow_unknown_policy
             .parse_security_context(b"user0:object_r:type0:s0".into())
             .expect("valid security context");
@@ -503,9 +499,8 @@ mod tests {
 
         // `handle_unknown_policy` has no `auditallow` or xperm rules; also verify against policies
         // with non-empty `auditallow` and `auditallowxperm` bitmaps before `set_neveraudit`.
-        let mut audit_policy = Policy::parse_and_validate(include_bytes!(
-            "../../testdata/micro_policies/security_server_tests_policy"
-        ));
+        let mut audit_policy =
+            Policy::parse_and_validate(selinux_test_policies::SECURITY_SERVER_TESTS_POLICY);
         let audit_context = audit_policy
             .parse_security_context(b"user0:object_r:test_audit_t:s0".into())
             .expect("valid test_audit_t security context");
@@ -530,9 +525,7 @@ mod tests {
         assert_eq!(suppressed_decision.auditdeny, AccessVector::NONE);
         assert_eq!(suppressed_decision.audit(), AccessVector::NONE);
 
-        let mut xperm_policy = Policy::parse_and_validate(include_bytes!(
-            "../../testdata/micro_policies/allowxperm_policy"
-        ));
+        let mut xperm_policy = Policy::parse_and_validate(selinux_test_policies::ALLOWXPERM_POLICY);
         let xperm_context = xperm_policy
             .parse_security_context(b"user0:object_r:type0:s0".into())
             .expect("valid type0 security context");
