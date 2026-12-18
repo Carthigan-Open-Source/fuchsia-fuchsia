@@ -45,14 +45,7 @@ def _process_counters(
     events: Sequence[trace_model.Event],
 ) -> Sequence[metrics.TestCaseResult]:
     """Runs SchedulerMetricsProcessor on a model containing only `events`."""
-    model = trace_model.Model(
-        processes=[
-            trace_model.Process(
-                pid=0, threads=[trace_model.Thread(tid=0, events=list(events))]
-            )
-        ],
-        scheduling_records={},
-    )
+    model = trace_model.Model.from_events(events)
     return scheduler.SchedulerMetricsProcessor().process_metrics(model)
 
 

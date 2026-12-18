@@ -366,38 +366,20 @@ class TraceUtilsTest(unittest.TestCase):
         p1_valid_dur.child_flows = (f1_start,)
         p2_valid_vsync.child_flows = (f1_end,)
 
-        model = trace_model.Model(
-            processes=[
-                trace_model.Process(
-                    1,
-                    "scenic",
-                    [
-                        trace_model.Thread(
-                            10,
-                            "main",
-                            [p1_early_dur, f0_start, p1_valid_dur, f1_start],
-                        )
-                    ],
-                ),
-                trace_model.Process(
-                    2,
-                    "display",
-                    [
-                        trace_model.Thread(
-                            20,
-                            "vsync",
-                            [
-                                p2_first_event,
-                                p2_early_vsync,
-                                f0_end,
-                                p2_valid_vsync,
-                                f1_end,
-                            ],
-                        )
-                    ],
-                ),
+        model = trace_model.Model.from_events(
+            [
+                p1_early_dur,
+                f0_start,
+                p1_valid_dur,
+                f1_start,
+                p2_first_event,
+                p2_early_vsync,
+                f0_end,
+                p2_valid_vsync,
+                f1_end,
             ],
-            scheduling_records={},
+            process_names={1: "scenic", 2: "display"},
+            thread_names={10: "main", 20: "vsync"},
         )
 
         common_start = trace_utils.get_common_process_start_time(
