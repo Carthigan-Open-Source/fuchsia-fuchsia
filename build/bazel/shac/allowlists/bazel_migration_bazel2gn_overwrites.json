@@ -306,6 +306,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "tools/virtual_device/BUILD.bazel",
+            "targets": [
+                "proto"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "zircon/system/ulib/bitmap/BUILD.bazel",
             "targets": [
                 "bitmap"
