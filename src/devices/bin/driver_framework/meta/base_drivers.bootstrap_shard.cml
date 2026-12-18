@@ -140,6 +140,18 @@
             dependency: "weak",
         },
         {
+            // Base drivers are loaded from blobs, so storage is already running
+            // before they start; routing the modem block partition group from
+            // fshost does not create a dependency cycle.
+            directory: "block",
+            from: "#fshost",
+            as: "block_modem",
+            to: "#base-drivers",
+            subdir: "modem",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+        {
             service: [
                 "fuchsia.gpu.magma.Service",
                 "fuchsia.hardware.backlight.Service",
