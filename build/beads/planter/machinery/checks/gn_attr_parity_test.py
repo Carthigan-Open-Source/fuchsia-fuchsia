@@ -398,6 +398,125 @@ class GnAttrParityTestArgsTest(unittest.TestCase):
             msg = str(findings[0]["message"])
             self.assertIn('args = ["--strict", "--verbose"]', msg)
 
+    def test_unescapes_make_variable_dollar_in_test_args(self) -> None:
+        pkg = "tools/example"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    f"{pkg}/BUILD.gn": (
+                        "if (is_host) {\n"
+                        '  go_test("example_test") {\n'
+                        "    args = [\n"
+                        '      "-test.run",\n'
+                        r'      "^TestExample\$",' + "\n"
+                        '      "-flag",\n'
+                        "    ]\n"
+                        "  }\n"
+                        "}\n"
+                    ),
+                    f"{pkg}/example_test.go": "package example\n",
+                },
+            )
+            _write_file(tmpdir, f"{pkg}/BUILD.gn", self._migrated_gn(pkg))
+            _write_file(
+                tmpdir,
+                f"{pkg}/BUILD.bazel",
+                (
+                    HEADER
+                    + 'load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")\n\n'
+                    + "host_go_test(\n"
+                    + '    name = "example_test",\n'
+                    + '    srcs = ["example_test.go"],\n'
+                    + "    test_args = [\n"
+                    + '        "-test.run",\n'
+                    + '        "^TestExample$$",\n'
+                    + '        "-flag",\n'
+                    + "    ],\n"
+                    + ")\n"
+                ),
+            )
+            self.assertEqual(_test_args_findings(tmpdir, pkg, base), [])
+
+            _write_file(
+                tmpdir,
+                f"{pkg}/BUILD.bazel",
+                (
+                    HEADER
+                    + 'load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")\n\n'
+                    + "host_go_test(\n"
+                    + '    name = "example_test",\n'
+                    + '    srcs = ["example_test.go"],\n'
+                    + "    test_args = [\n"
+                    + '        "-test.run",\n'
+                    + '        "^TestOther$$",\n'
+                    + '        "-flag",\n'
+                    + "    ],\n"
+                    + ")\n"
+                ),
+            )
+            findings = _test_args_findings(tmpdir, pkg, base)
+            self.assertEqual(len(findings), 1, findings)
+
+    def test_unescapes_make_variable_dollar_in_args(self) -> None:
+        pkg = "tools/example"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    f"{pkg}/BUILD.gn": (
+                        'rustc_test("example_test") {\n'
+                        '  sources = [ "src/lib.rs" ]\n'
+                        "  args = [\n"
+                        '    "--",\n'
+                        r'    "^TestExample\$",' + "\n"
+                        '    "-flag",\n'
+                        "  ]\n"
+                        "}\n"
+                    ),
+                    f"{pkg}/src/lib.rs": "",
+                },
+            )
+            _write_file(tmpdir, f"{pkg}/BUILD.gn", self._migrated_gn(pkg))
+            _write_file(
+                tmpdir,
+                f"{pkg}/BUILD.bazel",
+                (
+                    HEADER
+                    + 'load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")\n\n'
+                    + "rustc_test(\n"
+                    + '    name = "example_test",\n'
+                    + '    srcs = ["src/lib.rs"],\n'
+                    + "    args = [\n"
+                    + '        "--",\n'
+                    + '        "^TestExample$$",\n'
+                    + '        "-flag",\n'
+                    + "    ],\n"
+                    + ")\n"
+                ),
+            )
+            self.assertEqual(_test_args_findings(tmpdir, pkg, base), [])
+
+            _write_file(
+                tmpdir,
+                f"{pkg}/BUILD.bazel",
+                (
+                    HEADER
+                    + 'load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")\n\n'
+                    + "rustc_test(\n"
+                    + '    name = "example_test",\n'
+                    + '    srcs = ["src/lib.rs"],\n'
+                    + "    args = [\n"
+                    + '        "--",\n'
+                    + '        "^TestOther$$",\n'
+                    + '        "-flag",\n'
+                    + "    ],\n"
+                    + ")\n"
+                ),
+            )
+            findings = _test_args_findings(tmpdir, pkg, base)
+            self.assertEqual(len(findings), 1, findings)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -378,8 +378,16 @@ class BuildVerificationTest(unittest.TestCase):
                 'host_test(name = "selected_test")\n'
                 'host_test(name = "excluded_test")\n'
                 'host_test(name = "manual_test", tags = ["manual"])\n'
-                # host_rustc_test doesn't forward tags, so patterns still find it.
+                # host_rustc_test, wrap_host_rust_test,
+                # define_and_wrap_host_rust_test, and host_go_test forward tags
+                # to host_test, so recursive patterns ignore them.
                 'host_rustc_test(name = "manual_rust_test", tags = ["manual"])\n'
+                'wrap_host_rust_test(name = "manual_wrap_rust_test", binary_name = "b", tags = ["manual"])\n'
+                'define_and_wrap_host_rust_test(name = "manual_define_wrap_rust_test", rust_test_rule = rustc_test, visibility = [], tags = ["manual"])\n'
+                'host_go_test(name = "manual_go_test", tags = ["manual"])\n'
+                # host_cc_test doesn't forward tags to host_test, so patterns
+                # still find it.
+                'host_cc_test(name = "manual_cc_test", tags = ["manual"])\n'
                 'fx_test(name = "device_test")\n',
                 encoding="utf-8",
             )
@@ -418,7 +426,7 @@ class BuildVerificationTest(unittest.TestCase):
                 exported,
                 {
                     "//src/foo:selected_test",
-                    "//src/foo:manual_rust_test",
+                    "//src/foo:manual_cc_test",
                     "//src/foo:device_test",
                 },
             )
@@ -1095,10 +1103,6 @@ class BuildVerificationTest(unittest.TestCase):
                 out_fail_wild,
             )
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_jiri_skew_reused_cache_still_flags_gn_test_footer(self) -> None:
         script = _CHECKS_DIR / "build_verification.sh"
         with tempfile.TemporaryDirectory() as tmp:
@@ -1328,6 +1332,96 @@ if __name__ == "__main__":
                 any("Note: no Bazel build steps" in m for m in pre_msgs4),
                 pre_msgs4,
             )
+
+    def test_skips_custom_env_and_manual_host_tests_in_bazel_test_host(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            log_file = repo / "fx_calls.log"
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n"
+                f'if [[ "$1" == bazel && "$2" == test ]]; then\n'
+                f'  printf "%s\\n" "$@" >> "{log_file}"\n'
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "BUILD.gn").write_text(
+                'source_set("foo") {}\n', encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+
+            (repo / "src" / "BUILD.bazel").write_text(
+                'load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")\n'
+                'load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")\n'
+                'host_go_test(name = "plain_test", srcs = ["a_test.go"])\n'
+                'host_go_test(name = "empty_env_test", srcs = ["a_test.go"], environments = [])\n'
+                'host_go_test(name = "custom_env_test", srcs = ["a_test.go"], environments = [":custom_env"])\n'
+                'host_go_test(name = "manual_test", srcs = ["a_test.go"], tags = ["manual"])\n'
+                # host_cc_test doesn't forward tags to host_test, so a manual
+                # tag on it still gets selected and should still run.
+                'host_cc_test(name = "manual_cc_test", srcs = ["a_test.cc"], tags = ["manual"])\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "a_test.go").write_text(
+                "package a\n", encoding="utf-8"
+            )
+            (repo / "src" / "a_test.cc").write_text("", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src\n\n"
+                    "Test: fx bazel test --config=host //src:plain_test //src:empty_env_test //src:manual_cc_test\n"
+                    "Change-Id: I1234567890abcdef1234567890abcdef12345684\n",
+                ],
+                cwd=repo,
+                check=True,
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "src",
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_BUILD_NO_REUSE": "1",
+            }
+            subprocess.check_output(
+                ["bash", str(script)], env=run_env, text=True
+            )
+            logged = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertIn("//src:plain_test", logged)
+            self.assertIn("//src:empty_env_test", logged)
+            self.assertIn("//src:manual_cc_test", logged)
+            self.assertNotIn("//src:custom_env_test", logged)
+            self.assertNotIn("//src:manual_test", logged)
 
 
 if __name__ == "__main__":

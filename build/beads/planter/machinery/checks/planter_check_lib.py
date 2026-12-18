@@ -72,16 +72,20 @@ HOST_TEST_RULES = {
 }
 # The subset that passes `tags` on to the discovered target, so that tagging them
 # "manual" keeps recursive patterns from selecting them. The other macros (e.g.
-# host_rustc_test, host_go_test, host_cc_test) need an `exclude_tests` entry instead.
+# host_cc_test) need an `exclude_tests` entry instead.
 MANUAL_TAG_FORWARDING_TEST_RULES = {
+    "define_and_wrap_host_rust_test",
     "driver_bind_bytecode_test",
     "fuzzer_package",
     "fx_bootfs_test",
     "fx_test",
     "fx_unittest_package",
+    "host_go_test",
     "host_py_test",
+    "host_rustc_test",
     "host_test",
     "python_mobly_test",
+    "wrap_host_rust_test",
 }
 
 GN_NON_TARGET_KEYWORDS = {

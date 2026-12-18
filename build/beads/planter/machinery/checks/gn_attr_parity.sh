@@ -2574,10 +2574,18 @@ def check_test_args_parity(
         has_skip = _bazel_call_has_skip(bt_val, bazel_lines)
         if brule == "rustc_test":
             bazel_rustc_test_skips[bname] = has_skip
-        b_args = (
-            eval_starlark(bkws.get("test_args"), top_vars)
-            + eval_starlark(bkws.get("args"), top_vars)
-        )
+        # `host_test` runs `ctx.expand_make_variables` on `test_args`
+        # (//build/bazel/rules/host_tests/host_test_impl.bzl), and Bazel's
+        # built-in `args` attribute also expands Make variables, so literal `$`
+        # must be written as `$$` in BUILD.bazel. Normalize `$$` -> `$` before
+        # comparing against GN `args` (which already unescapes `\$`).
+        b_args = [
+            a.replace("$$", "$")
+            for a in (
+                eval_starlark(bkws.get("test_args"), top_vars)
+                + eval_starlark(bkws.get("args"), top_vars)
+            )
+        ]
         wrapped_bins = [
             s.split(":")[-1].strip()
             for s in (

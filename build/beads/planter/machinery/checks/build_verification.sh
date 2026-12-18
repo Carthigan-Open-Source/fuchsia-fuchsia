@@ -807,14 +807,31 @@ for d in bazel_dirs:
         manual = isinstance(tags, ast.List) and any(
             isinstance(t, ast.Constant) and t.value == "manual" for t in tags.elts
         )
+        envs = kws.get("environments")
+        has_custom_environments = envs is not None and not (
+            (isinstance(envs, ast.List) and not envs.elts)
+            or (isinstance(envs, ast.Constant) and envs.value is None)
+        )
         if fn in BAZEL_HOST_TEST_RULES:
             lbl = f"//{d}:{tname}"
-            # python_mobly_test() is an E2E test that needs a Fuchsia device, which
-            # `bazel test --config=host --config=remote` doesn't have, so only check that
-            # it reaches tests.json.
+            # python_mobly_test() is an E2E test that needs a Fuchsia device,
+            # and host tests with explicit `environments` (e.g., a Swarming
+            # service_account or custom infra dimensions) cannot run under
+            # `bazel test --config=host --config=remote`, so only check that
+            # they reach tests.json. Targets tagged `manual` are also skipped
+            # here (as opt-out targets), and are only expected in tests.json
+            # below when explicitly selected by a suite (for rules that
+            # forward `tags`).
+            forwarded_manual = (
+                manual and fn in _pcl.MANUAL_TAG_FORWARDING_TEST_RULES
+                if _pcl
+                else False
+            )
             if (
                 d in test_bazel_dirs_set
                 and fn != "python_mobly_test"
+                and not forwarded_manual
+                and not has_custom_environments
                 and lbl not in host_test_targets
             ):
                 host_test_targets.append(lbl)
