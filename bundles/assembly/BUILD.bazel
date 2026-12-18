@@ -2420,7 +2420,7 @@ assembly_input_bundle(
         # Activity
         "//src/sys/activity:activity",
         # Memory pressure monitoring
-        "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
+        "//src/memory/pressure_signaler:pressure_signaler",
         # Security
         "//src/security/bin/root_ssl_certificates",
         "//src/security/bin/google_root_ssl_certificates",

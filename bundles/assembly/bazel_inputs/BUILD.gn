@@ -689,7 +689,6 @@ group("common_standard") {
     "//bundles/assembly/bazel_inputs/src/diagnostics/persistence:diagnostics-persistence",
     "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
     "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
-    "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
   ]
 }
 
