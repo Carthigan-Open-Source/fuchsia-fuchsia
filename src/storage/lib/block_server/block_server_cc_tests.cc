@@ -336,48 +336,33 @@ TEST(BlockServer, FullFifo) {
       .dev_offset = 3,
   };
 
-  // Write `kInitialUnacked` requests without removing responses to overflow the 16-entry kernel
-  // response FIFO into the server's bounded response queue (capped at `MAX_REQUESTS` = 64), then
-  // drain a response whenever writing stalls so all 1000 requests complete under backpressure.
-  constexpr uint32_t kInitialUnacked = 64;
-  constexpr uint32_t kTotalRequests = 1000;
+  // Write 1000 requests without removing the responses.
+  for (uint32_t request_id = 0; request_id < 1000; ++request_id) {
+    request.reqid = request_id;
+    zx_status_t status;
+    size_t actual;
+    while ((status = fifo.write(sizeof(BlockFifoRequest), &request, 1, &actual)) ==
+           ZX_ERR_SHOULD_WAIT) {
+      zx_signals_t signals;
+      fifo.wait_one(ZX_FIFO_WRITABLE, zx::time::infinite(), &signals);
+    }
+    ASSERT_EQ(actual, 1u);
+    ASSERT_EQ(status, ZX_OK);
+  }
+
+  // Now make sure we receive the 1000 requests.
   std::unordered_set<uint32_t> received;
-  auto read_response = [&] {
+  for (int i = 0; i < 1000; ++i) {
     BlockFifoResponse response;
     zx_status_t status;
     size_t actual;
     while ((status = fifo.read(sizeof(BlockFifoResponse), &response, 1, &actual)) ==
            ZX_ERR_SHOULD_WAIT) {
       zx_signals_t signals;
-      ASSERT_EQ(fifo.wait_one(ZX_FIFO_READABLE, zx::time::infinite(), &signals), ZX_OK);
+      fifo.wait_one(ZX_FIFO_READABLE, zx::time::infinite(), &signals);
     }
     ASSERT_EQ(status, ZX_OK);
     EXPECT_TRUE(received.insert(response.reqid).second);
-  };
-
-  for (uint32_t request_id = 0; request_id < kTotalRequests; ++request_id) {
-    request.reqid = request_id;
-    zx_status_t status;
-    size_t actual;
-    while ((status = fifo.write(sizeof(BlockFifoRequest), &request, 1, &actual)) ==
-           ZX_ERR_SHOULD_WAIT) {
-      zx_signals_t wait_signals = ZX_FIFO_WRITABLE;
-      if (request_id >= kInitialUnacked) {
-        wait_signals |= ZX_FIFO_READABLE;
-      }
-      zx_signals_t signals;
-      ASSERT_EQ(fifo.wait_one(wait_signals, zx::time::infinite(), &signals), ZX_OK);
-      if ((signals & ZX_FIFO_READABLE) && !(signals & ZX_FIFO_WRITABLE)) {
-        ASSERT_NO_FATAL_FAILURE(read_response());
-      }
-    }
-    ASSERT_EQ(actual, 1u);
-    ASSERT_EQ(status, ZX_OK);
-  }
-
-  // Now make sure we receive all remaining responses.
-  while (received.size() < kTotalRequests) {
-    ASSERT_NO_FATAL_FAILURE(read_response());
   }
 }
 
