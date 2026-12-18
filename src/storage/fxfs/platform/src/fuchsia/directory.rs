@@ -1410,8 +1410,7 @@ impl VfsDirectory for FxDirectory {
                     Ok(iter) => iter,
                     Err(e) => {
                         error!(error:? = e; "Failed to iterate directory for watch");
-                        // TODO(https://fxbug.dev/294073384): This really should close the watcher
-                        // connection with an epitaph so that the watcher knows.
+                        controller.close();
                         return;
                     }
                 };
@@ -1427,6 +1426,7 @@ impl VfsDirectory for FxDirectory {
                     }
                     if let Err(e) = iter.advance().await {
                         error!(error:? = e; "Failed to iterate directory for watch");
+                        controller.close();
                         return;
                     }
                 }
@@ -1460,12 +1460,16 @@ mod tests {
     use fidl::endpoints::{ClientEnd, Proxy, create_proxy};
     use fidl_fuchsia_io as fio;
     use fuchsia_async as fasync;
-    use fuchsia_fs::directory::{DirEntry, DirentKind, WatchEvent, WatchMessage, Watcher};
+    use fuchsia_fs::directory::{
+        DirEntry, DirentKind, WatchEvent, WatchMessage, Watcher, WatcherStreamError,
+    };
     use fuchsia_fs::file;
     use futures::{StreamExt, join};
     use fxfs::filesystem::SyncOptions;
-    use fxfs::object_store::transaction::{LockKey, lock_keys};
-    use fxfs::object_store::{MAX_INLINE_XATTR_SIZE, ObjectKey, ObjectValue, Timestamp};
+    use fxfs::object_store::transaction::{LockKey, Mutation, Options, lock_keys};
+    use fxfs::object_store::{
+        MAX_INLINE_XATTR_SIZE, ObjectDescriptor, ObjectKey, ObjectValue, Timestamp,
+    };
     use fxfs_crypt_common::CryptBase;
     use fxfs_crypto::{FSCRYPT_PADDING, WrappingKeyId};
     use std::os::fd::AsRawFd;
@@ -7220,6 +7224,104 @@ mod tests {
         // Release the directory lock so the EXISTING task resumes; it must exit gracefully
         // without hitting a debug panic when sending to the disconnected controller.
         drop(write_guard);
+        fixture.close().await;
+    }
+
+    #[test_case(true; "iter_error")]
+    #[test_case(false; "advance_error")]
+    #[fuchsia::test]
+    async fn test_watch_initial_iteration_error_closes_watcher(corrupt_first_entry: bool) {
+        let fixture = TestFixture::new().await;
+        let crypt: Arc<CryptBase> = fixture.crypt().unwrap();
+        crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).expect("Failed to add key");
+        let root = fixture.root();
+
+        let dir = create_encrypted_dir(root, "enc", WRAPPING_KEY_ID).await;
+
+        if !corrupt_first_entry {
+            let file = open_file_checked(
+                &dir,
+                "foo",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            close_file_checked(file).await;
+        }
+
+        let (_mutable, immutable) = dir
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let dir_id = immutable.id.unwrap();
+
+        // Inject an encrypted child with an invalid ciphertext length (254 bytes is neither a
+        // multiple of FSCRYPT_PADDING nor MAX_FILENAME_LEN, so decryption always fails, and
+        // `[0xff; 254]` sorts strictly after any valid 16-byte ciphertext for `"foo"`).
+        let store = fixture.volume().volume().store();
+        let bad_key = ObjectKey::encrypted_child(dir_id, vec![0xff; 254], None);
+        let mut txn = store
+            .filesystem()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dir_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        txn.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                bad_key.clone(),
+                ObjectValue::child(999, ObjectDescriptor::File),
+            ),
+        );
+        txn.commit().await.expect("commit failed");
+
+        let mut watcher = Watcher::new(&dir).await.expect("Watcher::new failed");
+        if !corrupt_first_entry {
+            assert_watch_event(&mut watcher, WatchEvent::EXISTING, ".").await;
+            assert_watch_event(&mut watcher, WatchEvent::EXISTING, "foo").await;
+        }
+        assert_matches!(
+            watcher.next().await,
+            Some(Err(WatcherStreamError::ChannelRead(zx::Status::PEER_CLOSED)))
+        );
+        assert_matches!(watcher.next().await, None);
+
+        // The watcher controller must have been unregistered before closing the channel.
+        let dir_node = fixture
+            .volume()
+            .volume()
+            .cache()
+            .get(dir_id)
+            .expect("dir not in cache")
+            .into_any()
+            .downcast::<FxDirectory>()
+            .expect("node is not FxDirectory");
+        assert!(dir_node.watchers.lock().is_empty());
+        drop(dir_node);
+
+        // Remove the injected bad entry so teardown fsck passes cleanly.
+        let mut txn = store
+            .filesystem()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dir_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        txn.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(bad_key, ObjectValue::None),
+        );
+        txn.commit().await.expect("commit failed");
+
+        drop(watcher);
+        close_dir_checked(dir).await;
         fixture.close().await;
     }
 

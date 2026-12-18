@@ -102,6 +102,7 @@ mod tests {
     use crate::directory::dirents_sink::Sealed;
     use crate::directory::entry::{EntryInfo, GetEntryInfo};
     use crate::directory::traversal_position::TraversalPosition;
+    use crate::directory::watchers::event_producers::SingleNameEventProducer;
     use crate::node::Node;
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
@@ -294,5 +295,100 @@ mod tests {
         let mut producer = CountingProducer { remaining: 3, buffers_produced: 0 };
         assert!(!controller.send_event(&mut producer));
         assert_eq!(producer.buffers_produced, 1);
+    }
+
+    #[fuchsia::test]
+    fn test_controller_close() {
+        let mut executor = fasync::TestExecutor::new();
+        let directory = FakeDirectory::new();
+        #[cfg(feature = "fdomain")]
+        let client_domain = fdomain_local::local_client_empty();
+
+        #[cfg(feature = "fdomain")]
+        let (client, server) = client_domain.create_endpoints::<fio::DirectoryWatcherMarker>();
+        #[cfg(not(feature = "fdomain"))]
+        let (client, server) = flex_client::fidl::create_endpoints::<fio::DirectoryWatcherMarker>();
+
+        #[cfg(feature = "fdomain")]
+        let scope = ExecutionScope::new(client_domain.clone());
+        #[cfg(not(feature = "fdomain"))]
+        let scope = ExecutionScope::new();
+
+        let controller = directory
+            .0
+            .lock()
+            .watchers
+            .add(
+                scope,
+                directory.clone(),
+                fio::WatchMask::EXISTING | fio::WatchMask::ADDED | fio::WatchMask::IDLE,
+                server.into(),
+            )
+            .clone();
+        assert!(!directory.0.lock().remove_called);
+        assert_eq!(directory.0.lock().watchers.0.len(), 1);
+
+        controller.close();
+        // Sending a concurrent directory event before the watcher task processes `close()` must
+        // neither hit a debug assertion nor be written to the client channel.
+        directory.0.lock().watchers.send_event(&mut SingleNameEventProducer::added("foo"));
+        // Calling `close()` more than once must be a harmless no-op.
+        controller.close();
+
+        let _ = executor.run_until_stalled(&mut std::future::pending::<()>());
+        assert!(directory.0.lock().remove_called);
+        assert!(directory.0.lock().watchers.is_empty());
+
+        let mut buf = zx::MessageBuf::new();
+        assert_eq!(client.channel().read(&mut buf), Err(Status::PEER_CLOSED));
+
+        // Subsequent operations on the closed controller must be harmless no-ops.
+        controller.close();
+        assert!(!controller.send_event(&mut SingleNameEventProducer::idle()));
+    }
+
+    #[fuchsia::test]
+    fn test_controller_close_after_partial_events() {
+        let mut executor = fasync::TestExecutor::new();
+        let directory = FakeDirectory::new();
+        #[cfg(feature = "fdomain")]
+        let client_domain = fdomain_local::local_client_empty();
+
+        #[cfg(feature = "fdomain")]
+        let (client, server) = client_domain.create_endpoints::<fio::DirectoryWatcherMarker>();
+        #[cfg(not(feature = "fdomain"))]
+        let (client, server) = flex_client::fidl::create_endpoints::<fio::DirectoryWatcherMarker>();
+
+        #[cfg(feature = "fdomain")]
+        let scope = ExecutionScope::new(client_domain.clone());
+        #[cfg(not(feature = "fdomain"))]
+        let scope = ExecutionScope::new();
+
+        let controller = directory
+            .0
+            .lock()
+            .watchers
+            .add(
+                scope,
+                directory.clone(),
+                fio::WatchMask::EXISTING | fio::WatchMask::IDLE,
+                server.into(),
+            )
+            .clone();
+
+        assert!(controller.send_event(&mut SingleNameEventProducer::existing(".")));
+        controller.close();
+
+        let _ = executor.run_until_stalled(&mut std::future::pending::<()>());
+        assert!(directory.0.lock().remove_called);
+        assert!(directory.0.lock().watchers.is_empty());
+
+        let mut buf = zx::MessageBuf::new();
+        client.channel().read(&mut buf).expect("Expected EXISTING event");
+        assert_eq!(buf.n_handles(), 0);
+        assert_eq!(buf.bytes(), &[fio::WatchEvent::Existing.into_primitive(), 1, b'.']);
+
+        // Channel must close immediately without IDLE or any extra bytes.
+        assert_eq!(client.channel().read(&mut buf), Err(Status::PEER_CLOSED));
     }
 }
