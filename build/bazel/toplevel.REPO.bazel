@@ -34,6 +34,7 @@ ignore_directories([
 
     # Only used through external repositories.
     "fuchsia_build_generated/abseil-cpp",
+    "fuchsia_build_generated/zlib",
     "third_party/abseil-cpp",
     "third_party/github.com/google/emboss/src",
     "third_party/protobuf",

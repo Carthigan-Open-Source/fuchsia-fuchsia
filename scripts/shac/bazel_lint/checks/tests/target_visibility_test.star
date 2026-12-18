@@ -101,5 +101,6 @@ def test_policy_exempt_directories():
         "build/bazel_sdk/bazel_rules_fuchsia/foo/BUILD.bazel": 'filegroup(name = "sdk", visibility = ["//visibility:public"])\n',
         "build/bazel_sdk/fuchsia_rules_common/foo/defs.bzl": 'VIS = ["//visibility:public"]\n',
         "build/config/foo/BUILD.bazel": 'filegroup(name = "flags", visibility = ["//visibility:public"])\n',
+        "build/bazel/zlib.BUILD.bazel": 'alias(name = "z", actual = ":z_static", visibility = ["//visibility:public"])\n',
     })
     asserts.eq(res.findings, ())

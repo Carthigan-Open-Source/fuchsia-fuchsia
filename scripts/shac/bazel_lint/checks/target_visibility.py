@@ -37,6 +37,10 @@ class TargetVisibilityCheck(BazelCheck):
         # @fuchsia_build_info//default_build_flags/BUILD.bazel, which is in a
         # different repository.
         "build/config/**",
+        # External Bzlmod repository overlay consumed by other external
+        # repositories (@com_google_protobuf, @freetype2, @prebuilt_llvm*,
+        # @rules_rust) in addition to the main repository.
+        "build/bazel/zlib.BUILD.bazel",
     )
     supports_allowlist = True
     supports_targets_allowlist = True

@@ -386,7 +386,7 @@ def test_real_toplevel_module_violations():
     res = _run_registered_repository_labels_test(
         {
             "src/violating/BUILD.bazel": """
-filegroup(name = "zlib_minizip", deps = ["//third_party/zlib:minizip"])
+filegroup(name = "zlib_minizip", deps = ["//fuchsia_build_generated/zlib:minizip"])
 filegroup(name = "gtest_src", deps = ["//third_party/googletest/src:gtest"])
 filegroup(name = "freetype_vis", visibility = ["//third_party/freetype2:__pkg__"])
 filegroup(name = "spirv_tools_dep", deps = ["//third_party/spirv-tools/src:spirv_tools"])
@@ -397,11 +397,11 @@ filegroup(name = "spirv_tools_dep", deps = ["//third_party/spirv-tools/src:spirv
     asserts.eq(res.findings, (
         testing.finding(
             level = "error",
-            message = _msg("//third_party/zlib:minizip", "third_party/zlib", "zlib", "@zlib//:minizip"),
+            message = _msg("//fuchsia_build_generated/zlib:minizip", "fuchsia_build_generated/zlib", "zlib", "@zlib//:minizip"),
             filepath = "src/violating/BUILD.bazel",
             line = 2,
             col = 43,
-            end_col = 69,
+            end_col = 81,
         ),
         testing.finding(
             level = "error",
