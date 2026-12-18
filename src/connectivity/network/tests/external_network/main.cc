@@ -10,6 +10,8 @@
 #include <sys/ioctl.h>
 #include <sys/utsname.h>
 
+#include <vector>
+
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
@@ -222,10 +224,11 @@ TEST(ExternalNetworkTest, IoctlGetInterfaceAddresses) {
   // Get the interface configuration information.
   // Pass a buffer that is double the required size and verify that nothing is
   // written past `ifc.ifc_len`.
-  struct ifreq ifreq_buffer[ifc.ifc_len / sizeof(struct ifreq) + 100];
+  std::vector<struct ifreq> ifreq_buffer((ifc.ifc_len / sizeof(struct ifreq)) + 100);
+  const size_t ifreq_buffer_bytes = ifreq_buffer.size() * sizeof(struct ifreq);
   const char FILLER = 0xa;
-  memset(ifreq_buffer, FILLER, sizeof(ifreq_buffer));
-  ifc.ifc_req = ifreq_buffer;
+  memset(ifreq_buffer.data(), FILLER, ifreq_buffer_bytes);
+  ifc.ifc_req = ifreq_buffer.data();
   ASSERT_EQ(ioctl(fd.get(), SIOCGIFCONF, &ifc), 0) << strerror(errno);
 
   struct ifreq* ifr = ifc.ifc_req;
@@ -244,7 +247,7 @@ TEST(ExternalNetworkTest, IoctlGetInterfaceAddresses) {
   // Verify that the `ifc.ifc_req` buffer has not been overwritten past
   // `ifc.ifc_len`.
   char* buffer = reinterpret_cast<char*>(ifc.ifc_req);
-  for (size_t i = ifc.ifc_len; i < sizeof(ifreq_buffer); i++) {
+  for (size_t i = ifc.ifc_len; i < ifreq_buffer_bytes; i++) {
     EXPECT_EQ(buffer[i], FILLER) << i;
   }
 }
