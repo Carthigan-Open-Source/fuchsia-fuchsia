@@ -80,7 +80,13 @@ fx_cc_library(
         ":test_util",
         "//sdk/testing/fidl:fidl_test_hlcpp",
         "//zircon/system/ulib/zxtest",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/testing/fidl:fidl_test_handles_hlcpp",
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
     alwayslink = True,
 )
 

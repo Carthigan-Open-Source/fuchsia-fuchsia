@@ -339,6 +339,7 @@ void ComplexInstants::Decode(::fidl::Decoder* _decoder, ComplexInstants* _value,
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

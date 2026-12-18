@@ -118,6 +118,7 @@ void LocalTablePayload::Decode(::fidl::Decoder* _decoder, LocalTablePayload* _va
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -838,6 +839,7 @@ void MainProtocolOneWayAnonRequest::Decode(::fidl::Decoder* _decoder, MainProtoc
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -1144,6 +1146,7 @@ void MainProtocolTwoWayAnonResponse::Decode(::fidl::Decoder* _decoder, MainProto
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -1271,6 +1274,7 @@ void MainProtocolTwoWayAnonWithErrorRequest::Decode(::fidl::Decoder* _decoder, M
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

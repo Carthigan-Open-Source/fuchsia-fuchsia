@@ -120,11 +120,18 @@ source_set("host_test_sources") {
     "union_unittest.cc",
     "vector_unittest.cc",
   ]
-  deps = [
+  deps = []
+  deps += [
     ":test_util",
     "//sdk/testing/fidl:fidl_test_hlcpp",
     "//zircon/system/ulib/zxtest",
   ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/testing/fidl:fidl_test_handles_hlcpp",
+      "//zircon/system/ulib/zx",
+    ]
+  }
 }
 if (is_fuchsia) {
   source_set("test_sources") {

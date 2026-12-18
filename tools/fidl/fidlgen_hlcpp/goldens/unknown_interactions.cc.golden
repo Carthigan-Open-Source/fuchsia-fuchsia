@@ -326,6 +326,7 @@ void UnknownInteractionsProtocolStrictTwoWayTableResponse::Decode(::fidl::Decode
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -1311,6 +1312,7 @@ void UnknownInteractionsProtocol_StrictTwoWayTableErr_Response::Decode(::fidl::D
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -2503,6 +2505,7 @@ void UnknownInteractionsProtocol_FlexibleTwoWayTable_Response::Decode(::fidl::De
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -3848,6 +3851,7 @@ void UnknownInteractionsProtocol_FlexibleTwoWayTableErr_Response::Decode(::fidl:
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -4441,6 +4445,7 @@ void UnknownInteractionsProtocolStrictEventTableRequest::Decode(::fidl::Decoder*
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -4776,6 +4781,7 @@ void UnknownInteractionsProtocolFlexibleEventTableRequest::Decode(::fidl::Decode
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -5111,6 +5117,7 @@ void UnknownInteractionsAjarProtocolStrictTwoWayTableResponse::Decode(::fidl::De
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -6096,6 +6103,7 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayTableErr_Response::Decode(::fid
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -6638,6 +6646,7 @@ void UnknownInteractionsAjarProtocolStrictEventTableRequest::Decode(::fidl::Deco
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -6973,6 +6982,7 @@ void UnknownInteractionsAjarProtocolFlexibleEventTableRequest::Decode(::fidl::De
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -7308,6 +7318,7 @@ void UnknownInteractionsClosedProtocolStrictTwoWayTableResponse::Decode(::fidl::
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -8293,6 +8304,7 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayTableErr_Response::Decode(::f
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -8835,6 +8847,7 @@ void UnknownInteractionsClosedProtocolStrictEventTableRequest::Decode(::fidl::De
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -9170,6 +9183,7 @@ void UnknownInteractionsDriverProtocolStrictTwoWayTableResponse::Decode(::fidl::
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -10155,6 +10169,7 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayTableErr_Response::Decode(::f
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -11347,6 +11362,7 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayTable_Response::Decode(::fi
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -12692,6 +12708,7 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayTableErr_Response::Decode(:
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -13285,6 +13302,7 @@ void UnknownInteractionsAjarDriverProtocolStrictTwoWayTableResponse::Decode(::fi
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -14270,6 +14288,7 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayTableErr_Response::Decode
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -14812,6 +14831,7 @@ void UnknownInteractionsClosedDriverProtocolStrictTwoWayTableResponse::Decode(::
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -15797,6 +15817,7 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayTableErr_Response::Deco
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

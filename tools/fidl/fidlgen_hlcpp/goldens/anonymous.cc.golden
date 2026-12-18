@@ -287,6 +287,7 @@ void FunctionApplication::Decode(::fidl::Decoder* _decoder, FunctionApplication*
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -931,6 +932,7 @@ void TableMember::Decode(::fidl::Decoder* _decoder, TableMember* _value, size_t 
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -1345,6 +1347,7 @@ void LeafTable::Decode(::fidl::Decoder* _decoder, LeafTable* _value, size_t _off
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -1838,6 +1841,7 @@ void SomeProtocolDeeplyNestedRequest::Decode(::fidl::Decoder* _decoder, SomeProt
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

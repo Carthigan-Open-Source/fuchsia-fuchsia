@@ -375,6 +375,7 @@ void KeywordTable::Decode(::fidl::Decoder* _decoder, KeywordTable* _value, size_
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

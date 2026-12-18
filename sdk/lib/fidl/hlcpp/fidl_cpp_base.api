@@ -2,7 +2,7 @@
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/clone.h": "4c3eae802cd8b93703cede4b217c9973",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/coding_traits.h": "74e548a817dcc35a0789f8bfdf5e0456",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/comparison.h": "a46b3b8b3a6d9299b6468e3aa400f3fa",
-  "pkg/fidl_cpp_base/include/lib/fidl/cpp/decoder.h": "71e01a273e0d4271fabff948a1fc826e",
+  "pkg/fidl_cpp_base/include/lib/fidl/cpp/decoder.h": "75718126e0c5c1226cdf7387b2cac211",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/encoder.h": "b9c2845763e89b1615556b2aedb1d0da",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/enum.h": "ad164c5cd66ea3db9d5df386b47755a4",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/interface_handle.h": "378ac5094f808749154c0584c6c7ecbb",

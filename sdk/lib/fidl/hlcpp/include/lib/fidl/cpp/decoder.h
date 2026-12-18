@@ -6,6 +6,7 @@
 #define LIB_FIDL_CPP_DECODER_H_
 
 #include <lib/fidl/cpp/message.h>
+#include <zircon/assert.h>
 #include <zircon/fidl.h>
 
 #ifdef __Fuchsia__
@@ -45,6 +46,7 @@ class Decoder final {
   }
 
   zx::handle ClaimUnknownHandle() {
+    ZX_ASSERT(handle_index_ < body_.handles().capacity());
     return zx::handle(body_.handles().data()[handle_index_++].handle);
   }
 
@@ -55,6 +57,25 @@ class Decoder final {
     }
   }
 #endif
+
+  // Advances the handle cursor past unknown handles in a value-type envelope
+  // whose handles were already closed during in-place decoding.
+  //
+  // HLCPPIncomingBody::Decode clears handles().actual() to 0 before Decoder is
+  // constructed, so capacity() bounds the backing handle buffer and prevents
+  // handle_index_ overflow.
+  void SkipUnknownHandlesInEnvelope(const fidl_envelope_t* envelope) {
+#ifdef __Fuchsia__
+    EnvelopeUnknownDataInfoResult info = EnvelopeUnknownDataInfo(envelope);
+    ZX_ASSERT(handle_index_ <= body_.handles().capacity());
+    ZX_ASSERT(static_cast<uint32_t>(info.num_handles) <=
+              body_.handles().capacity() - handle_index_);
+    handle_index_ += info.num_handles;
+#else
+    static_cast<void>(this);
+    static_cast<void>(envelope);
+#endif
+  }
 
   size_t EnvelopeValueOffset(const fidl_envelope_t* envelope) const {
     if ((envelope->flags & FIDL_ENVELOPE_FLAGS_INLINING_MASK) != 0) {

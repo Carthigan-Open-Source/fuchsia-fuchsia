@@ -98,6 +98,7 @@ void Table::Decode(::fidl::Decoder* _decoder, Table* _value, size_t _offset) {
 
     switch (ordinal) {
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

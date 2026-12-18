@@ -322,6 +322,7 @@ void StatusTable::Decode(::fidl::Decoder* _decoder, StatusTable* _value, size_t 
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -587,6 +588,7 @@ void StatusTableAlias::Decode(::fidl::Decoder* _decoder, StatusTableAlias* _valu
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -2156,6 +2158,7 @@ void ResultTable::Decode(::fidl::Decoder* _decoder, ResultTable* _value, size_t 
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -2421,6 +2424,7 @@ void ResultTableAlias::Decode(::fidl::Decoder* _decoder, ResultTableAlias* _valu
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

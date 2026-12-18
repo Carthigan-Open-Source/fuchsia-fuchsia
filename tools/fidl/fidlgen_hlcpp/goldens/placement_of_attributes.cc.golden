@@ -176,6 +176,7 @@ void ExampleTable::Decode(::fidl::Decoder* _decoder, ExampleTable* _value, size_
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

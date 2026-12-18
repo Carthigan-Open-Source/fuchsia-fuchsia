@@ -1773,8 +1773,6 @@ decode_failure("TableUnknownEnvelopeBadInlineMarker") {
 }
 
 decode_success("ValueTableWithUnknownHandlesThenResourceTableWithHandle") {
-    // TODO(https://fxbug.dev/579582742): Advance handle_index_ for unknown handles in value tables in hlcpp.
-    bindings_denylist = [hlcpp],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -1810,6 +1808,58 @@ decode_success("ValueTableWithUnknownHandlesThenResourceTableWithHandle") {
     },
     handles = {
         v2 = [#0, #1],
+    },
+}
+
+// Value table with both out-of-line and inline unknown handles followed by a
+// resource table containing a known handle and both inline and out-of-line
+// unknown handles. Decoders must advance their handle cursor past both unknown
+// handles in `first` so `second` does not close or corrupt the known handle #2
+// (or double-close #0/#1 and leak #3/#4).
+decode_success("ValueTableWithUnknownHandlesThenResourceTableWithUnknownHandle") {
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+        #2 = channel(),
+        #3 = event(),
+        #4 = event(),
+    },
+    value = ValueTableThenResourceTable{
+        first: SimpleTable{
+            x: 42,
+        },
+        second: TableFieldInlinedHandle{
+            f: #2,
+        },
+    },
+    bytes = {
+        v2 = [
+            // primary object: first (SimpleTable) header
+            num(6):8, // max ordinal
+            repeat(0xff):8, // alloc present
+            // primary object: second (TableFieldInlinedHandle) header
+            num(3):8, // max ordinal
+            repeat(0xff):8, // alloc present
+            // first envelopes
+            num(8):4, num(0):2, num(0):2, // envelope 1 (x: 42)
+            num(8):4, num(1):2, num(0):2, // envelope 2 (unknown OOL handle #0)
+            num(0):8, // envelope 3 (absent)
+            num(0):8, // envelope 4 (absent)
+            num(0):8, // envelope 5 (absent)
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 6 (unknown inline handle #1)
+            // first out-of-line payloads (in ordinal order)
+            num(42):8, // envelope 1 payload
+            repeat(0xff):4, padding:4, // envelope 2 payload
+            // second envelopes
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 1 (f: #2)
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 2 (unknown inline handle #3)
+            num(8):4, num(1):2, num(0):2, // envelope 3 (unknown OOL handle #4)
+            // second out-of-line payload for envelope 3
+            repeat(0xff):4, padding:4,
+        ],
+    },
+    handles = {
+        v2 = [#0, #1, #2, #3, #4],
     },
 }
 
@@ -2620,8 +2670,6 @@ decode_success("EmptyTableWithUnknownInlineAndOutOfLine") {
 // before a subsequent struct handle; both unknown handles must be closed and the
 // handle cursor must advance so `after` receives #2.
 decode_success("EmptyValueTableUnknownHandlesThenKnownHandle") {
-    // TODO(https://fxbug.dev/579582742): Advance handle_index_ for unknown handles in value tables in hlcpp.
-    bindings_denylist = [hlcpp],
     handle_defs = {
         #0 = event(),
         #1 = event(),

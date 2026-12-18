@@ -118,6 +118,7 @@ void TablePayload::Decode(::fidl::Decoder* _decoder, TablePayload* _value, size_
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -395,6 +396,7 @@ void ComposedProtocolOneWayAnonComposedRequest::Decode(::fidl::Decoder* _decoder
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -672,6 +674,7 @@ void ComposedProtocolTwoWayAnonComposedResponse::Decode(::fidl::Decoder* _decode
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -799,6 +802,7 @@ void ComposedProtocolTwoWayAnonComposedWithErrorRequest::Decode(::fidl::Decoder*
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -1847,6 +1851,7 @@ void MainProtocolOneWayAnonRequest::Decode(::fidl::Decoder* _decoder, MainProtoc
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -2153,6 +2158,7 @@ void MainProtocolTwoWayAnonResponse::Decode(::fidl::Decoder* _decoder, MainProto
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -2280,6 +2286,7 @@ void MainProtocolTwoWayAnonWithErrorRequest::Decode(::fidl::Decoder* _decoder, M
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
