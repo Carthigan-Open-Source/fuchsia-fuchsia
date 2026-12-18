@@ -6,25 +6,62 @@ import("//build/python/python_mobly_test.gni")
 import("//build/testing/environments.gni")
 
 if (is_host) {
-  python_mobly_test("odpm_power_test") {
-    main_source = "odpm_power_test.py"
-    environments = [ wlan_iris_ap_env ]
-    libraries = [
-      "//src/performance/lib/reporting",
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-      "//src/testing/end_to_end/mobly_controller/iperf",
-      "//src/connectivity/wlan/tests/wlanix/wlanix_testing",
-      "//src/connectivity/wlan/tests/utils:wlan_test_utils",
-    ]
+  template("_odpm_power_test") {
+    python_mobly_test(target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "package_deps",
+                               "test_cases",
+                             ])
+      main_source = "odpm_power_test.py"
+      environments = [ wlan_iris_ap_env ]
+      libraries = [
+        "//src/connectivity/wlan/tests/utils:wlan_test_utils",
+        "//src/connectivity/wlan/tests/wlanix/wlanix_testing",
+        "//src/performance/lib/reporting",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/iperf",
+      ]
+      produces_perf_results = true
+    }
+  }
 
+  _odpm_power_test("odpm_connected_power_test") {
     package_deps = [ "//third_party/iperf:iperf3_pkg" ]
+    test_cases = [
+      "test_active_wlan_tx_traffic_power",
+      "test_connected_no_traffic_power",
+      "test_fw_power_mode_off",
+      "test_fw_power_mode_suspend",
+    ]
+  }
 
-    produces_perf_results = true
+  _odpm_power_test("odpm_connected_suspend_no_traffic_power_test") {
+    test_cases = [ "test_connected_suspend_no_traffic_power" ]
+  }
+
+  _odpm_power_test("odpm_connected_suspend_traffic_power_test") {
+    package_deps = [ "//third_party/iperf:iperf3_pkg" ]
+    test_cases = [ "test_connected_suspend_traffic_power" ]
+  }
+
+  _odpm_power_test("odpm_unconnected_power_test") {
+    test_cases = [
+      "test_idle_not_connected_power",
+      "test_passive_scan_power",
+      "test_pno_scan_power",
+      "test_wifi_off_power",
+    ]
   }
 }
 
 group("tests") {
   testonly = true
-  public_deps = [ ":odpm_power_test($host_toolchain)" ]
+  public_deps = [
+    ":odpm_connected_power_test($host_toolchain)",
+    ":odpm_connected_suspend_no_traffic_power_test($host_toolchain)",
+    ":odpm_connected_suspend_traffic_power_test($host_toolchain)",
+    ":odpm_unconnected_power_test($host_toolchain)",
+  ]
 }
