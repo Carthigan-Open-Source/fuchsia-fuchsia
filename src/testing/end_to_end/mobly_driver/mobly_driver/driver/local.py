@@ -315,8 +315,14 @@ class LocalDriver(base.BaseDriver):
                 config = common.read_yaml_from_file(self._config_path)
             except (IOError, OSError) as e:
                 raise common.DriverException(f"Local config parse failed: {e}")
-            # Add the "honeydew_config" field for every Fuchsia device, if exists.
-            api_mobly.set_honeydew_config(config, self._honeydew_config)
+            # Merge "honeydew_config" and top-level Honeydew keys for every
+            # FuchsiaDevice entry.
+            try:
+                api_mobly.set_honeydew_config(config, self._honeydew_config)
+            except api_mobly.ApiException as e:
+                raise common.DriverException(
+                    f"Local config generation failed: {e}"
+                ) from e
 
         test_params: dict[str, Any] = {}
         if self._params_path:

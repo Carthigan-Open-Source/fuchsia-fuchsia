@@ -6,7 +6,6 @@
 import logging
 import os
 import tempfile
-from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -52,7 +51,6 @@ async def create(
     ssh_private_keys = []
     for config in configs:
         device_config: dict[str, Any] = _parse_device_config(config)
-        _populate_auxiliary_devices_config(device_config)
         device_configs.append(device_config)
         if (
             "ssh_key" in device_config
@@ -159,7 +157,7 @@ async def destroy(
 # `get_info()` is optional for a Mobly controller, it is omitted.
 
 
-# LINT.IfChange
+# LINT.IfChange(parse_device_config)
 def _parse_device_config(config: dict[str, str]) -> dict[str, Any]:
     """Validates and parses mobly configuration associated with FuchsiaDevice.
 
@@ -247,27 +245,10 @@ def _parse_device_config(config: dict[str, str]) -> dict[str, Any]:
     return device_config
 
 
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/fuchsia/tools/run_lacewing_test.py)
-
-
-def _populate_auxiliary_devices_config(device_config: dict[str, Any]) -> None:
-    """Forwards top-level `auxiliary_devices` config into `honeydew_config`, if present."""
-    top_level_aux = device_config.get("auxiliary_devices")
-    if not isinstance(top_level_aux, Mapping) or not top_level_aux:
-        return
-
-    honeydew_config: dict[str, Any] = deepcopy(
-        device_config.get("honeydew_config") or {}
-    )
-    aux_devices: dict[str, Any] = dict(
-        honeydew_config.get("auxiliary_devices") or {}
-    )
-    for key, value in top_level_aux.items():
-        aux_devices.setdefault(key, value)
-
-    if aux_devices:
-        honeydew_config["auxiliary_devices"] = aux_devices
-        device_config["honeydew_config"] = honeydew_config
+# LINT.ThenChange(
+#     //build/bazel_sdk/bazel_rules_fuchsia/fuchsia/tools/run_lacewing_test.py,
+#     //src/testing/end_to_end/mobly_driver/mobly_driver/api/api_mobly.py:fuchsia_device_controller_keys,
+# )
 
 
 def _get_log_directory() -> str:

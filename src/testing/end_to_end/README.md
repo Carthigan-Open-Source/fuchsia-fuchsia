@@ -294,12 +294,14 @@ How USB-VSOCK and ADB overrides work under `fx test`:
 
 Notes on config overrides and standalone invocation:
 
-* Prefer `HONEYDEW_ADB_SERIAL` and `HONEYDEW_ADB_USE_SHARED_SERVER` over config
-  files for local runs: under `mobly_driver` / `fx test`,
-  `LocalDriver.generate_test_config()` overwrites any `honeydew_config` set in a
-  manual Mobly config YAML (`--config-yaml-path`), and passing
-  `-- --honeydew-config-json-path` replaces the target's entire build-time
-  `honeydew_config` rather than merging with it.
+* For quick local ADB overrides without editing a testbed YAML, prefer
+  `HONEYDEW_ADB_SERIAL` and `HONEYDEW_ADB_USE_SHARED_SERVER`. You can also
+  configure Honeydew settings directly under `FuchsiaDevice` in a manual Mobly
+  config YAML (`--config-yaml-path`), which `mobly_driver` deep-merges with the
+  target's `python_mobly_test` `honeydew_config` (see
+  [Passing Honeydew Configuration](#passing-honeydew-configuration)). Note that
+  passing `-- --honeydew-config-json-path` replaces the target's entire
+  build-time `honeydew_config` rather than merging with it.
 * For build-time or programmatic Honeydew configuration (such as in a
   `python_mobly_test()` target's `honeydew_config`), `transports.adb.serial` and
   `transports.adb.run_isolated_server` are also supported. On images without an
@@ -479,3 +481,155 @@ The `$FUCHSIA_NODENAME` in the above example would be `fuchsia-emulator`.
 
 NOTE: This may be an emulator or a physical device. If there are multiple
 accessible devices, choose only the one to target in the host test.
+
+### Passing Honeydew Configuration
+
+Lacewing supports passing Honeydew configuration (such as `transports`,
+`affordances`, `auxiliary_devices`, or device-level keys like `screen_size` and
+`configure_on_boot`) using the **exact same key-value structure** in two ways.
+Choose where to place a setting based on whether it applies to both infra and
+local runs or only to your local desk setup:
+
+* **Use `honeydew_config` in `python_mobly_test()`** for configuration that
+  applies to **both infra and local runs** (for example, `affordances`,
+  `transports.adb.attempts`, or `transports.ffx.use_monitor_state`).
+* **Use a local testbed YAML (directly under `FuchsiaDevice`)** for
+  configuration that is **specific to local runs or a specific physical DUT**
+  (for example, local `auxiliary_devices` like a PDU or USB power hub where
+  infra uses DMC, per-device `transports.adb.serial`, or local host port
+  settings). **Values set in a local testbed YAML do not apply to infra runs**,
+  because infra generates its testbed from Botanist rather than a local YAML
+  file.
+
+1. **Build-time via `honeydew_config` in `python_mobly_test()`** (`BUILD.gn` or
+   `BUILD.bazel`), which applies to all `FuchsiaDevice` controllers in the test:
+
+   ```gn
+   python_mobly_test("my_test") {
+       ...
+       honeydew_config = {
+           affordances = {
+               bluetooth = {
+                   implementation = "fuchsia-controller"
+               }
+           }
+           transports = {
+               adb = {
+                   attempts = 1
+               }
+               ffx = {
+                   use_monitor_state = true
+               }
+           }
+       }
+   }
+   ```
+
+2. **Local testbed YAML** (`--config-yaml-path` or `local_config_source`),
+   placed **directly under `FuchsiaDevice`** (do **not** wrap them inside a
+   `honeydew_config:` key in a local YAML; `mobly_driver` rejects
+   `honeydew_config:` inside local YAMLs with an error):
+
+   ```yaml
+   TestBeds:
+     - Name: MyLocalTestbed
+       Controllers:
+         FuchsiaDevice:
+           - name: fuchsia-1234-5678-9abc
+             auxiliary_devices:
+               power_switch:
+                 hardware:
+                   pdu_host: 192.168.42.48
+                   outlet: 2
+                 implementation:
+                   module: honeydew.auxiliary_devices.power_switch.power_switch_using_pdu
+                   class: PowerSwitchUsingPdu
+             transports:
+               adb:
+                 serial: 127.0.0.1:5555
+                 attempts: 5
+             screen_size:
+               width: 1080
+               height: 2400
+   ```
+
+#### How `mobly_driver` merges configurations
+
+When running locally with a manual testbed YAML, `mobly_driver` folds every
+non-controller key under each `FuchsiaDevice` entry into `honeydew_config` and
+recursively deep-merges it with `python_mobly_test`'s `honeydew_config` (plus
+`mobly_driver`'s CLI-resolved `transports.ffx` settings) before printing and
+passing the generated YAML to Mobly:
+
+* **Disjoint keys are combined** at every nesting level. For example,
+  `affordances`, `transports.ffx.use_monitor_state`, and `transports.adb.attempts`
+  from `python_mobly_test` combine with `auxiliary_devices`, `screen_size`, and
+  `transports.adb.serial` from the local testbed YAML.
+* **Top-level Honeydew keys are popped into `honeydew_config`** so the YAML
+  printed by `mobly_driver` shows one resolved `honeydew_config` block without
+  unmerged or stale duplicate keys.
+* **Each `FuchsiaDevice` merges independently** using a deep copy, so
+  multi-device testbeds can specify per-device settings (such as distinct
+  `transports.adb.serial` values or power switch outlets) while inheriting
+  shared `python_mobly_test` configuration.
+
+#### Precedence on conflicting keys and validation
+
+Because `python_mobly_test` `honeydew_config` is test-wide (applies to all
+`FuchsiaDevice` controllers) while a local testbed YAML configures each
+`FuchsiaDevice` individually:
+
+1. **Local testbed YAML under `FuchsiaDevice` (higher priority):** When the
+   exact same leaf key is specified with different values in both places (for
+   example, `transports.adb.attempts = 1` in `python_mobly_test` and
+   `transports.adb.attempts: 5` under a specific `FuchsiaDevice` in the local
+   YAML), the per-device local YAML value takes precedence. `mobly_driver` logs
+   a `WARNING` naming the device, the conflicting key, both values, and that
+   the local testbed YAML value is used.
+2. **`python_mobly_test` `honeydew_config` (lower priority):** Provides
+   test-wide defaults for all keys not overridden by a specific `FuchsiaDevice`
+   entry in the local testbed YAML.
+3. **Nested `honeydew_config:` in a local YAML is rejected:** If a
+   `FuchsiaDevice` entry in a local testbed YAML contains a `honeydew_config:`
+   key directly, `mobly_driver` raises an error instructing you to place those
+   keys directly under `FuchsiaDevice`.
+
+For the two inputs shown above (`python_mobly_test` setting
+`transports.adb.attempts = 1` and the local YAML setting
+`transports.adb.serial: 127.0.0.1:5555`, `transports.adb.attempts: 5`,
+`auxiliary_devices`, and `screen_size`), `mobly_driver` logs a `WARNING` for
+`transports.adb.attempts`, prints the merged YAML below, and passes that merged
+`honeydew_config` dict directly to `honeydew.create_device()`:
+
+```yaml
+TestBeds:
+- Controllers:
+    FuchsiaDevice:
+    - honeydew_config:
+        affordances:
+          bluetooth:
+            implementation: fuchsia-controller
+        auxiliary_devices:
+          power_switch:
+            hardware:
+              outlet: 2
+              pdu_host: 192.168.42.48
+            implementation:
+              class: PowerSwitchUsingPdu
+              module: honeydew.auxiliary_devices.power_switch.power_switch_using_pdu
+        screen_size:
+          height: 2400
+          width: 1080
+        transports:
+          adb:
+            attempts: 5
+            serial: 127.0.0.1:5555
+          ffx:
+            path: /path/to/ffx
+            subtools_search_path: /path/to/host-tools
+            use_monitor_state: true
+      name: fuchsia-1234-5678-9abc
+  Name: MyLocalTestbed
+  TestParams:
+    ffx-subtools-search-path: /path/to/host-tools
+```
