@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 
 package(default_applicable_licenses = ["//:license"])
@@ -38,5 +39,856 @@ expect_includes(
         "//src/storage/blackout/target/fxfs-random-op:__pkg__",
         "//src/storage/fxfs:__pkg__",
         "//src/storage/lib/fs_management/cpp:__pkg__",
+    ],
+)
+
+fx_cc_library(
+    name = "fs_test",
+    testonly = True,
+    srcs = [
+        "blobfs_test.h",
+        "fs_test.cc",
+        "fs_test_fixture.cc",
+        "json_filesystem.cc",
+        "json_filesystem.h",
+        "misc.cc",
+        "test_filesystem.cc",
+    ],
+    hdrs = [
+        "fs_test.h",
+        "fs_test_fixture.h",
+        "misc.h",
+        "test_filesystem.h",
+    ],
+    aspect_hints = ["//src/storage/lib/fs_management:fs_management_shard"],
+    friend = [
+        ":*",
+        "src/storage/lib/ftl/test:wear-simulator-test",
+    ],
+    implementation_deps = [
+        ":crypt_service",
+        "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.hardware.ramdisk:fuchsia.hardware.ramdisk_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/json_parser",
+        "//src/storage/fvm",
+        "//src/storage/lib/background_loop",
+        "//src/storage/lib/block_client/cpp",
+        "//src/storage/lib/fs_management/cpp:mkfs_with_default",
+        "@rapidjson",
+    ],
+    # Uses Zircon/FIDL headers and Fuchsia-only deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/storage/blobfs/test/integration:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/lib/ftl/test:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        # fs_test.h:
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//src/storage/blobfs",
+        "//src/storage/lib/fs_management",
+        "//src/storage/lib/ramdevice_client/cpp",
+        "//src/storage/testing:storage_driver_test_support",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "access_tests",
+    srcs = ["access.cc"],
+    # Uses fs_test and Fuchsia-only FIDL/fdio deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "append_tests",
+    srcs = ["append.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "attr_tests",
+    srcs = ["attr.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "basic_tests",
+    srcs = ["basic.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "case_sensitivity_tests",
+    srcs = ["case_sensitivity.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "clone_tests",
+    srcs = ["clone.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "corrupt_tests",
+    srcs = ["corrupt.cc"],
+    # These tests use FVM even if the filesystem wouldn't normally use it.
+    data = ["//src/storage/fvm:fvm-component"],
+    # Uses fs_test and Fuchsia-only FIDL/syslog deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "directory_tests",
+    srcs = ["directory.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "dot_dot_tests",
+    srcs = ["dot_dot.cc"],
+    # Uses fs_test and Fuchsia-only FIDL/fdio/zx deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "fcntl_tests",
+    srcs = ["fcntl.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "filename_tests",
+    srcs = ["filename.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "full_tests",
+    srcs = ["full.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "inspect_tests",
+    srcs = ["inspect.cc"],
+    # Uses fs_test and Fuchsia-only inspect/fdio deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/lib/vfs/cpp/inspect",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "link_tests",
+    srcs = ["link.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "lseek_tests",
+    srcs = ["lseek.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "mmap_tests",
+    srcs = ["mmap.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "open_tests",
+    srcs = ["open.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "overflow_tests",
+    srcs = ["overflow.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "persist_tests",
+    srcs = ["persist.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "query_filesystem_tests",
+    srcs = ["query_filesystem.cc"],
+    # Uses fs_test and Fuchsia-only component/fdio deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "random_op_tests",
+    srcs = ["random_op.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "realpath_tests",
+    srcs = ["realpath.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "rename_tests",
+    srcs = ["rename.cc"],
+    # Uses fs_test and Fuchsia-only FIDL/fdio deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "resize_tests",
+    srcs = ["resize.cc"],
+    # Uses fs_test and Fuchsia-only FIDL/fdio deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/fvm",
+        "//src/storage/minfs",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "rw_tests",
+    srcs = ["rw.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "rw_workers_tests",
+    srcs = ["rw_workers.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "sparse_tests",
+    srcs = ["sparse.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "sync_tests",
+    srcs = ["sync.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "threading_tests",
+    srcs = ["threading.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "truncate_tests",
+    srcs = [
+        "truncate.cc",
+        "truncate_fixture.cc",
+        "truncate_fixture.h",
+    ],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "unicode_tests",
+    srcs = ["unicode.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "unlink_tests",
+    srcs = ["unlink.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "watcher_tests",
+    srcs = ["watcher.cc"],
+    # Uses fs_test and Fuchsia-only FIDL/fdio deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "directory_large_tests",
+    srcs = ["directory_large.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "max_file_tests",
+    srcs = ["max_file.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "sparse_large_tests",
+    srcs = ["sparse_large.cc"],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/minfs",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "truncate_large_tests",
+    srcs = [
+        "truncate_fixture.cc",
+        "truncate_fixture.h",
+        "truncate_large.cc",
+    ],
+    # Uses fs_test (Fuchsia-only).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "symlink_tests",
+    srcs = ["symlink.cc"],
+    # Uses fs_test and Fuchsia-only FIDL/fdio deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fuchsia-fatfs:__pkg__",
+        "//src/storage/fxfs:__pkg__",
+        "//src/storage/memfs/test:__pkg__",
+        "//src/storage/minfs/test:__pkg__",
+    ],
+    deps = [
+        ":fs_test",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/lib/fxl/test:gtest_main",
     ],
 )
