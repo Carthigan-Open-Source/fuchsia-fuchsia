@@ -90,6 +90,11 @@ struct sk_lookup_result {
   __u32 src_ip6[4];
   __u32 dst_ip6[4];
 };
+
+struct spin_lock_value {
+  __u32 counter;
+  struct bpf_spin_lock lock;
+};
 // LINT.ThenChange(//src/starnix/tests/syscalls/rust/src/ebpf.rs)
 
 SECTION("maps")
@@ -642,5 +647,38 @@ int skb_sk_lookup_test_prog(struct __sk_buff* skb) {
     bpf_ringbuf_submit(entry, 0);
   }
 
+  return 1;
+}
+
+SECTION("maps")
+struct bpf_map_def spin_lock_map = {
+    .type = BPF_MAP_TYPE_HASH,
+    .key_size = sizeof(__u32),
+    .value_size = sizeof(struct spin_lock_value),
+    .max_entries = 10,
+    .map_flags = 0,
+};
+
+int spin_lock_test_prog(struct __sk_buff* skb) {
+  int zero = 0;
+  __u64* cookie = bpf_map_lookup_elem(&target_cookie, &zero);
+  if (!cookie || *cookie != bpf_get_socket_cookie(skb)) {
+    return 1;
+  }
+
+  __u32 key = 1;
+  struct spin_lock_value* val = bpf_map_lookup_elem(&spin_lock_map, &key);
+  if (!val) {
+    return 1;
+  }
+  bpf_spin_lock(&val->lock);
+  val->counter += 1;
+  bpf_spin_unlock(&val->lock);
+
+  int* entry = bpf_ringbuf_reserve(&ringbuf, 4, 0);
+  if (entry) {
+    *entry = skb->len;
+    bpf_ringbuf_submit(entry, 0);
+  }
   return 1;
 }

@@ -33,6 +33,7 @@
                 "ebpf_test::ebpf_sk_storage",
                 "ebpf_test::ebpf_sk_storage_clone",
                 "ebpf_test::ebpf_sock_create",
+                "ebpf_test::ebpf_spin_lock",
                 "ebpf_test::ebpf_udp_recv",
                 "ebpf_test::ebpf_udp_send",
                 "ebpf_test::ebpf_udp_send_connected",
