@@ -19,6 +19,7 @@ driver_bind_bytecode(
     name = "bind",
     bind_output = "target_2.bindbc",
     dml = ":target_2-dml",
+    visibility = ["//src/devices/tests/v2/replace-driver/target-2-replacement:__pkg__"],
     deps = [
         "//src/devices/bind/fuchsia",
         "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
