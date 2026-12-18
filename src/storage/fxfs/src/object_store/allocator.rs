@@ -1138,10 +1138,7 @@ impl Allocator {
         {
             let mut inner = self.inner.lock();
             ensure!(inner.trim_reserved_bytes == 0, FxfsError::AlreadyBound);
-            for device_range in inner.dropped_temporary_allocations.drain(..) {
-                self.temporary_allocations
-                    .erase(&AllocatorKey { device_range: Extent(device_range) });
-            }
+            self.drain_dropped_temporary_allocations(&mut inner);
         }
 
         let mut result = TrimmableExtents::new(self);
@@ -5295,6 +5292,47 @@ mod tests {
 
         std::mem::drop(hold);
         assert_eq!(allocator.owner_allocation_info(STORE_OBJECT_ID).0, 0);
+        assert_eq!(temporary_allocation_ranges(&allocator, full_range).await, vec![taken]);
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_take_for_trimming_punches_committed_preallocation_subrange() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let block_size = fs.block_size().get();
+
+        // Commit a prefix take while the `Preallocation` still holds an untaken tail, then run
+        // `take_for_trimming` so it drains `dropped_temporary_allocations`.
+        let mut hold =
+            allocator.preallocate(STORE_OBJECT_ID, 2 * block_size).await.expect("hold failed");
+        let full_range = hold.range.clone();
+        let tail = full_range.start + block_size..full_range.end;
+        let mut take_txn =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let taken = hold.take(&mut take_txn, block_size).unwrap();
+        take_txn.commit().await.expect("commit take");
+
+        let trim = allocator
+            .take_for_trimming(0, block_size, 1, block_size)
+            .await
+            .expect("take_for_trimming");
+        std::mem::drop(trim);
+        assert_eq!(temporary_allocation_ranges(&allocator, full_range.clone()).await, vec![tail]);
+
+        // Dropping the remaining tail must not leave `taken` stranded in `temporary_allocations`,
+        // otherwise a later `deallocate` of `taken` collides on insert.
+        std::mem::drop(hold);
+        assert_eq!(temporary_allocation_ranges(&allocator, full_range.clone()).await, vec![]);
+
+        let mut dealloc_txn =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        allocator
+            .deallocate(&mut dealloc_txn, STORE_OBJECT_ID, taken.clone())
+            .await
+            .expect("deallocate");
+        dealloc_txn.commit().await.expect("commit deallocate");
         assert_eq!(temporary_allocation_ranges(&allocator, full_range).await, vec![taken]);
 
         fs.close().await.expect("close failed");
