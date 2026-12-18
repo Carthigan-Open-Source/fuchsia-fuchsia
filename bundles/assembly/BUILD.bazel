@@ -2844,7 +2844,7 @@ assembly_input_bundle(
         "eng",
     ],
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server",
+        "//src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/testing/bt-affordances:meta/bt-affordances-server.core_shard.cml",

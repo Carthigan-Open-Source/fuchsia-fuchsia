@@ -786,7 +786,7 @@ group("bluetooth_snoop_eager") {
 }
 
 group("bluetooth_affordances") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server" ]
+  deps = []
 }
 
 group("bluetooth_pandora") {

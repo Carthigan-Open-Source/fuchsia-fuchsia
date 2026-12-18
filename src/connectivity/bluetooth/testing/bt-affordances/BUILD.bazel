@@ -8,6 +8,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -86,4 +87,11 @@ fx_component(
     name = "bt-affordances-server-component",
     compiled_manifest = ":bt-affordances-server-manifest",
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "bt-affordances-server",
+    components = [":bt-affordances-server-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
