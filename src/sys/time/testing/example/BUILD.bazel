@@ -8,12 +8,15 @@ load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
+    "fx_test_component",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -72,10 +75,6 @@ fx_component(
 
 # Declaring this package as `ctf_fx_package` allows it to become an
 # interchangeable module in Fuchsia's testing framework CTF.
-#
-# The test root package that subpackages it is in BUILD.gn, because it also
-# subpackages `//src/sys/time/testing/realm-proxy:pkg`, which has no Bazel
-# target yet.
 ctf_fx_package(
     name = "pkg",
     package_name = "src_sys_time_testing_example",
@@ -87,4 +86,54 @@ ctf_fx_package(
         # package. Required transitively.
         "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
     ],
+)
+
+fx_component_manifest(
+    name = "root_manifest",
+    testonly = True,
+    component_name = "test_root",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test-root.cml",
+)
+
+# The test realm based integration tests must have a mostly empty "root"
+# component, which only needs to start the test realm factory and the
+# test driver components.
+fx_test_component(
+    name = "root",
+    compiled_manifest = ":root_manifest",
+)
+
+# This target together with `:root` above will lead to the component URL:
+#   `fuchsia-pkg://fuchsia.com/src_sys_time_testing_example_root#meta/root.cm`
+#
+# The package naming gets complicated fast, because all packages are served
+# from a flat namespace.  It would have been nicer to serve as:
+#
+#   `fuchsia-pkg://fuchsia.com/src/sys/time/testing/example/root#meta/root.cm`
+# or some such. But it's not ideal.
+fx_package(
+    name = "root_pkg",
+    package_name = "src_sys_time_testing_example_root",
+    subpackages = [
+        # The test driver package
+        ":pkg",
+
+        # The Timekeeper test realm factory (TTRF) package.
+        "//src/sys/time/testing/realm-proxy:pkg",
+    ],
+    test_components = [
+        # The top-level component.
+        ":root",
+    ],
+)
+
+fx_test(
+    name = "root_pkg_test",
+    # Some tests produce "error" level logs as part of the test execution.
+    max_log_severity = "ERROR",
+    package = ":root_pkg",
 )
