@@ -116,9 +116,10 @@ def _clang_format(ctx):
 
 def _header_guards(ctx):
     """Checks and formats C/C++ header guards."""
-    headers = list(ctx.scm.affected_files(glob = [
+    affected = ctx.scm.affected_files(glob = [
         "*.h",
-    ] + _IGNORED_GLOBS).keys())
+    ] + _IGNORED_GLOBS)
+    headers = list(affected.keys())
     if not headers:
         return
 
@@ -146,18 +147,37 @@ def _header_guards(ctx):
     ).wait()
 
     for item in json.decode(str(ctx.io.read_file(output))):
+        meta = affected.get(item["path"])
+
+        # Gerrit hides line-anchored warning findings outside added diff hunks,
+        # so omit line/end_line on renames and copies until this check is
+        # promoted to "error".
+        omit_line = meta != None and meta.action in ("R", "C")
         if "error" in item:
             ctx.emit.finding(
                 level = "warning",
                 message = item["error"] or ("Header guard issue in %s." % item["path"]),
                 filepath = item["path"],
+                line = None if omit_line else item.get("line"),
             )
         else:
+            edits = [
+                shac.edit(
+                    e["replacement"],
+                    line = e.get("line"),
+                    col = e.get("col"),
+                    end_line = e.get("end_line"),
+                    end_col = e.get("end_col"),
+                )
+                for e in item["edits"]
+            ]
             ctx.emit.finding(
                 level = "warning",
                 message = FORMATTER_MSG,
                 filepath = item["path"],
-                replacements = item["replacements"],
+                line = None if omit_line else item.get("line"),
+                end_line = None if omit_line else item.get("end_line"),
+                edits = edits,
             )
 
 def _clang_tidy(ctx):

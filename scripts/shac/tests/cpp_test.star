@@ -4,7 +4,8 @@
 
 """Tests for the checks in //scripts/shac/cpp.star."""
 
-load("//scripts/shac/cpp.star", "_clang_tidy", "_cpp_angled_root_includes")
+load("//scripts/shac/common.star", "FORMATTER_MSG")
+load("//scripts/shac/cpp.star", "_clang_tidy", "_cpp_angled_root_includes", "_header_guards")
 
 _VARS = {
     "fuchsia_dir": ".",
@@ -766,3 +767,239 @@ def test_cpp_angled_root_includes_only_affected_lines():
         ),
     })
     asserts.eq(res.findings, ())
+
+def _run_header_guards(files, expected_headers, results, vars = _VARS):
+    def _handler(cmd):
+        for i in range(len(cmd) - 1):
+            if cmd[i] == "--output":
+                testing.write_file(cmd[i + 1], json.encode(results))
+                break
+        return testing.exec_result(retcode = 0)
+
+    return testing.run(
+        _header_guards,
+        vars = vars,
+        files = files,
+        exec_mocks = [
+            testing.exec_mock(
+                cmd = [
+                    testing.any_args,
+                    testing.root + "/scripts/shac/check_header_guards.py",
+                    "--root",
+                    testing.root,
+                    "--json",
+                    "--output",
+                    testing.any_args,
+                ] + expected_headers,
+                handler = _handler,
+            ),
+        ],
+    )
+
+def test_header_guards_edits_and_rename_copy_anchoring():
+    """Maps line, column, and whole-file edits, omitting line on renames/copies."""
+    res = _run_header_guards(
+        files = {
+            "src/foo/bar.h": testing.file(
+                content = "#pragma once\nvoid foo();\n",
+                action = "M",
+            ),
+            "src/foo/empty.h": testing.file(
+                content = "",
+                action = "A",
+            ),
+            "src/foo/renamed.h": testing.file(
+                content = "#ifndef OLD_H_\n#define OLD_H_\n#endif  // OLD_H_\n",
+                action = "R",
+            ),
+            "src/foo/copied.h": testing.file(
+                content = "#ifndef OLD_H_\n#define OLD_H_\n#endif  // OLD_H_\n",
+                action = "C",
+            ),
+        },
+        expected_headers = [
+            "src/foo/bar.h",
+            "src/foo/copied.h",
+            "src/foo/empty.h",
+            "src/foo/renamed.h",
+        ],
+        results = [
+            {
+                "path": "src/foo/bar.h",
+                "line": 1,
+                "end_line": 1,
+                "edits": [
+                    {
+                        "line": 1,
+                        "end_line": 1,
+                        "replacement": "#ifndef SRC_FOO_BAR_H_\n#define SRC_FOO_BAR_H_\n",
+                    },
+                    {
+                        "line": 3,
+                        "col": 1,
+                        "end_line": 3,
+                        "end_col": 1,
+                        "replacement": "\n#endif  // SRC_FOO_BAR_H_\n",
+                    },
+                ],
+            },
+            {
+                "path": "src/foo/empty.h",
+                "edits": [
+                    {"replacement": "#ifndef SRC_FOO_EMPTY_H_\n#define SRC_FOO_EMPTY_H_\n\n#endif  // SRC_FOO_EMPTY_H_\n"},
+                ],
+            },
+            {
+                "path": "src/foo/renamed.h",
+                "line": 1,
+                "end_line": 2,
+                "edits": [
+                    {
+                        "line": 1,
+                        "end_line": 2,
+                        "replacement": "#ifndef SRC_FOO_RENAMED_H_\n#define SRC_FOO_RENAMED_H_\n",
+                    },
+                    {
+                        "line": 3,
+                        "end_line": 3,
+                        "replacement": "#endif  // SRC_FOO_RENAMED_H_\n",
+                    },
+                ],
+            },
+            {
+                "path": "src/foo/copied.h",
+                "line": 1,
+                "end_line": 2,
+                "edits": [
+                    {
+                        "line": 1,
+                        "end_line": 2,
+                        "replacement": "#ifndef SRC_FOO_COPIED_H_\n#define SRC_FOO_COPIED_H_\n",
+                    },
+                    {
+                        "line": 3,
+                        "end_line": 3,
+                        "replacement": "#endif  // SRC_FOO_COPIED_H_\n",
+                    },
+                ],
+            },
+        ],
+    )
+    asserts.eq(
+        res.findings,
+        (
+            testing.finding(
+                level = "warning",
+                message = FORMATTER_MSG,
+                filepath = "src/foo/bar.h",
+                line = 1,
+                end_line = 1,
+                edits = (
+                    shac.edit("#ifndef SRC_FOO_BAR_H_\n#define SRC_FOO_BAR_H_\n", line = 1, end_line = 1),
+                    shac.edit("\n#endif  // SRC_FOO_BAR_H_\n", line = 3, col = 1, end_line = 3, end_col = 1),
+                ),
+            ),
+            testing.finding(
+                level = "warning",
+                message = FORMATTER_MSG,
+                filepath = "src/foo/empty.h",
+                edits = (
+                    shac.edit("#ifndef SRC_FOO_EMPTY_H_\n#define SRC_FOO_EMPTY_H_\n\n#endif  // SRC_FOO_EMPTY_H_\n"),
+                ),
+            ),
+            testing.finding(
+                level = "warning",
+                message = FORMATTER_MSG,
+                filepath = "src/foo/renamed.h",
+                edits = (
+                    shac.edit("#ifndef SRC_FOO_RENAMED_H_\n#define SRC_FOO_RENAMED_H_\n", line = 1, end_line = 2),
+                    shac.edit("#endif  // SRC_FOO_RENAMED_H_\n", line = 3, end_line = 3),
+                ),
+            ),
+            testing.finding(
+                level = "warning",
+                message = FORMATTER_MSG,
+                filepath = "src/foo/copied.h",
+                edits = (
+                    shac.edit("#ifndef SRC_FOO_COPIED_H_\n#define SRC_FOO_COPIED_H_\n", line = 1, end_line = 2),
+                    shac.edit("#endif  // SRC_FOO_COPIED_H_\n", line = 3, end_line = 3),
+                ),
+            ),
+        ),
+    )
+    asserts.eq(
+        res.files["src/foo/bar.h"],
+        "#ifndef SRC_FOO_BAR_H_\n#define SRC_FOO_BAR_H_\nvoid foo();\n\n#endif  // SRC_FOO_BAR_H_\n",
+    )
+    asserts.eq(
+        res.files["src/foo/empty.h"],
+        "#ifndef SRC_FOO_EMPTY_H_\n#define SRC_FOO_EMPTY_H_\n\n#endif  // SRC_FOO_EMPTY_H_\n",
+    )
+    asserts.eq(
+        res.files["src/foo/renamed.h"],
+        "#ifndef SRC_FOO_RENAMED_H_\n#define SRC_FOO_RENAMED_H_\n#endif  // SRC_FOO_RENAMED_H_\n",
+    )
+    asserts.eq(
+        res.files["src/foo/copied.h"],
+        "#ifndef SRC_FOO_COPIED_H_\n#define SRC_FOO_COPIED_H_\n#endif  // SRC_FOO_COPIED_H_\n",
+    )
+
+def test_header_guards_errors_and_ignored_paths():
+    """Emits error findings (omitting line on renames/copies) and skips ignored paths."""
+    res_ignored = testing.run(
+        _header_guards,
+        vars = _VARS,
+        files = {
+            "src/foo/bar.cc": "int x;\n",
+            "third_party/foo/bar.h": "#pragma once\n",
+            "src/foo/goldens/bar.h": "#pragma once\n",
+        },
+    )
+    asserts.eq(res_ignored.findings, ())
+
+    res_err = _run_header_guards(
+        files = {
+            "src/foo/broken.h": testing.file(content = "#pragma once\n#pragma once\n", action = "M"),
+            "src/foo/unreadable.h": testing.file(content = "", action = "M"),
+            "src/foo/renamed_err.h": testing.file(content = "#pragma once\n#pragma once\n", action = "R"),
+            "src/foo/copied_err.h": testing.file(content = "#pragma once\n#pragma once\n", action = "C"),
+        },
+        expected_headers = [
+            "src/foo/broken.h",
+            "src/foo/copied_err.h",
+            "src/foo/renamed_err.h",
+            "src/foo/unreadable.h",
+        ],
+        results = [
+            {"path": "src/foo/broken.h", "error": "multiple #pragma once", "line": 2},
+            {"path": "src/foo/unreadable.h", "error": "Error reading src/foo/unreadable.h"},
+            {"path": "src/foo/renamed_err.h", "error": "multiple #pragma once", "line": 2},
+            {"path": "src/foo/copied_err.h", "error": "multiple #pragma once", "line": 2},
+        ],
+    )
+    asserts.eq(
+        res_err.findings,
+        (
+            testing.finding(
+                level = "warning",
+                message = "multiple #pragma once",
+                filepath = "src/foo/broken.h",
+                line = 2,
+            ),
+            testing.finding(
+                level = "warning",
+                message = "Error reading src/foo/unreadable.h",
+                filepath = "src/foo/unreadable.h",
+            ),
+            testing.finding(
+                level = "warning",
+                message = "multiple #pragma once",
+                filepath = "src/foo/renamed_err.h",
+            ),
+            testing.finding(
+                level = "warning",
+                message = "multiple #pragma once",
+                filepath = "src/foo/copied_err.h",
+            ),
+        ),
+    )
