@@ -66,6 +66,10 @@ const LOG_BOTTOM_MARGIN: f32 = 10.0;
 const MENU_HELP_BUTTONS: &str = "Use volume up/down and power.";
 const MENU_HELP_TOUCH: &str = "Swipe up/down to move.\nSwipe left/right to select.";
 const SIDELOAD_FAILED_WARNING: &str = "WARNING: Previous installation has failed.";
+const PROMPT_WIPE_DATA_MESSAGE: &str = "Cannot load Android system. Your data may be corrupt. \
+If you continue to get this message, you may need to perform a factory data reset and erase all \
+user data stored on this device.";
+const WIPE_DATA_CONFIRMATION_MESSAGE: &str = "Wipe all user data?\n\nTHIS CAN NOT BE UNDONE!";
 const SIDELOAD_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(5);
 const PRE_RECOVERY_BINDER_PATH: &str = "/svc/fuchsia.component.Binder.pre_recovery";
 // Upper bound for offline pre-recovery work before continuing best-effort recovery startup so a
@@ -402,7 +406,9 @@ impl RecoveryViewAssistant {
             self.main_menu.set_active(false);
         }
         match item {
-            menu::MenuItem::Reboot => self.start_shutdown(ShutdownAction::Reboot, "Rebooting..."),
+            menu::MenuItem::Reboot | menu::MenuItem::TryAgain => {
+                self.start_shutdown(ShutdownAction::Reboot, "Rebooting...")
+            }
             menu::MenuItem::RebootBootloader => self
                 .start_shutdown(ShutdownAction::RebootToBootloader, "Rebooting to bootloader..."),
             menu::MenuItem::EnterFastboot => {
@@ -417,10 +423,10 @@ impl RecoveryViewAssistant {
             menu::MenuItem::Sideload => {
                 self.sideload(/*auto_reboot=*/ false);
             }
-            menu::MenuItem::WipeData => {
+            menu::MenuItem::WipeData | menu::MenuItem::PromptWipeData => {
                 self.set_screen(Screen::Menu(Menu::with_message(
                     menu::WIPE_DATA_MENU,
-                    "Wipe all user data?\n  THIS CAN NOT BE UNDONE!",
+                    WIPE_DATA_CONFIRMATION_MESSAGE,
                 )));
             }
             menu::MenuItem::ViewLogs => {
@@ -1191,15 +1197,10 @@ impl RecoveryActionHandler for RecoveryViewAssistant {
 
     fn prompt_and_wipe_data(&mut self, reason: Option<&str>) {
         log::info!("Previous boot failed, prompting user to wipe data (reason={reason:?}).");
-        // NOTE: This message differs slightly from the official Android one to improve readability
-        // on devices with smaller screens. The original string specified in Android recovery can
-        // be found at:
-        // https://cs.android.com/android/platform/superproject/main/+/main:bootable/recovery/recovery.cpp;drc=61197364367c9e404c7da6900658f1b16c42d0da;l=205
-        let msg = format!(
-            "Android boot failure, factory reset may be required. {}{}",
-            if reason.is_some() { "\nReason: " } else { "" },
-            reason.unwrap_or("")
-        );
+        let msg = match reason {
+            Some(reason) => format!("{PROMPT_WIPE_DATA_MESSAGE}\nReason: {reason}"),
+            None => PROMPT_WIPE_DATA_MESSAGE.to_string(),
+        };
         self.main_menu = Menu::with_message(menu::PROMPT_WIPE_DATA_MENU, msg);
         self.restore_main_menu();
     }

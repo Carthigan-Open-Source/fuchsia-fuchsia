@@ -17,16 +17,18 @@ pub const FASTBOOT_MENU: &[MenuItem] =
 
 pub const WIPE_DATA_MENU: &[MenuItem] = &[MenuItem::WipeDataCancel, MenuItem::WipeDataConfirm];
 
-pub const PROMPT_WIPE_DATA_MENU: &[MenuItem] = &[MenuItem::Reboot, MenuItem::WipeData];
+pub const PROMPT_WIPE_DATA_MENU: &[MenuItem] = &[MenuItem::TryAgain, MenuItem::PromptWipeData];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
     Reboot,
+    TryAgain,
     RebootBootloader,
     EnterFastboot,
     EnterRecovery,
     Sideload,
     WipeData,
+    PromptWipeData,
     ViewLogs,
     PowerOff,
     WipeDataConfirm,
@@ -37,11 +39,13 @@ impl MenuItem {
     pub fn title(&self) -> &str {
         match self {
             MenuItem::Reboot => "Reboot system now",
+            MenuItem::TryAgain => "Try again",
             MenuItem::RebootBootloader => "Reboot to bootloader",
             MenuItem::EnterFastboot => "Enter fastboot",
             MenuItem::EnterRecovery => "Enter recovery",
             MenuItem::Sideload => "Apply update from ADB",
             MenuItem::WipeData => "Wipe data/factory reset",
+            MenuItem::PromptWipeData => "Factory data reset",
             MenuItem::ViewLogs => "View recovery logs",
             MenuItem::PowerOff => "Power off",
             MenuItem::WipeDataConfirm => "Factory data reset",
