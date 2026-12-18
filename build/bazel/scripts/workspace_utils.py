@@ -696,7 +696,7 @@ def _record_abseil_cpp_repository(
             "@platforms//os:fuchsia": [
                 "@@//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
                 "@@//sdk/lib/async-loop:async-loop-cpp",
-                "@@//sdk/lib/fdio",
+                "@@//sdk/lib/fdio:directory_headers",
             ],
             "//conditions:default": [],
         },

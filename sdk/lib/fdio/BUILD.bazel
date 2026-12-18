@@ -116,12 +116,37 @@ idk_cc_shared_library_zx(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     version_script = ":fdio.ld",
-    # Used in-tree and by @googletest_fuchsia_sdk//pkg/fdio and @abseil-cpp.
+    # Used in-tree and by @googletest_fuchsia_sdk//pkg/fdio.
     visibility = [
         "//:__subpackages__",
-        "@abseil-cpp//absl/time/internal/cctz:__pkg__",  # @bazel2gn:skip
         "@googletest_fuchsia_sdk//pkg/fdio:__pkg__",  # @bazel2gn:skip
     ],
+)
+
+# Headers only, with no link dependency on libfdio.so. Lets cctz:time_zone
+# compile time_zone_lookup.cc without adding DT_NEEDED: libfdio.so to shared
+# libraries (such as libre2.so) that never call local_time_zone(). Executables
+# calling local_time_zone() get libfdio.so via fdio_config; a shared library
+# calling it must depend on //sdk/lib/fdio directly. An AS_NEEDED stub cannot
+# replace this: the full libfdio.ifs binds POSIX `write` ahead of libc.so,
+# while a subset stub shadows the real libfdio.so by SONAME in Bazel.
+fx_cc_library(
+    name = "directory_headers",
+    hdrs = [
+        "include/lib/fdio/directory.h",
+        "include/lib/fdio/fd.h",
+        "include/lib/fdio/fdio.h",
+    ],
+    includes = ["include"],
+    public_configs = [":fdio_includes"],  # For bazel2gn conversion only.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        # Used in GN only (synced via bazel2gn).
+        "//third_party/abseil-cpp/absl/time/internal/cctz:__pkg__",
+        "//third_party/cobalt/third_party/abseil-cpp/absl/time/internal/cctz:__pkg__",
+        "@abseil-cpp//absl/time/internal/cctz:__pkg__",  # @bazel2gn:skip
+    ],
+    alwayslink = True,
 )
 
 fx_cc_library(
@@ -137,7 +162,6 @@ fx_cc_library(
         "//src/storage/blobfs:__pkg__",
         "//src/storage/lib/vfs/cpp:__pkg__",
         # Used in GN only (synced via bazel2gn).
-        "//third_party/abseil-cpp/absl/time/internal/cctz:__pkg__",
         "//third_party/cobalt/third_party/abseil-cpp/absl/time/internal/cctz:__pkg__",
     ],
     alwayslink = True,

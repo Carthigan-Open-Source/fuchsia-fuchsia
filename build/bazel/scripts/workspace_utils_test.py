@@ -1845,7 +1845,7 @@ class RecordAbseilCppRepositoryTest(unittest.TestCase):
             '"@@//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp"', cctz_content
         )
         self.assertIn('"@@//sdk/lib/async-loop:async-loop-cpp"', cctz_content)
-        self.assertIn('"@@//sdk/lib/fdio"', cctz_content)
+        self.assertIn('"@@//sdk/lib/fdio:directory_headers"', cctz_content)
 
 
 class RecordZlibRepositoryTest(unittest.TestCase):
