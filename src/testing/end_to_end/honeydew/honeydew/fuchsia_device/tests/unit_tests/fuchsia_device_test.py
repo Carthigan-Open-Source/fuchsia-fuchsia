@@ -238,6 +238,11 @@ def _custom_test_name_func(
     return f"{test_func_name}_with_{test_label}"
 
 
+def _raise_error() -> None:
+    """Callback that fails, for testing callback error propagation."""
+    raise RuntimeError("error")
+
+
 def _file_read_result(data: f_io.Transfer) -> f_io.ReadableReadResult:
     return f_io.ReadableReadResult(
         response=f_io.ReadableReadResponse(data=data)
@@ -1579,7 +1584,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             (
                 {
                     "label": "register_for_on_device_close_fn_returning_exception",
-                    "register_for_on_device_close": lambda: 1 / 0,
+                    "register_for_on_device_close": _raise_error,
                     "expected_exception": True,
                 },
             ),
@@ -1599,7 +1604,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
                 parameterized_dict["register_for_on_device_close"]
             )
         if parameterized_dict["expected_exception"]:
-            with self.assertRaises(Exception):
+            with self.assertRaises(RuntimeError):
                 await self.fd_fc_obj.close()
         else:
             await self.fd_fc_obj.close()
@@ -2425,7 +2430,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             (
                 {
                     "label": "register_for_on_device_boot_fn_returning_exception",
-                    "register_for_on_device_boot": lambda: 1 / 0,
+                    "register_for_on_device_boot": _raise_error,
                     "expected_exception": True,
                 },
             ),
@@ -2458,7 +2463,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
                 parameterized_dict["register_for_on_device_boot"]
             )
         if parameterized_dict["expected_exception"]:
-            with self.assertRaises(Exception):
+            with self.assertRaises(RuntimeError):
                 await self.fd_fc_obj.on_device_boot()
         else:
             await self.fd_fc_obj.on_device_boot()
