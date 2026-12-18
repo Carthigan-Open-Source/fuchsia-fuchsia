@@ -10,11 +10,15 @@ if (is_host) {
     main_source = "odpm_power_test.py"
     environments = [ wlan_iris_ap_env ]
     libraries = [
+      "//src/performance/lib/reporting",
       "//src/testing/end_to_end/honeydew",
       "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+      "//src/testing/end_to_end/mobly_controller/iperf",
       "//src/connectivity/wlan/tests/wlanix/wlanix_testing",
       "//src/connectivity/wlan/tests/utils:wlan_test_utils",
     ]
+
+    package_deps = [ "//third_party/iperf:iperf3_pkg" ]
 
     produces_perf_results = true
   }
