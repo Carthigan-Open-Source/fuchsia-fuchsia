@@ -64,9 +64,7 @@ pub trait ChannelFactory: Sized {
     /// Creates a connected `(local, remote)` pair of channels with the given `config` and
     /// `max_tx_size` (in bytes).
     ///
-    /// On asymmetric backends the two ends are not interchangeable: `local` is retained by the
-    /// multiplexer/server side, while `remote` is handed to the peer or application client (for
-    /// example, Fuchsia FIDL channels return `(server, client)` where only the `remote` client
-    /// end can be converted back into a FIDL channel).
+    /// The two ends may be asymmetric: `local` is retained by the caller (e.g. a multiplexer)
+    /// and `remote` is handed to the peer or application client.
     fn create_pair(config: &Self::Config, max_tx_size: u16) -> (Self, Self);
 }
