@@ -47,4 +47,5 @@ fx_package(
     package_name = "diagnostics_detect_integration_target",
     testonly = True,
     components = [":component"],
+    visibility = ["//src/diagnostics/detect/integration/realm_factory:__pkg__"],
 )

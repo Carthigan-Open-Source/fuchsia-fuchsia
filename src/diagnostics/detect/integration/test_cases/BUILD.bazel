@@ -29,6 +29,7 @@ rustc_test(
     crate_root = "src/main.rs",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
@@ -80,4 +81,5 @@ fx_package(
     package_name = "diagnostics_detect_test_cases",
     testonly = True,
     components = [":component"],
+    visibility = ["//src/diagnostics/detect/integration:__pkg__"],
 )

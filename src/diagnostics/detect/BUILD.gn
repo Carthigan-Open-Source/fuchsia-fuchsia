@@ -12,10 +12,7 @@ fuchsia_package("triage-detect") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":triage-detect-tests",
-    "//src/diagnostics/detect/integration:tests",
-  ]
+  deps = [ ":triage-detect-tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

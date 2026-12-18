@@ -92,6 +92,7 @@ fx_package(
     package_name = "fake_clock",
     testonly = True,
     components = [":svc"],
+    visibility = ["//src/diagnostics/detect/integration/realm_factory:__pkg__"],
 )
 
 fx_unittest_package(
