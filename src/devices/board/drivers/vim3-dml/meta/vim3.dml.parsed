@@ -1496,12 +1496,15 @@ platform_bus_nodes {
         usb_phy_modes[].protocol = "USB_2_0"
         usb_phy_modes[].dr_mode = "HOST"
         usb_phy_modes[].is_otg_capable = false
+        usb_phy_modes[].port_id = "usb-a"
         usb_phy_modes[].protocol = "USB_2_0"
         usb_phy_modes[].dr_mode = "PERIPHERAL"
         usb_phy_modes[].is_otg_capable = true
+        usb_phy_modes[].port_id = "usb-c"
         usb_phy_modes[].protocol = "USB_3_0"
         usb_phy_modes[].dr_mode = "HOST"
         usb_phy_modes[].is_otg_capable = false
+        usb_phy_modes[].port_id = "usb-a"
       }
     }
     metadata {
