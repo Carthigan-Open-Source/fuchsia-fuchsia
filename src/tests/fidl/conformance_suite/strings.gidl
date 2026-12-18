@@ -24,8 +24,6 @@ encode_failure("StringExceedsLimit") {
 }
 
 decode_failure("EmptyStringWithNullPtrBody") {
-    // TODO(https://fxbug.dev/42170062) Rust does not produce the correct error.
-    bindings_denylist = [rust],
     type = StringWrapper,
     bytes = {
         v2 = [

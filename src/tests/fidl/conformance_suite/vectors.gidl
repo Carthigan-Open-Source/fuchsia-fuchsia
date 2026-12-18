@@ -36,8 +36,6 @@ encode_failure("VectorExceedsLimit") {
 }
 
 decode_failure("EmptyVectorWithNullPtrBody") {
-    // TODO(https://fxbug.dev/42170062) Rust does not produce the correct error.
-    bindings_denylist = [rust],
     type = VectorWrapper,
     bytes = {
         v2 = [

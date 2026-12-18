@@ -287,9 +287,8 @@ encode_failure("HandlesBeforeAndAfterFailureAreClosed") {
 // in the test to ensure that there are no double-closes in encoders that
 // do not exit early upon failure.
 decode_failure("HandlesBeforeAndAfterFailureAreClosed") {
-    // TODO(https://fxbug.dev/42051700) In rust, this is failing for an unknown reason.
     // TODO(https://fxbug.dev/42051715) In dart, this is failing for an unknown reason.
-    bindings_denylist = [rust, dart],
+    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -393,7 +392,7 @@ success("MultipleHandleSubtypes") {
 }
 
 decode_failure("TooManyHandles") {
-    bindings_denylist = [rust, rust_next],
+    bindings_denylist = [rust_next],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -712,8 +711,7 @@ decode_failure("DecodeHandleHasWrongType") {
 }
 
 decode_success("DecodeHandleHasExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -927,8 +925,7 @@ encode_success("EncodeVectorOfArrayOfEventInUnion") {
 // Test whether handles in an array of a vector in a struct use the correct
 // rights by reducing the rights.
 decode_success("DecodeArrayOfVectorOfEventInStructExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -1005,8 +1002,7 @@ decode_failure("DecodeArrayOfVectorOfEventInStructType") {
 // Test whether handles in a vector of an array in a struct use the correct
 // rights by reducing the rights.
 decode_success("DecodeVectorOfArrayOfEventInStructExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -1083,8 +1079,7 @@ decode_failure("DecodeVectorOfArrayOfEventInStructType") {
 // Test whether handles in an array of a vector in a table use the correct
 // rights by reducing the rights.
 decode_success("DecodeArrayOfVectorOfEventInTableExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -1178,8 +1173,7 @@ decode_failure("DecodeArrayOfVectorOfEventInTableType") {
 // Test whether handles in an array of a vector in a union use the correct
 // rights by reducing the rights.
 decode_success("DecodeArrayOfVectorOfEventInUnionExtraRights") {
-    // Rust does not support GIDL tests involving reducing rights.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec],
     handle_defs = {
         #0 = event(rights: event_default),
     },

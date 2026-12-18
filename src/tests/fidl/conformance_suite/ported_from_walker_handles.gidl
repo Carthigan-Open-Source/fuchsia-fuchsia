@@ -381,8 +381,6 @@ success("ArrayOfArrayOfPresentHandles") {
 }
 
 success("OutOfLineArrayOfNonnullableHandles") {
-    // TODO(https://fxbug.dev/42170268): generated Rust test does not compile.
-    bindings_denylist = [rust],
     handle_defs = {
         #0 = event(),
         #1 = event(),

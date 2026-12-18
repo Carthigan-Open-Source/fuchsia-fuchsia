@@ -1616,8 +1616,6 @@ decode_success("TableWithUnknown65thOrdinal") {
 }
 
 decode_success("SimpleTableMaxOrdinalInGap") {
-    // TODO(https://fxbug.dev/579582293): Fix table decoder gap loop in rust.
-    bindings_denylist = [rust],
     value = StructOfSimpleTable{
         table: SimpleTable{
             x: 42,
