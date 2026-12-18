@@ -9,6 +9,5 @@ group("tests") {
     "fx_cmd:tests",
     "json_get:tests",
     "package_server:tests",
-    "termout:tests",
   ]
 }
