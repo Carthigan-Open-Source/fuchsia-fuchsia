@@ -11,24 +11,138 @@ use futures::future::BoxFuture;
 use futures::prelude::*;
 use scopeguard::defer;
 use std::any::Any;
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use vfs::directory::dirents_sink::{AppendResult, Sealed, Sink};
 use vfs::directory::entry::EntryInfo;
 use vfs::directory::entry_container::Directory;
 use vfs::directory::traversal_position::TraversalPosition;
+use vfs::execution_scope::ExecutionScope;
 use vfs::file::{File, FileIo};
 use vfs::node::Node as _;
 use zx::Status;
 
-impl Disk for std::io::Cursor<Box<[u8]>> {
+const SECTOR_SIZE: usize = 512;
+const EXTRA_DISK_SIZE: u64 = 4 * 1024 * 1024;
+const MAX_DEPTH: u32 = 5;
+const MAX_VISITS: usize = 256;
+
+/// Sparse in-memory disk backed by the fuzzer's input bytes plus a dirty-sector overlay.
+///
+/// Presents a virtual disk padded to a 512-byte boundary plus 4 MiB of writable zero space without
+/// allocating or zeroing a 4 MiB buffer on every fuzzer iteration.
+struct FuzzDisk {
+    base: Vec<u8>,
+    dirty: HashMap<u64, [u8; SECTOR_SIZE]>,
+    len: u64,
+    pos: u64,
+}
+
+impl FuzzDisk {
+    fn new(input: &[u8]) -> Self {
+        let rounded = ((input.len() as u64 / SECTOR_SIZE as u64) + 1) * SECTOR_SIZE as u64;
+        let len = rounded.saturating_add(EXTRA_DISK_SIZE);
+        Self { base: input.to_vec(), dirty: HashMap::new(), len, pos: 0 }
+    }
+
+    fn base_sector(&self, sector: u64) -> [u8; SECTOR_SIZE] {
+        let mut buf = [0u8; SECTOR_SIZE];
+        let start = sector.saturating_mul(SECTOR_SIZE as u64);
+        if let Ok(start) = usize::try_from(start) {
+            if start < self.base.len() {
+                let avail = (self.base.len() - start).min(SECTOR_SIZE);
+                buf[..avail].copy_from_slice(&self.base[start..start + avail]);
+            }
+        }
+        buf
+    }
+}
+
+impl Read for FuzzDisk {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let mut total = 0;
+        while total < avail {
+            let sector = self.pos / SECTOR_SIZE as u64;
+            let offset = (self.pos % SECTOR_SIZE as u64) as usize;
+            let to_copy = (avail - total).min(SECTOR_SIZE - offset);
+            let dst = &mut buf[total..total + to_copy];
+            if let Some(data) = self.dirty.get(&sector) {
+                dst.copy_from_slice(&data[offset..offset + to_copy]);
+            } else if let Ok(pos) = usize::try_from(self.pos)
+                && pos < self.base.len()
+            {
+                let from_base = (self.base.len() - pos).min(to_copy);
+                dst[..from_base].copy_from_slice(&self.base[pos..pos + from_base]);
+                dst[from_base..].fill(0);
+            } else {
+                dst.fill(0);
+            }
+            self.pos += to_copy as u64;
+            total += to_copy;
+        }
+        Ok(total)
+    }
+}
+
+impl Write for FuzzDisk {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let mut total = 0;
+        while total < avail {
+            let sector = self.pos / SECTOR_SIZE as u64;
+            let offset = (self.pos % SECTOR_SIZE as u64) as usize;
+            let to_copy = (avail - total).min(SECTOR_SIZE - offset);
+            let data = if let Some(existing) = self.dirty.get_mut(&sector) {
+                existing
+            } else {
+                let initial = self.base_sector(sector);
+                self.dirty.entry(sector).or_insert(initial)
+            };
+            data[offset..offset + to_copy].copy_from_slice(&buf[total..total + to_copy]);
+            self.pos += to_copy as u64;
+            total += to_copy;
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for FuzzDisk {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let new_pos = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+        };
+        match new_pos {
+            Some(p) => {
+                self.pos = p;
+                Ok(p)
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            )),
+        }
+    }
+}
+
+impl Disk for FuzzDisk {
     fn is_present(&self) -> bool {
         true
     }
 }
-
-const MAX_DEPTH: u32 = 5;
-const MAX_VISITS: usize = 256;
 
 fn fuzz_node<'a>(
     fs: &'a FatFs,
@@ -129,8 +243,9 @@ impl Sealed for FuzzSink {
     }
 }
 
-async fn do_fuzz(disk: Cursor<Box<[u8]>>) -> Result<usize, Error> {
-    let fs = FatFs::new(Box::new(disk), vfs::execution_scope::ExecutionScope::new())?;
+async fn do_fuzz(disk: Box<dyn Disk>) -> Result<usize, Error> {
+    let scope = ExecutionScope::new();
+    let fs = FatFs::new(disk, scope.clone())?;
     let root: Arc<FatDirectory> = fs.get_fatfs_root();
 
     root.open_ref().unwrap();
@@ -139,20 +254,17 @@ async fn do_fuzz(disk: Cursor<Box<[u8]>>) -> Result<usize, Error> {
     let mut remaining_visits = MAX_VISITS;
     let _ = fuzz_node(&fs, root_node, 0, &mut remaining_visits).await;
 
+    // Cancel any pending flush timer spawned by `FatFilesystem::mark_dirty` before dropping the
+    // executor.
+    scope.shutdown();
+    scope.wait().await;
+
     Ok(MAX_VISITS - remaining_visits)
 }
 
 pub fn fuzz_fatfs(fs: &[u8]) {
-    let mut executor = fuchsia_async::TestExecutor::new();
-    executor.run_singlethreaded(async {
-        let mut vec = fs.to_vec();
-        // Make sure the "disk" is always a length that's a multiple of 512.
-        let rounded = ((vec.len() / 512) + 1) * 512;
-        // Add an additional 4MiB to the disk size so fatfs has space to write to.
-        vec.resize(rounded + 4 * 1024 * 1024, 0);
-        let cursor = std::io::Cursor::new(vec.into_boxed_slice());
-
-        let _ = do_fuzz(cursor).await;
+    fuchsia_async::LocalExecutor::default().run_singlethreaded(async {
+        let _ = do_fuzz(Box::new(FuzzDisk::new(fs))).await;
     });
 }
 
@@ -160,6 +272,7 @@ pub fn fuzz_fatfs(fs: &[u8]) {
 mod tests {
     use super::*;
     use fatfs::{FormatVolumeOptions, format_volume};
+    use std::io::Cursor;
 
     #[fuchsia::test]
     async fn test_fuzz_cyclic_directory_bounded() {
@@ -192,12 +305,76 @@ mod tests {
             // first_cluster_lo (bytes 26..28) remains 0 -> points back to root directory.
         }
 
-        let visited = do_fuzz(Cursor::new(image.into_boxed_slice())).await.expect("do_fuzz failed");
+        let visited = do_fuzz(Box::new(FuzzDisk::new(&image))).await.expect("do_fuzz failed");
         assert_eq!(visited, MAX_VISITS);
     }
 
     #[fuchsia::test]
     fn test_fuzz_fatfs_empty_input() {
         fuzz_fatfs(&[]);
+    }
+
+    #[fuchsia::test]
+    fn test_do_fuzz_cancels_dirty_timer() {
+        let mut image = vec![0u8; 2048 << 10];
+        format_volume(Cursor::new(image.as_mut_slice()), FormatVolumeOptions::new())
+            .expect("format_volume failed");
+        {
+            let fs =
+                fatfs::FileSystem::new(Cursor::new(image.as_mut_slice()), fatfs::FsOptions::new())
+                    .expect("open formatted volume");
+            let mut file = fs.root_dir().create_file("hello.txt").expect("create_file");
+            file.write_all(b"initial").expect("write_all");
+        }
+        // Run multiple iterations on the same executor; each writes to hello.txt (triggering
+        // mark_dirty) and must cancel its pending flush timer before returning.
+        let mut executor = fuchsia_async::TestExecutor::new();
+        for _ in 0..5 {
+            let visited = executor
+                .run_singlethreaded(do_fuzz(Box::new(FuzzDisk::new(&image))))
+                .expect("do_fuzz failed");
+            assert!(visited >= 2, "expected to visit root and hello.txt, got {visited}");
+            assert_eq!(fuchsia_async::TestExecutor::next_timer(), None);
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_fuzz_disk_sparse_read_write_seek() {
+        let input: Vec<u8> = (0u8..=255).cycle().take(600).collect();
+        let mut disk = FuzzDisk::new(&input);
+        assert_eq!(disk.seek(SeekFrom::End(0)).unwrap(), 1024 + EXTRA_DISK_SIZE);
+
+        // Read across the end of `input` into zero-padded region.
+        disk.seek(SeekFrom::Start(590)).unwrap();
+        let mut buf = [0xAAu8; 30];
+        assert_eq!(disk.read(&mut buf).unwrap(), 30);
+        assert_eq!(&buf[..10], &input[590..600]);
+        assert_eq!(&buf[10..], &[0u8; 20]);
+
+        // Write across a sector boundary (sector 0 -> sector 1) and beyond `input` into sparse area.
+        disk.seek(SeekFrom::Start(508)).unwrap();
+        assert_eq!(disk.write(b"ABCDEFGH").unwrap(), 8);
+        disk.seek(SeekFrom::Start(506)).unwrap();
+        let mut cross = [0u8; 12];
+        assert_eq!(disk.read(&mut cross).unwrap(), 12);
+        assert_eq!(&cross[..2], &input[506..508]);
+        assert_eq!(&cross[2..10], b"ABCDEFGH");
+        assert_eq!(&cross[10..], &input[516..518]);
+
+        // Sparse write near end of virtual disk without allocating intermediate sectors.
+        disk.seek(SeekFrom::End(-4)).unwrap();
+        assert_eq!(disk.write(b"WXYZ1234").unwrap(), 4);
+        assert_eq!(disk.dirty.len(), 3);
+        disk.seek(SeekFrom::End(-4)).unwrap();
+        let mut tail = [0u8; 8];
+        assert_eq!(disk.read(&mut tail).unwrap(), 4);
+        assert_eq!(&tail[..4], b"WXYZ");
+
+        // Negative seek returns InvalidInput.
+        assert_eq!(disk.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(
+            disk.seek(SeekFrom::Current(-1)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }
