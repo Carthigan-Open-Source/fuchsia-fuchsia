@@ -289,7 +289,10 @@ class ThreadBorderRouterBaseTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         return favored_omr
 
     async def attach_nrf_node(
-        self, favored_omr: ipaddress.IPv6Network
+        self,
+        favored_omr: ipaddress.IPv6Network,
+        *,
+        mode: nrf52840.ThreadDeviceMode = nrf52840.ThreadDeviceMode.MED,
     ) -> ipaddress.IPv6Address:
         """Joins the nRF52840 node to the BR's Thread network and returns its OMR address."""
         assert self.nrf_node is not None
@@ -297,22 +300,21 @@ class ThreadBorderRouterBaseTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
         dataset_tlvs = await self.dut.thread.get_active_dataset_tlvs()
         nrf_node.leave_network()
-        nrf_node.join_network(dataset_tlvs)
+        nrf_node.join_network(dataset_tlvs, mode=mode)
+        expected_roles = (
+            (thread_types.ThreadRole.CHILD, thread_types.ThreadRole.ROUTER)
+            if mode is nrf52840.ThreadDeviceMode.FTD
+            else (thread_types.ThreadRole.CHILD,)
+        )
 
         async def _check_nrf_attached() -> ipaddress.IPv6Address:
             role = nrf_node.get_role()
             omr_addrs = nrf_node.get_omr_addresses(omr_prefix=favored_omr)
-            if (
-                role
-                in (
-                    thread_types.ThreadRole.CHILD,
-                    thread_types.ThreadRole.ROUTER,
-                )
-                and omr_addrs
-            ):
+            if role in expected_roles and omr_addrs:
                 return omr_addrs[0]
             raise RuntimeError(
-                f"nRF52840 not attached with OMR yet: role={role}, omr_addrs={omr_addrs}"
+                f"nRF52840 not attached with OMR yet: role={role}, "
+                f"expected={expected_roles}, omr_addrs={omr_addrs}"
             )
 
         nrf_omr = await control_flows.retry_for_duration(

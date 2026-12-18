@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import enum
 import ipaddress
 import logging
 import re
@@ -42,6 +43,17 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 _PING_STATS_RE = re.compile(
     r"(?P<tx>\d+)\s+packets\s+transmitted,\s+(?P<rx>\d+)\s+packets\s+received\."
 )
+
+
+class ThreadDeviceMode(enum.StrEnum):
+    """OpenThread CLI `mode` flags for `Nrf52840Device`."""
+
+    MED = "rn"  # Rx-on-when-idle Minimal End Device (full netdata; CHILD).
+    SED = "-"  # Sleepy End Device (rx-off-when-idle, stable netdata; CHILD).
+    FTD = "rdn"  # Full Thread Device / REED (may upgrade to ROUTER).
+    # FED (`mode rdn` + `routereligible disable`) and SSED (`mode -` + `csl
+    # period`) require extra CLI commands beyond `mode`; add them later if a
+    # test actually needs them.
 
 
 @dataclasses.dataclass(frozen=True)
@@ -244,9 +256,26 @@ class Nrf52840Device:
             f"dataset set active {dataset_tlvs_hex.strip()}"
         )
 
-    def join_network(self, dataset_tlvs_hex: str) -> None:
-        """Configures the active dataset and starts Thread operation."""
+    def join_network(
+        self,
+        dataset_tlvs_hex: str,
+        *,
+        mode: ThreadDeviceMode = ThreadDeviceMode.MED,
+    ) -> None:
+        """Configures the active dataset, device mode, and starts Thread.
+
+        Args:
+            dataset_tlvs_hex: Hex-encoded active Operational Dataset TLVs.
+            mode: OpenThread device mode flags passed to `mode <flags>`.
+                Defaults to `ThreadDeviceMode.MED` (`rn`), which stays a
+                `CHILD` on both FTD and MTD firmware. Use
+                `ThreadDeviceMode.SED` (`-`) for a Sleepy End Device (also stays
+                `CHILD`), or `ThreadDeviceMode.FTD` (`rdn`) to allow router
+                promotion on FTD firmware (raises `ThreadCommandError` on
+                MTD-only firmware).
+        """
         self.set_active_dataset_tlvs(dataset_tlvs_hex)
+        self.send_ot_cli_command(f"mode {mode.value}")
         self.send_ot_cli_command("ifconfig up")
         self.send_ot_cli_command("thread start")
 
