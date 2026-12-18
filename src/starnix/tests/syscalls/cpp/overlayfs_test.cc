@@ -23,6 +23,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -5124,6 +5125,72 @@ TEST_F(OverlayFsPosixAclTest, OpaqueDirReplacesLowerAcls) {
   }
   EXPECT_THAT(posix_acl_helper::GetAcl(overlay_opaque + "/child", posix_acl_helper::kAccessXattr),
               SyscallResultIsErrno(ENODATA));
+}
+
+TEST_F(OverlayFsTest, UnixSocketBindAndConnect) {
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  auto make_unix_addr = [](const std::string& path, struct sockaddr_un* addr, socklen_t* addr_len) {
+    ASSERT_LT(path.size(), sizeof(addr->sun_path));
+    std::memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    std::memcpy(addr->sun_path, path.c_str(), path.size() + 1);
+    *addr_len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path.size() + 1);
+  };
+
+  const std::string overlay_sock = overlay_ + "/unix_sock";
+  const std::string upper_sock = upper_ + "/unix_sock";
+  const std::string lower_sock = lower_ + "/unix_sock";
+  const std::string rebind_sock = overlay_ + "/rebind_sock";
+
+  struct sockaddr_un sock_addr = {};
+  socklen_t sock_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(overlay_sock, &sock_addr, &sock_len));
+
+  struct sockaddr_un rebind_addr = {};
+  socklen_t rebind_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(rebind_sock, &rebind_addr, &rebind_len));
+
+  fbl::unique_fd server(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(server.is_valid()) << strerror(errno);
+  ASSERT_THAT(bind(server.get(), reinterpret_cast<const struct sockaddr*>(&sock_addr), sock_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(server.get(), 1), SyscallSucceeds());
+
+  struct stat st = {};
+  ASSERT_THAT(lstat(overlay_sock.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st.st_mode));
+  ASSERT_THAT(lstat(upper_sock.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st.st_mode));
+  EXPECT_THAT(lstat(lower_sock.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  // Rebinding an already-bound socket on OverlayFS fails with EINVAL without creating a node.
+  EXPECT_THAT(
+      bind(server.get(), reinterpret_cast<const struct sockaddr*>(&rebind_addr), rebind_len),
+      SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lstat(rebind_sock.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  // Binding another socket to the existing socket path fails with EADDRINUSE.
+  fbl::unique_fd other(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(other.is_valid()) << strerror(errno);
+  EXPECT_THAT(bind(other.get(), reinterpret_cast<const struct sockaddr*>(&sock_addr), sock_len),
+              SyscallFailsWithErrno(EADDRINUSE));
+
+  fbl::unique_fd client(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(client.is_valid()) << strerror(errno);
+  ASSERT_THAT(connect(client.get(), reinterpret_cast<const struct sockaddr*>(&sock_addr), sock_len),
+              SyscallSucceeds());
+
+  fbl::unique_fd accepted(accept(server.get(), nullptr, nullptr));
+  ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+
+  const char kPayload[] = "ping";
+  ASSERT_THAT(send(client.get(), kPayload, sizeof(kPayload), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload))));
+  char buf[sizeof(kPayload)] = {};
+  ASSERT_THAT(recv(accepted.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload))));
+  EXPECT_STREQ(buf, kPayload);
 }
 
 }  // namespace

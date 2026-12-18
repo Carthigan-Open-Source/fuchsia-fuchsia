@@ -15,7 +15,7 @@ use crate::vfs::fs_node_posix_acl::{
 use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, PipeHandle};
 use crate::vfs::rw_queue::{DynamicRwQueue, RwQueueReadGuard, RwQueueWriteGuard};
-use crate::vfs::socket::SocketHandle;
+use crate::vfs::socket::{SocketHandle, UnixSocket, UnixSocketBindReservation};
 use crate::vfs::{
     CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryHandle,
     DirEntryOps, FileObject, FileObjectState, FileOps, FileSystem, FileSystemHandle,
@@ -1848,20 +1848,41 @@ impl FsNode {
 
     /// Creates a child socket node for `bind(2)`, applying `current_task.fs().umask()` first and
     /// then inheriting any parent default POSIX ACL on top of the umask-adjusted mode.
-    pub(super) fn create_node_for_bind(
+    ///
+    /// Reserves `unix_socket` inside the internal node-creation callback immediately before
+    /// `FsNodeOps::mknod` so directory write/permission checks run first while already-bound
+    /// sockets fail with `EINVAL` before creating a node. Returns `EADDRINUSE` immediately if
+    /// `mknod` returns a node that already has a bound socket, before privilege, POSIX ACL, or
+    /// LSM creation hooks mutate the existing node.
+    pub(super) fn create_node_for_bind<'a>(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
         name: &FsStr,
         mode: FileMode,
-    ) -> Result<FsNodeHandle, Errno> {
-        self.create_node_via_dir_ops(
+        socket: &'a SocketHandle,
+        unix_socket: &'a UnixSocket,
+    ) -> Result<(FsNodeHandle, UnixSocketBindReservation<'a>), Errno> {
+        assert!(mode.is_sock(), "create_node_for_bind requires a socket file mode");
+        if !self.is_dir() {
+            return error!(ENOTDIR);
+        }
+        self.create_node_internal(
             current_task,
             mount,
             name,
             mode,
             DeviceId::NONE,
             ChildCreationMode::UmaskThenDefaultAcl,
+            /* unlink_on_error = */ true,
+            |dir, mode, owner| {
+                let reservation = unix_socket.reserve_bind(socket)?;
+                let node = dir.ops().mknod(dir, current_task, name, mode, DeviceId::NONE, owner)?;
+                if node.bound_socket().is_some() {
+                    return error!(EADDRINUSE);
+                }
+                Ok((node, reservation))
+            },
         )
     }
 
@@ -1889,7 +1910,7 @@ impl FsNode {
         if !self.is_dir() {
             return error!(ENOTDIR);
         }
-        self.create_node_internal(
+        let (node, ()) = self.create_node_internal(
             current_task,
             mount,
             name,
@@ -1898,9 +1919,13 @@ impl FsNode {
             ChildCreationMode::Verbatim,
             /* unlink_on_error = */ false,
             |dir, mode, owner| {
-                Ok(dir.fs().create_node_and_allocate_node_id(ops, FsNodeInfo::new(mode, owner)))
+                Ok((
+                    dir.fs().create_node_and_allocate_node_id(ops, FsNodeInfo::new(mode, owner)),
+                    (),
+                ))
             },
-        )
+        )?;
+        Ok(node)
     }
 
     fn create_node_via_dir_ops(
@@ -1912,7 +1937,7 @@ impl FsNode {
         dev: DeviceId,
         creation_mode: ChildCreationMode,
     ) -> Result<FsNodeHandle, Errno> {
-        self.create_node_internal(
+        let (node, ()) = self.create_node_internal(
             current_task,
             mount,
             name,
@@ -1921,16 +1946,18 @@ impl FsNode {
             creation_mode,
             /* unlink_on_error = */ true,
             |dir, mode, owner| {
-                if mode.is_dir() {
-                    dir.ops().mkdir(dir, current_task, name, mode, owner)
+                let node = if mode.is_dir() {
+                    dir.ops().mkdir(dir, current_task, name, mode, owner)?
                 } else {
-                    dir.ops().mknod(dir, current_task, name, mode, dev, owner)
-                }
+                    dir.ops().mknod(dir, current_task, name, mode, dev, owner)?
+                };
+                Ok((node, ()))
             },
-        )
+        )?;
+        Ok(node)
     }
 
-    fn create_node_internal(
+    fn create_node_internal<R>(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
@@ -1939,8 +1966,8 @@ impl FsNode {
         dev: DeviceId,
         creation_mode: ChildCreationMode,
         unlink_on_error: bool,
-        make_node: impl FnOnce(&Self, FileMode, FsCred) -> Result<FsNodeHandle, Errno>,
-    ) -> Result<FsNodeHandle, Errno> {
+        make_node: impl FnOnce(&Self, FileMode, FsCred) -> Result<(FsNodeHandle, R), Errno>,
+    ) -> Result<(FsNodeHandle, R), Errno> {
         assert!(
             !matches!(mode.fmt(), FileMode::EMPTY | FileMode::IFLNK),
             "create_node with missing or symlink node type"
@@ -1989,7 +2016,7 @@ impl FsNode {
         let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
 
-        let new_node = make_node(self, mode, owner)?;
+        let (new_node, extra) = make_node(self, mode, owner)?;
 
         // Newly created nodes do not have pre-existing file capabilities.
         new_node.set_has_no_privileges_if_not_suid_or_sgid();
@@ -2011,7 +2038,7 @@ impl FsNode {
             return Err(err);
         }
 
-        Ok(new_node)
+        Ok((new_node, extra))
     }
 
     pub fn create_symlink(
@@ -2804,9 +2831,9 @@ impl FsNode {
 
     /// Register the provided socket as the UNIX domain socket bound to this node.
     ///
-    /// It is a fatal error to call this method again if it has already been called on this node.
-    pub fn set_bound_socket(&self, socket: SocketHandle) {
-        assert!(self.ensure_rare_data().bound_socket.set(socket).is_ok());
+    /// Returns `EADDRINUSE` if a socket has already been bound to this node.
+    pub fn set_bound_socket(&self, socket: SocketHandle) -> Result<(), Errno> {
+        self.ensure_rare_data().bound_socket.set(socket).map_err(|_| errno!(EADDRINUSE))
     }
 
     pub(super) fn check_no_exec_seal(

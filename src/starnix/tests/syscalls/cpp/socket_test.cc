@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -28,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -5217,6 +5219,73 @@ TEST(UnixSocket, DatagramConnectTypeMismatchUsesPeerAddress) {
                         abstract_srv_len),
                 SyscallFailsWithErrno(ECONNREFUSED));
   }
+}
+
+TEST(UnixSocket, RebindAlreadyBoundSocketDoesNotCreateNode) {
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
+
+  const std::string initial_path = temp_dir.path() + "/initial_sock";
+  const std::string empty_dir = temp_dir.path() + "/empty_dir";
+  ASSERT_THAT(mkdir(empty_dir.c_str(), 0755), SyscallSucceeds());
+  const std::string second_path = empty_dir + "/second_sock";
+
+  auto make_unix_addr = [](const std::string& path, struct sockaddr_un* addr, socklen_t* addr_len) {
+    ASSERT_LT(path.size(), sizeof(addr->sun_path));
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    memcpy(addr->sun_path, path.c_str(), path.size() + 1);
+    *addr_len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path.size() + 1);
+  };
+
+  struct sockaddr_un initial_addr = {};
+  socklen_t initial_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(initial_path, &initial_addr, &initial_len));
+
+  struct sockaddr_un second_addr = {};
+  socklen_t second_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(second_path, &second_addr, &second_len));
+
+  fbl::unique_fd sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+  ASSERT_THAT(
+      bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&initial_addr), initial_len),
+      SyscallSucceeds());
+
+  // Rebinding an already-bound socket to a new path fails with EINVAL without creating a node or
+  // preventing rmdir() on the enclosing directory.
+  EXPECT_THAT(bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&second_addr), second_len),
+              SyscallFailsWithErrno(EINVAL));
+  struct stat st = {};
+  EXPECT_THAT(stat(second_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(rmdir(empty_dir.c_str()), SyscallSucceeds());
+
+  // Rebinding an already-bound socket into a non-writable directory without CAP_DAC_OVERRIDE
+  // fails with EACCES rather than EINVAL (after directory permission checks).
+  const std::string ro_dir = temp_dir.path() + "/ro_dir";
+  ASSERT_THAT(mkdir(ro_dir.c_str(), 0555), SyscallSucceeds());
+  ASSERT_THAT(chmod(ro_dir.c_str(), 0555), SyscallSucceeds());
+  const std::string ro_path = ro_dir + "/ro_sock";
+  struct sockaddr_un ro_addr = {};
+  socklen_t ro_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(ro_path, &ro_addr, &ro_len));
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&] {
+    if (test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE)) {
+      test_helper::DropAllCapabilities();
+    }
+    EXPECT_THAT(bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&ro_addr), ro_len),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(stat(ro_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+  EXPECT_THAT(rmdir(ro_dir.c_str()), SyscallSucceeds());
+
+  // Targeting an existing path with an already-bound socket still fails with EADDRINUSE.
+  EXPECT_THAT(
+      bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&initial_addr), initial_len),
+      SyscallFailsWithErrno(EADDRINUSE));
 }
 
 }  // namespace

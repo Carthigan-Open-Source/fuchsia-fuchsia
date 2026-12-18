@@ -2153,14 +2153,18 @@ impl NamespaceNode {
         socket_address: SocketAddress,
         mode: FileMode,
     ) -> Result<NamespaceNode, Errno> {
+        let unix_socket = socket.downcast_socket::<UnixSocket>().ok_or_else(|| errno!(ENOTSUP))?;
         let dir_entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                let node = dir.create_node_for_bind(current_task, mount, name, mode)?;
-                if let Some(unix_socket) = socket.downcast_socket::<UnixSocket>() {
-                    unix_socket.bind_socket_to_node(&socket, socket_address, &node)?;
-                } else {
-                    return error!(ENOTSUP);
-                }
+                let (node, reservation) = dir.create_node_for_bind(
+                    current_task,
+                    mount,
+                    name,
+                    mode,
+                    &socket,
+                    unix_socket,
+                )?;
+                reservation.bind_to_node(socket_address, &node)?;
                 Ok(node)
             })?;
         Ok(self.with_new_entry(dir_entry))
@@ -3201,26 +3205,33 @@ mod test {
     use crate::mm::PAGE_SIZE;
     use crate::task::CurrentTask;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
-    use crate::testing::spawn_kernel_and_run;
+    use crate::testing::{
+        create_fs_node_for_testing, create_namespace_node_for_testing, create_testfs,
+        spawn_kernel_and_run,
+    };
     use crate::vfs::eventfd::{EventFdType, new_eventfd};
     use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::namespace::DeviceId;
     use crate::vfs::pipe::new_pipe;
     use crate::vfs::pseudo::simple_file::SimpleFileNode;
-    use crate::vfs::socket::{SocketDomain, SocketFile, SocketProtocol, SocketType};
+    use crate::vfs::socket::{
+        Socket, SocketAddress, SocketDomain, SocketFile, SocketPeer, SocketProtocol, SocketType,
+        UnixSocket,
+    };
     use crate::vfs::{
         CacheConfig, CacheMode, CallbackSymlinkNode, CloseFreeSafe, DirEntry, DirectoryMode,
         FileHandle, FileMapping, FileObject, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
-        FileWriteGuardMode, FsContext, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
-        FsString, LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode,
+        FileWriteGuardMode, FsContext, FsLockDepType, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps,
+        FsStr, FsString, LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode,
         PathWithReachability, RenameFlags, SymlinkMode, SymlinkTarget, UnlinkKind, WeakFileHandle,
-        WhatToMount, fileops_impl_noop_sync, fs_node_impl_dir_readonly, new_memfd,
+        WhatToMount, fileops_impl_noop_sync, fs_node_impl_dir_readonly, fs_node_impl_not_dir,
+        new_memfd,
     };
     use futures::TryStreamExt as _;
     use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::arc_key::PtrKey;
-    use starnix_uapi::auth::FsCred;
+    use starnix_uapi::auth::{Credentials, FsCred};
     use starnix_uapi::errors::Errno;
     use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags, MountpointFlags};
     use starnix_uapi::open_flags::OpenFlags;
@@ -5674,6 +5685,478 @@ mod test {
 
             drop(new_submount);
             assert!(!dir.has_mounts());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_bind_socket_rejects_invalid_sockets_without_creating_nodes() {
+        struct CountingMknodDirNode {
+            mknod_count: Arc<AtomicUsize>,
+        }
+
+        impl FsNodeOps for CountingMknodDirNode {
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn lookup(
+                &self,
+                _entry: &DirEntry,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOENT)
+            }
+
+            fn mknod(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _mode: super::FileMode,
+                _dev: DeviceId,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                self.mknod_count.fetch_add(1, Ordering::SeqCst);
+                error!(ENOSYS)
+            }
+
+            fn mkdir(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _mode: super::FileMode,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn create_symlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _target: &FsStr,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn unlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _child: &FsNodeHandle,
+            ) -> Result<(), Errno> {
+                error!(ENOSYS)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let mknod_count = Arc::new(AtomicUsize::new(0));
+            let counting_fs = create_testfs(current_task.kernel());
+            let counting_dir = create_namespace_node_for_testing(
+                &counting_fs,
+                CountingMknodDirNode { mknod_count: mknod_count.clone() },
+            );
+
+            let tmp_fs = TmpFs::new_fs(current_task.kernel());
+            tmp_fs
+                .root()
+                .create_dir(&current_task, "bind_validation_dir".into())
+                .expect("create tmp subdir");
+            let tmp_ns = Namespace::new(tmp_fs);
+            let tmp_root = tmp_ns.root();
+            let tmp_subdir = lookup(&current_task, &tmp_root, "bind_validation_dir");
+
+            let non_unix_socket = Socket::new(
+                &current_task,
+                SocketDomain::Netlink,
+                SocketType::Datagram,
+                SocketProtocol::from_raw(starnix_uapi::NETLINK_KOBJECT_UEVENT),
+                /* kernel_private = */ false,
+            )
+            .expect("create netlink socket");
+
+            let already_bound_socket = Socket::new(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create bound unix socket");
+            let _bound = tmp_root
+                .bind_socket(
+                    &current_task,
+                    "already_bound_sock".into(),
+                    already_bound_socket.clone(),
+                    SocketAddress::Unix("already_bound_sock".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("initial bind should succeed");
+
+            let unbound_socket = Socket::new(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create unbound unix socket");
+
+            let failure_cases = [
+                // Non-UNIX sockets are rejected with ENOTSUP before lookup/mknod, even when the
+                // target path already exists.
+                (&counting_dir, "non_unix", &non_unix_socket, errno!(ENOTSUP)),
+                (&tmp_subdir, "non_unix", &non_unix_socket, errno!(ENOTSUP)),
+                (&tmp_root, "already_bound_sock", &non_unix_socket, errno!(ENOTSUP)),
+                // Already-bound UNIX sockets are rejected with EINVAL before mknod on missing
+                // paths, while still returning EEXIST when targeting an existing path.
+                (&counting_dir, "rebind", &already_bound_socket, errno!(EINVAL)),
+                (&tmp_subdir, "rebind", &already_bound_socket, errno!(EINVAL)),
+                (&tmp_root, "already_bound_sock", &already_bound_socket, errno!(EEXIST)),
+                // Binding an unbound UNIX socket to an existing path fails with EEXIST and leaves
+                // it unbound for later binds.
+                (&tmp_root, "already_bound_sock", &unbound_socket, errno!(EEXIST)),
+            ];
+            for (dir, name, socket, expected_errno) in failure_cases {
+                assert_eq!(
+                    dir.bind_socket(
+                        &current_task,
+                        name.into(),
+                        socket.clone(),
+                        SocketAddress::Unix(name.into()),
+                        mode!(IFSOCK, 0o777),
+                    )
+                    .expect_err("bind_socket should fail"),
+                    expected_errno,
+                    "unexpected errno for {name}"
+                );
+            }
+
+            assert_eq!(mknod_count.load(Ordering::SeqCst), 0);
+            for name in ["non_unix", "rebind"] {
+                assert_eq!(
+                    counting_dir
+                        .lookup_child(&current_task, &mut LookupContext::default(), name.into())
+                        .expect_err("counting dir should remain empty"),
+                    errno!(ENOENT)
+                );
+                assert_eq!(
+                    tmp_subdir
+                        .lookup_child(&current_task, &mut LookupContext::default(), name.into())
+                        .expect_err("tmp subdir should remain empty"),
+                    errno!(ENOENT)
+                );
+            }
+
+            // While an active bind reservation is held, concurrent `bind_socket` calls on the same
+            // socket fail with EINVAL without calling `mknod`, and dropping the reservation lets
+            // the socket proceed.
+            let unbound_unix = unbound_socket.downcast_socket::<UnixSocket>().expect("unix socket");
+            let reservation =
+                unbound_unix.reserve_bind(&unbound_socket).expect("reserve should succeed");
+            assert_eq!(
+                counting_dir
+                    .bind_socket(
+                        &current_task,
+                        "during_reservation".into(),
+                        unbound_socket.clone(),
+                        SocketAddress::Unix("during_reservation".into()),
+                        mode!(IFSOCK, 0o777),
+                    )
+                    .expect_err("concurrent bind_socket during reservation should fail"),
+                errno!(EINVAL)
+            );
+            assert_eq!(mknod_count.load(Ordering::SeqCst), 0);
+            std::mem::drop(reservation);
+
+            // A `mknod` failure after acquiring the reservation also releases it so subsequent valid
+            // binds still succeed.
+            assert_eq!(
+                counting_dir
+                    .bind_socket(
+                        &current_task,
+                        "mknod_fails".into(),
+                        unbound_socket.clone(),
+                        SocketAddress::Unix("mknod_fails".into()),
+                        mode!(IFSOCK, 0o777),
+                    )
+                    .expect_err("mknod failure should propagate"),
+                errno!(ENOSYS)
+            );
+            assert_eq!(mknod_count.load(Ordering::SeqCst), 1);
+
+            // Confirm permission checks precede the already-bound EINVAL check without calling
+            // `mknod` (returns EACCES for an unprivileged caller on a 0o555 directory).
+            let ro_counting_root_node = create_fs_node_for_testing(
+                &counting_fs,
+                CountingMknodDirNode { mknod_count: mknod_count.clone() },
+            );
+            ro_counting_root_node.update_info(|info| info.mode = mode!(IFDIR, 0o555));
+            let ro_counting_dir =
+                NamespaceNode::new_anonymous(DirEntry::new_unrooted(ro_counting_root_node));
+            let tmp_ro_subdir = tmp_root
+                .create_node(
+                    &current_task,
+                    "ro_bind_dir".into(),
+                    mode!(IFDIR, 0o555),
+                    DeviceId::NONE,
+                )
+                .expect("create read-only tmp subdir");
+            tmp_ro_subdir.entry.node.update_info(|info| info.mode = mode!(IFDIR, 0o555));
+
+            let unprivileged_creds = Credentials::with_ids(1000, 1000).into();
+            current_task.override_creds(unprivileged_creds, || {
+                for (dir, name, socket) in [
+                    (&ro_counting_dir, "ro_rebind", &already_bound_socket),
+                    (&tmp_ro_subdir, "ro_rebind", &already_bound_socket),
+                    (&ro_counting_dir, "ro_unbound", &unbound_socket),
+                    (&tmp_ro_subdir, "ro_unbound", &unbound_socket),
+                ] {
+                    assert_eq!(
+                        dir.bind_socket(
+                            &current_task,
+                            name.into(),
+                            socket.clone(),
+                            SocketAddress::Unix(name.into()),
+                            mode!(IFSOCK, 0o777),
+                        )
+                        .expect_err("bind into read-only directory should fail"),
+                        errno!(EACCES),
+                        "unexpected errno for read-only {name}"
+                    );
+                }
+            });
+            assert_eq!(mknod_count.load(Ordering::SeqCst), 1);
+
+            // Confirm TmpFs directory child count remained zero so `rmdir` succeeds.
+            std::mem::drop(tmp_subdir);
+            std::mem::drop(tmp_ro_subdir);
+            for dir_name in ["bind_validation_dir", "ro_bind_dir"] {
+                tmp_root
+                    .unlink(
+                        &current_task,
+                        dir_name.into(),
+                        UnlinkKind::Directory,
+                        DirectoryMode::AllowAny,
+                    )
+                    .expect("empty tmp subdir should be removable with rmdir");
+            }
+
+            let fresh_bound = tmp_root
+                .bind_socket(
+                    &current_task,
+                    "fresh_after_failed_binds".into(),
+                    unbound_socket.clone(),
+                    SocketAddress::Unix("fresh_after_failed_binds".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("unbound socket should bind after failed binds");
+            assert!(Arc::ptr_eq(
+                fresh_bound.entry.node.bound_socket().expect("fresh node should be bound"),
+                &unbound_socket,
+            ));
+
+            non_unix_socket.close(&current_task);
+            already_bound_socket.close(&current_task);
+            unbound_socket.close(&current_task);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_bind_socket_recursive_fs_lock_ordering() {
+        struct RecursiveSocketFs;
+        impl FileSystemOps for RecursiveSocketFs {
+            fn statfs(
+                &self,
+                _fs: &FileSystem,
+                _current_task: &CurrentTask,
+            ) -> Result<statfs, Errno> {
+                Ok(default_statfs(0))
+            }
+
+            fn name(&self) -> &'static FsStr {
+                "recursive_socket_fs".into()
+            }
+
+            fn fs_lockdep_type(&self) -> FsLockDepType {
+                FsLockDepType::Recursive
+            }
+        }
+
+        struct RecursiveSocketNode;
+        impl FsNodeOps for RecursiveSocketNode {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENXIO)
+            }
+        }
+
+        struct RecursiveDirNode;
+        impl FsNodeOps for RecursiveDirNode {
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn lookup(
+                &self,
+                _entry: &DirEntry,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOENT)
+            }
+
+            fn mknod(
+                &self,
+                node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                mode: super::FileMode,
+                _dev: DeviceId,
+                owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                Ok(node.fs().create_node_and_allocate_node_id(
+                    RecursiveSocketNode,
+                    FsNodeInfo::new(mode, owner),
+                ))
+            }
+
+            fn mkdir(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _mode: super::FileMode,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn create_symlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _target: &FsStr,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn unlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _child: &FsNodeHandle,
+            ) -> Result<(), Errno> {
+                Ok(())
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                RecursiveSocketFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create recursive socket fs");
+            let root_node = fs.create_node_and_allocate_node_id(
+                RecursiveDirNode,
+                FsNodeInfo::new(mode!(IFDIR, 0o777), FsCred::root()),
+            );
+            let root_dir = NamespaceNode::new_anonymous(DirEntry::new(root_node, None, "".into()));
+
+            let server_socket = Socket::new(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create server unix socket");
+            let client_file = SocketFile::new_socket(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                OpenFlags::RDWR,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("create client unix socket");
+
+            // Binding on an `FsLockDepType::Recursive` filesystem acquires `UnixSocketInnerLock`
+            // while holding `DirEntryChildrenRecursiveLevel`.
+            let bound_node = root_dir
+                .bind_socket(
+                    &current_task,
+                    "recursive_sock".into(),
+                    server_socket.clone(),
+                    SocketAddress::Unix("recursive_sock".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("bind on recursive fs should succeed");
+            assert!(Arc::ptr_eq(
+                bound_node.entry.node.bound_socket().expect("recursive node should be bound"),
+                &server_socket,
+            ));
+
+            // Rebinding an already-bound socket on the recursive filesystem also exercises
+            // `DirEntryChildrenRecursiveLevel => UnixSocketInnerLock` on the rejection path.
+            assert_eq!(
+                root_dir
+                    .bind_socket(
+                        &current_task,
+                        "rebind_sock".into(),
+                        server_socket.clone(),
+                        SocketAddress::Unix("rebind_sock".into()),
+                        mode!(IFSOCK, 0o777),
+                    )
+                    .expect_err("rebind on recursive fs must fail"),
+                errno!(EINVAL)
+            );
+
+            server_socket.listen(&current_task, 1).expect("listen on recursive socket");
+            let looked_up = root_dir
+                .lookup_child(&current_task, &mut LookupContext::default(), "recursive_sock".into())
+                .expect("lookup bound recursive socket");
+            let target_socket =
+                looked_up.entry.node.bound_socket().expect("looked up node bound").clone();
+            client_file
+                .downcast_file::<SocketFile>()
+                .expect("client socket file")
+                .connect(&current_task, SocketPeer::Handle(target_socket))
+                .expect("connect to bound socket on recursive fs");
+            let accepted =
+                server_socket.accept(&current_task).expect("accept recursive client connection");
+
+            accepted.close(&current_task);
+            std::mem::drop(client_file);
+            server_socket.close(&current_task);
         })
         .await;
     }

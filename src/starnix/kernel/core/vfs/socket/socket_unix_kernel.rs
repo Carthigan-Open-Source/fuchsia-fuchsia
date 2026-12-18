@@ -356,7 +356,10 @@ mod tests {
                 .root()
                 .create_node(current_task, "k_dgram".into(), mode!(IFSOCK, 0o222), DeviceId::NONE)
                 .expect("create socket node");
-            node.entry.node.set_bound_socket(server.clone());
+            node.entry
+                .node
+                .set_bound_socket(server.clone())
+                .expect("set_bound_socket should succeed");
 
             // Unconnected sendto through normal VFS path lookup.
             let client = new_unix_client(current_task, SocketType::Datagram);
@@ -594,7 +597,11 @@ mod tests {
                 .root()
                 .create_node(current_task, "kd".into(), mode!(IFSOCK, 0o222), DeviceId::NONE)
                 .expect("create kd node");
-            kd_node.entry.node.set_bound_socket(path_server.clone());
+            kd_node
+                .entry
+                .node
+                .set_bound_socket(path_server.clone())
+                .expect("set_bound_socket should succeed");
 
             for sock_type in [SocketType::Stream, SocketType::SeqPacket] {
                 let client = new_unix_client(current_task, sock_type);

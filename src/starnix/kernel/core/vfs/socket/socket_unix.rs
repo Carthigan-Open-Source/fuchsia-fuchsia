@@ -143,6 +143,30 @@ enum UnixSocketState {
     Closed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnixSocketAddressState {
+    Unbound,
+    Binding,
+    Bound(SocketAddress),
+}
+
+impl UnixSocketAddressState {
+    fn bound_address(&self) -> Option<&SocketAddress> {
+        match self {
+            Self::Bound(address) => Some(address),
+            Self::Unbound | Self::Binding => None,
+        }
+    }
+
+    fn is_bound(&self) -> bool {
+        matches!(self, Self::Bound(_))
+    }
+
+    fn is_unbound(&self) -> bool {
+        matches!(self, Self::Unbound)
+    }
+}
+
 struct UnixSocketInner {
     /// The `MessageQueue` that contains messages sent to this socket.
     messages: MessageQueue,
@@ -160,8 +184,9 @@ struct UnixSocketInner {
     /// `set_messages_capacity()`) and `close()` wake them on `POLLOUT`.
     write_waiters: FxHashSet<WeakWaitQueue>,
 
-    /// The address that this socket has been bound to, if it has been bound.
-    address: Option<SocketAddress>,
+    /// Bind state of this socket: `Unbound`, reserved for an in-progress filesystem `bind(2)`
+    /// (`Binding`), or `Bound(SocketAddress)`.
+    address: UnixSocketAddressState,
 
     /// The `FsNode` that this socket has been bound to in the filesystem, if any.
     ///
@@ -228,6 +253,59 @@ struct UnixSocketInner {
     state: UnixSocketState,
 }
 
+/// RAII guard reserving a [`UnixSocket`] for an in-progress filesystem `bind(2)`.
+///
+/// While held, `inner.address` is [`UnixSocketAddressState::Binding`], blocking concurrent
+/// `bind(2)` attempts (filesystem, abstract, or autobind) on the same socket without holding
+/// `UnixSocketInnerLock` across VFS node creation. Dropping the guard before
+/// [`Self::bind_to_node`] completes releases the reservation back to
+/// [`UnixSocketAddressState::Unbound`].
+pub(in crate::vfs) struct UnixSocketBindReservation<'a> {
+    unix_socket: &'a UnixSocket,
+    socket: &'a SocketHandle,
+    committed: bool,
+}
+
+impl Drop for UnixSocketBindReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut inner = self.unix_socket.lock();
+            if matches!(inner.address, UnixSocketAddressState::Binding) {
+                inner.address = UnixSocketAddressState::Unbound;
+            }
+        }
+    }
+}
+
+impl UnixSocketBindReservation<'_> {
+    /// Atomically binds the reserved socket to `node` at `address`, consuming the reservation.
+    ///
+    /// Releases the reservation back to [`UnixSocketAddressState::Unbound`] even if registering
+    /// `socket` on `node` fails (for example with `EADDRINUSE`) so the socket remains unbound
+    /// and usable for subsequent binds.
+    pub(in crate::vfs) fn bind_to_node(
+        mut self,
+        address: SocketAddress,
+        node: &FsNodeHandle,
+    ) -> Result<(), Errno> {
+        let mut inner = self.unix_socket.lock();
+        debug_assert!(matches!(inner.address, UnixSocketAddressState::Binding));
+        let res = node.set_bound_socket(self.socket.clone());
+        self.committed = true;
+        match res {
+            Ok(()) => {
+                inner.address = UnixSocketAddressState::Bound(address);
+                inner.fs_node = Some(node.clone());
+                Ok(())
+            }
+            Err(err) => {
+                inner.address = UnixSocketAddressState::Unbound;
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Guards locking a pair of `UnixSocket`s in a consistent order without deadlocking on
 /// self-connected sockets.
 enum LockedUnixSocketPair<'a> {
@@ -271,7 +349,7 @@ impl UnixSocket {
                 messages: MessageQueue::new(SOCKET_DEFAULT_SIZE),
                 receive_capacity: SOCKET_DEFAULT_SIZE,
                 write_waiters: FxHashSet::default(),
-                address: None,
+                address: UnixSocketAddressState::Unbound,
                 fs_node: None,
                 is_read_shutdown: false,
                 is_write_shutdown: false,
@@ -355,7 +433,7 @@ impl UnixSocket {
         let unix_socket_peer = match as_unix_peer(peer) {
             UnixPeer::Kernel(_) => {
                 let peer_address = peer.getsockname().ok();
-                self.check_type_for_connect(socket, peer, &peer_address)?;
+                self.check_type_for_connect(socket, peer, peer_address.as_ref())?;
                 return error!(ECONNREFUSED);
             }
             UnixPeer::Unix(unix_socket_peer) => unix_socket_peer,
@@ -380,7 +458,7 @@ impl UnixSocket {
                 _ => return error!(EINVAL),
             }
 
-            self.check_type_for_connect(socket, peer, &listener.address)?;
+            self.check_type_for_connect(socket, peer, listener.address.bound_address())?;
 
             if queue.sockets.len() > queue.backlog {
                 return error!(EAGAIN);
@@ -429,7 +507,7 @@ impl UnixSocket {
     ) -> Result<(), Errno> {
         if socket.domain != peer.domain || socket.socket_type != peer.socket_type {
             let peer_address = peer.getsockname().ok();
-            self.check_type_for_connect(socket, peer, &peer_address)?;
+            self.check_type_for_connect(socket, peer, peer_address.as_ref())?;
         }
         security::unix_may_send(current_task, socket, peer)?;
         let peer_kind = as_unix_peer(peer);
@@ -471,7 +549,7 @@ impl UnixSocket {
         &self,
         socket: &Socket,
         peer: &Socket,
-        peer_address: &Option<SocketAddress>,
+        peer_address: Option<&SocketAddress>,
     ) -> Result<(), Errno> {
         if socket.domain != peer.domain || socket.socket_type != peer.socket_type {
             // According to ConnectWithWrongType in accept_bind_test, abstract
@@ -499,6 +577,21 @@ impl UnixSocket {
     /// Returns whether this socket is currently listening for incoming connections.
     pub fn is_listening(&self) -> bool {
         matches!(self.lock().state, UnixSocketState::Listening(_))
+    }
+
+    /// Reserves this socket for an in-progress filesystem `bind(2)` without holding
+    /// `UnixSocketInnerLock` across VFS node creation.
+    pub(in crate::vfs) fn reserve_bind<'a>(
+        &'a self,
+        socket: &'a SocketHandle,
+    ) -> Result<UnixSocketBindReservation<'a>, Errno> {
+        debug_assert!(std::ptr::eq(self, downcast_socket_to_unix(socket)));
+        let mut inner = self.lock();
+        if !inner.address.is_unbound() {
+            return error!(EINVAL);
+        }
+        inner.address = UnixSocketAddressState::Binding;
+        Ok(UnixSocketBindReservation { unix_socket: self, socket, committed: false })
     }
 
     fn get_receive_capacity(&self) -> usize {
@@ -706,20 +799,6 @@ impl UnixSocket {
         Ok(Some(read_info))
     }
 
-    pub fn bind_socket_to_node(
-        &self,
-        socket: &SocketHandle,
-        address: SocketAddress,
-        node: &FsNodeHandle,
-    ) -> Result<(), Errno> {
-        let unix_socket = downcast_socket_to_unix(socket);
-        let mut inner = unix_socket.lock();
-        inner.bind(address)?;
-        inner.fs_node = Some(node.clone());
-        node.set_bound_socket(socket.clone());
-        Ok(())
-    }
-
     fn notify_shutdown(&self, has_error: bool) {
         let mut events =
             FdEvents::POLLIN | FdEvents::POLLOUT | FdEvents::POLLHUP | FdEvents::POLLRDHUP;
@@ -906,7 +985,7 @@ impl SocketOps for UnixSocket {
             _ => return error!(EOPNOTSUPP),
         }
         let mut inner = self.lock();
-        let is_bound = inner.address.is_some();
+        let is_bound = inner.address.is_bound();
         let backlog = if backlog < 0 { DEFAULT_LISTEN_BACKLOG } else { backlog as usize };
         match &mut inner.state {
             UnixSocketState::Disconnected if is_bound => {
@@ -1006,7 +1085,7 @@ impl SocketOps for UnixSocket {
             }
             (
                 inner.peer().map(|p| p.clone()),
-                inner.address.clone(),
+                inner.address.bound_address().cloned(),
                 inner.passcred,
                 inner.is_write_shutdown,
             )
@@ -1288,7 +1367,7 @@ impl SocketOps for UnixSocket {
     /// will always have a name, even if it is not bound to an address.
     fn getsockname(&self, socket: &Socket) -> Result<SocketAddress, Errno> {
         let inner = self.lock();
-        if let Some(address) = &inner.address {
+        if let Some(address) = inner.address.bound_address() {
             Ok(address.clone())
         } else {
             Ok(SocketAddress::default_for_domain(socket.domain))
@@ -1454,10 +1533,10 @@ struct UnixWriteResult {
 
 impl UnixSocketInner {
     fn bind(&mut self, socket_address: SocketAddress) -> Result<(), Errno> {
-        if self.address.is_some() {
+        if !self.address.is_unbound() {
             return error!(EINVAL);
         }
-        self.address = Some(socket_address);
+        self.address = UnixSocketAddressState::Bound(socket_address);
         Ok(())
     }
 
@@ -1803,10 +1882,19 @@ mod tests {
         Buffer, OutputBufferCallback, PeekBufferSegmentsCallback, VecInputBuffer, VecOutputBuffer,
     };
     use crate::vfs::pseudo::simple_file::BytesFile;
-    use crate::vfs::{DirectoryMode, FsString, UnlinkKind};
+    use crate::vfs::{
+        CacheMode, DirEntry, DirectoryMode, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
+        FsNode, FsNodeInfo, FsNodeOps, FsString, NamespaceNode, PosixAcl, PosixAclEntry,
+        PosixAclKind, PosixAclSetOp, PosixAclTag, UnlinkKind, WeakFsNodeHandle,
+        fs_node_impl_not_dir,
+    };
     use assert_matches::assert_matches;
     use starnix_types::user_buffer::UserBuffer;
-    use starnix_uapi::file_mode::mode;
+    use starnix_uapi::auth::FsCred;
+    use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::file_mode::{Access, FileMode, mode};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use test_case::test_case;
 
     #[::fuchsia::test]
@@ -1953,6 +2041,348 @@ mod tests {
 
             assert!(weak_fs_node.upgrade().is_none());
             assert!(weak_socket.upgrade().is_none());
+        })
+        .await;
+    }
+
+    fn new_unix_stream_socket(current_task: &CurrentTask) -> SocketHandle {
+        Socket::new(
+            current_task,
+            SocketDomain::Unix,
+            SocketType::Stream,
+            SocketProtocol::default(),
+            /* kernel_private = */ false,
+        )
+        .expect("Failed to create UNIX stream socket.")
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_bound_socket_duplicate_returns_eaddrinuse() {
+        spawn_kernel_and_run(async |current_task| {
+            let socket1 = new_unix_stream_socket(&current_task);
+            let socket2 = new_unix_stream_socket(&current_task);
+
+            let root = current_task.fs().root();
+            let bound_node = root
+                .bind_socket(
+                    &current_task,
+                    "dup_set_bound_sock".into(),
+                    socket1.clone(),
+                    SocketAddress::Unix("dup_set_bound_sock".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("Failed to bind socket1.");
+
+            assert_eq!(bound_node.entry.node.set_bound_socket(socket2.clone()), error!(EADDRINUSE));
+            let bound = bound_node.entry.node.bound_socket().expect("node should stay bound");
+            assert!(Arc::ptr_eq(bound, &socket1));
+
+            socket1.close(&current_task);
+            socket2.close(&current_task);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_bind_reservation_duplicate_leaves_socket_unbound() {
+        spawn_kernel_and_run(async |current_task| {
+            let socket1 = new_unix_stream_socket(&current_task);
+            let socket2 = new_unix_stream_socket(&current_task);
+
+            let root = current_task.fs().root();
+            let bound_node1 = root
+                .bind_socket(
+                    &current_task,
+                    "dup_bind_sock1".into(),
+                    socket1.clone(),
+                    SocketAddress::Unix("dup_bind_sock1".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("Failed to bind socket1.");
+
+            let unix_socket2 = socket2.downcast_socket::<UnixSocket>().expect("unix socket2");
+            assert_eq!(
+                unix_socket2
+                    .reserve_bind(&socket2)
+                    .expect("socket2 reserve should succeed")
+                    .bind_to_node(
+                        SocketAddress::Unix("dup_bind_sock2".into()),
+                        &bound_node1.entry.node
+                    ),
+                error!(EADDRINUSE)
+            );
+            {
+                let inner2 = unix_socket2.lock();
+                assert!(inner2.address.is_unbound());
+                assert!(inner2.fs_node.is_none());
+            }
+            assert!(Arc::ptr_eq(
+                bound_node1.entry.node.bound_socket().expect("node1 should remain bound"),
+                &socket1,
+            ));
+
+            // Reserving an already-bound socket must fail with EINVAL before touching the node.
+            let unix_socket1 = socket1.downcast_socket::<UnixSocket>().expect("unix socket1");
+            assert_eq!(unix_socket1.reserve_bind(&socket1).err(), Some(errno!(EINVAL)));
+
+            // Because `socket2` remained unbound after the failed bind, binding it to a distinct
+            // node succeeds.
+            let bound_node2 = root
+                .bind_socket(
+                    &current_task,
+                    "dup_bind_sock2".into(),
+                    socket2.clone(),
+                    SocketAddress::Unix("dup_bind_sock2".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("Failed to bind socket2 to a distinct path.");
+            assert!(Arc::ptr_eq(
+                bound_node2.entry.node.bound_socket().expect("node2 should be bound"),
+                &socket2,
+            ));
+
+            socket1.close(&current_task);
+            socket2.close(&current_task);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_namespace_bind_socket_reused_node_returns_eaddrinuse_without_unlink() {
+        struct ReusingSocketFs;
+        impl FileSystemOps for ReusingSocketFs {
+            fn statfs(
+                &self,
+                _fs: &FileSystem,
+                _current_task: &CurrentTask,
+            ) -> Result<starnix_uapi::statfs, Errno> {
+                Ok(Default::default())
+            }
+
+            fn name(&self) -> &'static FsStr {
+                "reusing_socket_fs".into()
+            }
+
+            fn uses_external_node_ids(&self) -> bool {
+                true
+            }
+
+            fn supports_posix_acl(&self) -> bool {
+                true
+            }
+        }
+
+        struct DummySocketNode {
+            set_posix_acl_count: Arc<AtomicUsize>,
+        }
+        impl FsNodeOps for DummySocketNode {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENXIO)
+            }
+
+            fn set_posix_acl(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _kind: PosixAclKind,
+                _op: PosixAclSetOp,
+            ) -> Result<(), Errno> {
+                self.set_posix_acl_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct ReusingSocketDirNode {
+            reused_node: OnceLock<WeakFsNodeHandle>,
+            unlink_count: Arc<AtomicUsize>,
+            set_posix_acl_count: Arc<AtomicUsize>,
+            default_acl: Arc<PosixAcl>,
+        }
+
+        impl FsNodeOps for ReusingSocketDirNode {
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn get_posix_acl(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                kind: PosixAclKind,
+            ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+                Ok((kind == PosixAclKind::Default).then(|| self.default_acl.clone()))
+            }
+
+            fn mknod(
+                &self,
+                node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                mode: FileMode,
+                _dev: DeviceId,
+                owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                if let Some(existing) = self.reused_node.get().and_then(|weak| weak.upgrade()) {
+                    return Ok(existing);
+                }
+                let child = node.fs().create_node(
+                    2,
+                    DummySocketNode { set_posix_acl_count: self.set_posix_acl_count.clone() },
+                    FsNodeInfo::new(mode, owner),
+                );
+                let _ = self.reused_node.set(Arc::downgrade(&child));
+                Ok(child)
+            }
+
+            fn mkdir(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _mode: FileMode,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn create_symlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _target: &FsStr,
+                _owner: FsCred,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOSYS)
+            }
+
+            fn unlink(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+                _child: &FsNodeHandle,
+            ) -> Result<(), Errno> {
+                self.unlink_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let unlink_count = Arc::new(AtomicUsize::new(0));
+            let set_posix_acl_count = Arc::new(AtomicUsize::new(0));
+            let default_acl = Arc::new(
+                PosixAcl::new(vec![
+                    PosixAclEntry { tag: PosixAclTag::UserObj, perm: Access::READ | Access::WRITE },
+                    PosixAclEntry { tag: PosixAclTag::User(1000), perm: Access::READ },
+                    PosixAclEntry {
+                        tag: PosixAclTag::GroupObj,
+                        perm: Access::READ | Access::WRITE,
+                    },
+                    PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ | Access::WRITE },
+                    PosixAclEntry { tag: PosixAclTag::Other, perm: Access::EXIST },
+                ])
+                .expect("valid default ACL"),
+            );
+            let fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Uncached,
+                ReusingSocketFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create reusing socket fs");
+            let root_node = fs.create_node(
+                1,
+                ReusingSocketDirNode {
+                    reused_node: OnceLock::new(),
+                    unlink_count: unlink_count.clone(),
+                    set_posix_acl_count: set_posix_acl_count.clone(),
+                    default_acl,
+                },
+                FsNodeInfo::new(mode!(IFDIR, 0o777), FsCred::root()),
+            );
+            let root_dir = NamespaceNode::new_anonymous(DirEntry::new(root_node, None, "".into()));
+
+            let socket1 = new_unix_stream_socket(&current_task);
+            let socket2 = new_unix_stream_socket(&current_task);
+
+            let bound1 = root_dir
+                .bind_socket(
+                    &current_task,
+                    "sock1".into(),
+                    socket1.clone(),
+                    SocketAddress::Unix("sock1".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect("First bind should succeed.");
+            assert_eq!(set_posix_acl_count.load(Ordering::SeqCst), 1);
+
+            let err = root_dir
+                .bind_socket(
+                    &current_task,
+                    "sock2".into(),
+                    socket2.clone(),
+                    SocketAddress::Unix("sock2".into()),
+                    mode!(IFSOCK, 0o777),
+                )
+                .expect_err("Second bind on reused node must fail");
+            assert_eq!(err, errno!(EADDRINUSE));
+            assert_eq!(unlink_count.load(Ordering::SeqCst), 0);
+            assert_eq!(set_posix_acl_count.load(Ordering::SeqCst), 1);
+            assert!(Arc::ptr_eq(
+                bound1.entry.node.bound_socket().expect("first socket must stay bound"),
+                &socket1,
+            ));
+
+            let unix_socket2 = socket2.downcast_socket::<UnixSocket>().expect("unix socket2");
+            {
+                let inner2 = unix_socket2.lock();
+                assert!(inner2.address.is_unbound());
+                assert!(inner2.fs_node.is_none());
+            }
+
+            socket1.close(&current_task);
+            socket2.close(&current_task);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_unix_socket_bind_reservation_blocks_concurrent_binds_and_releases_on_drop() {
+        spawn_kernel_and_run(async |current_task| {
+            let socket = new_unix_stream_socket(&current_task);
+            let unix_socket = socket.downcast_socket::<UnixSocket>().expect("unix socket");
+
+            let reservation =
+                unix_socket.reserve_bind(&socket).expect("initial reserve should succeed");
+            assert_eq!(unix_socket.reserve_bind(&socket).err(), Some(errno!(EINVAL)));
+            assert_eq!(
+                socket.bind(&current_task, SocketAddress::Unix(b"\0reserved_race".into())),
+                error!(EINVAL)
+            );
+
+            // Dropping the uncommitted reservation resets `Binding` back to `Unbound` so binding
+            // can proceed.
+            std::mem::drop(reservation);
+            assert_eq!(
+                socket.bind(&current_task, SocketAddress::Unix(b"\0reserved_ok".into())),
+                Ok(())
+            );
+            assert_eq!(unix_socket.reserve_bind(&socket).err(), Some(errno!(EINVAL)));
+
+            socket.close(&current_task);
         })
         .await;
     }
