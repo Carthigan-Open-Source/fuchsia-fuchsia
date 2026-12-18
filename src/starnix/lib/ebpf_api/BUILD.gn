@@ -35,6 +35,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 rustc_library("ebpf_api") {
   sources = []
   sources += [
+    "src/btf.rs",
     "src/lib.rs",
     "src/program_type.rs",
   ]
@@ -87,6 +88,7 @@ rustc_library("ebpf_api") {
 rustc_test("ebpf_api_lib_test") {
   sources = []
   sources += [
+    "src/btf.rs",
     "src/conformance.rs",
     "src/lib.rs",
     "src/program_type.rs",
