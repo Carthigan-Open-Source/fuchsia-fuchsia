@@ -92,6 +92,15 @@ open protocol File {
     /// - response `offset_from_start` the adjusted seek offset, from the start
     ///   of the file.
     ///
+    /// The resulting seek offset may extend beyond the end of the file without
+    /// changing the file size. Servers must accept non-negative resulting
+    /// offsets up to at least `INT64_MAX`, and may accept offsets up to
+    /// `UINT64_MAX` (matching `zx_stream_seek`).
+    ///
+    /// Returns `ZX_ERR_INVALID_ARGS` if the resulting offset would be negative
+    /// or exceed the server's maximum allowed offset. On error, the seek offset
+    /// is left unchanged.
+    ///
     /// This method does not require any rights.
     @selector("fuchsia.io/File.Seek")
     strict Seek(struct {

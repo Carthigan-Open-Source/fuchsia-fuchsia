@@ -259,9 +259,6 @@ impl<T: 'static + File + FileIo> IoOpHandler for FidlIoConnection<T> {
     }
 
     async fn seek(&mut self, offset: i64, origin: fio::SeekOrigin) -> Result<u64, Status> {
-        // TODO(https://fxbug.dev/42051503): There is an undocumented constraint that the seek offset can
-        // never exceed 63 bits, but this is not currently enforced. For now we just ensure that
-        // the values remain consistent internally with a 64-bit unsigned seek offset.
         let new_seek = match origin {
             fio::SeekOrigin::Start => u64::try_from(offset).ok(),
             fio::SeekOrigin::Current => self.seek.checked_add_signed(offset),
@@ -275,7 +272,7 @@ impl<T: 'static + File + FileIo> IoOpHandler for FidlIoConnection<T> {
             self.seek = new_seek;
             Ok(self.seek)
         } else {
-            Err(Status::OUT_OF_RANGE)
+            Err(Status::INVALID_ARGS)
         }
     }
 
@@ -2002,13 +1999,37 @@ mod tests {
     #[fuchsia::test]
     async fn test_seek_before_start() {
         let env = init_mock_file(Box::new(always_succeed_callback), fio::PERM_READABLE);
-        let result = env
+        let initial = env
             .proxy
-            .seek(fio::SeekOrigin::Current, -4)
+            .seek(fio::SeekOrigin::Start, 2)
             .await
-            .unwrap()
-            .map_err(Status::err_from_raw);
-        assert_eq!(result, Err(Status::OUT_OF_RANGE));
+            .expect("seek FIDL failed")
+            .map_err(Status::err_from_raw)
+            .expect("initial seek failed");
+        assert_eq!(initial, 2);
+
+        for (origin, offset) in [
+            (fio::SeekOrigin::Start, -1),
+            (fio::SeekOrigin::Start, i64::MIN),
+            (fio::SeekOrigin::Current, -4),
+        ] {
+            let result = env
+                .proxy
+                .seek(origin, offset)
+                .await
+                .expect("seek FIDL failed")
+                .map_err(Status::err_from_raw);
+            assert_eq!(result, Err(Status::INVALID_ARGS));
+
+            let pos = env
+                .proxy
+                .seek(fio::SeekOrigin::Current, 0)
+                .await
+                .expect("seek FIDL failed")
+                .map_err(Status::err_from_raw)
+                .expect("seek query failed");
+            assert_eq!(pos, 2);
+        }
     }
 
     #[fuchsia::test]
