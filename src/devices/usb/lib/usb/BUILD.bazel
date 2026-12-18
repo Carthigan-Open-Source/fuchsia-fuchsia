@@ -415,7 +415,6 @@ fx_cc_library(
         "//src/devices/usb/testing/usb-virtual-bus-launcher:__pkg__",
         "//src/media/audio/drivers/usb-audio:__pkg__",
         "//src/media/audio/drivers/usb-audio/tests:__pkg__",
-        "//src/ui/input/drivers/usb-hid:__pkg__",
     ],
     deps = [
         ":descriptors",

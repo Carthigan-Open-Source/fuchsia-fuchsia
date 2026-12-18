@@ -331,7 +331,6 @@ if (is_fuchsia) {
       "//src/devices/usb/testing/usb-virtual-bus-launcher:*",
       "//src/media/audio/drivers/usb-audio:*",
       "//src/media/audio/drivers/usb-audio/tests:*",
-      "//src/ui/input/drivers/usb-hid:*",
     ]
     public_deps = [
       ":descriptors",

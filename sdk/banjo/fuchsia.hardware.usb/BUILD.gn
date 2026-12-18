@@ -42,7 +42,6 @@ fidl("fuchsia.hardware.usb") {
     "//src/devices/serial/drivers/*",
     "//src/devices/usb/*",
     "//src/media/audio/drivers/usb-audio:*",
-    "//src/ui/input/drivers/usb-hid:*",
   ]
   public_deps = [
     "//sdk/banjo/fuchsia.hardware.usb.request",

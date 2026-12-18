@@ -18,7 +18,6 @@ fidl_library(
         "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",
         "//src/devices/usb:__subpackages__",
         "//src/media/audio/drivers/usb-audio:__pkg__",
-        "//src/ui/input/drivers/usb-hid:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.usb.descriptor",

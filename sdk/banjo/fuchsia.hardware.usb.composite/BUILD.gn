@@ -39,7 +39,6 @@ fidl("fuchsia.hardware.usb.composite") {
     "//src/devices/serial/drivers/usb-cdc-acm:*",
     "//src/devices/usb/*",
     "//src/media/audio/drivers/usb-audio:*",
-    "//src/ui/input/drivers/usb-hid:*",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.usb.descriptor",
