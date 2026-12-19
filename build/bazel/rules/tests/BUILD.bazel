@@ -138,9 +138,6 @@ filegroup(
         # Tests `fx_sharded_test_package()`, `testshard_config()`, and
         # `testshard_offer_shard()`.
         "//src/lib/testing/sharding/rules/tests:quick_build_only_tests",
-        # Build tests for libraries that support next-generation FIDL bindings for Rust.
-        "//src/lib/fidl/rust_next:tests",
-        "//tools/fidl/fidlgen_rust_next/benchmark:bin",
         # Build-time DWARF, .rodata, and source path remapping verification.
         "//build/bazel/debug_symbols/tests:a_rustc_library_doc",
         "//build/bazel/debug_symbols/tests:verify_fuchsia_debug_binaries",
@@ -233,10 +230,21 @@ filegroup(
     srcs = [
         # Host tools not in the IDK
         "//tools/cargo-gnaw:cargo-gnaw-bin",
-        "//tools/fidl/fidlgen_rust",
 
-        # Build tests for libraries that support next-generation FIDL bindings for Rust.
-        "//src/lib/fidl/rust_next:tests",
+        # External FIDL host verification targets.
+        ":external_fidl_long_targets_to_build_in_host_configuration",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# TODO(https://fxbug.dev/597074143): Relocate these external FIDL host
+# verification targets out of `//build/bazel/rules/tests` once they are built
+# and tested elsewhere.
+filegroup(
+    name = "external_fidl_long_targets_to_build_in_host_configuration",
+    testonly = True,
+    srcs = [
+        # Build test for next-generation FIDL bindings benchmark.
         "//tools/fidl/fidlgen_rust_next/benchmark:bin",
 
         # FIDL golden file verification and host binding compile checks.
@@ -287,12 +295,28 @@ filegroup(
         # Note: Header-only libraries are not compiled.
         "//sdk:all_underlying_libraries_not_built_with_atoms_in_all_api_level_and_cpu_combinations",
 
+        # External FIDL Fuchsia build-only tests.
+        ":external_fidl_long_build_only_tests",
+    ],
+    # This target is only intended to be built in Fuchsia configurations.
+    # Individual test groups can use a transition to build targets in host
+    # configurations if needed.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# TODO(https://fxbug.dev/597074143): Relocate these external FIDL Fuchsia
+# build-only tests out of `//build/bazel/rules/tests` once they are built
+# elsewhere.
+filegroup(
+    name = "external_fidl_long_build_only_tests",
+    testonly = True,
+    srcs = [
+        # Build test for next-generation FIDL bindings benchmark.
+        "//tools/fidl/fidlgen_rust_next/benchmark:bin",
+
         # Compile, generate the atom, and run compatibility tests for all FIDL
         # libraries in all categories.
         "//sdk/fidl:compatibility_tests",
-
-        # FIDL microbenchmark packages.
-        "//src/tests/benchmarks/fidl:build_only_tests",
 
         # FIDL dangerous identifiers build-only tests.
         "//src/tests/fidl/dangerous_identifiers:tests",
@@ -304,9 +328,6 @@ filegroup(
         "//tools/fidl/fidlgen_rust_next:goldens",
         "//tools/fidl/fidlgen_rust_next/convert:goldens",
     ],
-    # This target is only intended to be built in Fuchsia configurations.
-    # Individual test groups can use a transition to build targets in host
-    # configurations if needed.
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
