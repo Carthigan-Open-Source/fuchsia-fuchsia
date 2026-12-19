@@ -93,8 +93,7 @@ class FlatlandBenchmark(fuchsia_base_test.FuchsiaBaseTest):
 
         model = trace_importing.create_model_from_trace_file_path(
             expected_trace_filename,
-            patterns=cpu_processor.event_patterns,
-            categories=cpu_processor.category_names,
+            event_filter=cpu_processor.event_filter,
         )
 
         fuchsiaperf_json_path = Path(
