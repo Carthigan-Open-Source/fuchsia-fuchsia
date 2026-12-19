@@ -40,6 +40,7 @@ if (is_host) {
     visibility = [
       ":*",
       "//src/testing/end_to_end/driver_stress_test:*",
+      "//src/testing/end_to_end/tests:*",
       "//vendor/google/*",
     ]
     deps = [ "//src/testing/end_to_end/honeydew" ]

@@ -31,7 +31,7 @@ style, typing, and mocking checks to the global Python best-practices skill.
 - **No `mobly` in Honeydew libraries:** Flag any new `mobly` import in
   `honeydew/` or `ghoneydew/` library code, or unjustified additions to
   `_MOBLY_IMPORT_ALLOWLIST` in
-  `src/testing/end_to_end/honeydew/tests/unit_tests/architecture_test.py`.
+  `src/testing/end_to_end/tests/no_mobly_imports_test.py`.
 
 ## Honeydew layering and placement
 

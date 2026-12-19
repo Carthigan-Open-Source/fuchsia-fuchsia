@@ -38,13 +38,6 @@ host_py_test(
 )
 
 host_py_test(
-    name = "no_mobly_imports_test",
-    srcs = ["no_mobly_imports_test.py"],
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = ["//src/testing/end_to_end/libs"],
-)
-
-host_py_test(
     name = "ssh_connection_test",
     testonly = True,
     srcs = ["ssh_connection_test.py"],

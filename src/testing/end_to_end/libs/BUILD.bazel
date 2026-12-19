@@ -52,5 +52,6 @@ py_library(
         "//src/testing/end_to_end/mobly_base_tests:__subpackages__",
         "//src/testing/end_to_end/mobly_controller:__subpackages__",
         "//src/testing/end_to_end/mobly_driver:__subpackages__",
+        "//src/testing/end_to_end/tests:__pkg__",
     ],
 )
