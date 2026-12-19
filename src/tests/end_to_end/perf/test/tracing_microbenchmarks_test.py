@@ -63,9 +63,9 @@ class TracingMicrobenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
             )
             model = trace_importing.create_model_from_trace_file_path(
                 os.path.join(self.test_case_path, "trace.fxt.zst"),
-                # DurationEnd records pair with DurationBegin records to create DurationBegin events
-                # so we need them too.
-                patterns=userspace_events | {"DurationEnd"} | syscall_events,
+                event_filter=trace_importing.EventFilter.from_patterns(
+                    userspace_events | syscall_events
+                ),
             )
 
             events = list(
