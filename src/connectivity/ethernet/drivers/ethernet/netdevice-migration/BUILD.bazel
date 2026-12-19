@@ -65,6 +65,7 @@ driver_component(
     visibility = [
         "//src/connectivity/ethernet:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/ethernet/drivers/usb-cdc-ecm:__pkg__",
         "//src/connectivity/wlan/tests/helpers/realm-factory:__pkg__",
     ],
     deps = [
