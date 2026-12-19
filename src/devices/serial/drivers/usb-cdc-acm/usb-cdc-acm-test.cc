@@ -23,7 +23,6 @@
 #include <fbl/string.h>
 #include <gtest/gtest.h>
 #include <usb/cdc.h>
-#include <usb/usb.h>
 
 #include "src/lib/testing/predicates/status.h"
 

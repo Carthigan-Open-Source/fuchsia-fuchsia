@@ -8,7 +8,7 @@
 #include <fidl/fuchsia.hardware.serialimpl/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/stdcompat/span.h>
 #include <lib/zx/result.h>
@@ -26,7 +26,6 @@
 #include <fbl/mutex.h>
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/request-fidl.h>
-#include <usb/usb.h>
 
 namespace usb_cdc_acm_serial {
 
@@ -185,7 +184,7 @@ class UsbCdcAcmDevice : public fdf::DriverBase2,
 
   // USB connection (kept for EP0 control transfers and descriptor enumeration), endpoint
   // addresses, and current configuration.
-  ddk::UsbProtocolClient usb_client_ = {};
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_client_;
   uint8_t bulk_in_addr_ = 0;
   uint8_t bulk_out_addr_ = 0;
   uint32_t baud_rate_ = 0;

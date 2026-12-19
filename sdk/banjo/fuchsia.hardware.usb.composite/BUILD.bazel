@@ -15,7 +15,6 @@ fidl_library(
     visibility = [
         "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
         "//src/connectivity/ethernet/drivers:__subpackages__",
-        "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",
         "//src/devices/usb:__subpackages__",
         "//src/media/audio/drivers/usb-audio:__pkg__",
     ],
