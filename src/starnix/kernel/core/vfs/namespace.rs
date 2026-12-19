@@ -763,30 +763,39 @@ impl MountRelations {
         // SAFETY: The MountsWriteToken proves we have exclusive write access.
         let _ = unsafe { self.submount_lookup.remove(key) };
         let submount = self.submounts.lock().remove(key).ok_or_else(|| errno!(EINVAL))?;
-        submount.mount.relations.detach_mountpoint(guard);
+        submount.mount().relations.detach_mountpoint(guard);
         Ok(submount)
     }
 
-    /// Recursively disconnects all submounts of this [`Mount`] from each other and from the mount
-    /// table.
+    fn drain_submounts_into(&self, _guard: &MountsWriteToken, pending: &mut Vec<Submount>) {
+        if self.submounts_len() == 0 {
+            return;
+        }
+        pending.extend(self.submounts.lock().drain().map(|(_, sub)| sub));
+        // SAFETY: The MountsWriteToken proves we have exclusive write access.
+        unsafe { self.submount_lookup.clear() };
+    }
+
+    /// Iteratively disconnects all submounts below this [`Mount`] from each other and from the
+    /// mount table.
     ///
     /// Per `umount2(2)`, `MNT_DETACH` must "immediately disconnect the filesystem and all
     /// filesystems mounted below it from each other and from the mount table".
     fn detach_submounts_recursive(&self, guard: &MountsWriteToken) {
-        let submounts: Vec<_> =
-            self.submounts.lock().drain().map(|(_, submount)| submount).collect();
-        if submounts.is_empty() {
+        let mut pending = Vec::new();
+        self.drain_submounts_into(guard, &mut pending);
+        if pending.is_empty() {
             return;
         }
-        for submount in &submounts {
-            let key = PtrKey::from(&submount.dir);
-            // SAFETY: The MountsWriteToken proves we have exclusive write access.
-            let _ = unsafe { self.submount_lookup.remove(&key) };
-            submount.mount.relations.detach_mountpoint(guard);
-            submount.mount.make_private(guard);
-            submount.mount.relations.detach_submounts_recursive(guard);
+        let mut detached = Vec::with_capacity(pending.len());
+        while let Some(submount) = pending.pop() {
+            let mount = submount.mount();
+            mount.relations.detach_mountpoint(guard);
+            mount.make_private(guard);
+            mount.relations.drain_submounts_into(guard, &mut pending);
+            detached.push(submount);
         }
-        guard.defer_drop(submounts);
+        guard.defer_drop(detached);
     }
 
     fn iter_submounts<'a>(
@@ -807,7 +816,7 @@ impl MountRelations {
         self.submounts
             .lock()
             .values()
-            .map(|submount| (Arc::clone(&submount.dir), Arc::clone(&submount.mount)))
+            .map(|submount| (Arc::clone(&submount.dir), Arc::clone(submount.mount())))
             .collect()
     }
 
@@ -1015,8 +1024,8 @@ impl Mount {
         }
 
         let submount = self.relations.remove_submount(mounts_guard, mount_hash_key)?;
-        submount.mount.make_private(mounts_guard);
-        submount.mount.relations.detach_submounts_recursive(mounts_guard);
+        submount.mount().make_private(mounts_guard);
+        submount.mount().relations.detach_submounts_recursive(mounts_guard);
         mounts_guard.defer_drop(submount);
         Ok(())
     }
@@ -1107,33 +1116,44 @@ impl Mount {
         self.clone_mount(mounts_guard, &self.root, MountFlags::REC)
     }
 
+    /// Visits `self` and every currently attached descendant mount iteratively without dropping
+    /// `MountHandle`s under `mounts_guard`.
+    fn for_each_attached_mount(
+        self: &MountHandle,
+        mounts_guard: &MountsWriteToken,
+        mut f: impl FnMut(&MountHandle),
+    ) {
+        let mut stack = vec![Arc::clone(self)];
+        let scope = RcuReadScope::new();
+        while let Some(mount) = stack.pop() {
+            f(&mount);
+            for (_, submount) in mount.relations.iter_submounts(&scope) {
+                if let Some(submount) = submount.upgrade() {
+                    stack.push(submount);
+                }
+            }
+            mounts_guard.defer_drop(mount);
+        }
+    }
+
     pub fn change_propagation(
         self: &MountHandle,
         mounts_guard: &MountsWriteToken,
         flag: MountFlags,
         recursive: bool,
     ) {
-        match flag {
-            MountFlags::SHARED => self.make_shared(mounts_guard),
-            MountFlags::PRIVATE => self.make_private(mounts_guard),
-            MountFlags::DOWNSTREAM => self.make_downstream(mounts_guard),
+        let apply = |mount: &MountHandle| match flag {
+            MountFlags::SHARED => mount.make_shared(mounts_guard),
+            MountFlags::PRIVATE => mount.make_private(mounts_guard),
+            MountFlags::DOWNSTREAM => mount.make_downstream(mounts_guard),
             _ => {
                 log_warn!("mount propagation {:?}", flag);
             }
-        }
-
+        };
         if recursive {
-            let submounts: Vec<_> = {
-                let scope = starnix_rcu::RcuReadScope::new();
-                self.relations
-                    .iter_submounts(&scope)
-                    .filter_map(|(_, submount)| submount.upgrade())
-                    .collect()
-            };
-            let submounts = mounts_guard.defer_drop(submounts);
-            for submount in &*submounts {
-                submount.change_propagation(mounts_guard, flag, recursive);
-            }
+            self.for_each_attached_mount(mounts_guard, apply);
+        } else {
+            apply(self);
         }
     }
 
@@ -1373,17 +1393,17 @@ impl Mount {
         );
         if let Some(old_mount) = old_mount {
             let old_mount = guard.defer_drop(old_mount);
-            old_mount.mount.relations.set_mountpoint(
+            old_mount.mount().relations.set_mountpoint(
                 guard,
                 Arc::downgrade(&mount),
                 Arc::downgrade(&mount.root),
             );
             let new_old_submount =
-                mount.kernel().mounts.register_mount(&mount.root, old_mount.mount.clone());
+                mount.kernel().mounts.register_mount(&mount.root, old_mount.mount().clone());
             let replaced = mount.relations.insert_submount(
                 guard,
                 WeakKey::from(&mount.root),
-                Arc::downgrade(&old_mount.mount),
+                Arc::downgrade(old_mount.mount()),
                 new_old_submount,
             );
             if let Some(replaced) = replaced {
@@ -1822,20 +1842,23 @@ fn for_each_mount<E>(
     mount: &MountHandle,
     callback: &mut impl FnMut(&MountHandle) -> Result<(), E>,
 ) -> Result<(), E> {
-    callback(mount)?;
-    if mount.relations.submounts_len() == 0 {
-        return Ok(());
-    }
-    // Snapshot submounts under a short-lived `RcuReadScope` so `callback` and any `MountHandle`
-    // drops run outside any RCU read lock.
-    let submounts: Vec<Weak<Mount>> = {
-        let scope = RcuReadScope::new();
-        mount.relations.iter_submounts(&scope).map(|(_, s)| s.clone()).collect()
-    };
-    for submount in submounts {
-        if let Some(submount) = submount.upgrade() {
-            for_each_mount(&submount, callback)?;
+    let mut stack = vec![Arc::downgrade(mount)];
+    let mut submounts = Vec::new();
+    while let Some(current) = stack.pop() {
+        let Some(current) = current.upgrade() else {
+            continue;
+        };
+        callback(&current)?;
+        if current.relations.submounts_len() == 0 {
+            continue;
         }
+        // Snapshot weak submounts under a short-lived `RcuReadScope` and push in reverse so the
+        // LIFO stack pops siblings in iteration order and only upgrades the next mount to visit.
+        {
+            let scope = RcuReadScope::new();
+            submounts.extend(current.relations.iter_submounts(&scope).map(|(_, s)| s.clone()));
+        }
+        stack.extend(submounts.drain(..).rev());
     }
     Ok(())
 }
@@ -2903,7 +2926,7 @@ impl Drop for FileMapping {
 
 #[derive(Default)]
 struct MountsState {
-    mounts: HashMap<PtrKey<DirEntry>, Vec<Weak<Mount>>>,
+    mounts: HashMap<PtrKey<DirEntry>, HashMap<WeakKey<Mount>, usize>>,
     /// Mountpoints reserved by in-flight mount operations holding `Kernel::mounts_lock`.
     ///
     /// Stored as a multiset so operations reserving multiple targets (such as `pivot_root`) may
@@ -2938,6 +2961,10 @@ impl Drop for MountReservation<'_> {
 }
 
 /// Tracks all mounts, keyed by mount point.
+///
+/// Each mountpoint tracks the active [`Mount`]s mounted there with their registration count
+/// (which can transiently be 2 when reparenting an overmounted submount whose old `Submount` drop
+/// is deferred until `mounts_lock` is released).
 pub struct Mounts {
     state: LockDepMutex<MountsState, MountsLock>,
 }
@@ -2967,27 +2994,34 @@ impl Mounts {
     /// Registers the mount in the global mounts map.
     fn register_mount(&self, dir_entry: &DirEntryHandle, mount: MountHandle) -> Submount {
         let mut state = self.state.lock();
-        if let Some(vec) = state.mounts.get_mut(&PtrKey::from(dir_entry)) {
-            vec.push(Arc::downgrade(&mount));
-        } else {
-            dir_entry.set_has_mounts(true);
-            state.mounts.insert(PtrKey::from(dir_entry), vec![Arc::downgrade(&mount)]);
-        }
-        Submount { dir: dir_entry.clone(), mount }
+        state
+            .mounts
+            .entry(PtrKey::from(dir_entry))
+            .or_insert_with(|| {
+                dir_entry.set_has_mounts(true);
+                HashMap::new()
+            })
+            .entry(WeakKey::from(&mount))
+            .and_modify(|count| *count += 1)
+            .or_insert(1);
+        Submount { dir: dir_entry.clone(), mount: Some(mount) }
     }
 
     /// Unregisters the mount. This is called by `Submount::drop`.
     fn unregister_mount(&self, dir_entry: &DirEntryHandle, mount: &MountHandle) {
         let mut state = self.state.lock();
         let key = PtrKey::from(dir_entry);
-        let mount_ptr = Arc::as_ptr(mount);
-        let remove_entry = if let Some(vec) = state.mounts.get_mut(&key) {
+        let mount_key = PtrKey::from(mount);
+        let remove_entry = if let Some(entry_mounts) = state.mounts.get_mut(&key) {
             // `Mounts::unmount` may have removed `key` (and another mount may have re-inserted it)
             // before this deferred `Submount::drop` ran.
-            if let Some(index) = vec.iter().position(|e| e.as_ptr() == mount_ptr) {
-                vec.swap_remove(index);
+            if let Some(count) = entry_mounts.get_mut(&mount_key) {
+                *count -= 1;
+                if *count == 0 {
+                    entry_mounts.remove(&mount_key);
+                }
             }
-            vec.is_empty()
+            entry_mounts.is_empty()
         } else {
             false
         };
@@ -3017,7 +3051,7 @@ impl Mounts {
             mounts
         };
         if let Some(mounts) = mounts {
-            let upgraded: Vec<_> = mounts.iter().filter_map(Weak::upgrade).collect();
+            let upgraded: Vec<_> = mounts.into_keys().filter_map(|m| m.0.upgrade()).collect();
             let mounts = mounts_guard.defer_drop(upgraded);
             let dir_ptr = dir_entry as *const DirEntry;
             for mount in &*mounts {
@@ -3045,8 +3079,8 @@ impl Mounts {
     pub fn clear(&self) {
         let drained = std::mem::take(&mut self.state.lock().mounts);
         for (_dir_entry, mounts) in drained {
-            for mount in mounts {
-                if let Some(mount) = mount.upgrade() {
+            for mount in mounts.into_keys() {
+                if let Some(mount) = mount.0.upgrade() {
                     mount.fs.force_unmount_ops();
                 }
             }
@@ -3059,7 +3093,7 @@ impl Mounts {
         let mut filesystems = HashSet::new();
         let mut queue = Vec::new();
         let mounts: Vec<Weak<Mount>> =
-            self.state.lock().mounts.values().flatten().cloned().collect();
+            self.state.lock().mounts.values().flat_map(|m| m.keys().map(|w| w.0.clone())).collect();
         for m in mounts {
             if let Some(mount) = m.upgrade() {
                 if filesystems.insert(ArcKey(mount.fs.clone())) {
@@ -3149,16 +3183,40 @@ fn drop_blob_pager_caches_with(
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        let peer_group = self.relations.peer_group.upgrade();
-        let upstream = self.relations.upstream.upgrade();
+        let mut unregistrations = Vec::new();
+        let peer_group = std::mem::take(self.relations.peer_group.get_mut()).upgrade();
+        let upstream = std::mem::take(self.relations.upstream.get_mut()).upgrade();
         if peer_group.is_some() || upstream.is_some() {
+            unregistrations.push((peer_group, upstream, PtrKey::from(self as &Mount)));
+        }
+
+        // Drain nested submounts iteratively so dropping a deep mount chain cannot overflow the
+        // stack. Record each child's heap `PtrKey<Mount>` before `Arc::try_unwrap` moves it onto
+        // the stack, and clear its group links so its stack drop is a no-op.
+        let mut pending: Vec<Submount> =
+            self.relations.submounts.get_mut().drain().map(|(_, sub)| sub).collect();
+        while let Some(sub) = pending.pop() {
+            let mount = sub.take_mount();
+            let child_ptr = PtrKey::from(&mount);
+            if let Ok(mut child) = Arc::try_unwrap(mount) {
+                let peer_group = std::mem::take(child.relations.peer_group.get_mut()).upgrade();
+                let upstream = std::mem::take(child.relations.upstream.get_mut()).upgrade();
+                if peer_group.is_some() || upstream.is_some() {
+                    unregistrations.push((peer_group, upstream, child_ptr));
+                }
+                pending.extend(child.relations.submounts.get_mut().drain().map(|(_, grand)| grand));
+            }
+        }
+
+        if !unregistrations.is_empty() {
             let kernel = self.kernel();
-            let mount_ptr = PtrKey::from(self as &Mount);
             register_delayed_call(move |_current_task| {
                 let guard = kernel.mounts_lock();
-                Mount::unregister_from_peer_group_and_upstream(
-                    &guard, peer_group, upstream, mount_ptr,
-                );
+                for (peer_group, upstream, mount_ptr) in unregistrations {
+                    Mount::unregister_from_peer_group_and_upstream(
+                        &guard, peer_group, upstream, mount_ptr,
+                    );
+                }
             });
         }
     }
@@ -3189,12 +3247,26 @@ impl fmt::Debug for Mount {
 #[derive(Debug)]
 struct Submount {
     dir: DirEntryHandle,
-    mount: MountHandle,
+    mount: Option<MountHandle>,
+}
+
+impl Submount {
+    fn mount(&self) -> &MountHandle {
+        self.mount.as_ref().expect("submount mount present")
+    }
+
+    fn take_mount(mut self) -> MountHandle {
+        let mount = self.mount.take().expect("submount mount present");
+        mount.kernel().mounts.unregister_mount(&self.dir, &mount);
+        mount
+    }
 }
 
 impl Drop for Submount {
     fn drop(&mut self) {
-        self.mount.kernel().mounts.unregister_mount(&self.dir, &self.mount)
+        if let Some(mount) = &self.mount {
+            mount.kernel().mounts.unregister_mount(&self.dir, mount);
+        }
     }
 }
 
@@ -4927,6 +4999,62 @@ mod test {
     }
 
     #[::fuchsia::test]
+    async fn test_for_each_mount_preserves_sibling_order_and_defers_upgrade() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            for name in ["a", "b"] {
+                root_fs.root().create_dir(&current_task, name.into()).unwrap();
+            }
+            let ns = Namespace::new(root_fs);
+            let a_mnt = mount_tmpfs(&current_task, &ns.root(), "a");
+            a_mnt.entry.create_dir(&current_task, "nested".into()).unwrap();
+            let nested_mnt = mount_tmpfs(&current_task, &a_mnt, "nested");
+            let b_mnt = mount_tmpfs(&current_task, &ns.root(), "b");
+
+            let a_weak = Arc::downgrade(a_mnt.mount_if_root().unwrap());
+            let nested_weak = Arc::downgrade(nested_mnt.mount_if_root().unwrap());
+            let b_weak = Arc::downgrade(b_mnt.mount_if_root().unwrap());
+            drop((a_mnt, nested_mnt, b_mnt));
+
+            let sibling_order: Vec<PtrKey<super::Mount>> = {
+                let scope = starnix_rcu::RcuReadScope::new();
+                ns.root_mount
+                    .relations
+                    .iter_submounts(&scope)
+                    .map(|(_, s)| PtrKey::from(Weak::as_ptr(s)))
+                    .collect()
+            };
+            assert_eq!(sibling_order.len(), 2);
+
+            let a_ptr = PtrKey::from(Weak::as_ptr(&a_weak));
+            let nested_ptr = PtrKey::from(Weak::as_ptr(&nested_weak));
+            let mut expected = vec![PtrKey::from(&ns.root_mount)];
+            for ptr in &sibling_order {
+                expected.push(*ptr);
+                if *ptr == a_ptr {
+                    expected.push(nested_ptr);
+                }
+            }
+            let second_sibling = if sibling_order[1] == a_ptr { &a_weak } else { &b_weak };
+
+            let mut visited = Vec::new();
+            super::for_each_mount(&ns.root_mount, &mut |mount| {
+                let ptr = PtrKey::from(mount);
+                if ptr == sibling_order[0] {
+                    // Sibling waiting on the stack must remain un-upgraded until popped.
+                    assert_eq!(second_sibling.strong_count(), 1);
+                }
+                visited.push(ptr);
+                Ok::<(), Errno>(())
+            })
+            .expect("for_each_mount");
+            assert_eq!(visited, expected);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_lookup_cached_child() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
@@ -5432,7 +5560,7 @@ mod test {
                         .remove_submount(&mounts_guard, &PtrKey::from(&dir))
                         .expect("remove submount");
                     // Retain `mount` and `dir` so dropping `removed` only runs `unregister_mount`.
-                    let _retained_mount = mounts_guard.retain(&removed.mount);
+                    let _retained_mount = mounts_guard.retain(removed.mount());
                     let _retained_dir = mounts_guard.retain(&removed.dir);
                     let reservation =
                         kernel.mounts.try_reserve_mount(&mounts_guard, &dir).expect("reserve dir");
@@ -5625,7 +5753,7 @@ mod test {
                 ns.root_mount.add_submount_internal(
                     &mounts_guard,
                     &dst,
-                    Arc::clone(&old_submount.mount),
+                    Arc::clone(old_submount.mount()),
                 );
                 old_submount
             };
@@ -6157,6 +6285,64 @@ mod test {
             accepted.close(&current_task);
             std::mem::drop(client_file);
             server_socket.close(&current_task);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mount_drop_unregisters_submount_heap_keys_from_peer_group() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let parent_fs = TmpFs::new_fs(&kernel);
+            let child_fs = TmpFs::new_fs(&kernel);
+            let grandchild_fs = TmpFs::new_fs(&kernel);
+            let peer_fs = TmpFs::new_fs(&kernel);
+            let (parent, child, grandchild, peer_ref) = {
+                let mounts_guard = kernel.mounts_lock();
+                let new_mount = |fs| {
+                    super::Mount::new(&mounts_guard, WhatToMount::Fs(fs), MountpointFlags::empty())
+                        .unwrap()
+                };
+                (
+                    new_mount(parent_fs),
+                    new_mount(child_fs),
+                    new_mount(grandchild_fs),
+                    new_mount(peer_fs),
+                )
+            };
+            let sub_dir = parent
+                .root()
+                .create_node(&current_task, "sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .unwrap();
+            let child_sub_dir = child
+                .root()
+                .create_node(&current_task, "nested".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .unwrap();
+
+            let group = {
+                let mounts_guard = kernel.mounts_lock();
+                child.make_shared(&mounts_guard);
+                let group = child.peer_group().unwrap();
+                grandchild.set_peer_group(&mounts_guard, Arc::clone(&group));
+                peer_ref.set_peer_group(&mounts_guard, Arc::clone(&group));
+                child.add_submount_internal_unchecked(
+                    &mounts_guard,
+                    &child_sub_dir.entry,
+                    grandchild,
+                );
+                parent.add_submount_internal_unchecked(&mounts_guard, &sub_dir.entry, child);
+                group
+            };
+
+            drop(child_sub_dir);
+            drop(sub_dir);
+            drop(parent);
+            current_task.trigger_delayed_releaser();
+
+            let scope = starnix_rcu::RcuReadScope::new();
+            let live_ptrs: Vec<PtrKey<super::Mount>> =
+                group.mounts.keys(&scope).map(|w| Weak::as_ptr(&w.0).into()).collect();
+            assert_eq!(live_ptrs, vec![PtrKey::from(&peer_ref)]);
         })
         .await;
     }
