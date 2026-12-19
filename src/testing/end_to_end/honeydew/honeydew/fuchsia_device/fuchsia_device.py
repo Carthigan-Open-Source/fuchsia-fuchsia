@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """FuchsiaDevice abstract base class implementation."""
 
+import asyncio
 import contextlib
 import dataclasses
 import inspect
@@ -1606,14 +1607,50 @@ class FuchsiaDevice(
                 f"'{self.device_name}' failed to go offline."
             ) from err
 
-    async def wait_for_online(self) -> None:
+    async def wait_for_online(self, timeout: float | None = None) -> None:
         """Wait for Fuchsia device to go online.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the device to go
+                online. If None (default), waits indefinitely. Callers should
+                pass ``timeout`` here rather than relying solely on
+                ``asyncio.wait_for()``, whose cancellation cannot terminate the
+                underlying worker thread or ``ffx --timeout 0`` process.
 
         Raises:
             errors.NotEnabledError: If FFX transport is marked unavailable.
-            errors.FuchsiaDeviceError: If device is not online.
+            errors.FuchsiaDeviceError: If device is not online or times out.
         """
         _LOGGER.info("Waiting for %s to go online...", self.device_name)
+        deadline: float | None = (
+            time.monotonic() + timeout if timeout is not None else None
+        )
+
+        def _remaining_timeout() -> float | None:
+            if deadline is None:
+                return None
+            remaining: float = deadline - time.monotonic()
+            if remaining <= 0:
+                raise errors.FuchsiaDeviceError(
+                    f"Timed out after {timeout} seconds waiting for "
+                    f"{self.device_name} to come online."
+                )
+            return remaining
+
+        async def _wait_for_rcs(include_target_name: bool) -> None:
+            remaining = _remaining_timeout()
+            if remaining is None:
+                await asyncio.to_thread(
+                    self.ffx.wait_for_rcs_connection,
+                    include_target_name=include_target_name,
+                )
+            else:
+                await asyncio.to_thread(
+                    self.ffx.wait_for_rcs_connection,
+                    include_target_name=include_target_name,
+                    timeout=remaining,
+                )
+
         try:
             if self.is_static_address:
                 # If the device was specified as an address,
@@ -1621,7 +1658,7 @@ class FuchsiaDevice(
                 # norm when run by builders in Infra, because they
                 # specify a static IP address so the address is
                 # expected not to change.
-                self.ffx.wait_for_rcs_connection(include_target_name=False)
+                await _wait_for_rcs(include_target_name=False)
             else:
                 # If the device was not specified as an address, it may change
                 # addresses, so first wait for it by name, then update the
@@ -1639,15 +1676,15 @@ class FuchsiaDevice(
                     else 1
                 )
                 for attempt in range(1, max_attempts + 1):
-                    self.ffx.wait_for_rcs_connection(include_target_name=True)
+                    await _wait_for_rcs(include_target_name=True)
                     try:
                         self.resolve_device_address()
-                        break
                     except errors.FuchsiaDeviceError as err:
                         if attempt == max_attempts:
                             raise errors.FuchsiaDeviceError(
                                 f"'{self.device_name}' failed to go online."
                             ) from err
+                        _remaining_timeout()
                         _LOGGER.warning(
                             "Failed to resolve address for %s on attempt %d/%d "
                             "(device may still be shutting down or "
@@ -1657,10 +1694,14 @@ class FuchsiaDevice(
                             max_attempts,
                             err,
                         )
+                    else:
+                        _remaining_timeout()
+                        break
             _LOGGER.info("%s is online.", self.device_name)
         except (
             errors.DeviceNotConnectedError,
             ffx_errors.FfxCommandError,
+            ffx_errors.FfxTimeoutError,
         ) as err:
             raise errors.FuchsiaDeviceError(
                 f"'{self.device_name}' failed to go online."

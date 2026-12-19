@@ -943,8 +943,8 @@ class FfxImpl(ffx_interface.FFX):
             time.monotonic() + timeout if timeout is not None else None
         )
 
-        def _timed_out() -> bool:
-            return deadline is not None and time.monotonic() >= deadline
+        def _remaining_timeout() -> float | None:
+            return None if deadline is None else deadline - time.monotonic()
 
         if include_target_name:
             # In strict mode, we cannot use nodename with `-t` for `target wait`.
@@ -954,14 +954,28 @@ class FfxImpl(ffx_interface.FFX):
                 "Waiting for RCS connection via target list polling..."
             )
             while True:
+                remaining = _remaining_timeout()
+                if remaining is not None and remaining <= 0:
+                    raise errors.DeviceNotConnectedError(
+                        f"{self._target_name} did not connect to host within "
+                        f"{timeout} seconds."
+                    )
                 try:
                     # Run target list without `-t` but with nodename filter as positional arg
                     cmd = ["target", "list", self._target_name]
-                    output = self.run(
-                        cmd=cmd,
-                        include_target=False,
-                        log_status_on_failure=False,
-                    )
+                    if remaining is None:
+                        output = self.run(
+                            cmd=cmd,
+                            include_target=False,
+                            log_status_on_failure=False,
+                        )
+                    else:
+                        output = self.run(
+                            cmd=cmd,
+                            timeout=remaining,
+                            include_target=False,
+                            log_status_on_failure=False,
+                        )
                     targets = json.loads(output)
                     if targets and targets[0].get("rcs_state") == "Y":
                         _LOGGER.info("RCS connected!")
@@ -973,12 +987,13 @@ class FfxImpl(ffx_interface.FFX):
                     json.JSONDecodeError,
                 ) as e:
                     _LOGGER.debug("Error polling target list: %s", e)
-                if _timed_out():
+                remaining = _remaining_timeout()
+                if remaining is not None and remaining <= 0:
                     raise errors.DeviceNotConnectedError(
                         f"{self._target_name} did not connect to host within "
                         f"{timeout} seconds."
                     )
-                time.sleep(2)
+                time.sleep(2 if remaining is None else min(2, remaining))
         else:
             # Let ffx enforce the timeout itself, and bound the host-side
             # process slightly beyond it in case ffx stalls. A value of "0"

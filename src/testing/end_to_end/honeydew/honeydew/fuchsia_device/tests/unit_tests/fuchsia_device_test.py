@@ -3,11 +3,13 @@
 # found in the LICENSE file.
 """Unit tests for honeydew.fuchsia_device.fuchsia_device.py."""
 
+import asyncio
 import base64
 import dataclasses
 import ipaddress
 import json
 import os
+import threading
 import time
 import unittest
 from collections.abc import Callable
@@ -3164,6 +3166,302 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_wait_for_rcs_connection.assert_called_with(
             mock.ANY, include_target_name=False
         )
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    )
+    async def test_wait_for_online_does_not_block_event_loop(
+        self,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Verifies wait_for_online() does not block the asyncio event loop."""
+        started = threading.Event()
+        release = threading.Event()
+
+        def _blocking_wait(*args: Any, **kwargs: Any) -> None:
+            started.set()
+            release.wait(timeout=5.0)
+
+        with mock.patch.object(
+            ffx_impl.FfxImpl,
+            "wait_for_rcs_connection",
+            side_effect=_blocking_wait,
+            autospec=True,
+        ) as mock_ffx_wait_for_rcs_connection:
+            task = asyncio.create_task(self.fd_fc_obj.wait_for_online())
+            try:
+                deadline = time.monotonic() + 5.0
+                while not started.is_set():
+                    self.assertLess(time.monotonic(), deadline)
+                    await asyncio.sleep(0.005)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=0.01)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                await task
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once()
+
+    @mock.patch(
+        "honeydew.fuchsia_device.fuchsia_device.time.monotonic",
+        autospec=True,
+        side_effect=[100.0, 102.5],
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    async def test_wait_for_online_passes_timeout(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_is_static_address: mock.Mock,
+        mock_monotonic: mock.Mock,
+    ) -> None:
+        """Verifies wait_for_online() forwards finite timeout to FFX."""
+        await self.fd_fc_obj.wait_for_online(timeout=30.0)
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once_with(
+            mock.ANY, include_target_name=False, timeout=27.5
+        )
+        self.assertEqual(mock_monotonic.call_count, 2)
+
+    @mock.patch(
+        "honeydew.fuchsia_device.fuchsia_device.time.monotonic",
+        autospec=True,
+        side_effect=[100.0, 101.0, 112.0],
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=False,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "resolve_device_address",
+        side_effect=errors.FuchsiaDeviceError("Failed to resolve address"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    async def test_wait_for_online_non_static_address_passes_timeout(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_resolve_device_address: mock.Mock,
+        mock_is_static_address: mock.Mock,
+        mock_monotonic: mock.Mock,
+    ) -> None:
+        """Verifies non-static wait_for_online() passes timeout and expires."""
+        orig_device_info = self.fd_fc_obj._device_info
+        try:
+            self.fd_fc_obj._device_info = dataclasses.replace(
+                orig_device_info,
+                address=custom_types.UsbAddress(target_id=42),
+            )
+            with self.assertRaisesRegex(
+                errors.FuchsiaDeviceError, "Timed out after 10.0 seconds"
+            ):
+                await self.fd_fc_obj.wait_for_online(timeout=10.0)
+        finally:
+            self.fd_fc_obj._device_info = orig_device_info
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once_with(
+            mock.ANY, include_target_name=True, timeout=9.0
+        )
+        mock_resolve_device_address.assert_called_once()
+        self.assertEqual(mock_monotonic.call_count, 3)
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    async def test_wait_for_online_timeout_expired(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Verifies wait_for_online() raises immediately when expired."""
+        with self.assertRaisesRegex(
+            errors.FuchsiaDeviceError, "Timed out after 0.0 seconds"
+        ):
+            await self.fd_fc_obj.wait_for_online(timeout=0.0)
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_not_called()
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        side_effect=ffx_errors.FfxTimeoutError("timed out"),
+        autospec=True,
+    )
+    async def test_wait_for_online_wraps_ffx_timeout_error(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Verifies FfxTimeoutError is wrapped in FuchsiaDeviceError."""
+        with self.assertRaises(errors.FuchsiaDeviceError) as ctx:
+            await self.fd_fc_obj.wait_for_online(timeout=10.0)
+
+        self.assertIsInstance(
+            ctx.exception.__cause__, ffx_errors.FfxTimeoutError
+        )
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once()
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    )
+    async def test_wait_for_online_cancellation(
+        self,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Verifies cancelling wait_for_online() raises CancelledError."""
+        started = threading.Event()
+        release = threading.Event()
+
+        def _blocking_wait(*args: Any, **kwargs: Any) -> None:
+            started.set()
+            release.wait(timeout=5.0)
+
+        with mock.patch.object(
+            ffx_impl.FfxImpl,
+            "wait_for_rcs_connection",
+            side_effect=_blocking_wait,
+            autospec=True,
+        ) as mock_ffx_wait_for_rcs_connection:
+            task = asyncio.create_task(self.fd_fc_obj.wait_for_online())
+            try:
+                deadline = time.monotonic() + 5.0
+                while not started.is_set():
+                    self.assertLess(time.monotonic(), deadline)
+                    await asyncio.sleep(0.005)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once()
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    )
+    async def test_wait_for_online_asyncio_wait_for_timeout(
+        self,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Verifies asyncio.wait_for() times out promptly on wait_for_online."""
+        started = threading.Event()
+        release = threading.Event()
+
+        def _blocking_wait(*args: Any, **kwargs: Any) -> None:
+            started.set()
+            release.wait(timeout=5.0)
+
+        with mock.patch.object(
+            ffx_impl.FfxImpl,
+            "wait_for_rcs_connection",
+            side_effect=_blocking_wait,
+            autospec=True,
+        ) as mock_ffx_wait_for_rcs_connection:
+            try:
+                wait_task = asyncio.create_task(
+                    asyncio.wait_for(
+                        self.fd_fc_obj.wait_for_online(), timeout=0.01
+                    )
+                )
+                deadline = time.monotonic() + 5.0
+                while not started.is_set():
+                    self.assertLess(time.monotonic(), deadline)
+                    await asyncio.sleep(0.005)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await wait_task
+            finally:
+                release.set()
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once()
+
+    @mock.patch.object(
+        fuchsia_device.time,
+        "monotonic",
+        autospec=True,
+        side_effect=[100.0, 101.0, 110.0],
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=False,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "resolve_device_address",
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    async def test_wait_for_online_expires_after_resolve_device_address(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_resolve_device_address: mock.Mock,
+        mock_is_static_address: mock.Mock,
+        mock_monotonic: mock.Mock,
+    ) -> None:
+        """Verifies deadline expiry after resolve_device_address succeeds."""
+        with self.assertRaisesRegex(
+            errors.FuchsiaDeviceError, "Timed out after 10.0 seconds"
+        ):
+            await self.fd_fc_obj.wait_for_online(timeout=10.0)
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once_with(
+            mock.ANY, include_target_name=True, timeout=9.0
+        )
+        mock_resolve_device_address.assert_called_once()
+        self.assertEqual(mock_monotonic.call_count, 3)
 
     # List all the tests related to private properties
     @mock.patch.object(

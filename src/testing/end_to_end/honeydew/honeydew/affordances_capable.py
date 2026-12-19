@@ -47,11 +47,19 @@ class RebootCapableDevice(abc.ABC):
         """
 
     @abc.abstractmethod
-    async def wait_for_online(self) -> None:
+    async def wait_for_online(self, timeout: float | None = None) -> None:
         """Wait for Fuchsia device to go online.
 
+        Args:
+            timeout: Maximum time in seconds to wait for the device to go
+                online. If None (default), waits indefinitely. Callers should
+                pass ``timeout`` here rather than relying solely on
+                ``asyncio.wait_for()``, whose cancellation cannot terminate the
+                underlying worker thread or ``ffx --timeout 0`` process.
+
         Raises:
-            errors.FuchsiaDeviceError: If device fails to go online.
+            errors.FuchsiaDeviceError: If device fails to go online or times
+                out.
         """
 
 

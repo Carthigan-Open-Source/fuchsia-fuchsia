@@ -1348,6 +1348,109 @@ class FfxTests(unittest.TestCase):
             log_status_on_failure=False,
         )
 
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value=_MOCK_ARGS["ffx_target_list_output"],
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    def test_wait_for_rcs_connection_target_name_passes_remaining_timeout(
+        self, mock_time: mock.Mock, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verifies target-name polling forwards remaining timeout to run."""
+        mock_time.monotonic.side_effect = [0.0, 2.5]
+        self.ffx_obj_wo_ip.wait_for_rcs_connection(
+            include_target_name=True, timeout=10.0
+        )
+        mock_ffx_run.assert_called_once_with(
+            self.ffx_obj_wo_ip,
+            cmd=["target", "list", _TARGET_NAME],
+            timeout=7.5,
+            include_target=False,
+            log_status_on_failure=False,
+        )
+        mock_time.sleep.assert_not_called()
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=[
+            json.dumps([dict(_FFX_TARGET_INFO, rcs_state="N")]),
+            _MOCK_ARGS["ffx_target_list_output"],
+        ],
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    def test_wait_for_rcs_connection_target_name_caps_sleep_to_remaining(
+        self, mock_time: mock.Mock, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verifies target-name polling caps sleep when < 2s remain."""
+        mock_time.monotonic.side_effect = [0.0, 0.0, 8.5, 9.0]
+        self.ffx_obj_wo_ip.wait_for_rcs_connection(
+            include_target_name=True, timeout=10.0
+        )
+        mock_time.sleep.assert_called_once_with(1.5)
+        self.assertEqual(mock_ffx_run.call_count, 2)
+        self.assertEqual(mock_ffx_run.call_args_list[0].kwargs["timeout"], 10.0)
+        self.assertEqual(mock_ffx_run.call_args_list[1].kwargs["timeout"], 1.0)
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    def test_wait_for_rcs_connection_target_name_expired_before_run(
+        self, mock_time: mock.Mock, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verifies failure when deadline expires before first poll."""
+        mock_time.monotonic.side_effect = [10.0, 10.0]
+        with self.assertRaises(errors.DeviceNotConnectedError):
+            self.ffx_obj_wo_ip.wait_for_rcs_connection(
+                include_target_name=True, timeout=0.0
+            )
+        mock_ffx_run.assert_not_called()
+        mock_time.sleep.assert_not_called()
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value=json.dumps([dict(_FFX_TARGET_INFO, rcs_state="N")]),
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    def test_wait_for_rcs_connection_target_name_expires_after_run_no_sleep(
+        self, mock_time: mock.Mock, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verifies deadline expiry after run raises without sleeping."""
+        mock_time.monotonic.side_effect = [0.0, 0.0, 10.0]
+        with self.assertRaises(errors.DeviceNotConnectedError):
+            self.ffx_obj_wo_ip.wait_for_rcs_connection(
+                include_target_name=True, timeout=10.0
+            )
+        mock_ffx_run.assert_called_once()
+        mock_time.sleep.assert_not_called()
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=ffx_errors.FfxTimeoutError("timed out"),
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    def test_wait_for_rcs_connection_target_name_expires_on_ffx_timeout(
+        self, mock_time: mock.Mock, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verifies FfxTimeoutError at deadline raises without sleeping."""
+        mock_time.monotonic.side_effect = [0.0, 0.0, 10.0]
+        with self.assertRaises(errors.DeviceNotConnectedError):
+            self.ffx_obj_wo_ip.wait_for_rcs_connection(
+                include_target_name=True, timeout=10.0
+            )
+        mock_ffx_run.assert_called_once()
+        mock_time.sleep.assert_not_called()
+
     @mock.patch.object(ffx_impl.FfxImpl, "run", return_value="", autospec=True)
     def test_wait_for_rcs_disconnection(self, mock_ffx_run: mock.Mock) -> None:
         """Test case for ffx.wait_for_rcs_disconnection()"""
