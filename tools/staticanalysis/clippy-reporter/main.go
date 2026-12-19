@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,10 +28,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-
-	"golang.org/x/exp/maps"
+	"unicode/utf8"
 
 	"go.fuchsia.dev/fuchsia/tools/build"
 	"go.fuchsia.dev/fuchsia/tools/lib/jsonutil"
@@ -56,12 +55,29 @@ func (c *clippyReporter) report(ctx context.Context, path string) ([]*staticanal
 
 	// Make sure the Clippy output file was built.
 	outputPath := filepath.Join(c.buildDir, clippyTarget.Output)
-	if _, err := os.Stat(outputPath); errors.Is(err, os.ErrNotExist) {
-		// TODO(olivernewman): consider making these failures blocking once
-		// we're confident that the configuration is correct and the files
-		// always exist when they should.
-		logger.Warningf(ctx, "clippy output file %s for source file %s does not exist", clippyTarget.Output, path)
-		return nil, nil
+	outputStat, err := os.Stat(outputPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// TODO(olivernewman): consider making these failures blocking once
+			// we're confident that the configuration is correct and the files
+			// always exist when they should.
+			logger.Warningf(ctx, "clippy output file %s for source file %s does not exist", clippyTarget.Output, path)
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	// Skip stale Clippy outputs when the source file has been modified since
+	// the artifact was built (for example after `shac fix` applies a fix,
+	// `rustfmt` reformats the file, or a developer edits it without rebuilding).
+	sourcePath := filepath.Join(c.checkoutDir, path)
+	if sourceStat, err := os.Stat(sourcePath); err == nil {
+		if sourceStat.ModTime().After(outputStat.ModTime()) {
+			logger.Warningf(ctx, "clippy output file %s is older than source file %s; skipping stale findings", clippyTarget.Output, path)
+			return nil, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 
 	contents, err := os.ReadFile(outputPath)
@@ -75,6 +91,9 @@ func (c *clippyReporter) report(ctx context.Context, path string) ([]*staticanal
 	}
 
 	var findings []*staticanalysis.Finding
+	var sourceLines [][]byte
+	sourceLinesLoaded := false
+
 	// The clippy file is in JSON lines format.
 	for _, line := range bytes.Split(contents, []byte("\n")) {
 		var result clippyResult
@@ -101,7 +120,22 @@ func (c *clippyReporter) report(ctx context.Context, path string) ([]*staticanal
 			continue
 		}
 
-		var replacements []string
+		if !sourceLinesLoaded {
+			sourceLinesLoaded = true
+			sourceContents, err := os.ReadFile(sourcePath)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			if err == nil {
+				sourceLines = bytes.Split(sourceContents, []byte("\n"))
+			}
+		}
+
+		primaryCol := charColToByteCol(sourceLines, primarySpan.LineStart, primarySpan.ColumnStart)
+		primaryEndCol := charColToByteCol(sourceLines, primarySpan.LineEnd, primarySpan.ColumnEnd)
+
+		var suggestions [][]staticanalysis.Edit
+		hasRejectedSuggestion := false
 
 		messageLines := []string{result.Message}
 
@@ -113,23 +147,57 @@ func (c *clippyReporter) report(ctx context.Context, path string) ([]*staticanal
 				continue
 			}
 
-			if len(child.Spans) == 0 {
-				messageLines = append(messageLines, fmt.Sprintf("help: %s", child.Message))
+			sugEdits, status, err := c.parseHelpSuggestion(child, path, sourceLines)
+			if err != nil {
+				return nil, err
+			}
+			switch status {
+			case suggestionValid:
+				suggestions = append(suggestions, sugEdits)
+			case suggestionRejected:
+				hasRejectedSuggestion = true
 			}
 
-			for _, span := range child.Spans {
-				// Some suggestions have multiple primary spans to indicate that
-				// multiple separate chunks of text need to be updated - e.g.
-				// adding opening and closing parentheses around a multiline
-				// block of code.
-				if !span.Primary || span.SuggestedReplacement == "" {
-					continue
+			if child.Message == "" {
+				continue
+			}
+			if repl, ok := singleLineReplacement(child); ok {
+				messageLines = append(messageLines, fmt.Sprintf(
+					"help: %s: `%s`", child.Message, repl,
+				))
+			} else {
+				messageLines = append(messageLines, fmt.Sprintf("help: %s", child.Message))
+			}
+		}
+
+		var replacements []string
+		var edits []staticanalysis.Edit
+		// Skip emitting edits and replacements if any help child offered a
+		// rejected suggestion, so a surviving alternative is never auto-applied
+		// as if it were the only unambiguous fix.
+		if !hasRejectedSuggestion {
+			if len(suggestions) == 1 {
+				edits = suggestions[0]
+			} else if len(suggestions) > 1 {
+				// shac's `edits` represents a single atomic fix, while
+				// `replacements` supports multiple alternative suggestions on
+				// the finding's primary span. Only emit `replacements` when
+				// every suggestion is a single edit matching `primarySpan`.
+				allMatchPrimary := true
+				for _, sugEdits := range suggestions {
+					if len(sugEdits) != 1 ||
+						sugEdits[0].Line != primarySpan.LineStart ||
+						sugEdits[0].EndLine != primarySpan.LineEnd ||
+						sugEdits[0].Col != primaryCol ||
+						sugEdits[0].EndCol != primaryEndCol {
+						allMatchPrimary = false
+						break
+					}
 				}
-				if span.equals(primarySpan) {
-					replacements = append(replacements, span.SuggestedReplacement)
-					messageLines = append(messageLines, fmt.Sprintf(
-						"help: %s: `%s`", child.Message, span.SuggestedReplacement,
-					))
+				if allMatchPrimary {
+					for _, sugEdits := range suggestions {
+						replacements = append(replacements, sugEdits[0].Replacement)
+					}
 				}
 			}
 		}
@@ -145,13 +213,169 @@ func (c *clippyReporter) report(ctx context.Context, path string) ([]*staticanal
 			Path:         path,
 			Line:         primarySpan.LineStart,
 			EndLine:      primarySpan.LineEnd,
-			Col:          primarySpan.ColumnStart,
-			EndCol:       primarySpan.ColumnEnd,
+			Col:          primaryCol,
+			EndCol:       primaryEndCol,
 			Replacements: replacements,
+			Edits:        edits,
 		})
 	}
 
 	return findings, nil
+}
+
+type suggestionStatus int
+
+const (
+	// suggestionNone indicates a help child with no suggested replacement spans.
+	suggestionNone suggestionStatus = iota
+	// suggestionValid indicates a help child whose replacement spans form a
+	// valid, non-overlapping, MachineApplicable same-file edit set.
+	suggestionValid
+	// suggestionRejected indicates a help child that offered a suggested
+	// replacement that cannot be safely emitted as an automated fix.
+	suggestionRejected
+)
+
+// parseHelpSuggestion extracts a validated, non-overlapping set of same-file
+// edits from a single "help" child diagnostic.
+func (c *clippyReporter) parseHelpSuggestion(
+	child clippyResult,
+	path string,
+	sourceLines [][]byte,
+) ([]staticanalysis.Edit, suggestionStatus, error) {
+	hasReplacementSpan := false
+	var edits []staticanalysis.Edit
+	for _, span := range child.Spans {
+		// Some suggestions have multiple primary spans to indicate that
+		// multiple separate chunks of text need to be updated - e.g. adding
+		// opening and closing parentheses around a multiline block of code.
+		if !span.Primary || span.SuggestedReplacement == nil {
+			continue
+		}
+		hasReplacementSpan = true
+		// Match `cargo clippy --fix` and `ruff_lint` by only emitting
+		// MachineApplicable fixes, since `shac fix` / `fx lint --fix` applies
+		// edits on warnings automatically.
+		if span.SuggestionApplicability != "MachineApplicable" {
+			return nil, suggestionRejected, nil
+		}
+		spanPath, err := c.buildPathToCheckoutPath(span.FileName)
+		if err != nil {
+			return nil, suggestionNone, err
+		}
+		if spanPath != path {
+			// shac.edit() only supports edits within the finding's own file.
+			// Reject the entire suggestion rather than emitting a partial fix.
+			return nil, suggestionRejected, nil
+		}
+		if !isValidEditSpan(span) {
+			return nil, suggestionRejected, nil
+		}
+		if span.LineStart == span.LineEnd && span.ColumnStart == span.ColumnEnd && *span.SuggestedReplacement == "" {
+			// Skip zero-width no-op edits.
+			continue
+		}
+		edits = append(edits, staticanalysis.Edit{
+			Line:        span.LineStart,
+			EndLine:     span.LineEnd,
+			Col:         charColToByteCol(sourceLines, span.LineStart, span.ColumnStart),
+			EndCol:      charColToByteCol(sourceLines, span.LineEnd, span.ColumnEnd),
+			Replacement: *span.SuggestedReplacement,
+		})
+	}
+	if !hasReplacementSpan {
+		return nil, suggestionNone, nil
+	}
+	if len(edits) == 0 {
+		return nil, suggestionRejected, nil
+	}
+	slices.SortFunc(edits, func(a, b staticanalysis.Edit) int {
+		return cmp.Or(
+			cmp.Compare(a.Line, b.Line),
+			cmp.Compare(a.Col, b.Col),
+			cmp.Compare(a.EndLine, b.EndLine),
+			cmp.Compare(a.EndCol, b.EndCol),
+		)
+	})
+	if hasOverlappingEdits(edits) {
+		return nil, suggestionRejected, nil
+	}
+	return edits, suggestionValid, nil
+}
+
+// singleLineReplacement returns the replacement text when `child` has a single
+// primary replacement span whose replacement is non-empty and fits on one line.
+// This is extracted independently of applicability so non-MachineApplicable
+// single-span help messages still include their inline snippet even when edits
+// and replacements are suppressed.
+func singleLineReplacement(child clippyResult) (string, bool) {
+	var repl string
+	count := 0
+	for _, span := range child.Spans {
+		if !span.Primary || span.SuggestedReplacement == nil {
+			continue
+		}
+		count++
+		if count > 1 {
+			return "", false
+		}
+		repl = *span.SuggestedReplacement
+	}
+	if count != 1 || repl == "" || strings.Contains(repl, "\n") {
+		return "", false
+	}
+	return repl, true
+}
+
+// charColToByteCol converts a 1-based Unicode scalar-value column (as emitted
+// by rustc/clippy) on 1-based `line` into a 1-based UTF-8 byte column (as
+// expected by shac). Returns `col` unchanged if `sourceLines` is nil, `line`
+// is out of range, or `col < 1`.
+func charColToByteCol(sourceLines [][]byte, line, col int) int {
+	if line < 1 || line > len(sourceLines) || col < 1 {
+		return col
+	}
+	b := sourceLines[line-1]
+	byteOffset := 0
+	remaining := col - 1
+	for remaining > 0 && byteOffset < len(b) {
+		_, size := utf8.DecodeRune(b[byteOffset:])
+		byteOffset += size
+		remaining--
+	}
+	return byteOffset + remaining + 1
+}
+
+func isValidEditSpan(s clippySpan) bool {
+	if s.LineStart < 1 || s.LineEnd < s.LineStart {
+		return false
+	}
+	if s.ColumnStart < 1 || s.ColumnEnd < 1 {
+		return false
+	}
+	if s.LineStart == s.LineEnd && s.ColumnEnd < s.ColumnStart {
+		return false
+	}
+	return true
+}
+
+func compareEditPos(lineA, colA, lineB, colB int) int {
+	return cmp.Or(cmp.Compare(lineA, lineB), cmp.Compare(colA, colB))
+}
+
+func hasOverlappingEdits(sortedEdits []staticanalysis.Edit) bool {
+	for i := range len(sortedEdits) - 1 {
+		a, b := sortedEdits[i], sortedEdits[i+1]
+		if compareEditPos(a.EndLine, a.EndCol, b.Line, b.Col) > 0 {
+			return true
+		}
+		aZero := a.Line == a.EndLine && a.Col == a.EndCol
+		bZero := b.Line == b.EndLine && b.Col == b.EndCol
+		if aZero && bZero && a.Line == b.Line && a.Col == b.Col {
+			return true
+		}
+	}
+	return false
 }
 
 // clippyTargetForFile returns the Clippy output target for the library that a
@@ -228,27 +452,19 @@ type clippySpan struct {
 	Primary bool `json:"is_primary"`
 
 	// Suggested replacement text to fix the lint (optional).
-	SuggestedReplacement string `json:"suggested_replacement"`
+	// A non-nil pointer to an empty string indicates a deletion.
+	SuggestedReplacement *string `json:"suggested_replacement"`
+
+	// SuggestionApplicability describes whether the suggestion can be applied
+	// automatically (e.g. "MachineApplicable", "MaybeIncorrect",
+	// "HasPlaceholders", "Unspecified").
+	SuggestionApplicability string `json:"suggestion_applicability"`
 
 	LineStart int `json:"line_start"`
 	LineEnd   int `json:"line_end"`
 
 	ColumnStart int `json:"column_start"`
 	ColumnEnd   int `json:"column_end"`
-}
-
-func (s clippySpan) asMap() map[string]string {
-	return map[string]string{
-		"file_name":    s.FileName,
-		"line_start":   strconv.Itoa(s.LineStart),
-		"line_end":     strconv.Itoa(s.LineEnd),
-		"column_start": strconv.Itoa(s.ColumnStart),
-		"column_end":   strconv.Itoa(s.ColumnEnd),
-	}
-}
-
-func (s clippySpan) equals(other clippySpan) bool {
-	return maps.Equal(s.asMap(), other.asMap())
 }
 
 func mainImpl() error {

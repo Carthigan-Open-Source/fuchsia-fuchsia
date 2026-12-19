@@ -32,14 +32,26 @@ def _clippy(ctx):
 
     for finding in json.decode(res.stdout):
         end_col = finding["end_col"]
-        if finding["line"] == finding["end_line"] and finding["col"] >= finding["end_col"]:
+        if finding["line"] == finding["end_line"] and end_col and finding["col"] > end_col:
             # TODO(olivernewman): Remove this debug statement and handling once
-            # col >= end_col instances are fixed.
+            # col > end_col instances are fixed.
             print(
-                "WARNING: Clippy finding has col >= end_col: %s",
+                "WARNING: Clippy finding has col > end_col: %s",
                 finding,
             )  # allow-print
             end_col = None
+        raw_edits = finding.get("edits")
+        edits = [
+            shac.edit(
+                edit["replacement"],
+                line = edit["line"],
+                col = edit["col"],
+                end_line = edit["end_line"],
+                end_col = edit["end_col"],
+            )
+            for edit in raw_edits
+        ] if raw_edits else None
+        replacements = None if edits else (finding.get("replacements") or None)
         ctx.emit.finding(
             message = finding["message"],
             level = "warning",
@@ -48,7 +60,8 @@ def _clippy(ctx):
             end_line = finding["end_line"],
             col = finding["col"],
             end_col = end_col,
-            replacements = finding["replacements"],
+            replacements = replacements,
+            edits = edits,
         )
 
 def _rustfmt(ctx):
