@@ -2800,9 +2800,9 @@ pub async fn verify_overlapping_set_configured(
     }
 }
 
-/// Verifies `usb_inspect::FunctionDriverInspect` and per-endpoint cancellation/drain telemetry
-/// across `SetConfigured(true)` -> held `CancelAll` drain -> `SetConfigured(false)` for drivers
-/// that expose `FunctionDriverInspect`.
+/// Verifies `usb_inspect::FunctionDriverInspect` properties and event history across
+/// `SetConfigured(true)` and `SetConfigured(false)`, plus per-endpoint cancellation/drain
+/// telemetry when the driver owns bound endpoints.
 pub async fn verify_function_driver_inspect(
     mock: &MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
@@ -2825,7 +2825,20 @@ pub async fn verify_function_driver_inspect(
             (c.name.clone(), max_idx)
         })
         .collect();
-    let expected_ep_count = parsed_config.all_endpoints().len();
+    let has_driver_owned_endpoints = !parsed_config.is_adb();
+    if has_driver_owned_endpoints {
+        assert!(
+            !mock.state.lock().endpoints.is_empty(),
+            "Expected non-ADB function driver to bind endpoints during AllocResources"
+        );
+    } else {
+        assert!(
+            mock.state.lock().endpoints.is_empty(),
+            "Expected ADB function driver to defer endpoint binding to external clients"
+        );
+    }
+    let expected_ep_count =
+        if has_driver_owned_endpoints { parsed_config.all_endpoints().len() } else { 0 };
 
     let alt_interfaces = parsed_config.alt_interfaces();
 
@@ -2887,13 +2900,21 @@ pub async fn verify_function_driver_inspect(
 
     let hold_start_idx = {
         let mut state = mock.state.lock();
-        state.hold_cancel_all = true;
+        if has_driver_owned_endpoints {
+            state.hold_cancel_all = true;
+        } else {
+            state.hold_disable_endpoint = true;
+        }
         state.events.len()
     };
 
     let uncfg_fut = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
     let inspect_during_drain_fut = async {
-        mock.wait_for_held_cancel_all(hold_start_idx).await;
+        if has_driver_owned_endpoints {
+            mock.wait_for_held_cancel_all(hold_start_idx).await;
+        } else {
+            mock.wait_for_held_disable_endpoint(hold_start_idx).await;
+        }
         let draining_node = snapshot_function_inspect_node()
             .await
             .expect("FunctionDriverInspect node disappeared during unconfigure drain");
@@ -2904,7 +2925,11 @@ pub async fn verify_function_driver_inspect(
                 > prev_false_count,
             "set_configured_false_count did not increment on SetConfigured(false) start"
         );
-        mock.release_held_cancel_all();
+        if has_driver_owned_endpoints {
+            mock.release_held_cancel_all();
+        } else {
+            mock.release_held_disable_endpoints();
+        }
     };
 
     let (uncfg_res, ()) = futures::future::join(uncfg_fut, inspect_during_drain_fut).await;
@@ -2919,6 +2944,11 @@ pub async fn verify_function_driver_inspect(
     assert_eq!(inspect_bool(&unconfigured_node, "configured"), Some(false));
     assert_eq!(inspect_bool(&unconfigured_node, "unconfiguring"), Some(false));
     assert_eq!(inspect_bool(&unconfigured_node, "online"), Some(false));
+    assert!(
+        inspect_uint(&unconfigured_node, "set_configured_false_count").unwrap_or(0)
+            > prev_false_count,
+        "set_configured_false_count did not increment on SetConfigured(false)"
+    );
     if let Some(ref init_st) = initial_state_str {
         assert_eq!(
             inspect_string(&unconfigured_node, "state").as_deref(),

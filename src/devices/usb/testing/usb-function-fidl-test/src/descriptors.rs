@@ -350,11 +350,11 @@ impl ParsedUsbConfig {
     }
 
     /// Returns active bulk endpoints expected to pre-queue their request pool automatically upon
-    /// configuration / alternate-setting activation (or RNDIS packet filter setup). On-demand
-    /// client protocols (Fastboot, virtual-bus tester) only queue requests when a client issues a
-    /// transfer, so this returns empty for them.
+    /// configuration / alternate-setting activation (or RNDIS packet filter setup). Client-owned
+    /// or on-demand protocols (ADB, Fastboot, virtual-bus tester) do not pre-queue requests inside
+    /// the function driver, so this returns empty for them.
     pub fn expected_prequeued_endpoints(&self, active: &HashSet<u8>) -> Vec<u8> {
-        if self.is_fastboot() || self.is_virtual_bus_tester() {
+        if self.is_adb() || self.is_fastboot() || self.is_virtual_bus_tester() {
             return Vec::new();
         }
         let include_bulk_in = self.is_usb_zero_source_sink();

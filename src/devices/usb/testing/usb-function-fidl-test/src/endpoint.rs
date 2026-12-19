@@ -115,7 +115,7 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
 
     {
         let state = mock.state.lock();
-        assert!(!state.endpoints.is_empty(), "No endpoints allocated by driver");
+        assert!(!state.allocated_endpoints.is_empty(), "No endpoints allocated by driver");
         let any_registered_vmos =
             state.events.iter().any(|e| matches!(e, MockEvent::RegisterVmos { .. }));
         for (&addr, ep) in &state.endpoints {
