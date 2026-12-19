@@ -45,49 +45,70 @@ async fn unattached_vconn_tcpc(
 
 /// Port controller that supports `write_role_control` and `write_vbus_source`, leaving
 /// `write_vconn` at the trait's default implementation.
+struct DefaultVconnDriver {
+    cc: Arc<Mutex<CcStatus>>,
+    vbus_sourced: Arc<AtomicBool>,
+    vbus_enable_calls: Arc<AtomicUsize>,
+    vsafe0v: Arc<AtomicBool>,
+}
+
 struct DefaultVconnTcpc {
-    port: TypecPort,
-    cc: Mutex<CcStatus>,
-    vbus_sourced: AtomicBool,
-    vbus_enable_calls: AtomicUsize,
-    vsafe0v: AtomicBool,
+    handle: TestPort<DefaultVconnDriver>,
+    cc: Arc<Mutex<CcStatus>>,
+    vbus_sourced: Arc<AtomicBool>,
+    vbus_enable_calls: Arc<AtomicUsize>,
+    vsafe0v: Arc<AtomicBool>,
+}
+
+impl std::ops::Deref for DefaultVconnTcpc {
+    type Target = TestPort<DefaultVconnDriver>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
 }
 
 impl DefaultVconnTcpc {
-    fn new(scope: &fasync::Scope) -> Arc<Self> {
-        Arc::new(Self {
-            port: TypecPort::new(
-                scope.to_handle(),
-                TypecConfig::new()
-                    .with_port_type(PortType::Drp(TryRole::None))
-                    .with_vconn_source(true)
-                    .with_cc_debounce(zx::BootDuration::ZERO)
-                    .with_role_control_settle(zx::BootDuration::ZERO)
-                    .with_vsafe0v_debounce(zx::BootDuration::ZERO)
-                    .with_discharge_timeout(zx::BootDuration::INFINITE),
-            ),
-            cc: Mutex::new(OPEN),
-            vbus_sourced: AtomicBool::new(false),
-            vbus_enable_calls: AtomicUsize::new(0),
-            vsafe0v: AtomicBool::new(true),
-        })
+    fn new(scope: &fasync::Scope) -> Self {
+        let cc = Arc::new(Mutex::new(OPEN));
+        let vbus_sourced = Arc::new(AtomicBool::new(false));
+        let vbus_enable_calls = Arc::new(AtomicUsize::new(0));
+        let vsafe0v = Arc::new(AtomicBool::new(true));
+        let config = TypecConfig::new()
+            .with_port_type(PortType::Drp(TryRole::None))
+            .with_vconn_source(true)
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_role_control_settle(zx::BootDuration::ZERO)
+            .with_vsafe0v_debounce(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE);
+        let handle = spawn_test_port(
+            &scope.to_handle(),
+            config,
+            DefaultVconnDriver {
+                cc: Arc::clone(&cc),
+                vbus_sourced: Arc::clone(&vbus_sourced),
+                vbus_enable_calls: Arc::clone(&vbus_enable_calls),
+                vsafe0v: Arc::clone(&vsafe0v),
+            },
+        );
+        Self { handle, cc, vbus_sourced, vbus_enable_calls, vsafe0v }
     }
 }
 
-impl PortController for DefaultVconnTcpc {
-    async fn read_cc_status(&self) -> Result<CcStatus> {
+impl PortController for DefaultVconnDriver {
+    async fn read_cc_status(&mut self) -> Result<CcStatus> {
         Ok(*self.cc.lock())
     }
-    async fn is_vbus_safe0v(&self) -> Result<bool> {
+    async fn is_vbus_safe0v(&mut self) -> Result<bool> {
         Ok(self.vsafe0v.load(Ordering::SeqCst))
     }
-    async fn is_vbus_present(&self) -> Result<bool> {
+    async fn is_vbus_present(&mut self) -> Result<bool> {
         Ok(false)
     }
-    async fn write_role_control(&self, _role: RoleControl) -> Result<()> {
+    async fn write_role_control(&mut self, _role: RoleControl) -> Result<()> {
         Ok(())
     }
-    async fn write_vbus_source(&self, enable: bool) -> Result<()> {
+    async fn write_vbus_source(&mut self, enable: bool) -> Result<()> {
         if enable {
             self.vbus_enable_calls.fetch_add(1, Ordering::SeqCst);
         }
@@ -96,18 +117,15 @@ impl PortController for DefaultVconnTcpc {
     }
 }
 
-impl Typec for DefaultVconnTcpc {
-    fn typec(&self) -> &TypecPort {
-        &self.port
-    }
+impl Typec for DefaultVconnDriver {
     async fn on_partner_attached(
-        &self,
+        &mut self,
         _partner: AttachInfo,
         _wake_lease: Option<&zx::EventPair>,
     ) -> Result<()> {
         Ok(())
     }
-    async fn on_partner_detached(&self, _wake_lease: Option<&zx::EventPair>) {}
+    async fn on_partner_detached(&mut self, _wake_lease: Option<&zx::EventPair>) {}
 }
 
 /// Verifies that VCONN sourcing stays disabled by default even when an active cable (`SRC.Rd` +
@@ -219,9 +237,9 @@ async fn test_default_write_vconn_refuses_attach_before_sourcing_vbus() {
     assert!(err.to_string().contains("write_vconn"), "{err:#}");
     assert_eq!(tcpc.vbus_enable_calls.load(Ordering::SeqCst), 0);
     assert!(!tcpc.vbus_sourced.load(Ordering::SeqCst));
-    assert!(!tcpc.is_vconn_enabled());
-    assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.source_attach_failure_count, 1);
+    assert!(!tcpc.status().vconn_enabled);
+    assert_eq!(tcpc.status().state, TypecState::AttachWaitSrc);
+    assert_eq!(tcpc.test_state().telemetry.source_attach_failure_count, 1);
 }
 
 /// Verifies that VCONN enable failures roll back cleanly without energizing VBUS, and that a stuck
@@ -305,7 +323,14 @@ fn test_vconn_enable_failure_and_stuck_disable_recovery() {
         |e| {
             matches!(
                 e,
-                CallbackEvent::PortDisabled { reason: DisableReason::SourceStuck { .. }, .. }
+                CallbackEvent::PortDisabled {
+                    reason: DisableReason::SourceStuck {
+                        detached_partner: false,
+                        vbus_source_enabled: false,
+                        vconn_enabled: true,
+                    },
+                    ..
+                }
             )
         },
         1,
@@ -348,7 +373,11 @@ async fn test_vconn_disable_failure_on_detach_and_reset_recovery() {
             matches!(
                 e,
                 CallbackEvent::PortDisabled {
-                    reason: DisableReason::SourceStuck { detached_partner: true },
+                    reason: DisableReason::SourceStuck {
+                        detached_partner: true,
+                        vbus_source_enabled: false,
+                        vconn_enabled: true,
+                    },
                     ..
                 }
             )
@@ -542,7 +571,7 @@ fn test_t_error_recovery_240ms_after_vconn() {
         assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
         h.advance_to_expiry(ONE_MS);
         assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
-        assert!(!h.tcpc.port.state.lock().runner.was_sourcing_vconn);
+        assert!(!h.tcpc.test_state().was_sourcing_vconn);
         h.cancel_scope();
     }
 
@@ -633,7 +662,7 @@ fn test_set_port_type_vconn_teardown_holds_240ms_error_recovery() {
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
-    assert!(h.tcpc.port.state.lock().runner.was_sourcing_vconn);
+    assert!(h.tcpc.test_state().was_sourcing_vconn);
 
     // Still in `ErrorRecovery` past 100 ms `DEFAULT_T_ERROR_RECOVERY` until 240 ms elapses.
     assert!(!h.advance(T_ERROR_RECOVERY_VCONN_MIN - ONE_MS));
@@ -642,7 +671,7 @@ fn test_set_port_type_vconn_teardown_holds_240ms_error_recovery() {
     h.advance_to_expiry(ONE_MS);
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::STATIC_RD));
-    assert!(!h.tcpc.port.state.lock().runner.was_sourcing_vconn);
+    assert!(!h.tcpc.test_state().was_sourcing_vconn);
     h.cancel_scope();
 }
 
@@ -709,7 +738,11 @@ fn test_vconn_fault_cut_failure_escalates_and_recovers() {
             matches!(
                 e,
                 CallbackEvent::PortDisabled {
-                    reason: DisableReason::SourceStuck { detached_partner: true },
+                    reason: DisableReason::SourceStuck {
+                        detached_partner: true,
+                        vbus_source_enabled: false,
+                        vconn_enabled: true,
+                    },
                     lease: false,
                     ..
                 }
@@ -936,7 +969,11 @@ fn test_sync_initial_state_stuck_boot_vconn_keeps_240ms_recovery_hold() {
             matches!(
                 e,
                 CallbackEvent::PortDisabled {
-                    reason: DisableReason::SourceStuck { detached_partner: false },
+                    reason: DisableReason::SourceStuck {
+                        detached_partner: false,
+                        vbus_source_enabled: false,
+                        vconn_enabled: true,
+                    },
                     lease: false,
                     ..
                 }
@@ -1324,7 +1361,11 @@ fn test_source_teardown_with_stuck_vconn_self_disables() {
                 matches!(
                     e,
                     CallbackEvent::PortDisabled {
-                        reason: DisableReason::SourceStuck { detached_partner: true },
+                        reason: DisableReason::SourceStuck {
+                            detached_partner: true,
+                            vbus_source_enabled: false,
+                            vconn_enabled: true,
+                        },
                         lease: false,
                         ..
                     }

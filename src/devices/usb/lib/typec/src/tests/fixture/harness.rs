@@ -66,7 +66,20 @@ impl FakeTimeHarness {
         let _ = self.exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
     }
 
-    pub(in crate::tests) fn sync(&mut self, lease: Option<zx::EventPair>) -> Result<()> {
+    pub(in crate::tests) fn reset_to_disconnected(&mut self) {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.reset_to_disconnected().await });
+    }
+
+    pub(in crate::tests) fn test_mutate(
+        &mut self,
+        f: impl FnOnce(&mut crate::runner::PortState) + Send + 'static,
+    ) {
+        let handle = self.tcpc.handle.clone();
+        self.run(async move { handle.test_mutate(f).await });
+    }
+
+    pub(in crate::tests) fn sync(&mut self, lease: Option<zx::EventPair>) -> crate::Result<()> {
         let tcpc = Arc::clone(&self.tcpc);
         self.run(async move { tcpc.sync_initial_state(lease).await })
     }
@@ -75,13 +88,16 @@ impl FakeTimeHarness {
         &mut self,
         cc: CcStatus,
         lease: Option<zx::EventPair>,
-    ) -> Result<()> {
+    ) -> crate::Result<()> {
         self.tcpc.set_cc(cc);
         let tcpc = Arc::clone(&self.tcpc);
         self.run(async move { tcpc.handle_cc_status(lease).await })
     }
 
-    pub(in crate::tests) fn vbus_alert(&mut self, lease: Option<zx::EventPair>) -> Result<()> {
+    pub(in crate::tests) fn vbus_alert(
+        &mut self,
+        lease: Option<zx::EventPair>,
+    ) -> crate::Result<()> {
         let tcpc = Arc::clone(&self.tcpc);
         self.run(async move { tcpc.handle_vbus_change(lease).await })
     }
@@ -140,21 +156,13 @@ impl Gate {
     }
 }
 
-pub(super) struct ActiveCallbackGuard {
-    active_callbacks: Arc<AtomicUsize>,
-}
-
-impl ActiveCallbackGuard {
-    pub(super) fn enter(active_callbacks: &Arc<AtomicUsize>) -> Self {
-        let current = active_callbacks.fetch_add(1, Ordering::SeqCst) + 1;
-        assert_eq!(current, 1, "committed Typec callbacks must never overlap");
-        Self { active_callbacks: Arc::clone(active_callbacks) }
-    }
-}
-
-impl Drop for ActiveCallbackGuard {
-    fn drop(&mut self) {
-        self.active_callbacks.fetch_sub(1, Ordering::SeqCst);
+pub(in crate::tests) fn arm_gate_now<'a>(
+    exec: &mut fasync::TestExecutor,
+    gate: &'a Gate,
+) -> (AsyncMutexGuard<'a, ()>, oneshot::Receiver<()>) {
+    match exec.run_until_stalled(&mut pin!(gate.arm())) {
+        Poll::Ready(armed) => armed,
+        Poll::Pending => panic!("gate should lock immediately"),
     }
 }
 

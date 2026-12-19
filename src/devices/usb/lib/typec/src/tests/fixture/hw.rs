@@ -323,7 +323,6 @@ pub(in crate::tests) struct HwState {
     pub(in crate::tests) source_enabled_at_detach: Option<bool>,
     pub(in crate::tests) last_attach_info: Option<crate::AttachInfo>,
     pub(in crate::tests) last_reset_disabled: Option<bool>,
-    pub(in crate::tests) reentrant_query_in_callbacks: bool,
     pub(in crate::tests) yield_in_callbacks: bool,
 }
 
@@ -359,7 +358,6 @@ impl HwState {
             source_enabled_at_detach: None,
             last_attach_info: None,
             last_reset_disabled: None,
-            reentrant_query_in_callbacks: false,
             yield_in_callbacks: false,
         }
     }
@@ -397,28 +395,52 @@ impl HwState {
     }
 }
 
-/// Shared hardware state, callback concurrency guard, and blocking gates for [`super::FakeTcpc`].
-pub(super) struct FakeTcpcHw {
+/// Shared hardware state and blocking gates for [`super::FakeTcpc`].
+pub(in crate::tests) struct FakeTcpcHw {
     pub(super) state: Mutex<HwState>,
     pub(super) hooks: Mutex<HwHooks>,
-    pub(super) active_callbacks: Arc<AtomicUsize>,
-    pub(super) cc_read: Gate,
-    pub(super) attach: Gate,
-    pub(super) detach: Gate,
-    pub(super) vsafe0v_read: Gate,
+    pub(in crate::tests) cc_read: Gate,
+    pub(in crate::tests) attach: Gate,
+    pub(in crate::tests) detach: Gate,
+    pub(in crate::tests) vsafe0v_read: Gate,
 }
 
 impl FakeTcpcHw {
-    pub(super) fn new(initial_cc: CcStatus, reset_role: RoleControl) -> Self {
-        Self {
+    pub(in crate::tests) fn new(config: &TypecConfig, initial_cc: CcStatus) -> Arc<Self> {
+        let reset_role = config.port_type.role_control();
+        Arc::new(Self {
             state: Mutex::new(HwState::new(initial_cc, reset_role)),
             hooks: Mutex::new(HwHooks::default()),
-            active_callbacks: Arc::new(AtomicUsize::new(0)),
             cc_read: Gate::new(),
             attach: Gate::new(),
             detach: Gate::new(),
             vsafe0v_read: Gate::new(),
-        }
+        })
+    }
+
+    pub(in crate::tests) fn hw(&self) -> fuchsia_sync::MutexGuard<'_, HwState> {
+        self.state.try_lock().expect("HwState already locked")
+    }
+
+    pub(super) fn hooks(&self) -> fuchsia_sync::MutexGuard<'_, HwHooks> {
+        self.hooks.try_lock().expect("HwHooks already locked")
+    }
+
+    pub(in crate::tests) fn hw_writes(&self) -> Vec<HwWrite> {
+        self.hw().writes.hw_writes().to_vec()
+    }
+
+    pub(in crate::tests) fn clear_hw_writes(&self) {
+        self.hw().writes.clear_hw_writes();
+    }
+
+    pub(in crate::tests) fn events(&self) -> Vec<CallbackEvent> {
+        self.hw().events.clone()
+    }
+
+    pub(in crate::tests) fn reset_hw(&self, role: RoleControl) {
+        self.hooks().clear();
+        self.hw().reset_hw(role);
     }
 }
 

@@ -39,7 +39,7 @@ async fn test_sink_and_source_debounce() {
 
     // 1. Start Sink attach held at debounce gate, then bounce to Open (`tPDDebounce` exit from
     // `AttachWait.SNK`) before attach debounce expires.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(snk);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
@@ -90,7 +90,7 @@ async fn test_sink_and_source_debounce() {
     assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Reverse));
 
     // Transient disconnect bounce in `Attached.SRC` that recovers during `tSRCDisconnect`.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.active_debounce_direction(), Some(DebounceDirection::Disconnect));
@@ -157,7 +157,7 @@ async fn test_attached_sink_same_pin_and_pin_swap_debounce() {
     // 1. Same-pin interrupt (`SnkDefault -> SnkPower3_0` on `CC1`) during `tCCDebounce` keeps the
     // existing attach debounce running; the rise commits after `tRpValueChange`.
     tcpc.clear_events();
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(snk_cc1_3a0);
@@ -236,7 +236,7 @@ async fn test_disconnect_debounce_error_recovery() {
     // 1. Same-pin recovery during an uncommitted `Attached.SRC` disconnect debounce cancels the
     // timer and keeps `Attached.SRC` with the committed `cc_status`.
     tcpc.clear_events();
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.active_debounce_direction(), Some(DebounceDirection::Disconnect));
@@ -249,7 +249,7 @@ async fn test_disconnect_debounce_error_recovery() {
     assert!(tcpc.events().is_empty());
     drop(gate);
     tcpc.wait_for_debounce().await;
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
 
     // 2. Single-sample CC glitches in `Attached.SRC` debounce for `tSRCDisconnect` without
     // resetting the timer on intermediate noise and stay attached when `src_cc2` recovers.
@@ -257,17 +257,17 @@ async fn test_disconnect_debounce_error_recovery() {
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     tcpc.clear_events();
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert_eq!(tcpc.active_debounce_direction(), Some(DebounceDirection::Disconnect));
-    let timer_id = tcpc.port.state.lock().runner.timer.id().unwrap();
+    let timer_id = tcpc.test_state().timer_id.unwrap();
     // Noisy sample on `src_cc1` during disconnect window keeps the same timer running.
     tcpc.set_cc(src_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.port.state.lock().runner.timer.id(), Some(timer_id));
+    assert_eq!(tcpc.test_state().timer_id, Some(timer_id));
     // Original `src_cc2` recovers before disconnect timer expires.
     tcpc.set_cc(src_cc2);
     drop(gate);
@@ -295,7 +295,7 @@ async fn test_disconnect_debounce_recovery_and_pin_swap() {
     // 1. Disconnect bounce recovery (`SrcRd/Open -> Open -> SrcRd/SrcRa`) via interrupt cancels the
     // disconnect debounce and keeps the port connected in `Attached.SRC`.
     tcpc.clear_events();
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.active_debounce_direction(), Some(DebounceDirection::Disconnect));
@@ -312,7 +312,7 @@ async fn test_disconnect_debounce_recovery_and_pin_swap() {
 
     // 2. Disconnect bounce recovery (`SrcRd/Open -> Open -> SrcRd/Open`) detected at timer
     // re-sample (without an intermediate IRQ) keeps the port attached in `Attached.SRC`.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(src_cc1);
@@ -324,7 +324,7 @@ async fn test_disconnect_debounce_recovery_and_pin_swap() {
 
     // 3. Disconnect bounce where CC recovers on a different pin (`CC1 -> Open -> CC2`) at timer
     // re-sample detaches `CC1` and debounces attach on `CC2` once VBUS is at `vSafe0V`.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(src_cc2);
@@ -336,7 +336,7 @@ async fn test_disconnect_debounce_recovery_and_pin_swap() {
 
     // 4. Disconnect bounce interrupted by a pin-swap IRQ (`CC2 -> Open -> CC1`) forces full
     // detach teardown before attaching on `CC1`.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(src_cc1);
@@ -348,11 +348,11 @@ async fn test_disconnect_debounce_recovery_and_pin_swap() {
     assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Normal));
 }
 
-/// Verifies that when an expired disconnect timer queues behind an in-flight same-pin recovery
-/// `handle_cc_status`, cancelling the timer marks its token cancelled so the queued expiry cannot
-/// detach the port even if CC bounces back to `Open`.
+/// Verifies that when an active disconnect deadline is cancelled by a same-pin recovery
+/// `handle_cc_status`, clearing its deadline slot prevents the timer from detaching the port even
+/// if CC later bounces back to `Open`.
 #[fuchsia::test]
-fn test_cancelled_queued_disconnect_timer_is_discarded() {
+fn test_cancelled_disconnect_timer_is_discarded() {
     let mut exec = fasync::TestExecutor::new_with_fake_time();
     let scope = fasync::Scope::new();
     let open = CcStatus::default();
@@ -366,7 +366,7 @@ fn test_cancelled_queued_disconnect_timer_is_discarded() {
             assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
             tcpc.clear_events();
 
-            let gate = tcpc.port.debounce_gate().lock().await;
+            let gate = tcpc.debounce_gate().lock().await;
             tcpc.set_cc(open);
             tcpc.handle_cc_status(None).await.unwrap();
             assert_eq!(tcpc.active_debounce_direction(), Some(DebounceDirection::Disconnect));
@@ -386,8 +386,7 @@ fn test_cancelled_queued_disconnect_timer_is_discarded() {
     assert!(exec.run_until_stalled(&mut pin!(cc_started_rx)).is_ready());
     drop(gate);
     let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
-    assert!(tcpc.port.state.lock().runner.actor_running);
-    assert_eq!(tcpc.port.state.lock().runner.queue.len(), 1);
+    assert!(tcpc.test_state().turn_busy);
 
     tcpc.set_cc(open);
     drop(cc_hold);
@@ -412,7 +411,7 @@ async fn test_on_unattached_hook_on_attach_aborts() {
 
     // 1. `AttachWait.SRC` immediate abort on `SRC.Open` -> `on_unattached`.
     let before = tcpc.hw().unattached_count;
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(src_cc2);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
@@ -426,7 +425,7 @@ async fn test_on_unattached_hook_on_attach_aborts() {
 
     // 2. `AttachWait.SNK` exit after `tPDDebounce` on `SNK.Open` -> `on_unattached`.
     let before = tcpc.hw().unattached_count;
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(open);
@@ -440,7 +439,7 @@ async fn test_on_unattached_hook_on_attach_aborts() {
     // 3. `AttachWait.SNK` abort when CC is sampled `Open` at the end of `tCCDebounce` without an
     // intermediate IRQ -> `on_unattached`.
     let before = tcpc.hw().unattached_count;
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(open);

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use super::*;
-use crate::actor::PortActor;
 use crate::power::{DesiredHw, RoleTarget, Target, UnattachedPowerPlan, UnattachedVbus};
 
 /// Verifies that `handle_vbus_change` debounces `vSafe0V` when residual discharge is armed in
@@ -45,7 +44,7 @@ async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
     assert!(tcpc.events().is_empty());
     tcpc.hw().faults.discharge = Fault::Ok;
 
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     let (lease, lease_peer) = zx::EventPair::create();
     tcpc.hw().faults.discharge = Fault::Once;
     tcpc.handle_vbus_change(Some(lease)).await.unwrap();
@@ -67,7 +66,7 @@ async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
     arm_unattached_discharge(&tcpc).await;
     assert!(tcpc.hw().hw_discharge_bleeding);
     tcpc.set_vsafe0v(true);
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.handle_vbus_change(None).await.unwrap();
     assert!(tcpc.is_busy());
     tcpc.set_vsafe0v(false);
@@ -82,7 +81,7 @@ async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
     // timer immediately, re-arms discharge, and avoids passing the noise filter; an `is_vbus_safe0v`
     // error at expiry leaves discharge armed without calling `on_vsafe0v`.
     tcpc.set_vsafe0v(true);
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.handle_vbus_change(None).await.unwrap();
     assert_eq!(tcpc.pending_timer(), "vsafe0v");
     tcpc.hw().faults.vsafe0v = Fault::Once;
@@ -91,7 +90,7 @@ async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
     assert!(tcpc.is_vbus_discharge_armed());
     assert!(tcpc.events().is_empty());
 
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.handle_vbus_change(None).await.unwrap();
     assert_eq!(tcpc.pending_timer(), "vsafe0v");
     tcpc.set_vsafe0v(false);
@@ -105,7 +104,7 @@ async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
     // 4. Entering `AttachWait.SNK` while the `vSafe0V` debounce is in flight disarms discharge
     // and cancels the `vSafe0V` timer so `on_vsafe0v` does not fire.
     tcpc.set_vsafe0v(true);
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.handle_vbus_change(None).await.unwrap();
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -119,7 +118,7 @@ async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
         tcpc.events(),
         vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
     );
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
 
     // 5. In `AttachWait.SRC` with residual discharge armed (e.g. unsupported `Ra/Ra` held in
     // `AttachWait.SRC`), `vSafe0V` disarms residual discharge without invoking `on_vsafe0v`.
@@ -134,7 +133,7 @@ async fn test_handle_vbus_change_vsafe0v_debounce_and_cancellation() {
     assert!(!tcpc.is_vbus_discharge_armed());
     assert_eq!(tcpc.discharge_writes(), vec![true, false]);
     assert!(tcpc.events().is_empty());
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
 
     // 6. When discharge is not armed, no `vSafe0V` debounce starts in `AttachWait.SRC` (where
     // `vSafe0V` qualifies the attach instead), `Attached.SRC`, or `Disabled`.
@@ -203,7 +202,7 @@ fn test_duplicate_vsafe0v_alerts_preserve_countdown_and_wake_lease() {
     assert_eq!(h.tcpc.events(), vec![CallbackEvent::Vsafe0v { lease: true }]);
 }
 
-/// Verifies that `TypecPort` arms VBUS discharge after a detach (and after a bounced attach) unless
+/// Verifies that the actor arms VBUS discharge after a detach (and after a bounced attach) unless
 /// VBUS is already at `vSafe0V`, disarms it on `AttachWait` without redundant writes, and
 /// invalidates cached confirmation when the hardware write fails.
 #[fuchsia::test(logging = false)]
@@ -236,7 +235,7 @@ async fn test_vbus_discharge_policy() {
     tcpc.clear_discharge_writes();
 
     // 2. An attach that bounces back to `Unattached` with residual VBUS re-arms discharge.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
@@ -312,7 +311,7 @@ async fn test_attach_read_error_recovery_keeps_live_vbus() {
     tcpc.set_vsafe0v(false);
     tcpc.set_vbus_present(true);
 
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
@@ -498,8 +497,8 @@ async fn test_source_attach_requires_closed_sink_path() {
     assert_eq!(tcpc.sink_writes(), vec![false]);
 }
 
-/// Verifies that cancelling `port.scope` while idle clears `discharge_timer` so `pending_timer`
-/// returns to `"none"`.
+/// Verifies that cancelling the actor scope while idle clears `discharge_timer` so
+/// `pending_timer` returns to `"none"`.
 #[fuchsia::test]
 fn test_scope_cancel_clears_discharge_timer() {
     let mut h = FakeTimeHarness::new(OPEN, |p| p.with_discharge_timeout(DEFAULT_DISCHARGE_TIMEOUT));
@@ -588,7 +587,7 @@ fn test_discharge_timeout_error_paths_and_wake_lease() {
     assert!(h.tcpc.events().is_empty());
 
     // 3. When the bus remains dead across both the initial timeout and its single retry window,
-    // `TypecPort` stops re-arming `discharge_timer` rather than looping indefinitely.
+    // the actor stops re-arming `discharge_timer` rather than looping indefinitely.
     h.sync(None).unwrap();
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert_eq!(h.tcpc.pending_timer(), "discharge_timeout");
@@ -680,7 +679,7 @@ async fn test_unattached_without_detach_preserves_live_vbus() {
     // exits `tPDDebounce` to `Unattached` without arming discharge onto partner VBUS.
     let tcpc = FakeTcpc::new(&scope, OPEN);
     tcpc.set_vbus_level(VbusLevel::Present);
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
@@ -782,7 +781,7 @@ async fn test_power_path_write_error_invalidates_cache() {
     assert!(tcpc.is_vbus_discharge_armed());
     tcpc.clear_discharge_writes();
 
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.hw().faults.discharge = Fault::Once;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -952,9 +951,9 @@ async fn test_held_sink_closes_sink_path_on_vbus_loss_with_rp_present() {
 
 /// Verifies that entering `AttachWait.SNK` cancels any pending `vSafe0V` timer and releases its
 /// wake lease even when `write_vbus_discharge(false)` fails (`Enabled { confirmed: false }`), so an
-/// already-queued `TimerExpired { kind: Vsafe0v }` drops as stale without firing `on_vsafe0v`.
+/// elapsed `vSafe0V` deadline drops as stale without firing `on_vsafe0v`.
 #[fuchsia::test(logging = false)]
-fn test_queued_vsafe0v_expiry_clears_slot_after_failed_disarm() {
+fn test_vsafe0v_expiry_clears_slot_after_failed_disarm() {
     const CC_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(100);
     const VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(15);
 
@@ -971,8 +970,9 @@ fn test_queued_vsafe0v_expiry_clears_slot_after_failed_disarm() {
     assert!(h.tcpc.is_vsafe0v_timer_active());
 
     // Pause `handle_cc_status` inside `read_cc_status` while `Unattached` still permits `vSafe0V`
-    // disarm, then wake `vsafe0v_timer` so `Command::TimerExpired { kind: Vsafe0v }` queues before
-    // `AttachWait.SNK` cancels the slot.
+    // disarm, advance fake time past `VSAFE0V_DEBOUNCE` mid-turn, then transition into
+    // `AttachWait.SNK` so `vsafe0v_timer` is cleared even if the disarm write fails and does not
+    // fire once the turn completes.
     let tcpc = Arc::clone(&h.tcpc);
     let (cc_hold, cc_started) = h.run(tcpc.cc_read_gate().arm());
     h.tcpc.set_cc(SNK_CC1);
@@ -982,11 +982,9 @@ fn test_queued_vsafe0v_expiry_clears_slot_after_failed_disarm() {
     assert_matches!(h.exec.run_until_stalled(&mut cc_fut), Poll::Pending);
     assert_matches!(h.exec.run_until_stalled(&mut pin!(cc_started)), Poll::Ready(Ok(())));
 
-    assert!(h.advance(VSAFE0V_DEBOUNCE));
+    assert!(!h.advance(VSAFE0V_DEBOUNCE));
     assert_matches!(h.exec.run_until_stalled(&mut cc_fut), Poll::Pending);
 
-    // Releasing `cc_hold` enters `AttachWait.SNK` (cancelling `vsafe0v_timer` even though disarm
-    // fails), so popping the queued `Vsafe0v` expiry sees `take_if_id == None`.
     drop(cc_hold);
     assert_matches!(h.exec.run_until_stalled(&mut cc_fut), Poll::Ready(Ok(())));
     h.flush();
@@ -994,8 +992,9 @@ fn test_queued_vsafe0v_expiry_clears_slot_after_failed_disarm() {
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert!(!h.tcpc.is_vsafe0v_timer_active());
-    assert!(h.tcpc.events().is_empty());
     assert!(is_lease_closed(&observer));
+    assert!(!h.advance(VSAFE0V_DEBOUNCE));
+    assert!(h.tcpc.events().is_empty());
 }
 
 /// Verifies that `UnattachedPowerPlan::decide` closes the sink path and disarms discharge at
@@ -1210,9 +1209,9 @@ async fn test_persistent_discharge_disarm_failure_on_attach() {
             vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
         );
         assert!(tcpc.is_vbus_discharge_armed());
-        let telemetry = tcpc.telemetry();
-        assert_eq!(telemetry.attach_count, 1);
-        assert_eq!(telemetry.sink_attach_failure_count, 0);
+        let state = tcpc.test_state();
+        assert_eq!(state.telemetry.attach_count, 1);
+        assert_eq!(state.telemetry.sink_attach_failure_count, 0);
 
         tcpc.hw().faults.discharge = Fault::Once;
         tcpc.handle_cc_status(None).await.unwrap();
@@ -1237,9 +1236,9 @@ async fn test_persistent_discharge_disarm_failure_on_attach() {
             tcpc.events(),
             vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
         );
-        let telemetry = tcpc.telemetry();
-        assert_eq!(telemetry.attach_count, 1);
-        assert_eq!(telemetry.sink_attach_failure_count, 0);
+        let state = tcpc.test_state();
+        assert_eq!(state.telemetry.attach_count, 1);
+        assert_eq!(state.telemetry.sink_attach_failure_count, 0);
     }
 
     // Source attach while VBUS discharge is armed holds in `AttachWait.SRC` if disarm keeps
@@ -1265,9 +1264,9 @@ async fn test_persistent_discharge_disarm_failure_on_attach() {
         assert!(!tcpc.is_vbus_source_enabled());
         assert!(tcpc.sink_writes().is_empty());
         assert!(tcpc.events().is_empty());
-        let telemetry = tcpc.telemetry();
-        assert_eq!(telemetry.attach_count, 0);
-        assert_eq!(telemetry.source_attach_failure_count, 1);
+        let state = tcpc.test_state();
+        assert_eq!(state.telemetry.attach_count, 0);
+        assert_eq!(state.telemetry.source_attach_failure_count, 1);
 
         tcpc.hw().faults.discharge = Fault::Ok;
         tcpc.handle_vbus_change(None).await.unwrap();
@@ -1484,7 +1483,7 @@ fn test_vsafe0v_bounce_rearms_across_attach_wait_src_and_write_error() {
     // `vsafe0v_timer` is sleeping in `Unattached`, `rearm_vbus_discharge_after_bounce` disarms
     // VBUS discharge (without invoking `on_vsafe0v`) so level-triggered hardware removes its load.
     h.tcpc.set_cc(OPEN);
-    h.tcpc.reset_to_disconnected();
+    h.reset_to_disconnected();
     h.tcpc.set_vbus_level(VbusLevel::Gap);
     h.sync(None).unwrap();
     assert!(h.tcpc.is_vbus_discharge_armed());
@@ -1585,7 +1584,7 @@ fn test_vsafe0v_bounce_rearms_across_attach_wait_src_and_write_error() {
     assert_eq!(h.tcpc.pending_timer(), "none");
 }
 
-/// Verifies that if `write_vbus_discharge(false)` returns `Ok(true)` (still armed), `TypecPort`
+/// Verifies that if `write_vbus_discharge(false)` returns `Ok(true)` (still armed), the actor
 /// records `PowerPathState::Enabled { confirmed: false }`, preserves `discharge_timeout` without
 /// invoking `on_vsafe0v`, and recovers to `Disabled` once a subsequent disarm returns `Ok(false)`.
 #[fuchsia::test(logging = false)]
@@ -1655,7 +1654,7 @@ fn test_failed_disarm_cc_dropout_on_live_vbus_preserves_sink_and_retries_disarm(
 
     // 2. Held Sink with open sink path (`Enabled { confirmed: true }`) and unconfirmed discharge:
     // CC dropout on live 5 V preserves the open sink path and retries disarming.
-    h.tcpc.reset_to_disconnected();
+    h.reset_to_disconnected();
     h.tcpc.set_cc(OPEN);
     h.tcpc.set_vbus_level(VbusLevel::Gap);
     h.sync(None).unwrap();
@@ -1686,7 +1685,7 @@ fn test_failed_disarm_cc_dropout_on_live_vbus_preserves_sink_and_retries_disarm(
     // `vbus_seen_below_present` stays `false` while follow-up `vbus_alert` calls keep retrying
     // until it succeeds (reusing a failed `has_deferred_open_sink()` presence read rather than
     // issuing a second bus read on the same alert).
-    h.tcpc.reset_to_disconnected();
+    h.reset_to_disconnected();
     h.tcpc.set_cc(OPEN);
     h.tcpc.set_vbus_level(VbusLevel::Present);
     h.sync(None).unwrap();
@@ -1953,7 +1952,7 @@ async fn test_write_vbus_sink_unsupported_and_stuck_open() {
     // 2. Managed sink path whose close reports `Ok(true)` (still open): records
     // `Enabled { confirmed: false }`, keeps `vbus_sink_enabled: true`, and holds the Source
     // partner in `AttachWait.SRC` until a later close succeeds.
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
     tcpc.set_vbus_level(VbusLevel::Present);
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -1999,12 +1998,15 @@ async fn test_write_vbus_sink_unsupported_and_stuck_open() {
 /// then open sink path.
 #[fuchsia::test]
 async fn test_reconcile_hw_write_ordering() {
-    let scope = fasync::Scope::new();
-    let tcpc = FakeTcpc::new(&scope, OPEN);
-    tcpc.set_needs_clear_attached(false);
+    let config = FakeTcpc::default_config().with_port_type(PortType::Drp(TryRole::None));
+    let hw = FakeTcpcHw::new(&config, OPEN);
+    let mut port = TypecPort::new(config);
+    let mut driver = FakeTcpcDriver(Arc::clone(&hw));
+    port.state.runner.hw.needs_clear_attached = false;
 
     // `BeforePower` role -> close sink -> arm discharge.
-    let outcome = PortActor::new(&tcpc, None)
+    let mut turn = crate::engine::PortTurn::new(&mut port, &mut driver, None);
+    let outcome = turn
         .reconcile_hw(DesiredHw {
             role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
             sink: Some(Target::once(false)),
@@ -2012,16 +2014,19 @@ async fn test_reconcile_hw_write_ordering() {
             ..DesiredHw::default()
         })
         .await;
+    turn.finish();
     assert!(outcome.role_err.is_none());
     assert!(outcome.sink_err.is_none());
     assert_eq!(
-        tcpc.hw_writes(),
+        hw.hw_writes(),
         vec![HwWrite::Role(RoleControl::STATIC_RD), HwWrite::Sink(false), HwWrite::Discharge(true),]
     );
 
     // Close sink -> disarm discharge -> `Unattached` role.
-    tcpc.reset_to_disconnected();
-    let outcome = PortActor::new(&tcpc, None)
+    port.state.reset_to_disconnected();
+    hw.reset_hw(RoleControl::DRP_RD);
+    let mut turn = crate::engine::PortTurn::new(&mut port, &mut driver, None);
+    let outcome = turn
         .reconcile_hw(DesiredHw {
             role: Some(RoleTarget::Unattached(Target::once(RoleControl::DRP_RP))),
             sink: Some(Target::once(false)),
@@ -2029,16 +2034,19 @@ async fn test_reconcile_hw_write_ordering() {
             ..DesiredHw::default()
         })
         .await;
+    turn.finish();
     assert!(outcome.role_err.is_none());
     assert!(outcome.sink_err.is_none());
     assert_eq!(
-        tcpc.hw_writes(),
+        hw.hw_writes(),
         vec![HwWrite::Sink(false), HwWrite::Discharge(false), HwWrite::Role(RoleControl::DRP_RP),]
     );
 
     // `BeforePower` role -> disarm discharge -> open sink.
-    tcpc.reset_to_disconnected();
-    let outcome = PortActor::new(&tcpc, None)
+    port.state.reset_to_disconnected();
+    hw.reset_hw(RoleControl::DRP_RD);
+    let mut turn = crate::engine::PortTurn::new(&mut port, &mut driver, None);
+    let outcome = turn
         .reconcile_hw(DesiredHw {
             role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
             sink: Some(Target::once(true)),
@@ -2046,10 +2054,11 @@ async fn test_reconcile_hw_write_ordering() {
             ..DesiredHw::default()
         })
         .await;
+    turn.finish();
     assert!(outcome.role_err.is_none());
     assert!(outcome.sink_err.is_none());
     assert_eq!(
-        tcpc.hw_writes(),
+        hw.hw_writes(),
         vec![HwWrite::Role(RoleControl::STATIC_RD), HwWrite::Discharge(false), HwWrite::Sink(true),]
     );
 }
@@ -2058,22 +2067,25 @@ async fn test_reconcile_hw_write_ordering() {
 /// immediately on permanent errors without executing later power-path writes.
 #[fuchsia::test(logging = false)]
 async fn test_reconcile_hw_strict_aborts_on_first_error() {
-    let scope = fasync::Scope::new();
-    let tcpc = FakeTcpc::new(&scope, OPEN);
-    tcpc.set_needs_clear_attached(false);
+    let config = FakeTcpc::default_config().with_port_type(PortType::Drp(TryRole::None));
+    let hw = FakeTcpcHw::new(&config, OPEN);
+    let mut port = TypecPort::new(config);
+    let mut driver = FakeTcpcDriver(Arc::clone(&hw));
+    port.state.runner.hw.needs_clear_attached = false;
 
-    tcpc.hw().faults.role_write = Fault::Once;
-    PortActor::new(&tcpc, None)
-        .reconcile_hw_strict(DesiredHw {
-            role: Some(RoleTarget::BeforePower(Target::retry(RoleControl::STATIC_RD))),
-            sink: Some(Target::retry(false)),
-            discharge: Some(Target::retry(false)),
-            ..DesiredHw::default()
-        })
-        .await
-        .expect("transient role error should recover on retry");
+    hw.hw().faults.role_write = Fault::Once;
+    let mut turn = crate::engine::PortTurn::new(&mut port, &mut driver, None);
+    turn.reconcile_hw_strict(DesiredHw {
+        role: Some(RoleTarget::BeforePower(Target::retry(RoleControl::STATIC_RD))),
+        sink: Some(Target::retry(false)),
+        discharge: Some(Target::retry(false)),
+        ..DesiredHw::default()
+    })
+    .await
+    .expect("transient role error should recover on retry");
+    turn.finish();
     assert_eq!(
-        tcpc.hw_writes(),
+        hw.hw_writes(),
         vec![
             HwWrite::Role(RoleControl::STATIC_RD),
             HwWrite::Sink(false),
@@ -2081,9 +2093,11 @@ async fn test_reconcile_hw_strict_aborts_on_first_error() {
         ]
     );
 
-    tcpc.reset_to_disconnected();
-    tcpc.hw().faults.role_write = Fault::Always;
-    let res = PortActor::new(&tcpc, None)
+    port.state.reset_to_disconnected();
+    hw.reset_hw(RoleControl::DRP_RD);
+    hw.hw().faults.role_write = Fault::Always;
+    let mut turn = crate::engine::PortTurn::new(&mut port, &mut driver, None);
+    let res = turn
         .reconcile_hw_strict(DesiredHw {
             role: Some(RoleTarget::BeforePower(Target::retry(RoleControl::STATIC_RD))),
             sink: Some(Target::retry(false)),
@@ -2091,12 +2105,15 @@ async fn test_reconcile_hw_strict_aborts_on_first_error() {
             ..DesiredHw::default()
         })
         .await;
+    turn.finish();
     assert!(res.is_err());
-    assert!(tcpc.hw_writes().is_empty());
+    assert!(hw.hw_writes().is_empty());
 
-    tcpc.reset_to_disconnected();
-    tcpc.hw().faults.sink = Fault::Always;
-    let res = PortActor::new(&tcpc, None)
+    port.state.reset_to_disconnected();
+    hw.reset_hw(RoleControl::DRP_RD);
+    hw.hw().faults.sink = Fault::Always;
+    let mut turn = crate::engine::PortTurn::new(&mut port, &mut driver, None);
+    let res = turn
         .reconcile_hw_strict(DesiredHw {
             role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
             sink: Some(Target::once(false)),
@@ -2104,21 +2121,25 @@ async fn test_reconcile_hw_strict_aborts_on_first_error() {
             ..DesiredHw::default()
         })
         .await;
+    turn.finish();
     assert!(res.is_err());
-    assert_eq!(tcpc.hw_writes(), vec![HwWrite::Role(RoleControl::STATIC_RD)]);
+    assert_eq!(hw.hw_writes(), vec![HwWrite::Role(RoleControl::STATIC_RD)]);
 }
 
 /// Verifies that infallible `reconcile_hw` records `role_err` and `sink_err` in `ReconcileOutcome`
 /// while continuing through remaining discharge updates.
 #[fuchsia::test(logging = false)]
 async fn test_reconcile_hw_best_effort_continues_and_records_errors() {
-    let scope = fasync::Scope::new();
-    let tcpc = FakeTcpc::new(&scope, OPEN);
-    tcpc.set_needs_clear_attached(false);
-    tcpc.hw().faults.role_write = Fault::Always;
-    tcpc.hw().faults.sink = Fault::Always;
+    let config = FakeTcpc::default_config().with_port_type(PortType::Drp(TryRole::None));
+    let hw = FakeTcpcHw::new(&config, OPEN);
+    let mut port = TypecPort::new(config);
+    let mut driver = FakeTcpcDriver(Arc::clone(&hw));
+    port.state.runner.hw.needs_clear_attached = false;
+    hw.hw().faults.role_write = Fault::Always;
+    hw.hw().faults.sink = Fault::Always;
 
-    let outcome = PortActor::new(&tcpc, None)
+    let mut turn = crate::engine::PortTurn::new(&mut port, &mut driver, None);
+    let outcome = turn
         .reconcile_hw(DesiredHw {
             role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
             sink: Some(Target::once(false)),
@@ -2126,26 +2147,38 @@ async fn test_reconcile_hw_best_effort_continues_and_records_errors() {
             ..DesiredHw::default()
         })
         .await;
+    turn.finish();
     assert!(outcome.role_err.is_some());
     assert!(outcome.sink_err.is_some());
-    assert_eq!(tcpc.hw_writes(), vec![HwWrite::Discharge(true)]);
+    assert_eq!(hw.hw_writes(), vec![HwWrite::Discharge(true)]);
 }
 
 /// Verifies that `reconcile_hw` still arms `DischargeTimeout` when an arm write fails from an
 /// already `Enabled { confirmed: false }` discharge state so an active hardware bleed stays bounded.
 #[fuchsia::test(logging = false)]
 fn test_reconcile_hw_arms_discharge_timeout_after_failed_arm_from_unconfirmed_enabled() {
-    let mut h = FakeTimeHarness::new(OPEN, |p| p.with_discharge_timeout(DEFAULT_DISCHARGE_TIMEOUT));
-    h.tcpc.port.state.lock().runner.hw.vbus_discharge =
-        PowerPathState::Enabled { confirmed: false };
-    h.tcpc.hw().faults.discharge = Fault::Always;
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+    let config = FakeTcpc::default_config()
+        .with_port_type(PortType::Drp(TryRole::None))
+        .with_discharge_timeout(DEFAULT_DISCHARGE_TIMEOUT);
+    let hw = FakeTcpcHw::new(&config, OPEN);
+    let mut port = TypecPort::new(config);
+    let mut driver = FakeTcpcDriver(Arc::clone(&hw));
+    port.state.runner.hw.vbus_discharge = PowerPathState::Enabled { confirmed: false };
+    hw.hw().faults.discharge = Fault::Always;
 
-    let tcpc = Arc::clone(&h.tcpc);
-    let _outcome =
-        h.run(PortActor::new(&tcpc, None).reconcile_hw(DesiredHw {
-            discharge: Some(Target::once(true)),
-            ..DesiredHw::default()
-        }));
-    assert!(h.tcpc.is_vbus_discharge_armed());
-    assert!(h.tcpc.is_discharge_timer_active());
+    {
+        let mut turn = crate::engine::PortTurn::new(&mut port, &mut driver, None);
+        {
+            let mut fut = pin!(turn.reconcile_hw(DesiredHw {
+                discharge: Some(Target::once(true)),
+                ..DesiredHw::default()
+            }));
+            assert!(exec.run_until_stalled(&mut fut).is_ready());
+        }
+        turn.finish();
+    }
+    assert!(port.status().vbus_discharge_armed);
+    assert!(port.state.runner.discharge_timer.is_active());
 }

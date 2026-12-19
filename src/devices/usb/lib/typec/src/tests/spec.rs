@@ -4,7 +4,7 @@
 
 //! Tests for behavior the USB Type-C (R2.5) spec requires.
 
-use super::{settle_cc as settle, unattached_drp as unattached, *};
+use super::{settle_cc as settle, *};
 use CcPinState::{SnkDefault, SnkPower1_5, SnkPower3_0};
 
 const SNK_CC1_3A0: CcStatus = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
@@ -38,7 +38,7 @@ fn test_dts_source_current_per_table_b2() {
 #[fuchsia::test]
 async fn test_debug_accessory_exits_only_on_vbus_loss() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     tcpc.clear_events();
@@ -77,7 +77,7 @@ async fn test_debug_accessory_exits_only_on_vbus_loss() {
 #[fuchsia::test(logging = false)]
 async fn test_failed_sink_attach_holds_partner_without_discharge() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     tcpc.clear_discharge_writes();
     tcpc.clear_sink_writes();
     tcpc.hw().faults.attach = Fault::Always;
@@ -104,7 +104,7 @@ async fn test_failed_sink_attach_holds_partner_without_discharge() {
 #[fuchsia::test(logging = false)]
 async fn test_failed_sink_vbus_write_holds_partner() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     tcpc.clear_events();
     tcpc.clear_sink_writes();
     tcpc.hw().faults.sink = Fault::Always;
@@ -223,9 +223,9 @@ fn test_rp_change_during_cc_debounce_honors_rp_value_change() {
 #[fuchsia::test]
 async fn test_rp_drop_during_cc_debounce_attaches_at_lower_level() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     tcpc.clear_events();
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1_3A0);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(SNK_CC1);
@@ -239,7 +239,7 @@ async fn test_rp_drop_during_cc_debounce_attaches_at_lower_level() {
         vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
     );
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
-    assert_eq!(tcpc.port.state.lock().machine.debounce_timer(), None);
+    assert_eq!(tcpc.test_state().debounce_timer, None);
     assert!(!tcpc.is_busy());
 }
 
@@ -250,7 +250,7 @@ async fn test_rp_drop_during_cc_debounce_attaches_at_lower_level() {
 #[fuchsia::test]
 async fn test_sink_attach_opens_and_detach_closes_sink_path() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     assert_eq!(tcpc.sink_writes(), vec![false]);
 
     settle(&tcpc, SNK_CC1).await;
@@ -266,13 +266,13 @@ async fn test_sink_attach_opens_and_detach_closes_sink_path() {
 #[fuchsia::test]
 async fn test_sink_rp_level_reports_committed_level() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     assert_eq!(tcpc.sink_rp_level(), None);
 
     settle(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
 
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1_3A0);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
@@ -694,7 +694,7 @@ async fn test_orientation_fixed_on_entry_to_attached_snk_and_src() {
     // Spec obligations: `typec:4.5.2.2.5.1:orientation-on-entry`,
     // `typec:4.5.2.2.9.1:attached-src-orientation-on-entry`.
     let scope = fasync::Scope::new();
-    let tcpc = unattached(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
 
     // 1. `Attached.SNK` fixes orientation on entry and retains it across `SNK.Open` under load.
     let snk_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SnkPower1_5);
@@ -795,7 +795,7 @@ async fn test_attach_wait_snk_exit_enters_unattached_src_for_drp() {
         (PortType::Sink, TypecState::UnattachedSnk, RoleControl::STATIC_RD),
     ] {
         let tcpc = unattached_tcpc(&scope, port_type).await;
-        let gate = tcpc.port.debounce_gate().lock().await;
+        let gate = tcpc.debounce_gate().lock().await;
         tcpc.set_cc(SNK_CC1);
         tcpc.handle_cc_status(None).await.unwrap();
         tcpc.set_cc(OPEN);
@@ -834,7 +834,7 @@ async fn test_drp_commits_resolved_role_control_and_sink_path() {
     let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
 
     {
-        let gate = tcpc.port.debounce_gate().lock().await;
+        let gate = tcpc.debounce_gate().lock().await;
         tcpc.set_cc(SRC_CC1);
         tcpc.handle_cc_status(None).await.unwrap();
         assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
@@ -847,7 +847,7 @@ async fn test_drp_commits_resolved_role_control_and_sink_path() {
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
 
     {
-        let gate = tcpc.port.debounce_gate().lock().await;
+        let gate = tcpc.debounce_gate().lock().await;
         tcpc.set_cc(SNK_CC1);
         tcpc.handle_cc_status(None).await.unwrap();
         assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
@@ -869,7 +869,7 @@ async fn test_drp_commits_resolved_role_control_and_sink_path() {
 async fn test_port_type_change_resets_unattached_src_seed() {
     let scope = fasync::Scope::new();
     let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(OPEN);

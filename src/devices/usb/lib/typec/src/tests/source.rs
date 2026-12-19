@@ -168,7 +168,7 @@ async fn test_set_port_type_tears_down_source_sessions() {
     // 2. Leaving DRP during `AttachWait.SRC` cancels the attach without running detach callbacks.
     tcpc.set_cc(OPEN);
     tcpc.set_port_type(PortType::Drp(TryRole::None), None).await.unwrap();
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SRC_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
@@ -211,7 +211,7 @@ async fn test_set_port_type_defers_during_sink_and_applies_in_unattached() {
 
     // 3. A DRP in `Unattached.SRC` that becomes Sink-only reports `Unattached.SNK`.
     tcpc.set_port_type(PortType::Drp(TryRole::None), None).await.unwrap();
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(OPEN);
@@ -303,18 +303,20 @@ async fn test_sink_vbus_dip_and_role_reversal_toggle_behavior() {
     // VBUS loss detaches, restores `DRP_RD`, starts DRP toggling, and re-samples `SRC_CC1`.
     tcpc.set_vbus_present(false);
     tcpc.set_cc(SRC_CC1);
-    assert_eq!(tcpc.read_cc_status().await.unwrap(), OPEN);
+    assert_eq!(tcpc.driver().read_cc_status().await.unwrap(), OPEN);
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.handle_vbus_change(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
     assert_eq!(tcpc.hw().toggle_count, toggles + 2);
+    drop(gate);
 
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert!(tcpc.is_vbus_source_enabled());
-    assert!(tcpc.is_vbus_present().await.unwrap());
-    assert!(!tcpc.is_vbus_safe0v().await.unwrap());
+    assert!(tcpc.driver().is_vbus_present().await.unwrap());
+    assert!(!tcpc.driver().is_vbus_safe0v().await.unwrap());
 }
 
 /// Verifies that a transient `ROLE_CONTROL` commit failure on Source attach recovers via retry without
@@ -588,7 +590,7 @@ async fn test_set_port_type_resamples_cc_and_counts_enable_failure() {
 async fn test_set_port_type_sink_during_attach_wait_snk_exits_to_unattached_snk() {
     let scope = fasync::Scope::new();
     let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
 
     tcpc.set_vbus_present(false);
     tcpc.set_cc(SNK_CC1);
@@ -612,23 +614,21 @@ async fn test_set_port_type_sink_during_attach_wait_snk_exits_to_unattached_snk(
 #[fuchsia::test(logging = false)]
 async fn test_minimal_drp_default_write_role_control_marks_detection_pending() {
     let scope = fasync::Scope::new();
-    let minimal_drp = Arc::new(MinimalTcpc {
-        port: TypecPort::new(
-            scope.to_handle(),
-            TypecConfig::new()
-                .with_cc_debounce(zx::BootDuration::ZERO)
-                .with_pd_debounce(zx::BootDuration::ZERO)
-                .with_error_recovery(zx::BootDuration::ZERO)
-                .with_discharge_timeout(zx::BootDuration::INFINITE)
-                .with_detection_retry(RecoveryConfig::DISABLED)
-                .with_port_type(PortType::Drp(TryRole::None)),
-        ),
-        cc: Mutex::new(OPEN),
-        vsafe0v: AtomicBool::new(true),
-    });
+    let (minimal_drp, _, _) = MinimalTcpc::spawn(
+        &scope,
+        TypecConfig::new()
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_error_recovery(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE)
+            .with_detection_retry(RecoveryConfig::DISABLED)
+            .with_port_type(PortType::Drp(TryRole::None)),
+        OPEN,
+        true,
+    );
     assert!(minimal_drp.sync_initial_state(None).await.is_err());
-    assert!(minimal_drp.is_detection_pending());
-    assert_eq!(minimal_drp.port.state.lock().machine.telemetry.enable_failure_count, 1);
+    assert!(minimal_drp.status().detection_pending);
+    assert_eq!(minimal_drp.test_state().telemetry.enable_failure_count, 1);
 }
 
 /// Verifies that the default [`PortController::write_vbus_source`] holds Source attach in
@@ -636,55 +636,49 @@ async fn test_minimal_drp_default_write_role_control_marks_detection_pending() {
 #[fuchsia::test(logging = false)]
 async fn test_default_write_vbus_source_holds_source_attach() {
     struct DrpNoSourceTcpc {
-        port: TypecPort,
-        cc: Mutex<CcStatus>,
+        cc: Arc<Mutex<CcStatus>>,
     }
 
     impl PortController for DrpNoSourceTcpc {
-        async fn read_cc_status(&self) -> Result<CcStatus> {
+        async fn read_cc_status(&mut self) -> Result<CcStatus> {
             Ok(*self.cc.lock())
         }
-        async fn is_vbus_safe0v(&self) -> Result<bool> {
+        async fn is_vbus_safe0v(&mut self) -> Result<bool> {
             Ok(true)
         }
-        async fn is_vbus_present(&self) -> Result<bool> {
+        async fn is_vbus_present(&mut self) -> Result<bool> {
             Ok(false)
         }
-        async fn write_role_control(&self, _role: RoleControl) -> Result<()> {
+        async fn write_role_control(&mut self, _role: RoleControl) -> Result<()> {
             Ok(())
         }
     }
 
-    impl Typec for DrpNoSourceTcpc {
-        fn typec(&self) -> &TypecPort {
-            &self.port
-        }
-    }
+    impl Typec for DrpNoSourceTcpc {}
 
     let scope = fasync::Scope::new();
-    let tcpc = Arc::new(DrpNoSourceTcpc {
-        port: TypecPort::new(
-            scope.to_handle(),
-            TypecConfig::new()
-                .with_cc_debounce(zx::BootDuration::ZERO)
-                .with_pd_debounce(zx::BootDuration::ZERO)
-                .with_error_recovery(zx::BootDuration::ZERO)
-                .with_discharge_timeout(zx::BootDuration::INFINITE)
-                .with_port_type(PortType::Drp(TryRole::None)),
-        ),
-        cc: Mutex::new(OPEN),
-    });
+    let cc = Arc::new(Mutex::new(OPEN));
+    let tcpc = spawn_test_port(
+        &scope.to_handle(),
+        TypecConfig::new()
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_error_recovery(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE)
+            .with_port_type(PortType::Drp(TryRole::None)),
+        DrpNoSourceTcpc { cc: Arc::clone(&cc) },
+    );
     tcpc.sync_initial_state(None).await.unwrap();
-    assert!(!tcpc.is_detection_pending());
+    assert!(!tcpc.status().detection_pending);
 
-    *tcpc.cc.lock() = SRC_CC1;
+    *cc.lock() = SRC_CC1;
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
 
-    assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
-    assert!(!tcpc.is_vbus_source_enabled());
-    assert!(tcpc.port.state.lock().machine.is_partner_held());
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.source_attach_failure_count, 1);
+    assert_eq!(tcpc.status().state, TypecState::AttachWaitSrc);
+    assert!(!tcpc.status().vbus_source_enabled);
+    assert!(tcpc.test_state().hold_reason.is_some());
+    assert_eq!(tcpc.test_state().telemetry.source_attach_failure_count, 1);
 }
 
 /// Verifies that `Unattached.SRC` (entered when a DRP leaves `AttachWait.SNK` on `SNK.Open`)
@@ -696,7 +690,7 @@ async fn test_unattached_src_attaches_sink_and_source_partners() {
     let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
 
     // Leave `AttachWait.SNK` on `SNK.Open` under `debounce_gate` to enter `Unattached.SRC`.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(OPEN);
@@ -718,7 +712,7 @@ async fn test_unattached_src_attaches_sink_and_source_partners() {
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
 
     // Re-enter `Unattached.SRC` and attach a Source partner.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(OPEN);
@@ -1126,8 +1120,8 @@ fn test_recovery_config_delay_for_attempt() {
 fn test_detection_retry_recovers_timer_driven_source_detach_without_alerts() {
     const SRC_DISCONNECT: zx::BootDuration = zx::BootDuration::from_millis(15);
 
-    let mut h = FakeTimeHarness::new(OPEN, |port| {
-        port.with_src_disconnect(SRC_DISCONNECT).with_detection_retry(DEFAULT_DETECTION_RETRY)
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| {
+        cfg.with_src_disconnect(SRC_DISCONNECT).with_detection_retry(DEFAULT_DETECTION_RETRY)
     });
     h.sync(None).unwrap();
     h.cc_alert(SRC_CC1, None).unwrap();
@@ -1162,7 +1156,8 @@ fn test_detection_retry_recovers_timer_driven_source_detach_without_alerts() {
     assert_eq!(h.tcpc.pending_timer(), "none");
     assert_eq!(h.tcpc.telemetry().enable_failure_count, 1);
 
-    // A second failure episode after automatic recovery gets a fresh 3-attempt budget starting at 250ms.
+    // A second failure episode after automatic recovery gets a fresh 3-attempt budget starting at
+    // 250ms.
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     h.cc_alert(OPEN, None).unwrap();
@@ -1188,8 +1183,8 @@ fn test_detection_retry_resamples_plugged_partner_and_attaches() {
     const SRC_DISCONNECT: zx::BootDuration = zx::BootDuration::from_millis(15);
     const CC_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(10);
 
-    let mut h = FakeTimeHarness::new(OPEN, |port| {
-        port.with_src_disconnect(SRC_DISCONNECT)
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| {
+        cfg.with_src_disconnect(SRC_DISCONNECT)
             .with_cc_debounce(CC_DEBOUNCE)
             .with_detection_retry(DEFAULT_DETECTION_RETRY)
     });
@@ -1223,8 +1218,7 @@ fn test_detection_retry_resamples_plugged_partner_and_attaches() {
 /// `detection_pending` / `!role_control_synced`.
 #[fuchsia::test(logging = false)]
 fn test_detection_retry_recovers_from_reset_unsynced() {
-    let mut h =
-        FakeTimeHarness::new(OPEN, |port| port.with_detection_retry(DEFAULT_DETECTION_RETRY));
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| cfg.with_detection_retry(DEFAULT_DETECTION_RETRY));
     h.sync(None).unwrap();
     let unattached_before = h.tcpc.hw().unattached_count;
 
@@ -1257,10 +1251,9 @@ fn test_detection_retry_recovers_from_reset_unsynced() {
 fn test_detection_retry_exhausts_bounded_attempts_and_resets_on_explicit_enable() {
     const IDLE_WINDOW: zx::BootDuration = zx::BootDuration::from_seconds(10);
 
-    // Verify bounded detection retries run 3 attempts (`250ms, 500ms, 1s`) without holding a wake
-    // lease.
-    let mut h =
-        FakeTimeHarness::new(OPEN, |port| port.with_detection_retry(DEFAULT_DETECTION_RETRY));
+    // Verify `TypecConfig::new` enables bounded detection retries by default (`250ms, 500ms, 1s`).
+    assert_eq!(TypecConfig::new().timing.detection_retry, DEFAULT_DETECTION_RETRY);
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| cfg.with_detection_retry(DEFAULT_DETECTION_RETRY));
     let (lease, observer) = zx::EventPair::create();
     h.tcpc.hw().faults.look_for_connection = Fault::Always;
     assert!(h.sync(Some(lease)).is_err());
@@ -1316,8 +1309,7 @@ fn test_detection_retry_exhausts_bounded_attempts_and_resets_on_explicit_enable(
 /// Verifies that an explicit `set_port_type` restarts an exhausted `detection_retry` budget.
 #[fuchsia::test(logging = false)]
 fn test_detection_retry_exhaustion_resets_on_set_port_type() {
-    let mut h =
-        FakeTimeHarness::new(OPEN, |port| port.with_detection_retry(DEFAULT_DETECTION_RETRY));
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| cfg.with_detection_retry(DEFAULT_DETECTION_RETRY));
     h.tcpc.hw().faults.look_for_connection = Fault::Always;
     assert!(h.sync(None).is_err());
     h.advance_to_expiry(detection_retry_delay(1));
@@ -1348,8 +1340,7 @@ fn test_detection_retry_preserves_countdown_across_failed_alerts() {
     const PARTIAL_DELAY: zx::BootDuration = zx::BootDuration::from_millis(100);
     let remaining_delay = detection_retry_delay(1) - PARTIAL_DELAY;
 
-    let mut h =
-        FakeTimeHarness::new(OPEN, |port| port.with_detection_retry(DEFAULT_DETECTION_RETRY));
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| cfg.with_detection_retry(DEFAULT_DETECTION_RETRY));
     h.tcpc.hw().faults.look_for_connection = Fault::Always;
     assert!(h.sync(None).is_err());
     assert_eq!(h.tcpc.pending_timer(), "detection_retry");
@@ -1367,8 +1358,7 @@ fn test_detection_retry_preserves_countdown_across_failed_alerts() {
 /// Verifies that successful alert recovery cancels any pending `detection_retry` timer.
 #[fuchsia::test(logging = false)]
 fn test_detection_retry_cancels_on_alert_recovery() {
-    let mut h =
-        FakeTimeHarness::new(OPEN, |port| port.with_detection_retry(DEFAULT_DETECTION_RETRY));
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| cfg.with_detection_retry(DEFAULT_DETECTION_RETRY));
     h.tcpc.hw().faults.look_for_connection = Fault::Always;
     assert!(h.sync(None).is_err());
     h.tcpc.hw().faults.look_for_connection = Fault::Ok;
@@ -1382,8 +1372,7 @@ fn test_detection_retry_cancels_on_alert_recovery() {
 /// Verifies that partner detection cancels any pending `detection_retry` timer.
 #[fuchsia::test(logging = false)]
 fn test_detection_retry_cancels_on_partner_attach() {
-    let mut h =
-        FakeTimeHarness::new(OPEN, |port| port.with_detection_retry(DEFAULT_DETECTION_RETRY));
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| cfg.with_detection_retry(DEFAULT_DETECTION_RETRY));
     h.tcpc.hw().faults.look_for_connection = Fault::Always;
     assert!(h.sync(None).is_err());
     h.cc_alert(SNK_CC1, None).unwrap();
@@ -1397,8 +1386,7 @@ fn test_detection_retry_cancels_on_partner_attach() {
 /// Verifies that `set_enabled(false)` cancels any pending `detection_retry` timer.
 #[fuchsia::test(logging = false)]
 fn test_detection_retry_cancels_on_disable() {
-    let mut h =
-        FakeTimeHarness::new(OPEN, |port| port.with_detection_retry(DEFAULT_DETECTION_RETRY));
+    let mut h = FakeTimeHarness::new(OPEN, |cfg| cfg.with_detection_retry(DEFAULT_DETECTION_RETRY));
     h.tcpc.hw().faults.look_for_connection = Fault::Always;
     assert!(h.sync(None).is_err());
     let tcpc = Arc::clone(&h.tcpc);
@@ -1450,13 +1438,13 @@ fn test_source_attach_wait_and_attach_hw_write_order() {
     h.sync(None).unwrap();
 
     h.tcpc.set_vsafe0v(false);
-    h.tcpc.port.state.lock().runner.hw.vbus_sink = PowerPathState::Unknown;
+    h.test_mutate(|s| s.runner.hw.vbus_sink = PowerPathState::Unknown);
     h.tcpc.clear_hw_writes();
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert_eq!(h.tcpc.hw_writes(), vec![HwWrite::Sink(false), HwWrite::Discharge(true)]);
 
-    h.tcpc.port.state.lock().runner.hw.vbus_sink = PowerPathState::Unknown;
+    h.test_mutate(|s| s.runner.hw.vbus_sink = PowerPathState::Unknown);
     h.tcpc.clear_hw_writes();
     h.tcpc.set_vsafe0v(true);
     h.advance_to_expiry(CC_DEB);
@@ -1603,7 +1591,11 @@ async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
         matches!(
             e,
             CallbackEvent::PortDisabled {
-                reason: DisableReason::SourceStuck { detached_partner: true },
+                reason: DisableReason::SourceStuck {
+                    detached_partner: true,
+                    vbus_source_enabled: true,
+                    vconn_enabled: false,
+                },
                 ..
             }
         )
@@ -1646,7 +1638,11 @@ async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
         matches!(
             e,
             CallbackEvent::PortDisabled {
-                reason: DisableReason::SourceStuck { detached_partner: true },
+                reason: DisableReason::SourceStuck {
+                    detached_partner: true,
+                    vbus_source_enabled: true,
+                    vconn_enabled: false,
+                },
                 ..
             }
         )
@@ -1682,7 +1678,11 @@ async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
         matches!(
             e,
             CallbackEvent::PortDisabled {
-                reason: DisableReason::SourceStuck { detached_partner: true },
+                reason: DisableReason::SourceStuck {
+                    detached_partner: true,
+                    vbus_source_enabled: true,
+                    vconn_enabled: false,
+                },
                 ..
             }
         )
@@ -1697,7 +1697,11 @@ async fn test_stuck_vbus_source_on_set_port_type_and_enable() {
         matches!(
             e,
             CallbackEvent::PortDisabled {
-                reason: DisableReason::SourceStuck { detached_partner: false },
+                reason: DisableReason::SourceStuck {
+                    detached_partner: false,
+                    vbus_source_enabled: true,
+                    vconn_enabled: false,
+                },
                 ..
             }
         )

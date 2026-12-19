@@ -2,13 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod actor;
 mod attach;
 mod boot_and_accessories;
 mod cc;
 mod concurrency;
 mod disconnect;
 mod enable;
-mod fixture;
+mod engine;
+pub(crate) mod fixture;
 mod inspect;
 mod source;
 mod source_failures;
@@ -26,7 +28,7 @@ pub(in crate::tests) use crate::port::{
 };
 pub(in crate::tests) use crate::power::PowerPathState;
 pub(in crate::tests) use crate::state::{HoldReason, Telemetry};
-pub(in crate::tests) use crate::testing::TypecTestExt;
+pub(in crate::tests) use crate::testing::PortTestExt;
 pub(in crate::tests) use crate::*;
 pub(in crate::tests) use anyhow::Result;
 pub(in crate::tests) use assert_matches::assert_matches;

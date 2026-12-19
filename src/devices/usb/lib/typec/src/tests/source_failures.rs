@@ -696,7 +696,11 @@ async fn test_failed_vbus_cut_disables_port() {
     tcpc.assert_has_event(|e| matches!(e, CallbackEvent::Detached { .. }));
     tcpc.assert_has_event(|e| {
         *e == CallbackEvent::PortDisabled {
-            reason: DisableReason::SourceStuck { detached_partner: true },
+            reason: DisableReason::SourceStuck {
+                detached_partner: true,
+                vbus_source_enabled: true,
+                vconn_enabled: false,
+            },
             role: Some(RoleControl::FORCE_OPEN),
             lease: false,
         }
@@ -1403,7 +1407,10 @@ fn test_client_enable_cuts_stuck_vbus_before_enable_hold() {
 
     h.advance(PARTIAL_HOLD_DELAY);
     let tcpc = Arc::clone(&h.tcpc);
-    assert!(h.run(async move { tcpc.set_enabled(true, None).await }).is_err());
+    assert_matches!(
+        h.run(async move { tcpc.set_enabled(true, None).await }),
+        Err(crate::Error::SourceStuck)
+    );
     assert!(h.tcpc.is_disabled());
     assert!(h.tcpc.is_vbus_source_enabled());
     assert_eq!(h.tcpc.pending_timer(), "none");
@@ -1451,12 +1458,15 @@ fn test_client_enable_cuts_stuck_vbus_before_enable_hold() {
 
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
-    assert!(matches!(h.exec.run_until_stalled(&mut enable_fut), Poll::Ready(Err(_))));
+    assert_matches!(
+        h.exec.run_until_stalled(&mut enable_fut),
+        Poll::Ready(Err(crate::Error::EnableCancelled))
+    );
     assert!(h.tcpc.is_disabled());
     assert_eq!(h.tcpc.pending_timer(), "none");
     assert!(is_lease_closed(&peer2));
 
-    // 3. Cancelling `port.scope` while idle during `EnableHold` releases its wake lease.
+    // 3. Cancelling the actor scope while idle during `EnableHold` releases its wake lease.
     let (lease3, peer3) = zx::EventPair::create();
     let tcpc = Arc::clone(&h.tcpc);
     let mut enable_fut = std::pin::pin!(tcpc.set_enabled(true, Some(lease3)));
@@ -1553,25 +1563,38 @@ fn test_pre_sync_boot_source_cut_failure_blocks_enable_hold() {
             h.run(async move { tcpc.set_enabled(false, None).await }).unwrap();
             // Cold-boot `set_enabled(false)` already confirmed boot VBUS off, so restore `Unknown`
             // here to exercise the pre-sync disabled triggers.
-            h.tcpc.port.state.lock().runner.hw.vbus_source = crate::power::SourceState::Unknown;
+            h.test_mutate(|s| s.runner.hw.vbus_source = crate::power::SourceState::Unknown);
         }
 
         h.tcpc.hw().faults.source_disable = Fault::Always;
         match trigger {
             BootCutTrigger::DisablePort => {
                 let tcpc = Arc::clone(&h.tcpc);
-                assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
+                assert_matches!(
+                    h.run(async move { tcpc.set_enabled(false, None).await }),
+                    Err(crate::Error::SourceStuck)
+                );
             }
             BootCutTrigger::EnablePort => {
                 let tcpc = Arc::clone(&h.tcpc);
-                assert!(h.run(async move { tcpc.set_enabled(true, None).await }).is_err());
+                assert_matches!(
+                    h.run(async move { tcpc.set_enabled(true, None).await }),
+                    Err(crate::Error::Driver(_))
+                );
                 assert_eq!(h.tcpc.telemetry().enable_failure_count, 1);
             }
-            BootCutTrigger::VbusAlert => assert!(h.vbus_alert(None).is_err()),
-            BootCutTrigger::InitialSync => assert!(h.sync(None).is_err()),
+            BootCutTrigger::VbusAlert => {
+                assert_matches!(h.vbus_alert(None), Err(crate::Error::Driver(_)));
+            }
+            BootCutTrigger::InitialSync => {
+                assert_matches!(h.sync(None), Err(crate::Error::Driver(_)));
+            }
             BootCutTrigger::RecoverFromReset => {
                 let tcpc = Arc::clone(&h.tcpc);
-                assert!(h.run(async move { tcpc.recover_from_reset(None).await }).is_err());
+                assert_matches!(
+                    h.run(async move { tcpc.recover_from_reset(None).await }),
+                    Err(crate::Error::SourceStuck)
+                );
             }
         }
         assert!(h.tcpc.is_disabled());
@@ -1669,7 +1692,14 @@ fn test_enabled_unsynced_enable_boot_source_cut_failure_self_disables() {
     });
     assert!(matches!(
         h.tcpc.events().last(),
-        Some(CallbackEvent::PortDisabled { reason: DisableReason::SourceStuck { .. }, .. })
+        Some(CallbackEvent::PortDisabled {
+            reason: DisableReason::SourceStuck {
+                detached_partner: false,
+                vbus_source_enabled: true,
+                vconn_enabled: false,
+            },
+            ..
+        })
     ));
     assert_eq!(h.tcpc.pending_timer(), "none");
 

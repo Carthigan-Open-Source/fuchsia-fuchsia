@@ -31,7 +31,7 @@ async fn test_boot_sync_initial_state() {
     assert!(tcpc.events().is_empty());
 
     // Resetting to disconnected clears connection state and CC states.
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
     assert!(!tcpc.is_connected());
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -51,7 +51,7 @@ async fn test_boot_sync_initial_state() {
 
     // Calling `sync_initial_state` in `AttachWait.SNK` when CC has gone `Open` debounces
     // `tPDDebounce` exit to `Unattached` and invokes `on_unattached()`.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(snk_dbg);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
@@ -98,7 +98,7 @@ async fn test_boot_attach_vsafe0v_deferral_and_supersede() {
 
     // A second `sync_initial_state` while already in `AttachWait.SRC (WaitingForVbus)` or
     // `AttachWait.SNK (WaitingForVbus)` qualifies the attach directly once VBUS is ready.
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
     tcpc.set_vsafe0v(false);
     tcpc.set_cc(src_cc1);
     tcpc.sync_initial_state(None).await.unwrap();
@@ -108,7 +108,7 @@ async fn test_boot_attach_vsafe0v_deferral_and_supersede() {
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
 
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
     tcpc.set_vbus_present(false);
     tcpc.set_cc(snk_cc1);
     tcpc.sync_initial_state(None).await.unwrap();
@@ -119,12 +119,12 @@ async fn test_boot_attach_vsafe0v_deferral_and_supersede() {
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
 
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
     tcpc.set_cc(snk_dbg);
 
     // Calling `sync_initial_state` while an uncommitted `tCCDebounce` timer is running in
     // `AttachWait.SNK` supersedes the timer and commits `Attached.SNK` immediately.
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
     assert!(tcpc.is_busy());
@@ -188,14 +188,14 @@ async fn test_boot_attach_cancellation_guards() {
 
     // Calling `sync_initial_state` while `is_disabled()` is a no-op and leaves the port in
     // `Disabled`.
-    tcpc.reset_to_disconnected();
-    tcpc.port.state.lock().set_disabled(true);
+    tcpc.reset_to_disconnected().await;
+    tcpc.test_mutate(|s| s.set_disabled(true)).await;
     tcpc.set_cc(snk_dbg);
     tcpc.sync_initial_state(None).await.unwrap();
     assert!(!tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.events().is_empty());
-    tcpc.port.state.lock().set_disabled(false);
+    tcpc.test_mutate(|s| s.set_disabled(false)).await;
 }
 
 /// Verifies that default attach, `AttachWait.SNK` exit, Sink VBUS-loss disconnect, and Source
@@ -218,7 +218,7 @@ fn test_default_debounce_durations() {
         TypecConfig::new().with_discharge_timeout(zx::BootDuration::INFINITE),
         open,
     );
-    assert!(tcpc.port.debounce_gate.get().is_none());
+    assert!(tcpc.handle.debounce_gate.get().is_none());
 
     // 1. Trigger Sink attach: 1ms before `DEFAULT_T_CC_DEBOUNCE` the port is still in
     // `AttachWait.SNK`; at `DEFAULT_T_CC_DEBOUNCE` it transitions to `Attached.SNK`.
@@ -344,7 +344,7 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     default_tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(default_tcpc.typec_state(), TypecState::AttachWaitSnk);
     assert!(default_tcpc.events().is_empty());
-    default_tcpc.reset_to_disconnected();
+    default_tcpc.reset_to_disconnected().await;
     default_tcpc.set_cc(snk_dbg);
     default_tcpc.handle_cc_status(None).await.unwrap();
     default_tcpc.wait_for_debounce().await;
@@ -361,7 +361,7 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     default_tcpc.wait_for_debounce().await;
     default_tcpc.clear_events();
     let before_unattached = default_tcpc.hw().unattached_count;
-    let gate = default_tcpc.port.debounce_gate().lock().await;
+    let gate = default_tcpc.debounce_gate().lock().await;
     default_tcpc.set_cc(src_cc1);
     default_tcpc.handle_cc_status(None).await.unwrap();
     default_tcpc.set_cc(audio_ra_ra);
@@ -370,11 +370,11 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     assert_eq!(default_tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert_eq!(default_tcpc.hw().unattached_count, before_unattached);
     assert!(default_tcpc.events().is_empty());
-    default_tcpc.reset_to_disconnected();
+    default_tcpc.reset_to_disconnected().await;
 
     // `AttachWait.SNK` exit (`tPDDebounce`) that re-samples `snk_cc1` at timer expiry keeps
     // `AttachWait.SNK` and resumes `tCCDebounce`.
-    let gate = default_tcpc.port.debounce_gate().lock().await;
+    let gate = default_tcpc.debounce_gate().lock().await;
     default_tcpc.set_cc(snk_cc1);
     default_tcpc.handle_cc_status(None).await.unwrap();
     default_tcpc.set_cc(open);
@@ -389,7 +389,7 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
         default_tcpc.events(),
         vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
     );
-    default_tcpc.reset_to_disconnected();
+    default_tcpc.reset_to_disconnected().await;
 
     // `src_dbg` (`Rd/Rd`) and `audio_ra_ra` (`Ra/Ra`) hold `AttachWait.SRC` without sourcing VBUS.
     default_tcpc.set_cc(src_dbg);
@@ -440,7 +440,7 @@ async fn test_boot_attach_read_errors_fail_cleanly() {
     tcpc.set_cc(snk_cc1);
     tcpc.set_vbus_present(true);
     tcpc.hw().faults.vbus_present = Fault::Once;
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     let (lease, _peer) = zx::EventPair::create();
     assert!(tcpc.sync_initial_state(Some(lease)).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
@@ -449,14 +449,16 @@ async fn test_boot_attach_read_errors_fail_cleanly() {
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert_eq!(tcpc.events(), vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: true }]);
-    tcpc.reset_to_disconnected();
+    tcpc.reset_to_disconnected().await;
 
     // A persistent Sink VBUS read error returns `Err`, enters `AttachWait.SNK`, and settles in
     // `Unattached.SNK` once `tCCDebounce` recovery ends.
     tcpc.set_cc(snk_cc1);
     tcpc.hw().faults.vbus_present = Fault::Always;
+    let gate = tcpc.debounce_gate().lock().await;
     assert!(tcpc.sync_initial_state(None).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
+    drop(gate);
     tcpc.wait_for_debounce().await;
     assert!(!tcpc.is_busy());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -465,7 +467,7 @@ async fn test_boot_attach_read_errors_fail_cleanly() {
     tcpc.set_cc(src_cc2);
     tcpc.hw().faults.vsafe0v = Fault::Always;
     let before_unattached = tcpc.hw().unattached_count;
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(tcpc.is_vbus_discharge_armed());
@@ -477,38 +479,14 @@ async fn test_boot_attach_read_errors_fail_cleanly() {
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
 }
 
-/// Verifies that dropping an `sync_initial_state` future while a committed attach callback
-/// is suspended on `port.scope` still completes the attach.
+/// Verifies that a Source attach at cold boot runs `tCCDebounce` (R2.5 §4.5.2.2.8.2), so
+/// `sync_initial_state` returns in `AttachWait.SRC` and `on_partner_attached` runs when the
+/// debounce timer expires, sourcing VBUS.
 #[fuchsia::test]
-async fn test_sync_initial_state_future_drop_completes_attach() {
+async fn test_sync_initial_state_source_runs_cc_debounce() {
     let scope = fasync::Scope::new();
-    let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let src_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
-    let tcpc = FakeTcpc::new(&scope, snk_cc1);
-
-    // 1. Dropping `sync_initial_state` mid-`on_partner_attached` completes on `port.scope`.
-    tcpc.clear_events();
-    let (attach_hold, attach_started_rx) = tcpc.attach_gate().arm().await;
-    {
-        let attach_fut = pin!(tcpc.sync_initial_state(None));
-        poll_until_oneshot(attach_fut, attach_started_rx).await;
-        assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-        assert_eq!(tcpc.active_debounce_direction(), Some(DebounceDirection::Attach));
-    }
-    drop(attach_hold);
-    tcpc.wait_for_debounce().await;
-    assert!(tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.active_debounce_direction(), None);
-    assert_eq!(
-        tcpc.events(),
-        vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
-    );
-
-    // 2. A Source attach at cold boot still runs `tCCDebounce` (R2.5 §4.5.2.2.8.2), so
-    // `sync_initial_state` returns in `AttachWait.SRC` and `on_partner_attached` runs from the
-    // debounce timer on `port.scope`, sourcing VBUS.
-    tcpc.reset_to_disconnected();
+    let tcpc = FakeTcpc::new(&scope, CcStatus::default());
     tcpc.set_vsafe0v(true);
     tcpc.set_cc(src_cc2);
     let (attach_hold, attach_started_rx) = tcpc.attach_gate().arm().await;

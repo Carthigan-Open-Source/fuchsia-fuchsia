@@ -40,6 +40,8 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 _LIB_SRCS = [
   "src/actor.rs",
   "src/cc.rs",
+  "src/engine.rs",
+  "src/error.rs",
   "src/inspect.rs",
   "src/lib.rs",
   "src/port.rs",
@@ -48,6 +50,7 @@ _LIB_SRCS = [
   "src/source.rs",
   "src/state.rs",
   "src/state/sink.rs",
+  "src/timer.rs",
   "src/typec.rs",
 ]
 
@@ -64,6 +67,7 @@ _LIB_DEPS = [
   "//third_party/rust_crates:anyhow",
   "//third_party/rust_crates:futures",
   "//third_party/rust_crates:log",
+  "//third_party/rust_crates:thiserror",
 ]
 
 # To avoid "Assignment had no effect" from GN.
@@ -83,15 +87,18 @@ rustc_library("typec") {
 if (is_fuchsia) {
   rustc_test("typec_test") {
     sources = _LIB_SRCS + [
+                "src/tests/actor.rs",
                 "src/tests/attach.rs",
                 "src/tests/boot_and_accessories.rs",
                 "src/tests/cc.rs",
                 "src/tests/concurrency.rs",
                 "src/tests/disconnect.rs",
                 "src/tests/enable.rs",
+                "src/tests/engine.rs",
                 "src/tests/fixture/harness.rs",
                 "src/tests/fixture/hw.rs",
                 "src/tests/fixture/mod.rs",
+                "src/tests/fixture/test_port.rs",
                 "src/tests/fixture/vbus.rs",
                 "src/tests/inspect.rs",
                 "src/tests/mod.rs",

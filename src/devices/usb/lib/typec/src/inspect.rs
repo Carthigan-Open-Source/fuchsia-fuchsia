@@ -33,6 +33,7 @@ const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
 const INSPECTOR_PROP_PARTNER_HELD: &str = "partner_held";
 const INSPECTOR_PROP_PARTNER_HELD_REASON: &str = "partner_held_reason";
 const INSPECTOR_PROP_DETECTION_PENDING: &str = "detection_pending";
+const INSPECTOR_PROP_TURN_ABORTED: &str = "turn_aborted";
 const INSPECTOR_PROP_RP_CHANGE_COUNT: &str = "rp_change_count";
 const INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT: &str = "sink_attach_failure_count";
 const INSPECTOR_PROP_SINK_ROLE_COMMIT_FAILURE_COUNT: &str = "sink_role_commit_failure_count";
@@ -100,6 +101,7 @@ pub(crate) fn record(snapshot: &PortSnapshot, node: &fuchsia_inspect::Node) {
     node.record_bool(INSPECTOR_PROP_PARTNER_HELD, snapshot.partner_held);
     node.record_string(INSPECTOR_PROP_PARTNER_HELD_REASON, snapshot.partner_held_reason);
     node.record_bool(INSPECTOR_PROP_DETECTION_PENDING, status.detection_pending);
+    node.record_bool(INSPECTOR_PROP_TURN_ABORTED, status.turn_aborted);
     let telemetry = &snapshot.telemetry;
     for (name, count) in [
         (INSPECTOR_PROP_ATTACH_COUNT, telemetry.attach_count),

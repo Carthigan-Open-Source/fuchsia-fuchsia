@@ -101,7 +101,7 @@ async fn test_inspect_sink_session() {
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
 
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open));
     tcpc.handle_cc_status(None).await.unwrap();
     let inspector = fuchsia_inspect::Inspector::default();
@@ -152,7 +152,7 @@ async fn test_inspect_pending_timers_port_types_and_non_duplicable_lease() {
         try_role: "sink",
     });
     tcpc.set_port_type(PortType::Drp(TryRole::None), None).await.unwrap();
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     let (lease, _peer) = zx::EventPair::create();
     let no_dup = lease.replace_handle(zx::Rights::TRANSFER).unwrap();
     tcpc.set_cc(SNK_CC1);
@@ -170,7 +170,7 @@ async fn test_inspect_pending_timers_port_types_and_non_duplicable_lease() {
     tcpc.wait_for_debounce().await;
     settle_cc(&tcpc, SRC_CC1).await;
 
-    let gate = tcpc.port.debounce_gate().lock().await;
+    let gate = tcpc.debounce_gate().lock().await;
     tcpc.set_cc(OPEN);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
@@ -196,35 +196,38 @@ async fn test_inspect_pending_timers_port_types_and_non_duplicable_lease() {
     });
 }
 
-/// Verifies that `TypecConfig` defaults, `TypecPort` seeding, initial status queries, and default
-/// `Typec` trait hooks match specification defaults.
+/// Verifies that `TypecConfig` defaults, read-only status queries, and default `Typec` trait hooks
+/// match specification defaults.
 #[fuchsia::test]
 async fn test_port_config_and_minimal_trait_impl() {
     let default_cfg = TypecConfig::new();
     assert_eq!(TypecConfig::default(), default_cfg);
+    assert_eq!(default_cfg.port_type, PortType::Sink);
+    assert_eq!(default_cfg.drp_try, DEFAULT_T_DRP_TRY);
+    assert_eq!(default_cfg.try_snk_cooldown, DEFAULT_TRY_SNK_COOLDOWN);
+    assert_eq!(default_cfg.timing.cc_debounce, DEFAULT_T_CC_DEBOUNCE);
+    assert_eq!(default_cfg.timing.pd_debounce, DEFAULT_T_PD_DEBOUNCE);
+    assert_eq!(default_cfg.timing.src_disconnect, DEFAULT_T_SRC_DISCONNECT);
+    assert_eq!(default_cfg.timing.rp_value_change, DEFAULT_T_RP_VALUE_CHANGE);
+    assert_eq!(default_cfg.timing.vsafe0v_debounce, DEFAULT_VSAFE0V_DEBOUNCE);
+    assert_eq!(default_cfg.timing.error_recovery, DEFAULT_T_ERROR_RECOVERY);
+    assert_eq!(default_cfg.timing.role_control_settle, crate::port::DEFAULT_ROLE_CONTROL_SETTLE);
+    assert_eq!(default_cfg.timing.discharge_timeout, DEFAULT_DISCHARGE_TIMEOUT);
+    assert_eq!(default_cfg.timing.bulk_discharge_timeout, crate::port::DEFAULT_T_BULK_DISCHARGE);
+    assert_eq!(default_cfg.timing.try_cc_debounce, DEFAULT_T_TRY_CC_DEBOUNCE);
+    assert_eq!(default_cfg.timing.try_wait_src_debounce, DEFAULT_TRY_WAIT_SRC_DEBOUNCE);
+    assert_eq!(default_cfg.timing.detection_retry, DEFAULT_DETECTION_RETRY);
+    assert!(!default_cfg.sink_debug_accessory_mode);
+    assert!(!default_cfg.vconn_source);
+
+    let default_state = crate::runner::PortState::new(&default_cfg);
+    assert_eq!(default_state.machine.port_type, PortType::Sink);
+    assert_eq!(default_state.machine.drp_try, DEFAULT_T_DRP_TRY);
+    assert_eq!(default_state.machine.try_snk_cooldown, DEFAULT_TRY_SNK_COOLDOWN);
+    assert!(!default_state.machine.sink_debug_accessory_mode);
+    assert!(!default_state.machine.vconn_source);
 
     let scope = fasync::Scope::new();
-    let default_port = TypecPort::new(scope.to_handle(), default_cfg);
-    assert_eq!(default_port.config.cc_debounce, DEFAULT_T_CC_DEBOUNCE);
-    assert_eq!(default_port.config.pd_debounce, DEFAULT_T_PD_DEBOUNCE);
-    assert_eq!(default_port.config.src_disconnect, DEFAULT_T_SRC_DISCONNECT);
-    assert_eq!(default_port.config.rp_value_change, DEFAULT_T_RP_VALUE_CHANGE);
-    assert_eq!(default_port.config.vsafe0v_debounce, DEFAULT_VSAFE0V_DEBOUNCE);
-    assert_eq!(default_port.config.error_recovery, DEFAULT_T_ERROR_RECOVERY);
-    assert_eq!(default_port.config.role_control_settle, crate::port::DEFAULT_ROLE_CONTROL_SETTLE);
-    assert_eq!(default_port.config.discharge_timeout, DEFAULT_DISCHARGE_TIMEOUT);
-    assert_eq!(default_port.config.bulk_discharge_timeout, crate::port::DEFAULT_T_BULK_DISCHARGE);
-    assert_eq!(default_port.config.try_cc_debounce, DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(default_port.config.try_wait_src_debounce, DEFAULT_TRY_WAIT_SRC_DEBOUNCE);
-    assert_eq!(default_port.config.detection_retry, DEFAULT_DETECTION_RETRY);
-    {
-        let state = default_port.state.lock();
-        assert_eq!(state.machine.port_type, PortType::Sink);
-        assert_eq!(state.machine.drp_try, DEFAULT_T_DRP_TRY);
-        assert_eq!(state.machine.try_snk_cooldown, DEFAULT_TRY_SNK_COOLDOWN);
-        assert!(!state.machine.sink_debug_accessory_mode);
-        assert!(!state.machine.vconn_source);
-    }
 
     const CUSTOM_SRC_DISCONNECT_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(5);
     const CUSTOM_VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(15);
@@ -253,42 +256,35 @@ async fn test_port_config_and_minimal_trait_impl() {
         .with_detection_retry(RecoveryConfig::DISABLED)
         .with_sink_debug_accessory_mode(true)
         .with_vconn_source(true);
-    let custom_port = TypecPort::new(scope.to_handle(), CUSTOM_CFG);
-    assert_eq!(custom_port.config.cc_debounce, zx::BootDuration::ZERO);
-    assert_eq!(custom_port.config.pd_debounce, zx::BootDuration::ZERO);
-    assert_eq!(custom_port.config.src_disconnect, CUSTOM_SRC_DISCONNECT_DEBOUNCE);
-    assert_eq!(custom_port.config.rp_value_change, zx::BootDuration::ZERO);
-    assert_eq!(custom_port.config.vsafe0v_debounce, CUSTOM_VSAFE0V_DEBOUNCE);
-    assert_eq!(custom_port.config.error_recovery, zx::BootDuration::ZERO);
-    assert_eq!(custom_port.config.role_control_settle, CUSTOM_ROLE_SETTLE);
-    assert_eq!(custom_port.config.discharge_timeout, CUSTOM_DISCHARGE_TIMEOUT);
-    assert_eq!(custom_port.config.bulk_discharge_timeout, CUSTOM_BULK_DISCHARGE);
-    assert_eq!(custom_port.config.try_cc_debounce, CUSTOM_TRY_CC_DEBOUNCE);
-    assert_eq!(custom_port.config.try_wait_src_debounce, CUSTOM_TRY_WAIT_SRC_DEBOUNCE);
-    assert_eq!(custom_port.config.detection_retry, RecoveryConfig::DISABLED);
-    {
-        let state = custom_port.state.lock();
-        assert_eq!(state.machine.port_type, PortType::Drp(TryRole::Sink));
-        assert_eq!(state.machine.drp_try, CUSTOM_DRP_TRY);
-        assert_eq!(state.machine.try_snk_cooldown, CUSTOM_TRY_SNK_COOLDOWN);
-        assert!(state.machine.sink_debug_accessory_mode);
-        assert!(state.machine.vconn_source);
-    }
-    assert!(format!("{default_port:?}").contains("TypecPort"));
-    assert!(format!("{default_port:?}").contains("role_control_synced"));
-    assert!(format!("{default_port:?}").contains("detection_pending: false"));
-    assert!(format!("{default_port:?}").contains("detection_retry"));
-    {
-        // Format from another thread: a same-thread `try_lock` while holding the lock is reported
-        // as a lock cycle when `fuchsia_sync` lock-cycle detection is enabled (debug builds).
-        let _locked = default_port.state.lock();
-        let formatted = std::thread::scope(|s| s.spawn(|| format!("{default_port:?}")).join());
-        assert!(formatted.unwrap().contains("<locked>"));
-    }
+    let custom_state = crate::runner::PortState::new(&CUSTOM_CFG);
+    assert_eq!(CUSTOM_CFG.timing.cc_debounce, zx::BootDuration::ZERO);
+    assert_eq!(CUSTOM_CFG.timing.pd_debounce, zx::BootDuration::ZERO);
+    assert_eq!(CUSTOM_CFG.timing.src_disconnect, CUSTOM_SRC_DISCONNECT_DEBOUNCE);
+    assert_eq!(CUSTOM_CFG.timing.rp_value_change, zx::BootDuration::ZERO);
+    assert_eq!(CUSTOM_CFG.timing.vsafe0v_debounce, CUSTOM_VSAFE0V_DEBOUNCE);
+    assert_eq!(CUSTOM_CFG.timing.error_recovery, zx::BootDuration::ZERO);
+    assert_eq!(CUSTOM_CFG.timing.role_control_settle, CUSTOM_ROLE_SETTLE);
+    assert_eq!(CUSTOM_CFG.timing.discharge_timeout, CUSTOM_DISCHARGE_TIMEOUT);
+    assert_eq!(CUSTOM_CFG.timing.bulk_discharge_timeout, CUSTOM_BULK_DISCHARGE);
+    assert_eq!(CUSTOM_CFG.timing.try_cc_debounce, CUSTOM_TRY_CC_DEBOUNCE);
+    assert_eq!(CUSTOM_CFG.timing.try_wait_src_debounce, CUSTOM_TRY_WAIT_SRC_DEBOUNCE);
+    assert_eq!(CUSTOM_CFG.timing.detection_retry, RecoveryConfig::DISABLED);
+    assert_eq!(custom_state.machine.port_type, PortType::Drp(TryRole::Sink));
+    assert_eq!(custom_state.machine.drp_try, CUSTOM_DRP_TRY);
+    assert_eq!(custom_state.machine.try_snk_cooldown, CUSTOM_TRY_SNK_COOLDOWN);
+    assert!(custom_state.machine.sink_debug_accessory_mode);
+    assert!(custom_state.machine.vconn_source);
+    assert!(format!("{default_cfg:?}").contains("TypecConfig"));
+    assert!(format!("{default_cfg:?}").contains("detection_retry"));
 
     let snk_dbg = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
     let searching = CcStatus::LOOKING4CONNECTION;
     let tcpc = FakeTcpc::new(&scope, snk_dbg);
+    assert!(format!("{:?}", tcpc.handle).contains("PortHandle"));
+    let status = tcpc.status();
+    assert!(status.role_control_synced);
+    assert!(tcpc.needs_clear_attached());
+    assert!(!status.detection_pending);
 
     let inspector = fuchsia_inspect::Inspector::default();
     tcpc.record_typec_inspect(inspector.root());
@@ -316,6 +312,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         partner_held_reason: "none",
         role_control: "unknown",
         detection_pending: false,
+        turn_aborted: false,
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         sink_role_commit_failure_count: 0u64,
@@ -334,32 +331,29 @@ async fn test_port_config_and_minimal_trait_impl() {
 
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.role_control(), None);
-    crate::actor::PortActor::new(&tcpc, None).commit_role_control(RoleControl::DRP_RD).await.unwrap();
+    tcpc.hw().hw_role = Some(RoleControl::DRP_RD);
     tcpc.refresh_role_control().await.unwrap();
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
-    crate::actor::PortActor::new(&tcpc, None)
-        .commit_role_control(RoleControl::STATIC_RD)
-        .await
-        .unwrap();
+    tcpc.set_cc(CcStatus::default());
+    tcpc.set_port_type(PortType::Sink, None).await.unwrap();
+    tcpc.clear_role_writes();
+    tcpc.set_port_type(PortType::Drp(TryRole::None), None).await.unwrap();
+    tcpc.set_port_type(PortType::Sink, None).await.unwrap();
     assert_eq!(tcpc.role_writes(), vec![RoleControl::DRP_RD, RoleControl::STATIC_RD]);
     // A failed write keeps the previously recorded `ROLE_CONTROL`.
     tcpc.hw().faults.role_write = Fault::Always;
-    assert!(
-        crate::actor::PortActor::new(&tcpc, None)
-            .commit_role_control(RoleControl::FORCE_OPEN)
-            .await
-            .is_err()
-    );
+    assert!(tcpc.set_enabled(false, None).await.is_err());
     assert_eq!(tcpc.role_control(), Some(RoleControl::STATIC_RD));
     tcpc.hw().faults.role_write = Fault::Ok;
+    tcpc.set_cc(snk_dbg);
     assert!(!tcpc.is_connected());
     assert!(!tcpc.typec_state().is_sourcing_vbus());
     assert_eq!(tcpc.attached_power_role(), None);
     assert_eq!(tcpc.orientation(), None);
     assert_eq!(tcpc.accessory(), None);
     assert_eq!(tcpc.sink_rp_level(), None);
-    assert!(!tcpc.is_vbus_safe0v().await.unwrap());
-    assert!(tcpc.is_vbus_present().await.unwrap());
+    assert!(!tcpc.driver().is_vbus_safe0v().await.unwrap());
+    assert!(tcpc.driver().is_vbus_present().await.unwrap());
     assert!(!tcpc.is_busy());
     assert!(!tcpc.is_detection_pending());
     assert_eq!(tcpc.active_debounce_direction(), None);
@@ -368,66 +362,68 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
-    crate::actor::PortActor::new(&tcpc, None).commit_role_control(RESOLVED_SRC).await.unwrap();
+    tcpc.set_cc(OPEN);
+    tcpc.set_port_type(PortType::Drp(TryRole::None), None).await.unwrap();
     tcpc.set_cc(CcStatus::new(CcPinState::SrcRd, CcPinState::Open));
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), Some(PowerRole::Source));
     tcpc.set_cc(searching);
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), None);
 
-    let minimal = Arc::new(MinimalTcpc {
-        port: TypecPort::new(
-            scope.to_handle(),
-            TypecConfig::new().with_vsafe0v_debounce(zx::BootDuration::ZERO),
-        ),
-        cc: Mutex::new(snk_dbg),
-        vsafe0v: AtomicBool::new(false),
-    });
+    let (minimal, minimal_cc, minimal_vsafe0v) = MinimalTcpc::spawn(
+        &scope,
+        TypecConfig::new().with_vsafe0v_debounce(zx::BootDuration::ZERO),
+        snk_dbg,
+        false,
+    );
+    let mut minimal_driver = MinimalTcpc::new(snk_dbg, false);
     assert_eq!(minimal.sample_attachable_role().await.unwrap(), None);
-    assert_eq!(minimal.role_control(), None);
-    minimal.write_role_control(RoleControl::STATIC_RD).await.unwrap();
-    assert!(minimal.write_role_control(RoleControl::FORCE_OPEN).await.is_err());
+    assert_eq!(minimal.status().role_control, None);
+    minimal_driver.write_role_control(RoleControl::STATIC_RD).await.unwrap();
+    assert!(minimal_driver.write_role_control(RoleControl::FORCE_OPEN).await.is_err());
     minimal.refresh_role_control().await.unwrap();
-    assert_eq!(minimal.role_control(), None);
-    minimal.look_for_connection().await.unwrap();
-    assert!(minimal.write_vbus_source(true).await.is_err());
-    minimal.write_vbus_source(false).await.unwrap();
-    assert!(!minimal.is_vbus_source_enabled());
-    assert_eq!(minimal.port_type(), PortType::Sink);
+    assert_eq!(minimal.status().role_control, None);
+    minimal_driver.look_for_connection().await.unwrap();
+    assert!(minimal_driver.write_vbus_source(true).await.is_err());
+    minimal_driver.write_vbus_source(false).await.unwrap();
+    assert!(!minimal.status().vbus_source_enabled);
+    assert_eq!(minimal.status().port_type, PortType::Sink);
     assert_eq!(PortType::Drp(TryRole::None).role_control(), RoleControl::DRP_RD);
     let minimal_inspector = fuchsia_inspect::Inspector::default();
     minimal.record_typec_inspect(minimal_inspector.root());
     assert_data_tree!(minimal_inspector, root: contains { port_type: "sink" });
-    assert!(!minimal.write_vbus_discharge(true).await.unwrap());
-    assert!(!minimal.write_vbus_sink(true).await.unwrap());
-    assert!(!minimal.is_vbus_discharge_armed());
+    assert!(!minimal_driver.write_vbus_discharge(true).await.unwrap());
+    assert!(!minimal_driver.write_vbus_sink(true).await.unwrap());
+    assert!(!minimal.status().vbus_discharge_armed);
     // Entering `AttachWait.SNK` on `snk_dbg` keeps VBUS discharge disarmed.
     minimal.sync_initial_state(None).await.unwrap();
-    assert!(!minimal.is_vbus_discharge_armed());
-    *minimal.cc.lock() = CcStatus::default();
+    assert!(!minimal.status().vbus_discharge_armed);
+    *minimal_cc.lock() = CcStatus::default();
     let (minimal_lease, minimal_lease_peer) = zx::EventPair::create();
     minimal.handle_cc_status(Some(minimal_lease)).await.unwrap();
     minimal.wait_for_debounce().await;
-    assert!(!minimal.is_vbus_discharge_armed());
-    assert_eq!(minimal.port.state.lock().pending_timer(), "none");
+    assert!(!minimal.status().vbus_discharge_armed);
+    assert_eq!(minimal.test_state().pending_timer, "none");
     assert!(is_lease_closed(&minimal_lease_peer));
-    minimal.vsafe0v.store(true, Ordering::SeqCst);
+    minimal_vsafe0v.store(true, Ordering::SeqCst);
     minimal.handle_vbus_change(None).await.unwrap();
     minimal.wait_for_debounce().await;
-    assert!(!minimal.is_vbus_discharge_armed());
+    assert!(!minimal.status().vbus_discharge_armed);
     let minimal_status = minimal.status();
     assert_eq!(minimal_status.state, TypecState::UnattachedSnk);
-    minimal.on_sink_rp_changed(RpValue::Default, None).await;
-    minimal.on_unattached().await;
-    minimal.on_port_disabled(DisableReason::Requested { detached_partner: false }, None).await;
-    minimal.on_port_enabling(None).await;
-    minimal.on_port_reset(false, None).await;
-    minimal.on_vsafe0v(None).await;
+    minimal_driver.on_sink_rp_changed(RpValue::Default, None).await;
+    minimal_driver.on_unattached().await;
+    minimal_driver
+        .on_port_disabled(DisableReason::Requested { detached_partner: false }, None)
+        .await;
+    minimal_driver.on_port_enabling(None).await;
+    minimal_driver.on_port_reset(false, None).await;
+    minimal_driver.on_vsafe0v(None).await;
     minimal.wait_for_debounce().await;
-    assert!(!minimal.is_disabled());
-    assert_eq!(minimal.typec_state(), TypecState::UnattachedSnk);
+    assert!(!minimal.status().is_disabled());
+    assert_eq!(minimal.status().state, TypecState::UnattachedSnk);
 }
 
-fn inspect_snapshot(tcpc: &impl Typec) -> fuchsia_inspect::Inspector {
+fn inspect_snapshot<D: 'static>(tcpc: &PortHandle<D>) -> fuchsia_inspect::Inspector {
     let inspector = fuchsia_inspect::Inspector::default();
     tcpc.record_typec_inspect(inspector.root());
     inspector

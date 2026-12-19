@@ -1434,7 +1434,7 @@ fn test_try_snk_and_try_wait_src_commit_when_role_cache_mismatches() {
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
 
-    h.tcpc.port.state.lock().runner.hw.role_control = Some(SINK_CC1_RD);
+    h.test_mutate(|s| s.runner.hw.role_control = Some(SINK_CC1_RD));
     h.tcpc.clear_role_writes();
     h.advance(JUST_BEFORE);
     assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
@@ -1442,7 +1442,7 @@ fn test_try_snk_and_try_wait_src_commit_when_role_cache_mismatches() {
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::STATIC_RD));
 
     h.tcpc.set_cc(OPEN);
-    h.tcpc.port.state.lock().runner.hw.role_control = Some(SINK_CC1_RD);
+    h.test_mutate(|s| s.runner.hw.role_control = Some(SINK_CC1_RD));
     h.tcpc.clear_role_writes();
     h.advance(DEFAULT_T_DRP_TRY);
     h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
@@ -1571,7 +1571,7 @@ fn test_try_wait_src_failed_role_write_skips_residual_discharge_but_bounds_partn
         try_snk_harness(TryRole::Sink, |port| port.with_discharge_timeout(DISCHARGE_TIMEOUT));
     enter_try_wait_src(&mut h);
     h.tcpc.hw().hw_role = Some(RoleControl::STATIC_RD);
-    h.tcpc.port.state.lock().runner.hw.role_control = Some(RoleControl::STATIC_RD);
+    h.test_mutate(|state| state.runner.hw.role_control = Some(RoleControl::STATIC_RD));
     h.tcpc.clear_discharge_writes();
     h.tcpc.set_vsafe0v(false);
     h.tcpc.set_vbus_present(false);
