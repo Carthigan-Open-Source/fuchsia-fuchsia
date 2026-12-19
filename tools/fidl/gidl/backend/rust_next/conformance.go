@@ -38,8 +38,8 @@ type encodeSuccessCase struct {
 }
 
 type decodeSuccessCase struct {
-	Name, HandleDefs, ValueType, ValueVar, Bytes, Handles, HandleValues, UnusedHandles, EqualityCheck, WireValueType string
-	IsResource, IsStatic                                                                                             bool
+	Name, HandleDefs, ValueType, ValueVar, Bytes, HandleValues, UnusedHandles, EqualityCheck, WireValueType string
+	IsResource, IsStatic                                                                                    bool
 }
 
 type encodeFailureCase struct {
@@ -48,8 +48,8 @@ type encodeFailureCase struct {
 }
 
 type decodeFailureCase struct {
-	Name, HandleDefs, ValueType, Bytes, Handles, HandleValues, ErrorPattern, WireValueType string
-	IsStatic                                                                               bool
+	Name, HandleDefs, ValueType, Bytes, HandleValues, ErrorPattern, WireValueType string
+	IsStatic                                                                      bool
 }
 
 // GenerateConformanceTests generates Rust tests.
@@ -146,7 +146,6 @@ func decodeSuccessCases(gidlDecodeSuccesses []ir.DecodeSuccess, schema mixer.Sch
 				WireValueType: wireValueType,
 				ValueVar:      valueVar,
 				Bytes:         rust.BuildBytes(encoding.Bytes),
-				Handles:       buildHandles(encoding.Handles),
 				HandleValues:  buildHandleValues(encoding.Handles),
 				UnusedHandles: unusedHandles,
 				EqualityCheck: equalityCheck,
@@ -208,7 +207,6 @@ func decodeFailureCases(gidlDecodeFailures []ir.DecodeFailure, schema mixer.Sche
 				ValueType:     valueType,
 				WireValueType: wireValueType,
 				Bytes:         rust.BuildBytes(encoding.Bytes),
-				Handles:       buildHandles(encoding.Handles),
 				HandleValues:  buildHandleValues(encoding.Handles),
 				ErrorPattern:  errorPattern,
 			})

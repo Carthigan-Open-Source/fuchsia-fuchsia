@@ -61,8 +61,6 @@ use {
         {{- if .HandleDefs }}
             let handle_defs = create_handles(&{{ .HandleDefs }});
             let _handle_koids = handle_defs.iter().map(get_handle_koid).collect::<Vec<_>>();
-            #[allow(unused)]
-            let mut handle_infos = select_handle_infos(&handle_defs, &{{ .Handles }});
         {{- end }}
 
         let buffer = Buffer::from_raw_parts(
@@ -111,8 +109,6 @@ use {
         {{- if .HandleDefs }}
             let handle_defs = create_handles(&{{ .HandleDefs }});
             let _handle_koids = handle_defs.iter().map(get_handle_koid).collect::<Vec<_>>();
-            #[allow(unused)]
-            let mut handle_infos = select_handle_infos(&handle_defs, &{{ .Handles }});
         {{- end }}
 
         let buffer = Buffer::from_raw_parts(
