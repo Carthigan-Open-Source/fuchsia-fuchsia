@@ -1,0 +1,172 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    testonly = True,
+    srcs = [
+        "src/client_connectors/mod.rs",
+        "src/client_connectors/power_profile_client.rs",
+        "src/client_connectors/system_power_mode_client.rs",
+        "src/client_connectors/thermal_client.rs",
+        "src/lib.rs",
+        "src/mocks/activity_service.rs",
+        "src/mocks/admin.rs",
+        "src/mocks/input_settings_service.rs",
+        "src/mocks/kernel_service.rs",
+        "src/mocks/mod.rs",
+    ],
+    crate_name = "power_manager_integration_test_lib",
+    # Components instantiated by TestEnv in downstream GN integration test
+    # packages (synced to GN non_rust_deps).
+    data = [
+        ":integration-component",
+        "//src/cobalt/bin/testing/fake_cobalt:component_v2",
+        "//src/lib/fake-clock/svc",
+        "//src/power/broker:component",
+    ],
+    edition = "2024",
+    visibility = [
+        "//src/power/cpu-manager/integration/tests:__pkg__",
+        "//src/power/power-manager/integration/test:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_rust",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+        "//sdk/fidl/fuchsia.power.clientlevel:fuchsia.power.clientlevel_rust",
+        "//sdk/fidl/fuchsia.power.profile:fuchsia.power.profile_rust",
+        "//sdk/fidl/fuchsia.power.systemmode:fuchsia.power.systemmode_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+        "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_rust",
+        "//sdk/fidl/fuchsia.ui.activity:fuchsia.ui.activity_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fake-clock/fidl:fidl_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/power/power-manager/testing/fuchsia.powermanager.driver.fidl:fuchsia.powermanager.driver.temperaturecontrol_rust",
+        "//src/sys/lib/cm_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Keep the GN test binary output_name from rustc_library(with_unit_tests = true).
+    crate_name = "power_manager_integration_test_lib_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+fx_component_manifest(
+    name = "integration-power-manager-manifest",
+    testonly = True,
+    component_name = "power-manager",
+    includes = [
+        "//src/lib/fake-clock/lib:client.shard",
+        "//src/power/power-manager:meta/base.shard",
+    ],
+    manifest = "meta/power-manager-for-integration.cml",
+)
+
+fx_component_manifest(
+    name = "integration-cpu-manager-manifest",
+    testonly = True,
+    component_name = "cpu-manager",
+    includes = [
+        "//src/lib/fake-clock/lib:client.shard",
+        "//src/power/cpu-manager:meta/base.shard",
+    ],
+    manifest = "meta/cpu-manager-for-integration.cml",
+)
+
+fx_packaged_binary(
+    name = "cpu_manager_fake_time_packaged_bin",
+    testonly = True,
+    binary = "//src/power/cpu-manager:bin_with_fake_time",
+    binary_name = "cpu_manager_fake_time",
+)
+
+fx_packaged_binary(
+    name = "power_manager_fake_time_packaged_bin",
+    testonly = True,
+    binary = "//src/power/power-manager:bin_with_fake_time",
+    binary_name = "power_manager_fake_time",
+)
+
+fx_component(
+    name = "integration-component",
+    testonly = True,
+    compiled_manifest = ":integration-power-manager-manifest",
+    deps = [
+        # TODO(https://fxbug.dev/584478592): bazel2gn only unwraps
+        # fx_packaged_binary targets defined for a binary in the same package.
+        ":cpu_manager_fake_time_packaged_bin",  # @bazel2gn:path_overwrite://src/power/cpu-manager:bin_with_fake_time
+        ":integration-cpu-manager-manifest",
+        # TODO(https://fxbug.dev/584478592): bazel2gn only unwraps
+        # fx_packaged_binary targets defined for a binary in the same package.
+        ":power_manager_fake_time_packaged_bin",  # @bazel2gn:path_overwrite://src/power/power-manager:bin_with_fake_time
+    ],
+)
+
+fx_unittest_component(
+    name = "power-manager-integration-lib-test-component",
+    binary = ":lib_test",
+    component_name = "power-manager-integration-lib-test",
+)
+
+fx_package(
+    name = "power-manager-integration-lib-test-package",
+    package_name = "power-manager-integration-lib-test",
+    components = DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":power-manager-integration-lib-test-component"],
+)
+
+fx_test(
+    name = "power-manager-integration-lib-test",
+    package = ":power-manager-integration-lib-test-package",
+)
