@@ -8,4 +8,6 @@ namespace Build.Vx.Tests.LeanBinaryBase
 
 def magicOffset : Nat := 16
 
+theorem magicOffset_eq : magicOffset = 16 := rfl
+
 end Build.Vx.Tests.LeanBinaryBase

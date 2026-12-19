@@ -11,14 +11,11 @@
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/ethernet/c/banjo.h>
 #include <fuchsia/hardware/ethernet/cpp/banjo.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/async/cpp/task.h>
-#include <lib/driver/compat/cpp/banjo_server.h>
-#include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fit/defer.h>
+#include <lib/fit/function.h>
 #include <lib/operation/ethernet.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zircon-internal/thread_annotations.h>
@@ -49,8 +46,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <fbl/auto_lock.h>
-#include <fbl/mutex.h>
 #include <gtest/gtest.h>
 #include <usb/descriptors.h>
 
@@ -122,9 +117,9 @@ void AppendDescriptor(std::vector<uint8_t>& buffer, const T& desc) {
   buffer.insert(buffer.end(), bytes, bytes + sizeof(desc));
 }
 
-usb_interface_descriptor_t MakeInterfaceDescriptor(uint8_t num_endpoints) {
-  return usb_interface_descriptor_t{
-      .b_length = sizeof(usb_interface_descriptor_t),
+usb_interface_info_descriptor_t MakeInterfaceDescriptor(uint8_t num_endpoints) {
+  return usb_interface_info_descriptor_t{
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -136,10 +131,12 @@ usb_interface_descriptor_t MakeInterfaceDescriptor(uint8_t num_endpoints) {
   };
 }
 
-usb_endpoint_descriptor_t MakeEndpointDescriptor(uint8_t ep_addr, fdescriptor::EndpointType type,
-                                                 uint16_t max_packet_size, uint8_t interval = 0) {
-  return usb_endpoint_descriptor_t{
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+usb_endpoint_info_descriptor_t MakeEndpointDescriptor(uint8_t ep_addr,
+                                                      fdescriptor::EndpointType type,
+                                                      uint16_t max_packet_size,
+                                                      uint8_t interval = 0) {
+  return usb_endpoint_info_descriptor_t{
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = ep_addr,
       .bm_attributes = fidl::ToUnderlying(type),
@@ -206,271 +203,6 @@ void AppendAsixRxFrame(std::vector<uint8_t>& buffer, const std::vector<uint8_t>&
     buffer.push_back(pad_byte);
   }
 }
-
-// Banjo USB parent fake: serves descriptors, vendor control transfers, and ResetEndpoint only.
-// Legacy Banjo data-path ops (get_request_size, request_queue, cancel_all) must never be called.
-class FakeUsbParentServer {
- public:
-  FakeUsbParentServer() : descriptors_(BuildValidAsixDescriptors()) {
-    usb_ops_.get_descriptors_length = UsbGetDescriptorsLength;
-    usb_ops_.get_descriptors = UsbGetDescriptors;
-    usb_ops_.control_in = UsbControlIn;
-    usb_ops_.control_out = UsbControlOut;
-    usb_ops_.reset_endpoint = UsbResetEndpoint;
-    usb_ops_.get_request_size = UsbGetRequestSizeUnexpected;
-    usb_ops_.request_queue = UsbRequestQueueUnexpected;
-    usb_ops_.cancel_all = UsbCancelAllUnexpected;
-  }
-
-  compat::DeviceServer::BanjoConfig GetBanjoConfig() {
-    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
-    config.callbacks[ZX_PROTOCOL_USB] = usb_banjo_server_.callback();
-    return config;
-  }
-
-  void set_descriptors(std::vector<uint8_t> descriptors) {
-    fbl::AutoLock lock(&mutex_);
-    descriptors_ = std::move(descriptors);
-  }
-
-  void set_phy_addr(std::array<uint8_t, 2> phy_addr) {
-    fbl::AutoLock lock(&mutex_);
-    phy_addr_ = phy_addr;
-  }
-
-  void set_phy_addr_read_len(std::optional<size_t> len) {
-    fbl::AutoLock lock(&mutex_);
-    phy_addr_read_len_ = len;
-  }
-
-  void set_bmsr_responses(std::deque<uint16_t> responses) {
-    fbl::AutoLock lock(&mutex_);
-    bmsr_responses_ = std::move(responses);
-  }
-
-  void set_default_bmsr(uint16_t bmsr) {
-    fbl::AutoLock lock(&mutex_);
-    default_bmsr_ = bmsr;
-  }
-
-  void set_phy_read_len(std::optional<size_t> len) {
-    fbl::AutoLock lock(&mutex_);
-    phy_read_len_ = len;
-  }
-
-  void set_node_id_read_len(std::optional<size_t> len) {
-    fbl::AutoLock lock(&mutex_);
-    node_id_read_len_ = len;
-  }
-
-  void set_rx_control_read_len(std::optional<size_t> len) {
-    fbl::AutoLock lock(&mutex_);
-    rx_control_read_len_ = len;
-  }
-
-  void set_control_in_status(zx_status_t status) {
-    fbl::AutoLock lock(&mutex_);
-    control_in_status_ = status;
-  }
-
-  void set_control_out_status(zx_status_t status) {
-    fbl::AutoLock lock(&mutex_);
-    control_out_status_ = status;
-  }
-
-  void set_on_control_in(std::function<void(uint8_t)> cb) {
-    fbl::AutoLock lock(&mutex_);
-    on_control_in_ = std::move(cb);
-  }
-
-  std::vector<ControlTransfer> control_transfers() const {
-    fbl::AutoLock lock(&mutex_);
-    return control_transfers_;
-  }
-
-  size_t ControlTransferCount() const {
-    fbl::AutoLock lock(&mutex_);
-    return control_transfers_.size();
-  }
-
-  uint16_t rx_control_reg() const {
-    fbl::AutoLock lock(&mutex_);
-    return rx_control_reg_;
-  }
-
-  size_t ResetEndpointCount(uint8_t ep_addr) const {
-    fbl::AutoLock lock(&mutex_);
-    if (ep_addr == kTestIntrEpAddr) {
-      return intr_reset_count_;
-    }
-    if (ep_addr == kTestBulkInEpAddr) {
-      return bulk_in_reset_count_;
-    }
-    if (ep_addr == kTestBulkOutEpAddr) {
-      return bulk_out_reset_count_;
-    }
-    return 0;
-  }
-
- private:
-  static size_t UsbGetDescriptorsLength(void* ctx) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    return self->descriptors_.size();
-  }
-
-  static void UsbGetDescriptors(void* ctx, uint8_t* out_descs_buffer, size_t descs_size,
-                                size_t* out_descs_actual) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    const size_t len = std::min(descs_size, self->descriptors_.size());
-    if (len > 0) {
-      memcpy(out_descs_buffer, self->descriptors_.data(), len);
-    }
-    *out_descs_actual = len;
-  }
-
-  static zx_status_t UsbControlIn(void* ctx, uint8_t request_type, uint8_t request, uint16_t value,
-                                  uint16_t index, int64_t timeout, uint8_t* out_read_buffer,
-                                  size_t read_size, size_t* out_read_actual) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    std::function<void(uint8_t)> on_control_in;
-    zx_status_t status = ZX_ERR_NOT_SUPPORTED;
-    {
-      fbl::AutoLock lock(&self->mutex_);
-      on_control_in = self->on_control_in_;
-      self->control_transfers_.push_back(ControlTransfer{
-          .is_in = true,
-          .request_type = request_type,
-          .request = request,
-          .value = value,
-          .index = index,
-      });
-      if (self->control_in_status_ != ZX_OK) {
-        status = self->control_in_status_;
-      } else {
-        switch (request) {
-          case ASIX_REQ_PHY_ADDR: {
-            const size_t target_len = self->phy_addr_read_len_.value_or(self->phy_addr_.size());
-            const size_t len = std::min({read_size, self->phy_addr_.size(), target_len});
-            memcpy(out_read_buffer, self->phy_addr_.data(), len);
-            *out_read_actual = len;
-            status = ZX_OK;
-            break;
-          }
-          case ASIX_REQ_PHY_READ: {
-            uint16_t bmsr = self->default_bmsr_;
-            if (!self->bmsr_responses_.empty()) {
-              bmsr = self->bmsr_responses_.front();
-              self->bmsr_responses_.pop_front();
-            }
-            const size_t target_len = self->phy_read_len_.value_or(sizeof(bmsr));
-            const size_t len = std::min({read_size, sizeof(bmsr), target_len});
-            memcpy(out_read_buffer, &bmsr, len);
-            *out_read_actual = len;
-            status = ZX_OK;
-            break;
-          }
-          case ASIX_REQ_NODE_ID_READ: {
-            const size_t target_len = self->node_id_read_len_.value_or(self->mac_addr_.size());
-            const size_t len = std::min({read_size, self->mac_addr_.size(), target_len});
-            memcpy(out_read_buffer, self->mac_addr_.data(), len);
-            *out_read_actual = len;
-            status = ZX_OK;
-            break;
-          }
-          case ASIX_REQ_RX_CONTROL_READ: {
-            const size_t target_len =
-                self->rx_control_read_len_.value_or(sizeof(self->rx_control_reg_));
-            const size_t len = std::min({read_size, sizeof(self->rx_control_reg_), target_len});
-            memcpy(out_read_buffer, &self->rx_control_reg_, len);
-            *out_read_actual = len;
-            status = ZX_OK;
-            break;
-          }
-          default:
-            status = ZX_ERR_NOT_SUPPORTED;
-            break;
-        }
-      }
-    }
-    if (on_control_in) {
-      on_control_in(request);
-    }
-    return status;
-  }
-
-  static zx_status_t UsbControlOut(void* ctx, uint8_t request_type, uint8_t request, uint16_t value,
-                                   uint16_t index, int64_t timeout, const uint8_t* write_buffer,
-                                   size_t write_size) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    self->control_transfers_.push_back(ControlTransfer{
-        .is_in = false,
-        .request_type = request_type,
-        .request = request,
-        .value = value,
-        .index = index,
-    });
-    if (self->control_out_status_ != ZX_OK) {
-      return self->control_out_status_;
-    }
-    if (request == ASIX_REQ_RX_CONTROL_WRITE) {
-      self->rx_control_reg_ = value;
-    }
-    return ZX_OK;
-  }
-
-  static zx_status_t UsbResetEndpoint(void* ctx, uint8_t ep_address) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    if (ep_address == kTestIntrEpAddr) {
-      self->intr_reset_count_++;
-    } else if (ep_address == kTestBulkInEpAddr) {
-      self->bulk_in_reset_count_++;
-    } else if (ep_address == kTestBulkOutEpAddr) {
-      self->bulk_out_reset_count_++;
-    }
-    return ZX_OK;
-  }
-
-  static size_t UsbGetRequestSizeUnexpected(void* ctx) {
-    ADD_FAILURE() << "Legacy Banjo usb_get_request_size must not be called";
-    return 0;
-  }
-
-  static void UsbRequestQueueUnexpected(void* ctx, usb_request_t* usb_request,
-                                        const usb_request_complete_callback_t* complete_cb) {
-    ADD_FAILURE() << "Legacy Banjo usb_request_queue must not be called";
-  }
-
-  static zx_status_t UsbCancelAllUnexpected(void* ctx, uint8_t ep_address) {
-    ADD_FAILURE() << "Legacy Banjo usb_cancel_all must not be called";
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  mutable fbl::Mutex mutex_;
-  std::vector<uint8_t> descriptors_ __TA_GUARDED(mutex_);
-  std::vector<ControlTransfer> control_transfers_ __TA_GUARDED(mutex_);
-  std::array<uint8_t, 2> phy_addr_ __TA_GUARDED(mutex_) = {0x00, kEmbeddedPhyId};
-  std::optional<size_t> phy_addr_read_len_ __TA_GUARDED(mutex_);
-  std::deque<uint16_t> bmsr_responses_ __TA_GUARDED(mutex_);
-  uint16_t default_bmsr_ __TA_GUARDED(mutex_) = kDefaultPhyBmsr;
-  std::optional<size_t> phy_read_len_ __TA_GUARDED(mutex_);
-  std::array<uint8_t, ETH_MAC_SIZE> mac_addr_ __TA_GUARDED(mutex_) = kTestMacAddr;
-  std::optional<size_t> node_id_read_len_ __TA_GUARDED(mutex_);
-  uint16_t rx_control_reg_ __TA_GUARDED(mutex_) = 0;
-  std::optional<size_t> rx_control_read_len_ __TA_GUARDED(mutex_);
-  zx_status_t control_in_status_ __TA_GUARDED(mutex_) = ZX_OK;
-  zx_status_t control_out_status_ __TA_GUARDED(mutex_) = ZX_OK;
-  std::function<void(uint8_t)> on_control_in_ __TA_GUARDED(mutex_);
-  size_t intr_reset_count_ __TA_GUARDED(mutex_) = 0;
-  size_t bulk_in_reset_count_ __TA_GUARDED(mutex_) = 0;
-  size_t bulk_out_reset_count_ __TA_GUARDED(mutex_) = 0;
-
-  usb_protocol_ops_t usb_ops_{};
-  compat::BanjoServer usb_banjo_server_{ZX_PROTOCOL_USB, this, &usb_ops_};
-};
 
 enum class RequestDataMutation {
   kPreserve,
@@ -747,7 +479,9 @@ class CustomUsbFidlProvider
  public:
   using Base =
       fake_usb_endpoint::FakeUsbFidlProvider<fuchsia_hardware_usb::Usb, CustomFakeEndpoint>;
-  using Base::Base;
+
+  explicit CustomUsbFidlProvider(async_dispatcher_t* dispatcher)
+      : Base(dispatcher), descriptors_(BuildValidAsixDescriptors()) {}
 
   void ConnectToEndpoint(
       fidl::Request<fuchsia_hardware_usb::Usb::ConnectToEndpoint>& request,
@@ -769,6 +503,146 @@ class CustomUsbFidlProvider
     Base::ConnectToEndpoint(request, completer);
   }
 
+  void GetDescriptors(
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetDescriptors>::Sync& completer)
+      override {
+    zx_status_t status = ZX_OK;
+    std::vector<uint8_t> descriptors;
+    {
+      std::lock_guard<std::mutex> lock(custom_lock_);
+      status = get_descriptors_status_;
+      if (status == ZX_OK) {
+        descriptors = descriptors_;
+      }
+    }
+    if (status != ZX_OK) {
+      completer.Reply(fit::as_error(status));
+      return;
+    }
+    completer.Reply(fit::ok(std::move(descriptors)));
+  }
+
+  void ControlTransfer(
+      fidl::Request<fuchsia_hardware_usb::Usb::ControlTransfer>& request,
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::ControlTransfer>::Sync& completer)
+      override {
+    const fdescriptor::UsbSetup& setup = request.setup();
+    const bool is_in = usb_request_is_in(setup.bm_request_type());
+    const uint8_t req = setup.b_request();
+    const uint16_t val = setup.w_value();
+    const uint16_t idx = setup.w_index();
+    const uint16_t w_length = setup.w_length();
+
+    if (is_in) {
+      if (!request.write_data().empty() || w_length > fuchsia_hardware_usb::kMaxControlRequestLen) {
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        return;
+      }
+    } else {
+      if (request.write_data().size() != w_length) {
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        return;
+      }
+    }
+
+    std::function<void(uint8_t, fit::callback<void()>)> on_control_in;
+    fit::result<zx_status_t, std::vector<uint8_t>> reply = fit::as_error(ZX_ERR_NOT_SUPPORTED);
+    {
+      std::lock_guard<std::mutex> lock(custom_lock_);
+      control_transfers_.push_back({
+          .is_in = is_in,
+          .request_type = setup.bm_request_type(),
+          .request = req,
+          .value = val,
+          .index = idx,
+      });
+      if (!is_in) {
+        if (control_out_status_ != ZX_OK) {
+          reply = fit::as_error(control_out_status_);
+        } else {
+          if (req == ASIX_REQ_RX_CONTROL_WRITE) {
+            rx_control_reg_ = val;
+          }
+          reply = fit::ok(std::vector<uint8_t>{});
+        }
+      } else {
+        on_control_in = on_control_in_;
+        if (control_in_status_ != ZX_OK) {
+          reply = fit::as_error(control_in_status_);
+        } else if (override_control_in_data_.has_value()) {
+          reply = fit::ok(*override_control_in_data_);
+        } else {
+          auto make_read_reply = [w_length](const uint8_t* src, size_t src_size,
+                                            std::optional<size_t> target_len) {
+            const size_t len =
+                std::min({static_cast<size_t>(w_length), src_size, target_len.value_or(src_size)});
+            return std::vector<uint8_t>(src, src + len);
+          };
+          switch (req) {
+            case ASIX_REQ_PHY_ADDR:
+              reply =
+                  fit::ok(make_read_reply(phy_addr_.data(), phy_addr_.size(), phy_addr_read_len_));
+              break;
+            case ASIX_REQ_PHY_READ: {
+              uint16_t bmsr = default_bmsr_;
+              if (!bmsr_responses_.empty()) {
+                bmsr = bmsr_responses_.front();
+                bmsr_responses_.pop_front();
+              }
+              reply = fit::ok(make_read_reply(reinterpret_cast<const uint8_t*>(&bmsr), sizeof(bmsr),
+                                              phy_read_len_));
+              break;
+            }
+            case ASIX_REQ_NODE_ID_READ:
+              reply =
+                  fit::ok(make_read_reply(mac_addr_.data(), mac_addr_.size(), node_id_read_len_));
+              break;
+            case ASIX_REQ_RX_CONTROL_READ:
+              reply = fit::ok(make_read_reply(reinterpret_cast<const uint8_t*>(&rx_control_reg_),
+                                              sizeof(rx_control_reg_), rx_control_read_len_));
+              break;
+            default:
+              reply = fit::as_error(ZX_ERR_NOT_SUPPORTED);
+              break;
+          }
+        }
+      }
+    }
+
+    if (on_control_in) {
+      on_control_in(req,
+                    [async_completer = completer.ToAsync(), reply = std::move(reply)]() mutable {
+                      async_completer.Reply(std::move(reply));
+                    });
+      return;
+    }
+    completer.Reply(std::move(reply));
+  }
+
+  void ResetEndpoint(
+      fidl::Request<fuchsia_hardware_usb::Usb::ResetEndpoint>& request,
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::ResetEndpoint>::Sync& completer)
+      override {
+    std::optional<zx_status_t> error;
+    {
+      std::lock_guard<std::mutex> lock(custom_lock_);
+      const uint8_t ep_address = request.ep_address();
+      if (ep_address == kTestIntrEpAddr) {
+        intr_reset_count_++;
+      } else if (ep_address == kTestBulkInEpAddr) {
+        bulk_in_reset_count_++;
+      } else if (ep_address == kTestBulkOutEpAddr) {
+        bulk_out_reset_count_++;
+      }
+      error = reset_endpoint_error_;
+    }
+    if (error.has_value()) {
+      completer.Reply(fit::as_error(*error));
+      return;
+    }
+    completer.Reply(fit::ok());
+  }
+
   void set_connect_error(uint8_t ep_addr, zx_status_t status) {
     std::lock_guard<std::mutex> lock(custom_lock_);
     connect_errors_[ep_addr] = status;
@@ -779,21 +653,135 @@ class CustomUsbFidlProvider
     return connect_attempts_;
   }
 
+  void set_descriptors(std::vector<uint8_t> descriptors) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    descriptors_ = std::move(descriptors);
+  }
+
+  void set_get_descriptors_status(zx_status_t status) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    get_descriptors_status_ = status;
+  }
+
+  void set_phy_addr(std::array<uint8_t, 2> phy_addr) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    phy_addr_ = phy_addr;
+  }
+
+  void set_phy_addr_read_len(std::optional<size_t> len) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    phy_addr_read_len_ = len;
+  }
+
+  void set_bmsr_responses(std::deque<uint16_t> responses) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    bmsr_responses_ = std::move(responses);
+  }
+
+  void set_default_bmsr(uint16_t bmsr) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    default_bmsr_ = bmsr;
+  }
+
+  void set_phy_read_len(std::optional<size_t> len) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    phy_read_len_ = len;
+  }
+
+  void set_node_id_read_len(std::optional<size_t> len) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    node_id_read_len_ = len;
+  }
+
+  void set_rx_control_read_len(std::optional<size_t> len) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    rx_control_read_len_ = len;
+  }
+
+  void set_override_control_in_data(std::optional<std::vector<uint8_t>> data) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    override_control_in_data_ = std::move(data);
+  }
+
+  void set_control_in_status(zx_status_t status) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    control_in_status_ = status;
+  }
+
+  void set_control_out_status(zx_status_t status) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    control_out_status_ = status;
+  }
+
+  void set_reset_endpoint_error(std::optional<zx_status_t> error) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    reset_endpoint_error_ = error;
+  }
+
+  void set_on_control_in(std::function<void(uint8_t, fit::callback<void()>)> cb) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    on_control_in_ = std::move(cb);
+  }
+
+  std::vector<struct ControlTransfer> control_transfers() const {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    return control_transfers_;
+  }
+
+  size_t ControlTransferCount() const {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    return control_transfers_.size();
+  }
+
+  uint16_t rx_control_reg() const {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    return rx_control_reg_;
+  }
+
+  size_t ResetEndpointCount(uint8_t ep_addr) const {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    if (ep_addr == kTestIntrEpAddr) {
+      return intr_reset_count_;
+    }
+    if (ep_addr == kTestBulkInEpAddr) {
+      return bulk_in_reset_count_;
+    }
+    if (ep_addr == kTestBulkOutEpAddr) {
+      return bulk_out_reset_count_;
+    }
+    return 0;
+  }
+
  private:
-  std::mutex custom_lock_;
+  mutable std::mutex custom_lock_;
   std::vector<uint8_t> connect_attempts_ __TA_GUARDED(custom_lock_);
   std::map<uint8_t, zx_status_t> connect_errors_ __TA_GUARDED(custom_lock_);
+  std::vector<uint8_t> descriptors_ __TA_GUARDED(custom_lock_);
+  zx_status_t get_descriptors_status_ __TA_GUARDED(custom_lock_) = ZX_OK;
+  std::vector<struct ControlTransfer> control_transfers_ __TA_GUARDED(custom_lock_);
+  std::array<uint8_t, 2> phy_addr_ __TA_GUARDED(custom_lock_) = {0x00, kEmbeddedPhyId};
+  std::optional<size_t> phy_addr_read_len_ __TA_GUARDED(custom_lock_);
+  std::deque<uint16_t> bmsr_responses_ __TA_GUARDED(custom_lock_);
+  uint16_t default_bmsr_ __TA_GUARDED(custom_lock_) = kDefaultPhyBmsr;
+  std::optional<size_t> phy_read_len_ __TA_GUARDED(custom_lock_);
+  std::array<uint8_t, ETH_MAC_SIZE> mac_addr_ __TA_GUARDED(custom_lock_) = kTestMacAddr;
+  std::optional<size_t> node_id_read_len_ __TA_GUARDED(custom_lock_);
+  uint16_t rx_control_reg_ __TA_GUARDED(custom_lock_) = 0;
+  std::optional<size_t> rx_control_read_len_ __TA_GUARDED(custom_lock_);
+  std::optional<std::vector<uint8_t>> override_control_in_data_ __TA_GUARDED(custom_lock_);
+  zx_status_t control_in_status_ __TA_GUARDED(custom_lock_) = ZX_OK;
+  zx_status_t control_out_status_ __TA_GUARDED(custom_lock_) = ZX_OK;
+  std::optional<zx_status_t> reset_endpoint_error_ __TA_GUARDED(custom_lock_);
+  std::function<void(uint8_t, fit::callback<void()>)> on_control_in_ __TA_GUARDED(custom_lock_);
+  size_t intr_reset_count_ __TA_GUARDED(custom_lock_) = 0;
+  size_t bulk_in_reset_count_ __TA_GUARDED(custom_lock_) = 0;
+  size_t bulk_out_reset_count_ __TA_GUARDED(custom_lock_) = 0;
 };
 
 class Ax88772bTestEnvironment : public fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-    device_server_.Initialize("default", std::nullopt, usb_server_.GetBanjoConfig());
-    const zx_status_t status = device_server_.Serve(dispatcher, &to_driver_vfs);
-    if (status != ZX_OK) {
-      return zx::error(status);
-    }
     if (serve_usb_service_) {
       zx::result<> result = to_driver_vfs.AddService<fuchsia_hardware_usb::UsbService>(
           fuchsia_hardware_usb::UsbService::InstanceHandler({
@@ -808,18 +796,18 @@ class Ax88772bTestEnvironment : public fdf_testing::Environment {
   }
 
   void set_serve_usb_service(bool serve) { serve_usb_service_ = serve; }
+  void CloseUsbBindings(zx_status_t epitaph = ZX_ERR_PEER_CLOSED) {
+    usb_fidl_bindings_.CloseAll(epitaph);
+  }
 
-  FakeUsbParentServer& usb_server() { return usb_server_; }
   CustomUsbFidlProvider& usb_fidl() { return usb_fidl_provider_; }
 
  private:
   bool serve_usb_service_ = true;
-  // Declare server implementations before their FIDL bindings and DeviceServer so bindings tear
-  // down first in reverse destruction order.
-  FakeUsbParentServer usb_server_;
+  // Declare server implementation before its FIDL bindings so bindings tear down first in reverse
+  // destruction order.
   CustomUsbFidlProvider usb_fidl_provider_{fdf::Dispatcher::GetCurrent()->async_dispatcher()};
   fidl::ServerBindingGroup<fuchsia_hardware_usb::Usb> usb_fidl_bindings_;
-  compat::DeviceServer device_server_;
 };
 
 class Ax88772bFixtureConfig final {
@@ -918,23 +906,22 @@ class Ax88772bDriverTest : public ::testing::Test {
 
   size_t ResetEndpointCount(uint8_t ep_addr) {
     size_t count = 0;
-    driver_test_.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      count = env.usb_server().ResetEndpointCount(ep_addr);
-    });
+    driver_test_.RunInEnvironmentTypeContext(
+        [&](Ax88772bTestEnvironment& env) { count = env.usb_fidl().ResetEndpointCount(ep_addr); });
     return count;
   }
 
   size_t ControlTransferCount() {
     size_t count = 0;
     driver_test_.RunInEnvironmentTypeContext(
-        [&](Ax88772bTestEnvironment& env) { count = env.usb_server().ControlTransferCount(); });
+        [&](Ax88772bTestEnvironment& env) { count = env.usb_fidl().ControlTransferCount(); });
     return count;
   }
 
   uint16_t RxControlReg() {
     uint16_t reg = 0;
     driver_test_.RunInEnvironmentTypeContext(
-        [&](Ax88772bTestEnvironment& env) { reg = env.usb_server().rx_control_reg(); });
+        [&](Ax88772bTestEnvironment& env) { reg = env.usb_fidl().rx_control_reg(); });
     return reg;
   }
 
@@ -954,9 +941,9 @@ class Ax88772bDriverTest : public ::testing::Test {
     driver_test_.runtime().RunUntilIdle();
   }
 
-  void SetOnControlIn(std::function<void(uint8_t)> cb) {
+  void SetOnControlIn(std::function<void(uint8_t, fit::callback<void()>)> cb) {
     driver_test_.RunInEnvironmentTypeContext(
-        [&](Ax88772bTestEnvironment& env) { env.usb_server().set_on_control_in(std::move(cb)); });
+        [&](Ax88772bTestEnvironment& env) { env.usb_fidl().set_on_control_in(std::move(cb)); });
   }
 
   void CompleteBatch(uint8_t ep_addr, std::vector<BatchCompletionSpec> specs) {
@@ -1042,7 +1029,7 @@ TEST(Ax88772bStartTest, StartEmbeddedPhyInitializesHardwareAndPublishesChild) {
   std::vector<ControlTransfer> transfers;
   std::vector<uint8_t> connected_eps;
   driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-    transfers = env.usb_server().control_transfers();
+    transfers = env.usb_fidl().control_transfers();
     connected_eps = env.usb_fidl().connect_attempts();
   });
 
@@ -1076,7 +1063,7 @@ TEST(Ax88772bStartTest, StartExternalPhySelectsExternalPhyAndPrteReset) {
   fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
 
   driver_test.RunInEnvironmentTypeContext(
-      [](Ax88772bTestEnvironment& env) { env.usb_server().set_phy_addr({0x00, kExternalPhyId}); });
+      [](Ax88772bTestEnvironment& env) { env.usb_fidl().set_phy_addr({0x00, kExternalPhyId}); });
 
   ASSERT_OK(driver_test.StartDriver().status_value());
   auto stop_driver = fit::defer([&] { EXPECT_OK(driver_test.StopDriver().status_value()); });
@@ -1084,7 +1071,7 @@ TEST(Ax88772bStartTest, StartExternalPhySelectsExternalPhyAndPrteReset) {
 
   std::vector<ControlTransfer> transfers;
   driver_test.RunInEnvironmentTypeContext(
-      [&](Ax88772bTestEnvironment& env) { transfers = env.usb_server().control_transfers(); });
+      [&](Ax88772bTestEnvironment& env) { transfers = env.usb_fidl().control_transfers(); });
 
   EXPECT_EQ(transfers, ExpectedInitTransfers(kExternalPhyId));
 
@@ -1096,7 +1083,7 @@ TEST(Ax88772bStartTest, StartMdioBmsrPollRetriesUntilNonZero) {
   fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
 
   driver_test.RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
-    env.usb_server().set_bmsr_responses({0x0000, 0x0000, kDefaultPhyBmsr});
+    env.usb_fidl().set_bmsr_responses({0x0000, 0x0000, kDefaultPhyBmsr});
   });
 
   ASSERT_OK(driver_test.StartDriver().status_value());
@@ -1105,7 +1092,7 @@ TEST(Ax88772bStartTest, StartMdioBmsrPollRetriesUntilNonZero) {
 
   std::vector<ControlTransfer> transfers;
   driver_test.RunInEnvironmentTypeContext(
-      [&](Ax88772bTestEnvironment& env) { transfers = env.usb_server().control_transfers(); });
+      [&](Ax88772bTestEnvironment& env) { transfers = env.usb_fidl().control_transfers(); });
 
   EXPECT_EQ(transfers, ExpectedInitTransfers(kEmbeddedPhyId, /*bmsr_polls=*/3));
 
@@ -1117,7 +1104,7 @@ TEST(Ax88772bStartTest, StartMdioBmsrPollTimesOutWhenAlwaysZero) {
   fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
 
   driver_test.RunInEnvironmentTypeContext(
-      [](Ax88772bTestEnvironment& env) { env.usb_server().set_default_bmsr(0x0000); });
+      [](Ax88772bTestEnvironment& env) { env.usb_fidl().set_default_bmsr(0x0000); });
 
   const zx::result<> start_result = driver_test.StartDriver();
   if (start_result.is_ok()) {
@@ -1132,7 +1119,7 @@ TEST(Ax88772bStartTest, StartMdioBmsrPollTimesOutWhenAlwaysZero) {
 
   size_t phy_reads = 0;
   driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-    for (const auto& xfer : env.usb_server().control_transfers()) {
+    for (const auto& xfer : env.usb_fidl().control_transfers()) {
       if (xfer.is_in && xfer.request == ASIX_REQ_PHY_READ) {
         phy_reads++;
       }
@@ -1148,20 +1135,20 @@ TEST(Ax88772bStartTest, StartMdioBmsrPollTimesOutWhenAlwaysZero) {
 TEST(Ax88772bStartTest, StartRejectsShortControlReads) {
   struct ShortReadCase {
     const char* name;
-    std::function<void(FakeUsbParentServer&)> configure;
+    std::function<void(CustomUsbFidlProvider&)> configure;
   };
   const std::array<ShortReadCase, 3> cases = {{
       {
           .name = "ASIX_REQ_PHY_ADDR (1 byte)",
-          .configure = [](FakeUsbParentServer& usb) { usb.set_phy_addr_read_len(1); },
+          .configure = [](CustomUsbFidlProvider& usb) { usb.set_phy_addr_read_len(1); },
       },
       {
           .name = "ASIX_REQ_PHY_READ (1 byte)",
-          .configure = [](FakeUsbParentServer& usb) { usb.set_phy_read_len(1); },
+          .configure = [](CustomUsbFidlProvider& usb) { usb.set_phy_read_len(1); },
       },
       {
           .name = "ASIX_REQ_NODE_ID_READ (4 bytes)",
-          .configure = [](FakeUsbParentServer& usb) { usb.set_node_id_read_len(4); },
+          .configure = [](CustomUsbFidlProvider& usb) { usb.set_node_id_read_len(4); },
       },
   }};
 
@@ -1169,7 +1156,7 @@ TEST(Ax88772bStartTest, StartRejectsShortControlReads) {
     SCOPED_TRACE(test_case.name);
     fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
     driver_test.RunInEnvironmentTypeContext(
-        [&](Ax88772bTestEnvironment& env) { test_case.configure(env.usb_server()); });
+        [&](Ax88772bTestEnvironment& env) { test_case.configure(env.usb_fidl()); });
 
     const zx::result<> start_result = driver_test.StartDriver();
     if (start_result.is_ok()) {
@@ -1251,7 +1238,7 @@ TEST(Ax88772bStartTest, StartRejectsInvalidDescriptors) {
     SCOPED_TRACE(test_case.name);
     fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
     driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      env.usb_server().set_descriptors(test_case.descriptors);
+      env.usb_fidl().set_descriptors(test_case.descriptors);
     });
 
     const zx::result<> start_result = driver_test.StartDriver();
@@ -1263,12 +1250,34 @@ TEST(Ax88772bStartTest, StartRejectsInvalidDescriptors) {
     size_t control_count = 0;
     std::vector<uint8_t> connected_eps;
     driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      control_count = env.usb_server().ControlTransferCount();
+      control_count = env.usb_fidl().ControlTransferCount();
       connected_eps = env.usb_fidl().connect_attempts();
     });
     EXPECT_EQ(control_count, 0u);
     EXPECT_TRUE(connected_eps.empty());
   }
+}
+
+TEST(Ax88772bStartTest, StartFailsWhenGetDescriptorsReturnsError) {
+  fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
+  driver_test.RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+    env.usb_fidl().set_get_descriptors_status(ZX_ERR_BAD_STATE);
+  });
+
+  const zx::result<> start_result = driver_test.StartDriver();
+  if (start_result.is_ok()) {
+    EXPECT_OK(driver_test.StopDriver().status_value());
+  }
+  EXPECT_STATUS(start_result.status_value(), ZX_ERR_BAD_STATE);
+
+  size_t control_count = 0;
+  std::vector<uint8_t> connected_eps;
+  driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
+    control_count = env.usb_fidl().ControlTransferCount();
+    connected_eps = env.usb_fidl().connect_attempts();
+  });
+  EXPECT_EQ(control_count, 0u);
+  EXPECT_TRUE(connected_eps.empty());
 }
 
 TEST(Ax88772bStartTest, StartFailsWhenUsbServiceNotServed) {
@@ -1280,12 +1289,11 @@ TEST(Ax88772bStartTest, StartFailsWhenUsbServiceNotServed) {
   if (start_result.is_ok()) {
     EXPECT_OK(driver_test.StopDriver().status_value());
   }
-  EXPECT_TRUE(start_result.is_error());
+  EXPECT_STATUS(start_result.status_value(), ZX_ERR_PEER_CLOSED);
 
   size_t control_count = 0;
-  driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-    control_count = env.usb_server().ControlTransferCount();
-  });
+  driver_test.RunInEnvironmentTypeContext(
+      [&](Ax88772bTestEnvironment& env) { control_count = env.usb_fidl().ControlTransferCount(); });
   EXPECT_EQ(control_count, 0u);
   driver_test.RunInNodeContext(
       [](fdf_testing::TestNode& root) { EXPECT_TRUE(root.children().empty()); });
@@ -1337,7 +1345,7 @@ TEST(Ax88772bStartTest, StartFailsWhenConnectToEndpointErrorsAndRollsBack) {
     size_t control_count = 0;
     std::vector<uint8_t> attempts;
     driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      control_count = env.usb_server().ControlTransferCount();
+      control_count = env.usb_fidl().ControlTransferCount();
       attempts = env.usb_fidl().connect_attempts();
     });
     EXPECT_EQ(attempts, test_case.expected_attempts);
@@ -1390,7 +1398,7 @@ TEST(Ax88772bStartTest, StartFailsWhenRegisterVmosReturnsFewerVmosAndRollsBack) 
 
     size_t control_count = 0;
     driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      control_count = env.usb_server().ControlTransferCount();
+      control_count = env.usb_fidl().ControlTransferCount();
     });
     EXPECT_EQ(control_count, 0u);
     driver_test.RunInNodeContext(
@@ -1558,29 +1566,158 @@ TEST_F(Ax88772bDriverTest, EthernetImplSetParamPromiscPreservesBitsAndPropagates
 
   // Short read on ASIX_REQ_RX_CONTROL_READ returns ZX_ERR_IO.
   driver_test().RunInEnvironmentTypeContext(
-      [](Ax88772bTestEnvironment& env) { env.usb_server().set_rx_control_read_len(1); });
+      [](Ax88772bTestEnvironment& env) { env.usb_fidl().set_rx_control_read_len(1); });
   EXPECT_STATUS(driver()->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0),
                 ZX_ERR_IO);
   driver_test().RunInEnvironmentTypeContext(
-      [](Ax88772bTestEnvironment& env) { env.usb_server().set_rx_control_read_len(std::nullopt); });
+      [](Ax88772bTestEnvironment& env) { env.usb_fidl().set_rx_control_read_len(std::nullopt); });
+
+  // Oversized ControlIn response returns ZX_ERR_IO without overflowing the destination buffer.
+  driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+    env.usb_fidl().set_override_control_in_data(std::vector<uint8_t>{0x01, 0x02, 0x03, 0x04});
+  });
+  EXPECT_STATUS(driver()->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0),
+                ZX_ERR_IO);
+  driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+    env.usb_fidl().set_override_control_in_data(std::nullopt);
+  });
 
   // ControlIn error propagates cleanly.
   driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
-    env.usb_server().set_control_in_status(ZX_ERR_IO_REFUSED);
+    env.usb_fidl().set_control_in_status(ZX_ERR_IO_REFUSED);
   });
   EXPECT_STATUS(driver()->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0),
                 ZX_ERR_IO_REFUSED);
   driver_test().RunInEnvironmentTypeContext(
-      [](Ax88772bTestEnvironment& env) { env.usb_server().set_control_in_status(ZX_OK); });
+      [](Ax88772bTestEnvironment& env) { env.usb_fidl().set_control_in_status(ZX_OK); });
 
   // ControlOut error propagates cleanly.
   driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
-    env.usb_server().set_control_out_status(ZX_ERR_IO_OVERRUN);
+    env.usb_fidl().set_control_out_status(ZX_ERR_IO_OVERRUN);
   });
   EXPECT_STATUS(driver()->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0),
                 ZX_ERR_IO_OVERRUN);
   driver_test().RunInEnvironmentTypeContext(
-      [](Ax88772bTestEnvironment& env) { env.usb_server().set_control_out_status(ZX_OK); });
+      [](Ax88772bTestEnvironment& env) { env.usb_fidl().set_control_out_status(ZX_OK); });
+
+  // Closing the Usb channel after ControlIn replies exercises ControlOut's transport-error path.
+  driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+    env.usb_fidl().set_on_control_in([&env](uint8_t request, fit::callback<void()> complete) {
+      complete();
+      if (request == ASIX_REQ_RX_CONTROL_READ) {
+        env.CloseUsbBindings(ZX_ERR_PEER_CLOSED);
+      }
+    });
+  });
+  EXPECT_STATUS(driver()->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0),
+                ZX_ERR_PEER_CLOSED);
+  SetOnControlIn(nullptr);
+
+  // Subsequent ControlIn also propagates ZX_ERR_PEER_CLOSED cleanly.
+  EXPECT_STATUS(driver()->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0),
+                ZX_ERR_PEER_CLOSED);
+}
+
+TEST_F(Ax88772bDriverTest, ResetEndpointErrorsDoNotBlockRecovery) {
+  MockEthernetIfc ifc;
+  const ethernet_ifc_protocol_t proto = ifc.proto();
+  ASSERT_OK(driver()->EthernetImplStart(&proto));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(/*online=*/true, /*expect_bulk_in_queue=*/true));
+
+  // ZX_ERR_INVALID_ARGS (non-stalled xHCI ring) is treated as recoverable and requeues.
+  driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+    env.usb_fidl().set_reset_endpoint_error(ZX_ERR_INVALID_ARGS);
+  });
+  {
+    const size_t resets_before = ResetEndpointCount(kTestBulkInEpAddr);
+    const size_t total_before = TotalQueuedCount(kTestBulkInEpAddr);
+    CompleteRequest(kTestBulkInEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+    Endpoint(kTestBulkInEpAddr)->WaitForTotalQueued(total_before + 1);
+    EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), resets_before + 1);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  }
+
+  // Domain errors other than ZX_ERR_INVALID_ARGS (including normalized ZX_OK) park requests
+  // across bulk IN, interrupt, and bulk OUT without requeueing or submitting pending TX ops.
+  for (const zx_status_t err : {ZX_ERR_IO, ZX_OK}) {
+    SCOPED_TRACE(zx_status_get_string(err));
+    driver_test().RunInEnvironmentTypeContext(
+        [err](Ax88772bTestEnvironment& env) { env.usb_fidl().set_reset_endpoint_error(err); });
+
+    const size_t bulk_in_resets = ResetEndpointCount(kTestBulkInEpAddr);
+    const size_t bulk_in_total = TotalQueuedCount(kTestBulkInEpAddr);
+    const size_t bulk_in_pending = PendingCount(kTestBulkInEpAddr);
+    CompleteRequest(kTestBulkInEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+    EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), bulk_in_resets + 1);
+    EXPECT_EQ(TotalQueuedCount(kTestBulkInEpAddr), bulk_in_total);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), bulk_in_pending - 1);
+
+    const size_t intr_resets = ResetEndpointCount(kTestIntrEpAddr);
+    const size_t intr_total = TotalQueuedCount(kTestIntrEpAddr);
+    const size_t intr_pending = PendingCount(kTestIntrEpAddr);
+    CompleteRequest(kTestIntrEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+    EXPECT_EQ(ResetEndpointCount(kTestIntrEpAddr), intr_resets + 1);
+    EXPECT_EQ(TotalQueuedCount(kTestIntrEpAddr), intr_total);
+    EXPECT_EQ(PendingCount(kTestIntrEpAddr), intr_pending - 1);
+  }
+
+  // Bulk OUT parks the write request and does not submit pending TX ops onto a stalled ring.
+  const size_t netbuf_size = QueryNetbufSize();
+  std::array<TxOp, asix_88772b::kWriteReqCount> in_flight_ops;
+  for (size_t i = 0; i < in_flight_ops.size(); ++i) {
+    driver()->EthernetImplQueueTx(
+        0, in_flight_ops[i].Init(netbuf_size, MakePayload(48, static_cast<uint8_t>(0x10 + i))),
+        TxOp::Callback, &in_flight_ops[i]);
+    ASSERT_TRUE(in_flight_ops[i].status.has_value());
+    EXPECT_OK(in_flight_ops[i].status.value());
+  }
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
+
+  TxOp pending_op;
+  driver()->EthernetImplQueueTx(0, pending_op.Init(netbuf_size, MakePayload(48, 0x99)),
+                                TxOp::Callback, &pending_op);
+  EXPECT_FALSE(pending_op.status.has_value());
+
+  const size_t bulk_out_resets = ResetEndpointCount(kTestBulkOutEpAddr);
+  const size_t bulk_out_total = TotalQueuedCount(kTestBulkOutEpAddr);
+  CompleteRequest(kTestBulkOutEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+  EXPECT_EQ(ResetEndpointCount(kTestBulkOutEpAddr), bulk_out_resets + 1);
+  EXPECT_EQ(TotalQueuedCount(kTestBulkOutEpAddr), bulk_out_total);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount - 1);
+  ASSERT_TRUE(pending_op.status.has_value());
+  EXPECT_STATUS(pending_op.status.value(), ZX_ERR_UNAVAILABLE);
+
+  // Subsequent QueueTx and trailing completions do not submit onto or re-reset the aborted EP.
+  TxOp post_abort_op;
+  driver()->EthernetImplQueueTx(0, post_abort_op.Init(netbuf_size, MakePayload(48, 0xAA)),
+                                TxOp::Callback, &post_abort_op);
+  ASSERT_TRUE(post_abort_op.status.has_value());
+  EXPECT_STATUS(post_abort_op.status.value(), ZX_ERR_UNAVAILABLE);
+  EXPECT_EQ(TotalQueuedCount(kTestBulkOutEpAddr), bulk_out_total);
+
+  CompleteRequest(kTestBulkOutEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+  EXPECT_EQ(ResetEndpointCount(kTestBulkOutEpAddr), bulk_out_resets + 1);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount - 2);
+
+  driver()->EthernetImplStop();
+
+  // Transport-level FIDL error (PEER_CLOSED) on ResetEndpoint also parks requests instead of
+  // spinning on the still-open Endpoint channels.
+  driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+    env.usb_fidl().set_reset_endpoint_error(std::nullopt);
+    env.CloseUsbBindings(ZX_ERR_PEER_CLOSED);
+  });
+  const size_t bulk_in_total_before_close = TotalQueuedCount(kTestBulkInEpAddr);
+  const size_t bulk_in_pending_before_close = PendingCount(kTestBulkInEpAddr);
+  CompleteRequest(kTestBulkInEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+  EXPECT_EQ(TotalQueuedCount(kTestBulkInEpAddr), bulk_in_total_before_close);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), bulk_in_pending_before_close - 1);
+
+  const size_t intr_total_before_close = TotalQueuedCount(kTestIntrEpAddr);
+  const size_t intr_pending_before_close = PendingCount(kTestIntrEpAddr);
+  CompleteRequest(kTestIntrEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+  EXPECT_EQ(TotalQueuedCount(kTestIntrEpAddr), intr_total_before_close);
+  EXPECT_EQ(PendingCount(kTestIntrEpAddr), intr_pending_before_close - 1);
 }
 
 // ============================================================================
@@ -2673,15 +2810,30 @@ TEST_F(Ax88772bDriverTest, StopWithPendingTxReleasesOpsWithoutInvokingCallbacks)
 
 TEST_F(Ax88772bDriverTest, StopDefersUntilInFlightSetParamCompletes) {
   libsync::Completion entered;
-  libsync::Completion allow_exit;
-  std::atomic<bool> exited{false};
+  std::mutex resume_mutex;
+  fit::callback<void()> resume_control_in;
   zx_status_t param_status = ZX_ERR_INTERNAL;
 
-  SetOnControlIn([&](uint8_t request) {
+  auto release_control_in = [&]() {
+    fit::callback<void()> complete;
+    {
+      std::lock_guard<std::mutex> lock(resume_mutex);
+      complete = std::move(resume_control_in);
+    }
+    if (complete) {
+      complete();
+    }
+  };
+
+  SetOnControlIn([&](uint8_t request, fit::callback<void()> complete) {
     if (request == ASIX_REQ_RX_CONTROL_READ) {
+      {
+        std::lock_guard<std::mutex> lock(resume_mutex);
+        resume_control_in = std::move(complete);
+      }
       entered.Signal();
-      allow_exit.Wait();
-      exited.store(true, std::memory_order_release);
+    } else {
+      complete();
     }
   });
 
@@ -2692,7 +2844,7 @@ TEST_F(Ax88772bDriverTest, StopDefersUntilInFlightSetParamCompletes) {
   auto cleanup = fit::defer([&]() {
     Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all(nullptr);
     SetOnControlIn(nullptr);
-    allow_exit.Signal();
+    release_control_in();
     if (param_thread.joinable()) {
       param_thread.join();
     }
@@ -2706,19 +2858,18 @@ TEST_F(Ax88772bDriverTest, StopDefersUntilInFlightSetParamCompletes) {
   Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all([&, fg_dispatcher]() {
     ASSERT_OK(async::PostTask(fg_dispatcher, [&]() {
       posted_allow_exit = true;
-      allow_exit.Signal();
+      release_control_in();
     }));
   });
 
   ASSERT_OK(StopDriver().status_value());
   Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all(nullptr);
   SetOnControlIn(nullptr);
+  ASSERT_TRUE(posted_allow_exit);
+  EXPECT_EQ(RxControlReg(), static_cast<uint16_t>(kExpectedInitialRxControl | ASIX_RX_CTRL_PRO));
   param_thread.join();
 
-  EXPECT_TRUE(posted_allow_exit);
-  EXPECT_TRUE(exited.load(std::memory_order_acquire));
   EXPECT_OK(param_status);
-  EXPECT_EQ(RxControlReg(), static_cast<uint16_t>(kExpectedInitialRxControl | ASIX_RX_CTRL_PRO));
 }
 
 TEST_F(Ax88772bDriverTest, QueueTxPreservesSubmissionOrderUnderConcurrency) {

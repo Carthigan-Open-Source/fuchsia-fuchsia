@@ -169,8 +169,8 @@ fit::result<fuchsia_driver_framework::NodeError> PendingNodeManager::AddNode(
           bind_rules.push_back(fuchsia_driver_framework::BindRule2{{
               .key = node_offer.service_name,
               .condition = fuchsia_driver_framework::Condition::kAccept,
-              .values = {fuchsia_driver_framework::NodePropertyValue::WithStringValue(
-                  expected_value)},
+              .values = {
+                  fuchsia_driver_framework::NodePropertyValue::WithStringValue(expected_value)},
           }});
           properties.push_back(fuchsia_driver_framework::NodeProperty2{{
               .key = node_offer.service_name,
@@ -243,6 +243,10 @@ void PendingNodeManager::TryResolvePendingNodes(
   resources.reserve(multibind_resources.size());
   for (const auto& [id, resource_weak] : multibind_resources) {
     if (auto resource = resource_weak.lock()) {
+      auto owner = resource->owner().lock();
+      if (!owner || owner->IsShuttingDown() || owner->IsUnbindingChildren()) {
+        continue;
+      }
       std::unordered_map<std::string, fuchsia_driver_framework::NodePropertyValue> res_props;
       res_props.reserve(resource->properties().size());
       for (const auto& res_prop : resource->properties()) {

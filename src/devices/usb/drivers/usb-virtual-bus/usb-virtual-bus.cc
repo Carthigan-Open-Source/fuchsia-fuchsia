@@ -301,6 +301,9 @@ void UsbVirtualBus::StartNextPendingOp() {
     for (auto& ep : eps_) {
       ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
     }
+    if (host_) {
+      host_->CancelPendingControls(ZX_ERR_IO_NOT_PRESENT);
+    }
     HciSetDisconnected();
     return;
   }
@@ -587,6 +590,9 @@ void UsbVirtualBus::Disable(fit::callback<void(zx_status_t)> callback) {
   DisconnectInternal([this](zx_status_t status) {
     for (auto& ep : eps_) {
       ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
+    }
+    if (host_) {
+      host_->CancelPendingControls(ZX_ERR_IO_NOT_PRESENT);
     }
     hci_intf_ = {};
     dci_intf_ = {};

@@ -60,9 +60,12 @@ void SyncTransaction::Close(zx_status_t epitaph) {
   binding_ = nullptr;
 
   // If |EnableNextDispatch| was called, the dispatcher will not monitor
-  // our |unbind_info_|; we should asynchronously request teardown.
+  // our |unbind_info_|; asynchronously request teardown while keeping
+  // |binding_lifetime_extender_| alive until |~SyncTransaction| so teardown
+  // (including |on_unbound| and |DestroyAndExtract|) cannot complete while the
+  // server handler is still running.
   if (binding_lifetime_extender_) {
-    binding_lifetime_extender_->Close(std::move(binding_lifetime_extender_), epitaph);
+    binding_lifetime_extender_->Close(std::shared_ptr(binding_lifetime_extender_), epitaph);
     return;
   }
 
@@ -75,9 +78,10 @@ void SyncTransaction::InternalError(UnbindInfo error, ErrorOrigin origin) {
   binding_ = nullptr;
 
   // If |EnableNextDispatch| was called, the dispatcher will not monitor
-  // our |unbind_info_|; we should asynchronously request teardown.
+  // our |unbind_info_|; asynchronously request teardown while keeping
+  // |binding_lifetime_extender_| alive until |~SyncTransaction| (see |Close|).
   if (binding_lifetime_extender_) {
-    binding_lifetime_extender_->HandleError(std::move(binding_lifetime_extender_),
+    binding_lifetime_extender_->HandleError(std::shared_ptr(binding_lifetime_extender_),
                                             DispatchError{error, origin});
     return;
   }

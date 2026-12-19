@@ -16,16 +16,13 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/bringup/..." ]
-  exclude_tests = [
-    # Exported by :bazel_bootfs_tests instead, only in builds that install
-    # them in BootFS.
-    "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
-    "//src/bringup/bin/sysinfo:sysinfo-bootfs-test",
-    "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
 
-    # Runs from //src/bringup/tests:emulator_tests instead, only on bringup
-    # builders.
-    "//src/bringup/bin/console-launcher/qemu-tests/...",
+  # Exclude bootfs tests, which are exported by :bazel_bootfs_tests and
+  # //src/bringup/tests:bazel_bootfs_tests instead, only in builds that install
+  # them in BootFS.
+  test_kinds = [
+    "device",
+    "host",
   ]
 }
 

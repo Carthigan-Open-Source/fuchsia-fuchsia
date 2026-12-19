@@ -34,9 +34,9 @@ fidl("test.unknown.interactions") {
   enable_hlcpp = true
   visibility = [
     ":*",
-    "//sdk/ctf/tests/pkg/fidl/cpp:*",
     "//sdk/lib/fidl/cpp/tests/integration:*",
     "//sdk/lib/fidl/cpp/wire/tests/integration:*",
+    "//sdk/lib/fidl/hlcpp/tests:*",
     "//sdk/lib/fidl_driver/tests/transport:*",
     "//src/lib/fidl/rust/external_tests:*",
   ]

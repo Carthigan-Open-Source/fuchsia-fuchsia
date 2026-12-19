@@ -420,7 +420,9 @@ async fn handle_file(
                 file
             };
             while let Some(w) = receiver.next().await {
+                current_task.reset_signal_state_if_flagged();
                 w.run(current_task, &file).await;
+                current_task.reset_signal_state_if_flagged();
             }
         })
         .await;
@@ -1441,10 +1443,13 @@ impl file::RawFileIoConnection for StarnixNodeConnection {
 mod tests {
     use super::*;
     use crate::fs::tmpfs::TmpFs;
+    use crate::signals::{SignalInfo, send_standard_signal};
+    use crate::task::{Task, TaskFlags, TaskStateCode};
     use crate::testing::*;
     use crate::vfs::buffers::{InputBuffer, OutputBuffer};
     use crate::vfs::fs_node::DEFAULT_BYTES_PER_BLOCK;
     use crate::vfs::inotify_hook::{InotifyWatchers, NotifyHook};
+    use crate::vfs::pipe::new_pipe;
     use crate::vfs::{
         AppendLockWriteGuard, CallbackSymlinkNode, CheckAccessReason, DirEntry, FileOps, FsNode,
         FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsString, MemoryDirectoryFile,
@@ -1456,13 +1461,16 @@ mod tests {
         fileops_impl_noop_sync, fileops_impl_seekable, fileops_impl_unbounded_seek,
     };
     use fidl::endpoints::{DiscoverableProtocolMarker as _, Proxy as _};
-    use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, WriteProofToken};
+    use starnix_sync::{
+        DynamicLockDepRwLock, InterruptibleEvent, LockDepReadGuard, WriteProofToken,
+    };
     use starnix_uapi::arc_key::WeakKey;
     use starnix_uapi::auth::{
         CAP_CHOWN, CAP_FOWNER, CAP_FSETID, CAP_NET_RAW, Capabilities, Credentials, FsCred,
     };
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::seal_flags::SealFlags;
+    use starnix_uapi::signals::{SIGPIPE, SigSet};
     use starnix_uapi::{
         VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_CAPS, uapi, vfs_cap_data,
         vfs_cap_data__bindgen_ty_1,
@@ -3324,10 +3332,7 @@ mod tests {
                 async |proxy| {
                     // Load a policy that does not grant `setattr` to `kernel_t` on
                     // `unlabeled_file_t`.
-                    let policy_bytes = include_bytes!(
-                        "../../../lib/selinux/testdata/micro_policies/hooks_tests_policy"
-                    )
-                    .to_vec();
+                    let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
                     security_server.set_enforcing(true);
                     security::selinuxfs_load_policy(current_task, policy_bytes)
                         .expect("load policy");
@@ -4090,9 +4095,7 @@ mod tests {
             // `handle_file` reopens the served file with `OpenAccessCheck::skip`, so permissive
             // mode here is just for the initial permissive `get_attributes` check before we toggle
             // enforcing mode.
-            let policy_bytes =
-                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                    .to_vec();
+            let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
             security_server.set_enforcing(false);
             security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
@@ -6224,9 +6227,7 @@ mod tests {
                 .expect("open dir");
 
             // Load a policy that does not grant `open` to `kernel_t` on `unlabeled_file_t`.
-            let policy_bytes =
-                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                    .to_vec();
+            let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
             security_server.set_enforcing(false);
             security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
@@ -12216,6 +12217,182 @@ mod tests {
                 )
                 .await;
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn same_connection_blocking_op_succeeds_after_sigpipe() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+
+            let (pipe_read, pipe_write) = new_pipe(current_task).expect("new_pipe");
+            drop(pipe_read);
+            current_task.trigger_delayed_releaser();
+
+            struct SignalThenBlockState {
+                broken_pipe_write: FileHandle,
+                write_worker_tx: futures::channel::mpsc::UnboundedSender<(
+                    starnix_uapi::pid_t,
+                    std::sync::Weak<Task>,
+                )>,
+                read_obs_tx: futures::channel::mpsc::UnboundedSender<(
+                    starnix_uapi::pid_t,
+                    TaskFlags,
+                    bool,
+                    SigSet,
+                )>,
+            }
+            struct SignalThenBlockFile(Arc<SignalThenBlockState>);
+            impl FileOps for SignalThenBlockFile {
+                fileops_impl_nonseekable!();
+                fileops_impl_noop_sync!();
+
+                fn read(
+                    &self,
+                    _file: &FileObject,
+                    current_task: &CurrentTask,
+                    _offset: usize,
+                    data: &mut dyn OutputBuffer,
+                ) -> Result<usize, Errno> {
+                    let tid = current_task.get_tid();
+                    let flags = current_task.flags();
+                    let interrupt_pending = current_task.is_interrupt_pending();
+                    let pending_signals = current_task.read().task_specific_pending_signals();
+                    self.0
+                        .read_obs_tx
+                        .unbounded_send((tid, flags, interrupt_pending, pending_signals))
+                        .expect("send read obs");
+                    let event = InterruptibleEvent::new();
+                    let guard = event.begin_wait();
+                    event.notify();
+                    current_task.block_until(
+                        guard,
+                        zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(30)),
+                    )?;
+                    data.write(b"ok")
+                }
+
+                fn write(
+                    &self,
+                    _file: &FileObject,
+                    current_task: &CurrentTask,
+                    _offset: usize,
+                    data: &mut dyn InputBuffer,
+                ) -> Result<usize, Errno> {
+                    let res = self.0.broken_pipe_write.write(current_task, data);
+                    assert_eq!(res, error!(EPIPE));
+                    assert!(current_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+                    assert!(
+                        current_task.read().task_specific_pending_signals().has_signal(SIGPIPE)
+                    );
+                    self.0
+                        .write_worker_tx
+                        .unbounded_send((current_task.get_tid(), current_task.weak_task()))
+                        .expect("send write worker");
+                    res
+                }
+            }
+            struct SignalThenBlockNode(Arc<SignalThenBlockState>);
+            impl FsNodeOps for SignalThenBlockNode {
+                fs_node_impl_not_dir!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(SignalThenBlockFile(Arc::clone(&self.0))))
+                }
+            }
+
+            let (write_worker_tx, mut write_worker_rx) = futures::channel::mpsc::unbounded();
+            let (read_obs_tx, mut read_obs_rx) = futures::channel::mpsc::unbounded();
+            let state = Arc::new(SignalThenBlockState {
+                broken_pipe_write: pipe_write,
+                write_worker_tx,
+                read_obs_tx,
+            });
+            let ino = fs.allocate_ino();
+            let info = FsNodeInfo::new(
+                FileMode::from_bits(0o666) | FileMode::IFREG,
+                current_task.current_fscred(),
+            );
+            let node = fs.create_node(ino, SignalThenBlockNode(Arc::clone(&state)), info);
+            let dir_entry = DirEntry::new(node, None, "signal_then_block".into());
+            let name = NamespaceNode::new_anonymous(dir_entry);
+            let file = FileObject::new(
+                current_task,
+                Box::new(SignalThenBlockFile(state)),
+                name,
+                OpenFlags::RDWR,
+            )
+            .expect("FileObject::new");
+
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                Credentials::root(),
+                async |proxy| {
+                    // 1. Trigger `SIGPIPE` + `EPIPE` on `handle_file`'s worker via `File/Write`.
+                    let err = proxy
+                        .write(b"x")
+                        .await
+                        .expect("write fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect_err("broken pipe write should fail");
+                    assert_eq!(err, zx::Status::PEER_CLOSED);
+                    let (write_tid, worker_weak) =
+                        write_worker_rx.next().await.expect("write worker");
+                    let worker_task = worker_weak.upgrade().expect("handle_file worker alive");
+
+                    // 2. A subsequent blocking `File/Read` on the same open connection must run on
+                    // the same worker with clean signal state and succeed without `EINTR`.
+                    let bytes = proxy
+                        .read(16)
+                        .await
+                        .expect("read fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("read after broken pipe write should succeed");
+                    assert_eq!(bytes, b"ok");
+                    let (read_tid, flags, interrupt_pending, pending_signals) =
+                        read_obs_rx.next().await.expect("read obs");
+                    assert_eq!(read_tid, write_tid);
+                    assert!(!flags.intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+                    assert!(!interrupt_pending);
+                    assert_eq!(pending_signals, SigSet::default());
+
+                    // 3. Wait for the `handle_file` worker to park idle in `receiver.next().await`,
+                    // then queue a signal while idle and verify the next operation still runs cleanly.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while worker_task.state_code() != TaskStateCode::Sleeping {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out waiting for handle_file worker to park idle"
+                        );
+                        fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
+                    }
+                    send_standard_signal(&worker_task, SignalInfo::kernel(SIGPIPE));
+                    assert!(worker_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+
+                    let bytes = proxy
+                        .read(16)
+                        .await
+                        .expect("read fidl after idle signal")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("read after idle signal should succeed");
+                    assert_eq!(bytes, b"ok");
+                    let (read_tid2, flags2, interrupt_pending2, pending_signals2) =
+                        read_obs_rx.next().await.expect("read obs 2");
+                    assert_eq!(read_tid2, write_tid);
+                    assert!(!flags2.intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+                    assert!(!interrupt_pending2);
+                    assert_eq!(pending_signals2, SigSet::default());
+                },
+            )
+            .await;
         })
         .await;
     }

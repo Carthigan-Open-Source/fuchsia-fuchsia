@@ -1200,7 +1200,7 @@ zx_status_t OnlyCppAndDeps_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -1493,7 +1493,7 @@ zx_status_t DenyEachBinding_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -1666,7 +1666,7 @@ zx_status_t Allowed_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -1782,7 +1782,7 @@ zx_status_t ImportsSameNameContext_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 

@@ -38,11 +38,9 @@ fidl("fuchsia.hardware.usb") {
     "//src/camera/drivers/usb_video:*",
     "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/ethernet/drivers/*",
-    "//src/devices/block/drivers/usb-mass-storage:*",
-    "//src/devices/serial/drivers/*",
+    "//src/devices/serial/drivers/ftdi/*",
     "//src/devices/usb/*",
     "//src/media/audio/drivers/usb-audio:*",
-    "//src/ui/input/drivers/usb-hid:*",
   ]
   public_deps = [
     "//sdk/banjo/fuchsia.hardware.usb.request",

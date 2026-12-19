@@ -56,6 +56,12 @@ fx_component(
     deps = [":bin_packaged"],
 )
 
+fx_package(
+    name = "package",
+    package_name = "storage_example",
+    components = [":component"],
+)
+
 rustc_test(
     name = "bin_test",
     crate = ":bin",

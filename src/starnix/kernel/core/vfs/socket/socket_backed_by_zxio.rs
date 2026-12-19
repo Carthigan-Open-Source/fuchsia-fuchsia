@@ -261,7 +261,7 @@ impl ZxioBackedSocket {
             (SocketDomain::Inet | SocketDomain::Inet6, SocketType::Datagram)
         ) && addr.len() > 0
         {
-            self.run_sockaddr_ebpf(socket, current_task, SockAddrOp::UdpSendMsg, &addr)?;
+            Self::run_sockaddr_ebpf(socket, current_task, SockAddrOp::UdpSendMsg, &addr)?;
         }
 
         let map_errors = |res: Result<Result<usize, ZxioErrorCode>, zx::Status>| {
@@ -304,8 +304,6 @@ impl ZxioBackedSocket {
 
     fn recvmsg(
         &self,
-        socket: &Socket,
-        current_task: &CurrentTask,
         data: &mut dyn OutputBuffer,
         flags: SocketMessageFlags,
     ) -> Result<RecvMessageInfo, Errno> {
@@ -346,14 +344,6 @@ impl ZxioBackedSocket {
                 info
             }
         };
-
-        // Run eBPF programs for UDP sockets.
-        if matches!(
-            (socket.domain, socket.socket_type),
-            (SocketDomain::Inet | SocketDomain::Inet6, SocketType::Datagram)
-        ) {
-            self.run_sockaddr_ebpf(socket, current_task, SockAddrOp::UdpRecvMsg, &info.address)?;
-        }
 
         Ok(info)
     }
@@ -416,7 +406,6 @@ impl ZxioBackedSocket {
     }
 
     fn run_sockaddr_ebpf(
-        &self,
         socket: &Socket,
         current_task: &CurrentTask,
         op: SockAddrOp,
@@ -464,6 +453,31 @@ impl ZxioBackedSocket {
     }
 }
 
+/// Runs `BPF_CGROUP_UDP{4,6}_RECVMSG` programs for an IPv4/IPv6 UDP receive when an `Inet` or
+/// `Inet6` peer address is present, skipping `MSG_ERRQUEUE` and non-UDP datagram sockets (such as
+/// ICMP ping sockets).
+///
+/// Called from `SocketFile::recvmsg` so callers cannot receive a peer address or ancillary data
+/// without running the hook; `SocketFile::recv_data` skips it.
+pub(super) fn run_udp_recvmsg_ebpf(
+    socket: &Socket,
+    current_task: &CurrentTask,
+    flags: SocketMessageFlags,
+    address: Option<&SocketAddress>,
+) -> Result<(), Errno> {
+    let Some(address @ (SocketAddress::Inet(_) | SocketAddress::Inet6(_))) = address else {
+        return Ok(());
+    };
+    if matches!(
+        (socket.domain, socket.socket_type, socket.protocol),
+        (SocketDomain::Inet | SocketDomain::Inet6, SocketType::Datagram, SocketProtocol::UDP)
+    ) && !flags.contains(SocketMessageFlags::ERRQUEUE)
+    {
+        ZxioBackedSocket::run_sockaddr_ebpf(socket, current_task, SockAddrOp::UdpRecvMsg, address)?;
+    }
+    Ok(())
+}
+
 impl SocketOps for ZxioBackedSocket {
     fn get_socket_info(&self) -> Result<(SocketDomain, SocketType, SocketProtocol), Errno> {
         let getsockopt = |optname: u32| -> Result<u32, Errno> {
@@ -500,7 +514,7 @@ impl SocketOps for ZxioBackedSocket {
             ref address @ (SocketAddress::Inet(_) | SocketAddress::Inet6(_)),
         ) = peer
         {
-            self.run_sockaddr_ebpf(socket, current_task, SockAddrOp::Connect, address)?;
+            Self::run_sockaddr_ebpf(socket, current_task, SockAddrOp::Connect, address)?;
         }
 
         let connect_result = match &peer {
@@ -602,7 +616,7 @@ impl SocketOps for ZxioBackedSocket {
         socket_address: SocketAddress,
     ) -> Result<(), Errno> {
         let ebpf_result =
-            self.run_sockaddr_ebpf(socket, current_task, SockAddrOp::Bind, &socket_address)?;
+            Self::run_sockaddr_ebpf(socket, current_task, SockAddrOp::Bind, &socket_address)?;
 
         if ebpf_result != SockAddrProgramResult::AllowNoCapNetBindService
             && let Some(port) = socket_address.maybe_inet_port()
@@ -635,7 +649,7 @@ impl SocketOps for ZxioBackedSocket {
     fn read(
         &self,
         socket: &Socket,
-        current_task: &CurrentTask,
+        _current_task: &CurrentTask,
         data: &mut dyn OutputBuffer,
         flags: SocketMessageFlags,
     ) -> Result<MessageReadInfo, Errno> {
@@ -645,7 +659,22 @@ impl SocketOps for ZxioBackedSocket {
             return error!(EAGAIN);
         }
 
-        let mut info = self.recvmsg(socket, current_task, data, flags)?;
+        // Pass `MSG_TRUNC` to zxio for non-stream sockets so `info.message_length` reports the
+        // full un-truncated message length while `syncio::Zxio::recvmsg` clamps `info.bytes_read`
+        // to the buffer capacity. Callers then compare `bytes_read != message_length` to set
+        // `MSG_TRUNC` in `msghdr.msg_flags` and inspect the caller's original `flags` to decide
+        // whether to return `message_length` or `bytes_read`.
+        //
+        // Avoid setting `MSG_TRUNC` for stream sockets: although `zxio_recvmsg_inner` currently
+        // ignores it (https://fxbug.dev/42146893), Linux defines `MSG_TRUNC` on `SOCK_STREAM` as
+        // discarding bytes without copying them into user buffers.
+        let recv_flags = if socket.socket_type != SocketType::Stream {
+            flags | SocketMessageFlags::TRUNC
+        } else {
+            flags
+        };
+
+        let mut info = self.recvmsg(data, recv_flags)?;
 
         let bytes_read = info.bytes_read;
 

@@ -33,6 +33,12 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
     ]
   }
 } else {
+  source_set("vulkan_tester") {
+    testonly = true
+    public = [ "vk/vulkan_tester.h" ]
+    public_deps = [ "//src/ui/lib/escher/test/common:gtest_escher" ]
+  }
+
   # TODO: Consider breaking this out into two binaries, one that uses
   # glslang and one that does not. This would ensure we always hav a
   # compile target for both on the bots, and also exercise any places
@@ -75,11 +81,11 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
       "vk/render_pass_unittest.cc",
       "vk/texture_unittest.cc",
       "vk/validation_layer_test.cc",
-      "vk/vulkan_tester.h",
       "vk/vulkan_utils_unittest.cc",
     ]
 
     deps = [
+      ":vulkan_tester",
       "base:base_unittests",
       "//src/lib/fxl",
       "//src/ui/lib/escher/test/common:gtest_escher",
@@ -139,6 +145,7 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
 
     deps = [
       ":escher_unittests",
+      ":vulkan_tester",
       "//src/ui/lib/escher/test/common:gtest_escher",
       "//src/ui/lib/escher/test/common:readback_fixtures",
     ]

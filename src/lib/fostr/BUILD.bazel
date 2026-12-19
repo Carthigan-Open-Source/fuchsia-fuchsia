@@ -23,6 +23,7 @@ fx_cc_library(
     srcs = [
         "fidl_types.cc",
         "hex_dump.cc",
+        "indent.cc",
         "zx_types.cc",
     ],
     hdrs = [
@@ -31,7 +32,6 @@ fx_cc_library(
         "indent.h",
         "zx_types.h",
     ],
-    implementation_deps = [":fostr_shared"],
     visibility = [
         "//src/connectivity/network/mdns/service:__pkg__",
         "//src/connectivity/network/mdns/util:__pkg__",
@@ -47,16 +47,6 @@ fx_cc_library(
         ],
         "//conditions:default": ["//sdk/lib/fidl/hlcpp:hlcpp_base"],
     }),
-)
-
-# Bazel-only counterpart of the GN `shared_library("fostr_shared")`, which
-# stays hand-written in BUILD.gn.
-# @bazel2gn:skip
-fx_cc_library(
-    name = "fostr_shared",
-    srcs = ["indent.cc"],
-    hdrs = ["indent.h"],
-    visibility = ["//visibility:private"],
 )
 
 fx_cc_test_binary(

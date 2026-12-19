@@ -40,6 +40,7 @@ use starnix_modules_device_mapper::{create_device_mapper, device_mapper_init};
 pub use starnix_modules_devpts::create_main_and_replica;
 use starnix_modules_devpts::{dev_pts_fs, tty_device_init};
 use starnix_modules_ext4::ExtFilesystem;
+use starnix_modules_f2fs::F2fsFileSystem;
 use starnix_modules_fastrpc::fastrpc_device_init;
 pub use starnix_modules_framebuffer::Framebuffer;
 use starnix_modules_functionfs::FunctionFs;
@@ -424,6 +425,7 @@ pub fn register_common_file_systems(kernel: &Kernel) {
     }
     registry.register(b"erofs".into(), FileSystemTypeFlags::empty(), starnix_modules_erofs::new_fs);
     registry.register(b"ext4".into(), FileSystemTypeFlags::REQUIRES_DEV, ExtFilesystem::new_fs);
+    registry.register(b"f2fs".into(), FileSystemTypeFlags::REQUIRES_DEV, F2fsFileSystem::new_fs);
     registry.register(b"functionfs".into(), FileSystemTypeFlags::empty(), FunctionFs::new_fs);
     registry.register(b"fuse".into(), FileSystemTypeFlags::empty(), new_fuse_fs);
     registry.register(b"fusectl".into(), FileSystemTypeFlags::empty(), new_fusectl_fs);

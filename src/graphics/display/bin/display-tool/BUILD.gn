@@ -2,19 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("tests") {
   testonly = true
   deps = [ ":display-tool-test" ]
 }
 
-# TODO(https://fxbug.dev/570694755): Migrate to fx_package once
-# //bundles/tools moves to Bazel and //src/storage/lib/vfs/rust:vfs_dylib is no
-# longer dual-built across GN and Bazel packages.
-fuchsia_package_with_single_component("display-tool") {
-  manifest = "meta/display-tool.cml"
-  deps = [ ":bin" ]
+# Bridged in GN because `//src/graphics/display:tools` still consumes this
+# package from GN, and `bazel2gn` ignores non-test `fx_package()`.
+bazel_fuchsia_package("display-tool") {
+  bazel_config = "fuchsia_platform"
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

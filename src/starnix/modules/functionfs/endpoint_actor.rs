@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#![allow(dead_code)]
-
 use crate::adb_policy::{AdbSessionPolicy, EndpointActivity, RxPolicyAction};
 use crate::slot_pool::{
     BULK_PIPELINE_DEPTH, RxSlotPool, TxSlotPool, completion_slot_id, is_shutdown_status,
@@ -321,6 +319,7 @@ impl ActorHandle {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn notify_cancel(&self) {
         let _ = self.cancel_wake_tx.try_send(());
     }
@@ -384,10 +383,23 @@ impl Drop for TxOp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HaltState {
+    Running,
+    /// Passive disconnect or reset (`ZX_ERR_IO_NOT_PRESENT`) observed while online: stop queuing
+    /// new transfers and defer `ESHUTDOWN` until `OnStatusChanged(0)` or channel closure arrives.
+    DeferredDisconnect,
+    /// Non-disconnect shutdown (`ZX_ERR_BAD_STATE`, `ZX_ERR_CANCELED`, `ZX_ERR_PEER_CLOSED`):
+    /// stop queuing new transfers and fail pending and subsequent requests immediately with
+    /// `ESHUTDOWN` so userspace can recover through `StopAdb`.
+    ImmediateShutdown,
+}
+
 struct RxPipeline {
     pool: RxSlotPool,
     endpoint: fendpoint::EndpointProxy,
-    halted: bool,
+    closed: bool,
+    halt: HaltState,
     slot_epoch: [u64; BULK_PIPELINE_DEPTH],
     in_flight_mask: u16,
     free_slots: Vec<usize>,
@@ -405,7 +417,8 @@ impl RxPipeline {
         Self {
             pool,
             endpoint,
-            halted: false,
+            closed: false,
+            halt: HaltState::Running,
             slot_epoch: [0; BULK_PIPELINE_DEPTH],
             in_flight_mask: 0,
             free_slots: (0..BULK_PIPELINE_DEPTH).rev().collect(),
@@ -413,6 +426,10 @@ impl RxPipeline {
             waiting_readers,
             batch: Vec::with_capacity(BULK_PIPELINE_DEPTH),
         }
+    }
+
+    fn is_halted(&self) -> bool {
+        self.halt != HaltState::Running
     }
 
     fn recycle_slot(&mut self, slot_id: usize) {
@@ -440,7 +457,7 @@ impl RxPipeline {
     }
 
     fn maybe_refill(&mut self, is_online: bool, online_epoch: u64) {
-        if self.halted || !is_online || self.free_slots.is_empty() {
+        if self.closed || self.is_halted() || !is_online || self.free_slots.is_empty() {
             return;
         }
         if self.free_slots.len() >= RX_REFILL_BATCH_MIN || self.in_flight_mask == 0 {
@@ -473,7 +490,8 @@ impl RxPipeline {
                     self.in_flight_mask &= !(1u16 << slot_id);
                     self.free_slots.push(slot_id);
                 }
-                self.halted = true;
+                self.closed = true;
+                self.halt = HaltState::ImmediateShutdown;
                 self.fail_all_waiting_readers_shutdown();
             }
         }
@@ -502,7 +520,7 @@ struct TxPipeline {
     pool: TxSlotPool,
     endpoint: fendpoint::EndpointProxy,
     closed: bool,
-    halted: bool,
+    halt: HaltState,
     slot_epoch: [u64; BULK_PIPELINE_DEPTH],
     free_slots: Vec<usize>,
     slot_op: [Option<u64>; BULK_PIPELINE_DEPTH],
@@ -518,7 +536,7 @@ impl TxPipeline {
             pool,
             endpoint,
             closed: false,
-            halted: false,
+            halt: HaltState::Running,
             slot_epoch: [0; BULK_PIPELINE_DEPTH],
             free_slots: (0..BULK_PIPELINE_DEPTH).rev().collect(),
             slot_op: [None; BULK_PIPELINE_DEPTH],
@@ -527,6 +545,10 @@ impl TxPipeline {
             ops: VecDeque::new(),
             batch: Vec::with_capacity(BULK_PIPELINE_DEPTH),
         }
+    }
+
+    fn is_halted(&self) -> bool {
+        self.halt != HaltState::Running
     }
 
     fn op_mut(&mut self, op_id: u64) -> Option<&mut TxOp> {
@@ -587,7 +609,7 @@ impl EndpointActor {
     }
 
     pub(crate) fn is_tx_stopped(&self) -> bool {
-        self.tx.closed || self.tx.halted
+        self.tx.closed || self.tx.is_halted()
     }
 
     #[cfg(test)]
@@ -623,11 +645,13 @@ impl EndpointActor {
     fn sweep_cancelled_tx(&mut self) {
         let mut aborted_any = false;
         for op in self.tx.ops.iter_mut() {
+            let is_cancellable_unsubmitted = op.queued_offset == 0 && op.unsubmitted_chunks > 0;
+            let is_cancellable_parked_shutdown =
+                op.unsubmitted_chunks == 0 && op.error.is_some_and(is_shutdown_status);
             if op.disposition == TxOpDisposition::Active
-                && op.queued_offset == 0
                 && op.in_flight_chunks == 0
-                && op.unsubmitted_chunks > 0
                 && op.cancelled.load(Ordering::Acquire)
+                && (is_cancellable_unsubmitted || is_cancellable_parked_shutdown)
             {
                 op.unsubmitted_chunks = 0;
                 op.data = Vec::new();
@@ -723,7 +747,7 @@ impl EndpointActor {
         }
         self.rx.waiting_readers.push_back(reader);
         self.fulfill_waiting_readers();
-        if self.rx.halted {
+        if self.rx.closed || self.rx.halt == HaltState::ImmediateShutdown {
             self.rx.fail_all_waiting_readers_shutdown();
         }
     }
@@ -735,13 +759,13 @@ impl EndpointActor {
         let was_online = self.is_online;
         if was_online != new_online {
             self.online_epoch = self.online_epoch.wrapping_add(1);
+            self.rx.halt = HaltState::Running;
+            self.tx.halt = HaltState::Running;
         }
         if let Some(policy) = self.policy.as_mut() {
             policy.on_status_changed(was_online, new_online);
         }
         self.is_online = new_online;
-        self.rx.halted = false;
-        self.tx.halted = false;
 
         if new_online {
             self.fulfill_waiting_readers();
@@ -835,9 +859,26 @@ impl EndpointActor {
                     self.fulfill_waiting_readers();
                     if status == zx::Status::IO_REFUSED {
                         log_info!("Bulk OUT transfer aborted by USB halt/reset: {status}");
+                    } else if status == zx::Status::IO_NOT_PRESENT {
+                        log_info!("Receive failed due to connection shutdown: {status}");
+                        if self.rx.halt == HaltState::Running {
+                            self.rx.halt = HaltState::DeferredDisconnect;
+                        }
+                        // While still online after a passive disconnect (`ZX_ERR_IO_NOT_PRESENT`),
+                        // keep waiting readers parked until `OnStatusChanged(0)` or channel closure
+                        // delivers `ESHUTDOWN`. During a cable unplug, the controller cancels
+                        // in-flight endpoints directly before `SetConfigured(false)` reaches the
+                        // function driver; failing readers early can cause userspace to tear down
+                        // FunctionFS while the function driver still treats the link as online.
+                        if !self.is_online
+                            || self.rx.closed
+                            || self.rx.halt == HaltState::ImmediateShutdown
+                        {
+                            self.rx.fail_all_waiting_readers_shutdown();
+                        }
                     } else if is_shutdown_status(status) {
                         log_info!("Receive failed due to connection shutdown: {status}");
-                        self.rx.halted = true;
+                        self.rx.halt = HaltState::ImmediateShutdown;
                         self.rx.fail_all_waiting_readers_shutdown();
                     } else {
                         log_warn!("Failed to receive data from USB endpoint: {status}");
@@ -858,7 +899,7 @@ impl EndpointActor {
             req.disarm();
             return;
         }
-        if self.tx.closed || self.tx.halted {
+        if self.tx.closed || self.tx.halt == HaltState::ImmediateShutdown {
             let _ = req.complete(error!(ESHUTDOWN));
             return;
         }
@@ -893,7 +934,7 @@ impl EndpointActor {
     pub(crate) fn pump_tx(&mut self) {
         self.sweep_cancelled_tx();
 
-        if !self.is_online || self.tx.closed || self.tx.halted {
+        if !self.is_online || self.tx.closed || self.tx.is_halted() {
             return;
         }
         let slot_size = self.tx.pool.slot_size();
@@ -1027,14 +1068,29 @@ impl EndpointActor {
                         op.error = Some(status);
                     }
                     if slot_epoch_matches && is_shutdown_status(status) {
-                        shutdown_status.get_or_insert(status);
+                        let replace = match shutdown_status {
+                            None => true,
+                            Some(zx::Status::IO_NOT_PRESENT) => {
+                                status != zx::Status::IO_NOT_PRESENT
+                            }
+                            Some(_) => false,
+                        };
+                        if replace {
+                            shutdown_status = Some(status);
+                        }
                     }
                 }
             }
         }
 
         if let Some(status) = shutdown_status {
-            self.tx.halted = true;
+            if status == zx::Status::IO_NOT_PRESENT {
+                if self.tx.halt == HaltState::Running {
+                    self.tx.halt = HaltState::DeferredDisconnect;
+                }
+            } else {
+                self.tx.halt = HaltState::ImmediateShutdown;
+            }
             self.tx.abort_unsubmitted_ops(status);
         }
         self.drain_completed_tx_ops();
@@ -1042,8 +1098,20 @@ impl EndpointActor {
     }
 
     pub(crate) fn drain_completed_tx_ops(&mut self) {
+        let defer_shutdown =
+            self.is_online && self.tx.halt == HaltState::DeferredDisconnect && !self.tx.closed;
         while let Some(front) = self.tx.ops.front() {
             if front.unsubmitted_chunks != 0 || front.in_flight_chunks != 0 {
+                break;
+            }
+            // While still online after a passive disconnect (`ZX_ERR_IO_NOT_PRESENT`), defer
+            // delivering `ESHUTDOWN` until `OnStatusChanged(0)` or channel closure arrives so
+            // userspace does not tear down FunctionFS before `SetConfigured(false)` runs on the
+            // function driver.
+            if defer_shutdown
+                && front.disposition == TxOpDisposition::Active
+                && front.error == Some(zx::Status::IO_NOT_PRESENT)
+            {
                 break;
             }
             let mut op = self.tx.ops.pop_front().expect("checked front exists");
@@ -1111,6 +1179,10 @@ impl WakeCounter {
 
     pub(crate) fn as_counter(&self) -> &zx::Counter {
         &self.0
+    }
+
+    pub(crate) fn mark_pending(&self) {
+        self.0.add(1).expect("Failed to increment wake counter");
     }
 
     pub(crate) fn mark_handled(&self) {
@@ -1201,6 +1273,27 @@ fn begin_farewell_drain(
     idle_timer
         .set(fasync::Timer::new(fasync::MonotonicInstant::after(ADB_INTERACTION_TIMEOUT)).fuse());
     false
+}
+
+/// Keeps the container awake while bulk IN transfers are actively pending on an online endpoint
+/// without proxying bulk IN completions through a separate wake channel.
+fn sync_tx_wake(
+    holding_tx_wake: &mut bool,
+    actor: &EndpointActor,
+    out_counter: Option<&WakeCounter>,
+) {
+    let need_tx_wake = actor.is_online() && actor.has_pending_tx() && !actor.is_tx_stopped();
+    if need_tx_wake == *holding_tx_wake {
+        return;
+    }
+    *holding_tx_wake = need_tx_wake;
+    if let Some(counter) = out_counter {
+        if need_tx_wake {
+            counter.mark_pending();
+        } else {
+            counter.mark_handled();
+        }
+    }
 }
 
 /// Runs the single-owner event loop multiplexing FunctionFS read/write/cancel channels, USB bulk
@@ -1305,11 +1398,13 @@ pub(crate) async fn run_endpoint_actor<F>(
 
     let mut idle_timer: Pin<Box<Fuse<fasync::Timer>>> = Box::pin(Fuse::terminated());
     let mut holding_wake_lease = false;
+    let mut holding_tx_wake = false;
     let mut last_activity: Option<fasync::MonotonicInstant> = None;
     let mut draining = false;
     let mut cancel_wake_closed = false;
 
     loop {
+        sync_tx_wake(&mut holding_tx_wake, &actor, teardown.out_counter.as_ref());
         let read_fut = if draining { Fuse::terminated() } else { receivers.read_rx.recv().fuse() };
         let write_fut =
             if draining { Fuse::terminated() } else { receivers.write_rx.recv().fuse() };
@@ -1381,6 +1476,14 @@ pub(crate) async fn run_endpoint_actor<F>(
                                 break;
                             }
                             continue;
+                        }
+                        if !new_online && actor.is_online() {
+                            while let Ok(reader) = receivers.read_rx.try_recv() {
+                                actor.on_read_request(reader);
+                            }
+                            while let Ok(req) = receivers.write_rx.try_recv() {
+                                actor.push_write(req);
+                            }
                         }
                         actor.on_status_changed(new_online);
                     }
@@ -2001,14 +2104,15 @@ pub(crate) mod tests {
             .map(|r| make_completion(r, Err(zx::Status::IO_NOT_PRESENT), 0))
             .collect();
         assert_eq!(actor.on_rx_completions(stale_cancels), RxCompletionOutcome::default());
-        assert!(!actor.rx.halted);
+        assert!(!actor.rx.is_halted());
         assert!(reader.is_waiting());
 
         actor.maybe_refill_rx();
         let refill = bulk_out_ep.next_queued_batch().await;
         assert_eq!(refill.len(), 4);
 
-        // An IO_NOT_PRESENT completion from the current epoch halts RX and fails waiting readers.
+        // An IO_NOT_PRESENT completion from the current epoch halts RX while keeping waiting
+        // readers parked until OnStatusChanged(0) delivers ESHUTDOWN.
         assert_eq!(
             actor.on_rx_completions(vec![make_completion(
                 &refill[0],
@@ -2017,8 +2121,25 @@ pub(crate) mod tests {
             )]),
             RxCompletionOutcome::default()
         );
-        assert!(actor.rx.halted);
+        assert_eq!(actor.rx.halt, HaltState::DeferredDisconnect);
+        assert!(!actor.rx.closed);
+        assert!(reader.is_waiting());
+
+        // Subsequent reads while online and halted also stay parked rather than failing early,
+        // and a duplicate ONLINE status does not clear halted onto the dead endpoint.
+        let (read_req2, reader2, _shared2) = make_pending_read(64);
+        actor.on_read_request(read_req2);
+        assert!(reader2.is_waiting());
+        actor.on_status_changed(true);
+        assert_eq!(actor.rx.halt, HaltState::DeferredDisconnect);
+        assert!(reader.is_waiting());
+        assert!(reader2.is_waiting());
+
+        // Offline transition fails all parked readers with ESHUTDOWN and clears halted.
+        actor.on_status_changed(false);
+        assert!(!actor.rx.is_halted());
         assert_eq!(reader.take_or_cancel(Ok(())).unwrap_err(), errno!(ESHUTDOWN));
+        assert_eq!(reader2.take_or_cancel(Ok(())).unwrap_err(), errno!(ESHUTDOWN));
     }
 
     fn make_unwritable_endpoint_proxy() -> (fendpoint::EndpointProxy, zx::Channel) {
@@ -2040,12 +2161,13 @@ pub(crate) mod tests {
         actor.rx.endpoint = bad_proxy;
         actor.on_status_changed(true);
 
-        assert!(actor.rx.halted);
+        assert!(actor.rx.closed);
+        assert_eq!(actor.rx.halt, HaltState::ImmediateShutdown);
         assert_eq!(actor.rx.in_flight_mask, 0);
         assert_eq!(actor.rx.free_slots.len(), BULK_PIPELINE_DEPTH);
         assert_eq!(r1_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
 
-        // Subsequent reads while halted fail immediately with ESHUTDOWN.
+        // Subsequent reads while closed fail immediately with ESHUTDOWN.
         let (r2, r2_res, _) = make_pending_read(64);
         actor.on_read_request(r2);
         assert_eq!(r2_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
@@ -2198,7 +2320,7 @@ pub(crate) mod tests {
             )]),
             RxCompletionOutcome::default()
         );
-        assert!(!actor.rx.halted);
+        assert!(!actor.rx.is_halted());
         assert_eq!(stats.ep1_read_errors.load(Ordering::Relaxed), 0);
         assert_eq!(actor.rx.free_slots.len(), 2);
         assert!(r1_res.is_waiting());
@@ -2217,7 +2339,7 @@ pub(crate) mod tests {
             RxCompletionOutcome::default()
         );
         assert_eq!(stats.ep1_read_errors.load(Ordering::Relaxed), 1);
-        assert!(!actor.rx.halted);
+        assert!(!actor.rx.is_halted());
         assert_eq!(r1_res.take_or_cancel(Ok(())), error!(EINVAL));
         assert!(r2_res.is_waiting());
 
@@ -2237,11 +2359,12 @@ pub(crate) mod tests {
             ]),
             RxCompletionOutcome::default()
         );
-        assert!(!actor.rx.halted);
+        assert!(!actor.rx.is_halted());
         assert_eq!(actor.ready_rx_len(), 0);
         assert!(r3_res.is_waiting());
 
-        // 6. Current-epoch CANCELED halts RX and fails all waiting readers with ESHUTDOWN.
+        // 6. Current-epoch CANCELED immediately halts RX and fails waiting and subsequent readers
+        // with ESHUTDOWN without waiting for OnStatusChanged(0).
         actor.maybe_refill_rx();
         let refill = bulk_out_ep.next_queued_batch().await;
         assert_eq!(
@@ -2252,8 +2375,11 @@ pub(crate) mod tests {
             )]),
             RxCompletionOutcome::default()
         );
-        assert!(actor.rx.halted);
+        assert_eq!(actor.rx.halt, HaltState::ImmediateShutdown);
         assert_eq!(r3_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        let (r4, r4_res, _) = make_pending_read(64);
+        actor.on_read_request(r4);
+        assert_eq!(r4_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
     }
 
     #[fuchsia::test]
@@ -2344,8 +2470,8 @@ pub(crate) mod tests {
         actor.on_tx_completions(vec![make_completion(&batch2[0], Ok(()), 11)]);
         assert_eq!(w2_res.take_or_cancel(Ok(())), Ok(11));
 
-        // A current-epoch IO_NOT_PRESENT completion halts TX, aborts queued ops, and rejects new
-        // writes without submitting to bulk IN.
+        // A current-epoch IO_NOT_PRESENT completion halts TX, aborts queued ops, and parks
+        // shutdown ESHUTDOWN completions (including new writes) until OnStatusChanged(0).
         let (w3, w3_res, _) = make_pending_write(&vec![0x33u8; op1_len]);
         let (w4, w4_res, _) = make_pending_write(b"queued-behind-shutdown");
         actor.push_write(w3);
@@ -2359,23 +2485,41 @@ pub(crate) mod tests {
             Err(zx::Status::IO_NOT_PRESENT),
             0,
         )]);
-        assert!(actor.tx.halted);
+        assert_eq!(actor.tx.halt, HaltState::DeferredDisconnect);
         assert!(actor.is_tx_stopped());
 
-        let (w5, w5_res, _) = make_pending_write(b"rejected-while-halted");
+        let (w5, w5_res, _) = make_pending_write(b"parked-while-halted");
         actor.push_write(w5);
-        assert_eq!(w5_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        actor.pump_tx();
+        assert!(w5_res.is_waiting());
 
         let rest3: Vec<_> =
             batch3[1..].iter().map(|r| make_completion(r, Ok(()), BULK_TX_SG_SLOT_SIZE)).collect();
         actor.on_tx_completions(rest3);
+        assert!(w3_res.is_waiting());
+        assert!(w4_res.is_waiting());
+        assert!(w5_res.is_waiting());
+        assert_eq!(actor.tx.free_slots.len(), BULK_PIPELINE_DEPTH);
+
+        // Duplicate ONLINE status while halted does not clear halted or drain parked ops.
+        actor.on_status_changed(true);
+        assert_eq!(actor.tx.halt, HaltState::DeferredDisconnect);
+        assert!(w3_res.is_waiting());
+        assert!(w4_res.is_waiting());
+        assert!(w5_res.is_waiting());
+
+        // Offline transition clears halted and fails all parked writes with ESHUTDOWN.
+        actor.on_status_changed(false);
+        assert!(!actor.tx.is_halted());
         assert_eq!(w3_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
         assert_eq!(w4_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        assert_eq!(w5_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        assert!(!actor.has_pending_tx());
 
-        // Bounce offline -> online: a stale-epoch IO_NOT_PRESENT must NOT halt the new epoch.
-        actor.on_status_changed(false);
+        // Reconnect online: a stale-epoch IO_NOT_PRESENT must NOT halt the new epoch or stall
+        // behind parked shutdown gating.
         actor.on_status_changed(true);
-        assert!(!actor.tx.halted);
+        assert!(!actor.tx.is_halted());
         let (w6, w6_res, _) = make_pending_write(b"epoch-old");
         actor.push_write(w6);
         actor.pump_tx();
@@ -2393,7 +2537,7 @@ pub(crate) mod tests {
             Err(zx::Status::IO_NOT_PRESENT),
             0,
         )]);
-        assert!(!actor.tx.halted);
+        assert!(!actor.tx.is_halted());
         assert_eq!(w6_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
         assert!(w7_res.is_waiting());
 
@@ -2927,8 +3071,8 @@ pub(crate) mod tests {
                     std::task::Poll::Pending => panic!("expected queued farewell TX"),
                 };
             assert_eq!(tx_batch.len(), 1);
-            // Wake lease stays held while farewell TX is draining.
-            assert_eq!(out_counter.read().expect("wake lease held during drain"), 1);
+            // Both the RX idle wake lease (+1) and active TX wake hold (+1) stay held during drain.
+            assert_eq!(out_counter.read().expect("wake counts held during drain"), 2);
 
             // OFFLINE terminates the active drain immediately without waiting for timeout.
             adb_stream
@@ -3243,5 +3387,567 @@ pub(crate) mod tests {
 
         handle.close();
         assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+    }
+
+    #[fuchsia::test]
+    async fn test_actor_shutdown_completes_prior_ok_tx_and_sweeps_cancelled_parked_ops() {
+        let (mut actor, mut bulk_out_ep, mut bulk_in_ep, _stats) = setup_test_actor().await;
+        actor.on_status_changed(true);
+        let _ = bulk_out_ep.next_queued_batch().await;
+
+        let budget = Arc::new(TxWriteBudget::new());
+        let p_ok = budget.try_acquire(16).expect("ok permit");
+        let p_shut = budget.try_acquire(MAX_PENDING_TX_BYTES / 2).expect("shut permit");
+
+        let ok_res = Arc::<PendingResult<usize>>::default();
+        let ok_res_c = Arc::clone(&ok_res);
+        let (w_ok, _) = WriteRequest::new(
+            b"ok-first".to_vec(),
+            AsyncWriteCompleter::new(move |res| {
+                let _ = ok_res_c.try_deliver(res);
+            }),
+            Some(p_ok),
+        );
+
+        let shut_res = Arc::<PendingResult<usize>>::default();
+        let shut_res_c = Arc::clone(&shut_res);
+        let (w_shut, shut_cancel) = WriteRequest::new(
+            b"shut-second".to_vec(),
+            AsyncWriteCompleter::new(move |res| {
+                let _ = shut_res_c.try_deliver(res);
+            }),
+            Some(p_shut),
+        );
+
+        actor.push_write(w_ok);
+        actor.push_write(w_shut);
+        actor.pump_tx();
+        let batch = bulk_in_ep.next_queued_batch().await;
+        assert_eq!(batch.len(), 2);
+
+        // Complete op 1 with Ok and op 2 with IO_NOT_PRESENT in the same batch: op 1 still
+        // completes immediately while op 2 parks until OnStatusChanged(0).
+        actor.on_tx_completions(vec![
+            make_completion(&batch[0], Ok(()), 8),
+            make_completion(&batch[1], Err(zx::Status::IO_NOT_PRESENT), 0),
+        ]);
+        assert_eq!(actor.tx.halt, HaltState::DeferredDisconnect);
+        assert_eq!(ok_res.take_or_cancel(Ok(())), Ok(8));
+        assert!(shut_res.is_waiting());
+
+        // Queue a third write filling the remaining budget while halted.
+        let p_queued = budget.try_acquire(MAX_PENDING_TX_BYTES / 2).expect("queued permit");
+        let queued_res = Arc::<PendingResult<usize>>::default();
+        let queued_res_c = Arc::clone(&queued_res);
+        let (w_queued, queued_cancel) = WriteRequest::new(
+            b"queued-third".to_vec(),
+            AsyncWriteCompleter::new(move |res| {
+                let _ = queued_res_c.try_deliver(res);
+            }),
+            Some(p_queued),
+        );
+        actor.push_write(w_queued);
+        assert_eq!(budget.try_acquire(1).err(), Some(AcquirePermitError::Full));
+
+        // Cancelling both the parked shutdown-errored op and the queued op releases all budget
+        // permits immediately on sweep_cancelled without waiting for OnStatusChanged(0).
+        shut_cancel.store(true, Ordering::Release);
+        queued_cancel.store(true, Ordering::Release);
+        actor.sweep_cancelled();
+        let reacquired = budget.try_acquire(MAX_PENDING_TX_BYTES).expect("full budget released");
+        drop(reacquired);
+        assert!(shut_res.is_waiting());
+        assert!(queued_res.is_waiting());
+        assert!(!actor.has_pending_tx());
+    }
+
+    #[fuchsia::test]
+    fn test_run_endpoint_actor_channel_closure_fails_parked_shutdown_reads_and_writes() {
+        use fidl::endpoints::RequestStream;
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+        let (adb_proxy, adb_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+        let (bulk_out_proxy, bulk_out_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let (bulk_in_proxy, bulk_in_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+        let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+        let (handle, receivers) = ActorHandle::new_pair();
+        let state = Arc::new(LockDepMutex::new(FunctionFsState {
+            session_id: 1,
+            has_input_output_endpoints: true,
+            ..Default::default()
+        }));
+        let stats = Arc::new(FunctionFsStats::default());
+        let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+
+        let mut actor_fut = Box::pin(
+            run_endpoint_actor(
+                adb_proxy,
+                None,
+                bulk_out_proxy,
+                None,
+                bulk_in_proxy,
+                &receivers,
+                &mut next_session,
+                Arc::clone(&state),
+                Arc::clone(&stats),
+                1,
+                None,
+            )
+            .fuse(),
+        );
+
+        {
+            let mut init_driver = Box::pin(
+                async {
+                    futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                }
+                .fuse(),
+            );
+            let mut combined = Box::pin(async {
+                futures::select! {
+                    _ = actor_fut => panic!("actor exited during init"),
+                    _ = init_driver => {}
+                }
+            });
+            assert!(exec.run_until_stalled(&mut combined).is_ready());
+        }
+
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::ONLINE)
+            .expect("send ONLINE");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let rx_slots = match exec.run_until_stalled(&mut Box::pin(bulk_out_ep.next_queued_batch()))
+        {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected initial RX batch"),
+        };
+
+        let (read_req, read_res, _) = make_pending_read(64);
+        let (write_req, write_res, _) = make_pending_write(b"UNPLUG_TX");
+        handle.read_tx.send_blocking(read_req).expect("send read");
+        handle.write_tx.send_blocking(write_req).expect("send write");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+        let tx_batch = match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected queued TX"),
+        };
+
+        // Direct controller cancellations arrive before OnStatusChanged(0): both read and write
+        // stay parked while the actor remains online.
+        bulk_out_ep.complete(
+            clone_vmo_id_request(&rx_slots[0]),
+            Err(zx::Status::IO_NOT_PRESENT),
+            0,
+        );
+        bulk_in_ep.complete(clone_vmo_id_request(&tx_batch[0]), Err(zx::Status::IO_NOT_PRESENT), 0);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert!(read_res.is_waiting());
+        assert!(write_res.is_waiting());
+
+        // Closing the UsbAdbImpl channel without OnStatusChanged(0) terminates the actor and
+        // delivers ESHUTDOWN to all parked readers and writers.
+        drop(adb_stream);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+        assert_eq!(read_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        assert_eq!(write_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+    }
+
+    #[fuchsia::test]
+    async fn test_actor_non_disconnect_shutdown_fails_immediately_and_rejects_subsequent_ops() {
+        for status in [zx::Status::BAD_STATE, zx::Status::CANCELED, zx::Status::PEER_CLOSED] {
+            let (mut actor, mut bulk_out_ep, mut bulk_in_ep, stats) = setup_test_actor().await;
+            actor.on_status_changed(true);
+            let rx_slots = bulk_out_ep.next_queued_batch().await;
+
+            // RX: a good completion in the same batch is delivered to the waiting reader first,
+            // buffered rx.ready bytes are still readable after ImmediateShutdown, and remaining
+            // waiting and subsequent reads fail immediately with ESHUTDOWN (without incrementing
+            // ep1_read_errors).
+            let (r_good, r_good_res, _) = make_pending_read(64);
+            let (r_fail, r_fail_res, _) = make_pending_read(64);
+            actor.on_read_request(r_good);
+            actor.on_read_request(r_fail);
+            bulk_out_ep.write_request_data(&rx_slots[0], b"good");
+            actor.on_rx_completions(vec![
+                make_completion(&rx_slots[0], Ok(()), 4),
+                make_completion(&rx_slots[1], Err(status), 0),
+                make_completion(&rx_slots[2], Err(zx::Status::IO_NOT_PRESENT), 0),
+            ]);
+            assert_eq!(actor.rx.halt, HaltState::ImmediateShutdown);
+            assert_eq!(stats.ep1_read_errors.load(Ordering::Relaxed), 0);
+            assert_eq!(r_good_res.take_or_cancel(Ok(())), Ok(b"good".to_vec()));
+            assert_eq!(r_fail_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+
+            // Subsequent reads while still online fail immediately instead of parking.
+            let (r_after, r_after_res, _) = make_pending_read(64);
+            actor.on_read_request(r_after);
+            assert_eq!(r_after_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+
+            // Buffered rx.ready data arriving before ImmediateShutdown is still delivered before
+            // the next read fails with ESHUTDOWN.
+            let (mut buf_actor, mut buf_out_ep, _buf_in_ep, _buf_stats) = setup_test_actor().await;
+            buf_actor.on_status_changed(true);
+            let rx_slots_buf = buf_out_ep.next_queued_batch().await;
+            buf_out_ep.write_request_data(&rx_slots_buf[0], b"bufd");
+            buf_actor.on_rx_completions(vec![
+                make_completion(&rx_slots_buf[0], Ok(()), 4),
+                make_completion(&rx_slots_buf[1], Err(status), 0),
+            ]);
+            assert_eq!(buf_actor.rx.halt, HaltState::ImmediateShutdown);
+            let (r_buf, r_buf_res, _) = make_pending_read(64);
+            buf_actor.on_read_request(r_buf);
+            assert_eq!(r_buf_res.take_or_cancel(Ok(())), Ok(b"bufd".to_vec()));
+            let (r_eof, r_eof_res, _) = make_pending_read(64);
+            buf_actor.on_read_request(r_eof);
+            assert_eq!(r_eof_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+
+            // TX: non-disconnect shutdown fails the failing op and queued-behind ops immediately
+            // with ESHUTDOWN and rejects subsequent writes immediately (releasing their permits).
+            let budget = Arc::new(TxWriteBudget::new());
+            let p1 = budget.try_acquire(4).expect("p1");
+            let p2 = budget.try_acquire(4).expect("p2");
+            let p3 = budget.try_acquire(4).expect("p3");
+            let w1_res = Arc::<PendingResult<usize>>::default();
+            let w1_res_c = Arc::clone(&w1_res);
+            let (w1, _) = WriteRequest::new(
+                b"tx01".to_vec(),
+                AsyncWriteCompleter::new(move |res| {
+                    let _ = w1_res_c.try_deliver(res);
+                }),
+                Some(p1),
+            );
+            let w2_res = Arc::<PendingResult<usize>>::default();
+            let w2_res_c = Arc::clone(&w2_res);
+            let (w2, _) = WriteRequest::new(
+                vec![0x42u8; BULK_TX_SG_SLOT_SIZE * BULK_PIPELINE_DEPTH],
+                AsyncWriteCompleter::new(move |res| {
+                    let _ = w2_res_c.try_deliver(res);
+                }),
+                Some(p2),
+            );
+            let w3_res = Arc::<PendingResult<usize>>::default();
+            let w3_res_c = Arc::clone(&w3_res);
+            let (w3, _) = WriteRequest::new(
+                b"tx03".to_vec(),
+                AsyncWriteCompleter::new(move |res| {
+                    let _ = w3_res_c.try_deliver(res);
+                }),
+                Some(p3),
+            );
+            actor.push_write(w1);
+            actor.push_write(w2);
+            actor.push_write(w3);
+            actor.pump_tx();
+            let tx_batch = bulk_in_ep.next_queued_batch().await;
+            assert_eq!(tx_batch.len(), BULK_PIPELINE_DEPTH);
+
+            // Fail w1 with `status` and complete w2's in-flight chunks; w1, w2, and unsubmitted
+            // w3 all complete immediately with ESHUTDOWN without waiting for OnStatusChanged(0).
+            let mut comps = vec![make_completion(&tx_batch[0], Err(status), 0)];
+            comps.extend(
+                tx_batch[1..].iter().map(|r| make_completion(r, Ok(()), BULK_TX_SG_SLOT_SIZE)),
+            );
+            actor.on_tx_completions(comps);
+            assert_eq!(actor.tx.halt, HaltState::ImmediateShutdown);
+            assert_eq!(stats.ep2_write_errors.load(Ordering::Relaxed), 0);
+            assert_eq!(w1_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+            assert_eq!(w2_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+            assert_eq!(w3_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+            assert!(!actor.has_pending_tx());
+
+            // Subsequent write while still online fails immediately and frees its permit.
+            let p_after = budget.try_acquire(MAX_PENDING_TX_BYTES).expect("p_after");
+            let w_after_res = Arc::<PendingResult<usize>>::default();
+            let w_after_res_c = Arc::clone(&w_after_res);
+            let (w_after, _) = WriteRequest::new(
+                b"after".to_vec(),
+                AsyncWriteCompleter::new(move |res| {
+                    let _ = w_after_res_c.try_deliver(res);
+                }),
+                Some(p_after),
+            );
+            actor.push_write(w_after);
+            assert_eq!(w_after_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+            let _reacquired =
+                budget.try_acquire(MAX_PENDING_TX_BYTES).expect("permit released immediately");
+
+            // Going offline and back online clears ImmediateShutdown for the new epoch.
+            actor.on_status_changed(false);
+            actor.on_status_changed(true);
+            assert_eq!(actor.rx.halt, HaltState::Running);
+            assert_eq!(actor.tx.halt, HaltState::Running);
+        }
+
+        // Mixed batches (both orderings): IO_NOT_PRESENT alongside BAD_STATE in a single
+        // completion batch always selects ImmediateShutdown and fails all ops immediately.
+        for pair in [
+            (zx::Status::IO_NOT_PRESENT, zx::Status::BAD_STATE),
+            (zx::Status::BAD_STATE, zx::Status::IO_NOT_PRESENT),
+        ] {
+            let (mut actor, mut bulk_out_ep, mut bulk_in_ep, _stats) = setup_test_actor().await;
+            actor.on_status_changed(true);
+            let _ = bulk_out_ep.next_queued_batch().await;
+            let (w1, w1_res, _) = make_pending_write(b"first");
+            let (w2, w2_res, _) = make_pending_write(b"second");
+            actor.push_write(w1);
+            actor.push_write(w2);
+            actor.pump_tx();
+            let batch = bulk_in_ep.next_queued_batch().await;
+            assert_eq!(batch.len(), 2);
+            actor.on_tx_completions(vec![
+                make_completion(&batch[0], Err(pair.0), 0),
+                make_completion(&batch[1], Err(pair.1), 0),
+            ]);
+            assert_eq!(actor.tx.halt, HaltState::ImmediateShutdown);
+            assert_eq!(w1_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+            assert_eq!(w2_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        }
+
+        // Cross-batch upgrade: IO_NOT_PRESENT followed by a newly pushed write while parked, then
+        // BAD_STATE upgrades DeferredDisconnect to ImmediateShutdown and drains all ops.
+        let (mut actor, mut bulk_out_ep, mut bulk_in_ep, _stats) = setup_test_actor().await;
+        actor.on_status_changed(true);
+        let _ = bulk_out_ep.next_queued_batch().await;
+
+        let (w1, w1_res, _) = make_pending_write(b"first");
+        let (w2, w2_res, _) = make_pending_write(b"second");
+        actor.push_write(w1);
+        actor.push_write(w2);
+        actor.pump_tx();
+        let batch = bulk_in_ep.next_queued_batch().await;
+        assert_eq!(batch.len(), 2);
+
+        actor.on_tx_completions(vec![make_completion(
+            &batch[0],
+            Err(zx::Status::IO_NOT_PRESENT),
+            0,
+        )]);
+        assert_eq!(actor.tx.halt, HaltState::DeferredDisconnect);
+        assert!(w1_res.is_waiting());
+
+        let (w3, w3_res, _) = make_pending_write(b"queued-during-deferred");
+        actor.push_write(w3);
+        assert!(w3_res.is_waiting());
+
+        actor.on_tx_completions(vec![make_completion(&batch[1], Err(zx::Status::BAD_STATE), 0)]);
+        assert_eq!(actor.tx.halt, HaltState::ImmediateShutdown);
+        assert_eq!(w1_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        assert_eq!(w2_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        assert_eq!(w3_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+    }
+
+    #[fuchsia::test]
+    fn test_run_endpoint_actor_holds_wake_counter_during_tx_without_rx_lease() {
+        use fidl::endpoints::RequestStream;
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+        let (adb_proxy, adb_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+        let (bulk_out_proxy, bulk_out_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let (bulk_in_proxy, bulk_in_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+        let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+        let out_counter = zx::Counter::create();
+        out_counter.add(2).expect("seed init replies");
+        let (handle, receivers) = ActorHandle::new_pair();
+        let state = Arc::new(LockDepMutex::new(FunctionFsState {
+            session_id: 1,
+            has_input_output_endpoints: true,
+            ..Default::default()
+        }));
+        let stats = Arc::new(FunctionFsStats::default());
+        let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+
+        let mut actor_fut = Box::pin(
+            run_endpoint_actor(
+                adb_proxy,
+                None,
+                bulk_out_proxy,
+                Some(WakeCounter::new(
+                    out_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup"),
+                )),
+                bulk_in_proxy,
+                &receivers,
+                &mut next_session,
+                Arc::clone(&state),
+                Arc::clone(&stats),
+                1,
+                None,
+            )
+            .fuse(),
+        );
+
+        {
+            let mut init_driver = Box::pin(
+                async {
+                    futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                }
+                .fuse(),
+            );
+            let mut combined = Box::pin(async {
+                futures::select! {
+                    _ = actor_fut => panic!("actor exited during init"),
+                    _ = init_driver => {}
+                }
+            });
+            assert!(exec.run_until_stalled(&mut combined).is_ready());
+        }
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("idle counter"), 0);
+
+        // 1. Offline queued write does NOT hold wake counter while disconnected.
+        let (w_offline, w_offline_res, _) = make_pending_write(b"queued-offline");
+        handle.write_tx.send_blocking(w_offline).expect("send offline write");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("no wake hold while offline"), 0);
+
+        // Going online starts pumping the offline write and immediately holds +1 on out_counter.
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::ONLINE)
+            .expect("send ONLINE");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let rx_slots = match exec.run_until_stalled(&mut Box::pin(bulk_out_ep.next_queued_batch()))
+        {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected RX batch"),
+        };
+        let offline_batch =
+            match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+                std::task::Poll::Ready(b) => b,
+                std::task::Poll::Pending => panic!("expected queued offline TX"),
+            };
+        assert_eq!(offline_batch.len(), 1);
+        assert_eq!(out_counter.read().expect("tx wake held once online"), 1);
+
+        bulk_in_ep.complete(clone_vmo_id_request(&offline_batch[0]), Ok(()), 14);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(w_offline_res.take_or_cancel(Ok(())), Ok(14));
+        assert_eq!(out_counter.read().expect("tx wake released after completion"), 0);
+
+        // 2. Device-initiated >128 KiB write without any RX wake lease holds +1 across all chunks
+        // and across >2s elapsed time until the final chunk completes.
+        let big_len = BULK_TX_SG_SLOT_SIZE * (BULK_PIPELINE_DEPTH + 1);
+        let (w_big, w_big_res, _) = make_pending_write(&vec![0x5au8; big_len]);
+        handle.write_tx.send_blocking(w_big).expect("send big write");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let batch1 = match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected first 8 chunks"),
+        };
+        assert_eq!(batch1.len(), BULK_PIPELINE_DEPTH);
+        assert_eq!(out_counter.read().expect("tx wake held for >128KiB write"), 1);
+
+        exec.set_fake_time(exec.now() + ADB_INTERACTION_TIMEOUT + zx::Duration::from_seconds(1));
+        let _ = exec.wake_expired_timers();
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("tx wake stays held past 2s idle"), 1);
+
+        for req in &batch1 {
+            bulk_in_ep.complete(clone_vmo_id_request(req), Ok(()), BULK_TX_SG_SLOT_SIZE as u64);
+        }
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let batch2 = match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected 9th chunk"),
+        };
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(out_counter.read().expect("tx wake still held for final chunk"), 1);
+
+        bulk_in_ep.complete(clone_vmo_id_request(&batch2[0]), Ok(()), BULK_TX_SG_SLOT_SIZE as u64);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(w_big_res.take_or_cancel(Ok(())), Ok(big_len));
+        assert_eq!(out_counter.read().expect("tx wake released when big write finishes"), 0);
+
+        // 2b. Simultaneous RX wake lease (+1) and active TX wake hold (+1) count to 2; idle_timer
+        // expiration releases only the RX lease (2 -> 1), and TX completion releases the rest
+        // (1 -> 0) without underflow.
+        out_counter.add(1).expect("rx counter");
+        bulk_out_ep.write_request_data(&rx_slots[0], &[0xaa; 4]);
+        bulk_out_ep.complete(clone_vmo_id_request(&rx_slots[0]), Ok(()), 4);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("rx lease held"), 1);
+
+        let (w_both, w_both_res, _) = make_pending_write(b"both-held");
+        handle.write_tx.send_blocking(w_both).expect("send both write");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let both_batch = match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch()))
+        {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected both TX"),
+        };
+        assert_eq!(out_counter.read().expect("rx + tx wake both held"), 2);
+
+        exec.set_fake_time(exec.now() + ADB_INTERACTION_TIMEOUT);
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("rx lease expired, tx wake still held"), 1);
+
+        bulk_in_ep.complete(clone_vmo_id_request(&both_batch[0]), Ok(()), 9);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(w_both_res.take_or_cancel(Ok(())), Ok(9));
+        assert_eq!(out_counter.read().expect("tx wake released to zero"), 0);
+
+        // 3. TX halt (IO_NOT_PRESENT) releases TX wake hold immediately so a parked disconnect
+        // cannot hold the container awake indefinitely.
+        let (w_halt, w_halt_res, _) = make_pending_write(b"halt-me");
+        handle.write_tx.send_blocking(w_halt).expect("send halt write");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let halt_batch = match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch()))
+        {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected halt TX"),
+        };
+        assert_eq!(out_counter.read().expect("tx wake held before halt"), 1);
+        bulk_in_ep.complete(
+            clone_vmo_id_request(&halt_batch[0]),
+            Err(zx::Status::IO_NOT_PRESENT),
+            0,
+        );
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert!(w_halt_res.is_waiting());
+        assert_eq!(out_counter.read().expect("tx wake released on halt"), 0);
+
+        // Bounce offline -> online to clear halt, then verify farewell TX drain started without
+        // an RX lease holds +1 until wire completion and zeroes on exit.
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::empty())
+            .expect("send offline");
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::ONLINE)
+            .expect("send online");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(w_halt_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+
+        let (farewell, farewell_res, _) = make_pending_write(b"farewell-no-rx-lease");
+        handle.write_tx.send_blocking(farewell).expect("send farewell");
+        handle.close();
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let farewell_batch =
+            match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+                std::task::Poll::Ready(b) => b,
+                std::task::Poll::Pending => panic!("expected farewell TX"),
+            };
+        assert_eq!(farewell_batch.len(), 1);
+        assert_eq!(out_counter.read().expect("tx wake held during farewell drain"), 1);
+
+        bulk_in_ep.complete(clone_vmo_id_request(&farewell_batch[0]), Ok(()), 20);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+        assert_eq!(farewell_res.take_or_cancel(Ok(())), Ok(20));
+        assert_eq!(out_counter.read().expect("counter zeroed on exit"), 0);
     }
 }

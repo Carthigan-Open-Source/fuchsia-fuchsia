@@ -8,6 +8,7 @@ group("inspect") {
     "derive",
     "format/rust",
     "ringbuffer/rust",
+    "ringbuffer/rust/bench:build-only",
     "runtime/rust",
     "rust",
   ]
@@ -26,5 +27,8 @@ group("tests") {
 
 group("benchmarks") {
   testonly = true
-  deps = [ "rust:benchmarks" ]
+  deps = [
+    "ringbuffer/rust:benchmarks",
+    "rust:benchmarks",
+  ]
 }

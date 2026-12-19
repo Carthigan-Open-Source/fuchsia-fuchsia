@@ -96,11 +96,19 @@ def load_allowlist(
             f"{allowlist_path}: top-level JSON value must be an object"
         )
 
-    unknown_top = set(raw.keys()) - {"entries"}
+    unknown_top = set(raw.keys()) - {"_comment", "entries"}
     if unknown_top:
         raise AllowlistError(
             f"{allowlist_path}: unknown top-level keys: {sorted(unknown_top)}"
         )
+
+    # Optional human-readable description for people reading the allowlist file;
+    # validated here and otherwise unused.
+    if "_comment" in raw:
+        if not isinstance(raw["_comment"], str) or not raw["_comment"]:
+            raise AllowlistError(
+                f"{allowlist_path}: '_comment' must be a non-empty string"
+            )
 
     raw_entries = raw.get("entries")
     if not isinstance(raw_entries, list):

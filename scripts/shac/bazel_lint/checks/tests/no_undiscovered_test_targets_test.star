@@ -583,3 +583,86 @@ fx_test(name = "covered_default_device", package = ":pkg")
             end_col = 59,
         ),
     ))
+
+def test_e2e_test_kinds_coverage():
+    res = _run_no_undiscovered_tests_test({
+        "src/e2e_area/e2e_wrapper.bzl": """
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/host_tests:test_tags.bzl", "E2E_TAG")
+def my_e2e_test(name, tags = [], **kwargs):
+    host_test(name = name, tags = tags + [E2E_TAG], **kwargs)
+""",
+        # Default test_kinds does not cover E2E tests.
+        "src/e2e_area/BUILD.gn": """
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/e2e_area/..." ]
+}
+""",
+        "src/e2e_area/uncovered/BUILD.bazel": """
+load("//src/e2e_area:e2e_wrapper.bzl", "my_e2e_test")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/host_tests:test_tags.bzl", "E2E_TAG")
+my_e2e_test(name = "uncovered_e2e", binary = ":bin")
+host_test(name = "uncovered_tagged_e2e", binary = ":bin", tags = ["fuchsia:e2e"])
+host_test(name = "uncovered_sym_e2e", binary = ":bin", tags = [E2E_TAG])
+host_test(name = "covered_host", binary = ":bin")
+""",
+        # Dedicated E2E suite covers E2E tests.
+        "src/e2e_area/covered/BUILD.gn": """
+bazel_test_suite("e2e_tests") {
+  tests = [ "//src/e2e_area/covered/..." ]
+  test_kinds = [ "e2e" ]
+}
+""",
+        "src/e2e_area/covered/BUILD.bazel": """
+load("//src/e2e_area:e2e_wrapper.bzl", "my_e2e_test")
+my_e2e_test(name = "covered_e2e", binary = ":bin")
+""",
+        # Conditional-only test_kinds keeps default kinds active too.
+        "src/cond_kinds/BUILD.gn": """
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/cond_kinds/..." ]
+  if (is_linux) {
+    test_kinds = [ "e2e" ]
+  }
+}
+""",
+        "src/cond_kinds/BUILD.bazel": """
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+host_test(name = "covered_default_host", binary = ":bin")
+host_test(name = "covered_cond_e2e", binary = ":bin", tags = ["fuchsia:e2e"])
+""",
+    })
+    e2e_msg = lambda label: (
+        "Test target `%s` (e2e) is not covered by any ancestor `BUILD.gn` " % label +
+        '`bazel_test_suite()` (E2E tests require `"e2e"` in `test_kinds`). Add or ' +
+        "update an ancestor `bazel_test_suite()` to include it or remove it from " +
+        '`exclude_tests`, or tag it `"manual"` if it should not run automatically. ' +
+        "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#connecting-to-gn."
+    )
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = e2e_msg("//src/e2e_area/uncovered:uncovered_e2e"),
+            filepath = "src/e2e_area/uncovered/BUILD.bazel",
+            line = 5,
+            col = 1,
+            end_col = 53,
+        ),
+        testing.finding(
+            level = "error",
+            message = e2e_msg("//src/e2e_area/uncovered:uncovered_tagged_e2e"),
+            filepath = "src/e2e_area/uncovered/BUILD.bazel",
+            line = 6,
+            col = 1,
+            end_col = 82,
+        ),
+        testing.finding(
+            level = "error",
+            message = e2e_msg("//src/e2e_area/uncovered:uncovered_sym_e2e"),
+            filepath = "src/e2e_area/uncovered/BUILD.bazel",
+            line = 7,
+            col = 1,
+            end_col = 73,
+        ),
+    ))

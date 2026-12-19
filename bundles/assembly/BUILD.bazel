@@ -754,7 +754,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/pci/drivers/pci:bus-pci-package",
+            "package_target": "//src/devices/pci/drivers/pci:bus-pci-package",
             "driver_components": [
                 "meta/bus-pci.cm",
                 "meta/pciroot-banjo-adapter.cm",
@@ -830,7 +830,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/testing/fake-powersensor:fake_power_sensor_package",
+        "//src/power/testing/fake-powersensor:fake_power_sensor_package",
     ],
     core_shards = [
         "//src/power/testing/fake-powersensor:meta/fake-power-sensor.core_shard.cml",
@@ -907,7 +907,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pci-package",
+            "package_target": "//src/devices/block/drivers/ufs:ufs-pci-package",
             "driver_components": ["meta/ufs-pci.cm"],
         },
     ],
@@ -1260,7 +1260,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/netsvc:package",
+        "//src/bringup/bin/netsvc:package",
     ],
     bootstrap_shards = [
         "//src/bringup/bin/netsvc:meta/netsvc.shard.cml",
@@ -2413,14 +2413,14 @@ assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
         # Diagnostics
-        "//bundles/assembly/bazel_inputs/src/diagnostics/persistence:diagnostics-persistence",
-        "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
+        "//src/diagnostics/persistence:diagnostics-persistence",
+        "//src/diagnostics/sampler:sampler",
         # Internationalization
         "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
         # Activity
         "//src/sys/activity:activity",
         # Memory pressure monitoring
-        "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
+        "//src/memory/pressure_signaler:pressure_signaler",
         # Security
         "//src/security/bin/root_ssl_certificates",
         "//src/security/bin/google_root_ssl_certificates",
@@ -2555,7 +2555,7 @@ assembly_input_bundle(
         "standard::eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect",
+        "//src/diagnostics/detect:triage-detect",
         "//src/sys/pkg/bin/pkgctl",
         "//src/sys/pkg/bin/update",
     ],
@@ -2676,6 +2676,31 @@ assembly_input_bundle(
     name = "detect_user",
     root_shards = [
         "//src/diagnostics/detect:meta/detect_user.root_shard.cml",
+    ],
+)
+
+# Dedicated cache-backed directory capability for Archivist persistent logs.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "archivist_log_storage",
+    allowed_in = [
+        "standard",
+    ],
+    base_packages = [
+        "//src/diagnostics/log_storage:log-storage",
+    ],
+    compiled_packages = [
+        {
+            "name": "diagnostics",
+            "components": [
+                {
+                    "component_name": "diagnostics",
+                    "shards": [
+                        "//src/diagnostics/log_storage:meta/log-storage.realm_shard.cml",
+                    ],
+                },
+            ],
+        },
     ],
 )
 
@@ -3171,7 +3196,7 @@ assembly_input_bundle(
     ],
     bootfs_packages = [
         # The test runner command.
-        "//bundles/assembly/bazel_inputs/src/sys/run_test_suite:package",
+        "//src/sys/run_test_suite:package",
         # test-manager and all of its runners, dependencies, and testing realms
         # are in the same package and loaded using relative urls.
         "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg_for_bootstrap",
@@ -3532,7 +3557,7 @@ assembly_input_bundle(
     memory_buckets = ["//src/memory/buckets:fxfs_buckets.json5"],
     bootfs_packages = [
         "//src/storage/gpt/component:package",
-        "//bundles/assembly/bazel_inputs/src/storage/fxfs:package",
+        "//src/storage/fxfs:package",
         "//src/storage/crypt/fxfs:package",
     ],
 )
@@ -3912,7 +3937,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "vsock_service",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service",
+        "//src/paravirtualization/vsock:vsock_service",
     ],
     core_shards = [
         "//src/paravirtualization/vsock:meta/vsock_service.core_shard.cml",
@@ -3928,7 +3953,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service",
+        "//src/paravirtualization/vsock:vsock_service",
     ],
     bootstrap_shards = [
         "//src/paravirtualization/vsock:meta/vsock_service.bootstrap_shard.cml",
@@ -4406,7 +4431,7 @@ assembly_input_bundle(
         "eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/graphics/display/bin/display-tool",
+        "//src/graphics/display/bin/display-tool:display-tool",
         "//src/graphics/display/bin/display-tweak:display-tweak",
     ],
     shell_commands = [
@@ -4443,7 +4468,7 @@ assembly_input_bundle(
         "eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/media/codec/examples:encode-file",
+        "//src/media/codec/examples:encode-file",
     ],
     shell_commands = [
         {
@@ -4695,7 +4720,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "brightness_manager",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/ui/bin/brightness_manager:brightness_manager_pkg",
+        "//src/ui/bin/brightness_manager:brightness_manager_pkg",
     ],
     core_shards = [
         "//src/ui/bin/brightness_manager:meta/brightness_manager.core_shard.cml",
@@ -4813,7 +4838,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/tools/cli:package",
+        "//src/power/tools/cli:package",
     ],
     base_packages = [
         "//src/power/system-activity-governor-controller:package",

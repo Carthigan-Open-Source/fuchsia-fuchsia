@@ -2,22 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::boot::boot;
-use crate::common::{
-    Boot, Flash, Partition as PartitionTrait, Product as ProductTrait, Unlock, flash_and_reboot,
-    is_locked,
-};
-use crate::error::FfxFastbootError;
-use crate::file_resolver::FileResolver;
-use crate::util::Event;
-
-type Result<T> = std::result::Result<T, FfxFastbootError>;
-use assembly_partitions_config::UploadMethod;
-use ffx_fastboot_interface::fastboot_interface::FastbootInterface;
-use ffx_flash_manifest::v1::{FlashManifest, Partition, Product};
-use ffx_flash_manifest::{ManifestParams, OemFile};
-use futures::try_join;
-use tokio::sync::mpsc::{self, Sender};
+use crate::common::{Partition as PartitionTrait, Product as ProductTrait};
+use ffx_flash_manifest::OemFile;
+use ffx_flash_manifest::v1::{Partition, Product};
 
 impl ProductTrait<Partition> for Product {
     fn name(&self) -> &String {
@@ -55,93 +42,6 @@ impl PartitionTrait for Partition {
     }
 }
 
-impl Flash for FlashManifest {
-    async fn flash<F, T>(
-        &self,
-        messenger: &Sender<Event>,
-        file_resolver: &mut F,
-        fastboot_interface: &mut T,
-        cmd: ManifestParams,
-        ssh_key_upload_method: Option<&UploadMethod>,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        let product = match self.0.iter().find(|product| product.name == cmd.product) {
-            Some(res) => res,
-            None => return Err(FfxFastbootError::MissingProduct(cmd.product.clone())),
-        };
-        if product.requires_unlock && is_locked(fastboot_interface).await? {
-            return Err(FfxFastbootError::UnlockRequired);
-        }
-        flash_and_reboot(
-            messenger,
-            file_resolver,
-            product,
-            fastboot_interface,
-            cmd,
-            ssh_key_upload_method,
-        )
-        .await
-    }
-}
-
-impl Unlock for FlashManifest {}
-
-impl Boot for FlashManifest {
-    async fn boot<F, T>(
-        &self,
-        messenger: Sender<Event>,
-        file_resolver: &mut F,
-        slot: String,
-        fastboot_interface: &mut T,
-        cmd: ManifestParams,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        let product = match self.0.iter().find(|product| product.name == cmd.product) {
-            Some(res) => res,
-            None => return Err(FfxFastbootError::MissingProduct(cmd.product.clone())),
-        };
-        let partitions: Vec<&Partition> = product
-            .partitions
-            .iter()
-            .filter(|p| p.name().ends_with(&format!("_{}", slot)))
-            .collect();
-        let zbi =
-            partitions.iter().find(|p| p.name().contains("zircon")).map(|p| p.file().to_string());
-        let boot_img = partitions
-            .iter()
-            .find(|p| p.name() == format!("boot_{}", slot))
-            .map(|p| p.file().to_string());
-        let vbmeta =
-            partitions.iter().find(|p| p.name().contains("vbmeta")).map(|p| p.file().to_string());
-        match zbi.or(boot_img) {
-            Some(z) => {
-                let (up_client, mut up_server) = mpsc::channel(100);
-                try_join!(boot(up_client, file_resolver, z, vbmeta, fastboot_interface), async {
-                    loop {
-                        match up_server.recv().await {
-                            Some(u) => messenger.send(Event::Upload(u)).await?,
-                            None => {
-                                return Ok(());
-                            }
-                        }
-                    }
-                })?;
-                Ok(())
-            }
-            None => Err(FfxFastbootError::MatchingPartitionsNotFound {
-                slot: slot.clone(),
-                missing: "zbi".to_string(),
-            }),
-        }
-    }
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 // tests
 
@@ -149,9 +49,12 @@ impl Boot for FlashManifest {
 mod test {
     use super::*;
     type Result<T> = std::result::Result<T, anyhow::Error>;
+    use crate::common::Flash;
     use crate::common::vars::{IS_USERSPACE_VAR, LOCKED_VAR, MAX_DOWNLOAD_SIZE_VAR};
     use crate::file_resolver::test::TestResolver;
     use ffx_fastboot_interface::test::setup;
+    use ffx_flash_manifest::ManifestParams;
+    use ffx_flash_manifest::v1::FlashManifest;
     use serde_json::{from_str, json};
     use std::path::PathBuf;
     use tempfile::NamedTempFile;

@@ -6,6 +6,9 @@
 
 #include <endian.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.request/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/ethernet/c/banjo.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
@@ -14,11 +17,13 @@
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/fit/defer.h>
 #include <lib/zircon-internal/align.h>
 #include <lib/zx/time.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
+#include <zircon/syscalls.h>
 
 #include <algorithm>
 #include <array>
@@ -26,6 +31,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -40,6 +46,8 @@
 namespace eth {
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
+namespace fendpoint = fuchsia_hardware_usb_endpoint;
+namespace fusb = fuchsia_hardware_usb;
 
 namespace {
 
@@ -134,10 +142,57 @@ std::optional<uint64_t> IncrementDelayCapped(std::atomic<uint64_t>& delay_us, ui
   return std::nullopt;
 }
 
+zx::result<usb::MappedVmo> ValidateAndMapSingleVmoBuffer(
+    const usb::FidlRequest& request, usb::EndpointClient<Asix88179Ethernet>& ep) {
+  if (!request->data().has_value() || request->data()->size() != 1 ||
+      !request->data()->at(0).vmo_id().has_value()) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  return ep.GetMapped()(*request->data()->at(0).vmo_id());
+}
+
+zx::result<std::span<const uint8_t>> MapAndInvalidateInBuffer(const usb::FidlRequest& request,
+                                                              const usb::MappedVmo& mapped,
+                                                              size_t max_buf_size,
+                                                              size_t transfer_size) {
+  if (!request->data().has_value() || request->data()->size() != 1) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  const auto& region = request->data()->at(0);
+  const size_t reg_offset = region.offset().value_or(0);
+  if (transfer_size > max_buf_size || reg_offset > mapped.size ||
+      transfer_size > mapped.size - reg_offset) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
+  const auto* data =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mapped.addr) + reg_offset);
+  if (transfer_size > 0) {
+    const zx_status_t status =
+        zx_cache_flush(data, transfer_size, ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE);
+    if (status != ZX_OK) {
+      return zx::error(status);
+    }
+  }
+  return zx::ok(std::span<const uint8_t>(data, transfer_size));
+}
+
+size_t TxRequestLength(const usb::FidlRequest& request) {
+  if (!request->data().has_value() || request->data()->empty()) {
+    return 0;
+  }
+  return request->data()->at(0).size().value_or(0);
+}
+
+void ResetTxRequestLength(usb::FidlRequest& request) {
+  if (request->data().has_value() && !request->data()->empty()) {
+    request->data()->at(0).offset(0).size(0);
+  }
+}
+
 }  // namespace
 
 void Asix88179Ethernet::TakeStopCompleterIfDrainedLocked(std::optional<fdf::StopCompleter>& out) {
-  if (stop_completer_.has_value() && in_flight_requests_ == 0 && requeues_in_progress_ == 0 &&
+  if (stop_completer_.has_value() && requeues_in_progress_ == 0 &&
       tx_completions_in_progress_ == 0) {
     ZX_DEBUG_ASSERT(!out.has_value());
     out.emplace(std::move(*stop_completer_));
@@ -257,36 +312,122 @@ zx_status_t Asix88179Ethernet::ConfigureMediumMode() {
   return ConfigureBulkIn(usb_mode, link_speed);
 }
 
-void Asix88179Ethernet::Receive(usb::Request<>& request) {
+zx_status_t Asix88179Ethernet::PrepareInRequest(usb::FidlRequest& request,
+                                                const usb::MappedVmo& mapped,
+                                                size_t expected_size) {
+  if (!request->data().has_value() || request->data()->size() != 1) {
+    fdf::error("Invalid IN request buffer geometry (expected {} bytes)", expected_size);
+    return ZX_ERR_INTERNAL;
+  }
+  if (mapped.size < expected_size) {
+    fdf::error("Invalid IN request buffer size {} (expected at least {} bytes)", mapped.size,
+               expected_size);
+    return ZX_ERR_INTERNAL;
+  }
+  request->data()->at(0).offset(0).size(expected_size);
+  const zx_status_t status = zx_cache_flush(reinterpret_cast<void*>(mapped.addr), expected_size,
+                                            ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE);
+  if (status != ZX_OK) {
+    fdf::error("IN request cache flush/invalidate failed: {}", zx_status_get_string(status));
+    return status;
+  }
+  return ZX_OK;
+}
+
+zx_status_t Asix88179Ethernet::PrepareInRequest(usb::FidlRequest& request,
+                                                usb::EndpointClient<Asix88179Ethernet>& ep,
+                                                size_t expected_size) {
+  zx::result<usb::MappedVmo> mapped = ValidateAndMapSingleVmoBuffer(request, ep);
+  if (mapped.is_error()) {
+    fdf::error("IN request failed to resolve VMO mapping: {}", mapped);
+    return mapped.status_value();
+  }
+  return PrepareInRequest(request, *mapped, expected_size);
+}
+
+void Asix88179Ethernet::OnEndpointUnbind(const char* name, fidl::UnbindInfo info) {
+  bool expected = false;
+  bool was_online = false;
+  eth::BorrowedOperationQueue<> dropped_tx;
+  {
+    fbl::AutoLock lock(&lock_);
+    expected = unbound_;
+    was_online = online_;
+    online_ = false;
+    endpoints_unbound_ = true;
+    while (!pending_usb_transmit_queue_.empty()) {
+      bulk_out_ep_.PutRequest(std::move(pending_usb_transmit_queue_.front()));
+      pending_usb_transmit_queue_.pop_front();
+    }
+    if (!expected) {
+      dropped_tx = std::move(pending_netbuf_queue_);
+      if (!dropped_tx.is_empty()) {
+        tx_completions_in_progress_++;
+      }
+    }
+  }
+
+  if (expected) {
+    fdf::debug("Endpoint {} unbound during stop: {}", name, info.FormatDescription());
+    return;
+  }
+
+  fdf::warn("Endpoint {} unexpectedly unbound: {}", name, info.FormatDescription());
+
+  if (was_online) {
+    fbl::AutoLock ethernet_lock(&ethernet_mutex_);
+    bool is_unbound = false;
+    {
+      fbl::AutoLock lock(&lock_);
+      is_unbound = unbound_;
+    }
+    if (!is_unbound && ifc_.is_valid()) {
+      ifc_.Status(0);
+    }
+  }
+
+  if (!dropped_tx.is_empty()) {
+    dropped_tx.CompleteAll(ZX_ERR_PEER_CLOSED);
+    std::optional<fdf::StopCompleter> stop_completer;
+    {
+      fbl::AutoLock lock(&lock_);
+      if (--tx_completions_in_progress_ == 0) {
+        tx_completions_done_.Broadcast();
+      }
+      TakeStopCompleterIfDrainedLocked(stop_completer);
+    }
+    if (stop_completer.has_value()) {
+      (*stop_completer)(zx::ok());
+    }
+  }
+}
+
+void Asix88179Ethernet::Receive(const usb::FidlRequest& request, const usb::MappedVmo& mapped,
+                                size_t transfer_size) {
   struct ReceiveHeader {
     uint16_t number_packets;
     uint16_t packet_header_offset;
   };
   static_assert(sizeof(ReceiveHeader) == 4);
 
-  const size_t actual = request.request()->response.actual;
-  if (actual > request.request()->size) {
-    fdf::error("RX actual length {} exceeds buffer size {}", actual, request.request()->size);
+  if (transfer_size > kUsbBufferSize) {
+    fdf::error("RX actual length {} exceeds buffer size {}", transfer_size, kUsbBufferSize);
     return;
   }
-  if (actual < sizeof(ReceiveHeader)) {
-    fdf::error("Receive short packet: {} bytes", actual);
-    return;
-  }
-
-  zx_status_t status = request.CacheFlushInvalidate(0, actual);
-  if (status != ZX_OK) {
-    fdf::error("CacheFlushInvalidate failed: {}", zx_status_get_string(status));
+  if (transfer_size < sizeof(ReceiveHeader)) {
+    fdf::error("Receive short packet: {} bytes", transfer_size);
     return;
   }
 
-  uint8_t* read_data = nullptr;
-  status = request.Mmap(reinterpret_cast<void**>(&read_data));
-  if (status != ZX_OK) {
-    fdf::error("mmap failed: {}", zx_status_get_string(status));
+  zx::result<std::span<const uint8_t>> buffer =
+      MapAndInvalidateInBuffer(request, mapped, kUsbBufferSize, transfer_size);
+  if (buffer.is_error()) {
+    fdf::error("RX completion buffer error (transfer_size {}): {}", transfer_size, buffer);
     return;
   }
 
+  const uint8_t* read_data = buffer->data();
+  const size_t actual = buffer->size();
   const size_t header_offset = actual - sizeof(ReceiveHeader);
   ReceiveHeader raw_header = {};
   memcpy(&raw_header, read_data + header_offset, sizeof(raw_header));
@@ -377,55 +518,53 @@ bool Asix88179Ethernet::HandleRecoverableTransferError(const char* tag, uint8_t 
   return false;
 }
 
-void Asix88179Ethernet::ReadComplete(usb_request_t* usb_request) {
-  usb::Request<> request(usb_request, parent_req_size_);
-  const zx_status_t response_status = request.request()->response.status;
+void Asix88179Ethernet::HandleReadCompletion(fendpoint::Completion completion) {
+  if (!completion.request().has_value()) {
+    fdf::error("ReadComplete received completion without request");
+    return;
+  }
+  usb::FidlRequest request(std::move(*completion.request()));
+  zx::result<usb::MappedVmo> mapped = ValidateAndMapSingleVmoBuffer(request, bulk_in_ep_);
+  if (mapped.is_error()) {
+    fdf::error("ReadComplete received malformed request buffer ({}); dropping request", mapped);
+    return;
+  }
+  const zx_status_t response_status = completion.status().value_or(ZX_ERR_INTERNAL);
+  const size_t transfer_size = completion.transfer_size().value_or(0);
 
   if (IsPermanentTransferError(response_status)) {
     fdf::debug("ReadComplete terminal status: {}", zx_status_get_string(response_status));
-    std::optional<fdf::StopCompleter> stop_completer;
-    {
-      fbl::AutoLock lock(&lock_);
-      free_read_pool_.Add(std::move(request));
-      --in_flight_requests_;
-      TakeStopCompleterIfDrainedLocked(stop_completer);
-    }
-    if (stop_completer.has_value()) {
-      (*stop_completer)(zx::ok());
-    }
+    bulk_in_ep_.PutRequest(std::move(request));
     return;
   }
 
-  bool is_unbound = false;
+  bool is_stopped = false;
   {
     fbl::AutoLock lock(&lock_);
-    is_unbound = unbound_;
+    is_stopped = unbound_ || endpoints_unbound_;
   }
 
   bool reset_terminal = false;
-  if (!is_unbound) {
+  if (!is_stopped) {
     if (response_status == ZX_ERR_IO_REFUSED || response_status == ZX_ERR_IO_INVALID) {
       reset_terminal = HandleRecoverableTransferError(
           "ReadComplete", bulk_in_address_, response_status, &rx_endpoint_delay_,
           kEthernetReceiveDelay, kEthernetMaxReceiveDelay);
     } else if (response_status == ZX_OK) {
-      Receive(request);
+      Receive(request, *mapped, transfer_size);
     } else {
       fdf::warn("ReadComplete unexpected status: {}", zx_status_get_string(response_status));
     }
   }
 
-  std::optional<usb::Request<>> request_to_requeue;
-  std::optional<fdf::StopCompleter> stop_completer;
+  std::optional<usb::FidlRequest> request_to_requeue;
   {
     fbl::AutoLock lock(&lock_);
-    if (!unbound_ && online_ && !reset_terminal) {
+    if (!unbound_ && !endpoints_unbound_ && online_ && !reset_terminal) {
       request_to_requeue.emplace(std::move(request));
       requeues_in_progress_++;
     } else {
-      free_read_pool_.Add(std::move(request));
-      --in_flight_requests_;
-      TakeStopCompleterIfDrainedLocked(stop_completer);
+      bulk_in_ep_.PutRequest(std::move(request));
     }
   }
 
@@ -434,67 +573,100 @@ void Asix88179Ethernet::ReadComplete(usb_request_t* usb_request) {
         rx_delay_us > 0) {
       zx::nanosleep(zx::deadline_after(zx::usec(static_cast<int64_t>(rx_delay_us))));
     }
-    usb_request_complete_callback_t complete = {
-        .callback = [](void* ctx, usb_request_t* req) {
-          static_cast<Asix88179Ethernet*>(ctx)->ReadComplete(req);
-        },
-        .ctx = this,
-    };
-    usb_.RequestQueue(request_to_requeue->take(), &complete);
-
-    fbl::AutoLock lock(&lock_);
-    if (--requeues_in_progress_ == 0) {
-      requeues_done_.Broadcast();
+    if (PrepareInRequest(*request_to_requeue, *mapped, kUsbBufferSize) == ZX_OK) {
+      fidl::OneWayStatus status = bulk_in_ep_.QueueRequest(std::move(*request_to_requeue));
+      if (!status.ok()) {
+        bool stopped = false;
+        {
+          fbl::AutoLock lock(&lock_);
+          stopped = unbound_ || endpoints_unbound_;
+        }
+        if (stopped) {
+          fdf::debug("Failed to re-queue bulk IN request after stop/unbind: {}",
+                     status.FormatDescription());
+        } else {
+          fdf::warn("Failed to re-queue bulk IN request: {}", status.FormatDescription());
+        }
+      }
+    } else {
+      bulk_in_ep_.PutRequest(std::move(*request_to_requeue));
     }
-    TakeStopCompleterIfDrainedLocked(stop_completer);
-  }
 
-  if (stop_completer.has_value()) {
-    (*stop_completer)(zx::ok());
-  }
-}
-
-void Asix88179Ethernet::WriteComplete(usb_request_t* usb_request) {
-  usb::Request<> request(usb_request, parent_req_size_);
-  const zx_status_t response_status = request.request()->response.status;
-
-  if (IsPermanentTransferError(response_status)) {
-    fdf::debug("WriteComplete terminal status: {}", zx_status_get_string(response_status));
-    eth::BorrowedOperationQueue<> failed_ops;
     std::optional<fdf::StopCompleter> stop_completer;
     {
       fbl::AutoLock lock(&lock_);
-      free_write_pool_.Add(std::move(request));
-      --in_flight_requests_;
-      --write_requests_in_flight_;
-      if (!unbound_ && write_requests_in_flight_ == 0 && !pending_netbuf_queue_.is_empty()) {
-        failed_ops = std::move(pending_netbuf_queue_);
-        tx_completions_in_progress_++;
-      }
-      TakeStopCompleterIfDrainedLocked(stop_completer);
-    }
-    if (!failed_ops.is_empty()) {
-      failed_ops.CompleteAll(ZX_ERR_UNAVAILABLE);
-      fbl::AutoLock lock(&lock_);
-      if (--tx_completions_in_progress_ == 0) {
-        tx_completions_done_.Broadcast();
+      if (--requeues_in_progress_ == 0) {
+        requeues_done_.Broadcast();
       }
       TakeStopCompleterIfDrainedLocked(stop_completer);
     }
     if (stop_completer.has_value()) {
       (*stop_completer)(zx::ok());
     }
+  }
+}
+
+void Asix88179Ethernet::ReadComplete(std::vector<fendpoint::Completion> completions) {
+  for (fendpoint::Completion& completion : completions) {
+    HandleReadCompletion(std::move(completion));
+  }
+}
+
+void Asix88179Ethernet::FinishDroppedWriteRequest() {
+  eth::BorrowedOperationQueue<> failed_ops;
+  std::optional<fdf::StopCompleter> stop_completer;
+  {
+    fbl::AutoLock lock(&lock_);
+    --write_requests_in_flight_;
+    if (!unbound_ && !endpoints_unbound_ && write_requests_in_flight_ == 0 &&
+        !pending_netbuf_queue_.is_empty()) {
+      failed_ops = std::move(pending_netbuf_queue_);
+      tx_completions_in_progress_++;
+    }
+    TakeStopCompleterIfDrainedLocked(stop_completer);
+  }
+  if (!failed_ops.is_empty()) {
+    failed_ops.CompleteAll(ZX_ERR_UNAVAILABLE);
+    fbl::AutoLock lock(&lock_);
+    if (--tx_completions_in_progress_ == 0) {
+      tx_completions_done_.Broadcast();
+    }
+    TakeStopCompleterIfDrainedLocked(stop_completer);
+  }
+  if (stop_completer.has_value()) {
+    (*stop_completer)(zx::ok());
+  }
+}
+
+void Asix88179Ethernet::HandleWriteCompletion(fendpoint::Completion completion) {
+  if (!completion.request().has_value()) {
+    fdf::error("WriteComplete received completion without request");
+    return;
+  }
+  usb::FidlRequest request(std::move(*completion.request()));
+  if (zx::result<usb::MappedVmo> mapped = ValidateAndMapSingleVmoBuffer(request, bulk_out_ep_);
+      mapped.is_error()) {
+    fdf::error("WriteComplete received malformed request buffer ({}); dropping request", mapped);
+    FinishDroppedWriteRequest();
+    return;
+  }
+  const zx_status_t response_status = completion.status().value_or(ZX_ERR_INTERNAL);
+
+  if (IsPermanentTransferError(response_status)) {
+    fdf::debug("WriteComplete terminal status: {}", zx_status_get_string(response_status));
+    bulk_out_ep_.PutRequest(std::move(request));
+    FinishDroppedWriteRequest();
     return;
   }
 
-  bool is_unbound = false;
+  bool is_stopped = false;
   {
     fbl::AutoLock lock(&lock_);
-    is_unbound = unbound_;
+    is_stopped = unbound_ || endpoints_unbound_;
   }
 
   bool reset_terminal = false;
-  if (!is_unbound) {
+  if (!is_stopped) {
     if (response_status == ZX_ERR_IO_REFUSED || response_status == ZX_ERR_IO_INVALID) {
       reset_terminal = HandleRecoverableTransferError(
           "WriteComplete", bulk_out_address_, response_status, &tx_endpoint_delay_,
@@ -504,26 +676,24 @@ void Asix88179Ethernet::WriteComplete(usb_request_t* usb_request) {
     }
   }
 
-  std::optional<usb::Request<>> next;
+  std::optional<usb::FidlRequest> next;
   eth::BorrowedOperationQueue<> ok_ops;
   eth::BorrowedOperationQueue<> err_ops;
   zx_status_t err_status = ZX_ERR_INTERNAL;
-  std::optional<fdf::StopCompleter> stop_completer;
   {
     fbl::AutoLock lock(&lock_);
-    if (unbound_ || reset_terminal) {
-      free_write_pool_.Add(std::move(request));
-      --in_flight_requests_;
+    if (unbound_ || endpoints_unbound_ || reset_terminal) {
+      bulk_out_ep_.PutRequest(std::move(request));
       --write_requests_in_flight_;
-      if (!unbound_ && write_requests_in_flight_ == 0 && !pending_netbuf_queue_.is_empty()) {
+      if (!unbound_ && !endpoints_unbound_ && write_requests_in_flight_ == 0 &&
+          !pending_netbuf_queue_.is_empty()) {
         err_ops = std::move(pending_netbuf_queue_);
         err_status = ZX_ERR_UNAVAILABLE;
         tx_completions_in_progress_++;
       }
-      TakeStopCompleterIfDrainedLocked(stop_completer);
     } else {
       // If there are pending netbuf packets, add as many as possible to the request.
-      request.request()->header.length = 0;
+      ResetTxRequestLength(request);
       int count = 0;
       while (auto netbuf_opt = pending_netbuf_queue_.pop()) {
         auto netbuf = std::move(*netbuf_opt);
@@ -548,48 +718,77 @@ void Asix88179Ethernet::WriteComplete(usb_request_t* usb_request) {
         count++;
       }
 
-      if (request.request()->header.length > 0) {
-        pending_usb_transmit_queue_.push(std::move(request));
+      if (TxRequestLength(request) > 0) {
+        pending_usb_transmit_queue_.push_back(std::move(request));
       } else {
-        free_write_pool_.Add(std::move(request));
+        bulk_out_ep_.PutRequest(std::move(request));
       }
 
-      next = pending_usb_transmit_queue_.pop();
-      if (next.has_value()) {
+      if (!pending_usb_transmit_queue_.empty()) {
+        next.emplace(std::move(pending_usb_transmit_queue_.front()));
+        pending_usb_transmit_queue_.pop_front();
         requeues_in_progress_++;
       } else {
-        --in_flight_requests_;
         --write_requests_in_flight_;
       }
       if (!ok_ops.is_empty() || !err_ops.is_empty()) {
         tx_completions_in_progress_++;
       }
-      TakeStopCompleterIfDrainedLocked(stop_completer);
     }
   }
 
+  std::optional<fdf::StopCompleter> stop_completer;
+  zx_status_t send_status = ZX_OK;
   if (next.has_value()) {
     if (const uint64_t tx_delay_us = tx_endpoint_delay_.load(std::memory_order_relaxed);
         tx_delay_us > 0) {
       zx::nanosleep(zx::deadline_after(zx::usec(static_cast<int64_t>(tx_delay_us))));
     }
-    usb_request_complete_callback_t complete = {
-        .callback = [](void* ctx, usb_request_t* req) {
-          static_cast<Asix88179Ethernet*>(ctx)->WriteComplete(req);
-        },
-        .ctx = this,
-    };
-    usb_.RequestQueue(next->take(), &complete);
-
-    fbl::AutoLock lock(&lock_);
-    if (--requeues_in_progress_ == 0) {
-      requeues_done_.Broadcast();
+    fidl::OneWayStatus queue_status = bulk_out_ep_.QueueRequest(std::move(*next));
+    if (!queue_status.ok()) {
+      // EndpointClient::QueueRequest has already returned |*next| to the free pool.
+      send_status = queue_status.status();
+      bool stopped = false;
+      {
+        fbl::AutoLock lock(&lock_);
+        stopped = unbound_ || endpoints_unbound_;
+      }
+      if (stopped) {
+        fdf::debug("Bulk OUT QueueRequest failed after stop/unbind: {}",
+                   queue_status.FormatDescription());
+      } else {
+        fdf::warn("Bulk OUT QueueRequest failed: {}", queue_status.FormatDescription());
+      }
     }
-    TakeStopCompleterIfDrainedLocked(stop_completer);
+
+    eth::BorrowedOperationQueue<> stranded_ops;
+    {
+      fbl::AutoLock lock(&lock_);
+      if (!queue_status.ok()) {
+        --write_requests_in_flight_;
+        if (!unbound_ && !endpoints_unbound_ && write_requests_in_flight_ == 0 &&
+            !pending_netbuf_queue_.is_empty()) {
+          stranded_ops = std::move(pending_netbuf_queue_);
+          tx_completions_in_progress_++;
+        }
+      }
+      if (--requeues_in_progress_ == 0) {
+        requeues_done_.Broadcast();
+      }
+      TakeStopCompleterIfDrainedLocked(stop_completer);
+    }
+    if (!stranded_ops.is_empty()) {
+      stranded_ops.CompleteAll(ZX_ERR_UNAVAILABLE);
+      fbl::AutoLock lock(&lock_);
+      if (--tx_completions_in_progress_ == 0) {
+        tx_completions_done_.Broadcast();
+      }
+      TakeStopCompleterIfDrainedLocked(stop_completer);
+    }
   }
 
   if (!ok_ops.is_empty() || !err_ops.is_empty()) {
-    ok_ops.CompleteAll(ZX_OK);
+    ok_ops.CompleteAll(send_status);
     err_ops.CompleteAll(err_status);
     fbl::AutoLock lock(&lock_);
     if (--tx_completions_in_progress_ == 0) {
@@ -606,7 +805,7 @@ void Asix88179Ethernet::WriteComplete(usb_request_t* usb_request) {
 void Asix88179Ethernet::NotifyOfflineOnTerminalInterrupt() {
   {
     fbl::AutoLock lock(&lock_);
-    if (unbound_ || !online_) {
+    if (unbound_ || endpoints_unbound_ || !online_) {
       return;
     }
   }
@@ -614,7 +813,7 @@ void Asix88179Ethernet::NotifyOfflineOnTerminalInterrupt() {
   bool notify = false;
   {
     fbl::AutoLock lock(&lock_);
-    if (!unbound_ && online_) {
+    if (!unbound_ && !endpoints_unbound_ && online_) {
       online_ = false;
       notify = true;
     }
@@ -624,50 +823,58 @@ void Asix88179Ethernet::NotifyOfflineOnTerminalInterrupt() {
   }
 }
 
-void Asix88179Ethernet::InterruptComplete(usb_request_t* usb_request) {
-  usb::Request<> request(usb_request, parent_req_size_);
-  const zx_status_t response_status = request.request()->response.status;
+void Asix88179Ethernet::WriteComplete(std::vector<fendpoint::Completion> completions) {
+  for (fendpoint::Completion& completion : completions) {
+    HandleWriteCompletion(std::move(completion));
+  }
+}
+
+void Asix88179Ethernet::HandleInterruptCompletion(fendpoint::Completion completion) {
+  if (!completion.request().has_value()) {
+    fdf::error("InterruptComplete received completion without request");
+    return;
+  }
+  usb::FidlRequest request(std::move(*completion.request()));
+  zx::result<usb::MappedVmo> mapped = ValidateAndMapSingleVmoBuffer(request, intr_ep_);
+  if (mapped.is_error()) {
+    fdf::error("InterruptComplete received malformed request buffer ({}); dropping request",
+               mapped);
+    NotifyOfflineOnTerminalInterrupt();
+    return;
+  }
+  const zx_status_t response_status = completion.status().value_or(ZX_ERR_INTERNAL);
+  const size_t transfer_size = completion.transfer_size().value_or(0);
 
   if (IsPermanentTransferError(response_status)) {
     fdf::debug("InterruptComplete terminal status: {}", zx_status_get_string(response_status));
     NotifyOfflineOnTerminalInterrupt();
-    std::optional<fdf::StopCompleter> stop_completer;
-    {
-      fbl::AutoLock lock(&lock_);
-      free_interrupt_pool_.Add(std::move(request));
-      --in_flight_requests_;
-      TakeStopCompleterIfDrainedLocked(stop_completer);
-    }
-    if (stop_completer.has_value()) {
-      (*stop_completer)(zx::ok());
-    }
+    intr_ep_.PutRequest(std::move(request));
     return;
   }
 
-  bool is_unbound = false;
+  bool is_stopped = false;
   bool was_online = false;
   {
     fbl::AutoLock lock(&lock_);
-    is_unbound = unbound_;
+    is_stopped = unbound_ || endpoints_unbound_;
     was_online = online_;
   }
 
   bool have_status = false;
   bool new_online = false;
   bool reset_terminal = false;
-  if (!is_unbound) {
+  if (!is_stopped) {
     if (response_status == ZX_ERR_IO_REFUSED || response_status == ZX_ERR_IO_INVALID) {
       reset_terminal =
           HandleRecoverableTransferError("InterruptComplete", interrupt_address_, response_status);
-    } else if (response_status == ZX_OK &&
-               request.request()->response.actual == kInterruptRequestSize) {
-      uint8_t status[kInterruptRequestSize] = {};
-      if (zx::result<size_t> res = request.CachedCopyFrom(status, sizeof(status), 0);
-          res.is_ok() && *res == kInterruptRequestSize) {
+    } else if (response_status == ZX_OK && transfer_size == kInterruptRequestSize) {
+      zx::result<std::span<const uint8_t>> buffer =
+          MapAndInvalidateInBuffer(request, *mapped, kInterruptRequestSize, transfer_size);
+      if (buffer.is_ok()) {
         have_status = true;
-        new_online = (status[2] & 1u) != 0;
+        new_online = ((*buffer)[2] & 1u) != 0;
       } else {
-        fdf::error("InterruptComplete CachedCopyFrom failed: {}", res.status_string());
+        fdf::error("InterruptComplete failed to read status buffer: {}", buffer);
       }
     } else if (response_status != ZX_OK) {
       fdf::warn("InterruptComplete unexpected status: {}", zx_status_get_string(response_status));
@@ -675,8 +882,8 @@ void Asix88179Ethernet::InterruptComplete(usb_request_t* usb_request) {
   }
 
   bool notify_status = false;
-  std::vector<usb::Request<>> reads_to_queue;
-  if (!is_unbound && have_status) {
+  std::vector<usb::FidlRequest> reads_to_queue;
+  if (!is_stopped && have_status) {
     if (new_online && !was_online) {
       zx_status_t mode_status = ZX_OK;
       {
@@ -684,15 +891,13 @@ void Asix88179Ethernet::InterruptComplete(usb_request_t* usb_request) {
         mode_status = ConfigureMediumMode();
       }
       if (mode_status == ZX_OK) {
-        const size_t request_length = usb::Request<>::RequestSize(parent_req_size_);
         {
           fbl::AutoLock lock(&lock_);
-          if (!unbound_) {
+          if (!unbound_ && !endpoints_unbound_) {
             online_ = true;
-            while (auto pending_request = free_read_pool_.Get(request_length)) {
+            while (std::optional<usb::FidlRequest> pending_request = bulk_in_ep_.GetRequest()) {
               reads_to_queue.push_back(std::move(*pending_request));
             }
-            in_flight_requests_ += reads_to_queue.size();
             requeues_in_progress_ += reads_to_queue.size();
             notify_status = true;
           }
@@ -704,7 +909,7 @@ void Asix88179Ethernet::InterruptComplete(usb_request_t* usb_request) {
     } else if (!new_online && was_online) {
       {
         fbl::AutoLock lock(&lock_);
-        if (!unbound_) {
+        if (!unbound_ && !endpoints_unbound_) {
           online_ = false;
           notify_status = true;
         }
@@ -715,21 +920,40 @@ void Asix88179Ethernet::InterruptComplete(usb_request_t* usb_request) {
     }
   }
 
+  std::optional<fdf::StopCompleter> stop_completer;
   if (!reads_to_queue.empty()) {
-    usb_request_complete_callback_t read_complete = {
-        .callback = [](void* ctx, usb_request_t* req) {
-          static_cast<Asix88179Ethernet*>(ctx)->ReadComplete(req);
-        },
-        .ctx = this,
-    };
-    for (auto& read_req : reads_to_queue) {
-      usb_.RequestQueue(read_req.take(), &read_complete);
+    const size_t popped_reads = reads_to_queue.size();
+    std::vector<usb::FidlRequest> valid_reads;
+    valid_reads.reserve(popped_reads);
+    for (usb::FidlRequest& read_req : reads_to_queue) {
+      if (PrepareInRequest(read_req, bulk_in_ep_, kUsbBufferSize) == ZX_OK) {
+        valid_reads.push_back(std::move(read_req));
+      } else {
+        bulk_in_ep_.PutRequest(std::move(read_req));
+      }
+    }
+    if (!valid_reads.empty()) {
+      fidl::OneWayStatus status = bulk_in_ep_.QueueRequests(std::move(valid_reads));
+      if (!status.ok()) {
+        bool stopped = false;
+        {
+          fbl::AutoLock lock(&lock_);
+          stopped = unbound_ || endpoints_unbound_;
+        }
+        if (stopped) {
+          fdf::debug("Failed to queue bulk IN requests after stop/unbind: {}",
+                     status.FormatDescription());
+        } else {
+          fdf::warn("Failed to queue bulk IN requests: {}", status.FormatDescription());
+        }
+      }
     }
     fbl::AutoLock lock(&lock_);
-    requeues_in_progress_ -= reads_to_queue.size();
+    requeues_in_progress_ -= popped_reads;
     if (requeues_in_progress_ == 0) {
       requeues_done_.Broadcast();
     }
+    TakeStopCompleterIfDrainedLocked(stop_completer);
   }
 
   if (notify_status) {
@@ -750,28 +974,36 @@ void Asix88179Ethernet::InterruptComplete(usb_request_t* usb_request) {
     NotifyOfflineOnTerminalInterrupt();
   }
 
-  std::optional<usb::Request<>> intr_to_requeue;
-  std::optional<fdf::StopCompleter> stop_completer;
+  std::optional<usb::FidlRequest> intr_to_requeue;
   {
     fbl::AutoLock lock(&lock_);
-    if (!unbound_ && !reset_terminal) {
+    if (!unbound_ && !endpoints_unbound_ && !reset_terminal) {
       intr_to_requeue.emplace(std::move(request));
       requeues_in_progress_++;
     } else {
-      free_interrupt_pool_.Add(std::move(request));
-      --in_flight_requests_;
-      TakeStopCompleterIfDrainedLocked(stop_completer);
+      intr_ep_.PutRequest(std::move(request));
     }
   }
 
   if (intr_to_requeue.has_value()) {
-    usb_request_complete_callback_t intr_complete = {
-        .callback = [](void* ctx, usb_request_t* req) {
-          static_cast<Asix88179Ethernet*>(ctx)->InterruptComplete(req);
-        },
-        .ctx = this,
-    };
-    usb_.RequestQueue(intr_to_requeue->take(), &intr_complete);
+    if (PrepareInRequest(*intr_to_requeue, *mapped, kInterruptRequestSize) == ZX_OK) {
+      fidl::OneWayStatus status = intr_ep_.QueueRequest(std::move(*intr_to_requeue));
+      if (!status.ok()) {
+        bool stopped = false;
+        {
+          fbl::AutoLock lock(&lock_);
+          stopped = unbound_ || endpoints_unbound_;
+        }
+        if (stopped) {
+          fdf::debug("Failed to re-queue interrupt request after stop/unbind: {}",
+                     status.FormatDescription());
+        } else {
+          fdf::warn("Failed to re-queue interrupt request: {}", status.FormatDescription());
+        }
+      }
+    } else {
+      intr_ep_.PutRequest(std::move(*intr_to_requeue));
+    }
 
     fbl::AutoLock lock(&lock_);
     if (--requeues_in_progress_ == 0) {
@@ -785,35 +1017,51 @@ void Asix88179Ethernet::InterruptComplete(usb_request_t* usb_request) {
   }
 }
 
+void Asix88179Ethernet::InterruptComplete(std::vector<fendpoint::Completion> completions) {
+  for (fendpoint::Completion& completion : completions) {
+    HandleInterruptCompletion(std::move(completion));
+  }
+}
+
 void Asix88179Ethernet::QueueInterruptRequests() {
-  std::vector<usb::Request<>> requests;
-  const size_t request_size = usb::Request<>::RequestSize(parent_req_size_);
+  std::vector<usb::FidlRequest> requests;
   {
     fbl::AutoLock lock(&lock_);
-    if (unbound_) {
+    if (unbound_ || endpoints_unbound_) {
       return;
     }
-    while (auto req = free_interrupt_pool_.Get(request_size)) {
+    while (std::optional<usb::FidlRequest> req = intr_ep_.GetRequest()) {
       requests.push_back(std::move(*req));
     }
-    in_flight_requests_ += requests.size();
     requeues_in_progress_ += requests.size();
   }
 
-  usb_request_complete_callback_t complete = {
-      .callback = [](void* ctx, usb_request_t* request) {
-        static_cast<Asix88179Ethernet*>(ctx)->InterruptComplete(request);
-      },
-      .ctx = this,
-  };
-  for (auto& req : requests) {
-    usb_.RequestQueue(req.take(), &complete);
+  const size_t popped_count = requests.size();
+  if (popped_count == 0) {
+    return;
+  }
+
+  std::vector<usb::FidlRequest> valid_requests;
+  valid_requests.reserve(popped_count);
+  for (usb::FidlRequest& req : requests) {
+    if (PrepareInRequest(req, intr_ep_, kInterruptRequestSize) == ZX_OK) {
+      valid_requests.push_back(std::move(req));
+    } else {
+      intr_ep_.PutRequest(std::move(req));
+    }
+  }
+
+  if (!valid_requests.empty()) {
+    fidl::OneWayStatus status = intr_ep_.QueueRequests(std::move(valid_requests));
+    if (!status.ok()) {
+      fdf::warn("Failed to queue interrupt requests: {}", status.FormatDescription());
+    }
   }
 
   std::optional<fdf::StopCompleter> stop_completer;
-  if (!requests.empty()) {
+  {
     fbl::AutoLock lock(&lock_);
-    requeues_in_progress_ -= requests.size();
+    requeues_in_progress_ -= popped_count;
     if (requeues_in_progress_ == 0) {
       requeues_done_.Broadcast();
     }
@@ -824,10 +1072,29 @@ void Asix88179Ethernet::QueueInterruptRequests() {
   }
 }
 
-zx_status_t Asix88179Ethernet::RequestAppend(usb::Request<>& request,
+zx_status_t Asix88179Ethernet::RequestAppend(usb::FidlRequest& request,
                                              const eth::BorrowedOperation<>& netbuf) {
-  const size_t prev_offset = request.request()->header.length;
-  const zx_off_t offset = ZX_ALIGN(prev_offset, 4);
+  if (!request->data().has_value() || request->data()->size() != 1 ||
+      !request->data()->at(0).vmo_id().has_value()) {
+    fdf::error("TX request missing VMO buffer");
+    return ZX_ERR_INTERNAL;
+  }
+
+  auto& region = request->data()->at(0);
+  const uint64_t vmo_id = *region.vmo_id();
+  zx::result<usb::MappedVmo> mapped = bulk_out_ep_.GetMapped()(vmo_id);
+  if (mapped.is_error()) {
+    fdf::error("TX failed to resolve VMO mapping: {}", mapped);
+    return mapped.status_value();
+  }
+
+  const size_t max_buf_size = std::min(kUsbBufferSize, mapped->size);
+  const size_t prev_offset = region.size().value_or(0);
+  if (prev_offset > max_buf_size) {
+    return ZX_ERR_INTERNAL;
+  }
+
+  const size_t offset = ZX_ALIGN(prev_offset, 4);
   const size_t data_size = netbuf.operation()->data_size;
 
   struct {
@@ -837,36 +1104,30 @@ zx_status_t Asix88179Ethernet::RequestAppend(usb::Request<>& request,
       .transmit_length = htole16(static_cast<uint16_t>(data_size)),
       .unused = {},
   };
+  static_assert(sizeof(header) == 8);
 
-  if (offset + sizeof(header) + data_size > kUsbBufferSize) {
+  if (offset > max_buf_size || sizeof(header) > max_buf_size - offset ||
+      data_size > max_buf_size - offset - sizeof(header)) {
     return ZX_ERR_BUFFER_TOO_SMALL;
   }
 
+  auto* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped->addr));
   if (offset > prev_offset) {
-    constexpr uint8_t kZeroPad[4] = {};
-    const size_t pad_length = offset - prev_offset;
-    ssize_t copied = request.CopyTo(kZeroPad, pad_length, prev_offset);
-    if (std::cmp_not_equal(copied, pad_length)) {
-      return ZX_ERR_IO;
-    }
+    std::memset(dst + prev_offset, 0, offset - prev_offset);
+  }
+  std::memcpy(dst + offset, &header, sizeof(header));
+  if (data_size > 0) {
+    std::memcpy(dst + offset + sizeof(header), netbuf.operation()->data_buffer, data_size);
   }
 
-  ssize_t copied = request.CopyTo(&header, sizeof(header), offset);
-  if (std::cmp_not_equal(copied, sizeof(header))) {
-    return ZX_ERR_IO;
-  }
-  if (data_size > 0) {
-    copied = request.CopyTo(netbuf.operation()->data_buffer, data_size, offset + sizeof(header));
-    if (std::cmp_not_equal(copied, data_size)) {
-      return ZX_ERR_IO;
-    }
-  }
   const size_t new_length = offset + sizeof(header) + data_size;
-  zx_status_t status = request.CacheFlush(prev_offset, new_length - prev_offset);
-  if (status != ZX_OK) {
-    return status;
+  const zx_status_t flush_status =
+      zx_cache_flush(dst + prev_offset, new_length - prev_offset, ZX_CACHE_FLUSH_DATA);
+  if (flush_status != ZX_OK) {
+    fdf::error("TX cache flush failed: {}", zx_status_get_string(flush_status));
+    return flush_status;
   }
-  request.request()->header.length = new_length;
+  region.offset(0).size(new_length);
 
   return ZX_OK;
 }
@@ -886,13 +1147,12 @@ void Asix88179Ethernet::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t*
     return;
   }
 
-  std::optional<usb::Request<>> request_to_queue;
+  std::optional<usb::FidlRequest> request_to_queue;
   zx_status_t op_status = ZX_OK;
   bool complete_op = false;
-  const size_t request_size = usb::Request<>::RequestSize(parent_req_size_);
   {
     fbl::AutoLock lock(&lock_);
-    if (unbound_) {
+    if (unbound_ || endpoints_unbound_) {
       lock.release();
       op.Complete(ZX_ERR_PEER_CLOSED);
       return;
@@ -903,16 +1163,18 @@ void Asix88179Ethernet::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t*
       return;
     }
 
-    std::optional<usb::Request<>> request = pending_usb_transmit_queue_.pop_last();
-    if (request.has_value()) {
+    std::optional<usb::FidlRequest> request;
+    if (!pending_usb_transmit_queue_.empty()) {
+      request.emplace(std::move(pending_usb_transmit_queue_.back()));
+      pending_usb_transmit_queue_.pop_back();
       // If the pending queue is not empty try to append to the last queued request.
       const zx_status_t append_status = RequestAppend(*request, op);
       if (append_status == ZX_ERR_BUFFER_TOO_SMALL) {
-        pending_usb_transmit_queue_.push(std::move(*request));
+        pending_usb_transmit_queue_.push_back(std::move(*request));
         request.reset();
       } else if (append_status != ZX_OK) {
         // Keep previously buffered frames intact in pending_usb_transmit_queue_.
-        pending_usb_transmit_queue_.push(std::move(*request));
+        pending_usb_transmit_queue_.push_back(std::move(*request));
         request.reset();
         fdf::error("append failed, length {}: {}", length, zx_status_get_string(append_status));
         op_status = ZX_ERR_INTERNAL;
@@ -922,16 +1184,20 @@ void Asix88179Ethernet::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t*
     }
 
     if (!complete_op && !request.has_value()) {
-      // Grab a fresh request from the free write pool and append the packet.
-      request = free_write_pool_.Get(request_size);
-      if (!request.has_value()) {
+      // Grab a fresh request from the bulk OUT pool and append the packet.
+      if (std::optional<usb::FidlRequest> free_req = bulk_out_ep_.GetRequest();
+          free_req.has_value()) {
+        request.emplace(std::move(*free_req));
+      } else {
         pending_netbuf_queue_.push(std::move(op));
         return;
       }
-      request->request()->header.length = 0;
+      ResetTxRequestLength(*request);
       if (zx_status_t status = RequestAppend(*request, op); status != ZX_OK) {
         fdf::error("append failed, length {}: {}", length, zx_status_get_string(status));
-        free_write_pool_.Add(std::move(*request));
+        if (ValidateAndMapSingleVmoBuffer(*request, bulk_out_ep_).is_ok()) {
+          bulk_out_ep_.PutRequest(std::move(*request));
+        }
         request.reset();
         op_status = ZX_ERR_INTERNAL;
         complete_op = true;
@@ -940,13 +1206,13 @@ void Asix88179Ethernet::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t*
     }
 
     if (!complete_op && request.has_value()) {
-      const bool was_transmit_empty = pending_usb_transmit_queue_.is_empty();
-      pending_usb_transmit_queue_.push(std::move(*request));
+      const bool was_transmit_empty = pending_usb_transmit_queue_.empty();
+      pending_usb_transmit_queue_.push_back(std::move(*request));
       complete_op = true;
       tx_completions_in_progress_++;
       if (!((options & ETHERNET_TX_OPT_MORE) && was_transmit_empty)) {
-        request_to_queue = pending_usb_transmit_queue_.pop();
-        in_flight_requests_++;
+        request_to_queue.emplace(std::move(pending_usb_transmit_queue_.front()));
+        pending_usb_transmit_queue_.pop_front();
         write_requests_in_flight_++;
         requeues_in_progress_++;
       }
@@ -958,17 +1224,51 @@ void Asix88179Ethernet::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t*
         tx_delay_us > 0) {
       zx::nanosleep(zx::deadline_after(zx::usec(static_cast<int64_t>(tx_delay_us))));
     }
-    usb_request_complete_callback_t complete = {
-        .callback = [](void* ctx, usb_request_t* req) {
-          static_cast<Asix88179Ethernet*>(ctx)->WriteComplete(req);
-        },
-        .ctx = this,
-    };
-    usb_.RequestQueue(request_to_queue->take(), &complete);
+    fidl::OneWayStatus queue_status = bulk_out_ep_.QueueRequest(std::move(*request_to_queue));
+    if (!queue_status.ok()) {
+      // EndpointClient::QueueRequest has already returned |*request_to_queue| to the free pool.
+      op_status = queue_status.status();
+      bool stopped = false;
+      {
+        fbl::AutoLock lock(&lock_);
+        stopped = unbound_ || endpoints_unbound_;
+      }
+      if (stopped) {
+        fdf::debug("Bulk OUT QueueRequest failed after stop/unbind: {}",
+                   queue_status.FormatDescription());
+      } else {
+        fdf::warn("Bulk OUT QueueRequest failed: {}", queue_status.FormatDescription());
+      }
+    }
 
-    fbl::AutoLock lock(&lock_);
-    if (--requeues_in_progress_ == 0) {
-      requeues_done_.Broadcast();
+    eth::BorrowedOperationQueue<> stranded_ops;
+    {
+      fbl::AutoLock lock(&lock_);
+      if (!queue_status.ok()) {
+        --write_requests_in_flight_;
+        if (!unbound_ && !endpoints_unbound_ && write_requests_in_flight_ == 0 &&
+            !pending_netbuf_queue_.is_empty()) {
+          stranded_ops = std::move(pending_netbuf_queue_);
+          tx_completions_in_progress_++;
+        }
+      }
+      if (--requeues_in_progress_ == 0) {
+        requeues_done_.Broadcast();
+      }
+    }
+    if (!stranded_ops.is_empty()) {
+      stranded_ops.CompleteAll(ZX_ERR_UNAVAILABLE);
+      std::optional<fdf::StopCompleter> stop_completer;
+      {
+        fbl::AutoLock lock(&lock_);
+        if (--tx_completions_in_progress_ == 0) {
+          tx_completions_done_.Broadcast();
+        }
+        TakeStopCompleterIfDrainedLocked(stop_completer);
+      }
+      if (stop_completer.has_value()) {
+        (*stop_completer)(zx::ok());
+      }
     }
   }
 
@@ -1011,8 +1311,9 @@ void Asix88179Ethernet::EthernetImplStop() {
   {
     fbl::AutoLock lock(&lock_);
     pending_tx = std::move(pending_netbuf_queue_);
-    while (auto req = pending_usb_transmit_queue_.pop()) {
-      free_write_pool_.Add(std::move(*req));
+    while (!pending_usb_transmit_queue_.empty()) {
+      bulk_out_ep_.PutRequest(std::move(pending_usb_transmit_queue_.front()));
+      pending_usb_transmit_queue_.pop_front();
     }
     while (tx_completions_in_progress_ > 0) {
       tx_completions_done_.Wait(&lock_);
@@ -1035,7 +1336,7 @@ zx_status_t Asix88179Ethernet::EthernetImplStart(const ethernet_ifc_protocol_t* 
   bool online = false;
   {
     fbl::AutoLock lock(&lock_);
-    if (unbound_) {
+    if (unbound_ || endpoints_unbound_) {
       return ZX_ERR_PEER_CLOSED;
     }
     online = online_;
@@ -1305,6 +1606,12 @@ zx::result<> Asix88179Ethernet::Start(fdf::DriverContext context) {
     return zx::error(ZX_ERR_PROTOCOL_NOT_SUPPORTED);
   }
 
+  zx::result<fidl::ClientEnd<fusb::Usb>> usb_fidl = incoming->Connect<fusb::UsbService::Device>();
+  if (usb_fidl.is_error()) {
+    fdf::error("Failed to connect to USB FIDL service: {}", usb_fidl);
+    return usb_fidl.take_error();
+  }
+
   // Find our endpoints.
   std::optional<usb::InterfaceList> usb_interface_list;
   zx_status_t status = usb::InterfaceList::Create(usb_, /*skip_alt=*/true, &usb_interface_list);
@@ -1352,40 +1659,46 @@ zx::result<> Asix88179Ethernet::Start(fdf::DriverContext context) {
   bulk_in_address_ = bulk_in_address;
   bulk_out_address_ = bulk_out_address;
   interrupt_address_ = interrupt_address;
-  parent_req_size_ = usb_.GetRequestSize();
 
-  {
-    fbl::AutoLock lock(&lock_);
-    for (size_t i = 0; i < kReadRequestCount; i++) {
-      std::optional<usb::Request<>> request;
-      status = usb::Request<>::Alloc(&request, kUsbBufferSize, bulk_in_address_, parent_req_size_);
-      if (status != ZX_OK || !request.has_value()) {
-        fdf::error("allocating reads failed: {}", zx_status_get_string(status));
-        return zx::error(status != ZX_OK ? status : ZX_ERR_NO_MEMORY);
-      }
-      free_read_pool_.Add(std::move(*request));
-    }
+  auto close_endpoints = fit::defer([this]() {
+    intr_ep_.Close();
+    bulk_in_ep_.Close();
+    bulk_out_ep_.Close();
+  });
 
-    for (size_t i = 0; i < kWriteRequestCount; i++) {
-      std::optional<usb::Request<>> request;
-      status = usb::Request<>::Alloc(&request, kUsbBufferSize, bulk_out_address_, parent_req_size_);
-      if (status != ZX_OK || !request.has_value()) {
-        fdf::error("allocating writes failed: {}", zx_status_get_string(status));
-        return zx::error(status != ZX_OK ? status : ZX_ERR_NO_MEMORY);
-      }
-      free_write_pool_.Add(std::move(*request));
+  auto init_ep = [this, &usb_fidl](usb::EndpointClient<Asix88179Ethernet>& ep, uint8_t addr,
+                                   const char* name, size_t req_count,
+                                   size_t req_size) -> zx::result<> {
+    const zx_status_t ep_status = ep.Init(addr, *usb_fidl, dispatcher());
+    if (ep_status != ZX_OK) {
+      fdf::error("Failed to init {} endpoint (0x{:02x}): {}", name, addr,
+                 zx_status_get_string(ep_status));
+      return zx::error(ep_status);
     }
+    ep.SetOnUnbind([this, name](fidl::UnbindInfo info) { OnEndpointUnbind(name, info); });
+    const size_t actual = ep.AddRequests(req_count, req_size);
+    if (actual != req_count) {
+      fdf::error("Failed to allocate {} requests for {} endpoint (got {})", req_count, name,
+                 actual);
+      return zx::error(ZX_ERR_NO_MEMORY);
+    }
+    return zx::ok();
+  };
 
-    for (size_t i = 0; i < kInterruptRequestCount; i++) {
-      std::optional<usb::Request<>> request;
-      status = usb::Request<>::Alloc(&request, kInterruptRequestSize, interrupt_address_,
-                                     parent_req_size_);
-      if (status != ZX_OK || !request.has_value()) {
-        fdf::error("allocating interrupt failed: {}", zx_status_get_string(status));
-        return zx::error(status != ZX_OK ? status : ZX_ERR_NO_MEMORY);
-      }
-      free_interrupt_pool_.Add(std::move(*request));
-    }
+  if (zx::result<> result =
+          init_ep(bulk_in_ep_, bulk_in_address_, "bulk IN", kReadRequestCount, kUsbBufferSize);
+      result.is_error()) {
+    return result.take_error();
+  }
+  if (zx::result<> result =
+          init_ep(bulk_out_ep_, bulk_out_address_, "bulk OUT", kWriteRequestCount, kUsbBufferSize);
+      result.is_error()) {
+    return result.take_error();
+  }
+  if (zx::result<> result = init_ep(intr_ep_, interrupt_address_, "interrupt",
+                                    kInterruptRequestCount, kInterruptRequestSize);
+      result.is_error()) {
+    return result.take_error();
   }
 
   status = InitializeRegisters();
@@ -1414,6 +1727,7 @@ zx::result<> Asix88179Ethernet::Start(fdf::DriverContext context) {
   }
   child_ = std::move(child.value());
 
+  close_endpoints.cancel();
   QueueInterruptRequests();
   return zx::ok();
 }
@@ -1431,30 +1745,43 @@ void Asix88179Ethernet::Stop(fdf::StopCompleter completer) {
     while (auto op = pending_netbuf_queue_.pop()) {
       std::ignore = op->take();
     }
-    while (auto req = pending_usb_transmit_queue_.pop()) {
-      free_write_pool_.Add(std::move(*req));
+    while (!pending_usb_transmit_queue_.empty()) {
+      bulk_out_ep_.PutRequest(std::move(pending_usb_transmit_queue_.front()));
+      pending_usb_transmit_queue_.pop_front();
     }
   }
 
-  auto cancel_ep = [this](uint8_t ep_addr) {
-    if (ep_addr == 0) {
-      return;
+  auto cancel_and_close_ep = [](usb::EndpointClient<Asix88179Ethernet>& ep, const char* name) {
+    if (ep.client().is_valid()) {
+      fidl::WireResult result = ep.client().wire_sync()->CancelAll();
+      if (!result.ok()) {
+        if (result.status() == ZX_ERR_PEER_CLOSED || result.status() == ZX_ERR_CANCELED) {
+          fdf::debug("Endpoint {} already closed during Stop: {}", name,
+                     result.FormatDescription());
+        } else {
+          fdf::warn("Failed to cancel transfers on {} endpoint: {}", name,
+                    result.FormatDescription());
+        }
+      } else if (result->is_error()) {
+        const zx_status_t err = result->error_value();
+        if (IsTerminalStatus(err)) {
+          fdf::debug("Endpoint {} already absent during Stop: {}", name, zx_status_get_string(err));
+        } else {
+          fdf::warn("Failed to cancel transfers on {} endpoint: {}", name,
+                    zx_status_get_string(err));
+        }
+      }
     }
-    if (zx_status_t status = usb_.CancelAll(ep_addr); IsTerminalStatus(status)) {
-      fdf::debug("Endpoint 0x{:02x} already absent during Stop: {}", ep_addr,
-                 zx_status_get_string(status));
-    } else if (status != ZX_OK) {
-      fdf::warn("Failed to cancel transfers on endpoint 0x{:02x}: {}", ep_addr,
-                zx_status_get_string(status));
-    }
+    ep.Close();
   };
-  cancel_ep(interrupt_address_);
-  cancel_ep(bulk_in_address_);
-  cancel_ep(bulk_out_address_);
+
+  cancel_and_close_ep(intr_ep_, "interrupt");
+  cancel_and_close_ep(bulk_in_ep_, "bulk IN");
+  cancel_and_close_ep(bulk_out_ep_, "bulk OUT");
 
   {
     fbl::AutoLock lock(&lock_);
-    if (in_flight_requests_ > 0 || requeues_in_progress_ > 0 || tx_completions_in_progress_ > 0) {
+    if (requeues_in_progress_ > 0 || tx_completions_in_progress_ > 0) {
       stop_completer_.emplace(std::move(completer));
       return;
     }

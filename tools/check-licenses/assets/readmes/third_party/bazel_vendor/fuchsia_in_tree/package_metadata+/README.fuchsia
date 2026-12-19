@@ -6,9 +6,6 @@ Security Critical: yes
 
 License: Apache-2.0
 License File: LICENSE
-Non-License File: licenses/providers/license_kind_info.bzl
-Non-License File: licenses/rules/license.bzl
-Non-License File: licenses/rules/license_kind.bzl
 
 Description:
   Bazel package metadata rules.

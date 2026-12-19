@@ -70,27 +70,18 @@ func (b *equalityCheckBuilder) visit(expr string, value ir.Value, decl mixer.Dec
 	case ir.RawFloat:
 		b.write("assert_eq!(%s.to_bits(), 0x%x)", expr, value)
 	case ir.Handle:
-		switch decl := decl.(type) {
-		case *mixer.HandleDecl:
-			b.write("assert_eq!(%s.basic_info().unwrap().koid.raw_koid(), _handle_koids[%d]);", expr, value)
-		case *mixer.ClientEndDecl, *mixer.ServerEndDecl:
-			b.write("assert_eq!(%s.as_ref().into_untyped().basic_info().unwrap().koid.raw_koid(), _handle_koids[%d]);", expr, value)
-		default:
-			panic(fmt.Sprintf("unhandled decl type: %T", decl))
-		}
-	case ir.AnyHandle:
-		// do nothing
+		b.write("assert_eq!(%s.basic_info().unwrap().koid.raw_koid(), _handle_koids[%d]);", untypedHandleExpr(expr, decl), value)
 	case ir.RestrictedHandle:
 		b.write(`
 match %s.basic_info() {
 	Ok(info) => {
 		assert_eq!(info.koid.raw_koid(), _handle_koids[%d]);
 		assert_eq!(info.object_type, %s);
-		assert_eq!(info.rights, Rights::from_bits(%d).unwrap());
+		assert_eq!(info.rights, zx::Rights::from_bits(%d).unwrap());
 	},
 	Err(e) => panic!("handle basic_info failed: {}", e),
 }
-`, expr, value.Handle, objectTypeConst(value.Type), value.Rights)
+`, untypedHandleExpr(expr, decl), value.Handle, objectTypeConst(value.Type), value.Rights)
 	case []ir.Value:
 		elemDecl := decl.(mixer.ListDeclaration).Elem()
 		for i, elem := range value {
@@ -131,6 +122,17 @@ match %s.basic_info() {
 		}
 	default:
 		panic(fmt.Sprintf("unhandled value type: %T", value))
+	}
+}
+
+func untypedHandleExpr(expr string, decl mixer.Declaration) string {
+	switch decl := decl.(type) {
+	case *mixer.HandleDecl:
+		return expr
+	case *mixer.ClientEndDecl, *mixer.ServerEndDecl:
+		return fmt.Sprintf("%s.as_ref().into_untyped()", expr)
+	default:
+		panic(fmt.Sprintf("unhandled decl type: %T", decl))
 	}
 }
 

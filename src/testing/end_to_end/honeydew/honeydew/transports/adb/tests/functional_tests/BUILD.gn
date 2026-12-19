@@ -8,6 +8,7 @@ import("//build/bazel/bazel_test_suite.gni")
 # directly.
 bazel_test_suite("adb_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/functional_tests:adb_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 # Group containing all of the ADB transport functional test cases and their

@@ -45,6 +45,7 @@ rustc_library("storage_xts") {
   edition = "2024"
   visibility = [
     ":*",
+    "//src/storage/f2fs_reader:*",
     "//src/storage/fvm:*",
     "//src/storage/fxfs/crypto:*",
     "//vendor/google/*",

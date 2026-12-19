@@ -1880,7 +1880,10 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             mock_super_wait_for_offline.assert_called_once_with(
                 self.ad_obj, timeout=None
             )
-            mock_super_wait_for_online.assert_called_once_with(self.ad_obj)
+            mock_super_wait_for_online.assert_called_once_with(
+                self.ad_obj,
+                timeout=android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS,
+            )
         finally:
             adb_inst.set_available(True)
             self.ad_obj.__dict__.pop("adb", None)
@@ -2061,7 +2064,10 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         _ = self.ad_obj.adb
         mock_adb_check_connection.reset_mock()
         await self.ad_obj.wait_for_online()
-        mock_super_wait_for_online.assert_called_once_with(self.ad_obj)
+        mock_super_wait_for_online.assert_called_once_with(
+            self.ad_obj,
+            timeout=android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS,
+        )
         mock_adb_check_connection.assert_called_once_with(
             self.ad_obj.adb,
             timeout=android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS,
@@ -2094,7 +2100,12 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             ):
                 mock_super_wait_for_online.reset_mock()
                 await self.ad_obj.wait_for_online()
-                mock_super_wait_for_online.assert_called_once_with(self.ad_obj)
+                mock_super_wait_for_online.assert_called_once_with(
+                    self.ad_obj,
+                    timeout=(
+                        android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
+                    ),
+                )
                 mock_adb.assert_called_once_with()
 
     @mock.patch.object(
@@ -2129,11 +2140,44 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(
             ctx.exception.__cause__, adb_errors.AdbTimeoutError
         )
-        mock_super_wait_for_online.assert_called_once_with(self.ad_obj)
+        mock_super_wait_for_online.assert_called_once_with(
+            self.ad_obj,
+            timeout=android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS,
+        )
         mock_adb_check_connection.assert_called_once_with(
             self.ad_obj.adb,
             timeout=mock.ANY,
             wait_for_android_ready=True,
+        )
+        self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "wait_for_online",
+        autospec=True,
+    )
+    async def test_wait_for_online_passes_timeout_to_fuchsia_wait(
+        self,
+        mock_super_wait_for_online: mock.Mock,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+    ) -> None:
+        """Verifies AndroidDevice.wait_for_online() forwards timeout."""
+        _ = self.ad_obj.adb
+        mock_adb_check_connection.reset_mock()
+        await self.ad_obj.wait_for_online(timeout=60.0)
+        mock_super_wait_for_online.assert_called_once_with(
+            self.ad_obj, timeout=60.0
         )
         self.ad_obj.__dict__.pop("adb", None)
 
@@ -3076,6 +3120,7 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
 
         async def super_wait_for_online(
             _self: fuchsia_device.FuchsiaDevice,
+            timeout: float | None = None,
         ) -> None:
             now[0] = 5.0
 

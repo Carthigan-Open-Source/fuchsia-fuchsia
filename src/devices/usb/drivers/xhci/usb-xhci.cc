@@ -42,9 +42,11 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fbl/alloc_checker.h>
 #include <fbl/intrusive_double_list.h>
+#include <usb/descriptors.h>
 #include <usb/usb-request.h>
 
 #include "src/devices/usb/drivers/xhci/registers.h"
@@ -62,6 +64,35 @@ uint32_t kMicroframesPerFrame = 8;  // Per 3.2 spec, 1 frame is 1 ms, 1 microfra
 uint32_t Log2(uint32_t value) { return 31 - __builtin_clz(value); }
 
 uint32_t RoundUp(uint32_t dividend, uint32_t divisor) { return 1 + (dividend - 1) / divisor; }
+
+Endpoint* GetEndpointForAddressLocked(DeviceState& state, uint8_t ep_address)
+    __TA_REQUIRES(state.transaction_lock()) {
+  ZX_DEBUG_ASSERT(UsbXhci::IsValidEndpointAddress(ep_address));
+  return ep_address ? state.TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
+                    : &state.GetEndpoint();
+}
+
+fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakeCancelableTrbsLocked(
+    DeviceState& state, Endpoint* ep, Endpoint::ScopedTransferCompletion& guard)
+    __TA_REQUIRES(state.transaction_lock()) {
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
+  if (ep && ep->transfer_ring().active()) {
+    trbs = ep->transfer_ring().TakePendingTRBs();
+    if (!trbs.is_empty()) {
+      guard = ep->BeginTransferCompletion();
+    }
+  }
+  return trbs;
+}
+
+void CompleteCanceledTrbs(Endpoint* ep, fbl::DoublyLinkedList<std::unique_ptr<TRBContext>>& trbs) {
+  ZX_DEBUG_ASSERT(ep != nullptr || trbs.is_empty());
+  for (auto& trb : trbs) {
+    if (trb.request.has_value()) {
+      ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*trb.request));
+    }
+  }
+}
 
 // Computes the interval value for a specified endpoint.
 int ComputeInterval(const usb_endpoint_descriptor_t* ep, usb_speed_t speed) {
@@ -189,6 +220,7 @@ std::vector<fbl::RefPtr<DeviceState>> UsbXhci::CollectDisconnectSubtree(
 
 bool UsbXhci::DrainDeviceTransferRings(const fbl::RefPtr<DeviceState>& state) {
   auto drain_endpoint = [&](std::optional<uint8_t> ep_index) {
+    Endpoint::ScopedTransferCompletion completion_guard;
     fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
     Endpoint* ep = nullptr;
     {
@@ -198,6 +230,9 @@ bool UsbXhci::DrainDeviceTransferRings(const fbl::RefPtr<DeviceState>& state) {
         return false;
       }
       trbs = ep->transfer_ring().TakePendingTRBs();
+      if (!trbs.is_empty()) {
+        completion_guard = ep->BeginTransferCompletion();
+      }
     }
     for (auto& trb : trbs) {
       if (trb.request.has_value()) {
@@ -1657,7 +1692,6 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
   if (!IsValidDeviceId(device_id) || !IsValidEndpointAddress(ep_addr) || ep_addr == 0) {
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
   }
-  auto context = command_ring_.AllocateContext();
   auto state = GetDeviceState(device_id);
   if (!state) {
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
@@ -1665,11 +1699,25 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
   }
   uint8_t index = XhciEndpointIndex(ep_addr);
   uint32_t prev_context_entries;
-  TRB trb;
+  uint64_t ring_token;
+  TRBPromise disable_promise;
   {
     fbl::AutoLock _(&state->transaction_lock());
     if (state->IsDisconnecting() || IsHaltedOrStopping() || !state->GetInputContext()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+    }
+    // Disabling an already-disabled endpoint is a no-op. Callers may disable on both an
+    // interface alt-setting change and an endpoint close.
+    Endpoint* target_ep = state->TryGetEndpoint(index - 1);
+    if (!target_ep || !target_ep->transfer_ring().active()) {
+      return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+    }
+    // Identifies the ring this call disables. If the token has changed when the command
+    // completes, that ring is gone and the endpoint has been enabled again with a new one.
+    ring_token = target_ep->transfer_ring().token();
+    auto context = command_ring_.AllocateContext();
+    if (!context) {
+      return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
     }
     const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
     // Set the Drop Context flag for the disabled endpoint and A0 = 1 for the Slot Context,
@@ -1690,15 +1738,19 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
     slot_context.set_CONTEXT_ENTRIES(max_context_entries);
     WriteSlotContext(input_context, slot_size_bytes_, slot_context);
     WriteInputControlContext(input_context, {.drop_flags = 1u << (index + 1), .add_flags = 1});
+    TRB trb;
     trb.ptr = input_context.phys()[0];
     Control::Get()
         .FromValue((device_id + 1) << 24)
         .set_Type(Control::ConfigureEndpointCommand)
         .ToTrb(&trb);
+    DataMemoryBarrier();
+    // See UsbHciResetEndpointAsync() for transaction_lock_ ->
+    // command_ring_.mutex_ ordering.
+    disable_promise = SubmitCommand(trb, std::move(context));
   }
   // TODO(https://fxbug.dev/42109415): Implement async support
-  DataMemoryBarrier();
-  return SubmitCommand(trb, std::move(context))
+  return disable_promise
       .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::result<void, zx_status_t> {
         auto restore_context_entries = fit::defer([=, this]() {
@@ -1720,23 +1772,55 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
         }
         auto completion = reinterpret_cast<CommandCompletionEvent*>(result.value());
         if (completion->CompletionCode() != CommandCompletionEvent::Success) {
+          {
+            // A concurrent disable of this endpoint may have finished first. The controller can
+            // then reject this command, but the ring this call set out to disable is gone, so
+            // the disable has succeeded. The slot context has been rewritten since (by that
+            // disable, and by an enable if the ring's token changed), so don't roll it back.
+            fbl::AutoLock _(&state->transaction_lock());
+            if (state->IsDisconnecting()) {
+              restore_context_entries.cancel();
+              return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+            }
+            Endpoint* ep = state->TryGetEndpoint(index - 1);
+            if (!ep || !ep->transfer_ring().active() || ep->transfer_ring().token() != ring_token) {
+              restore_context_entries.cancel();
+              return fpromise::ok();
+            }
+          }
           fdf::error("Failed to configure endpoint: CompletionCode() == {}",
                      completion->CompletionCode());
           return fpromise::error(ZX_ERR_BAD_STATE);
         }
-        fbl::AutoLock _(&state->transaction_lock());
-        if (state->IsDisconnecting()) {
+        Endpoint::ScopedTransferCompletion completion_guard;
+        fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
+        Endpoint* ep = nullptr;
+        zx_status_t deinit_status;
+        {
+          fbl::AutoLock _(&state->transaction_lock());
+          if (state->IsDisconnecting()) {
+            restore_context_entries.cancel();
+            return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+          }
           restore_context_entries.cancel();
-          return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+          ep = state->TryGetEndpoint(index - 1);
+          if (!ep || !ep->transfer_ring().active() || ep->transfer_ring().token() != ring_token) {
+            // A concurrent disable already tore down the ring this call set out to disable. If
+            // the token changed, the endpoint has been enabled again since: leave its endpoint
+            // context and its new ring alone.
+            return fpromise::ok();
+          }
+          if (state->GetInputContext()) {
+            const EndpointContext cleared_ep = {};
+            WriteEndpointContext(*state->GetInputContext(), slot_size_bytes_, index, cleared_ep);
+          }
+          // Requests still on the ring would never complete once it is torn down.
+          trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
+          deinit_status = ep->transfer_ring().Deinit();
         }
-        if (state->GetInputContext()) {
-          const EndpointContext cleared_ep = {};
-          WriteEndpointContext(*state->GetInputContext(), slot_size_bytes_, index, cleared_ep);
-        }
-        restore_context_entries.cancel();
-        zx_status_t status = state->GetEndpoint(index - 1).transfer_ring().Deinit();
+        CompleteCanceledTrbs(ep, trbs);
         // If we can't deinit the ring something is seriously wrong.
-        if (status != ZX_OK) {
+        if (deinit_status != ZX_OK) {
           return fpromise::error(ZX_ERR_BAD_STATE);
         }
         return fpromise::ok();
@@ -2074,21 +2158,15 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
   }
 
   auto drain_and_complete = [state, ep_address] {
+    Endpoint::ScopedTransferCompletion completion_guard;
     fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
     Endpoint* ep = nullptr;
     {
       fbl::AutoLock _(&state->transaction_lock());
-      ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
-                      : &state->GetEndpoint();
-      if (ep && ep->transfer_ring().active()) {
-        trbs = ep->transfer_ring().TakePendingTRBs();
-      }
+      ep = GetEndpointForAddressLocked(*state, ep_address);
+      trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
     }
-    for (auto& trb : trbs) {
-      if (trb.request.has_value()) {
-        ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*trb.request));
-      }
-    }
+    CompleteCanceledTrbs(ep, trbs);
   };
 
   TRBPromise stop_promise;
@@ -2103,8 +2181,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
       }
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
-    Endpoint* initial_ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
-                                      : &state->GetEndpoint();
+    Endpoint* initial_ep = GetEndpointForAddressLocked(*state, ep_address);
     if (initial_ep && initial_ep->transfer_ring().active()) {
       initial_ring_token = initial_ep->transfer_ring().token();
     }
@@ -2145,19 +2222,19 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
           return fpromise::make_error_promise<zx_status_t>(status);
         }
         // We can now move everything off of the transfer ring starting at the dequeue pointer
+        Endpoint::ScopedTransferCompletion completion_guard;
         fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
         zx_paddr_t new_ptr_phys = 0;
         Endpoint* ep = nullptr;
         {
           TRB* new_ptr = nullptr;
           fbl::AutoLock _(&state->transaction_lock());
-          ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
-                          : &state->GetEndpoint();
+          ep = GetEndpointForAddressLocked(*state, ep_address);
           if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
               !state->GetSlot()) {
             if (initial_ring_token.has_value() && ep && ep->transfer_ring().active() &&
                 ep->transfer_ring().token() == *initial_ring_token) {
-              trbs = ep->transfer_ring().TakePendingTRBs();
+              trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
             }
           } else {
             if (!initial_ring_token.has_value() || !ep || !ep->transfer_ring().active() ||
@@ -2165,7 +2242,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
               return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
             }
             auto& transfer_ring = ep->transfer_ring();
-            trbs = transfer_ring.TakePendingTRBs();
+            trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
             for (auto& trb : trbs) {
               new_ptr = trb.trb;
               auto control = Control::FromTRB(trb.trb);
@@ -2176,11 +2253,9 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
             }
           }
         }
-        for (auto& trb : trbs) {
-          if (trb.request.has_value()) {
-            ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*trb.request));
-          }
-        }
+        CompleteCanceledTrbs(ep, trbs);
+        trbs.clear();
+        completion_guard = {};
 
         if (!new_ptr_phys) {
           return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
@@ -2832,6 +2907,122 @@ void UsbXhci::ConnectToEndpoint(ConnectToEndpointRequest& request,
   auto& ep = state->GetEndpoint(index - 1);
   zx_status_t status = ep.Connect(dispatcher(), std::move(request.ep()), state);
   completer.Reply(zx::make_result(status));
+}
+
+void UsbXhci::Control(ControlRequest& request, ControlCompleter::Sync& completer) {
+  const uint32_t device_id = request.device_id();
+  if (!running_) {
+    fdf::debug("Control(device_id={}): controller is not running", device_id);
+    completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+  if (!IsValidDeviceId(device_id)) {
+    fdf::debug("Control(device_id={}): invalid device_id (max_slots={})", device_id, max_slots_);
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  const auto& setup = request.setup();
+  const bool is_in = usb_request_is_in(setup.bm_request_type());
+  const uint16_t length = setup.w_length();
+  if (is_in) {
+    if (!request.write().empty()) {
+      fdf::debug("Control(device_id={}): IN transfer provided non-empty write payload ({} bytes)",
+                 device_id, request.write().size());
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+    if (length > fuchsia_hardware_usb_hci::kMaxControlRequestLen) {
+      fdf::debug("Control(device_id={}): IN transfer w_length {} exceeds max {}", device_id, length,
+                 fuchsia_hardware_usb_hci::kMaxControlRequestLen);
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+  } else if (request.write().size() != length) {
+    fdf::debug("Control(device_id={}): OUT transfer write size {} does not match w_length {}",
+               device_id, request.write().size(), length);
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  std::optional<OwnedRequest> request_wrapper;
+  zx_status_t status = OwnedRequest::Alloc(&request_wrapper, length, 0, UsbHciGetRequestSize());
+  if (status != ZX_OK) {
+    fdf::error("Control(device_id={}): failed to allocate USB request (length={}): {}", device_id,
+               length, zx_status_get_string(status));
+    completer.Reply(fit::as_error(status));
+    return;
+  }
+
+  usb_request_t* req = request_wrapper->request();
+  req->header.device_id = device_id;
+  req->header.ep_address = 0;
+  req->setup.bm_request_type = setup.bm_request_type();
+  req->setup.b_request = setup.b_request();
+  req->setup.w_value = setup.w_value();
+  req->setup.w_index = setup.w_index();
+  req->setup.w_length = length;
+
+  if (!is_in && length > 0) {
+    const size_t copied = request_wrapper->CopyTo(request.write().data(), length, 0);
+    if (copied != length) {
+      fdf::error("Control(device_id={}): failed to copy OUT payload (copied {} of {} bytes)",
+                 device_id, copied, length);
+      completer.Reply(fit::as_error(ZX_ERR_IO));
+      return;
+    }
+  }
+
+  struct ControlContext {
+    ControlCompleter::Async completer;
+    uint32_t device_id;
+    bool is_in;
+    uint16_t length;
+  };
+  auto* ctx = new ControlContext{
+      .completer = completer.ToAsync(),
+      .device_id = device_id,
+      .is_in = is_in,
+      .length = length,
+  };
+  const usb_request_complete_callback_t complete_cb = {
+      .callback = [](void* raw_ctx, usb_request_t* completed_req) {
+        std::unique_ptr<ControlContext> ctx(static_cast<ControlContext*>(raw_ctx));
+        OwnedRequest owned_req(completed_req, Request::RequestSize(sizeof(usb_request_t)));
+        const zx_status_t status = owned_req.request()->response.status;
+        if (status != ZX_OK) {
+          if (status == ZX_ERR_IO_REFUSED || status == ZX_ERR_CANCELED ||
+              status == ZX_ERR_IO_NOT_PRESENT) {
+            fdf::debug("Control(device_id={}): transfer completed with status: {}", ctx->device_id,
+                       zx_status_get_string(status));
+          } else {
+            fdf::error("Control(device_id={}): transfer completed with error: {}", ctx->device_id,
+                       zx_status_get_string(status));
+          }
+          ctx->completer.Reply(fit::as_error(status));
+          return;
+        }
+        std::vector<uint8_t> read_data;
+        if (ctx->is_in && ctx->length > 0) {
+          const size_t actual = std::min<size_t>(owned_req.request()->response.actual, ctx->length);
+          if (actual > 0) {
+            read_data.resize(actual);
+            const size_t copied = owned_req.CopyFrom(read_data.data(), actual, 0);
+            if (copied != actual) {
+              fdf::error("Control(device_id={}): failed to copy IN payload (copied {} of {} bytes)",
+                         ctx->device_id, copied, actual);
+              ctx->completer.Reply(fit::as_error(ZX_ERR_IO));
+              return;
+            }
+          }
+        }
+        ctx->completer.Reply(fit::ok(
+            fuchsia_hardware_usb_hci::UsbHciControlResponse{{.read = std::move(read_data)}}));
+      },
+      .ctx = ctx,
+  };
+
+  UsbHciRequestQueue(request_wrapper->take(), &complete_cb);
 }
 
 zx::result<TRBPromise> UsbXhci::TrySubmitCommand(const TRB& command,

@@ -7,7 +7,7 @@ use crate::fs::fuchsia::remote_volume::RemoteVolume;
 use crate::fs::fuchsia::sync_file::{SyncFence, SyncFile, SyncPoint, Timeline};
 use crate::fs::fuchsia::zxio::{zxio_query_events, zxio_wait_async};
 use crate::mm::memory::MemoryObject;
-use crate::mm::{ProtectionFlags, VMEX_RESOURCE};
+use crate::mm::{MemoryAccessorExt, ProtectionFlags, VMEX_RESOURCE};
 use crate::security;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
@@ -17,14 +17,14 @@ use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, new_pipe_file};
 use crate::vfs::socket::{Socket, SocketFile, SocketHandle, ZxioBackedSocket};
 use crate::vfs::{
-    Anon, AppendLockWriteGuard, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType,
-    DirentSink, FallocMode, FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle,
-    FileSystemOps, FileSystemOptions, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
-    FsNodeInfo, FsNodeOps, FsStr, FsString, LookupVec, MemoryRegularFile, PosixAcl, PosixAclKind,
-    PosixAclSetOp, RenameContext, SeekTarget, StatxFlags, SymlinkTarget, TimestampPolicy, XattrOp,
-    XattrStorage, default_seek, fileops_impl_directory, fileops_impl_nonseekable,
-    fileops_impl_noop_sync, fileops_impl_seekable, fs_node_impl_not_dir, fs_node_impl_symlink,
-    fs_node_impl_xattr_delegate,
+    Anon, AppendLockWriteGuard, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirEntryOps,
+    DirectoryEntryType, DirentSink, FallocMode, FileHandle, FileObject, FileOps, FileSystem,
+    FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeAttrFlags, FsNodeFlags,
+    FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, LookupVec, MemoryRegularFile, PosixAcl,
+    PosixAclCachePolicy, PosixAclKind, PosixAclSetOp, RenameContext, RevalidateResult, SeekTarget,
+    StatxFlags, SymlinkTarget, TimestampPolicy, XattrOp, XattrStorage, default_seek,
+    fileops_impl_directory, fileops_impl_nonseekable, fileops_impl_noop_sync,
+    fileops_impl_seekable, fs_node_impl_not_dir, fs_node_impl_symlink, fs_node_impl_xattr_delegate,
 };
 use bstr::ByteSlice;
 use fidl::endpoints::DiscoverableProtocolMarker as _;
@@ -36,18 +36,20 @@ use fuchsia_runtime::UtcInstant;
 use smallvec::{SmallVec, smallvec};
 use starnix_crypt::EncryptionKeyId;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_warn, track_stub};
+use starnix_rcu::RcuReadScope;
 use starnix_sync::{
     DynamicLockDepRwLock, FuchsiaRemoteMemoryLock, FuchsiaRemoteTargetLock, LockDepMutex,
     LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded, WriteProofToken,
 };
-use starnix_syscalls::{SyscallArg, SyscallResult};
+use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::{Credentials, FsCred};
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::Errno;
+use starnix_uapi::errors::{ENOENT, Errno};
 use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::open_flags::OpenFlags;
+use starnix_uapi::user_address::UserRef;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     __kernel_fsid_t, SYNC_IOC_MERGE, XATTR_NAME_SELINUX, errno, error, from_status_like_fdio,
@@ -131,12 +133,29 @@ fn parse_attr_overrides(
     Ok(overrides)
 }
 
-pub(super) fn parse_casefold_option(options: &FileSystemOptions) -> Result<bool, Errno> {
-    match options.params.get(FsStr::new(b"casefold")) {
+const WRITABLE_RIGHTS: fio::Flags = fio::Flags::PERM_WRITE_BYTES
+    .union(fio::Flags::PERM_MODIFY_DIRECTORY)
+    .union(fio::Flags::PERM_UPDATE_ATTRIBUTES)
+    .union(fio::Flags::PERM_INHERIT_WRITE);
+
+fn parse_flag_param(params: &MountParams, name: &[u8]) -> Result<bool, Errno> {
+    match params.get(FsStr::new(name)) {
         Some(val) if val.is_empty() => Ok(true),
         Some(_) => error!(EINVAL),
         None => Ok(false),
     }
+}
+
+fn parse_flag_option(options: &FileSystemOptions, name: &[u8]) -> Result<bool, Errno> {
+    parse_flag_param(&options.params, name)
+}
+
+pub(super) fn parse_casefold_option(options: &FileSystemOptions) -> Result<bool, Errno> {
+    parse_flag_option(options, b"casefold")
+}
+
+pub(super) fn parse_uncached_option(options: &FileSystemOptions) -> Result<bool, Errno> {
+    parse_flag_option(options, b"uncached")
 }
 
 pub fn new_remote_fs(
@@ -146,6 +165,10 @@ pub fn new_remote_fs(
     parse_casefold_option(&options)?;
     let read_only = options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY);
     parse_attr_overrides(&options, !read_only)?;
+    let uncached = parse_uncached_option(&options)?;
+    if uncached && !read_only {
+        return error!(EINVAL);
+    }
     let kernel = current_task.kernel();
     let requested_path = std::str::from_utf8(&options.source)
         .map_err(|_| errno!(EINVAL, "source path is not utf8"))?;
@@ -170,8 +193,9 @@ pub fn new_remote_fs(
 /// Create a filesystem to access the content of the fuchsia directory available
 /// at `options.source` inside `root`.
 ///
-/// Read-only mounts enable negative dentry caching; callers mounting read-only must pass an
-/// immutable root (such as a package directory).
+/// Read-only mounts enable negative dentry caching unless the `uncached` mount option is set;
+/// callers mounting read-only without `uncached` must pass an immutable root (such as a package
+/// directory).
 pub fn new_remotefs_in_root(
     kernel: &Kernel,
     root: &fio::DirectorySynchronousProxy,
@@ -234,6 +258,12 @@ pub struct RemoteFs<I> {
     /// Mount-time overrides for reported node `uid`, `gid`, `fmode`, and `dmode`.
     attr_overrides: NodeAttrOverrides,
 
+    /// Whether metadata and dentry caching are disabled for this read-only mount so an external
+    /// Fuchsia component can write directly to the backing directory without confusing Starnix.
+    /// Mutating access attributes (`mode`, `uid`, `gid`, and `selinux_context`) on existing nodes
+    /// is not supported: they are read when the node is first opened and then cached.
+    uncached: bool,
+
     name: &'static str,
 
     _ns_lease: Option<NsMountLease>,
@@ -262,6 +292,10 @@ impl<I: 'static> RemoteFs<I> {
     fn attr_overrides(fs: &FileSystem) -> NodeAttrOverrides {
         Self::try_from_fs(fs)
             .map_or_else(NodeAttrOverrides::default, |fs_ops| fs_ops.attr_overrides)
+    }
+
+    fn is_uncached(fs: &FileSystem) -> bool {
+        Self::try_from_fs(fs).is_some_and(|fs_ops| fs_ops.uncached)
     }
 }
 
@@ -359,7 +393,11 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
         mut flags: FileSystemFlags,
         params: &MountParams,
     ) -> Result<FileSystemFlags, Errno> {
-        if !params.is_empty() {
+        let uncached = parse_flag_param(params, b"uncached")?;
+        if uncached && !self.uncached {
+            return error!(EINVAL);
+        }
+        if params.keys().count() > usize::from(uncached) {
             track_stub!(TODO("https://fxbug.dev/322875506"), "MS_REMOUNT: Updating data");
         }
         if !self.root_rights.contains(fio::PERM_WRITABLE) {
@@ -371,14 +409,26 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
 
 /// Factory is a helper that creates the appropriate node type when creating a node.  See
 /// LookupFactory below for a helper that is specialised for the lookup case.  Nodes are created
-/// clean if attributes are returned in `OnRepresentation`, or dirty otherwise.
+/// uncached for uncached mounts, clean if attributes are returned in `OnRepresentation`, or dirty
+/// otherwise.
 struct Factory<'a> {
     node_info: &'a mut FsNodeInfo,
+    uncached: bool,
 }
 
 impl<'a> Factory<'a> {
-    fn new(node_info: &'a mut FsNodeInfo) -> Self {
-        Self { node_info }
+    fn new(node_info: &'a mut FsNodeInfo, uncached: bool) -> Self {
+        Self { node_info, uncached }
+    }
+
+    fn initial_info_state(&self, has_attributes: bool) -> InitialInfoState {
+        if self.uncached {
+            InitialInfoState::Uncached
+        } else if has_attributes {
+            InitialInfoState::InSync
+        } else {
+            InitialInfoState::Dirty
+        }
     }
 }
 
@@ -396,7 +446,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
         if !self.node_info.mode.is_dir() {
             return error!(EIO);
         }
-        let dirty = info.attributes.is_none();
+        let initial_info_state = self.initial_info_state(info.attributes.is_some());
         let attrs = get_attributes(&info.attributes);
         let id = attrs.immutable_attributes.id.unwrap_or(fio::INO_UNKNOWN);
         if let Some(mode) = attrs.mutable_attributes.mode {
@@ -417,14 +467,21 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
             &attrs.mutable_attributes,
             &attrs.immutable_attributes,
         );
-        Ok((Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time)), id))
+        Ok((
+            Box::new(RemoteNode::new(
+                io,
+                initial_info_state,
+                attrs.immutable_attributes.change_time,
+            )),
+            id,
+        ))
     }
 
     fn create_file(self, io: I, info: fio::FileInfo) -> Self::Result {
         if !(self.node_info.mode.is_reg() || self.node_info.mode.is_special()) {
             return error!(EIO);
         }
-        let dirty = info.attributes.is_none();
+        let initial_info_state = self.initial_info_state(info.attributes.is_some());
         let attrs = get_attributes(&info.attributes);
         if let Some(mode) = attrs.mutable_attributes.mode {
             let mode = FileMode::from_bits(mode);
@@ -434,9 +491,17 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
         }
         let id = attrs.immutable_attributes.id.unwrap_or(fio::INO_UNKNOWN);
         let ops: Box<dyn FsNodeOps> = if self.node_info.mode.is_special() {
-            Box::new(RemoteSpecialNode::new(io, dirty, attrs.immutable_attributes.change_time))
+            Box::new(RemoteSpecialNode::new(
+                io,
+                initial_info_state,
+                attrs.immutable_attributes.change_time,
+            ))
         } else {
-            Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time))
+            Box::new(RemoteNode::new(
+                io,
+                initial_info_state,
+                attrs.immutable_attributes.change_time,
+            ))
         };
         update_info_from_fidl(
             self.node_info,
@@ -455,8 +520,8 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
 }
 
 /// LookupFactory is an optimised version of Factory which is used only for lookup.  All the
-/// functions will create nodes that are initially clean, which works because lookup always requests
-/// all attributes.
+/// functions create nodes that are uncached on uncached mounts, or initially clean on cached
+/// mounts (which works because lookup always requests all attributes).
 struct LookupFactory<'a> {
     fs: &'a FileSystemHandle,
     current_task: &'a CurrentTask,
@@ -547,6 +612,14 @@ impl<'a> LookupFactory<'a> {
 
         Ok(node)
     }
+
+    fn initial_info_state<I: SyncIo + 'static>(&self) -> InitialInfoState {
+        if RemoteFs::<I>::is_uncached(self.fs) {
+            InitialInfoState::Uncached
+        } else {
+            InitialInfoState::InSync
+        }
+    }
 }
 
 impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
@@ -559,16 +632,18 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
     }
 
     fn create_directory(self, io: I, info: fio::DirectoryInfo) -> Self::Result {
+        let initial_info_state = self.initial_info_state::<I>();
         self.get_node(
             io,
             get_attributes(&info.attributes),
             fio::NodeProtocolKinds::DIRECTORY,
             |mode| mode.is_dir(),
-            |io, _mode| Box::new(RemoteNode::new(io, false, None)),
+            |io, _mode| Box::new(RemoteNode::new(io, initial_info_state, None)),
         )
     }
 
     fn create_file(self, io: I, info: fio::FileInfo) -> Self::Result {
+        let initial_info_state = self.initial_info_state::<I>();
         self.get_node(
             io,
             get_attributes(&info.attributes),
@@ -576,15 +651,16 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
             |mode| mode.is_reg() || mode.is_special(),
             |io, mode| {
                 if mode.is_special() {
-                    Box::new(RemoteSpecialNode::new(io, false, None))
+                    Box::new(RemoteSpecialNode::new(io, initial_info_state, None))
                 } else {
-                    Box::new(RemoteNode::new(io, false, None))
+                    Box::new(RemoteNode::new(io, initial_info_state, None))
                 }
             },
         )
     }
 
     fn create_symlink(self, io: I, mut info: fio::SymlinkInfo) -> Self::Result {
+        let initial_info_state = self.initial_info_state::<I>();
         let mut target = info.target.take();
         if target.is_none() {
             return error!(EIO);
@@ -595,7 +671,10 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
             fio::NodeProtocolKinds::SYMLINK,
             |mode| mode.is_lnk(),
             |io, _mode| {
-                Box::new(RemoteSymlink::new(BaseNode::new(io, false, None), target.take().unwrap()))
+                Box::new(RemoteSymlink::new(
+                    BaseNode::new(io, initial_info_state, None),
+                    target.take().unwrap(),
+                ))
             },
         )?;
         // Encrypted symlinks that use fscrypt can be read as encrypted links when no key is
@@ -637,7 +716,7 @@ impl<I: SyncIo> RemoteFs<I> {
             root_rights,
             options,
             name,
-            /* allow_attr_overrides= */ false,
+            /* allow_plain_options= */ false,
         )
     }
 
@@ -646,34 +725,39 @@ impl<I: SyncIo> RemoteFs<I> {
         root_rights: fio::Flags,
         options: &FileSystemOptions,
         name: &'static str,
-        allow_attr_overrides: bool,
+        allow_plain_options: bool,
     ) -> Result<(RemoteFs<I>, Box<dyn FsNodeOps>, FsNodeInfo, u64), Errno> {
-        const WRITABLE_RIGHTS: fio::Flags = fio::Flags::PERM_WRITE_BYTES
-            .union(fio::Flags::PERM_MODIFY_DIRECTORY)
-            .union(fio::Flags::PERM_UPDATE_ATTRIBUTES)
-            .union(fio::Flags::PERM_INHERIT_WRITE);
         let casefold = parse_casefold_option(options)?;
-        // Only plain `remotefs` mounts (`new_fs_with_name_and_lease`) accept `uid=`/`gid=`/
-        // `fmode=`/`dmode=`; reject them on wrapper filesystems (`remotevol`, `erofs`) and on any
-        // mount holding write or inherit-write rights.
-        let attr_overrides = if allow_attr_overrides {
+        // Only plain `remotefs` mounts (`new_fs_with_name_and_lease`) accept read-only mount
+        // options (`uid=`/`gid=`/`fmode=`/`dmode=` and `uncached`); reject them on wrapper
+        // filesystems (`remotevol`, `erofs`) and on any mount holding write or inherit-write
+        // rights.
+        let attr_overrides = if allow_plain_options {
             parse_attr_overrides(options, root_rights.intersects(WRITABLE_RIGHTS))?
         } else {
             reject_attr_overrides(options)?;
             NodeAttrOverrides::default()
         };
+        let uncached = parse_uncached_option(options)?;
+        if uncached && (!allow_plain_options || root_rights.intersects(WRITABLE_RIGHTS)) {
+            return error!(EINVAL);
+        }
         let vfs_type = root_io
             .query_filesystem()
             .ok()
             .and_then(|i| fidl_fuchsia_fs::VfsType::from_primitive(i.fs_type));
-        let (use_remote_ids, supports_casefold, supports_posix_acl) = match vfs_type {
-            Some(fidl_fuchsia_fs::VfsType::Fxfs) => (true, true, true),
-            Some(fidl_fuchsia_fs::VfsType::Erofs) => (true, false, false),
-            _ => (false, false, false),
-        };
+        // `uncached` requires stable, non-reused remote inode IDs (`use_remote_ids`) so
+        // revalidation can distinguish unchanged entries from replaced ones and preserve inode
+        // identity and cross-FD locks.
+        let (use_remote_ids, supports_casefold, supports_uncached, supports_posix_acl) =
+            match vfs_type {
+                Some(fidl_fuchsia_fs::VfsType::Fxfs) => (true, true, true, true),
+                Some(fidl_fuchsia_fs::VfsType::Erofs) => (true, false, false, false),
+                _ => (false, false, false, false),
+            };
         let supports_posix_acl =
             supports_posix_acl && attr_overrides.fmode.is_none() && attr_overrides.dmode.is_none();
-        if casefold && !supports_casefold {
+        if (casefold && !supports_casefold) || (uncached && !supports_uncached) {
             return error!(EINVAL);
         }
 
@@ -683,14 +767,16 @@ impl<I: SyncIo> RemoteFs<I> {
         } else {
             mode!(IFDIR, 0o555)
         };
+        let mut root_open_flags =
+            fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE | fio::Flags::PERM_INHERIT_EXECUTE;
+        if root_rights.intersects(WRITABLE_RIGHTS) {
+            root_open_flags |= fio::Flags::PERM_INHERIT_WRITE;
+        }
         let mut node_info = FsNodeInfo::new(default_mode, FsCred::root());
         let (remote_node, node_id) = root_io
             .open(
                 ".",
-                fio::Flags::PROTOCOL_DIRECTORY
-                    | fio::PERM_READABLE
-                    | fio::Flags::PERM_INHERIT_WRITE
-                    | fio::Flags::PERM_INHERIT_EXECUTE,
+                root_open_flags,
                 None,
                 NODE_INFO_ATTRIBUTES
                     | fio::NodeAttributesQuery::ID
@@ -699,7 +785,7 @@ impl<I: SyncIo> RemoteFs<I> {
                     | fio::NodeAttributesQuery::MODE
                     | fio::NodeAttributesQuery::UID
                     | fio::NodeAttributesQuery::GID,
-                Factory::new(&mut node_info),
+                Factory::new(&mut node_info, uncached),
             )
             .map_err(map_sync_io_client_error)??;
         if node_info.casefold && !casefold {
@@ -716,6 +802,7 @@ impl<I: SyncIo> RemoteFs<I> {
                 cache_negative_dentries: false,
                 supports_posix_acl,
                 attr_overrides,
+                uncached,
                 name,
                 _ns_lease: None,
             },
@@ -734,7 +821,7 @@ impl<I: SyncIo> RemoteFs<I> {
     /// Must only be enabled before constructing [`FileSystem`] and only when the backing directory
     /// is immutable or exclusively mutated through this mount.
     pub fn set_cache_negative_dentries(&mut self, enabled: bool) {
-        self.cache_negative_dentries = enabled;
+        self.cache_negative_dentries = enabled && !self.uncached;
     }
 }
 
@@ -749,6 +836,18 @@ impl RemoteFs<RemoteIo> {
         Self::new_with_io(root_io, root_rights, options, name)
     }
 
+    /// Mounts a remote Fuchsia directory as a Starnix [`FileSystem`].
+    ///
+    /// Passing the `uncached` mount option (in `options.params`) creates a read-only mount with
+    /// dentry and metadata caching disabled (`CacheMode::Uncached` + per-lookup identity
+    /// revalidation + uncached node metadata) so an external Fuchsia component can write directly
+    /// to the backing directory while Starnix readers stay coherent. Returns `EINVAL` if `rights`
+    /// includes writable rights, if `uncached` is given a value (`uncached=<val>`), or if the
+    /// backing filesystem does not support stable remote inode IDs (currently only Fxfs).
+    /// Submounts remain intact while their backing directory resolves to the same remote inode and
+    /// are detached if it is removed or replaced externally (matching Linux `d_revalidate`).
+    /// External writers must not mutate security attributes (`mode`, `uid`, `gid`, or SELinux
+    /// context) on existing nodes.
     pub fn new_fs(
         kernel: &Kernel,
         root: zx::Channel,
@@ -787,21 +886,21 @@ impl RemoteFs<RemoteIo> {
             rights,
             &options,
             name,
-            /* allow_attr_overrides= */ true,
+            /* allow_plain_options= */ true,
         )?;
-        remotefs.cache_negative_dentries = cache_negative_dentries;
+        remotefs.cache_negative_dentries = cache_negative_dentries && !remotefs.uncached;
         remotefs._ns_lease = ns_lease;
 
         if !rights.contains(fio::PERM_WRITABLE) {
             options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
         }
         let use_remote_ids = remotefs.use_remote_ids;
-        let fs = FileSystem::new(
-            kernel,
-            CacheMode::Cached(kernel.fs_cache_config()),
-            remotefs,
-            options,
-        )?;
+        let cache_mode = if remotefs.uncached {
+            CacheMode::Uncached
+        } else {
+            CacheMode::Cached(kernel.fs_cache_config())
+        };
+        let fs = FileSystem::new(kernel, cache_mode, remotefs, options)?;
 
         let node_id = if use_remote_ids { node_id } else { fs.allocate_ino() };
         fs.create_root_with_info(node_id, root_node, info);
@@ -831,13 +930,21 @@ struct BaseNode<I> {
 }
 
 impl<I> BaseNode<I> {
-    fn new(io: I, dirty: bool, initial_change_time: Option<u64>) -> Self {
+    fn new(io: I, initial_info_state: InitialInfoState, initial_change_time: Option<u64>) -> Self {
         let initial_floor =
             initial_change_time.map_or(i64::MIN, |ct| i64::try_from(ct).unwrap_or(i64::MAX));
         Self {
             io,
-            info_state: InfoState::new(dirty),
+            info_state: InfoState::new(initial_info_state),
             ctime_floor: LockGuarded::new(AtomicI64::new(initial_floor)),
+        }
+    }
+
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        if self.info_state.is_uncached() {
+            PosixAclCachePolicy::Uncached
+        } else {
+            PosixAclCachePolicy::Cached
         }
     }
 
@@ -1016,10 +1123,42 @@ struct RemoteNode<I> {
     memory: RemoteMemoryCache,
 }
 
+/// `DirEntryOps` for entries in an uncached read-only `RemoteFs` mount. Re-queries the parent
+/// directory on every cached lookup so external Fuchsia mutations (creations, renames/rotations,
+/// unlinks) are immediately visible even while another Starnix task still holds an open file
+/// descriptor to the previous entry. Returns `Valid` when the name still resolves to the same
+/// remote `FsNode` (refreshing its cached metadata in place) so active `DirEntry`s and submounts
+/// stay intact, and `Evict` when the entry was removed or replaced by a different inode.
+struct UncachedDirEntryOps;
+
+impl DirEntryOps for UncachedDirEntryOps {
+    fn revalidate(
+        &self,
+        current_task: &CurrentTask,
+        child: &DirEntry,
+    ) -> Result<RevalidateResult, Errno> {
+        let Some(parent) = child.parent() else {
+            return Ok(RevalidateResult::Evict);
+        };
+        let name = {
+            let scope = RcuReadScope::new();
+            child.local_name(&scope).to_owned()
+        };
+        match parent.node.ops().lookup(&parent, current_task, name.as_ref()) {
+            Ok(node) if Arc::ptr_eq(&node, &child.node) && !child.is_evicted() => {
+                Ok(RevalidateResult::Valid)
+            }
+            Ok(_) => Ok(RevalidateResult::Evict),
+            Err(err) if err.code == ENOENT => Ok(RevalidateResult::Evict),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 impl<I> RemoteNode<I> {
-    fn new(io: I, dirty: bool, initial_change_time: Option<u64>) -> Self {
+    fn new(io: I, initial_info_state: InitialInfoState, initial_change_time: Option<u64>) -> Self {
         Self {
-            node: BaseNode::new(io, dirty, initial_change_time),
+            node: BaseNode::new(io, initial_info_state, initial_change_time),
             memory: RemoteMemoryCache::default(),
         }
     }
@@ -1202,7 +1341,7 @@ impl<I: SyncIo> RemoteNode<I> {
                         | fio::NodeAttributesQuery::ID
                         | fio::NodeAttributesQuery::CASEFOLD
                         | fio::NodeAttributesQuery::ENCRYPTION_POLICY,
-                    Factory::new(&mut node_info),
+                    Factory::new(&mut node_info, false),
                 )
                 .map_err(|status| from_status_like_fdio!(status, name_str))?
         })?;
@@ -1343,7 +1482,7 @@ pub fn new_remote_file(
         }
         RemoteHandle::Zxio { zxio, handle_type, content_size } => {
             let size = content_size.map(|s| usize::try_from(s).unwrap_or(usize::MAX)).unwrap_or(0);
-            let ops = Box::new(RemoteZxioFileObject::new(zxio));
+            let ops = Box::new(RemoteZxioFileObject::new(zxio, handle_type));
             let name = match handle_type {
                 zx::ObjectType::VMO => "[fuchsia:vmo]",
                 zx::ObjectType::DEBUGLOG => "[fuchsia:debuglog]",
@@ -1457,8 +1596,10 @@ fn new_remote_fs_node_file(
         }
         _ => None,
     };
-    let node = fs
-        .create_node_and_allocate_node_id(RemoteNode::new(io, false, immutable.change_time), info);
+    let node = fs.create_node_and_allocate_node_id(
+        RemoteNode::new(io, InitialInfoState::InSync, immutable.change_time),
+        info,
+    );
     if let Some(data) = selinux_context {
         security::fs_node_notify_security_context(current_task, &node, FsStr::new(&data));
     }
@@ -1481,7 +1622,9 @@ pub fn new_remote_file_ops(
         RemoteHandle::Socket(socket) => Ok(SocketFile::new(socket)),
         RemoteHandle::File(_) | RemoteHandle::Directory(_) => error!(ENOTSUP),
         RemoteHandle::Counter(counter) => Ok(Box::new(counter)),
-        RemoteHandle::Zxio { zxio, .. } => Ok(Box::new(RemoteZxioFileObject::new(zxio))),
+        RemoteHandle::Zxio { zxio, handle_type, .. } => {
+            Ok(Box::new(RemoteZxioFileObject::new(zxio, handle_type)))
+        }
     }
 }
 
@@ -1688,6 +1831,13 @@ impl<I: SyncIo> XattrStorage for BaseNode<I> {
 impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
     fs_node_impl_xattr_delegate!(self, self.node);
 
+    fn create_child_dir_entry_ops(&self) -> Option<Box<dyn DirEntryOps>> {
+        self.node
+            .info_state
+            .is_uncached()
+            .then(|| Box::new(UncachedDirEntryOps) as Box<dyn DirEntryOps>)
+    }
+
     fn create_file_ops(
         &self,
         node: &FsNode,
@@ -1812,7 +1962,9 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
     }
 
     fn has_lookup_pipelined(&self) -> bool {
-        true
+        // Avoid mixing prefetched pipelined lookups with `UncachedDirEntryOps::revalidate`, which
+        // can evict and replace cached entries mid-traversal.
+        !self.node.info_state.is_uncached()
     }
 
     fn lookup_pipelined(
@@ -1940,7 +2092,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         };
         Ok(fs.create_node(
             node_id,
-            RemoteSymlink::new(BaseNode::new(io, true, None), target.as_bytes()),
+            RemoteSymlink::new(BaseNode::new(io, InitialInfoState::Dirty, None), target.as_bytes()),
             FsNodeInfo {
                 size: target.len(),
                 ..FsNodeInfo::new(FileMode::IFLNK | FileMode::ALLOW_ALL, owner)
@@ -2087,6 +2239,10 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         .map_err(|_| errno!(EINVAL))
     }
 
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        self.node.posix_acl_cache_policy()
+    }
+
     fn get_posix_acl(
         &self,
         node: &FsNode,
@@ -2112,12 +2268,16 @@ struct RemoteSpecialNode<I> {
 }
 
 impl<I: SyncIo> RemoteSpecialNode<I> {
-    fn new(mut io: I, dirty: bool, initial_change_time: Option<u64>) -> Self {
+    fn new(
+        mut io: I,
+        initial_info_state: InitialInfoState,
+        initial_change_time: Option<u64>,
+    ) -> Self {
         // Special nodes (devices, FIFOs, sockets) are opened as `PROTOCOL_FILE` for metadata and
         // xattr operations only and never perform remote file I/O, so release any `zx::Stream`
         // returned in `FileInfo.stream`.
         io.discard_stream();
-        Self { node: BaseNode::new(io, dirty, initial_change_time) }
+        Self { node: BaseNode::new(io, initial_info_state, initial_change_time) }
     }
 }
 
@@ -2156,6 +2316,10 @@ impl<I: SyncIo> FsNodeOps for RemoteSpecialNode<I> {
         // Attributes of special remote nodes (sockets, devices, etc.) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.
         self.node.update_attributes_with_posix_acl(node, current_task, info, has, info_write_proof)
+    }
+
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        self.node.posix_acl_cache_policy()
     }
 
     fn get_posix_acl(
@@ -2624,13 +2788,16 @@ struct RemoteZxioFileObject {
     /// stateful methods on the underlying object (reading and writing is fine).
     zxio: Zxio,
 
+    /// Kernel object type of the wrapped handle.
+    handle_type: zx::ObjectType,
+
     /// Weak cache of read-only and read/exec backing VMOs.
     memory: RemoteMemoryCache,
 }
 
 impl RemoteZxioFileObject {
-    fn new(zxio: Zxio) -> RemoteZxioFileObject {
-        RemoteZxioFileObject { zxio, memory: RemoteMemoryCache::default() }
+    fn new(zxio: Zxio, handle_type: zx::ObjectType) -> RemoteZxioFileObject {
+        RemoteZxioFileObject { zxio, handle_type, memory: RemoteMemoryCache::default() }
     }
 
     fn fetch_remote_memory(&self, prot: ProtectionFlags) -> Result<Arc<MemoryObject>, Errno> {
@@ -2736,6 +2903,60 @@ impl FileOps for RemoteZxioFileObject {
 
     fn sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
         self.zxio.sync().map_err(map_sync_error)
+    }
+
+    // External Fuchsia HALs (such as sysmem-backed buffer allocators) pass DMA buffers into
+    // Starnix as raw `zx::Vmo` handles over Remote Binder (`fuchsia.starnix.binder/FileHandle`),
+    // which `new_remote_file` wraps in `RemoteZxioFileObject` without a separate `dma-buf` tag.
+    // Linux userspace expects those buffer FDs to support `DMA_BUF_IOCTL_SYNC` (analogous to how
+    // `RemoteCounter` handles `SYNC_IOC_*` on raw `zx::Counter` handles).
+    //
+    // Longer term, we may want to rethink this - for example, tagging DMA-BUF handles across the
+    // Fuchsia/Starnix boundary so they can be represented as dedicated `dma-buf` files, or
+    // allocating them through a Starnix `/dev/dma_heap` device - rather than accepting
+    // `DMA_BUF_IOCTL_SYNC` on all remote VMOs.
+    fn ioctl(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        request: u32,
+        arg: SyscallArg,
+    ) -> Result<SyscallResult, Errno> {
+        if self.handle_type != zx::ObjectType::VMO || request != linux_uapi::DMA_BUF_IOCTL_SYNC {
+            return error!(ENOTTY);
+        }
+        let sync: linux_uapi::dma_buf_sync = current_task.read_object(UserRef::from(arg))?;
+        let flags = sync.flags;
+        if flags & !u64::from(linux_uapi::DMA_BUF_SYNC_VALID_FLAGS_MASK) != 0
+            || flags & u64::from(linux_uapi::DMA_BUF_SYNC_RW) == 0
+        {
+            return error!(EINVAL);
+        }
+        let op = if flags & u64::from(linux_uapi::DMA_BUF_SYNC_END) != 0 {
+            if flags & u64::from(linux_uapi::DMA_BUF_SYNC_WRITE) != 0 {
+                zx::VmoOp::CACHE_CLEAN
+            } else {
+                // Read-only end has no CPU writes to flush.
+                return Ok(SUCCESS);
+            }
+        } else {
+            // Use `CACHE_CLEAN_INVALIDATE` because `ZX_VMO_OP_CACHE_INVALIDATE` requires debugging
+            // syscalls.
+            zx::VmoOp::CACHE_CLEAN_INVALIDATE
+        };
+        self.zxio
+            .clone_handle()
+            .and_then(|handle| {
+                let vmo = zx::Vmo::from(handle);
+                let size = vmo.get_size()?;
+                if size == 0 {
+                    // Zircon returns `ZX_ERR_INVALID_ARGS` for zero-length cache ops.
+                    return Ok(());
+                }
+                vmo.op_range(op, 0, size)
+            })
+            .map_err(|status| from_status_like_fdio!(status))?;
+        Ok(SUCCESS)
     }
 }
 
@@ -3027,9 +3248,25 @@ fn map_sync_io_client_error(status: zx::Status) -> Errno {
     from_status_like_fdio!(status)
 }
 
+/// Initial metadata synchronization state for a [`BaseNode`].
+#[derive(Clone, Copy)]
+enum InitialInfoState {
+    /// Initial attributes were fetched from the remote filesystem and are cached as in sync until
+    /// a Starnix mutation dirties the node.
+    InSync,
+    /// Initial attributes were not fetched (or may be stale) and must be refreshed from the remote
+    /// filesystem before the node is considered in sync.
+    Dirty,
+    /// Metadata caching is permanently disabled for an `uncached` mount. Because `uncached` mounts
+    /// are strictly read-only from Starnix, the node can never be dirtied by Starnix mutations;
+    /// conversely, because an external Fuchsia component may modify the backing filesystem at any
+    /// time, it is never marked `IN_SYNC` and every metadata query refreshes from the remote end.
+    Uncached,
+}
+
 /// Used to keep track of whether node info is in sync or dirty so that we can avoid communicating
 /// exernally if we think the node information is in sync.
-// The two top bits are special (see below).  The remaining bits are a count of the number of
+// The top four bits are special (see below). The remaining bits are a count of the number of
 // in-flight dirty operations.
 struct InfoState(AtomicU32);
 
@@ -3046,11 +3283,24 @@ impl InfoState {
     /// accurate.
     const TRUNCATED: u32 = 0x2000_0000;
 
-    /// The remaining bits are used to track a count of the number of in-flight dirty operations.
-    const COUNT_MASK: u32 = Self::TRUNCATED - 1;
+    /// When this bit is set, metadata caching is permanently disabled on this node because an
+    /// external Fuchsia component may modify the backing filesystem directly.
+    const UNCACHED: u32 = 0x1000_0000;
 
-    fn new(dirty: bool) -> Self {
-        Self(AtomicU32::new(if dirty { 0 } else { Self::IN_SYNC }))
+    /// The remaining bits are used to track a count of the number of in-flight dirty operations.
+    const COUNT_MASK: u32 = Self::UNCACHED - 1;
+
+    fn new(initial: InitialInfoState) -> Self {
+        let bits = match initial {
+            InitialInfoState::InSync => Self::IN_SYNC,
+            InitialInfoState::Dirty => 0,
+            InitialInfoState::Uncached => Self::UNCACHED,
+        };
+        Self(AtomicU32::new(bits))
+    }
+
+    fn is_uncached(&self) -> bool {
+        self.0.load(Ordering::Relaxed) & Self::UNCACHED != 0
     }
 
     /// This guard should be taken whilst an operation that might result in dirty node information
@@ -3060,6 +3310,13 @@ impl InfoState {
         // `IN_SYNC` bit to indicate the node information will need refreshing from its external
         // source.
         let mut current = self.0.load(Ordering::Relaxed);
+        if current & Self::UNCACHED != 0 {
+            // Uncached nodes always refresh on every access and never track cached dirty state.
+            // Return a no-op guard so internal callers that bypass VFS `MS_RDONLY` checks (such
+            // as SELinux `rootcontext=` labeling on an unlabeled root) fall through cleanly to the
+            // read-only backing handle instead of mutating `InfoState`.
+            return DirtyOpGuard(None);
+        }
         let for_truncate = if for_truncate { Self::TRUNCATED } else { 0 };
         loop {
             assert!(current & Self::COUNT_MASK != Self::COUNT_MASK); // Check overflow
@@ -3073,7 +3330,7 @@ impl InfoState {
                 Err(old) => current = old,
             }
         }
-        DirtyOpGuard(self)
+        DirtyOpGuard(Some(self))
     }
 
     /// Calls `refresh` if node information needs to be refreshed, or `not_needed` if node
@@ -3085,6 +3342,9 @@ impl InfoState {
         not_needed: impl FnOnce(&'a DynamicLockDepRwLock<FsNodeInfo>) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         let mut current = self.0.load(Ordering::Relaxed);
+        if current & Self::UNCACHED != 0 {
+            return refresh(info);
+        }
 
         // If node information is dirty, and there are no pending dirty operations, and there is no
         // other thread currently refreshing node information, we can set the bits indicating that a
@@ -3167,16 +3427,18 @@ impl InfoState {
         // For that reason, whilst there are potential writes outstanding, we must ask the remote
         // end for the size.
         let state = self.0.load(Ordering::Relaxed);
-        state & (Self::TRUNCATED | Self::COUNT_MASK) == 0
+        state & (Self::UNCACHED | Self::TRUNCATED | Self::COUNT_MASK) == 0
     }
 }
 
-struct DirtyOpGuard<'a>(&'a InfoState);
+struct DirtyOpGuard<'a>(Option<&'a InfoState>);
 
 impl Drop for DirtyOpGuard<'_> {
     fn drop(&mut self) {
         // Decrement the count we took when we created the guard.
-        self.0.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(state) = self.0 {
+            state.0.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -3217,11 +3479,12 @@ mod test {
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use crate::vfs::file_server::serve_file;
     use crate::vfs::socket::{SocketFile, SocketMessageFlags};
     use crate::vfs::{
-        CheckAccessReason, DirectoryMode, EpollFileObject, FdFlags, LookupContext, Namespace,
-        NamespaceNode, PosixAclEntry, PosixAclTag, SymlinkMode, TimeUpdateType, UnlinkKind,
-        WhatToMount,
+        CheckAccessReason, DirectoryMode, EpollFileObject, FdFlags, LookupContext, Mount,
+        Namespace, NamespaceNode, PosixAclEntry, PosixAclTag, RecordLockCommand, SymlinkMode,
+        TimeUpdateType, UnlinkKind, WhatToMount,
     };
     use assert_matches::assert_matches;
     use fidl::endpoints::{ClientEnd, ServerEnd, create_proxy, create_request_stream};
@@ -3240,7 +3503,7 @@ mod test {
     use starnix_uapi::vfs::{EpollEvent, FdEvents};
     use starnix_uapi::{
         FS_IOC_ENABLE_VERITY, FS_VERITY_HASH_ALG_SHA256, VFS_CAP_FLAGS_EFFECTIVE,
-        VFS_CAP_REVISION_2, XATTR_NAME_CAPS, fsverity_enable_arg, ino_t,
+        VFS_CAP_REVISION_2, XATTR_NAME_CAPS, fsverity_enable_arg, ino_t, uapi,
     };
     use std::collections::BTreeMap;
     use std::sync::Barrier;
@@ -3448,6 +3711,142 @@ mod test {
             assert!(fd.node().is_private());
             assert_eq!(fd.node().info().size, *PAGE_SIZE as usize);
             assert!(fd.to_handle(&current_task).expect("to_handle").is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_vmo_dma_buf_ioctl_sync() {
+        spawn_kernel_and_run(async |current_task| {
+            let vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create");
+            let fd = new_remote_file(&current_task, vmo.into(), OpenFlags::RDWR)
+                .expect("new_remote_file");
+
+            let call_sync = |file: &FileHandle, flags: u64| {
+                let sync = linux_uapi::dma_buf_sync { flags };
+                let arg_addr = map_object_anywhere(current_task, &sync);
+                file.ioctl(current_task, linux_uapi::DMA_BUF_IOCTL_SYNC, arg_addr.into())
+            };
+
+            for valid_flags in [
+                u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_READ),
+                u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_WRITE),
+                u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_RW),
+                u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_READ),
+                u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_WRITE),
+                u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_RW),
+            ] {
+                assert_eq!(
+                    call_sync(&fd, valid_flags),
+                    Ok(SUCCESS),
+                    "expected Ok(SUCCESS) for flags {valid_flags:#x}"
+                );
+            }
+
+            for invalid_flags in [
+                0,
+                u64::from(linux_uapi::DMA_BUF_SYNC_END),
+                u64::from(linux_uapi::DMA_BUF_SYNC_READ | (linux_uapi::DMA_BUF_SYNC_END << 1)),
+                u64::MAX,
+            ] {
+                assert_eq!(
+                    call_sync(&fd, invalid_flags),
+                    error!(EINVAL),
+                    "expected EINVAL for flags {invalid_flags:#x}"
+                );
+            }
+
+            assert_eq!(
+                fd.ioctl(current_task, linux_uapi::DMA_BUF_IOCTL_SYNC, 0u64.into()),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                fd.ioctl(current_task, linux_uapi::DMA_BUF_IOCTL_SYNC + 1, 0u64.into()),
+                error!(ENOTTY)
+            );
+
+            // A read-only VMO succeeds because `ZX_VMO_OP_CACHE_CLEAN` and
+            // `ZX_VMO_OP_CACHE_CLEAN_INVALIDATE` only require `ZX_RIGHT_READ`.
+            let ro_vmo = zx::Vmo::create(*PAGE_SIZE)
+                .expect("Vmo::create")
+                .replace_handle(zx::Rights::VMO_DEFAULT - zx::Rights::WRITE)
+                .expect("replace_handle");
+            let ro_fd = new_remote_file(&current_task, ro_vmo.into(), OpenFlags::RDONLY)
+                .expect("new_remote_file read-only");
+            assert_eq!(
+                call_sync(
+                    &ro_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_READ),
+                ),
+                Ok(SUCCESS)
+            );
+            assert_eq!(
+                call_sync(
+                    &ro_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_WRITE),
+                ),
+                Ok(SUCCESS)
+            );
+
+            // A VMO without `ZX_RIGHT_READ` fails cache maintenance with `EACCES`, while
+            // read-only `DMA_BUF_SYNC_END` skips cache maintenance and returns `Ok(SUCCESS)`.
+            let no_read_vmo = zx::Vmo::create(*PAGE_SIZE)
+                .expect("Vmo::create")
+                .replace_handle(zx::Rights::VMO_DEFAULT - zx::Rights::READ)
+                .expect("replace_handle");
+            let no_read_fd = new_remote_file(&current_task, no_read_vmo.into(), OpenFlags::RDWR)
+                .expect("new_remote_file no-read");
+            assert_eq!(
+                call_sync(
+                    &no_read_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_READ),
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                call_sync(
+                    &no_read_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_WRITE),
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                call_sync(
+                    &no_read_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_READ),
+                ),
+                Ok(SUCCESS)
+            );
+
+            // A zero-length VMO returns `Ok(SUCCESS)` early without issuing a cache op.
+            let empty_vmo = zx::Vmo::create(0).expect("Vmo::create");
+            let empty_fd = new_remote_file(&current_task, empty_vmo.into(), OpenFlags::RDWR)
+                .expect("new_remote_file empty");
+            assert_eq!(
+                call_sync(
+                    &empty_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_END | linux_uapi::DMA_BUF_SYNC_RW),
+                ),
+                Ok(SUCCESS)
+            );
+
+            // Non-VMO remote zxio handles reject DMA_BUF_IOCTL_SYNC with ENOTTY.
+            let backing_vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create");
+            let zxio = Zxio::create(backing_vmo.into()).expect("Zxio::create");
+            let non_vmo_fd = MemoryRegularFile::new_private_file_with_ops(
+                current_task,
+                Box::new(RemoteZxioFileObject::new(zxio, zx::ObjectType::DEBUGLOG)),
+                0,
+                OpenFlags::RDWR,
+                "[fuchsia:debuglog]",
+            );
+            assert_eq!(
+                call_sync(
+                    &non_vmo_fd,
+                    u64::from(linux_uapi::DMA_BUF_SYNC_START | linux_uapi::DMA_BUF_SYNC_RW),
+                ),
+                error!(ENOTTY)
+            );
         })
         .await;
     }
@@ -4891,7 +5290,7 @@ mod test {
 
         fasync::unblock(move || {
             let io = RemoteIo::new(client.into_channel().into());
-            let node = BaseNode::new(io, false, None);
+            let node = BaseNode::new(io, InitialInfoState::InSync, None);
             let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
             // 1. Initial fetch. Should return cached info immediately.
@@ -5017,7 +5416,7 @@ mod test {
 
         fasync::unblock(move || {
             let io = RemoteIo::new(client.into_channel().into());
-            let node = BaseNode::new(io, true, None);
+            let node = BaseNode::new(io, InitialInfoState::Dirty, None);
             let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
             std::thread::scope(|s| {
@@ -6005,9 +6404,7 @@ mod test {
 
         let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
 
-        const TEST_POLICY: &[u8] = include_bytes!(
-            "../../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-        );
+        const TEST_POLICY: &[u8] = selinux_test_policies::BOUNDED_TRANSITION_POLICY;
 
         spawn_kernel_with_selinux_and_run(async move |current_task, security_server| {
             security_server.set_enforcing(false);
@@ -6783,16 +7180,16 @@ mod test {
 
     #[test]
     fn test_info_state_initial_state() {
-        let state = InfoState::new(true); // dirty
+        let state = InfoState::new(InitialInfoState::Dirty);
         assert_eq!(state.0.load(Ordering::Relaxed), 0);
 
-        let state = InfoState::new(false); // in sync
+        let state = InfoState::new(InitialInfoState::InSync);
         assert_eq!(state.0.load(Ordering::Relaxed), InfoState::IN_SYNC);
     }
 
     #[test]
     fn test_info_state_dirty_op_guard() {
-        let state = InfoState::new(false);
+        let state = InfoState::new(InitialInfoState::InSync);
         {
             let _guard = state.dirty_op_guard(false);
             assert_eq!(state.0.load(Ordering::Relaxed), 1); // IN_SYNC bit cleared, count 1
@@ -6821,7 +7218,7 @@ mod test {
 
     #[test]
     fn test_info_state_refresh_clears_truncated() {
-        let state = InfoState::new(true);
+        let state = InfoState::new(InitialInfoState::Dirty);
         // Set TRUNCATED bit.
         {
             let _guard = state.dirty_op_guard(true);
@@ -6837,7 +7234,7 @@ mod test {
 
     #[test]
     fn test_info_state_maybe_refresh_success() {
-        let state = InfoState::new(true);
+        let state = InfoState::new(InitialInfoState::Dirty);
         let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
         let res = state.maybe_refresh(&info, |_| Ok(42), |_| unreachable!());
@@ -6847,7 +7244,7 @@ mod test {
 
     #[test]
     fn test_info_state_maybe_refresh_error() {
-        let state = InfoState::new(true);
+        let state = InfoState::new(InitialInfoState::Dirty);
         let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
         let res: Result<u32, Errno> =
@@ -6858,7 +7255,7 @@ mod test {
 
     #[test]
     fn test_info_state_maybe_refresh_not_needed() {
-        let state = InfoState::new(false); // in sync
+        let state = InfoState::new(InitialInfoState::InSync);
         let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
         let res = state.maybe_refresh(&info, |_| unreachable!(), |_| Ok(123));
         assert_eq!(res.unwrap(), 123);
@@ -6866,7 +7263,7 @@ mod test {
 
     #[test]
     fn test_info_state_concurrent_dirty_op_during_refresh() {
-        let state = InfoState::new(true);
+        let state = InfoState::new(InitialInfoState::Dirty);
         let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
         state
@@ -9453,7 +9850,7 @@ mod test {
                         fio::PERM_READABLE | write_flag,
                         &make_opts(raw),
                         "remotefs",
-                        /* allow_attr_overrides= */ true,
+                        /* allow_plain_options= */ true,
                     )
                     .err(),
                     Some(errno!(EINVAL)),
@@ -9482,7 +9879,7 @@ mod test {
                     fio::PERM_READABLE,
                     &make_opts(raw),
                     "remotefs",
-                    /* allow_attr_overrides= */ true,
+                    /* allow_plain_options= */ true,
                 )
                 .err(),
                 Some(errno!(EINVAL)),
@@ -9496,11 +9893,1163 @@ mod test {
             fio::PERM_READABLE,
             &make_opts(b"uid=1036,gid=1007,dmode=0750"),
             "remotefs",
-            /* allow_attr_overrides= */ true,
+            /* allow_plain_options= */ true,
         )
         .expect("valid read-only attr override");
         assert_eq!(info.uid, 1036);
         assert_eq!(info.gid, 1007);
         assert_eq!(info.mode, mode!(IFDIR, 0o750));
+    }
+
+    fn root_backing_can_open_with(
+        fs: &FileSystemHandle,
+        flags: fio::Flags,
+    ) -> Result<(), zx::Status> {
+        struct ProbeFactory;
+        impl sync_io_client::Factory<RemoteIo> for ProbeFactory {
+            type Result = ();
+            fn create_node(self, _io: RemoteIo, _info: fio::NodeInfo) {}
+            fn create_directory(self, _io: RemoteIo, _info: fio::DirectoryInfo) {}
+            fn create_file(self, _io: RemoteIo, _info: fio::FileInfo) {}
+            fn create_symlink(self, _io: RemoteIo, _info: fio::SymlinkInfo) {}
+        }
+        let root_node = fs.root().node.downcast_ops::<RemoteNode<RemoteIo>>().expect("remote root");
+        root_node.node.io.open(
+            ".",
+            fio::Flags::PROTOCOL_DIRECTORY | flags,
+            None,
+            fio::NodeAttributesQuery::empty(),
+            ProbeFactory,
+        )
+    }
+
+    fn assert_root_backing_has_no_write_rights(fs: &FileSystemHandle) {
+        for right in [
+            fio::Flags::PERM_WRITE_BYTES,
+            fio::Flags::PERM_MODIFY_DIRECTORY,
+            fio::Flags::PERM_UPDATE_ATTRIBUTES,
+        ] {
+            assert_eq!(
+                root_backing_can_open_with(fs, right),
+                Err(zx::Status::ACCESS_DENIED),
+                "read-only root handle inherited {right:?}"
+            );
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_readonly_remote_root_omits_inherit_write() {
+        let fixture = TestFixture::new().await;
+        let clone_root = || {
+            let (server, client) = zx::Channel::create();
+            fixture.root().clone(server.into()).expect("clone failed");
+            client
+        };
+        let ro_chan = clone_root();
+        let rw_chan = clone_root();
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let ro_fs = RemoteFs::new_fs(
+                &kernel,
+                ro_chan,
+                FileSystemOptions::default(),
+                fio::PERM_READABLE,
+            )
+            .expect("mount read-only remotefs");
+            assert_root_backing_has_no_write_rights(&ro_fs);
+
+            let rw_fs = RemoteFs::new_fs(
+                &kernel,
+                rw_chan,
+                FileSystemOptions::default(),
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("mount writable remotefs");
+            assert_eq!(
+                root_backing_can_open_with(&rw_fs, fio::PERM_WRITABLE),
+                Ok(()),
+                "writable root handle lost write flags"
+            );
+        })
+        .await;
+
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    fn test_info_state_uncached() {
+        let state = InfoState::new(InitialInfoState::Uncached);
+        assert!(state.is_uncached());
+        assert!(!state.is_size_accurate());
+
+        let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
+        let mut refreshes = 0;
+        for _ in 0..2 {
+            state
+                .maybe_refresh(
+                    &info,
+                    |_| {
+                        refreshes += 1;
+                        Ok(())
+                    },
+                    |_| unreachable!("uncached InfoState must always refresh"),
+                )
+                .unwrap();
+        }
+        assert_eq!(refreshes, 2);
+        assert!(!state.is_size_accurate());
+
+        // `dirty_op_guard` must be a no-op on uncached nodes (preserving `UNCACHED` without
+        // panicking if an internal caller invokes a mutating node op bypassing VFS `MS_RDONLY`).
+        for for_truncate in [false, true] {
+            let guard = state.dirty_op_guard(for_truncate);
+            assert_eq!(state.0.load(Ordering::Relaxed), InfoState::UNCACHED);
+            drop(guard);
+            assert_eq!(state.0.load(Ordering::Relaxed), InfoState::UNCACHED);
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_uncached_mount_validation_and_readonly_enforcement() {
+        let fixture = TestFixture::new().await;
+        let clone_root = || {
+            let (server, client) = zx::Channel::create();
+            fixture.root().clone(server.into()).expect("clone failed");
+            client
+        };
+
+        // Create a pre-existing executable file directly on Fxfs before mounting read-only.
+        let writer_chan = clone_root();
+        fasync::unblock(move || {
+            let dir = Zxio::create(writer_chan.into()).expect("dir zxio");
+            let file = dir
+                .open(
+                    "existing",
+                    fio::PERM_READABLE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::PROTOCOL_FILE,
+                    Default::default(),
+                )
+                .expect("create existing");
+            let mut attrs = syncio::zxio_node_attributes_t::default();
+            attrs.has.mode = true;
+            attrs.mode = (FileMode::IFREG | FileMode::from_bits(0o755)).bits();
+            file.attr_set(&attrs).expect("chmod 0755");
+            assert_eq!(file.write(b"abc").expect("write"), 3);
+        })
+        .await;
+
+        let bad_val_chan = clone_root();
+        let wrapper_remotevol_chan = clone_root();
+        let wrapper_remotefs_chan = clone_root();
+        let rw_chan = clone_root();
+        let inherit_w_chan = clone_root();
+        let cached_chan = clone_root();
+        let ro_chan = clone_root();
+        let (pkg_server, pkg_client) = zx::Channel::create();
+        fdio::open("/pkg", fio::PERM_READABLE, pkg_server).expect("open /pkg");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let uncached_opts = || FileSystemOptions {
+                source: FlyByteStr::new(b"/"),
+                params: MountParams::parse("uncached".into()).expect("parse uncached"),
+                ..Default::default()
+            };
+
+            // Reject non-empty `uncached=<val>` and any writable rights.
+            // First exercise `new_remote_fs`'s early EINVAL guards before opening any namespace
+            // directory.
+            for (flags, bad_param) in [
+                (FileSystemFlags::empty(), b"uncached".as_slice()),
+                (FileSystemFlags::empty(), b"uncached=1"),
+                (FileSystemFlags::RDONLY, b"uncached=1"),
+            ] {
+                let options = FileSystemOptions {
+                    source: FlyByteStr::new(b"/nonexistent"),
+                    flags: flags.into(),
+                    params: MountParams::parse(bad_param.into()).expect("parse params"),
+                    ..Default::default()
+                };
+                assert_eq!(new_remote_fs(current_task, options).unwrap_err(), errno!(EINVAL));
+            }
+            assert_eq!(
+                RemoteFs::new_fs(
+                    &kernel,
+                    bad_val_chan,
+                    FileSystemOptions {
+                        source: FlyByteStr::new(b"/"),
+                        params: MountParams::parse("uncached=1".into()).expect("parse"),
+                        ..Default::default()
+                    },
+                    fio::PERM_READABLE,
+                )
+                .unwrap_err(),
+                errno!(EINVAL)
+            );
+            for (chan, bad_rights) in [
+                (rw_chan, fio::PERM_READABLE | fio::PERM_WRITABLE),
+                (inherit_w_chan, fio::PERM_READABLE | fio::Flags::PERM_INHERIT_WRITE),
+            ] {
+                assert_eq!(
+                    RemoteFs::new_fs(&kernel, chan, uncached_opts(), bad_rights).unwrap_err(),
+                    errno!(EINVAL)
+                );
+            }
+
+            // Public `RemoteFs::new` (used by wrappers like `remotevol`/`erofs`) rejects
+            // `uncached` regardless of filesystem name.
+            for (chan, name) in
+                [(wrapper_remotevol_chan, "remotevol"), (wrapper_remotefs_chan, "remotefs")]
+            {
+                assert_eq!(
+                    RemoteFs::new(chan, fio::PERM_READABLE, &uncached_opts(), name).err(),
+                    Some(errno!(EINVAL))
+                );
+            }
+
+            // Non-Fxfs backends without stable remote inode IDs reject `uncached`.
+            assert_eq!(
+                RemoteFs::new_fs(&kernel, pkg_client, uncached_opts(), fio::PERM_READABLE)
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+
+            // Read-only uncached mount succeeds, sets RDONLY, disables negative caching, and does
+            // not inherit write rights onto the root node even when given a writable channel.
+            let fs = RemoteFs::new_fs_with_name_and_lease(
+                &kernel,
+                ro_chan,
+                uncached_opts(),
+                fio::PERM_READABLE,
+                "remotefs",
+                None,
+                true,
+            )
+            .expect("uncached read-only mount failed");
+            assert!(fs.options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY));
+            assert!(
+                !fs.downcast_ops::<RemoteFs<RemoteIo>>().unwrap().can_cache_negative_dentries()
+            );
+            // MS_REMOUNT cannot enable `uncached` on a cached mount or pass invalid
+            // `uncached=<val>` on either a cached or uncached mount.
+            let cached_fs = RemoteFs::new_fs(
+                &kernel,
+                cached_chan,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                fio::PERM_READABLE,
+            )
+            .expect("cached read-only mount failed");
+            let uncached_param = MountParams::parse("uncached".into()).expect("parse uncached");
+            let bad_uncached_param =
+                MountParams::parse("uncached=1".into()).expect("parse uncached=1");
+            assert_eq!(
+                cached_fs
+                    .reconfigure(current_task, FileSystemFlags::RDONLY, &uncached_param)
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+            assert_eq!(
+                cached_fs
+                    .reconfigure(current_task, FileSystemFlags::RDONLY, &bad_uncached_param)
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+            assert_eq!(
+                fs.reconfigure(current_task, FileSystemFlags::RDONLY, &bad_uncached_param)
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+            // MS_REMOUNT cannot clear RDONLY on an uncached read-only mount, and re-specifying
+            // `uncached` on an already-uncached mount succeeds while preserving RDONLY.
+            fs.reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default())
+                .expect("reconfigure");
+            assert!(fs.options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY));
+            fs.reconfigure(current_task, FileSystemFlags::empty(), &uncached_param)
+                .expect("reconfigure with uncached on uncached mount");
+            assert!(fs.options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY));
+
+            assert_root_backing_has_no_write_rights(&fs);
+            let ns = Namespace::new(fs);
+
+            assert_eq!(
+                ns.root()
+                    .create_node(
+                        current_task,
+                        "new".into(),
+                        FileMode::IFREG | FileMode::from_bits(0o644),
+                        DeviceId::NONE,
+                    )
+                    .unwrap_err(),
+                errno!(EROFS)
+            );
+            assert_eq!(
+                ns.root()
+                    .unlink(
+                        current_task,
+                        "existing".into(),
+                        UnlinkKind::NonDirectory,
+                        DirectoryMode::AllowAny,
+                    )
+                    .unwrap_err(),
+                errno!(EROFS)
+            );
+            let existing = ns
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "existing".into())
+                .expect("lookup existing");
+            assert_eq!(existing.open(current_task, OpenFlags::WRONLY).unwrap_err(), errno!(EROFS));
+            assert_eq!(existing.truncate(current_task, 0).unwrap_err(), errno!(EROFS));
+            let ro_file = existing.open(current_task, OpenFlags::RDONLY).expect("open RDONLY");
+            assert_eq!(
+                ro_file.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            // Direct `FsNodeOps::set_xattr` (bypassing VFS `MS_RDONLY`, as SELinux `rootcontext=`
+            // labeling does on an unlabeled root) must return an error rather than panicking in
+            // `InfoState::dirty_op_guard`.
+            assert!(
+                ns.root()
+                    .entry
+                    .node
+                    .ops()
+                    .set_xattr(
+                        &ns.root().entry.node,
+                        current_task,
+                        b"security.selinux".into(),
+                        b"u:object_r:labeledfs:s0",
+                        XattrOp::Create,
+                    )
+                    .is_err()
+            );
+        })
+        .await;
+
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_uncached_mount_coherency_with_direct_fuchsia_writes() {
+        let fixture = TestFixture::new().await;
+        let (ro_server, ro_client) = zx::Channel::create();
+        fixture
+            .root()
+            .open(
+                ".",
+                fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE,
+                &fio::Options::default(),
+                ro_server,
+            )
+            .expect("open ro root failed");
+        let (rw_server, rw_client) = zx::Channel::create();
+        fixture.root().clone(rw_server.into()).expect("clone rw root failed");
+
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let kernel = current_task.kernel();
+                // Request `cache_negative_dentries = true` with a non-zero `dirent_cache_size` so
+                // this test genuinely exercises `CacheMode::Uncached` and negative-dentry
+                // suppression rather than relying on a globally disabled dentry cache.
+                let fs = RemoteFs::new_fs_with_name_and_lease(
+                    &kernel,
+                    ro_client,
+                    FileSystemOptions {
+                        source: FlyByteStr::new(b"/"),
+                        params: MountParams::parse("uncached".into()).expect("parse uncached"),
+                        ..Default::default()
+                    },
+                    fio::PERM_READABLE,
+                    "remotefs",
+                    None,
+                    true,
+                )
+                .expect("uncached mount failed");
+                assert!(
+                    !fs.downcast_ops::<RemoteFs<RemoteIo>>().unwrap().can_cache_negative_dentries()
+                );
+                let ns = Namespace::new(fs);
+
+                // Helper that rewinds an already-open directory handle and collects all entries
+                // other than `.` and `..` mapped to their inode numbers.
+                fn read_dir_entries(
+                    current_task: &CurrentTask,
+                    dir: &FileHandle,
+                ) -> BTreeMap<String, ino_t> {
+                    #[derive(Default)]
+                    struct CollectingSink {
+                        offset: off_t,
+                        entries: BTreeMap<String, ino_t>,
+                    }
+                    impl DirentSink for CollectingSink {
+                        fn add(
+                            &mut self,
+                            inode_num: ino_t,
+                            offset: off_t,
+                            _entry_type: DirectoryEntryType,
+                            name: &FsStr,
+                        ) -> Result<(), Errno> {
+                            if name != "." && name != ".." {
+                                self.entries.insert(name.to_string(), inode_num);
+                            }
+                            self.offset = offset;
+                            Ok(())
+                        }
+                        fn offset(&self) -> off_t {
+                            self.offset
+                        }
+                    }
+                    dir.seek(current_task, SeekTarget::Set(0)).expect("rewind dir");
+                    let mut sink = CollectingSink::default();
+                    dir.readdir(current_task, &mut sink).expect("readdir");
+                    sink.entries
+                }
+
+                // Open the root directory before any external writes and verify initial empty
+                // listing. The same handle is rewound after each external mutation below.
+                let root_dir =
+                    ns.root().open(current_task, OpenFlags::RDONLY).expect("open root dir");
+                assert!(read_dir_entries(current_task, &root_dir).is_empty());
+
+                // Seed a negative lookup before external creation; uncached mounts must not cache
+                // it.
+                assert_eq!(
+                    ns.root()
+                        .lookup_child(current_task, &mut LookupContext::default(), "logcat".into())
+                        .unwrap_err(),
+                    errno!(ENOENT)
+                );
+
+                // External Fuchsia writer creates & writes directly on Fxfs.
+                let (fxfs_dir, writer) = fasync::unblock(move || {
+                    let fxfs_dir = Zxio::create(rw_client.into()).expect("fxfs_dir");
+                    let writer = fxfs_dir
+                        .open(
+                            "logcat",
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::PROTOCOL_FILE,
+                            Default::default(),
+                        )
+                        .expect("create logcat");
+                    let mut attrs = syncio::zxio_node_attributes_t::default();
+                    attrs.has.mode = true;
+                    attrs.mode = (FileMode::IFREG | FileMode::from_bits(0o440)).bits();
+                    attrs.has.uid = true;
+                    attrs.uid = 1036;
+                    attrs.has.gid = true;
+                    attrs.gid = 1007;
+                    writer.attr_set(&attrs).expect("set initial attrs");
+                    assert_eq!(writer.write(b"hello ").expect("write1"), 6);
+                    (fxfs_dir, writer)
+                })
+                .await;
+
+                // Starnix immediately sees the file and its attributes, opens it, and maps
+                // PROT_READ.
+                let log_node = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "logcat".into())
+                    .expect("lookup logcat");
+                let orig_ino = log_node.entry.node.ino;
+                let st = log_node.entry.node.stat(current_task).expect("stat 1");
+                assert_eq!(st.st_size, 6);
+                assert_eq!(st.st_uid, 1036);
+                assert_eq!(st.st_gid, 1007);
+                assert_eq!(
+                    FileMode::from_bits(st.st_mode),
+                    FileMode::IFREG | FileMode::from_bits(0o440)
+                );
+
+                let ro_file = log_node.open(current_task, OpenFlags::RDONLY).expect("open RDONLY");
+                let mapped = ro_file
+                    .mmap(
+                        current_task,
+                        DesiredAddress::Any,
+                        0,
+                        *PAGE_SIZE as usize,
+                        ProtectionFlags::READ,
+                        MappingOptions::SHARED,
+                    )
+                    .expect("mmap PROT_READ");
+                let (served_client, served_scope) =
+                    serve_file(current_task, &ro_file, Credentials::root()).expect("serve_file");
+
+                // External Fuchsia appends, then Starnix observes updated size across
+                // fcntl(F_SETLK, SEEK_END), stat, get_size, lseek(SEEK_END), read, mmap, and
+                // file_server. Run record_lock FIRST (before any other call refreshes `info().size`
+                // from 6 to 11) with `l_start: -10` so a stale size of 6 would fail with EINVAL.
+                let writer = fasync::unblock(move || {
+                    assert_eq!(writer.write(b"world").expect("write2"), 5);
+                    writer
+                })
+                .await;
+
+                let flock = uapi::flock {
+                    l_type: uapi::F_RDLCK as i16,
+                    l_whence: uapi::SEEK_END as i16,
+                    l_start: -10,
+                    l_len: 5,
+                    ..Default::default()
+                };
+                ro_file
+                    .record_lock(current_task, RecordLockCommand::SETLK, flock)
+                    .expect("record_lock SEEK_END must refresh size");
+
+                // Append one more byte directly on Fxfs and immediately verify FIDL
+                // `File.Seek(SeekOrigin::End, 0)` before any other call refreshes `info().size`.
+                let writer = fasync::unblock(move || {
+                    assert_eq!(writer.write(b"!").expect("write3"), 1);
+                    writer
+                })
+                .await;
+                assert_eq!(log_node.entry.node.info().size, 11);
+                let served_file =
+                    ClientEnd::<fio::FileMarker>::new(served_client.into_channel()).into_proxy();
+                let seek_end = served_file
+                    .seek(fio::SeekOrigin::End, 0)
+                    .await
+                    .expect("file_server seek fidl")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("file_server seek end");
+                assert_eq!(seek_end, 12);
+
+                assert_eq!(
+                    log_node.entry.node.ops().posix_acl_cache_policy(),
+                    PosixAclCachePolicy::Uncached
+                );
+                // Rewinding the pre-opened directory handle reflects external creation.
+                assert_eq!(
+                    read_dir_entries(current_task, &root_dir),
+                    BTreeMap::from([("logcat".to_string(), orig_ino)])
+                );
+
+                // Verify end-to-end out-of-band POSIX ACL coherency (absent -> set -> updated ->
+                // removed) without caching prior presence or absence.
+                assert_eq!(
+                    log_node
+                        .entry
+                        .node
+                        .get_posix_acl(current_task, PosixAclKind::Access)
+                        .expect("initial get_posix_acl"),
+                    None
+                );
+                let acl_name = PosixAclKind::Access.xattr_name().as_bytes();
+                let acl1 = PosixAcl::new(vec![
+                    PosixAclEntry { tag: PosixAclTag::UserObj, perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::User(100010), perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::GroupObj, perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::Other, perm: Access::EXIST },
+                ])
+                .expect("valid acl1");
+                let acl1_bytes = acl1.to_xattr();
+                let writer = fasync::unblock(move || {
+                    writer.xattr_set(acl_name, &acl1_bytes, XattrSetMode::Set).expect("set acl1");
+                    writer
+                })
+                .await;
+                assert_eq!(
+                    log_node
+                        .entry
+                        .node
+                        .get_posix_acl(current_task, PosixAclKind::Access)
+                        .expect("get acl1")
+                        .as_deref(),
+                    Some(&acl1)
+                );
+                let acl2 = PosixAcl::new(vec![
+                    PosixAclEntry { tag: PosixAclTag::UserObj, perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::User(100010), perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::User(100011), perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::GroupObj, perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ },
+                    PosixAclEntry { tag: PosixAclTag::Other, perm: Access::EXIST },
+                ])
+                .expect("valid acl2");
+                let acl2_bytes = acl2.to_xattr();
+                let writer = fasync::unblock(move || {
+                    writer.xattr_set(acl_name, &acl2_bytes, XattrSetMode::Set).expect("set acl2");
+                    writer
+                })
+                .await;
+                assert_eq!(
+                    log_node
+                        .entry
+                        .node
+                        .get_posix_acl(current_task, PosixAclKind::Access)
+                        .expect("get acl2")
+                        .as_deref(),
+                    Some(&acl2)
+                );
+                let writer = fasync::unblock(move || {
+                    writer.xattr_remove(acl_name).expect("remove acl");
+                    writer
+                })
+                .await;
+                assert_eq!(
+                    log_node
+                        .entry
+                        .node
+                        .get_posix_acl(current_task, PosixAclKind::Access)
+                        .expect("get removed acl"),
+                    None
+                );
+                // Re-looking up an unchanged pinned entry keeps the existing `DirEntry`.
+                let relooked = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "logcat".into())
+                    .expect("relookup unchanged logcat");
+                assert!(Arc::ptr_eq(&relooked.entry, &log_node.entry));
+                assert_eq!(log_node.entry.node.get_size(current_task).expect("get_size"), 12);
+                assert_eq!(log_node.entry.node.stat(current_task).expect("stat 2").st_size, 12);
+                assert_eq!(ro_file.seek(current_task, SeekTarget::End(0)).expect("lseek end"), 12);
+                ro_file.seek(current_task, SeekTarget::Set(0)).expect("lseek 0");
+                let mut out = VecOutputBuffer::new(32);
+                assert_eq!(ro_file.read(current_task, &mut out).expect("read"), 12);
+                assert_eq!(out.data(), b"hello world!");
+                assert_eq!(
+                    current_task.read_memory_to_vec(mapped, 12).expect("read mmap"),
+                    b"hello world!"
+                );
+
+                // External Fuchsia truncates and rotates the file while Starnix holds `ro_file`.
+                drop(served_file);
+                let fxfs_dir = fasync::unblock(move || {
+                    writer.truncate(4).expect("truncate");
+                    drop(writer);
+
+                    // Rotate logcat -> logcat.001 and create a new logcat while Starnix holds
+                    // ro_file.
+                    fxfs_dir.rename("logcat", &fxfs_dir, "logcat.001").expect("rotate");
+                    let new_writer = fxfs_dir
+                        .open(
+                            "logcat",
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::PROTOCOL_FILE,
+                            Default::default(),
+                        )
+                        .expect("create new logcat");
+                    assert_eq!(new_writer.write(b"fresh").expect("write fresh"), 5);
+                    drop(new_writer);
+                    fxfs_dir
+                })
+                .await;
+
+                let st_after = log_node.entry.node.stat(current_task).expect("stat after trunc");
+                assert_eq!(st_after.st_size, 4);
+                assert_eq!(
+                    current_task.read_memory_to_vec(mapped, 4).expect("mmap after trunc"),
+                    b"hell"
+                );
+
+                // While old `ro_file` is still open, Starnix lookup of "logcat" must revalidate
+                // and see the new inode, while "logcat.001" resolves to the rotated original
+                // inode.
+                let new_log = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "logcat".into())
+                    .expect("lookup new logcat");
+                assert_ne!(new_log.entry.node.ino, orig_ino);
+                assert_eq!(new_log.entry.node.get_size(current_task).expect("new size"), 5);
+                let new_ro = new_log.open(current_task, OpenFlags::RDONLY).expect("open new");
+                let mut new_out = VecOutputBuffer::new(16);
+                assert_eq!(new_ro.read(current_task, &mut new_out).expect("read new"), 5);
+                assert_eq!(new_out.data(), b"fresh");
+
+                let rotated = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "logcat.001".into())
+                    .expect("lookup logcat.001");
+                assert_eq!(rotated.entry.node.ino, orig_ino);
+                // Rewinding the pre-opened directory handle reflects external rotation and new
+                // inode assignment.
+                assert_eq!(
+                    read_dir_entries(current_task, &root_dir),
+                    BTreeMap::from([
+                        ("logcat".to_string(), new_log.entry.node.ino),
+                        ("logcat.001".to_string(), orig_ino),
+                    ])
+                );
+
+                // External unlink while Starnix holds `new_ro` open must make lookup return
+                // ENOENT, and replacing a file inside an open subdirectory must be visible to
+                // multi-component lookup.
+                let fxfs_dir = fasync::unblock(move || {
+                    fxfs_dir.unlink("logcat", fio::UnlinkFlags::empty()).expect("unlink logcat");
+                    let sub = fxfs_dir
+                        .open(
+                            "sub",
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::PROTOCOL_DIRECTORY,
+                            Default::default(),
+                        )
+                        .expect("create sub");
+                    let n1 = sub
+                        .open(
+                            "nested",
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::PROTOCOL_FILE,
+                            Default::default(),
+                        )
+                        .expect("create nested");
+                    assert_eq!(n1.write(b"v1").expect("write v1"), 2);
+                    drop((n1, sub));
+                    fxfs_dir
+                })
+                .await;
+
+                assert_eq!(
+                    ns.root()
+                        .lookup_child(current_task, &mut LookupContext::default(), "logcat".into())
+                        .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                let sub_node = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "sub".into())
+                    .expect("lookup sub");
+                assert!(!ns.root().entry.node.ops().has_lookup_pipelined());
+                assert!(!sub_node.entry.node.ops().has_lookup_pipelined());
+                let expected_after_unlink = BTreeMap::from([
+                    ("logcat.001".to_string(), orig_ino),
+                    ("sub".to_string(), sub_node.entry.node.ino),
+                ]);
+                assert_eq!(read_dir_entries(current_task, &root_dir), expected_after_unlink);
+                let fresh_root_dir =
+                    ns.root().open(current_task, OpenFlags::RDONLY).expect("open fresh root dir");
+                assert_eq!(read_dir_entries(current_task, &fresh_root_dir), expected_after_unlink);
+                drop(fresh_root_dir);
+
+                // Hold open handles to both `sub` and `sub/nested`, then replace `sub/nested`
+                // externally.
+                let held_nested = current_task
+                    .lookup_path(&mut LookupContext::default(), ns.root(), "sub/nested".into())
+                    .expect("lookup sub/nested");
+                let held_nested_file =
+                    held_nested.open(current_task, OpenFlags::RDONLY).expect("open");
+                assert_eq!(held_nested.entry.node.get_size(current_task).expect("v1 size"), 2);
+
+                fasync::unblock(move || {
+                    let sub = fxfs_dir
+                        .open(
+                            "sub",
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::PROTOCOL_DIRECTORY,
+                            Default::default(),
+                        )
+                        .expect("open sub");
+                    sub.unlink("nested", fio::UnlinkFlags::empty()).expect("unlink nested");
+                    let n2 = sub
+                        .open(
+                            "nested",
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::PROTOCOL_FILE,
+                            Default::default(),
+                        )
+                        .expect("create nested v2");
+                    assert_eq!(n2.write(b"v2_new").expect("write v2"), 6);
+                    drop((n2, sub, fxfs_dir));
+                })
+                .await;
+
+                let updated_nested = current_task
+                    .lookup_path(&mut LookupContext::default(), ns.root(), "sub/nested".into())
+                    .expect("multi-component lookup updated sub/nested");
+                assert_ne!(updated_nested.entry.node.ino, held_nested.entry.node.ino);
+                assert!(!Arc::ptr_eq(&updated_nested.entry, &held_nested.entry));
+                assert!(Arc::ptr_eq(
+                    &updated_nested.entry.parent().expect("updated parent"),
+                    &held_nested.entry.parent().expect("held parent"),
+                ));
+                assert_eq!(updated_nested.entry.node.get_size(current_task).expect("v2 size"), 6);
+
+                // Unpinned entries must not stay cached in the dentry LRU (`CacheMode::Uncached`).
+                drop(updated_nested);
+                assert!(sub_node.entry.lookup_cached_child("nested".into()).is_none());
+
+                current_task.mm().unwrap().unmap(mapped, *PAGE_SIZE as usize).expect("unmap");
+                drop((held_nested_file, new_ro, ro_file, root_dir));
+                served_scope.shutdown();
+                served_scope.wait().await;
+            },
+            KernelFeatures { dirent_cache_size: 16, ..Default::default() },
+        )
+        .await;
+
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_uncached_mount_revalidate_submounts() {
+        let fixture = TestFixture::new().await;
+        let (ro_server, ro_client) = zx::Channel::create();
+        fixture
+            .root()
+            .open(
+                ".",
+                fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE,
+                &fio::Options::default(),
+                ro_server,
+            )
+            .expect("open ro root failed");
+        let (rw_server, rw_client) = zx::Channel::create();
+        fixture.root().clone(rw_server.into()).expect("clone rw root failed");
+
+        let fxfs_dir = fasync::unblock(move || {
+            let fxfs_dir = Zxio::create(rw_client.into()).expect("fxfs_dir");
+            let dir_flags = fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::FLAG_MAYBE_CREATE
+                | fio::Flags::PROTOCOL_DIRECTORY;
+            let file_flags = fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::FLAG_MAYBE_CREATE
+                | fio::Flags::PROTOCOL_FILE;
+            let a = fxfs_dir.open("a", dir_flags, Default::default()).expect("create a");
+            let b = a.open("b", dir_flags, Default::default()).expect("create b");
+            let _shadowed = b.open("shadowed", file_flags, Default::default()).expect("shadowed");
+            let _gone = a.open("gone", dir_flags, Default::default()).expect("create gone");
+            fxfs_dir
+        })
+        .await;
+
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let kernel = current_task.kernel();
+                let fs = RemoteFs::new_fs_with_name_and_lease(
+                    &kernel,
+                    ro_client,
+                    FileSystemOptions {
+                        source: FlyByteStr::new(b"/"),
+                        params: MountParams::parse("uncached".into()).expect("parse uncached"),
+                        ..Default::default()
+                    },
+                    fio::PERM_READABLE,
+                    "remotefs",
+                    None,
+                    true,
+                )
+                .expect("uncached mount failed");
+                let ns = Namespace::new(fs);
+
+                let a_node = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "a".into())
+                    .expect("lookup a");
+                let b_node = a_node
+                    .lookup_child(current_task, &mut LookupContext::default(), "b".into())
+                    .expect("lookup b");
+                let gone_node = a_node
+                    .lookup_child(current_task, &mut LookupContext::default(), "gone".into())
+                    .expect("lookup gone");
+
+                b_node
+                    .mount(WhatToMount::Fs(TmpFs::new_fs(kernel)), MountpointFlags::empty())
+                    .expect("mount tmpfs on a/b");
+                gone_node
+                    .mount(WhatToMount::Fs(TmpFs::new_fs(kernel)), MountpointFlags::empty())
+                    .expect("mount tmpfs on a/gone");
+
+                let b_mounted = current_task
+                    .lookup_path(&mut LookupContext::default(), ns.root(), "a/b".into())
+                    .expect("lookup mounted a/b");
+                b_mounted
+                    .create_node(
+                        current_task,
+                        "in_submount".into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create in_submount");
+
+                // Unchanged backing directories keep their `DirEntry` and submounts intact.
+                for _ in 0..2 {
+                    let a_again = ns
+                        .root()
+                        .lookup_child(current_task, &mut LookupContext::default(), "a".into())
+                        .expect("relookup a");
+                    assert!(Arc::ptr_eq(&a_again.entry, &a_node.entry));
+                    current_task
+                        .lookup_path(
+                            &mut LookupContext::default(),
+                            ns.root(),
+                            "a/b/in_submount".into(),
+                        )
+                        .expect("submount file must remain visible");
+                    assert_eq!(
+                        current_task
+                            .lookup_path(
+                                &mut LookupContext::default(),
+                                ns.root(),
+                                "a/b/shadowed".into(),
+                            )
+                            .unwrap_err(),
+                        errno!(ENOENT)
+                    );
+                    assert!(b_node.entry.has_mounts());
+                    assert!(gone_node.entry.has_mounts());
+                }
+
+                // Externally rotate `a/b -> a/b.001` within the same parent `a`, create a new
+                // `a/b/fresh`, and remove `a/gone`.
+                let fxfs_dir = fasync::unblock(move || {
+                    let rw_dir =
+                        fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_DIRECTORY;
+                    let a = fxfs_dir.open("a", rw_dir, Default::default()).expect("open a");
+                    a.rename("b", &a, "b.001").expect("rotate a/b -> a/b.001");
+                    let new_b = a
+                        .open("b", rw_dir | fio::Flags::FLAG_MAYBE_CREATE, Default::default())
+                        .expect("recreate b");
+                    let _fresh = new_b
+                        .open(
+                            "fresh",
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::PROTOCOL_FILE,
+                            Default::default(),
+                        )
+                        .expect("create fresh");
+                    a.unlink("gone", fio::UnlinkFlags::MUST_BE_DIRECTORY).expect("unlink gone");
+                    fxfs_dir
+                })
+                .await;
+
+                // Look up `a/b.001` BEFORE revalidating `a/b`: same-parent rotation must NOT
+                // reuse `a/b`'s `DirEntry` or silently relocate its submount onto `a/b.001`.
+                let rotated_b = a_node
+                    .lookup_child(current_task, &mut LookupContext::default(), "b.001".into())
+                    .expect("lookup rotated a/b.001");
+                assert_eq!(rotated_b.entry.node.ino, b_node.entry.node.ino);
+                assert!(!Arc::ptr_eq(&rotated_b.entry, &b_node.entry));
+                assert!(!rotated_b.entry.has_mounts());
+                current_task
+                    .lookup_path(
+                        &mut LookupContext::default(),
+                        ns.root(),
+                        "a/b.001/shadowed".into(),
+                    )
+                    .expect("backing file must be visible under rotated name");
+                assert_eq!(
+                    current_task
+                        .lookup_path(
+                            &mut LookupContext::default(),
+                            ns.root(),
+                            "a/b.001/in_submount".into(),
+                        )
+                        .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert!(b_node.entry.has_mounts());
+                {
+                    let scope = RcuReadScope::new();
+                    assert_eq!(b_node.entry.local_name(&scope), "b");
+                }
+
+                // Looking up `a/b` or `a/gone` now evicts the stale entries and detaches their
+                // submounts, while leaving `a/b.001` and unchanged ancestor `a` intact.
+                assert_eq!(
+                    current_task
+                        .lookup_path(
+                            &mut LookupContext::default(),
+                            ns.root(),
+                            "a/b/in_submount".into(),
+                        )
+                        .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert!(!b_node.entry.has_mounts());
+                current_task
+                    .lookup_path(&mut LookupContext::default(), ns.root(), "a/b/fresh".into())
+                    .expect("new backing entry must be visible");
+                assert!(!rotated_b.entry.has_mounts());
+                current_task
+                    .lookup_path(
+                        &mut LookupContext::default(),
+                        ns.root(),
+                        "a/b.001/shadowed".into(),
+                    )
+                    .expect("rotated backing entry must remain visible after evicting old a/b");
+
+                assert_eq!(
+                    current_task
+                        .lookup_path(&mut LookupContext::default(), ns.root(), "a/gone".into())
+                        .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert!(!gone_node.entry.has_mounts());
+
+                let a_after = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "a".into())
+                    .expect("relookup a after child replacement");
+                assert!(Arc::ptr_eq(&a_after.entry, &a_node.entry));
+
+                // Mount a submount on descendant `a/b`, then externally rotate ancestor
+                // `a -> a.001`. Looking up `a.001` must not relocate the descendant submount, and
+                // re-accessing old ancestor `a` must recursively evict `a/b` and detach its mount.
+                let nested_b = a_node
+                    .lookup_child(current_task, &mut LookupContext::default(), "b".into())
+                    .expect("lookup recreated a/b");
+                nested_b
+                    .mount(WhatToMount::Fs(TmpFs::new_fs(kernel)), MountpointFlags::empty())
+                    .expect("mount tmpfs on recreated a/b");
+                let nested_b_mounted = current_task
+                    .lookup_path(&mut LookupContext::default(), ns.root(), "a/b".into())
+                    .expect("lookup mounted recreated a/b");
+                nested_b_mounted
+                    .create_node(
+                        current_task,
+                        "deep_submount".into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create deep_submount");
+                assert!(nested_b.entry.has_mounts());
+
+                let fxfs_dir = fasync::unblock(move || {
+                    fxfs_dir.rename("a", &fxfs_dir, "a.001").expect("rotate a -> a.001");
+                    fxfs_dir
+                })
+                .await;
+
+                let rotated_a = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "a.001".into())
+                    .expect("lookup rotated a.001");
+                assert_eq!(rotated_a.entry.node.ino, a_node.entry.node.ino);
+                assert!(!Arc::ptr_eq(&rotated_a.entry, &a_node.entry));
+                current_task
+                    .lookup_path(&mut LookupContext::default(), ns.root(), "a.001/b/fresh".into())
+                    .expect("backing descendant must be visible under rotated ancestor");
+                assert_eq!(
+                    current_task
+                        .lookup_path(
+                            &mut LookupContext::default(),
+                            ns.root(),
+                            "a.001/b/deep_submount".into(),
+                        )
+                        .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert!(nested_b.entry.has_mounts());
+
+                assert_eq!(
+                    current_task
+                        .lookup_path(&mut LookupContext::default(), ns.root(), "a".into())
+                        .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert!(a_node.entry.is_evicted());
+                assert!(nested_b.entry.is_evicted());
+                assert!(!nested_b.entry.has_mounts());
+                // Mounting, moving a mount, or pivoting onto an already-evicted entry must fail
+                // with ENOENT rather than anchoring an unreachable submount or detaching mounts.
+                assert_eq!(
+                    nested_b
+                        .mount(WhatToMount::Fs(TmpFs::new_fs(kernel)), MountpointFlags::empty())
+                        .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert!(!nested_b.entry.has_mounts());
+
+                let outer_ns = Namespace::new(TmpFs::new_fs(kernel));
+                let move_src_mp = outer_ns
+                    .root()
+                    .create_node(current_task, "src".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("mkdir move src");
+                move_src_mp
+                    .mount(WhatToMount::Fs(TmpFs::new_fs(kernel)), MountpointFlags::empty())
+                    .expect("mount move src");
+                let move_src_mounted = outer_ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "src".into())
+                    .expect("lookup move src");
+                assert_eq!(
+                    Mount::move_mount(
+                        move_src_mounted.mount.as_ref().expect("src mount"),
+                        nested_b.mount.as_ref().expect("target mount"),
+                        &nested_b.entry,
+                    )
+                    .unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert!(move_src_mp.entry.has_mounts());
+                assert!(!nested_b.entry.has_mounts());
+
+                let cur_mp = outer_ns
+                    .root()
+                    .create_node(current_task, "cur".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("mkdir cur");
+                cur_mp
+                    .mount(WhatToMount::Fs(TmpFs::new_fs(kernel)), MountpointFlags::empty())
+                    .expect("mount cur");
+                let cur_root = outer_ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "cur".into())
+                    .expect("lookup cur");
+                let mnt_mp = cur_root
+                    .create_node(current_task, "mnt".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("mkdir cur/mnt");
+                mnt_mp
+                    .mount(WhatToMount::Bind(ns.root()), MountpointFlags::empty())
+                    .expect("bind mount uncached root");
+                let new_root = cur_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "mnt".into())
+                    .expect("lookup cur/mnt");
+                let evicted_put_old = NamespaceNode {
+                    mount: new_root.mount.clone(),
+                    entry: Arc::clone(&nested_b.entry),
+                };
+                assert_eq!(
+                    outer_ns.pivot_root(&cur_root, &new_root, &evicted_put_old).unwrap_err(),
+                    errno!(ENOENT)
+                );
+                assert!(cur_mp.entry.has_mounts());
+                assert!(mnt_mp.entry.has_mounts());
+                assert!(!nested_b.entry.has_mounts());
+                current_task
+                    .lookup_path(&mut LookupContext::default(), ns.root(), "a.001/b/fresh".into())
+                    .expect("rotated ancestor subtree must remain visible after evicting old a");
+
+                // Rotating `a.001` back to `a` makes `a` resolve to `a_node.entry.node` again,
+                // but `UncachedDirEntryOps::revalidate` must still return `Evict` for the already-
+                // evicted `a_node` so concurrent rotate-out/rotate-back lookups resolve a fresh
+                // live entry.
+                fasync::unblock(move || {
+                    fxfs_dir.rename("a.001", &fxfs_dir, "a").expect("rotate a.001 -> a");
+                })
+                .await;
+                assert_eq!(
+                    UncachedDirEntryOps
+                        .revalidate(current_task, &a_node.entry)
+                        .expect("revalidate rotated-back evicted entry"),
+                    RevalidateResult::Evict
+                );
+                let restored_a = ns
+                    .root()
+                    .lookup_child(current_task, &mut LookupContext::default(), "a".into())
+                    .expect("lookup restored a");
+                assert_eq!(restored_a.entry.node.ino, a_node.entry.node.ino);
+                assert!(!Arc::ptr_eq(&restored_a.entry, &a_node.entry));
+                assert!(!restored_a.entry.is_evicted());
+            },
+            KernelFeatures { dirent_cache_size: 16, ..Default::default() },
+        )
+        .await;
+
+        fixture.close().await;
     }
 }

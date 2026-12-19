@@ -10,9 +10,21 @@ library fuchsia.bluetooth;
 type ConnectionRole = strict enum {
     /// The role of the device that defines the piconet physical channel in BR/EDR or the
     /// "initiating" device in LE.
+    @available(replaced=NEXT, renamed="CENTRAL")
     LEADER = 1;
+
+    /// The role of the device that defines the piconet physical channel in BR/EDR or the
+    /// "initiating" device in LE.
+    @available(added=NEXT)
+    CENTRAL = 1;
 
     /// The role of a device that synchronizes to the piconet physical channel in BR/EDR or the
     /// "advertising" device in LE.
+    @available(replaced=NEXT, renamed="PERIPHERAL")
     FOLLOWER = 2;
+
+    /// The role of a device that synchronizes to the piconet physical channel in BR/EDR or the
+    /// "advertising" device in LE.
+    @available(added=NEXT)
+    PERIPHERAL = 2;
 };

@@ -297,8 +297,6 @@ rustc_library(
 rustc_test(
     name = "lib_test",
     crate = ":lib",
-    # Preserves the GN test binary name expected by meta/sl4f_lib_lib_test.cml.
-    crate_name = "sl4f_lib_lib_test",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
@@ -314,8 +312,6 @@ rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
     binary_name = "sl4f",
-    # Keep Bazel --crate-name=sl4f while avoiding duplicate GN output_name from bazel2gn.
-    crate_name = "sl4f",  # @bazel2gn:skip
     edition = "2024",
     deps = [
         ":lib",
@@ -334,8 +330,6 @@ rustc_binary(
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    # Preserves the GN test binary name from `rustc_binary(name = "bin", with_unit_tests = true)`.
-    crate_name = "sl4f_bin_test",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
@@ -430,10 +424,7 @@ fx_component(
     name = "fake_alpha",
     testonly = True,
     compiled_manifest = ":fake_alpha_manifest",
-    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
-    deps = [
-        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
-    ],
+    deps = [":fake_factory_store_provider_packaged_bin"],
 )
 
 fx_component_manifest(
@@ -448,10 +439,7 @@ fx_component(
     name = "fake_cast",
     testonly = True,
     compiled_manifest = ":fake_cast_manifest",
-    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
-    deps = [
-        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
-    ],
+    deps = [":fake_factory_store_provider_packaged_bin"],
 )
 
 fx_component_manifest(
@@ -466,10 +454,7 @@ fx_component(
     name = "fake_misc",
     testonly = True,
     compiled_manifest = ":fake_misc_manifest",
-    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
-    deps = [
-        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
-    ],
+    deps = [":fake_factory_store_provider_packaged_bin"],
 )
 
 fx_component_manifest(
@@ -484,10 +469,7 @@ fx_component(
     name = "fake_playready",
     testonly = True,
     compiled_manifest = ":fake_playready_manifest",
-    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
-    deps = [
-        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
-    ],
+    deps = [":fake_factory_store_provider_packaged_bin"],
 )
 
 fx_component_manifest(
@@ -502,10 +484,7 @@ fx_component(
     name = "fake_weave",
     testonly = True,
     compiled_manifest = ":fake_weave_manifest",
-    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
-    deps = [
-        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
-    ],
+    deps = [":fake_factory_store_provider_packaged_bin"],
 )
 
 fx_component_manifest(
@@ -520,10 +499,7 @@ fx_component(
     name = "fake_widevine",
     testonly = True,
     compiled_manifest = ":fake_widevine_manifest",
-    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
-    deps = [
-        ":fake_factory_store_provider_packaged_bin",  # @bazel2gn:path_overwrite://src/factory/fake_factory_store_providers:bin
-    ],
+    deps = [":fake_factory_store_provider_packaged_bin"],
 )
 
 fx_package(

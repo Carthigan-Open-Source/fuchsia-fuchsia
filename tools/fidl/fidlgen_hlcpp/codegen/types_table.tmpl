@@ -250,6 +250,8 @@ void {{ .Name }}::Decode(::fidl::Decoder* _decoder, {{ .Name }}* _value, size_t 
       default:
         {{- if .IsResourceType }}
         _decoder->CloseUnknownHandlesInEnvelope(envelope);
+        {{- else }}
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         {{- end }}
         break;
     }

@@ -39,6 +39,8 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   void ExecuteCommand(ExecuteCommandRequest& request,
                       ExecuteCommandCompleter::Sync& completer) override;
   void RunService(RunServiceRequest& request, RunServiceCompleter::Sync& completer) override;
+  void OpenStreamAndStopReading(OpenStreamAndStopReadingRequest& request,
+                                OpenStreamAndStopReadingCompleter::Sync& completer) override;
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_testing_adb::Client> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override;
 
@@ -122,9 +124,11 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   void AppendCommandOutput(const uint8_t* data, size_t len);
 
   // Opens a stream to |destination|, writes |input| to it, and calls |done| with everything the
-  // device writes back once the device closes the stream.
-  void OpenStream(std::string_view destination, std::span<const uint8_t> input,
-                  StreamCallback done);
+  // device writes back once the device closes the stream. If |stop_reading_at_first_write| is set,
+  // the client instead stops reading as soon as the device starts writing to the stream (see
+  // OpenStreamAndStopReading()) and calls |done| with an empty string.
+  void OpenStream(std::string_view destination, std::span<const uint8_t> input, StreamCallback done,
+                  bool stop_reading_at_first_write = false);
   // Sends the next chunk of |pending_writes_| if the device acknowledged the previous one.
   zx_status_t SendNextWrite();
   void CompleteStream(zx::result<std::string> result);
@@ -142,6 +146,8 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   fidl::Client<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out_;
 
   StreamCallback stream_done_;
+  // Whether to stop reading once the device starts writing to the open stream.
+  bool stop_reading_at_first_write_ = false;
   std::string command_output_;
   bool command_output_overflow_ = false;
   // Data still to be written to the open stream, split into packets.

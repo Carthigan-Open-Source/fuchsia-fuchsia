@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.hardware.hidbus/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/fit/function.h>
@@ -24,8 +23,9 @@
 #include <fbl/condition_variable.h>
 #include <fbl/mutex.h>
 #include <usb-endpoint/usb-endpoint-client.h>
+#include <usb/descriptors.h>
 #include <usb/hid.h>
-#include <usb/usb.h>
+#include <usb/interface-list.h>
 
 namespace usb_hid {
 
@@ -69,33 +69,35 @@ class UsbHidbus : public fdf::DriverBase2,
   zx_status_t UsbHidControl(uint8_t req_type, uint8_t request, uint16_t value, uint16_t index,
                             void* data, size_t length, size_t* out_length);
   // Issue synchronous control IN/OUT transfers and return the underlying
-  // usb_.ControlIn()/ControlOut() status unchanged. Endpoint 0 STALL/error
-  // recovery is performed by UsbDevice::Control() in usb-bus.
+  // fuchsia.hardware.usb/Usb.ControlTransfer() status unchanged. Endpoint 0
+  // STALL/error recovery is performed by UsbDevice::Control() in usb-bus.
   zx_status_t UsbHidControlIn(uint8_t req_type, uint8_t request, uint16_t value, uint16_t index,
                               void* data, size_t length, size_t* out_length);
   zx_status_t UsbHidControlOut(uint8_t req_type, uint8_t request, uint16_t value, uint16_t index,
                                const void* data, size_t length, size_t* out_length);
 
   void UsbHidRelease();
-  static void FindDescriptors(usb::Interface interface, const usb_hid_descriptor_t** hid_desc,
-                              const usb_endpoint_descriptor_t** endptin,
-                              const usb_endpoint_descriptor_t** endptout);
+  static void FindDescriptors(const usb_descriptors::Interface& interface,
+                              const usb_hid_descriptor_t** hid_desc,
+                              const usb_endpoint_info_descriptor_t** endptin,
+                              const usb_endpoint_info_descriptor_t** endptout);
   static bool IsFidoAllianceReportDescriptor(cpp20::span<const uint8_t> report_desc);
 
   // Per USB 2.0 Sections 9.5 and 9.6.7, a string-descriptor reference of 0
   // indicates no string is provided; returns std::nullopt without querying the
   // device. For non-zero IDs, `usb` must be valid; returns ZX_ERR_UNAVAILABLE
-  // for an empty string, ZX_ERR_IO if actual_size exceeds kMaxNameLength, or
-  // any underlying USB transport error.
+  // for an empty string, ZX_ERR_BUFFER_TOO_SMALL if the returned string
+  // exceeds kMaxNameLength, or any underlying USB transport error.
   static zx::result<std::optional<std::string>> GetUsbStringDescriptor(
-      const ddk::UsbProtocolClient& usb, uint8_t descriptor_id);
+      fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, uint8_t descriptor_id);
 
   // Populates optional manufacturer, product, and serial-number strings from
   // |device_desc| into |info_builder| (backed by |arena|, which must outlive
   // the built HidInfo), skipping absent (index 0) references and invoking the
   // non-null |on_error| callback only when fetching a declared string fails.
   static void PopulateOptionalStringDescriptors(
-      const ddk::UsbProtocolClient& usb, const usb_device_descriptor_t& device_desc,
+      fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb,
+      const fuchsia_hardware_usb_descriptor::wire::UsbDeviceDescriptor& device_desc,
       fidl::AnyArena& arena,
       fidl::WireTableBuilder<fuchsia_hardware_hidbus::wire::HidInfo>& info_builder,
       fit::function<void(std::string_view, zx_status_t)> on_error);
@@ -110,7 +112,7 @@ class UsbHidbus : public fdf::DriverBase2,
   std::optional<fidl::ServerBinding<fuchsia_hardware_hidbus::Hidbus>> binding_;
   bool started_ = false;
 
-  std::optional<usb::InterfaceList> usb_interface_list_;
+  std::optional<usb_descriptors::InterfaceList> usb_interface_list_;
 
   // These pointers are valid as long as usb_interface_list_ is valid.
   const usb_hid_descriptor_t* hid_desc_ = nullptr;
@@ -118,11 +120,9 @@ class UsbHidbus : public fdf::DriverBase2,
   fidl::Arena<> arena_;
   fuchsia_hardware_hidbus::wire::HidInfo info_;
 
-  ddk::UsbProtocolClient usb_;
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_;
 
   uint8_t interface_ = 0;
-  usb_desc_iter_t desc_iter_ = {};
-  size_t parent_req_size_ = 0;
 
   std::optional<SetReportCompleter::Async> set_report_completer_;
 

@@ -1110,7 +1110,27 @@ TEST_F(AdbClientTest, StaleLocalIdPacketsAreIgnored) {
 
 TEST_F(AdbClientTest, ReconnectSendsNewHandshake) {
   EXPECT_EQ(PerformHandshake("device::first"), "device::first");
-  EXPECT_EQ(PerformHandshake("recovery::second"), "recovery::second");
+
+  // A connected client always has a read pending, which also gets the answer to a new CNXN
+  // without queuing another read.
+  RunLoopUntilIdle();
+  ASSERT_EQ(bulk_in_server_.queued_count(), 1u);
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::Connect>> connect_result;
+  client_->Connect().Then([&](auto& result) { connect_result = std::move(result); });
+  std::string cnxn_payload;
+  amessage cnxn = PopOutPacketHeader(&cnxn_payload);
+  EXPECT_EQ(cnxn.command, static_cast<uint32_t>(A_CNXN));
+  EXPECT_EQ(cnxn_payload, std::string("host::\0", 7));
+  RunLoopUntilIdle();
+  EXPECT_EQ(bulk_in_server_.queued_count(), 1u);
+
+  const std::string banner = "recovery::second";
+  CompleteNextReadWithVmo(
+      MakeHeader(A_CNXN, A_VERSION, MAX_PAYLOAD, static_cast<uint32_t>(banner.size())), kVmoSize);
+  CompleteNextReadWithVmo(ToBytes(banner), banner.size());
+  RunLoopUntil([&]() { return connect_result.has_value(); });
+  ASSERT_TRUE(connect_result->is_ok());
+  EXPECT_EQ((*connect_result)->banner(), banner);
 }
 
 TEST_F(AdbClientTest, RunServiceBeforeConnectReturnsBadState) {
@@ -1693,6 +1713,176 @@ TEST(ParseAdbBulkEndpointsTest, IgnoresReservedBitEndpointAddresses) {
     EXPECT_EQ(result->bulk_in, 0x83u);
     EXPECT_EQ(result->bulk_out, 0x04u);
   }
+}
+
+TEST_F(AdbClientTest, ConnectReadsOnlyAfterCnxnIsSent) {
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::Connect>> connect_result;
+  client_->Connect().Then([&](auto& result) { connect_result = std::move(result); });
+
+  // Nothing is read while the CNXN's header and payload are being sent, so anything the device
+  // still has queued from an earlier session stays queued until the device has received the CNXN.
+  RunLoopUntil([&]() { return bulk_out_server_.queued_count() == 2; });
+  frequest::Request header_req = bulk_out_server_.PopRequest();
+  frequest::Request payload_req = bulk_out_server_.PopRequest();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(bulk_in_server_.empty());
+  CompleteOutRequest(std::move(header_req), sizeof(amessage));
+  RunLoopUntilIdle();
+  EXPECT_TRUE(bulk_in_server_.empty());
+
+  // Once all of the CNXN has been sent, the client reads the device's answer.
+  CompleteOutRequest(std::move(payload_req), 7);
+  const std::string banner = "device::";
+  CompleteNextReadWithVmo(
+      MakeHeader(A_CNXN, A_VERSION, MAX_PAYLOAD, static_cast<uint32_t>(banner.size())), kVmoSize);
+  CompleteNextReadWithVmo(ToBytes(banner), banner.size());
+  RunLoopUntil([&]() { return connect_result.has_value(); });
+  ASSERT_TRUE(connect_result->is_ok());
+  EXPECT_EQ((*connect_result)->banner(), banner);
+}
+
+TEST_F(AdbClientTest, ConnectFailsWithoutReadingIfCnxnIsNotSent) {
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::Connect>> connect_result;
+  client_->Connect().Then([&](auto& result) { connect_result = std::move(result); });
+
+  RunLoopUntil([&]() { return bulk_out_server_.queued_count() == 2; });
+  frequest::Request header_req = bulk_out_server_.PopRequest();
+  frequest::Request payload_req = bulk_out_server_.PopRequest();
+  CompleteOutRequest(std::move(header_req), 0, ZX_ERR_IO);
+  RunLoopUntil([&]() { return connect_result.has_value(); });
+  ASSERT_TRUE(connect_result->is_error());
+  ASSERT_TRUE(connect_result->error_value().is_domain_error());
+  EXPECT_EQ(connect_result->error_value().domain_error(), ZX_ERR_IO);
+
+  // The client doesn't start reading once the rest of the failed CNXN completes.
+  CompleteOutRequest(std::move(payload_req), 7);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(bulk_in_server_.empty());
+
+  PerformHandshake();
+}
+
+TEST_F(AdbClientTest, ConnectFailsWithoutReadingIfBulkOutCompletionHasNoRequest) {
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::Connect>> connect_result;
+  client_->Connect().Then([&](auto& result) { connect_result = std::move(result); });
+
+  RunLoopUntil([&]() { return bulk_out_server_.queued_count() == 2; });
+  frequest::Request header_req = bulk_out_server_.PopRequest();
+  (void)bulk_out_server_.PopRequest();
+  CompleteOutRequest(std::move(header_req), sizeof(amessage));
+  RunLoopUntilIdle();
+  EXPECT_FALSE(connect_result.has_value());
+
+  // The payload's completion comes back OK but without its request.
+  std::vector<fendpoint::Completion> completions;
+  completions.emplace_back(std::move(fendpoint::Completion().status(ZX_OK).transfer_size(7)));
+  bulk_out_server_.CompleteBatch(std::move(completions));
+  RunLoopUntil([&]() { return connect_result.has_value(); });
+  ASSERT_TRUE(connect_result->is_error());
+  ASSERT_TRUE(connect_result->error_value().is_domain_error());
+  EXPECT_EQ(connect_result->error_value().domain_error(), ZX_ERR_IO);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(bulk_in_server_.empty());
+
+  // The lost request can't be put back, so Connect() fails instead of hanging until Setup().
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::Connect>> second_result;
+  client_->Connect().Then([&](auto& result) { second_result = std::move(result); });
+  RunLoopUntil([&]() { return second_result.has_value(); });
+  ASSERT_TRUE(second_result->is_error());
+  ASSERT_TRUE(second_result->error_value().is_domain_error());
+  EXPECT_EQ(second_result->error_value().domain_error(), ZX_ERR_BAD_STATE);
+  EXPECT_TRUE(bulk_out_server_.empty());
+}
+
+TEST_F(AdbClientTest, OpenStreamAndStopReadingStopsAtFirstWrite) {
+  PerformHandshake();
+
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::OpenStreamAndStopReading>> stop_result;
+  client_->OpenStreamAndStopReading({"shell:yes"}).Then([&](auto& result) {
+    stop_result = std::move(result);
+  });
+  std::string open_payload;
+  const amessage open_msg = PopOutPacketHeader(&open_payload);
+  EXPECT_EQ(open_msg.command, static_cast<uint32_t>(A_OPEN));
+  EXPECT_EQ(open_payload, std::string("shell:yes\0", 10));
+  constexpr uint32_t kRemoteId = 8;
+  CompleteNextReadWithVmo(MakeHeader(A_OKAY, kRemoteId, open_msg.arg0, 0), kVmoSize);
+  RunLoopUntilIdle();
+  EXPECT_FALSE(stop_result.has_value());
+
+  // The device starts writing to the stream. The client stops at the WRTE's header and drops the
+  // rest of the transfer.
+  std::vector<uint8_t> wrte = MakeHeader(A_WRTE, kRemoteId, open_msg.arg0, 2);
+  wrte.insert(wrte.end(), {'y', '\n'});
+  CompleteNextReadWithVmo(wrte, kVmoSize);
+  RunLoopUntil([&]() { return stop_result.has_value(); });
+  EXPECT_TRUE(stop_result->is_ok());
+
+  // The client neither reads nor acknowledges anything else.
+  RunLoopUntilIdle();
+  EXPECT_TRUE(bulk_in_server_.empty());
+  EXPECT_TRUE(bulk_out_server_.empty());
+
+  // No stream can be opened until a new session starts.
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::ExecuteCommand>> exec_result;
+  client_->ExecuteCommand({"echo"}).Then([&](auto& result) { exec_result = std::move(result); });
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::OpenStreamAndStopReading>> second_result;
+  client_->OpenStreamAndStopReading({"shell:yes"}).Then([&](auto& result) {
+    second_result = std::move(result);
+  });
+  RunLoopUntil([&]() { return exec_result.has_value() && second_result.has_value(); });
+  ASSERT_TRUE(exec_result->is_error());
+  ASSERT_TRUE(exec_result->error_value().is_domain_error());
+  EXPECT_EQ(exec_result->error_value().domain_error(), ZX_ERR_BAD_STATE);
+  ASSERT_TRUE(second_result->is_error());
+  ASSERT_TRUE(second_result->error_value().is_domain_error());
+  EXPECT_EQ(second_result->error_value().domain_error(), ZX_ERR_BAD_STATE);
+  EXPECT_TRUE(bulk_out_server_.empty());
+
+  PerformHandshake();
+}
+
+TEST_F(AdbClientTest, OpenStreamAndStopReadingFailsIfDeviceDoesNotWrite) {
+  PerformHandshake();
+
+  // The device rejects the stream.
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::OpenStreamAndStopReading>>
+      rejected_result;
+  client_->OpenStreamAndStopReading({"unsupported:"}).Then([&](auto& result) {
+    rejected_result = std::move(result);
+  });
+  CompleteNextReadWithVmo(MakeHeader(A_CLSE, 0, PopOutPacketHeader().arg0, 0), kVmoSize);
+  RunLoopUntil([&]() { return rejected_result.has_value(); });
+  ASSERT_TRUE(rejected_result->is_error());
+  ASSERT_TRUE(rejected_result->error_value().is_domain_error());
+  EXPECT_EQ(rejected_result->error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+
+  // The device closes the stream without writing to it.
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::OpenStreamAndStopReading>> closed_result;
+  client_->OpenStreamAndStopReading({"shell:true"}).Then([&](auto& result) {
+    closed_result = std::move(result);
+  });
+  const uint32_t closed_local_id = PopOutPacketHeader().arg0;
+  constexpr uint32_t kRemoteId = 9;
+  CompleteNextReadWithVmo(MakeHeader(A_OKAY, kRemoteId, closed_local_id, 0), kVmoSize);
+  CompleteNextReadWithVmo(MakeHeader(A_CLSE, kRemoteId, closed_local_id, 0), kVmoSize);
+  RunLoopUntil([&]() { return closed_result.has_value(); });
+  ASSERT_TRUE(closed_result->is_error());
+  ASSERT_TRUE(closed_result->error_value().is_domain_error());
+  EXPECT_EQ(closed_result->error_value().domain_error(), ZX_ERR_PEER_CLOSED);
+
+  // The session goes on, and the next stream is read as usual.
+  std::optional<fidl::Result<fuchsia_testing_adb::Client::ExecuteCommand>> exec_result;
+  client_->ExecuteCommand({"echo hi"}).Then([&](auto& result) { exec_result = std::move(result); });
+  const uint32_t local_id = PopOutPacketHeader().arg0;
+  std::vector<uint8_t> wrte = MakeHeader(A_WRTE, kRemoteId, local_id, 3);
+  wrte.insert(wrte.end(), {'h', 'i', '\n'});
+  CompleteNextReadWithVmo(wrte, kVmoSize);
+  EXPECT_EQ(PopOutPacketHeader().command, static_cast<uint32_t>(A_OKAY));
+  CompleteNextReadWithVmo(MakeHeader(A_CLSE, kRemoteId, local_id, 0), kVmoSize);
+  RunLoopUntil([&]() { return exec_result.has_value(); });
+  ASSERT_TRUE(exec_result->is_ok());
+  EXPECT_EQ((*exec_result)->output(), "hi\n");
 }
 
 }  // namespace

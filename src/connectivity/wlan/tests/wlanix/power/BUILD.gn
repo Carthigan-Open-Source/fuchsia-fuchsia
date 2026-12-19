@@ -2,10 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/python/python_host_test.gni")
 import("//build/python/python_mobly_test.gni")
 import("//build/testing/environments.gni")
 
 if (is_host) {
+  _odpm_power_test_libraries = [
+    "//src/connectivity/wlan/tests/utils:wlan_test_utils",
+    "//src/connectivity/wlan/tests/wlanix/wlanix_testing",
+    "//src/performance/lib/reporting",
+    "//src/testing/end_to_end/honeydew",
+    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    "//src/testing/end_to_end/mobly_controller/iperf",
+  ]
+
   template("_odpm_power_test") {
     python_mobly_test(target_name) {
       forward_variables_from(invoker,
@@ -16,14 +26,7 @@ if (is_host) {
                              ])
       main_source = "odpm_power_test.py"
       environments = [ wlan_iris_ap_env ]
-      libraries = [
-        "//src/connectivity/wlan/tests/utils:wlan_test_utils",
-        "//src/connectivity/wlan/tests/wlanix/wlanix_testing",
-        "//src/performance/lib/reporting",
-        "//src/testing/end_to_end/honeydew",
-        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-        "//src/testing/end_to_end/mobly_controller/iperf",
-      ]
+      libraries = _odpm_power_test_libraries
       data_package_name = "test_data"
       produces_perf_results = true
     }
@@ -70,6 +73,12 @@ if (is_host) {
       "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_wifi_off_power.txt",
     ]
   }
+
+  python_host_test("odpm_power_test_unit_test") {
+    main_source = "odpm_power_test_unit_test.py"
+    sources = [ "odpm_power_test.py" ]
+    libraries = _odpm_power_test_libraries + [ "//third_party/mobly" ]
+  }
 }
 
 group("tests") {
@@ -78,6 +87,12 @@ group("tests") {
     ":odpm_connected_power_test($host_toolchain)",
     ":odpm_connected_suspend_no_traffic_power_test($host_toolchain)",
     ":odpm_connected_suspend_traffic_power_test($host_toolchain)",
+    ":odpm_power_test_unit_test($host_toolchain)",
     ":odpm_unconnected_power_test($host_toolchain)",
   ]
+}
+
+group("tests_host") {
+  testonly = true
+  public_deps = [ ":odpm_power_test_unit_test($host_toolchain)" ]
 }

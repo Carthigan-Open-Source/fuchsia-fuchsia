@@ -155,10 +155,10 @@ void UnknownInteractionsProtocolStrictTwoWayUnionResponse::Decode(::fidl::Decode
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocolStrictTwoWayUnionResponse::Clone(UnknownInteractionsProtocolStrictTwoWayUnionResponse* result) const {
@@ -326,6 +326,7 @@ void UnknownInteractionsProtocolStrictTwoWayTableResponse::Decode(::fidl::Decode
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -519,7 +520,6 @@ void UnknownInteractionsProtocol_StrictTwoWayErr_Result::Decode(::fidl::Decoder*
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_StrictTwoWayErr_Result::Clone(UnknownInteractionsProtocol_StrictTwoWayErr_Result* result) const {
@@ -755,7 +755,6 @@ void UnknownInteractionsProtocol_StrictTwoWayFieldsErr_Result::Decode(::fidl::De
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_StrictTwoWayFieldsErr_Result::Clone(UnknownInteractionsProtocol_StrictTwoWayFieldsErr_Result* result) const {
@@ -933,10 +932,10 @@ void UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response::Decode(::fidl::D
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response::Clone(UnknownInteractionsProtocol_StrictTwoWayUnionErr_Response* result) const {
@@ -1141,7 +1140,6 @@ void UnknownInteractionsProtocol_StrictTwoWayUnionErr_Result::Decode(::fidl::Dec
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_StrictTwoWayUnionErr_Result::Clone(UnknownInteractionsProtocol_StrictTwoWayUnionErr_Result* result) const {
@@ -1311,6 +1309,7 @@ void UnknownInteractionsProtocol_StrictTwoWayTableErr_Response::Decode(::fidl::D
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -1475,7 +1474,6 @@ void UnknownInteractionsProtocol_StrictTwoWayTableErr_Result::Decode(::fidl::Dec
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_StrictTwoWayTableErr_Result::Clone(UnknownInteractionsProtocol_StrictTwoWayTableErr_Result* result) const {
@@ -1711,7 +1709,6 @@ void UnknownInteractionsProtocol_FlexibleTwoWay_Result::Decode(::fidl::Decoder* 
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWay_Result::Clone(UnknownInteractionsProtocol_FlexibleTwoWay_Result* result) const {
@@ -1947,7 +1944,6 @@ void UnknownInteractionsProtocol_FlexibleTwoWayFields_Result::Decode(::fidl::Dec
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayFields_Result::Clone(UnknownInteractionsProtocol_FlexibleTwoWayFields_Result* result) const {
@@ -2125,10 +2121,10 @@ void UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response::Decode(::fidl::De
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response::Clone(UnknownInteractionsProtocol_FlexibleTwoWayUnion_Response* result) const {
@@ -2333,7 +2329,6 @@ void UnknownInteractionsProtocol_FlexibleTwoWayUnion_Result::Decode(::fidl::Deco
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayUnion_Result::Clone(UnknownInteractionsProtocol_FlexibleTwoWayUnion_Result* result) const {
@@ -2503,6 +2498,7 @@ void UnknownInteractionsProtocol_FlexibleTwoWayTable_Response::Decode(::fidl::De
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -2667,7 +2663,6 @@ void UnknownInteractionsProtocol_FlexibleTwoWayTable_Result::Decode(::fidl::Deco
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayTable_Result::Clone(UnknownInteractionsProtocol_FlexibleTwoWayTable_Result* result) const {
@@ -2941,7 +2936,6 @@ void UnknownInteractionsProtocol_FlexibleTwoWayErr_Result::Decode(::fidl::Decode
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayErr_Result::Clone(UnknownInteractionsProtocol_FlexibleTwoWayErr_Result* result) const {
@@ -3228,7 +3222,6 @@ void UnknownInteractionsProtocol_FlexibleTwoWayFieldsErr_Result::Decode(::fidl::
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayFieldsErr_Result::Clone(UnknownInteractionsProtocol_FlexibleTwoWayFieldsErr_Result* result) const {
@@ -3419,10 +3412,10 @@ void UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response::Decode(::fidl:
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response::Clone(UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Response* result) const {
@@ -3665,7 +3658,6 @@ void UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Result::Decode(::fidl::D
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Result::Clone(UnknownInteractionsProtocol_FlexibleTwoWayUnionErr_Result* result) const {
@@ -3848,6 +3840,7 @@ void UnknownInteractionsProtocol_FlexibleTwoWayTableErr_Response::Decode(::fidl:
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -4050,7 +4043,6 @@ void UnknownInteractionsProtocol_FlexibleTwoWayTableErr_Result::Decode(::fidl::D
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocol_FlexibleTwoWayTableErr_Result::Clone(UnknownInteractionsProtocol_FlexibleTwoWayTableErr_Result* result) const {
@@ -4270,10 +4262,10 @@ void UnknownInteractionsProtocolStrictEventUnionRequest::Decode(::fidl::Decoder*
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocolStrictEventUnionRequest::Clone(UnknownInteractionsProtocolStrictEventUnionRequest* result) const {
@@ -4441,6 +4433,7 @@ void UnknownInteractionsProtocolStrictEventTableRequest::Decode(::fidl::Decoder*
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -4605,10 +4598,10 @@ void UnknownInteractionsProtocolFlexibleEventUnionRequest::Decode(::fidl::Decode
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsProtocolFlexibleEventUnionRequest::Clone(UnknownInteractionsProtocolFlexibleEventUnionRequest* result) const {
@@ -4776,6 +4769,7 @@ void UnknownInteractionsProtocolFlexibleEventTableRequest::Decode(::fidl::Decode
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -4940,10 +4934,10 @@ void UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse::Decode(::fidl::De
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse::Clone(UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse* result) const {
@@ -5111,6 +5105,7 @@ void UnknownInteractionsAjarProtocolStrictTwoWayTableResponse::Decode(::fidl::De
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -5304,7 +5299,6 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayErr_Result::Decode(::fidl::Deco
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarProtocol_StrictTwoWayErr_Result::Clone(UnknownInteractionsAjarProtocol_StrictTwoWayErr_Result* result) const {
@@ -5540,7 +5534,6 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayFieldsErr_Result::Decode(::fidl
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarProtocol_StrictTwoWayFieldsErr_Result::Clone(UnknownInteractionsAjarProtocol_StrictTwoWayFieldsErr_Result* result) const {
@@ -5718,10 +5711,10 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response::Decode(::fid
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response::Clone(UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Response* result) const {
@@ -5926,7 +5919,6 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Result::Decode(::fidl:
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Result::Clone(UnknownInteractionsAjarProtocol_StrictTwoWayUnionErr_Result* result) const {
@@ -6096,6 +6088,7 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayTableErr_Response::Decode(::fid
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -6260,7 +6253,6 @@ void UnknownInteractionsAjarProtocol_StrictTwoWayTableErr_Result::Decode(::fidl:
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarProtocol_StrictTwoWayTableErr_Result::Clone(UnknownInteractionsAjarProtocol_StrictTwoWayTableErr_Result* result) const {
@@ -6467,10 +6459,10 @@ void UnknownInteractionsAjarProtocolStrictEventUnionRequest::Decode(::fidl::Deco
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarProtocolStrictEventUnionRequest::Clone(UnknownInteractionsAjarProtocolStrictEventUnionRequest* result) const {
@@ -6638,6 +6630,7 @@ void UnknownInteractionsAjarProtocolStrictEventTableRequest::Decode(::fidl::Deco
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -6802,10 +6795,10 @@ void UnknownInteractionsAjarProtocolFlexibleEventUnionRequest::Decode(::fidl::De
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarProtocolFlexibleEventUnionRequest::Clone(UnknownInteractionsAjarProtocolFlexibleEventUnionRequest* result) const {
@@ -6973,6 +6966,7 @@ void UnknownInteractionsAjarProtocolFlexibleEventTableRequest::Decode(::fidl::De
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -7137,10 +7131,10 @@ void UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse::Decode(::fidl::
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse::Clone(UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse* result) const {
@@ -7308,6 +7302,7 @@ void UnknownInteractionsClosedProtocolStrictTwoWayTableResponse::Decode(::fidl::
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -7501,7 +7496,6 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayErr_Result::Decode(::fidl::De
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedProtocol_StrictTwoWayErr_Result::Clone(UnknownInteractionsClosedProtocol_StrictTwoWayErr_Result* result) const {
@@ -7737,7 +7731,6 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayFieldsErr_Result::Decode(::fi
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedProtocol_StrictTwoWayFieldsErr_Result::Clone(UnknownInteractionsClosedProtocol_StrictTwoWayFieldsErr_Result* result) const {
@@ -7915,10 +7908,10 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response::Decode(::f
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response::Clone(UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Response* result) const {
@@ -8123,7 +8116,6 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Result::Decode(::fid
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Result::Clone(UnknownInteractionsClosedProtocol_StrictTwoWayUnionErr_Result* result) const {
@@ -8293,6 +8285,7 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayTableErr_Response::Decode(::f
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -8457,7 +8450,6 @@ void UnknownInteractionsClosedProtocol_StrictTwoWayTableErr_Result::Decode(::fid
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedProtocol_StrictTwoWayTableErr_Result::Clone(UnknownInteractionsClosedProtocol_StrictTwoWayTableErr_Result* result) const {
@@ -8664,10 +8656,10 @@ void UnknownInteractionsClosedProtocolStrictEventUnionRequest::Decode(::fidl::De
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedProtocolStrictEventUnionRequest::Clone(UnknownInteractionsClosedProtocolStrictEventUnionRequest* result) const {
@@ -8835,6 +8827,7 @@ void UnknownInteractionsClosedProtocolStrictEventTableRequest::Decode(::fidl::De
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -8999,10 +8992,10 @@ void UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse::Decode(::fidl::
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse::Clone(UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse* result) const {
@@ -9170,6 +9163,7 @@ void UnknownInteractionsDriverProtocolStrictTwoWayTableResponse::Decode(::fidl::
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -9363,7 +9357,6 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayErr_Result::Decode(::fidl::De
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_StrictTwoWayErr_Result::Clone(UnknownInteractionsDriverProtocol_StrictTwoWayErr_Result* result) const {
@@ -9599,7 +9592,6 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayFieldsErr_Result::Decode(::fi
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_StrictTwoWayFieldsErr_Result::Clone(UnknownInteractionsDriverProtocol_StrictTwoWayFieldsErr_Result* result) const {
@@ -9777,10 +9769,10 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response::Decode(::f
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response::Clone(UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Response* result) const {
@@ -9985,7 +9977,6 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Result::Decode(::fid
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Result::Clone(UnknownInteractionsDriverProtocol_StrictTwoWayUnionErr_Result* result) const {
@@ -10155,6 +10146,7 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayTableErr_Response::Decode(::f
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -10319,7 +10311,6 @@ void UnknownInteractionsDriverProtocol_StrictTwoWayTableErr_Result::Decode(::fid
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_StrictTwoWayTableErr_Result::Clone(UnknownInteractionsDriverProtocol_StrictTwoWayTableErr_Result* result) const {
@@ -10555,7 +10546,6 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWay_Result::Decode(::fidl::Dec
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWay_Result::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWay_Result* result) const {
@@ -10791,7 +10781,6 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayFields_Result::Decode(::fid
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayFields_Result::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayFields_Result* result) const {
@@ -10969,10 +10958,10 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response::Decode(::fi
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Response* result) const {
@@ -11177,7 +11166,6 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Result::Decode(::fidl
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Result::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayUnion_Result* result) const {
@@ -11347,6 +11335,7 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayTable_Response::Decode(::fi
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -11511,7 +11500,6 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayTable_Result::Decode(::fidl
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayTable_Result::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayTable_Result* result) const {
@@ -11785,7 +11773,6 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayErr_Result::Decode(::fidl::
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayErr_Result::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayErr_Result* result) const {
@@ -12072,7 +12059,6 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayFieldsErr_Result::Decode(::
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayFieldsErr_Result::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayFieldsErr_Result* result) const {
@@ -12263,10 +12249,10 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response::Decode(:
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Response* result) const {
@@ -12509,7 +12495,6 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Result::Decode(::f
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Result::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayUnionErr_Result* result) const {
@@ -12692,6 +12677,7 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayTableErr_Response::Decode(:
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -12894,7 +12880,6 @@ void UnknownInteractionsDriverProtocol_FlexibleTwoWayTableErr_Result::Decode(::f
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsDriverProtocol_FlexibleTwoWayTableErr_Result::Clone(UnknownInteractionsDriverProtocol_FlexibleTwoWayTableErr_Result* result) const {
@@ -13114,10 +13099,10 @@ void UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse::Decode(::fi
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse::Clone(UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse* result) const {
@@ -13285,6 +13270,7 @@ void UnknownInteractionsAjarDriverProtocolStrictTwoWayTableResponse::Decode(::fi
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -13478,7 +13464,6 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayErr_Result::Decode(::fidl
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarDriverProtocol_StrictTwoWayErr_Result::Clone(UnknownInteractionsAjarDriverProtocol_StrictTwoWayErr_Result* result) const {
@@ -13714,7 +13699,6 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayFieldsErr_Result::Decode(
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarDriverProtocol_StrictTwoWayFieldsErr_Result::Clone(UnknownInteractionsAjarDriverProtocol_StrictTwoWayFieldsErr_Result* result) const {
@@ -13892,10 +13876,10 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response::Decode
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response::Clone(UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Response* result) const {
@@ -14100,7 +14084,6 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Result::Decode(:
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Result::Clone(UnknownInteractionsAjarDriverProtocol_StrictTwoWayUnionErr_Result* result) const {
@@ -14270,6 +14253,7 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayTableErr_Response::Decode
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -14434,7 +14418,6 @@ void UnknownInteractionsAjarDriverProtocol_StrictTwoWayTableErr_Result::Decode(:
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsAjarDriverProtocol_StrictTwoWayTableErr_Result::Clone(UnknownInteractionsAjarDriverProtocol_StrictTwoWayTableErr_Result* result) const {
@@ -14641,10 +14624,10 @@ void UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse::Decode(::
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse::Clone(UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse* result) const {
@@ -14812,6 +14795,7 @@ void UnknownInteractionsClosedDriverProtocolStrictTwoWayTableResponse::Decode(::
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -15005,7 +14989,6 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayErr_Result::Decode(::fi
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedDriverProtocol_StrictTwoWayErr_Result::Clone(UnknownInteractionsClosedDriverProtocol_StrictTwoWayErr_Result* result) const {
@@ -15241,7 +15224,6 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayFieldsErr_Result::Decod
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedDriverProtocol_StrictTwoWayFieldsErr_Result::Clone(UnknownInteractionsClosedDriverProtocol_StrictTwoWayFieldsErr_Result* result) const {
@@ -15419,10 +15401,10 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response::Deco
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response::Clone(UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Response* result) const {
@@ -15627,7 +15609,6 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Result::Decode
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Result::Clone(UnknownInteractionsClosedDriverProtocol_StrictTwoWayUnionErr_Result* result) const {
@@ -15797,6 +15778,7 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayTableErr_Response::Deco
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -15961,7 +15943,6 @@ void UnknownInteractionsClosedDriverProtocol_StrictTwoWayTableErr_Result::Decode
   break;
     }
   }
-
 }
 
 zx_status_t UnknownInteractionsClosedDriverProtocol_StrictTwoWayTableErr_Result::Clone(UnknownInteractionsClosedDriverProtocol_StrictTwoWayTableErr_Result* result) const {
@@ -17014,7 +16995,7 @@ zx_status_t UnknownInteractionsProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -18009,7 +17990,7 @@ zx_status_t UnknownInteractionsAjarProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -18751,7 +18732,7 @@ zx_status_t UnknownInteractionsClosedProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 

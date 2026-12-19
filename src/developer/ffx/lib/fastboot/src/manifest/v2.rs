@@ -2,122 +2,22 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::common::crypto::unlock_device;
-use crate::common::{
-    Boot, Flash, Unlock, check_skip_partitions, finish, flash_bootloader, flash_product,
-    flashed_partition_count, is_locked, lock_device, verify_hardware,
-};
-use crate::error::FfxFastbootError;
-use crate::file_resolver::FileResolver;
-use crate::unlock::unlock;
-use crate::util::Event;
-
-type Result<T> = std::result::Result<T, FfxFastbootError>;
-use assembly_partitions_config::UploadMethod;
-use ffx_fastboot_interface::fastboot_interface::FastbootInterface;
-use ffx_flash_manifest::ManifestParams;
-use ffx_flash_manifest::v2::FlashManifest;
-use tokio::sync::mpsc::Sender;
-
-impl Flash for FlashManifest {
-    async fn flash<F, T>(
-        &self,
-        messenger: &Sender<Event>,
-        file_resolver: &mut F,
-        fastboot_interface: &mut T,
-        cmd: ManifestParams,
-        ssh_key_upload_method: Option<&UploadMethod>,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        if !cmd.skip_verify {
-            verify_hardware(&self.hw_revision, &self.product_matches, fastboot_interface).await?;
-        }
-        let product = match self.v1.0.iter().find(|product| product.name == cmd.product) {
-            Some(res) => res,
-            None => return Err(FfxFastbootError::MissingProduct(cmd.product.clone())),
-        };
-        check_skip_partitions(product, &cmd.skip_partitions)?;
-        if !cmd.skip_partitions.is_empty() {
-            log::info!("Skipping partitions: {:?}", cmd.skip_partitions);
-        }
-        if product.requires_unlock && is_locked(fastboot_interface).await? {
-            if self.credentials.len() == 0 {
-                return Err(FfxFastbootError::MissingCredentials);
-            } else {
-                unlock_device(messenger, file_resolver, &self.credentials, fastboot_interface)
-                    .await?;
-            }
-        }
-        messenger
-            .send(Event::FlashProduct {
-                product_name: product.name.clone(),
-                partition_count: flashed_partition_count(product, &cmd),
-            })
-            .await?;
-        let set_active_performed =
-            flash_bootloader(&messenger, file_resolver, product, fastboot_interface, &cmd).await?;
-        if product.requires_unlock && !is_locked(fastboot_interface).await? {
-            lock_device(fastboot_interface).await?;
-        }
-        flash_product(
-            &messenger,
-            file_resolver,
-            product,
-            fastboot_interface,
-            &cmd,
-            ssh_key_upload_method,
-        )
-        .await?;
-        finish(fastboot_interface, set_active_performed).await
-    }
-}
-
-impl Unlock for FlashManifest {
-    async fn unlock<F, T>(
-        &self,
-        messenger: &Sender<Event>,
-        file_resolver: &mut F,
-        fastboot_interface: &mut T,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        unlock(messenger.clone(), file_resolver, &self.credentials, fastboot_interface).await
-    }
-}
-
-impl Boot for FlashManifest {
-    async fn boot<F, T>(
-        &self,
-        messenger: Sender<Event>,
-        file_resolver: &mut F,
-        slot: String,
-        fastboot_interface: &mut T,
-        cmd: ManifestParams,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        self.v1.boot(messenger, file_resolver, slot, fastboot_interface, cmd).await
-    }
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 // tests
 
 #[cfg(test)]
 mod test {
-    use super::*;
     type Result<T> = std::result::Result<T, anyhow::Error>;
-    use crate::common::vars::{IS_USERSPACE_VAR, LOCKED_VAR, MAX_DOWNLOAD_SIZE_VAR, REVISION_VAR};
+    use crate::common::vars::{
+        IS_USERSPACE_VAR, LOCKED_VAR, MAX_DOWNLOAD_SIZE_VAR, PRODUCT_VAR, REVISION_VAR,
+    };
+    use crate::common::{Boot, Flash};
+    use crate::error::FfxFastbootError;
     use crate::file_resolver::test::TestResolver;
+    use crate::util::Event;
     use ffx_fastboot_interface::test::setup;
-    use ffx_flash_manifest::{BootParams, Command};
+    use ffx_flash_manifest::v2::FlashManifest;
+    use ffx_flash_manifest::{BootParams, Command, ManifestParams};
     use serde_json::{from_str, json};
     use std::path::PathBuf;
     use tempfile::NamedTempFile;
@@ -498,5 +398,91 @@ mod test {
             Err(FfxFastbootError::UnknownSkipPartition { name, .. }) if name == "modem"
         ));
         assert!(flashed.is_empty());
+    }
+
+    async fn boot_manifest(
+        hw_revision: &str,
+        product_matches: &[&str],
+        skip_verify: bool,
+    ) -> (std::result::Result<(), FfxFastbootError>, usize, usize) {
+        let tmp_img_files = [(); 2].map(|_| NamedTempFile::new().expect("tmp access failed"));
+        let zbi_path = tmp_img_files[0].path().to_str().expect("non-unicode tmp path");
+        let vbmeta_path = tmp_img_files[1].path().to_str().expect("non-unicode tmp path");
+        let manifest = json!({
+            "hw_revision": hw_revision,
+            "product_matches": product_matches,
+            "products": [
+                {
+                    "name": "zedboot",
+                    "requires_unlock": false,
+                    "bootloader_partitions": [],
+                    "partitions": [
+                        ["zircon_a", zbi_path],
+                        ["vbmeta_a", vbmeta_path]
+                    ],
+                    "oem_files": []
+                }
+            ]
+        });
+        let v: FlashManifest = from_str(&manifest.to_string()).expect("parse manifest");
+        let (state, mut proxy) = setup();
+        {
+            let mut state = state.lock().unwrap();
+            state.set_var(REVISION_VAR.to_string(), "test".to_string());
+            state.set_var(PRODUCT_VAR.to_string(), "test-product".to_string());
+        }
+
+        let (client, _server) = mpsc::channel(100);
+        let result = v
+            .boot(
+                client,
+                &mut TestResolver::new(),
+                "a".to_string(),
+                &mut proxy,
+                ManifestParams {
+                    product: "zedboot".to_string(),
+                    skip_verify,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let state = state.lock().unwrap();
+        (result, state.staged_files.len(), state.boots)
+    }
+
+    #[fuchsia::test]
+    async fn test_boot_matching_revision_succeeds() {
+        let (result, staged_count, boots) = boot_manifest("test", &[], false).await;
+        result.expect("boot should succeed for matching revision");
+        assert_eq!(staged_count, 1);
+        assert_eq!(boots, 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_boot_matching_product_succeeds() {
+        let (result, staged_count, boots) =
+            boot_manifest("mismatch", &["test-product"], false).await;
+        result.expect("boot should succeed for matching product");
+        assert_eq!(staged_count, 1);
+        assert_eq!(boots, 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_boot_mismatching_revision_should_err() {
+        let (result, staged_count, boots) = boot_manifest("mismatch", &[], false).await;
+        assert!(
+            matches!(result, Err(FfxFastbootError::HardwareMismatch { .. })),
+            "expected HardwareMismatch, got {result:?}"
+        );
+        assert_eq!(staged_count, 0);
+        assert_eq!(boots, 0);
+    }
+
+    #[fuchsia::test]
+    async fn test_boot_mismatching_revision_skip_verify_succeeds() {
+        let (result, staged_count, boots) = boot_manifest("mismatch", &[], true).await;
+        result.expect("boot should succeed when skip_verify is true");
+        assert_eq!(staged_count, 1);
+        assert_eq!(boots, 1);
     }
 }

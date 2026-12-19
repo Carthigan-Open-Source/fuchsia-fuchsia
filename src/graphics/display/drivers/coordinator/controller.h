@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 
 #include <fbl/vector.h>
 
@@ -45,8 +46,11 @@
 #include "src/graphics/display/lib/api-types/cpp/driver-buffer-collection-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-capture-image-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-image-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-layer.h"
 #include "src/graphics/display/lib/api-types/cpp/engine-info.h"
+#include "src/graphics/display/lib/api-types/cpp/image-id.h"
+#include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
 #include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
 
 namespace display_coordinator {
@@ -171,6 +175,37 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
 
   display::DriverBufferCollectionId GetNextDriverBufferCollectionId();
 
+  // Starts importing an image on the engine driver, on behalf of the client
+  // `client_id`.
+  //
+  // On success, the engine driver's reply is passed to
+  // `Client::OnImportImageComplete()` on the client `client_id`, together with
+  // `image_id`, in a task that runs after this call returns. If the client has
+  // disconnected by then, an image imported by the engine driver is released.
+  // If `PrepareStop()` has run by then, the reply is ignored.
+  //
+  // `driver_buffer_collection_id` is not released on the engine driver while
+  // the import is outstanding. See `ReleaseDriverBufferCollection()`.
+  //
+  // Returns an error, without calling the engine driver, if memory cannot be
+  // allocated for the import.
+  //
+  // Must not be called after `PrepareStop()`.
+  zx::result<> ImportImage(ClientId client_id, display::ImageId image_id,
+                           const display::ImageMetadata& image_metadata,
+                           display::DriverBufferCollectionId driver_buffer_collection_id,
+                           uint32_t buffer_index);
+
+  // Releases `driver_buffer_collection_id` on the engine driver.
+  //
+  // If an outstanding `ImportImage()` call uses the buffer collection, the
+  // release is deferred until all such calls have concluded. A deferred
+  // release is dropped if `PrepareStop()` runs first.
+  //
+  // Must be called at most once for each buffer collection, after which the
+  // collection must not be passed to `ImportImage()`.
+  void ReleaseDriverBufferCollection(display::DriverBufferCollectionId driver_buffer_collection_id);
+
   // `fidl::WireServer<fuchsia_hardware_display::Provider>`:
   void OpenCoordinator(OpenCoordinatorRequestView request,
                        OpenCoordinatorCompleter::Sync& completer) override;
@@ -178,6 +213,17 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
   const ClientSet& ClientsForTesting() const { return clients_; }
 
  private:
+  // Tracks the outstanding `ImportImage()` calls that use a buffer collection.
+  struct OutstandingCollectionImports {
+    // The number of outstanding `ImportImage()` calls. Positive for every entry
+    // in `outstanding_imports_by_collection_`.
+    int count = 0;
+
+    // True if the buffer collection must be released on the engine driver
+    // when `count` drops to zero.
+    bool release_deferred = false;
+  };
+
   // Initializes logic that is not suitable for the constructor.
   zx::result<> Initialize();
 
@@ -198,6 +244,11 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
   // Must be called on the driver dispatcher.
   void ProcessDisplayVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                            display::DriverConfigStamp driver_config_stamp);
+
+  // Processes the engine driver's reply to an `ImportImage()` call.
+  void OnImportImageComplete(ClientId client_id, display::ImageId image_id,
+                             display::DriverBufferCollectionId driver_buffer_collection_id,
+                             zx::result<display::DriverImageId> result);
 
   inspect::Inspector inspector_;
   // Currently located at bootstrap/driver_manager:root/display.
@@ -231,6 +282,12 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
 
   display::DriverBufferCollectionId next_driver_buffer_collection_id_ =
       display::DriverBufferCollectionId(1);
+
+  // Has an entry for each buffer collection that is used by at least one
+  // outstanding `ImportImage()` call. After `PrepareStop()`, entries are no
+  // longer removed.
+  std::unordered_map<display::DriverBufferCollectionId, OutstandingCollectionImports>
+      outstanding_imports_by_collection_;
 
   ClientSet clients_;
 

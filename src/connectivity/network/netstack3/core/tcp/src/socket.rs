@@ -5618,7 +5618,9 @@ where
             },
         )
         .map_err(|err| match err {
-            IpSockCreationError::Route(_) => ConnectError::NoRoute,
+            IpSockCreationError::Route(_) | IpSockCreationError::BroadcastNotAllowed => {
+                ConnectError::NoRoute
+            }
         })?;
 
     let device_mms = core_ctx.get_mms(bindings_ctx, &ip_sock, &socket_options.ip_options).map_err(

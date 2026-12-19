@@ -4,9 +4,12 @@
 
 #include "src/ui/lib/escher/flatland/rectangle_compositor.h"
 
+#include <optional>
+
 #include "src/ui/lib/escher/defaults/default_shader_program_factory.h"
 #include "src/ui/lib/escher/escher.h"
 #include "src/ui/lib/escher/impl/naive_image.h"
+#include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/renderer/render_funcs.h"
 #include "src/ui/lib/escher/resources/resource_recycler.h"
 #include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
@@ -181,13 +184,26 @@ void DrawSingle(CommandBuffer* cmd_buf, const ShaderProgramPtr& program,
   cmd_buf->Draw(/*vertex_count*/ 6);
 }
 
+bool IntersectsRenderArea(const Rectangle2D& rect, const std::optional<vk::Rect2D>& render_area) {
+  if (!render_area.has_value()) {
+    return true;
+  }
+  const float area_x0 = static_cast<float>(render_area->offset.x);
+  const float area_y0 = static_cast<float>(render_area->offset.y);
+  const float area_x1 = area_x0 + static_cast<float>(render_area->extent.width);
+  const float area_y1 = area_y0 + static_cast<float>(render_area->extent.height);
+  return rect.origin.x < area_x1 && (rect.origin.x + rect.extent.x) > area_x0 &&
+         rect.origin.y < area_y1 && (rect.origin.y + rect.extent.y) > area_y0;
+}
+
 // Renders the batch of provided rectangles using the provided shader program.
 // Renderables are separated into opaque and translucent groups. The opaque
 // renderables are rendered from front-to-back while the translucent renderables
 // are rendered from back-to-front.
 void TraverseBatch(CommandBuffer* cmd_buf, vec3 bounds, ShaderProgramPtr program,
                    std::span<const Rectangle2D> rectangles, std::span<const TexturePtr> textures,
-                   std::span<const RectangleCompositor::ColorData> color_data) {
+                   std::span<const RectangleCompositor::ColorData> color_data,
+                   std::optional<vk::Rect2D> render_area = std::nullopt) {
   TRACE_DURATION("gfx", "RectangleCompositor::TraverseBatch");
   int64_t num_renderables = static_cast<int64_t>(rectangles.size());
 
@@ -201,7 +217,8 @@ void TraverseBatch(CommandBuffer* cmd_buf, vec3 bounds, ShaderProgramPtr program
 
     float z = 1.f;
     for (int64_t i = num_renderables - 1; i >= 0; i--) {
-      if (color_data[i].opacity == RectangleCompositor::Opacity::Opaque) {
+      if (color_data[i].opacity == RectangleCompositor::Opacity::Opaque &&
+          IntersectsRenderArea(rectangles[i], render_area)) {
         DrawSingle(cmd_buf, program, rectangles[i], textures[i].get(), color_data[i].color, z);
       }
       z += 1.f;
@@ -214,6 +231,11 @@ void TraverseBatch(CommandBuffer* cmd_buf, vec3 bounds, ShaderProgramPtr program
     cmd_buf->SetDepthTestAndWrite(true, false);
     float z = static_cast<float>(rectangles.size());
     for (int64_t i = 0; i < num_renderables; i++) {
+      if (color_data[i].opacity == RectangleCompositor::Opacity::Opaque ||
+          !IntersectsRenderArea(rectangles[i], render_area)) {
+        z -= 1.f;
+        continue;
+      }
       switch (color_data[i].opacity) {
         case RectangleCompositor::Opacity::Translucent:
           cmd_buf->SetBlendFactors(/*src_blend=*/vk::BlendFactor::eOne,
@@ -226,9 +248,8 @@ void TraverseBatch(CommandBuffer* cmd_buf, vec3 bounds, ShaderProgramPtr program
                                    /*dst_alpha_blend=*/vk::BlendFactor::eOneMinusSrcAlpha);
           break;
         case RectangleCompositor::Opacity::Opaque:
-          // Don't draw opaque renderables in the translucent pass.
-          z -= 1.f;
-          continue;
+          FX_NOTREACHED();
+          break;
       }
       DrawSingle(cmd_buf, program, rectangles[i], textures[i].get(), color_data[i].color, z);
       z -= 1.f;
@@ -348,7 +369,8 @@ bool RectangleCompositor::CanShareTransientImage(const ImagePtr& transient_image
 void RectangleCompositor::DrawBatch(CommandBuffer* cmd_buf, std::span<const Rectangle2D> rectangles,
                                     std::span<const TexturePtr> textures,
                                     std::span<const ColorData> color_data,
-                                    const impl::FramebufferPtr& framebuffer) {
+                                    const impl::FramebufferPtr& framebuffer,
+                                    std::span<const vk::Rect2D> render_areas) {
   TRACE_DURATION("gfx", "RectangleCompositor::DrawBatch");
   FX_CHECK(cmd_buf && framebuffer);
   FX_CHECK(rectangles.size() == textures.size());
@@ -365,28 +387,48 @@ void RectangleCompositor::DrawBatch(CommandBuffer* cmd_buf, std::span<const Rect
   FX_DCHECK(num_subpasses == 0 || num_subpasses == 2);
   const bool apply_color_conversion = (num_subpasses == 2);
 
-  if (!apply_color_conversion) {
-    cmd_buf->BeginRenderPass(framebuffer);
-    TraverseBatch(cmd_buf, bounds, standard_program_, rectangles, textures, color_data);
-    cmd_buf->EndRenderPass();
-  } else {
-    // This batch's synchronization for the transient image (`kTransientTargetAttachmentIndex`)
-    // lives in the render pass rather than in a barrier here. The image is cleared from
-    // `eUndefined`, so the render pass's `VK_SUBPASS_EXTERNAL` dependency orders this batch's
-    // layout transition and clear after earlier color writes, and after an earlier batch's
-    // subpass 1 input-attachment reads of a shared transient image. Today the image is a regular
-    // image rather than a Vulkan transient attachment (https://fxbug.dev/42176127), so
-    // `FillColorAttachmentDescription()` requests that dependency in its non-loaded
-    // `kOptimalColorLayoutOp` branch; its `is_transient` branch requests the same dependency.
-    cmd_buf->BeginRenderPass(framebuffer);
-    TraverseBatch(cmd_buf, bounds, standard_program_, rectangles, textures, color_data);
-    cmd_buf->NextSubpass();
+  auto draw_pass = [&](std::optional<vk::Rect2D> render_area) {
+    // When color conversion is active, each render pass's synchronization for the transient image
+    // (`kTransientTargetAttachmentIndex`) lives in the render pass rather than in a barrier here.
+    // The image is cleared from `eUndefined`, so the render pass's `VK_SUBPASS_EXTERNAL`
+    // dependency orders each render pass's layout transition and clear after earlier color writes,
+    // and after an earlier render pass's subpass 1 input-attachment reads of a shared transient
+    // image (both across consecutive `render_areas` passes within one `DrawBatch()` call and across
+    // back-to-back `DrawBatch()` calls). Today the image is a regular image rather than a Vulkan
+    // transient attachment (https://fxbug.dev/42176127), so `FillColorAttachmentDescription()`
+    // requests that dependency in its non-loaded `kOptimalColorLayoutOp` branch; its `is_transient`
+    // branch requests the same dependency.
+    if (render_area.has_value()) {
+      cmd_buf->BeginRenderPass(framebuffer, *render_area);
+    } else {
+      cmd_buf->BeginRenderPass(framebuffer);
+    }
+    TraverseBatch(cmd_buf, bounds, standard_program_, rectangles, textures, color_data,
+                  render_area);
 
-    ApplyColorConversion(cmd_buf, color_conversion_program_,
-                         render_pass_info.color_attachments[kTransientTargetAttachmentIndex],
-                         color_conversion_params_);
+    if (apply_color_conversion) {
+      cmd_buf->NextSubpass();
+      ApplyColorConversion(cmd_buf, color_conversion_program_,
+                           render_pass_info.color_attachments[kTransientTargetAttachmentIndex],
+                           color_conversion_params_);
+    }
 
     cmd_buf->EndRenderPass();
+  };
+
+  if (render_areas.empty()) {
+    draw_pass(std::nullopt);
+    return;
+  }
+
+  const vk::Rect2D fb_bounds({0, 0}, framebuffer->extent());
+  for (const vk::Rect2D& area : render_areas) {
+    vk::Rect2D clipped_area = area;
+    impl::ClipToRect(&clipped_area, fb_bounds);
+    if (clipped_area.extent.width == 0 || clipped_area.extent.height == 0) {
+      continue;
+    }
+    draw_pass(clipped_area);
   }
 }
 

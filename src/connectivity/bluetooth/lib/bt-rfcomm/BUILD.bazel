@@ -74,7 +74,6 @@ rustc_test(
     crate = ":bt-rfcomm",
     deps = [
         "//src/connectivity/bluetooth/lib/bt-channel:bt-channel-test-utils",
-        "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures-test",
         "//third_party/rust_crates/vendor:test-case",

@@ -26,7 +26,7 @@ direct-prebuilt SHAC ratchet). For consumer how-tos, see
 2.  **Explicit DAMP targets & licensing discipline**:
     -   Every `BUILD.bazel` under `//build/prebuilt/` must include
         `package(default_applicable_licenses = ["//:license"])` to satisfy
-        SHAC's `bazel_default_applicable_licenses` check.
+        SHAC's `bazel_no_missing_default_licenses` check.
     -   When a prebuilt ships its own license file, fetch it with a dedicated
         `cipd_prebuilt_file()` target (for example, `name = "license_text"`)
         that sets `applicable_licenses = []` (so it does not inherit the

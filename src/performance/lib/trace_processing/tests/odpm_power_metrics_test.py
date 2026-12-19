@@ -104,12 +104,7 @@ class OdpmPowerMetricsTest(unittest.TestCase):
             ),
         ]
 
-        odpm_process = trace_model.Process(
-            100,
-            "odpm.cm",
-            [trace_model.Thread(101, "fdf-dispatcher-thread-0", events)],
-        )
-        return trace_model.Model([odpm_process], {})
+        return trace_model.Model.from_events(events)
 
     def test_empty_rails_raises_value_error(self) -> None:
         """Verifies that invalid rail / all_rails / sum_rails combinations raise ValueError."""
@@ -588,12 +583,7 @@ class OdpmPowerMetricsTest(unittest.TestCase):
                 }
             ),
         ]
-        odpm_process = trace_model.Process(
-            100,
-            "odpm.cm",
-            [trace_model.Thread(101, "fdf-dispatcher-thread-0", events)],
-        )
-        model = trace_model.Model([odpm_process], {})
+        model = trace_model.Model.from_events(events)
 
         processor = odpm_power.OdpmPowerMetricsProcessor(
             rails=["battery"],
@@ -663,16 +653,7 @@ class OdpmPowerMetricsTest(unittest.TestCase):
                 "args": {"mW": 2500.0},
             }
         )
-        single_model = trace_model.Model(
-            [
-                trace_model.Process(
-                    100,
-                    "odpm.cm",
-                    [trace_model.Thread(101, "t0", [single_event])],
-                )
-            ],
-            {},
-        )
+        single_model = trace_model.Model.from_events([single_event])
         processor = odpm_power.OdpmPowerMetricsProcessor(
             rails=["battery"],
         )
@@ -710,16 +691,7 @@ class OdpmPowerMetricsTest(unittest.TestCase):
                 }
             ),
         ]
-        model = trace_model.Model(
-            [
-                trace_model.Process(
-                    100,
-                    "odpm.cm",
-                    [trace_model.Thread(101, "t0", events)],
-                )
-            ],
-            {},
-        )
+        model = trace_model.Model.from_events(events)
         processor = odpm_power.OdpmPowerMetricsProcessor(
             rails=["battery"],
         )
@@ -756,16 +728,7 @@ class OdpmPowerMetricsTest(unittest.TestCase):
                 "args": {"mW": 2500.0},
             }
         )
-        model = trace_model.Model(
-            [
-                trace_model.Process(
-                    100,
-                    "odpm.cm",
-                    [trace_model.Thread(101, "t0", [single_event])],
-                )
-            ],
-            {},
-        )
+        model = trace_model.Model.from_events([single_event])
         processor = odpm_power.OdpmPowerMetricsProcessor(
             rails=["battery"],
             sum_rails={

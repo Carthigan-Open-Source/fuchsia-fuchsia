@@ -500,6 +500,99 @@ class BazelMinimalitySquashedLessonsTest(unittest.TestCase):
                 findings,
             )
 
+    def test_unsynced_standalone_rust_test_preserves_crate_name(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/cutover/BUILD.gn": (
+                        HEADER
+                        + 'rustc_test("tests_bin") {\n'
+                        + '  output_name = "foo_integration_tests"\n'
+                        + "}\n"
+                    ),
+                    "src/cutover/src/main.rs": "",
+                    "src/pkg_only/src/main.rs": "",
+                    "src/default_dup/src/main.rs": "",
+                },
+            )
+            os.remove(os.path.join(tmpdir, "src/cutover/BUILD.gn"))
+
+            cutover_rel = "src/cutover/BUILD.bazel"
+            with open(
+                os.path.join(tmpdir, cutover_rel), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/host_tests:defs.bzl", "host_rustc_test")\n\n'
+                    + "host_rustc_test(\n"
+                    + '    name = "tests_bin",\n'
+                    + '    srcs = ["src/main.rs"],\n'
+                    + '    crate_name = "foo_integration_tests",\n'
+                    + '    edition = "2024",\n'
+                    + ")\n"
+                )
+
+            pkg_only_rel = "src/pkg_only/BUILD.bazel"
+            with open(
+                os.path.join(tmpdir, pkg_only_rel), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    HEADER
+                    + "load(\n"
+                    + '    "//build/bazel/rules/packages:fx_packaged_binary.bzl",\n'
+                    + '    "fx_packaged_binary",\n'
+                    + ")\n"
+                    + 'load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")\n\n'
+                    + "rustc_test(\n"
+                    + '    name = "tests_bin",\n'
+                    + '    srcs = ["src/main.rs"],\n'
+                    + '    crate_name = "bar_integration_tests",\n'
+                    + '    edition = "2024",\n'
+                    + '    tags = ["manual"],\n'
+                    + '    target_compatible_with = ["@platforms//os:fuchsia"],\n'
+                    + ")\n\n"
+                    + "fx_packaged_binary(\n"
+                    + '    name = "tests_bin_packaged_bin",\n'
+                    + "    testonly = True,\n"
+                    + '    binary = ":tests_bin",\n'
+                    + '    binary_name = "bar_integration_tests",\n'
+                    + ")\n"
+                )
+
+            dup_rel = "src/default_dup/BUILD.bazel"
+            with open(
+                os.path.join(tmpdir, dup_rel), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/host_tests:defs.bzl", "host_rustc_test")\n\n'
+                    + "host_rustc_test(\n"
+                    + '    name = "baz-test",\n'
+                    + '    srcs = ["src/main.rs"],\n'
+                    + '    crate_name = "baz_test",\n'
+                    + '    edition = "2024",\n'
+                    + ")\n"
+                )
+
+            findings = _run_minimality(
+                tmpdir,
+                base,
+                "src/cutover,src/pkg_only,src/default_dup",
+                [
+                    cutover_rel,
+                    "src/cutover/BUILD.gn",
+                    pkg_only_rel,
+                    dup_rel,
+                ],
+            )
+            cats = [(f["file"], f["category"]) for f in findings]
+            self.assertEqual(
+                cats,
+                [(dup_rel, "redundant_default_attribute")],
+                findings,
+            )
+
     def test_collateral_upstream_visibility_and_host_os_constraints_allowed(
         self,
     ):
@@ -6749,6 +6842,104 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             )
             self.assertIn("copts_default_include_dirs", cats, hdr_findings)
 
+    def test_gn_dep_parity_exempts_manifest_shard_aspect_hints(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/shards/exp/BUILD.gn": (
+                        HEADER
+                        + 'expect_includes("tmp_storage") {\n'
+                        + '  includes = [ "tmp_storage.shard.cml" ]\n'
+                        + "}\n"
+                    ),
+                    "src/shards/cml/BUILD.bazel": (
+                        HEADER
+                        + 'cml_shard(\n    name = "my_shard",\n'
+                        + '    shard = "my.shard.cml",\n)\n'
+                    ),
+                    "src/shards/runner/BUILD.bazel": (
+                        HEADER
+                        + 'fx_runner_shard(\n    name = "runner_shard",\n'
+                        + '    shard = "runner.shard.cml",\n)\n'
+                        + 'alias(\n    name = "alias_shard",\n'
+                        + '    actual = ":runner_shard",\n)\n'
+                    ),
+                    "src/shards/fwd/BUILD.gn": (
+                        HEADER
+                        + 'group("fwd") {\n'
+                        + '  deps = [ "//src/shards/exp:tmp_storage" ]\n'
+                        + "}\n"
+                    ),
+                    "src/shards/meta/BUILD.gn": (
+                        HEADER
+                        + 'group("meta_only") {\n'
+                        + "  metadata = {\n"
+                        + "    test_component_manifest_cml = [ { include = [] } ]\n"
+                        + "  }\n"
+                        + "}\n"
+                    ),
+                    "src/unused/crate/BUILD.gn": (
+                        HEADER
+                        + 'rustc_library("crate") { sources = [ "src/lib.rs" ] }\n'
+                    ),
+                    "src/shards/mixed/BUILD.gn": (
+                        HEADER
+                        + 'group("mixed") {\n'
+                        + '  deps = [ "//src/unused/crate:crate" ]\n'
+                        + "  metadata = {\n"
+                        + "    cmc_expected_includes_cml = [ { include = [] } ]\n"
+                        + "  }\n"
+                        + "}\n"
+                    ),
+                    "src/pkg/src/lib.rs": "pub fn run() {}\n",
+                    "src/pkg/BUILD.gn": (
+                        HEADER
+                        + 'rustc_test("pkg_test") {\n'
+                        + '  sources = [ "src/lib.rs" ]\n'
+                        + "}\n"
+                    ),
+                },
+            )
+            with open(
+                os.path.join(tmpdir, "src/pkg/BUILD.gn"), "w", encoding="utf-8"
+            ) as gnf:
+                gnf.write(
+                    HEADER
+                    + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    + 'rustc_test("pkg_test") {\n'
+                    + '  sources = [ "src/lib.rs" ]\n'
+                    + "  deps = [\n"
+                    + '    "//src/shards/cml:my_shard",\n'
+                    + '    "//src/shards/exp:tmp_storage",\n'
+                    + '    "//src/shards/fwd:fwd",\n'
+                    + '    "//src/shards/meta:meta_only",\n'
+                    + '    "//src/shards/mixed:mixed",\n'
+                    + '    "//src/shards/runner:alias_shard",\n'
+                    + '    "//src/unused/crate:crate",\n'
+                    + "  ]\n"
+                    + "}\n"
+                )
+            findings = self._run_check(
+                "gn_dep_parity.sh",
+                tmpdir,
+                base,
+                "src/pkg",
+                ["src/pkg/BUILD.gn"],
+            )
+            extra = [
+                f["message"]
+                for f in findings
+                if f["category"] == "unexpected_rust_dep_added"
+            ]
+            self.assertEqual(len(extra), 2, extra)
+            self.assertTrue(
+                any("//src/shards/mixed:mixed" in m for m in extra), extra
+            )
+            self.assertTrue(
+                any("//src/unused/crate:crate" in m for m in extra), extra
+            )
+
 
 class BazelMinimalityPreexistingTodoTest(unittest.TestCase):
     def test_preexisting_todo_ignored_and_added_todo_flagged(self):
@@ -6816,6 +7007,79 @@ class BazelMinimalityPreexistingTodoTest(unittest.TestCase):
                 base,
                 "pkg/dup",
                 ["pkg/dup/BUILD.bazel"],
+            )
+            todo_hits = [
+                hit
+                for hit in findings
+                if hit["category"] == "invalid_todo_format"
+            ]
+            self.assertEqual(len(todo_hits), 1, todo_hits)
+            self.assertEqual(todo_hits[0]["line"], 5)
+
+    def test_legacy_todo_migrated_from_preseninel_gn_allowed_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "pkg/mig/BUILD.gn": (
+                        "  # TODO(12345): Legacy flake note.\n"
+                        "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                        "  # TODO(99999): Generated note.\n"
+                    ),
+                    "pkg/mig/BUILD.bazel": (
+                        HEADER
+                        + 'package(default_applicable_licenses = ["//:license"])\n'
+                    ),
+                },
+            )
+            mig_path = os.path.join(tmpdir, "pkg/mig/BUILD.bazel")
+            with open(mig_path, "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'package(default_applicable_licenses = ["//:license"])\n'
+                    + "# TODO(12345): Legacy flake note.\n"
+                    + "# TODO(12345): Legacy flake note.\n"
+                    + "# TODO(99999): Generated note.\n"
+                )
+            findings = _run_minimality(
+                tmpdir,
+                base,
+                "pkg/mig",
+                ["pkg/mig/BUILD.bazel"],
+            )
+            todo_lines = [
+                hit["line"]
+                for hit in findings
+                if hit["category"] == "invalid_todo_format"
+            ]
+            self.assertEqual(todo_lines, [7, 8], findings)
+
+    def test_legacy_todo_already_in_base_bazel_and_gn_duplicate_flagged(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "pkg/both/BUILD.gn": "  # TODO(12345): Shared legacy note.\n",
+                    "pkg/both/BUILD.bazel": (
+                        HEADER
+                        + 'package(default_applicable_licenses = ["//:license"])\n'
+                        + "# TODO(12345): Shared legacy note.\n"
+                    ),
+                },
+            )
+            both_path = os.path.join(tmpdir, "pkg/both/BUILD.bazel")
+            with open(both_path, "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + "# TODO(12345): Shared legacy note.\n"
+                    + 'package(default_applicable_licenses = ["//:license"])\n'
+                    + "# TODO(12345): Shared legacy note.\n"
+                )
+            findings = _run_minimality(
+                tmpdir,
+                base,
+                "pkg/both",
+                ["pkg/both/BUILD.bazel"],
             )
             todo_hits = [
                 hit

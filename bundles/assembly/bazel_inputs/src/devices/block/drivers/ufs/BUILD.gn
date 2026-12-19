@@ -4,10 +4,6 @@
 
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 
-export_fuchsia_package_to_bazel("ufs-pci-package") {
-  package = "//src/devices/block/drivers/ufs:ufs-pci-package"
-}
-
 export_fuchsia_package_to_bazel("ufs-pdev-package") {
   package = "//src/devices/block/drivers/ufs:ufs-pdev-package"
 }

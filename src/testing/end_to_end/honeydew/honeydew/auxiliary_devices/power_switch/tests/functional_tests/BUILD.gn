@@ -8,6 +8,7 @@ import("//build/bazel/bazel_test_suite.gni")
 # that reference `:power_switch_dmc_test($host_toolchain)` directly.
 bazel_test_suite("power_switch_dmc_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests:power_switch_dmc_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 # Group containing all of the PowerSwitchDmc functional test cases and its

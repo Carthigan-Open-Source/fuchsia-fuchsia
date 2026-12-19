@@ -59,7 +59,8 @@ in-tree AArch64 binary-lifting toolchain:
   typed wire views, `DecodeCursor` decoders, server dispatch/responders,
   sync/async client proxies, and RFC-0120 persistence helpers) are currently
   verified by `rustc` compilation, host round-trip integration tests, and the
-  1,100-vector upstream Fuchsia GIDL conformance suite (`tests/gidl_upstream/`),
+  1,100-vector upstream Fuchsia GIDL conformance suite via the standard
+  `//tools/fidl/gidl` `rust_curry` backend (`tests/conformance/`),
   not yet by AArch64 machine-code lifting proofs. Once the AArch64 ELF lifting
   rules land in-tree, binary-level proofs over compiled VX components will
   compose lifted machine code of `vx_fidl_walk` and `fidl.rs` directly with the
@@ -222,10 +223,12 @@ top of the VX runtime crates in `//sdk/vx/vx_fidl_wire/` and
   layout) does not yet emit persistence helpers for handle-free value types
   containing non-`u8` arrays, `vector<struct>` / nested vectors, cyclic value
   types, or structs/tables/unions transitively containing them. In the upstream
-  GIDL conformance suite (`tests/gidl_upstream/known_debt.json`,
-  `coverage_gaps`), 294 of 397 non-resource declarations (621 of 737 handle-free
-  decode/success vectors) are covered by `rust_persist` and 103 declarations
-  (76 GIDL top-level value types, 116 vectors) are skipped.
+  GIDL conformance suite (`//src/tests/fidl/conformance_suite`), 294 of 397
+  non-resource declarations are covered by standalone `persist` in
+  `tests/conformance/` (603 unique decode vectors and 326 encode vectors in
+  `rust_curry`, with 9 additional `dart`-only `*Stored` blocks duplicating
+  executed `*Dropped` vectors) and 103 declarations (76 of 271 GIDL top-level
+  value types, 116 vectors) are skipped inside the backend.
 * **16-bit coding-table inline-size limit:** `vx_fidl_walk`'s coding-table
   header stores inline sizes in 16 bits, excluding types with `inline_size >
   65535` (such as `LargeArrays`, still verified by the Lean FIDL TCB).
@@ -295,16 +298,47 @@ Because the FIDL TCB is trusted while `fidlgen_curry` is untrusted, validation
 uses four complementary layers -- anchored in Fuchsia's own FIDL test suites:
 
 1. **TCB & Rust bindings conformance against upstream FIDL suites:**
-   * **Upstream GIDL conformance (`tests/gidl_upstream/`):** A dual Rust + Lean
-     harness executes all 29 upstream `.gidl` conformance files (1,100 vectors)
-     against *both* `//sdk/vx/tcb/fidl/` (plus `//sdk/vx/specs/fidl:encoder`)
-     and the compiled `#![no_std]` Rust stack (`vx_fidl_wire` / `vx_fidl_walk` /
-     `vx_fidl` / `vx_fidl_persist` + generated `fidlgen_curry` coding-table
-     validators, server `DecodeCursor` request decoders, `AsyncProxy` event
-     decoders, RFC-0120 `unpersist_*` decoders, and encode-disposition probes,
-     checking decoded field values and attenuated handle rights plus 1-to-1
-     Rust-vs-Lean `CODING_TABLE` blob parity), with shrink-only tracking in
-     `known_debt.json`.
+   * **Upstream GIDL conformance (`//tools/fidl/gidl/backend/{lean_curry,rust_curry}/`
+     and `tests/conformance/`):** Standard `//tools/fidl/gidl` backends drive
+     all 29 upstream `.gidl` conformance files (1,100 blocks) in
+     `//src/tests/fidl/conformance_suite/` against *both* `//sdk/vx/tcb/fidl/`
+     (plus `//sdk/vx/specs/fidl:encoder`) and the compiled `#![no_std]` Rust
+     stack (`vx_fidl_wire` / `vx_fidl_walk` / `vx_fidl` / `vx_fidl_persist` +
+     generated `fidlgen_curry` bindings), with exclusions tracked directly via
+     standard `bindings_allowlist` / `bindings_denylist` / `bindings_skip`
+     directives (auditable with `//tools/fidl/gidl/cmd/gidl_audit`):
+     * **Lean TCB & spec encoder (`lean_curry`):** `lean_gidl_conformance_test`
+       runs 1,053 `.gidl` blocks (1,504 expanded cases: 466 `encode_success`,
+       551 `decode_success`, 103 `encode_failure`, 384 `decode_failure`) plus 4
+       targeted probes (RFC-0138 `dynamic_flags` and `is_resource`) against the
+       full unpruned `conformance_schema`. `conformance_schema` sets
+       `emit_ir_conformance = True`, running
+       `conformance_schema_ir_conformance_test` and
+       `conformance_schema_ir_json_verify_test` across all 2 protocols, 395
+       structs, 48 tables, 54 unions, 24 enums, and 14 bits (including all
+       recursive conformance types).
+     * **Rust bindings & host/Fuchsia targets (`rust_curry`):** Generates 1,382
+       Rust `#[test]` functions covering `coding_table` validation (917 unique
+       vectors), `server` decode (917) and `send_on_*_into` encode (464,
+       skipping only typed encode on the 19 `EncodedView`-only types inside the
+       backend so decode coverage stays intact), `async_client`
+       `decode_on_*_event` (876; 214 typed plus opaque handle-bearing
+       fail-closed) and `encode_check_*_request_into` (329), `sync_client`
+       `check_*` encode (289), and standalone `persist` (`unpersist_*` 603,
+       `persist_into` 326), verifying decoded field values, RFC-0028
+       attenuation/dispositions, and handle closure. The same suite and 12
+       targeted wire/header/syscall probes (`probes.rs`: depth-32 empty present
+       string/vector, RFC-0138 `check_header_with_flags`, RFC-0120 negative
+       `WireMetadata` headers, negative event headers, and `AsyncProxy`
+       `write_etc`) run both on host (`rust_gidl_conformance_host_test`,
+       `rust_gidl_probes_host_test` using thread-local `MockKernel` C-ABI stubs
+       in `curry_gidl_util.rs`) and on Fuchsia (`rust_gidl_conformance_tests`,
+       `rust_gidl_probes_tests` `fx_unittest_package`s using real `vx_zx`
+       handles/channels).
+     * **Coding-table proofs & blob parity:** Both `conformance_bindings` and
+       `conformance_persist` are built with `fidl_curry_library`, generating
+       `*_coding_table_audit_test` (Lean kernel + `lean_env_audit`) and
+       `*_coding_table_blob_verify_test` (1-to-1 Rust-vs-Lean `.rodata` parity).
    * **FIDL TCB & spec tests (`//sdk/vx/tcb/fidl/tests/`, `//sdk/vx/tests/fidl/`):**
      Kernel-checked Lean tests covering RFC-0138 `dynamic_flags` and unknown
      interactions, IEEE-754 floats, 32-level OOL recursion depth, RFC-0120
@@ -360,8 +394,21 @@ fx bazel test --config=host \
   //sdk/vx/tests/fidl/... \
   //tools/fidl/fidlgen_curry/...
 
-# Or run just the 29-file (1,100-vector) dual Rust + Lean upstream GIDL suite:
-fx bazel test --config=host //tools/fidl/fidlgen_curry/tests/gidl_upstream/...
+# Or run just the host Lean + Rust GIDL conformance suite, coding-table audits,
+# and probes:
+fx bazel test --config=host //tools/fidl/fidlgen_curry/tests/conformance/...
+
+# Run the Rust GIDL conformance suite and probes on a Fuchsia target/emulator:
+fx test \
+  //tools/fidl/fidlgen_curry/tests/conformance:rust_gidl_probes_tests \
+  //tools/fidl/fidlgen_curry/tests/conformance:rust_gidl_conformance_tests
+
+# Verify the `//tools/fidl/gidl` goldens (including `lean_curry` and
+# `rust_curry`) and parser/mixer tests:
+fx bazel build --config=host //tools/fidl/gidl:gidl_golden_tests
+fx bazel test --config=host \
+  //tools/fidl/gidl/lib/parser:gidl_parser_tests \
+  //tools/fidl/gidl/lib/mixer:gidl_mixer_tests
 ```
 
 ## Package Layout
@@ -381,5 +428,5 @@ library `specs/` packages have `role = "spec"`.
 | `codegen/coding_table/` | `proof` | `[u32]` coding-table formal model and denotation (`CodingTable.lean`, `//tools/fidl/fidlgen_curry/codegen/coding_table:model`), compiler (`LowerToTable`), Rust `.rodata` (`EmitRustTable`) / Lean (`EmitLeanTable`) emitters, and `verify_coding_table_blob.py`. |
 | `codegen/rust/` | `proof` | Structured Rust AST, pretty-printer, facet emitters (`types`, `coding_table`, `server`, `sync_client`, `async_client`, `persist`), and unified crate assembler (`crate/`). |
 | `verify/` | `proof` | Self-verification checkers and soundness proofs for `fidlgen_curry` (FIPS 180-4 SHA-256 RFC-0029 ordinals, first-principles FIDL v2 layout recomputation, `LowerSoundness`). |
-| `tests/` | `test` | Architecture smoke tests, CLI & macro integration tests, and the 29-file in-tree GIDL conformance suite (`tests/gidl_upstream/`). |
+| `tests/` | `test` | Architecture smoke tests, CLI & macro integration tests, `LowerProofs`, and the standard `//tools/fidl/gidl` Lean + Rust conformance suite (`tests/conformance/`). |
 | `Main.lean` | `proof` | Host CLI entry point (`--ir`, `--dep-ir`, `--out-dir`, `--emit`, `--facets`, `--arch`). |

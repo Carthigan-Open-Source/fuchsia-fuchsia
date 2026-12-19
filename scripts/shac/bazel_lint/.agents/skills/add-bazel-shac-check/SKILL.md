@@ -27,9 +27,9 @@ Before writing code, read these files in `//scripts/shac/bazel_lint/`:
 
 Inspect existing checks in `//scripts/shac/bazel_lint/checks/` (such as
 `load_visibility.py`, `package_default_visibility.py`, and
-`target_visibility.py`), any accompanying `<check_name>.md` documentation files,
-and their tests in `//scripts/shac/bazel_lint/checks/tests/` as reference
-examples.
+`no_public_target_visibility.py`), any accompanying `<check_name>.md`
+documentation files, and their tests in
+`//scripts/shac/bazel_lint/checks/tests/` as reference examples.
 
 ---
 
@@ -64,7 +64,25 @@ examples.
 
 ## 3. Design the Check Class (`checks/<check_name>.py`)
 
-1.  **Choose `file_kinds` and matching `applies_to_globs`**: Every `FileKind` in
+1.  **Name the check to state what it enforces**: When a check forbids a
+    pattern, name it `bazel_no_<what_is_forbidden>` so its allowlist filename
+    (`build/bazel/shac/allowlists/bazel_no_<what_is_forbidden>.json`) is
+    self-explanatory to code reviewers without looking up the check. When a
+    check enforces the presence of something rather than forbidding a pattern,
+    prefer clear positive phrasing (for example,
+    `bazel_bzl_files_have_load_visibility`) rather than an awkward double
+    negative.
+    * Use `no_<what_is_forbidden>` (or the positive `<check_name>`) across the
+      Python module (`checks/<check_name>.py`), test file
+      (`checks/tests/<check_name>_test.star`), and Starlark registration
+      (`_bazel_<check_name>`), with `name = "bazel_<check_name>"` on the
+      `BazelCheck` subclass (for example, `no_public_target_visibility.py` /
+      `bazel_no_public_target_visibility`).
+    * For migration-only checks forbidding a pattern, use
+      `bazel_migration_no_<what_is_forbidden>` (for example,
+      `bazel_migration_no_unused_bazel2gn_metadata`).
+
+2.  **Choose `file_kinds` and matching `applies_to_globs`**: Every `FileKind` in
     `check.file_kinds` must match the `applies_to_globs` constant passed to
     `_make_bazel_lint_check()` in `//scripts/shac/bazel.star`:
     * `frozenset({FileKind.BUILD})` <-> `_BUILD_FILES` (use for `package()`
@@ -80,7 +98,7 @@ examples.
     * `main.py` exits with code 2 if `shac` passes a file whose `FileKind` is
       not declared in `check.file_kinds`.
 
-2.  **Avoid false positives in AST hooks**:
+3.  **Avoid false positives in AST hooks**:
     * **`check_module(self, fc)`**:
       * Prefer inspecting pre-extracted `fc.calls`, `fc.loads`, and `fc.strings`
         over manually walking `fc.tree.body` (for example, checking
@@ -145,11 +163,11 @@ examples.
           currently needed on disk**.
         * Leave `supports_allowlist = False` for non-negotiable checks where
           violations must never be committed or allowlisted (for example,
-          `bazel_vendor_paths`, where vendor subpaths must never be referenced
-          in public Fuchsia code). When `False`, no allowlist is loaded and the
-          linter fails if `build/bazel/shac/allowlists/<name>.json` exists on
-          disk. If you are unsure whether a new check should allow exceptions,
-          ask the user.
+          `bazel_no_disallowed_vendor_paths`, where vendor subpaths must never
+          be referenced in public Fuchsia code). When `False`, no allowlist is
+          loaded and the linter fails if
+          `build/bazel/shac/allowlists/<name>.json` exists on disk. If you are
+          unsure whether a new check should allow exceptions, ask the user.
       * Set `supports_targets_allowlist = True` (which also requires
         `supports_allowlist = True`) on the `BazelCheck` subclass when findings
         can be associated with named targets in `BUILD.bazel` files. When
@@ -173,7 +191,7 @@ examples.
         or `package()`-only checks where findings never belong to a specific
         target.
 
-3.  **Distinguish `policy_exempt_globs` vs. `build/bazel/shac/allowlists/`**:
+4.  **Distinguish `policy_exempt_globs` vs. `build/bazel/shac/allowlists/`**:
     * **`policy_exempt_globs`**: Use only for paths that are permanently exempt
       by design (e.g., `"build/bazel_sdk/bazel_rules_fuchsia/**"` or
       `"build/bazel_sdk/fuchsia_rules_common/**"`). Patterns use
@@ -260,6 +278,9 @@ If existing files in the repository trigger findings:
       allowlist.
 2.  **Create `build/bazel/shac/allowlists/bazel_<check_name>.json`** for
     remaining pre-existing violations that cannot be fixed trivially in advance:
+    * Start the JSON object with a top-level `"_comment"` string that says
+      exactly what an entry in the file allows (so reviewers of a change to the
+      file don't have to look up the check), followed by `"entries"`.
     * Format with 4-space indentation and keep `"entries"` sorted strictly
       alphabetically by `"path"` or `"path_prefix"`.
     * Order keys within each entry object with `"path"` or `"path_prefix"`

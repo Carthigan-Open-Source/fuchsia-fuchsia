@@ -2,6 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -114,4 +117,58 @@ fx_unittest_package(
     # `fx_unittest_package`; the generated GN `fuchsia_unittest_package` already defaults to Emu.
     environments = ["//build/testing/environments:emu_env"],  # @bazel2gn:skip
     unit_tests = [":lib_test"],
+)
+
+rustc_fuzzer(
+    name = "bind_rules_bytecode_fuzzer",
+    srcs = ["src/fuzzer/bytecode_fuzzer.rs"],
+    crate_root = "src/fuzzer/bytecode_fuzzer.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    deps = [":lib"],
+)
+
+rustc_fuzzer(
+    name = "instruction_section_fuzzer",
+    srcs = ["src/fuzzer/bytecode_section_fuzzer.rs"],
+    crate_root = "src/fuzzer/bytecode_section_fuzzer.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    deps = [":lib"],
+)
+
+rustc_fuzzer(
+    name = "symbol_table_section_fuzzer",
+    srcs = ["src/fuzzer/bytecode_section_fuzzer.rs"],
+    crate_root = "src/fuzzer/bytecode_section_fuzzer.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    deps = [":lib"],
+)
+
+fuzzer_component(
+    name = "bind-rules-bytecode-fuzzer-component",
+    manifest = "meta/bind_rules_bytecode_fuzzer.cml",
+    deps = [":bind_rules_bytecode_fuzzer"],
+)
+
+fuzzer_component(
+    name = "instruction-section-fuzzer-component",
+    manifest = "meta/instruction_section_fuzzer.cml",
+    deps = [":instruction_section_fuzzer"],
+)
+
+fuzzer_component(
+    name = "symbol-table-section-fuzzer-component",
+    manifest = "meta/symbol_table_section_fuzzer.cml",
+    deps = [":symbol_table_section_fuzzer"],
+)
+
+fuzzer_package(
+    name = "bind-fuzzers",
+    rust_fuzzer_components = [
+        ":bind-rules-bytecode-fuzzer-component",
+        ":instruction-section-fuzzer-component",
+        ":symbol-table-section-fuzzer-component",
+    ],
 )

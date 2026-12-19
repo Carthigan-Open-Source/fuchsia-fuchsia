@@ -203,7 +203,10 @@
             source_availability: "unknown",
         },
         {
-            protocol: [ "fuchsia.power.cpu.DomainController" ],
+            protocol: [
+                "fuchsia.power.cpu.DomainController",
+                "fuchsia.power.cpu.IdleStats",
+            ],
             from: "#cpu_manager",
             availability: "optional",
             source_availability: "unknown",

@@ -1,0 +1,73 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fuchsia.power.cpu;
+
+using zx;
+
+/// Maximum length of [`IdleStateStats.name`].
+const MAX_IDLE_STATE_NAME_LEN uint32 = 32;
+
+/// Residency of one idle state of a CPU core.
+///
+/// `total_time` and `entry_count` are cumulative counters: they never decrease
+/// between calls to the same server, so that clients can compute deltas.
+type IdleStateStats = table {
+    /// Name of the idle state, unique among the idle states of a core. "C1" is
+    /// the shallowest idle state (such as WFI on ARM), and "C2" is the per-core
+    /// power collapse state.
+    1: name string:MAX_IDLE_STATE_NAME_LEN;
+    /// Total time the core spent in the idle state since boot. Never negative.
+    ///
+    /// "C1" residency is derived from the kernel's per-CPU idle time, which
+    /// excludes time the system spent suspended. Residency of deeper states is
+    /// reported by firmware, and may include time the system spent suspended.
+    2: total_time zx.Duration;
+    /// Number of times the core entered the idle state since boot.
+    ///
+    /// This may be approximate: "C1" entries are approximated by the number of
+    /// times the kernel rescheduled the CPU. Entry counts of deeper states are
+    /// reported by firmware, and may stop increasing once they reach the
+    /// maximum value that firmware or the driver can report.
+    3: entry_count uint64;
+};
+
+/// Residency of each idle state of one CPU core.
+type CoreIdleStats = table {
+    /// ID of the core, as in [`DomainInfo.core_ids`].
+    1: id uint64;
+    /// Idle states of the core, from shallowest to deepest. Only the states the
+    /// server has a residency source for are listed.
+    2: states vector<IdleStateStats>:MAX;
+};
+
+/// Errors returned by [`fuchsia.power.cpu/IdleStats`] methods.
+type IdleStatsError = flexible enum {
+    /// The server failed to read the residency of an idle state.
+    INTERNAL = 1;
+};
+
+/// Reports how long each CPU core has spent in each of its idle states.
+///
+/// This protocol is not served on every product. If the server closes the
+/// channel without a response, CPU idle state residency is not supported.
+@discoverable
+open protocol IdleStats {
+    /// Gets the residency of each idle state of each CPU core since boot.
+    ///
+    /// The server is guaranteed to fill all fields of the response, including
+    /// all fields within `CoreIdleStats` and `IdleStateStats`.
+    ///
+    /// The server reads residencies from firmware on each call, which may take
+    /// up to a few seconds if firmware is slow to respond.
+    ///
+    /// ## Error
+    ///
+    /// * `INTERNAL` if the residency of any idle state could not be read,
+    ///   whether from the kernel or from firmware. Rather than return
+    ///   incomplete or inconsistent stats, the server fails the whole call.
+    flexible Get() -> (table {
+        /// Residency of the idle states of each core, one entry per core.
+        1: cores vector<CoreIdleStats>:MAX;
+    }) error IdleStatsError;
+};

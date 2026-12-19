@@ -403,6 +403,34 @@
             {
                 "properties": {
                     "type": {
+                        "pattern": "CpuIdleStats"
+                    },
+                    "name": {
+                        "type": "string"
+                    },
+                    "config": {
+                        "type": "object",
+                        "properties": {
+                            "c2_entity": {
+                                "type": "string"
+                            }
+                        },
+                        "additionalProperties": false,
+                        "required": [
+                            "c2_entity"
+                        ]
+                    }
+                },
+                "additionalProperties": false,
+                "required": [
+                    "type",
+                    "name",
+                    "config"
+                ]
+            },
+            {
+                "properties": {
+                    "type": {
                         "pattern": "SyscallHandler"
                     },
                     "name": {

@@ -7,7 +7,6 @@ use starnix_core::task::CurrentTask;
 use starnix_core::time::TimeSpecPtr;
 use starnix_core::vfs::aio::AioContext;
 use starnix_core::vfs::syscalls::{IocbPtr, IocbPtrPtr, deadline_after_timespec};
-use starnix_logging::track_stub;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::user_address::UserRef;
 use starnix_uapi::user_value::UserValue;
@@ -108,9 +107,10 @@ pub fn sys_io_cancel(
     let ctx = current_task.mm()?.get_aio_context(ctx_id.into()).ok_or_else(|| errno!(EINVAL))?;
 
     ctx.cancel(current_task, iocb, user_iocb)?;
-    // TODO: Correctly handle return. If the operation is successfully canceled, the event should be copied into the memory pointed to by result without being placed into the completion queue.
-    track_stub!(TODO("https://fxbug.dev/297433877"), "io_cancel");
-    Ok(())
+    // As in Linux, the `result` argument is no longer used: the completion event of the cancelled
+    // operation is always delivered through the completion ring, and `EINPROGRESS` indicates that
+    // the cancellation is in progress.
+    error!(EINPROGRESS)
 }
 
 pub fn sys_io_destroy(current_task: &CurrentTask, ctx_id: aio_context_t) -> Result<(), Errno> {

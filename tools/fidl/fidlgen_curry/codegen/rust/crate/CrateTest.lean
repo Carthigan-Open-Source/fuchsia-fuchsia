@@ -717,6 +717,157 @@ def renderVxFidlHostTestSrc (echoPath : String) : IO String := do
       "}" ]
   return header ++ "\n"
 
+/-- Verify unknown-bit rejection guards for strict `bits` across all 5 Rust facets, including
+    `vector<StrictBits>`, `AsyncClient` cursor vs raw/`structVec` paths, `Persist` inline
+    (`<= 4`-byte) table/union envelopes, empty (`mask = 0`) and full (`mask = 2^w - 1`) strict
+    bits, and omission on flexible `bits`. -/
+private def testStrictBitsEncodeGuards : IO Unit := do
+  let strict16 : IrBits :=
+    { name := "test.bits/Strict16", subtype := "uint16", strict := true, mask := 3,
+      members := [{ name := "A", value := "1" }, { name := "B", value := "2" }] }
+  let empty8 : IrBits :=
+    { name := "test.bits/Empty8", subtype := "uint8", strict := true, mask := 0, members := [] }
+  let full8 : IrBits :=
+    { name := "test.bits/Full8", subtype := "uint8", strict := true, mask := 255, members := [] }
+  let flex16 : IrBits :=
+    { name := "test.bits/Flex16", subtype := "uint16", strict := false, mask := 5,
+      members := [{ name := "A", value := "1" }] }
+  let tS16 : IrType := .identifier strict16.name false (mkShape 2 2 0 0)
+  let tE8 : IrType := .identifier empty8.name false (mkShape 1 1 0 0)
+  let tF8 : IrType := .identifier full8.name false (mkShape 1 1 0 0)
+  let tX16 : IrType := .identifier flex16.name false (mkShape 2 2 0 0)
+  let leafMembers : List IrStructMember :=
+    [ { name := "s", type := tS16, fieldShape := { offset := 0, padding := 0 } },
+      { name := "e", type := tE8, fieldShape := { offset := 2, padding := 0 } },
+      { name := "f", type := tF8, fieldShape := { offset := 3, padding := 0 } },
+      { name := "x", type := tX16, fieldShape := { offset := 4, padding := 0 } } ]
+  let leafStruct : IrStruct :=
+    { name := "test.bits/Leaf", members := leafMembers, resource := false, isAnonymous := false,
+      shape := mkShape 6 2 0 0 false }
+  let tLeaf : IrType := .identifier leafStruct.name false leafStruct.shape
+  let tVecS16 : IrType := .vector tS16 (some 4) false (mkShape 16 8 0 8)
+  let tVecX16 : IrType := .vector tX16 (some 4) false (mkShape 16 8 0 8)
+  let vecHolder : IrStruct :=
+    { name := "test.bits/VecHolder"
+      members :=
+        [ { name := "vs", type := tVecS16, fieldShape := { offset := 0, padding := 0 } },
+          { name := "vx", type := tVecX16, fieldShape := { offset := 16, padding := 0 } } ]
+      resource := false, isAnonymous := false, shape := mkShape 32 8 0 16 }
+  let inlTable : IrTable :=
+    { name := "test.bits/InlTable"
+      members :=
+        [ { ordinal := 1, name := "s", type := tS16 },
+          { ordinal := 2, name := "x", type := tX16 } ]
+      resource := false, strict := false, shape := mkShape 16 8 0 16 }
+  let inlUnion : IrUnion :=
+    { name := "test.bits/InlUnion"
+      members :=
+        [ { ordinal := 1, name := "s", type := tS16 },
+          { ordinal := 2, name := "x", type := tX16 } ]
+      resource := false, strict := true, isResult := false, shape := mkShape 16 8 0 0 }
+  let scalarPayload (nm : String) : IrStruct :=
+    { name := nm, members := leafMembers, resource := false, isAnonymous := true,
+      shape := mkShape 6 2 0 0 false }
+  let rawReq : IrStruct :=
+    { name := "test.bits/SendRawRequest"
+      members :=
+        [ { name := "s", type := tS16, fieldShape := { offset := 0, padding := 6 } },
+          { name := "items", type := .vector tLeaf (some 4) false (mkShape 16 8 0 24),
+            fieldShape := { offset := 8, padding := 0 } } ]
+      resource := false, isAnonymous := true, shape := mkShape 24 8 0 24 true }
+  let vecEv : IrStruct :=
+    { name := "test.bits/OnVecEvent", members := vecHolder.members, resource := false,
+      isAnonymous := true, shape := vecHolder.shape }
+  let holderReq : IrStruct :=
+    { name := "test.bits/UseHolderRequest"
+      members := [{ name := "h", type := .identifier vecHolder.name false vecHolder.shape,
+                    fieldShape := { offset := 0, padding := 0 } }]
+      resource := false, isAnonymous := true, shape := vecHolder.shape }
+  let sendScalarReq := scalarPayload "test.bits/SendScalarRequest"
+  let onScalarEv := scalarPayload "test.bits/OnScalarEvent"
+  let proto : IrProtocol :=
+    { name := "test.bits/BitsSvc", openness := "closed"
+      methods :=
+        [ { name := "SendScalar", ordinal := 1, strict := true,
+            hasRequest := true, requestPayload := some (.identifier sendScalarReq.name false sendScalarReq.shape),
+            hasResponse := false, responsePayload := none },
+          { name := "SendRaw", ordinal := 2, strict := true,
+            hasRequest := true, requestPayload := some (.identifier rawReq.name false rawReq.shape),
+            hasResponse := false, responsePayload := none },
+          { name := "UseHolder", ordinal := 3, strict := true,
+            hasRequest := true, requestPayload := some (.identifier holderReq.name false holderReq.shape),
+            hasResponse := false, responsePayload := none },
+          { name := "OnScalar", ordinal := 4, strict := true,
+            hasRequest := false, requestPayload := none,
+            hasResponse := true, responsePayload := some (.identifier onScalarEv.name false onScalarEv.shape) },
+          { name := "OnVec", ordinal := 5, strict := true,
+            hasRequest := false, requestPayload := none,
+            hasResponse := true, responsePayload := some (.identifier vecEv.name false vecEv.shape) } ] }
+  let bitsList := [strict16, empty8, full8, flex16]
+  let protoLib : IrLibrary :=
+    { name := "test.bits", protocols := [proto]
+      structs := [leafStruct, vecHolder, sendScalarReq, rawReq, holderReq, onScalarEv, vecEv]
+      tables := [inlTable], unions := [inlUnion], enums := [], bits := bitsList }
+  let protoRs ← match renderUnifiedCrate { target := TargetAbi.arm64, facets := [.server, .asyncClient, .syncClient] } protoLib with
+    | .ok s => pure s
+    | .error e => throw <| IO.userError s!"FAIL [strict_bits proto]: {e}"
+  let persistLib : IrLibrary :=
+    { name := "test.bits", protocols := []
+      structs := [leafStruct], tables := [inlTable], unions := [inlUnion],
+      enums := [], bits := bitsList }
+  let persistRs ← match renderUnifiedCrate { target := TargetAbi.arm64, facets := [.persist] } persistLib with
+    | .ok s => pure s
+    | .error e => throw <| IO.userError s!"FAIL [strict_bits persist]: {e}"
+  let fnBody (src sig : String) : String :=
+    let rest := ((src.splitOn sig).drop 1).headD ""
+    ((rest.splitOn "\n    #[").headD rest).splitOn "\n}\n" |>.headD rest
+  let implEncodeBody (src tyName : String) : String :=
+    let implBlocks := (src.splitOn s!"impl {tyName} \{\n").drop 1
+    let hit := implBlocks.findSome? (fun blk =>
+      let body := (blk.splitOn "\n}\n").headD blk
+      match (body.splitOn "fn encode_at").drop 1 with
+      | [] => none
+      | encRest :: _ => some (((encRest.splitOn "\n    #[").headD encRest).splitOn "\n    pub" |>.headD encRest))
+    hit.getD ""
+  let syncProxy := ((protoRs.splitOn "impl BitsSvcSynchronousProxy {\n").drop 1).headD ""
+  let syncProxy := (syncProxy.splitOn "\n}\n").headD syncProxy
+  let asyncProxy := ((protoRs.splitOn "impl BitsSvcAsyncProxy {\n").drop 1).headD ""
+  let asyncProxy := (asyncProxy.splitOn "\n}\n").headD asyncProxy
+  -- Every strict bits encode path rejects unknown bits; flexible, full-mask, and vacuous `!0u8` are absent.
+  for (lbl, body) in
+    [ ("codec.leaf", implEncodeBody protoRs "Leaf")
+    , ("async.scalar", fnBody asyncProxy "pub fn encode_send_scalar_request_into(")
+    , ("async.raw", fnBody asyncProxy "pub fn encode_send_raw_request_into(")
+    , ("sync.scalar", fnBody syncProxy "pub fn send_scalar(")
+    , ("sync.raw", fnBody syncProxy "pub fn send_raw_into(")
+    , ("server.scalar", fnBody protoRs "pub fn send_on_scalar_into(")
+    , ("persist.leaf", implEncodeBody persistRs "Leaf") ] do
+    assertTrue s!"{lbl}.nonempty" (!body.isEmpty)
+    assertTrue s!"{lbl}.checks_strict16" (containsSubstr body "& !3u16 != 0" && containsSubstr body "Status::INVALID_ARGS")
+    assertTrue s!"{lbl}.no_flex_guard" (!containsSubstr body "!5u16")
+    assertTrue s!"{lbl}.no_full_guard" (!containsSubstr body "!255u8")
+    assertTrue s!"{lbl}.no_vacuous_zero_mask" (!containsSubstr body "!0u8")
+    assertTrue s!"{lbl}.checks_empty8" (containsSubstr body "e.bits() != 0" || containsSubstr body "e.0 != 0")
+  -- Vector-of-strict-bits guards in `Types/Codec` (`VecHolder::encode_at`) and `Server` (`send_on_vec_into`).
+  let srvVecBody := fnBody protoRs "pub fn send_on_vec_into("
+  assertTrue "server.vec.checks_strict16" (containsSubstr srvVecBody "__curry_bv.bits() & !3u16 != 0")
+  assertTrue "codec.vec.checks_strict16" (containsSubstr protoRs "__ct_bv.bits() & !3u16 != 0")
+  -- `Persist` inline (`<= 4`-byte) table & union envelope encode paths check strict bits before writing the header.
+  let persistTblEnc := implEncodeBody persistRs "InlTable"
+  assertTrue "persist.table.inline_guard"
+    (containsSubstr persistTblEnc "& !3u16 != 0" &&
+     containsSubstr persistTblEnc "Status::INVALID_ARGS" &&
+     containsSubstr persistTblEnc "write_envelope_inline(")
+  let persistUniEnc := implEncodeBody persistRs "InlUnion"
+  assertTrue "persist.union.inline_guard"
+    (containsSubstr persistUniEnc "& !3u16 != 0" &&
+     containsSubstr persistUniEnc "Status::INVALID_ARGS" &&
+     containsSubstr persistUniEnc "write_union_inline(")
+  -- No spurious guards anywhere in either crate for flexible/full/zero-mask bits.
+  assertTrue "all.no_flex_guard" (!containsSubstr protoRs "!5u16" && !containsSubstr persistRs "!5u16")
+  assertTrue "all.no_full_guard" (!containsSubstr protoRs "!255u8" && !containsSubstr persistRs "!255u8")
+  assertTrue "all.no_vacuous_zero_mask" (!containsSubstr protoRs "!0u8" && !containsSubstr persistRs "!0u8")
+
 end FidlgenCurry.Codegen.Rust.Crate.Tests
 
 def main (args : List String) : IO Unit := do
@@ -743,4 +894,5 @@ def main (args : List String) : IO Unit := do
     FidlgenCurry.Codegen.Rust.Crate.Tests.testSampleUnifiedMultiFacet
     FidlgenCurry.Codegen.Rust.Crate.Tests.testPersistComposition
     FidlgenCurry.Codegen.Rust.Crate.Tests.testResultAliasDisambiguation
+    FidlgenCurry.Codegen.Rust.Crate.Tests.testStrictBitsEncodeGuards
     IO.println "PASS: Unified Rust Crate Assembler tests (multi-facet closure, dedup, disambiguation, TargetAbi, persist, result aliases)"

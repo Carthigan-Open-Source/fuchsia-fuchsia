@@ -203,12 +203,47 @@ def covers(cover, spec):
     return c_pkg == "" or s_pkg == c_pkg or s_pkg.startswith(c_pkg + "/")
 
 # Rules that are public by default in Bazel. shac's
-# bazel_visibility_for_public_by_default_types requires them to set
+# bazel_no_implicit_public_target_visibility requires them to set
 # `visibility` explicitly, so a lone `"//visibility:private"` entry is not
 # redundant on them and omitting `visibility` is not a fix. Keep in sync with
 # PUBLIC_BY_DEFAULT_TYPES in scripts/shac/bazel_lint/checks/visibility_utils.py.
 
 PUBLIC_BY_DEFAULT_TYPES = frozenset({"config_setting", "exports_files"})
+
+# Check whether bazel2gn omits automatic same-package `":*"` visibility for a
+# target's `visibility` attribute. `bazel2gn.go`'s `attrAssignmentToGN` only
+# calls `ensureSamePackageVisibility` on direct list literals, and
+# `icuFuchsiaPackageToGN` in `build/tools/bazel2gn/fx_component.go` calls
+# `exprToGN` directly (and rejects `# @bazel2gn:raw_attribute:`). Inspect the
+# checkout's Go source so enforcement resumes once bazel2gn fixes it.
+_BAZEL2GN_NO_IMPLICIT_SAME_PKG_VIS_CACHE = {}
+
+
+def bazel2gn_omits_same_pkg_vis(func_name, vis_value_node):
+    if not isinstance(vis_value_node, ast.List):
+        return True
+    if func_name != "icu_fuchsia_package":
+        return False
+    if func_name not in _BAZEL2GN_NO_IMPLICIT_SAME_PKG_VIS_CACHE:
+        omits = True
+        fx_comp = os.path.join(workdir, "build/tools/bazel2gn/fx_component.go")
+        try:
+            with open(fx_comp, "r", encoding="utf-8") as fh:
+                src_go = fh.read()
+            m_fn = re.search(
+                r"func\s+icuFuchsiaPackageToGN\b[\s\S]*?(?=\nfunc\s|\Z)",
+                src_go,
+            )
+            if m_fn:
+                fn_body = m_fn.group(0)
+                omits = (
+                    "attrAssignmentToGN" not in fn_body
+                    and "ensureSamePackageVisibility" not in fn_body
+                )
+        except OSError:
+            pass
+        _BAZEL2GN_NO_IMPLICIT_SAME_PKG_VIS_CACHE[func_name] = omits
+    return _BAZEL2GN_NO_IMPLICIT_SAME_PKG_VIS_CACHE[func_name]
 
 candidate_files = {
     rel_bazel
@@ -739,9 +774,8 @@ matched_files = rl.discover_referencing_build_files(
 )
 file_cache = rl.build_file_cache(matched_files, origin_main_sources)
 
-def check_visibility_tightened_from_gn(
-    target_name, rel_path, lineno, vis_vals, vis_scopes, preserved_gn_vis, pkg_path
-):
+# Return preserved GN visibility entries not covered by `vis_scopes`.
+def _missing_preserved_gn_vis(vis_scopes, preserved_gn_vis):
     missing_preserved = []
     for pval in preserved_gn_vis:
         pm = re.match(r"^//([^:]+):__(pkg|subpackages)__$", pval)
@@ -760,6 +794,13 @@ def check_visibility_tightened_from_gn(
             )
         if not cov:
             missing_preserved.append(pval)
+    return missing_preserved
+
+
+def check_visibility_tightened_from_gn(
+    target_name, rel_path, lineno, vis_vals, vis_scopes, preserved_gn_vis, pkg_path
+):
+    missing_preserved = _missing_preserved_gn_vis(vis_scopes, preserved_gn_vis)
     if missing_preserved:
         emit_finding(
             "visibility_tightened_from_gn",
@@ -1502,15 +1543,45 @@ def _gn_vis_covers_bazel_entries(gn_vis_mode, gn_scopes, bazel_vis_vals, pkg_dir
     return True
 
 
+# Match the paired LINT.IfChange block in a GN file for a ThenChange target.
+def _find_paired_gn_ifttt_block(gn_blocks, spec_lbl, explicit_label=False):
+    if spec_lbl:
+        exact = next((gb for gb in gn_blocks if gb["label"] == spec_lbl), None)
+        if exact is not None or explicit_label:
+            return exact
+    unlabeled = next(
+        (
+            gb
+            for gb in gn_blocks
+            if not gb["label"]
+            and any("BUILD.bazel" in t for t in gb["then_targets"])
+        ),
+        None,
+    )
+    if unlabeled is not None:
+        return unlabeled
+    if not spec_lbl:
+        return next(
+            (
+                gb
+                for gb in gn_blocks
+                if any("BUILD.bazel" in t for t in gb["then_targets"])
+            ),
+            None,
+        )
+    return None
+
+
 # Check whether a BUILD.bazel LINT.IfChange block's paired BUILD.gn block already
 # allows `caller_pkg` (via unrestricted default GN visibility or broader GN scopes).
 def _paired_gn_ifttt_covers_caller(dep_pkg, dblk, caller_pkg):
     lbl = dblk["label"]
     for raw_spec in dblk["then_targets"]:
-        if ":" in raw_spec:
-            spec_path, spec_lbl = raw_spec.split(":", 1)
+        explicit_label = ":" in raw_spec
+        if explicit_label:
+            spec_path, spec_lbl = (s.strip() for s in raw_spec.split(":", 1))
         else:
-            spec_path, spec_lbl = raw_spec, lbl
+            spec_path, spec_lbl = raw_spec.strip(), lbl
         if spec_path.startswith("//"):
             gn_rel = spec_path[2:].strip("/")
         else:
@@ -1530,14 +1601,8 @@ def _paired_gn_ifttt_covers_caller(dep_pkg, dblk, caller_pkg):
         except OSError:
             continue
         gn_blocks = parse_ifttt_blocks(cur_gn_src)
-        gn_blk = next(
-            (
-                gb
-                for gb in gn_blocks
-                if (spec_lbl and gb["label"] == spec_lbl)
-                or any("BUILD.bazel" in t for t in gb["then_targets"])
-            ),
-            None,
+        gn_blk = _find_paired_gn_ifttt_block(
+            gn_blocks, spec_lbl, explicit_label=explicit_label
         )
         if gn_blk is None:
             continue
@@ -1595,7 +1660,11 @@ def check_ifttt_paired_gn_blocks(changed_paths):
                     b
                     for b in base_blocks
                     if (lbl and b["label"] == lbl)
-                    or (not lbl and b["then_targets"] == blk["then_targets"])
+                    or (
+                        not lbl
+                        and not b["label"]
+                        and b["then_targets"] == blk["then_targets"]
+                    )
                 ),
                 None,
             )
@@ -1625,10 +1694,11 @@ def check_ifttt_paired_gn_blocks(changed_paths):
                 and bool(changed_vis_targets)
             )
             for raw_spec in blk["then_targets"]:
-                if ":" in raw_spec:
-                    spec_path, spec_lbl = raw_spec.split(":", 1)
+                explicit_label = ":" in raw_spec
+                if explicit_label:
+                    spec_path, spec_lbl = (s.strip() for s in raw_spec.split(":", 1))
                 else:
-                    spec_path, spec_lbl = raw_spec, lbl
+                    spec_path, spec_lbl = raw_spec.strip(), lbl
                 if spec_path.startswith("//"):
                     gn_rel = spec_path[2:].strip("/")
                 else:
@@ -1669,23 +1739,11 @@ def check_ifttt_paired_gn_blocks(changed_paths):
                     else ""
                 )
                 base_gn_blocks = parse_ifttt_blocks(base_gn_src)
-                gn_blk = next(
-                    (
-                        gb
-                        for gb in cur_gn_blocks
-                        if (spec_lbl and gb["label"] == spec_lbl)
-                        or any("BUILD.bazel" in t for t in gb["then_targets"])
-                    ),
-                    None,
+                gn_blk = _find_paired_gn_ifttt_block(
+                    cur_gn_blocks, spec_lbl, explicit_label=explicit_label
                 )
-                base_gn_blk = next(
-                    (
-                        gb
-                        for gb in base_gn_blocks
-                        if (spec_lbl and gb["label"] == spec_lbl)
-                        or any("BUILD.bazel" in t for t in gb["then_targets"])
-                    ),
-                    None,
+                base_gn_blk = _find_paired_gn_ifttt_block(
+                    base_gn_blocks, spec_lbl, explicit_label=explicit_label
                 )
                 if gn_blk is None or base_gn_blk is None:
                     continue
@@ -1984,6 +2042,7 @@ for rel_path in sorted(candidate_files):
     package_targets = parsed["package_targets"]
     non_gn_synced_targets = parsed["non_gn_synced_targets"]
     test_rule_targets = parsed["test_rule_targets"]
+    private_test_targets = parsed["private_test_targets"]
     shard_targets = parsed["shard_targets"]
     idk_targets = parsed["idk_targets"]
     bazel2gn_skipped_targets = parsed["bazel2gn_skipped_targets"]
@@ -1995,6 +2054,7 @@ for rel_path in sorted(candidate_files):
     sym_macro_caller_pkgs = rl.compute_symbolic_macro_caller_pkgs(
         workdir, tree, var_table, pkg_path, bzl_cache=bzl_macro_cache
     )
+    gni_template_injected_targets = set()
     (
         true_rdeps,
         per_target_rdeps,
@@ -2018,6 +2078,8 @@ for rel_path in sorted(candidate_files):
         importer_cache=gni_importer_cache,
         grep_cache=gni_grep_cache,
         shard_targets=shard_targets,
+        private_test_targets=private_test_targets,
+        gni_template_injected_targets_out=gni_template_injected_targets,
     )
 
     def check_pkg_default_visibility(pkg_node):
@@ -2098,8 +2160,10 @@ for rel_path in sorted(candidate_files):
 
         check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path)
 
+        is_private_only_test_rule = rl.is_private_only_test_rule(func_name)
         is_test_rule = (
-            func_name in (
+            is_private_only_test_rule
+            or func_name in (
                 "host_rustc_test", "host_test", "wrap_host_rust_test",
                 "fx_test", "fx_unittest_package", "fx_test_package",
                 "fx_test_component", "fx_unittest_component", "fuzzer_package",
@@ -2121,8 +2185,10 @@ for rel_path in sorted(candidate_files):
         if func_name == "cml_shard":
             target_rdeps |= discover_cml_shard_rdeps(node, target_name, pkg_path)
         distinct_areas = rl.get_distinct_areas(target_rdeps, pkg_path)
+        is_non_lib_rule = rl.is_non_library_target_rule(func_name)
         is_multi_area_test_bench_lib = (
             not is_test_rule
+            and not is_non_lib_rule
             and len(distinct_areas) >= 2
             and rl.has_only_test_or_bench_rdeps(target_rdeps, pkg_path)
         )
@@ -2132,12 +2198,16 @@ for rel_path in sorted(candidate_files):
             and len(distinct_areas) >= 2
         ) or is_shard_rule
 
-        # Host scripting rules (py_library, go_library) are not public SDK or Zircon ulib APIs.
+        # Host scripting rules (py_library, go_library) and non-IDK fidl_library
+        # targets (public FIDL APIs live under //sdk/fidl, whereas fidl_library
+        # targets under //sdk/lib or //zircon/system/ulib are local test/example
+        # protocols) are not public SDK or Zircon ulib library APIs.
         is_public_lib_rule = (
             func_name.startswith("idk_")
+            or target_name in idk_targets
             or (
                 func_name.endswith(("_library", "_library_zx", "_headers"))
-                and func_name not in ("py_library", "go_library")
+                and func_name not in ("py_library", "go_library", "fidl_library")
             )
             or func_name == "alias"
         )
@@ -2180,8 +2250,25 @@ for rel_path in sorted(candidate_files):
             and target_name not in orig_gn_vis_map
             and target_name in orig_gn_unrestricted_targets
         )
+        # Allow `//:__subpackages__` on non-test GN-synced targets whose absolute GN
+        # label is hard-coded inside an exported (non-`_`) `template(...)` in a
+        # non-vendor, non-verification `.gni` file when the pre-migration GN target had
+        # no explicit narrow visibility restriction. GN evaluates visibility against the
+        # invoking `BUILD.gn`'s package, without forcing tree-wide visibility when kept
+        # narrow.
+        is_unrestricted_gni_template_dep = (
+            not is_test_rule
+            and target_name not in test_rule_targets
+            and target_name not in bazel2gn_skipped_targets
+            and target_name not in non_gn_synced_targets
+            and target_name not in orig_gn_vis_map
+            and has_pkg_gn_file
+            and target_name in gni_template_injected_targets
+        )
         allow_unrestricted_gn_subpkgs = (
-            is_unrestricted_public_lib or is_unrestricted_fostr_lib
+            is_unrestricted_public_lib
+            or is_unrestricted_fostr_lib
+            or is_unrestricted_gni_template_dep
         )
         narrow_vis = rl.recommend_narrow_visibility(target_rdeps, pkg_path)
         area_rollup_vis = rl.recommend_area_rollup_visibility(target_rdeps, pkg_path)
@@ -2198,6 +2285,7 @@ for rel_path in sorted(candidate_files):
             orig_gn_unrestricted_targets=orig_gn_unrestricted_targets,
             idk_targets=idk_targets,
             package_targets=package_targets,
+            allow_test_bench_rdep_inference=not is_non_lib_rule,
         )
         is_globally_used = rl.is_globally_used_target(target_rdeps, pkg_path)
         if pkg_path.startswith("src/lib/assembly/"):
@@ -2218,12 +2306,19 @@ for rel_path in sorted(candidate_files):
         if preserved_gn_vis:
             rec_target_vis = preserved_gn_vis
 
+        # Discoverable test rules forbidden from setting non-private visibility by
+        # shac's `bazel_no_test_visibility` (e.g. `fuzzer_package`, `fx_test`,
+        # `fx_unittest_package`, `host_*_test`) must never trigger
+        # `missing_target_visibility`.
         requires_vis_for_callers = (
-            not (is_test_rule or target_name in test_rule_targets)
-            or has_macro_injected_rdeps
-            or any(
-                "bazel" in kinds
-                for kinds in per_target_direct_rdeps.get(target_name, {}).values()
+            not is_private_only_test_rule
+            and (
+                not (is_test_rule or target_name in test_rule_targets)
+                or has_macro_injected_rdeps
+                or any(
+                    "bazel" in kinds
+                    for kinds in per_target_direct_rdeps.get(target_name, {}).values()
+                )
             )
         )
         target_start_findings = len(findings)
@@ -2584,14 +2679,25 @@ for rel_path in sorted(candidate_files):
                 )
                 continue
             if val in (":__pkg__", f"//{pkg_path}:__pkg__"):
-                emit_finding(
-                    "redundant_same_package_visibility",
-                    "error",
-                    rel_path,
-                    lineno,
-                    f"Target '{target_name}' includes redundant '{val}' in visibility. Same-package visibility is implicit in Bazel and added automatically by bazel2gn.",
-                    f"Remove '{val}' from visibility.",
+                needs_explicit_same_pkg_vis = (
+                    is_gn_synced_target
+                    and has_pkg_gn_file
+                    and len(entries) > 1
+                    and bazel2gn_omits_same_pkg_vis(func_name, vis_kw.value)
                 )
+                if not needs_explicit_same_pkg_vis:
+                    emit_finding(
+                        "redundant_same_package_visibility",
+                        "error",
+                        rel_path,
+                        lineno,
+                        (
+                            f"Target '{target_name}' includes redundant '{val}' in visibility. "
+                            "Same-package visibility is implicit in Bazel and added automatically "
+                            "by bazel2gn."
+                        ),
+                        f"Remove '{val}' from visibility.",
+                    )
             elif val == "//sdk:__pkg__" and func_name.startswith("idk_") and "sdk" not in target_rdeps:
                 emit_finding(
                     "redundant_idk_sdk_visibility",
@@ -2619,7 +2725,11 @@ for rel_path in sorted(candidate_files):
                     ),
                     f"Remove '{val}' from visibility and re-run fx bazel2gn.",
                 )
-            elif val == "//:__subpackages__" and is_test_rule and not has_macro_injected_rdeps:
+            elif (
+                val == "//:__subpackages__"
+                and is_test_rule
+                and (is_private_only_test_rule or not has_macro_injected_rdeps)
+            ):
                 emit_finding(
                     "overbroad_test_target_visibility",
                     "error",
@@ -2696,7 +2806,7 @@ for rel_path in sorted(candidate_files):
 
                 if m_sub:
                     prefix = m_sub.group(1).strip("/")
-                    if is_test_rule and not has_macro_injected_rdeps:
+                    if is_private_only_test_rule:
                         emit_finding(
                             "overbroad_subpackages_visibility",
                             "error",
@@ -2709,6 +2819,11 @@ for rel_path in sorted(candidate_files):
                             TEST_VISIBILITY_REMEDIATION.format(target_name=target_name),
                         )
                         continue
+                    # Confidentiality rules forbid naming specific subpackages under the
+                    # internal vendor tree, so the tree-level wildcard is the only valid
+                    # visibility entry when a target (including a cross-package test
+                    # binary) has genuine callers there. Check this before rejecting
+                    # subpackage wildcards on non-private test rules.
                     if prefix == rl.VG_ROOT or (
                         in_vg_pkg
                         and prefix == rl.VENDOR_ROOT
@@ -2789,8 +2904,25 @@ for rel_path in sorted(candidate_files):
                                     "but no package in that vendor tree actually depends on "
                                     f"'{target_name}'."
                                 ),
-                                f"Remove '{val}' from visibility.",
+                                (
+                                    TEST_VISIBILITY_REMEDIATION.format(target_name=target_name)
+                                    if is_test_rule and not target_rdeps
+                                    else f"Remove '{val}' from visibility."
+                                ),
                             )
+                        continue
+                    if is_test_rule and not has_macro_injected_rdeps:
+                        emit_finding(
+                            "overbroad_subpackages_visibility",
+                            "error",
+                            rel_path,
+                            lineno,
+                            (
+                                f"Test target '{target_name}' ({func_name}) uses subpackage wildcard '{val}'; "
+                                "test targets must omit 'visibility' (package-private)."
+                            ),
+                            TEST_VISIBILITY_REMEDIATION.format(target_name=target_name),
+                        )
                         continue
                     parts = prefix.split("/")
                     depth = len(parts)
@@ -3026,7 +3158,11 @@ for rel_path in sorted(candidate_files):
             )
             if all_rdeps_in_gn:
                 for val, lineno in entries:
-                    if val in preexisting_vis or val == "//visibility:private" or val in rec_target_vis:
+                    if (
+                        val in preexisting_vis
+                        or val in ("//visibility:private", ":__pkg__", f"//{pkg_path}:__pkg__")
+                        or val in rec_target_vis
+                    ):
                         continue
                     m_scope = re.match(r"^(?://([^:]*))?:__(pkg|subpackages)__$", val)
                     if not m_scope:
@@ -3095,7 +3231,13 @@ for rel_path in sorted(candidate_files):
         has_target_err = any(
             f.get("severity", "").lower() != "info" for f in findings[target_start_findings:]
         )
-        if only_scope_entries and not has_target_err and (not preserved_gn_vis or new_entries):
+        preserved_ok = (
+            not preserved_gn_vis
+            or bool(new_entries)
+            or not is_gn_synced_target
+            or not _missing_preserved_gn_vis(vis_scopes, preserved_gn_vis)
+        )
+        if only_scope_entries and not has_target_err and preserved_ok:
             clean_audited_targets.add((rel_path, target_name))
             record_intentional_visibility_narrowing(
                 target_name, rel_path, node.lineno, vis_scopes, orig_gn_vis_map, pkg_path

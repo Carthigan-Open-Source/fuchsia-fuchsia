@@ -78,8 +78,6 @@ host_test(
 fx_cc_test_binary(
     name = "netstack_dgramsocket_test",
     srcs = ["dgramsocket_test.cc"],
-    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-    copts = ["-Wno-vla-cxx-extension"],
     deps = [
         ":util",
         "//src/connectivity/network/tests:os",

@@ -10,6 +10,7 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load(":host_py_test.bzl", "host_py_test_main")
 load(":host_test.bzl", "host_test")
 load(":host_test_data.bzl", "host_test_data_map")
+load(":test_tags.bzl", "E2E_TAG")
 
 visibility(["//..."])
 
@@ -149,6 +150,8 @@ def python_mobly_test(
     if target_compatible_with == None:
         target_compatible_with = HOST_OS_CONSTRAINTS
     test_tags = list(tags or [])
+    if E2E_TAG not in test_tags:
+        test_tags.append(E2E_TAG)
     private_tags = test_tags if "manual" in test_tags else test_tags + ["manual"]
     private_kwargs = {
         "tags": private_tags,

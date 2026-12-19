@@ -587,7 +587,8 @@ impl DeviceHandler {
     ) -> Result<
         (
             BindingId,
-            impl futures::Stream<Item = netdevice_client::Result<netdevice_client::PortStatus>> + use<>,
+            impl futures::Stream<Item = netdevice_client::Result<netdevice_client::PortStatusWithLease>>
+            + use<>,
             fasync::scope::ScopeActiveGuard,
             TxTask,
             Option<LinkMulticastWorker>,
@@ -631,8 +632,10 @@ impl DeviceHandler {
 
         let tx_offload_spec = tx_offload_spec_from_port_info(&base_info);
 
-        let netdevice_client::client::PortStatus { flags, mtu } =
-            status_stream.try_next().await?.ok_or_else(|| Error::PortClosed)?;
+        let netdevice_client::PortStatusWithLease {
+            status: netdevice_client::client::PortStatus { flags, mtu },
+            wake_lease: _,
+        } = status_stream.try_next().await?.ok_or_else(|| Error::PortClosed)?;
         let phy_up = flags.contains(fhardware_network::StatusFlags::ONLINE);
         let netdevice_client::client::PortBaseInfo {
             port_class: hw_port_class,

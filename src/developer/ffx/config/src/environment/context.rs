@@ -10,6 +10,7 @@ use crate::{ConfigMap, ConfigQueryBuilder, Environment, is_analytics_disabled};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use ffx_config_domain::ConfigDomain;
+use fho_metadata::FhoToolMetadata;
 use sdk::{Sdk, SdkRoot};
 use std::collections::HashMap;
 use std::fs::File;
@@ -451,9 +452,42 @@ impl EnvironmentContext {
         self.kind.build_dir()
     }
 
-    /// Returns version info about the running ffx binary
+    /// Returns version info about the running ffx binary.
+    ///
+    /// For standalone subtools (`ExecutableKind::Subtool`), `build_version` is read
+    /// exclusively from the sidecar `<exe>.json` metadata file rather than the
+    /// `.ffx_build` link section. Standalone prebuilt subtools distributed without
+    /// a sidecar `<exe>.json` (such as `gdoctor`) report `build_version: None` in
+    /// logs and analytics until their packaging ships `<exe>.json`.
     pub fn build_info(&self) -> ffx_build_version::VersionInfo {
+        if self.exe_kind == ExecutableKind::Subtool {
+            let metadata_path = Self::subtool_metadata_path(&self.self_path);
+            let build_version = Self::read_subtool_build_version(&metadata_path).or_else(|| {
+                // Fall back to resolved current_exe when invoked via a symlink without sibling metadata.
+                let exe = std::env::current_exe().ok()?;
+                let resolved_path = Self::subtool_metadata_path(&exe);
+                (resolved_path != metadata_path)
+                    .then(|| Self::read_subtool_build_version(&resolved_path))
+                    .flatten()
+            });
+            // Intentionally skip `.ffx_build` (which holds an unpatched placeholder when
+            // `ffx_apply_version` is not run); subtools without `<exe>.json` report `None`.
+            return ffx_build_version::build_info_with_version(build_version);
+        }
         ffx_build_version::build_info()
+    }
+
+    fn subtool_metadata_path(exe_path: &Path) -> PathBuf {
+        let mut os = exe_path.as_os_str().to_os_string();
+        os.push(".json");
+        PathBuf::from(os)
+    }
+
+    fn read_subtool_build_version(metadata_path: &Path) -> Option<String> {
+        let file = File::open(metadata_path).ok()?;
+        let metadata: FhoToolMetadata =
+            serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+        metadata.build_version
     }
 
     pub fn env_kind(&self) -> &EnvironmentKind {
@@ -1333,5 +1367,74 @@ mod test {
             crate::test_env().user_config(key, "/custom/emu/instances").build().unwrap();
         let roots: Vec<PathBuf> = env_override.context.get(key).unwrap();
         assert_eq!(roots, vec![PathBuf::from("/custom/emu/instances")]);
+    }
+
+    #[fuchsia::test]
+    fn test_subtool_build_info_from_metadata() {
+        let dir = tempdir().unwrap();
+        let exe_path = dir.path().join("ffx-example");
+        let metadata_path = dir.path().join("ffx-example.json");
+        std::fs::write(
+            &metadata_path,
+            serde_json::to_string(&FhoToolMetadata {
+                build_version: Some("2026-05-01T12:00:00+00:00".to_string()),
+                ..FhoToolMetadata::new("example", "example subtool")
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut ctx =
+            EnvironmentContext::no_context(ExecutableKind::Subtool, ConfigMap::new(), None, true)
+                .unwrap();
+        ctx.self_path = exe_path;
+
+        let info = ctx.build_info();
+        assert_eq!(info.build_version.as_deref(), Some("2026-05-01T12:00:00+00:00"));
+        assert!(info.abi_revision.is_some());
+        assert!(info.api_level.is_some());
+    }
+
+    #[fuchsia::test]
+    fn test_subtool_build_info_dotted_name() {
+        let dir = tempdir().unwrap();
+        let exe_path = dir.path().join("ffx-my.tool");
+        let metadata_path = dir.path().join("ffx-my.tool.json");
+        std::fs::write(
+            &metadata_path,
+            serde_json::to_string(&FhoToolMetadata {
+                build_version: Some("dotted-version".to_string()),
+                ..FhoToolMetadata::new("my.tool", "dotted subtool")
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut ctx =
+            EnvironmentContext::no_context(ExecutableKind::Subtool, ConfigMap::new(), None, true)
+                .unwrap();
+        ctx.self_path = exe_path;
+
+        assert_eq!(ctx.build_info().build_version.as_deref(), Some("dotted-version"));
+    }
+
+    #[fuchsia::test]
+    fn test_subtool_build_info_missing_or_empty_metadata() {
+        let dir = tempdir().unwrap();
+        let missing_exe_path = dir.path().join("ffx-missing");
+        let mut ctx =
+            EnvironmentContext::no_context(ExecutableKind::Subtool, ConfigMap::new(), None, true)
+                .unwrap();
+        ctx.self_path = missing_exe_path;
+        assert_eq!(ctx.build_info().build_version, None);
+
+        let no_version_exe_path = dir.path().join("ffx-no-version");
+        std::fs::write(
+            dir.path().join("ffx-no-version.json"),
+            serde_json::to_string(&FhoToolMetadata::new("no-version", "no version")).unwrap(),
+        )
+        .unwrap();
+        ctx.self_path = no_version_exe_path;
+        assert_eq!(ctx.build_info().build_version, None);
     }
 }

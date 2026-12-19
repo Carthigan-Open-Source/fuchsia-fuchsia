@@ -4,7 +4,17 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -61,6 +71,30 @@ fx_cc_binary(
         "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
     ],
+)
+
+fx_packaged_binary(
+    name = "camera_factory_packaged_bin",
+    binary = ":camera_factory_bin",
+    binary_name = "camera_factory_bin",
+)
+
+fx_component_manifest(
+    name = "camera_factory_manifest",
+    component_name = "camera_factory",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/camera_factory.cml",
+)
+
+fx_component(
+    name = "camera_factory_component",
+    compiled_manifest = ":camera_factory_manifest",
+    deps = [":camera_factory_packaged_bin"],
+)
+
+fx_package(
+    name = "camera_factory",
+    components = [":camera_factory_component"],
 )
 
 fidl_library(

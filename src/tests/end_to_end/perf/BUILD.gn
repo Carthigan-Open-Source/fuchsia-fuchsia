@@ -49,6 +49,9 @@ python_perf_test("perftest_trace_events_test") {
       }
     }
   }
+  data_package_name = "test_data"
+  data_sources = [ "${root_out_dir}/zstd" ]
+  test_data_deps = [ "//third_party/zstd:zstdcli" ]
   expected_metric_names_filepaths = []
   libraries = [
     "//src/performance/lib/tp_shell",

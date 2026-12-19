@@ -12,15 +12,21 @@ from trace_processing.metrics import memory
 
 
 def _page_request_wait_event(
-    ts_us: int, dur_us: int, pager_name: str, req_type: str
+    ts_us: int,
+    dur_us: int,
+    pager_name: str,
+    req_type: str,
+    *,
+    pid: int = 1000,
+    tid: int = 1,
 ) -> trace_model.Event:
-    """Returns a `page_request_wait` event of thread 1 of process 1000."""
+    """Returns a `page_request_wait` event of `tid` in `pid`."""
     return trace_model.DurationEvent.consume_dict(
         {
             "cat": "kernel:oom",
             "name": "page_request_wait",
-            "pid": 1000,
-            "tid": 1,
+            "pid": pid,
+            "tid": tid,
             "ts": ts_us,
             "dur": dur_us,
             "args": {
@@ -35,14 +41,9 @@ def _page_request_wait_event(
 
 
 def _single_thread_model(events: list[trace_model.Event]) -> trace_model.Model:
-    """Returns a model with `events` in thread 1 of process 1000."""
-    return trace_model.Model(
-        [
-            trace_model.Process(
-                1000, "app", [trace_model.Thread(1, "main", events)]
-            )
-        ],
-        {},
+    """Returns a model from `events`, naming process 1000 and thread 1."""
+    return trace_model.Model.from_events(
+        events, process_names={1000: "app"}, thread_names={1: "main"}
     )
 
 
@@ -297,43 +298,18 @@ class MemoryTest(unittest.TestCase):
     def test_process_metrics_without_storage_page_request(self) -> None:
         # Only requests to non-storage pagers, and a request made by a storage
         # pager's thread, which are all left out of `StorageRead`.
-        model = trace_model.Model(
+        model = trace_model.Model.from_events(
             [
-                trace_model.Process(
-                    1000,
-                    "app",
-                    [
-                        trace_model.Thread(
-                            1,
-                            "main",
-                            [
-                                _page_request_wait_event(
-                                    500000, 1, "erofs.cm", "Read"
-                                ),
-                                _page_request_wait_event(
-                                    500020, 2, "starnix_runner.cm", "Read"
-                                ),
-                            ],
-                        )
-                    ],
+                _page_request_wait_event(500000, 1, "erofs.cm", "Read"),
+                _page_request_wait_event(
+                    500020, 2, "starnix_runner.cm", "Read"
                 ),
-                trace_model.Process(
-                    2000,
-                    "fxfs.cm",
-                    [
-                        trace_model.Thread(
-                            2,
-                            "pager",
-                            [
-                                _page_request_wait_event(
-                                    500040, 3, "driver_host2.cm", "Read"
-                                )
-                            ],
-                        )
-                    ],
+                _page_request_wait_event(
+                    500040, 3, "driver_host2.cm", "Read", pid=2000, tid=2
                 ),
             ],
-            {},
+            process_names={1000: "app", 2000: "fxfs.cm"},
+            thread_names={1: "main", 2: "pager"},
         )
 
         metrics = memory.MemoryMetricsProcessor().process_metrics(model)
@@ -349,40 +325,15 @@ class MemoryTest(unittest.TestCase):
     def test_process_metrics_nested_storage_page_request(self) -> None:
         # A client waits on fxfs, which waits on the block driver to page in
         # one of its layer files while serving the request.
-        model = trace_model.Model(
+        model = trace_model.Model.from_events(
             [
-                trace_model.Process(
-                    1000,
-                    "app",
-                    [
-                        trace_model.Thread(
-                            1,
-                            "main",
-                            [
-                                _page_request_wait_event(
-                                    500000, 10, "fxfs.cm", "Read"
-                                )
-                            ],
-                        )
-                    ],
-                ),
-                trace_model.Process(
-                    2000,
-                    "fxfs.cm",
-                    [
-                        trace_model.Thread(
-                            2,
-                            "pager",
-                            [
-                                _page_request_wait_event(
-                                    500002, 4, "driver_host2.cm", "Read"
-                                )
-                            ],
-                        )
-                    ],
+                _page_request_wait_event(500000, 10, "fxfs.cm", "Read"),
+                _page_request_wait_event(
+                    500002, 4, "driver_host2.cm", "Read", pid=2000, tid=2
                 ),
             ],
-            {},
+            process_names={1000: "app", 2000: "fxfs.cm"},
+            thread_names={1: "main", 2: "pager"},
         )
 
         metrics = memory.MemoryMetricsProcessor().process_metrics(model)
@@ -400,25 +351,14 @@ class MemoryTest(unittest.TestCase):
     def test_process_metrics_driver_host_storage_page_request(self) -> None:
         # A driver host faulting on its own binary, which fxfs pages in, is a
         # client of fxfs, not a nested request.
-        model = trace_model.Model(
+        model = trace_model.Model.from_events(
             [
-                trace_model.Process(
-                    3000,
-                    "driver_host2.cm",
-                    [
-                        trace_model.Thread(
-                            3,
-                            "main",
-                            [
-                                _page_request_wait_event(
-                                    500000, 5, "fxfs.cm", "Read"
-                                )
-                            ],
-                        )
-                    ],
-                ),
+                _page_request_wait_event(
+                    500000, 5, "fxfs.cm", "Read", pid=3000, tid=3
+                )
             ],
-            {},
+            process_names={3000: "driver_host2.cm"},
+            thread_names={3: "main"},
         )
 
         metrics = memory.MemoryMetricsProcessor().process_metrics(model)
@@ -486,14 +426,7 @@ class MemoryTest(unittest.TestCase):
             )
             for i in range(100)
         ]
-        model = trace_model.Model(
-            [
-                trace_model.Process(
-                    1, "MemoryData", [trace_model.Thread(2, "Fake", events)]
-                )
-            ],
-            {},
-        )
+        model = trace_model.Model.from_events(events)
         metrics = memory.MemoryMetricsProcessor().process_metrics(model)
         doc_prefix = (
             "Total bytes used by Kernel "
@@ -675,16 +608,7 @@ class MemoryTest(unittest.TestCase):
             )
             for sample_index in range(5)
         ]
-        model = trace_model.Model(
-            (
-                trace_model.Process(
-                    1,
-                    "MemoryData",
-                    [trace_model.Thread(2, "Fake", compression_events)],
-                ),
-            ),
-            {},
-        )
+        model = trace_model.Model.from_events(compression_events)
         processor = memory.MemoryMetricsProcessor()
 
         freeform_name, freeform_metrics = processor.process_freeform_metrics(

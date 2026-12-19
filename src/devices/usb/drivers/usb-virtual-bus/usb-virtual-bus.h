@@ -104,6 +104,7 @@ class UsbVirtualBus : public fdf::DriverBase2,
   void SetConnectedState(ConnectedState state);
 
   UsbVirtualEp& ep(uint8_t index) { return eps_[index]; }
+  fidl::Client<fuchsia_hardware_usb_dci::UsbDciInterface>& dci_intf() { return dci_intf_; }
 
   async_dispatcher_t* async_dispatcher() { return dispatcher(); }
 

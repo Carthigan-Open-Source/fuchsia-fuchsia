@@ -46,10 +46,6 @@ const std::set<fidl::serversuite::Test> kDisabledTests = {
     fidl::serversuite::Test::V1_TWO_WAY_NO_PAYLOAD,
     fidl::serversuite::Test::V1_ONE_WAY_NO_PAYLOAD,
     fidl::serversuite::Test::V1_UNKNOWN_FLEXIBLE_TWO_WAY,
-    // HLCPPIncomingMessage::has_only_header() checks byte count == 16 without
-    // verifying handle count == 0.
-    fidl::serversuite::Test::ONE_WAY_NO_PAYLOAD_EXTRA_HANDLE,
-    fidl::serversuite::Test::TWO_WAY_NO_PAYLOAD_EXTRA_HANDLE,
     // TODO(https://fxbug.dev/42082231): Server should not be allowed to receive epitaphs.
     fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_INVALID,
     fidl::serversuite::Test::SERVER_RECEIVES_EPITAPH_WITH_NON_ZERO_TXID,
@@ -76,11 +72,13 @@ fidl::serversuite::TeardownReason GetTeardownReason(zx_status_t error) {
              fidl::serversuite::TeardownReason::UNEXPECTED_MESSAGE;
     case ZX_ERR_NOT_SUPPORTED:
       // HLCPP returns ZX_ERR_NOT_SUPPORTED for both unknown ordinals and
-      // unexpected body bytes on empty-payload methods.
+      // unexpected body bytes or handles on empty-payload methods.
       return fidl::serversuite::TeardownReason::UNEXPECTED_MESSAGE |
              fidl::serversuite::TeardownReason::DECODE_FAILURE;
     case ZX_ERR_PROTOCOL_NOT_SUPPORTED:
       return fidl::serversuite::TeardownReason::INCOMPATIBLE_FORMAT;
+    case ZX_ERR_BUFFER_TOO_SMALL:
+      return fidl::serversuite::TeardownReason::DECODE_FAILURE;
     default:
       ZX_PANIC("GetTeardownReason: missing a case for this error: %d (%s)", error,
                zx_status_get_string(error));

@@ -309,6 +309,9 @@ typedef struct fdf_dispatcher_dump_entry {
   fdf_dispatcher_debug_stats_t debug_stats;
   const fdf_task_debug_info_t* queued_tasks;
   size_t num_queued_tasks;
+  bool suspended;
+  size_t num_sleeping_requests;
+  size_t num_wake_requests;
 } fdf_dispatcher_dump_entry_t;
 
 /// Retrieves structured runtime diagnostic dumps for all dispatchers currently tracked by the

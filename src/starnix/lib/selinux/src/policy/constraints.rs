@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn evaluate_constraint_expr() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/constraints_policy");
+        let policy_bytes = selinux_test_policies::CONSTRAINTS_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let source = policy
@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn evaluate_mls_constraint_expr() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/constraints_policy");
+        let policy_bytes = selinux_test_policies::CONSTRAINTS_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let source = policy

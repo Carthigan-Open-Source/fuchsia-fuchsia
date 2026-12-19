@@ -6,7 +6,6 @@ Security Critical: yes
 
 License: Apache-2.0, BSD-2-Clause, BSD-3-Clause, GPL-3.0, MIT, MIT-Khronos-old
 License File: src/LICENSE.txt
-Non-License File: src/license-checker.cfg
 
 Description:
   An OpenGL and OpenGL ES shader front end and validator.

@@ -38,3 +38,10 @@ pub(crate) mod varint;
 pub use error::{ReadError, WriteError};
 pub use format::{HEADER_MAGIC, HEADER_SIZE, MAX_CAPACITY, RingBufferHeader};
 pub use varint::{MAX_RECORD_SIZE, MAX_VARINT_BYTES};
+
+/// Internal helpers exposed solely for benchmarks (not part of the public API).
+#[doc(hidden)]
+pub mod __bench {
+    pub use crate::circular::CircularSlice;
+    pub use crate::varint::{decode_varint, encode_varint};
+}

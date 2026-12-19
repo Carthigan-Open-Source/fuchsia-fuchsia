@@ -95,6 +95,7 @@ const (
 	LanguageReference         Language = "reference"
 	LanguageRust              Language = "rust"
 	LanguageRustCodec         Language = "rust_codec"
+	LanguageRustCurry         Language = "rust_curry"
 	LanguageRustNext          Language = "rust_next"
 )
 
@@ -114,6 +115,7 @@ func AllLanguages() []Language {
 		LanguageReference,
 		LanguageRust,
 		LanguageRustCodec,
+		LanguageRustCurry,
 		LanguageRustNext,
 	}
 }

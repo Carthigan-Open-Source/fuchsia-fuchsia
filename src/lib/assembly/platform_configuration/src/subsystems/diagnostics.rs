@@ -83,6 +83,7 @@ impl<'a> DefineSubsystemConfiguration<DiagnosticsSubsystemConfig<'a>> for Diagno
             component_log_initial_interests,
             no_console,
             storage_stall_watchdog_enabled,
+            persist_logs,
         } = config.diagnostics;
 
         // Console is enabled unless specifically turned off.
@@ -312,6 +313,10 @@ impl<'a> DefineSubsystemConfiguration<DiagnosticsSubsystemConfig<'a>> for Diagno
             ));
             builder
                 .kernel_arg(KernelArg::PersistentDlogTargetSize(PERSISTENT_DLOG_TARGET_SIZE_BYTES));
+        }
+
+        if *persist_logs {
+            builder.platform_bundle("archivist_log_storage")?;
         }
 
         match context.feature_set_level {

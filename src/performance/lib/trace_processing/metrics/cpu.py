@@ -25,6 +25,7 @@ from trace_processing import trace_metrics, trace_model, trace_time, trace_utils
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 _CPU_USAGE_EVENT_NAME = "cpu_usage"
+_CPU_MASK_EVENT_NAME = "CpuMask"
 _RATE_EVENT_NAME = "Rate"
 # The kernel reports processing rates where 1000 represents 100% capacity.
 # This constant is used as a default value when rate events are missing.
@@ -249,7 +250,11 @@ class CpuMetricsProcessor(trace_metrics.MetricsProcessor):
     @property
     @typing.override
     def event_patterns(self) -> set[str]:
-        return {_CPU_USAGE_EVENT_NAME, f"{_RATE_EVENT_NAME}.*"}
+        return {
+            _CPU_USAGE_EVENT_NAME,
+            f"{_CPU_MASK_EVENT_NAME}(?::.*)?",
+            f"{_RATE_EVENT_NAME}.*",
+        }
 
     @typing.override
     def process_metrics(
@@ -504,30 +509,18 @@ def _get_cpu_rates(
     Returns:
         A dictionary keyed by cpu_index, containing CpuProcessingRateTimeline objects.
     """
-    rates_by_cpu: collections.defaultdict[
-        int, list[ProcessingRateSample]
-    ] = collections.defaultdict(list)
-    for process in model.processes:
-        for thread in process.threads:
-            for event in thread.events:
-                if isinstance(
-                    event, trace_model.CounterEvent
-                ) and event.name.startswith(_RATE_EVENT_NAME):
-                    cpu_idx = trace_utils.cpu_counter_index(event)
-                    rate = event.args.get("CPU", _DEFAULT_PROCESSING_RATE)
-                    rates_by_cpu[cpu_idx].append(
-                        ProcessingRateSample(
-                            timestamp_ms=float(
-                                event.start.to_epoch_nanoseconds()
-                            )
-                            / _NS_PER_MS,
-                            rate=rate,
-                        )
-                    )
-
+    rates_by_cpu = trace_utils.extract_cpu_processing_rates(model)
     return {
-        cpu_idx: CpuProcessingRateTimeline(rates)
-        for cpu_idx, rates in rates_by_cpu.items()
+        cpu_idx: CpuProcessingRateTimeline(
+            [
+                ProcessingRateSample(
+                    timestamp_ms=float(ts.to_epoch_nanoseconds()) / _NS_PER_MS,
+                    rate=rate,
+                )
+                for ts, rate in samples
+            ]
+        )
+        for cpu_idx, samples in rates_by_cpu.items()
     }
 
 

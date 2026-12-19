@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 
 import fidl_fuchsia_wlan_wlanix as fidl_wlanix
+from common.utils.ies import read_ssid
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
@@ -238,3 +239,37 @@ class Nl80211:
                 raise signals.TestFailure(
                     f"Did not receive a scan result within {timeout} seconds"
                 ) from e
+
+    async def get_scan_ssids(self, iface_index: int) -> frozenset[str]:
+        """Sends NL80211_CMD_GET_SCAN and returns all discovered SSIDs."""
+        payload = (
+            NL80211_CMD_GET_SCAN,
+            0x01,
+            0x00,
+            0x00,
+            *build_nla(NL80211_ATTR_IFINDEX, struct.pack("<I", iface_index)),
+        )
+        responses = await self.send_message(payload)
+        ssids: set[str] = set()
+        for resp in responses:
+            if resp.error is not None:
+                fail(f"Error in NL80211_CMD_GET_SCAN response: {resp.error}")
+            if (
+                resp.done
+                or resp.message is None
+                or resp.message.payload is None
+            ):
+                continue
+            resp_attrs = parse_netlink_attributes(bytes(resp.message.payload))
+            if NL80211_ATTR_BSS not in resp_attrs:
+                continue
+            bss_attrs = parse_netlink_attributes(
+                resp_attrs[NL80211_ATTR_BSS], start_offset=0
+            )
+            if NL80211_BSS_INFORMATION_ELEMENTS not in bss_attrs:
+                continue
+            if (
+                ssid := read_ssid(bss_attrs[NL80211_BSS_INFORMATION_ELEMENTS])
+            ) is not None:
+                ssids.add(ssid)
+        return frozenset(ssids)

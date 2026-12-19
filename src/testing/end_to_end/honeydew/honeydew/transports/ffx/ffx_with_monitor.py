@@ -255,17 +255,35 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
         deadline: float | None = (
             time.monotonic() + timeout if timeout is not None else None
         )
+
+        def _remaining_timeout() -> float | None:
+            return None if deadline is None else deadline - time.monotonic()
+
         while True:
-            target = self._get_target_status_from_monitor()
-            if target.target_state == "Product" and target.rcs_state == "Y":
-                _LOGGER.info("%s is connected to host", self._target_name)
-                return
-            if deadline is not None and time.monotonic() >= deadline:
+            remaining = _remaining_timeout()
+            if remaining is not None and remaining <= 0:
                 raise errors.DeviceNotConnectedError(
                     f"{self._target_name} did not connect to host within "
                     f"{timeout} seconds."
                 )
-            time.sleep(_MONITOR_CONNECTION_POLL_INTERVAL_SECS)
+            try:
+                target = self._get_target_status_from_monitor(timeout=remaining)
+                if target.target_state == "Product" and target.rcs_state == "Y":
+                    _LOGGER.info("%s is connected to host", self._target_name)
+                    return
+            except ffx_errors.FfxTimeoutError as e:
+                _LOGGER.debug("Error polling monitor status: %s", e)
+            remaining = _remaining_timeout()
+            if remaining is not None and remaining <= 0:
+                raise errors.DeviceNotConnectedError(
+                    f"{self._target_name} did not connect to host within "
+                    f"{timeout} seconds."
+                )
+            time.sleep(
+                _MONITOR_CONNECTION_POLL_INTERVAL_SECS
+                if remaining is None
+                else min(_MONITOR_CONNECTION_POLL_INTERVAL_SECS, remaining)
+            )
 
     def wait_for_rcs_disconnection(
         self,

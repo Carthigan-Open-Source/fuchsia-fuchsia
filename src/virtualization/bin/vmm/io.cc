@@ -17,7 +17,6 @@ IoMapping::IoMapping(uint32_t kind, zx_gpaddr_t base, size_t size, zx_gpaddr_t o
     : kind_(kind), base_(base), size_(size), off_(off), handler_(handler), async_trap_(this) {}
 
 zx_status_t IoMapping::SetTrap(Guest* guest, async_dispatcher_t* dispatcher) {
-  FX_DCHECK(guest->object().is_valid());
   if (kind_ == ZX_GUEST_TRAP_BELL) {
     return async_trap_.SetTrap(dispatcher, guest->object(), base_, size_);
   } else {

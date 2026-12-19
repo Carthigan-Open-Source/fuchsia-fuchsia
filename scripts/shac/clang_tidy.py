@@ -28,10 +28,6 @@ import yaml
 _CPP_EXTENSIONS = (".c", ".cc", ".cpp")
 _HEADER_EXTENSIONS = (".h", ".hh", ".hpp")
 _COMPANION_SUFFIXES = (".cc", ".cpp", ".c", "_test.cc", "_unittest.cc")
-# shac only supports a single contiguous replacement span per finding, so avoid
-# merging distant FixIt edits (e.g. inserting an #include at the top of a file
-# alongside an edit hundreds of lines below) into one giant replacement.
-_MAX_MERGED_REPLACEMENT_LINES = 5
 
 
 def _candidate_companion_stems(header: str) -> abc.Sequence[str]:
@@ -163,6 +159,16 @@ class _LineIndex:
         line_idx = bisect.bisect_right(self._starts, clamped) - 1
         return (line_idx + 1, clamped - self._starts[line_idx] + 1)
 
+    def line_bounds(self, line: int) -> tuple[int, int]:
+        """Returns [start, end) byte offsets for a 1-based line number."""
+        start = self._starts[line - 1]
+        end = (
+            self._starts[line]
+            if line < len(self._starts)
+            else len(self.content)
+        )
+        return (start, end)
+
 
 def _parse_offset(value: object) -> int | None:
     """Parses a non-negative integer YAML scalar loaded by yaml.BaseLoader."""
@@ -171,39 +177,48 @@ def _parse_offset(value: object) -> int | None:
     return None
 
 
+def _is_utf8_continuation(content: bytes, offset: int) -> bool:
+    return offset < len(content) and (content[offset] & 0xC0) == 0x80
+
+
 def _next_char_offset(content: bytes, offset: int) -> int:
     if offset >= len(content) or content[offset : offset + 1] == b"\n":
         return offset
     end = offset + 1
     # Advance past UTF-8 continuation bytes so end_col never lands mid-codepoint.
-    while end < len(content) and (content[end] & 0xC0) == 0x80:
+    while _is_utf8_continuation(content, end):
         end += 1
     return end
 
 
-def _merge_replacements(
-    raw_replacements: abc.Sequence[dict[str, Any]],
+def _extract_edits(
+    raw_replacements: Any,
     matched_file: str,
     index: _LineIndex,
-    diag_line: int,
     abs_to_target: abc.Mapping[str, str],
     build_dir: str,
     scm_root: str,
-) -> tuple[int, int, str] | None:
-    """Merges local single-file clang-tidy Replacements into one span."""
+) -> list[dict[str, object]] | None:
+    """Extracts validated same-file non-overlapping clang-tidy Replacements as edits."""
+    if not isinstance(raw_replacements, abc.Sequence) or isinstance(
+        raw_replacements, (str, bytes)
+    ):
+        return None
     if not raw_replacements:
         return None
 
     content = index.content
     parsed: list[tuple[int, int, str]] = []
     for repl in raw_replacements:
+        if not isinstance(repl, dict):
+            return None
         repl_file = _resolve_matched_file(
             str(repl.get("FilePath", "")),
             abs_to_target,
             build_dir,
             scm_root,
         )
-        # shac findings only support replacements within a single file span.
+        # shac findings only support edits within a single file.
         if repl_file != matched_file:
             return None
         offset = _parse_offset(repl.get("Offset"))
@@ -216,49 +231,65 @@ def _merge_replacements(
             or offset + length > len(content)
         ):
             return None
+        end = offset + length
+        if _is_utf8_continuation(content, offset) or _is_utf8_continuation(
+            content, end
+        ):
+            return None
+        try:
+            encoded = text.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        if encoded == content[offset:end]:
+            continue
         parsed.append((offset, length, text))
 
-    parsed.sort(key=lambda r: (r[0], r[1]))
+    if not parsed:
+        return None
+
+    parsed.sort(key=lambda r: (r[0], r[1], r[2]))
     prev_end = -1
-    for offset, length, _ in parsed:
-        if offset < prev_end:
-            return None
-        prev_end = offset + length
-
-    start_offset = parsed[0][0]
-    end_offset = prev_end
-    start_line, _ = index.line_col(start_offset)
-    end_line, end_col = index.line_col(end_offset)
-    # A half-open span ending at column 1 of a later line only covers up
-    # through the preceding line's newline.
-    last_line = (
-        end_line - 1 if end_col == 1 and end_line > start_line else end_line
-    )
-    # The merged span replaces the finding's location, so it must still cover
-    # the diagnostic's line. Otherwise cpp.star's affected-line filtering would
-    # drop findings whose FixIt only touches an adjacent, unmodified line.
-    if (
-        last_line - start_line >= _MAX_MERGED_REPLACEMENT_LINES
-        or not start_line <= diag_line <= last_line
-    ):
-        return None
-
-    parts: list[bytes] = []
-    cursor = start_offset
+    prev_empty = False
+    edits: list[dict[str, object]] = []
     for offset, length, text in parsed:
-        parts.append(content[cursor:offset])
-        parts.append(text.encode("utf-8"))
-        cursor = offset + length
-    parts.append(content[cursor:end_offset])
-    try:
-        merged = b"".join(parts).decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    return (start_offset, end_offset, merged)
+        # Reject overlapping edits and two zero-length insertions at the same
+        # cursor, matching shac's edit overlap validation.
+        if offset < prev_end or (
+            length == 0 and prev_empty and offset == prev_end
+        ):
+            return None
+        end = offset + length
+        start_line, start_col = index.line_col(offset)
+        end_line, end_col = index.line_col(end)
+        # Ensure all touched lines are valid UTF-8 so SARIF column conversion
+        # and zero-length insertion expansion never encounter invalid UTF-8 bytes.
+        span_start, _ = index.line_bounds(start_line)
+        span_end = (
+            end
+            if end_col == 1 and end_line > start_line
+            else index.line_bounds(end_line)[1]
+        )
+        try:
+            content[span_start:span_end].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        edits.append(
+            {
+                "line": start_line,
+                "col": start_col,
+                "end_line": end_line,
+                "end_col": end_col,
+                "replacement": text,
+            }
+        )
+        prev_end = end
+        prev_empty = length == 0
+
+    return edits
 
 
 def _find_diagnostic_range(
-    raw_ranges: abc.Sequence[dict[str, Any]],
+    raw_ranges: Any,
     matched_file: str,
     file_offset: int,
     content_len: int,
@@ -266,7 +297,13 @@ def _find_diagnostic_range(
     build_dir: str,
     scm_root: str,
 ) -> tuple[int, int] | None:
+    if not isinstance(raw_ranges, abc.Sequence) or isinstance(
+        raw_ranges, (str, bytes)
+    ):
+        return None
     for r in raw_ranges:
+        if not isinstance(r, dict):
+            continue
         range_file = _resolve_matched_file(
             str(r.get("FilePath", "")),
             abs_to_target,
@@ -363,40 +400,46 @@ def parse_clang_tidy_fixes(
             index = _get_line_index(matched_file)
 
             if file_offset is not None and index is not None:
-                diag_line, _ = index.line_col(file_offset)
-                merged_repl = _merge_replacements(
-                    diag_msg.get("Replacements") or (),
+                diag_range = _find_diagnostic_range(
+                    diag_msg.get("Ranges") or (),
                     matched_file,
-                    index,
-                    diag_line,
+                    file_offset,
+                    len(index.content),
                     abs_to_target,
                     diag_build_dir,
                     norm_scm_root,
                 )
-                if merged_repl is not None:
-                    start_offset, end_offset, repl_text = merged_repl
-                    replacements: list[str] | None = [repl_text]
+                if diag_range is not None:
+                    start_offset, end_offset = diag_range
                 else:
-                    diag_range = _find_diagnostic_range(
-                        diag_msg.get("Ranges") or (),
-                        matched_file,
-                        file_offset,
-                        len(index.content),
-                        abs_to_target,
-                        diag_build_dir,
-                        norm_scm_root,
-                    )
-                    if diag_range is not None:
-                        start_offset, end_offset = diag_range
-                    else:
-                        start_offset = file_offset
-                        end_offset = _next_char_offset(
-                            index.content, file_offset
-                        )
-                    replacements = None
+                    start_offset = file_offset
+                    end_offset = _next_char_offset(index.content, file_offset)
+
+                edits = _extract_edits(
+                    diag_msg.get("Replacements") or (),
+                    matched_file,
+                    index,
+                    abs_to_target,
+                    diag_build_dir,
+                    norm_scm_root,
+                )
 
                 line_num, col_num = index.line_col(start_offset)
                 end_line, end_col = index.line_col(end_offset)
+                edits_key = (
+                    tuple(
+                        (
+                            e["line"],
+                            e["col"],
+                            e["end_line"],
+                            e["end_col"],
+                            e["replacement"],
+                        )
+                        for e in edits
+                    )
+                    if edits
+                    else ()
+                )
                 key: tuple[object, ...] = (
                     matched_file,
                     line_num,
@@ -404,7 +447,7 @@ def parse_clang_tidy_fixes(
                     end_line,
                     end_col,
                     msg,
-                    tuple(replacements) if replacements else (),
+                    edits_key,
                 )
                 if key not in emitted:
                     emitted.add(key)
@@ -416,8 +459,8 @@ def parse_clang_tidy_fixes(
                         "end_line": end_line,
                         "end_col": end_col,
                     }
-                    if replacements is not None:
-                        finding["replacements"] = replacements
+                    if edits:
+                        finding["edits"] = edits
                     findings.append(finding)
             else:
                 key = (matched_file, 0, 0, 0, 0, msg, ())

@@ -6,15 +6,15 @@ import("//build/python/python_host_test.gni")
 import("//build/python/python_library.gni")
 
 if (is_host) {
-  # Stays in GN: this test relies on the default `main_callable`
-  # (unittest.main) to run its test cases, which Bazel's host_py_test() can't
-  # express, because it only runs the main file and tests/test_fx_cmd.py
-  # has no `__main__` block.
+  # Dual-built in GN because bazel2gn does not convert host_py_test.
   python_host_test("fx_cmd_test") {
     main_source = "tests/test_fx_cmd.py"
     sources = [ "tests/test_fx_cmd.py" ]
     extra_args = [ "-v" ]
-    libraries = [ ":fx_cmd" ]
+    libraries = [
+      ":fx_cmd",
+      "//scripts/lib/async_utils",
+    ]
   }
 }
 

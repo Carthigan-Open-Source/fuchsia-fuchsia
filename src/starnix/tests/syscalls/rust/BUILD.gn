@@ -93,6 +93,15 @@ group("syscall_test_deps") {
 # List of decoupled test modules
 rust_syscall_tests = [
   {
+    name = "btf_test"
+    source_root = "src/btf_test.rs"
+    deps = [
+      "//src/starnix/lib/linux_uapi",
+      "//third_party/rust_crates:libc",
+      "//third_party/rust_crates:zerocopy",
+    ]
+  },
+  {
     name = "device_mapper_test"
     source_root = "src/device_mapper_test.rs"
     resources = [

@@ -118,8 +118,9 @@ pub trait IpSocketCreator<I: IpExt, BC>: DeviceIdContext<AnyDevice> {
     /// unroutable.
     ///
     /// `new_ip_socket` returns an error if no route to the remote was found in
-    /// the forwarding table or if the given local IP address is not valid for
-    /// the found route.
+    /// the forwarding table, if the given local IP address is not valid for
+    /// the found route, or if the route resolves to a broadcast address and
+    /// broadcast is not allowed on the socket.
     fn new_ip_socket(
         &mut self,
         bindings_ctx: &mut BC,
@@ -362,6 +363,9 @@ pub enum IpSockCreationError {
     /// An error occurred while looking up a route.
     #[error("a route cannot be determined: {0}")]
     Route(#[from] ResolveRouteError),
+    /// Broadcast send is not allowed.
+    #[error("broadcast send is not enabled for the socket")]
+    BroadcastNotAllowed,
 }
 
 /// An IP socket.
@@ -548,7 +552,7 @@ where
             options.transparent(),
             options.marks(),
         )?;
-        Ok(new_ip_socket(device, resolved_route, remote_ip, proto))
+        new_ip_socket(device, resolved_route, remote_ip, proto, options.allow_broadcast())
     }
 }
 
@@ -608,7 +612,7 @@ where
 // changes in the route resolution options when it starts caching previously
 // calculated routes. Any changes to the options here *MUST* cause the route to
 // be re-calculated.
-pub trait RouteResolutionOptions<I: Ip> {
+pub trait RouteResolutionOptions<I: IpExt> {
     /// Whether the socket is transparent.
     ///
     /// This allows transparently proxying traffic to the socket, and allows the
@@ -617,6 +621,9 @@ pub trait RouteResolutionOptions<I: Ip> {
 
     /// Returns the marks carried by packets created on the socket.
     fn marks(&self) -> &Marks;
+
+    /// `Some` if the socket can be used to send broadcast packets.
+    fn allow_broadcast(&self) -> Option<I::BroadcastMarker>;
 }
 
 /// Provides hooks for altering sending behavior of [`IpSock`].
@@ -637,9 +644,6 @@ pub trait SendOptions<I: IpExt> {
     /// Returns true if outgoing multicast packets should be looped back and
     /// delivered to local receivers who joined the multicast group.
     fn multicast_loop(&self) -> bool;
-
-    /// `Some` if the socket can be used to send broadcast packets.
-    fn allow_broadcast(&self) -> Option<I::BroadcastMarker>;
 
     /// Returns TCLASS/TOS field value that should be set in IP headers.
     fn dscp_and_ecn(&self) -> DscpAndEcn;
@@ -664,10 +668,6 @@ impl<I: IpExt> SendOptions<I> for DefaultIpSocketOptions {
         false
     }
 
-    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
-        None
-    }
-
     fn dscp_and_ecn(&self) -> DscpAndEcn {
         DscpAndEcn::default()
     }
@@ -677,13 +677,17 @@ impl<I: IpExt> SendOptions<I> for DefaultIpSocketOptions {
     }
 }
 
-impl<I: Ip> RouteResolutionOptions<I> for DefaultIpSocketOptions {
+impl<I: IpExt> RouteResolutionOptions<I> for DefaultIpSocketOptions {
     fn transparent(&self) -> bool {
         false
     }
 
     fn marks(&self) -> &Marks {
         &Marks::UNMARKED
+    }
+
+    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
+        None
     }
 }
 
@@ -709,10 +713,6 @@ pub trait DelegatedSendOptions<I: IpExt>: OptionDelegationMarker {
         self.delegate().multicast_loop()
     }
 
-    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
-        self.delegate().allow_broadcast()
-    }
-
     fn dscp_and_ecn(&self) -> DscpAndEcn {
         self.delegate().dscp_and_ecn()
     }
@@ -729,10 +729,6 @@ impl<O: DelegatedSendOptions<I> + OptionDelegationMarker, I: IpExt> SendOptions<
 
     fn multicast_loop(&self) -> bool {
         self.multicast_loop()
-    }
-
-    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
-        self.allow_broadcast()
     }
 
     fn dscp_and_ecn(&self) -> DscpAndEcn {
@@ -752,7 +748,7 @@ impl<O: DelegatedSendOptions<I> + OptionDelegationMarker, I: IpExt> SendOptions<
 /// returned by `DelegatedRouteResolutionOptions::Delegate`. For brevity, the
 /// default `delegate` is [`DefaultIpSocketOptions`].
 #[allow(missing_docs)]
-pub trait DelegatedRouteResolutionOptions<I: Ip>: OptionDelegationMarker {
+pub trait DelegatedRouteResolutionOptions<I: IpExt>: OptionDelegationMarker {
     /// Returns the delegate providing the impl for all default methods.
     fn delegate(&self) -> &impl RouteResolutionOptions<I> {
         &DefaultIpSocketOptions
@@ -765,6 +761,10 @@ pub trait DelegatedRouteResolutionOptions<I: Ip>: OptionDelegationMarker {
     fn marks(&self) -> &Marks {
         self.delegate().marks()
     }
+
+    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
+        self.delegate().allow_broadcast()
+    }
 }
 
 impl<O: DelegatedRouteResolutionOptions<I> + OptionDelegationMarker, I: IpExt>
@@ -776,6 +776,10 @@ impl<O: DelegatedRouteResolutionOptions<I> + OptionDelegationMarker, I: IpExt>
 
     fn marks(&self) -> &Marks {
         self.marks()
+    }
+
+    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
+        self.allow_broadcast()
     }
 }
 
@@ -832,7 +836,8 @@ fn new_ip_socket<I, D>(
     route: ResolvedRoute<I, D>,
     remote_ip: SocketIpAddr<I::Addr>,
     proto: I::Proto,
-) -> IpSock<I, D::Weak>
+    allow_broadcast: Option<I::BroadcastMarker>,
+) -> Result<IpSock<I, D::Weak>, IpSockCreationError>
 where
     I: IpExt,
     D: StrongDeviceIdentifier,
@@ -844,9 +849,13 @@ where
         src_addr,
         device: route_device,
         local_delivery_device,
-        next_hop: _,
+        next_hop,
         internal_forwarding: _,
     } = route;
+
+    if matches!(next_hop, NextHop::Broadcast(_)) && allow_broadcast.is_none() {
+        return Err(IpSockCreationError::BroadcastNotAllowed);
+    }
 
     // If the source or destination address require a device, make sure to
     // set that in the socket definition. Otherwise defer to what was provided.
@@ -863,7 +872,7 @@ where
 
     let definition =
         IpSockDefinition { local_ip: src_addr, remote_ip, device: socket_device, proto };
-    IpSock { definition }
+    Ok(IpSock { definition })
 }
 
 /// The options used to send packets on IP sockets.
@@ -2123,7 +2132,7 @@ pub(crate) mod testutil {
             let device = device.as_ref().map(|d| d.as_ref());
             let resolved_route =
                 self.lookup_route(device, local_ip, remote_ip, options.transparent())?;
-            Ok(new_ip_socket(device, resolved_route, remote_ip, proto))
+            new_ip_socket(device, resolved_route, remote_ip, proto, options.allow_broadcast())
         }
 
         fn lookup_route(

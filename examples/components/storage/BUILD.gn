@@ -4,9 +4,9 @@
 
 assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# TODO(https://fxbug.dev/570694755): Migrate group and fuchsia_package targets once //examples/components is migrated.
+# TODO(https://fxbug.dev/570694755): Migrate group targets once //examples/components is migrated.
 group("storage") {
   testonly = true
   deps = [
@@ -20,9 +20,10 @@ group("hermetic_tests") {
   deps = [ ":unittest_package" ]
 }
 
-fuchsia_package("package") {
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("package") {
+  bazel_config = "fuchsia_platform"
   package_name = "storage_example"
-  deps = [ ":component" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

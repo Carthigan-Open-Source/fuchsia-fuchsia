@@ -5,7 +5,7 @@ use fidl_fuchsia_wlan_fullmac::{self as fidl_fullmac, WlanFullmacImpl_Request};
 use futures::StreamExt;
 
 // Wrapper type for WlanFullmacImpl_Request types without the responder.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum FullmacRequest {
     Query,
     QuerySecuritySupport,
@@ -125,7 +125,13 @@ impl RecordedRequestStream {
                 self.history.push(FullmacRequest::WmmStatusReq)
             }
             WlanFullmacImpl_Request::OnLinkStateChanged { payload, .. } => {
-                self.history.push(FullmacRequest::OnLinkStateChanged(payload.clone()))
+                // Omit wake_lease from recorded history since LeaseToken handles cannot be cloned.
+                self.history.push(FullmacRequest::OnLinkStateChanged(
+                    fidl_fullmac::WlanFullmacImplOnLinkStateChangedRequest {
+                        online: payload.online,
+                        ..Default::default()
+                    },
+                ))
             }
             WlanFullmacImpl_Request::Init { .. } => self.history.push(FullmacRequest::Init),
 

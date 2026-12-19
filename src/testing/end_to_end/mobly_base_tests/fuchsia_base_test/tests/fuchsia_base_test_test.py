@@ -6,6 +6,7 @@
 import pathlib
 import tempfile
 import threading
+import typing
 import unittest
 from unittest import mock
 
@@ -115,7 +116,7 @@ class FuchsiaBaseTestTests(unittest.IsolatedAsyncioTestCase):
         device.diagnostics = mock.create_autospec(
             android_diagnostics.AndroidDiagnostics, instance=True
         )
-        return device
+        return typing.cast(mock.Mock, device)
 
     def _mock_android_devices(self) -> list[mock.Mock]:
         """Replaces the devices with two Android devices, and returns them."""
@@ -223,7 +224,7 @@ class FuchsiaBaseTestTests(unittest.IsolatedAsyncioTestCase):
             fuchsia_base_test.AdbBugreportOn.NEVER,
         )
         for user_params, expected in [
-            ({}, fuchsia_base_test.AdbBugreportOn.NEVER),
+            (dict[str, str](), fuchsia_base_test.AdbBugreportOn.NEVER),
             (
                 {"adb_bugreport_on": "teardown_test"},
                 fuchsia_base_test.AdbBugreportOn.TEARDOWN_TEST,

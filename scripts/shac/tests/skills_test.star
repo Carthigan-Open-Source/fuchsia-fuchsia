@@ -4,7 +4,7 @@
 
 """Tests for the checks in //scripts/shac/skills.star."""
 
-load("//scripts/shac/skills.star", "_agent_customizations_lint", "_skill_format")
+load("//scripts/shac/skills.star", "_agent_customizations_lint", "_agents_md_size", "_skill_format")
 
 def test_skill_format_no_skills():
     """Verifies non-skill files produce zero findings."""
@@ -419,3 +419,124 @@ def test_agent_customizations_lint_clean_all_and_deleted_files():
             message = 'Workflow entry script "workflow.py" does not exist.',
         ),
     ))
+
+def test_agents_md_size_thresholds():
+    """Verifies pass, warning, and error byte thresholds for AGENTS.md."""
+    res_pass = testing.run(
+        _agents_md_size,
+        files = {
+            "AGENTS.md": "a" * 20000,
+            "src/foo/AGENTS.md": "b" * 100,
+            # Untouched file in warning band under `--all` (`action = ""`): no noise.
+            "src/untouched/AGENTS.md": testing.file("c" * 21000, action = ""),
+        },
+    )
+    asserts.eq(res_pass.findings, ())
+
+    res_warn = testing.run(
+        _agents_md_size,
+        files = {
+            "src/foo/AGENTS.md": "a" * 20001,
+            "src/bar/AGENTS.md": "b" * 24000,
+        },
+    )
+    asserts.eq(res_warn.findings, (
+        testing.finding(
+            level = "warning",
+            filepath = "src/bar/AGENTS.md",
+            message = (
+                "src/bar/AGENTS.md is 24000 bytes, approaching the 24000-byte limit " +
+                "(0 bytes remaining). Keep AGENTS.md files concise so agent harnesses " +
+                "do not truncate them."
+            ),
+        ),
+        testing.finding(
+            level = "warning",
+            filepath = "src/foo/AGENTS.md",
+            message = (
+                "src/foo/AGENTS.md is 20001 bytes, approaching the 24000-byte limit " +
+                "(3999 bytes remaining). Keep AGENTS.md files concise so agent harnesses " +
+                "do not truncate them."
+            ),
+        ),
+    ))
+
+    res_err = testing.run(
+        _agents_md_size,
+        files = {
+            "AGENTS.md": "a" * 24001,
+        },
+    )
+    asserts.eq(res_err.findings, (
+        testing.finding(
+            level = "error",
+            filepath = "AGENTS.md",
+            message = (
+                "AGENTS.md is 24001 bytes, exceeding the 24000-byte limit. " +
+                "Keep AGENTS.md files under 24000 bytes so agent harnesses do not " +
+                "truncate them; move area-specific guidance into narrower AGENTS.md " +
+                "files, docs, or skills."
+            ),
+        ),
+    ))
+
+def test_agents_md_size_multibyte_utf8():
+    """Verifies UTF-8 byte length is measured rather than code point count."""
+    res = testing.run(
+        _agents_md_size,
+        files = {
+            # 10,001 two-byte characters = 20,002 bytes -> warning.
+            "src/warn/AGENTS.md": "\u00e9" * 10001,
+            # 12,001 two-byte characters = 24,002 bytes -> error.
+            "src/err/AGENTS.md": "\u00e9" * 12001,
+        },
+    )
+    asserts.eq(len(res.findings), 2)
+    asserts.eq(res.findings[0].filepath, "src/err/AGENTS.md")
+    asserts.eq(res.findings[0].level, "error")
+    asserts.true("24002 bytes" in res.findings[0].message)
+    asserts.eq(res.findings[1].filepath, "src/warn/AGENTS.md")
+    asserts.eq(res.findings[1].level, "warning")
+    asserts.true("20002 bytes" in res.findings[1].message)
+
+def test_agents_md_size_exclusions_and_deletions():
+    """Verifies vendored third_party exclusions, first-party root third_party, and deletions."""
+    oversized = "a" * 25000
+    res = testing.run(
+        _agents_md_size,
+        files = {
+            "FOO_AGENTS.md": oversized,
+            "AGENTS.md.bak": oversized,
+            "agents.md": oversized,
+            "README.md": oversized,
+            "third_party/foo/AGENTS.md": oversized,
+            "third_party/foo/bar/AGENTS.md": oversized,
+            "src/third_party/AGENTS.md": oversized,
+            "src/third_party/bar/AGENTS.md": oversized,
+            "third_party/AGENTS.md": oversized,
+            "src/deleted/AGENTS.md": testing.file(action = "D"),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, "third_party/AGENTS.md")
+    asserts.eq(res.findings[0].level, "error")
+
+def test_agents_md_size_subrepo():
+    """Verifies AGENTS.md size enforcement inside vendor/google."""
+    res = testing.run(
+        _agents_md_size,
+        subdir = "vendor/google",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "AGENTS.md": "a" * 20000,
+            "foo/bar/AGENTS.md": "b" * 20001,
+            "src/big/AGENTS.md": "c" * 25000,
+            "third_party/foo/AGENTS.md": "d" * 25000,
+        },
+    )
+    asserts.eq(len(res.findings), 2)
+    asserts.eq(res.findings[0].filepath, "foo/bar/AGENTS.md")
+    asserts.eq(res.findings[0].level, "warning")
+    asserts.eq(res.findings[1].filepath, "src/big/AGENTS.md")
+    asserts.eq(res.findings[1].level, "error")
+    asserts.true("exceeding the 24000-byte limit" in res.findings[1].message)

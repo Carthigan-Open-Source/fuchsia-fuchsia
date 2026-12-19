@@ -19,6 +19,11 @@ from framework import FileContext, normalize_repo_prefix
 
 _HOST_TESTS = "//build/bazel/rules/host_tests"
 _TESTING = "//build/bazel/rules/testing"
+# LINT.IfChange(e2e_tag)
+_TEST_TAGS_BZL = f"{_HOST_TESTS}:test_tags.bzl"
+_E2E_TAG_SYMBOLS = frozenset({"E2E_TAG"})
+_E2E_TAG_VALUES = frozenset({"fuchsia:e2e"})
+# LINT.ThenChange(//build/bazel/rules/host_tests/test_tags.bzl:e2e_tag)
 
 # Leaf test rules matched by `//build/bazel/scripts/bazel_tests_utils.py`
 # (`_RuleKind`), keyed by `(normalized_bzl_label, exported_symbol)`.
@@ -75,17 +80,63 @@ def _resolve_bzl_path(
     return None
 
 
-def expr_contains_manual_tag(expr: ast.expr) -> bool:
-    """Returns True if a `tags` AST expression statically contains `"manual"`."""
+def _expr_contains_any_tag(
+    expr: ast.expr,
+    tags: frozenset[str],
+    tag_symbols: frozenset[str] = frozenset(),
+) -> bool:
+    """Returns True if a `tags` AST expression statically contains any tag or symbol."""
     if isinstance(expr, (ast.List, ast.Tuple)):
         return any(
-            isinstance(elt, ast.Constant) and elt.value == "manual"
+            (
+                isinstance(elt, ast.Constant)
+                and isinstance(elt.value, str)
+                and elt.value in tags
+            )
+            or (isinstance(elt, ast.Name) and elt.id in tag_symbols)
             for elt in expr.elts
         )
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        return expr_contains_manual_tag(expr.left) or expr_contains_manual_tag(
-            expr.right
-        )
+        return _expr_contains_any_tag(
+            expr.left, tags, tag_symbols
+        ) or _expr_contains_any_tag(expr.right, tags, tag_symbols)
+    return False
+
+
+def expr_contains_manual_tag(expr: ast.expr) -> bool:
+    """Returns True if a `tags` AST expression statically contains `"manual"`."""
+    return _expr_contains_any_tag(expr, frozenset({"manual"}))
+
+
+def expr_contains_e2e_tag(
+    expr: ast.expr, e2e_tag_symbols: frozenset[str] = frozenset()
+) -> bool:
+    """Returns True if a `tags` AST expression statically contains an E2E tag."""
+    return _expr_contains_any_tag(expr, _E2E_TAG_VALUES, e2e_tag_symbols)
+
+
+def loaded_e2e_tag_symbols(fc: FileContext) -> frozenset[str]:
+    """Returns local symbol names loaded for `E2E_TAG` in `fc`."""
+    pkg = PurePosixPath(fc.workspace_path).parent.as_posix()
+    return frozenset(
+        local_name
+        for local_name, (mod, exported_name) in fc.loaded_symbols.items()
+        if normalize_module_label(mod, pkg) == _TEST_TAGS_BZL
+        and exported_name in _E2E_TAG_SYMBOLS
+    )
+
+
+def _fn_marks_e2e(fn: ast.FunctionDef, e2e_tag_names: set[str]) -> bool:
+    """Returns True if `fn` references an E2E tag constant or literal."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Name) and node.id in e2e_tag_names:
+            return True
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in _E2E_TAG_VALUES
+        ):
+            return True
     return False
 
 
@@ -164,7 +215,7 @@ def _resolve_bzl_exports(
 
     Returns `(exports, hit_cycle)` where:
     - `exports` maps each exported test rule/wrapper symbol name in `mod_label`
-      to its leaf test kind (`"host"`, `"device"`, or `"bootfs"`).
+      to its test kind (`"host"`, `"device"`, `"bootfs"`, or `"e2e"`).
     - `hit_cycle` is True if recursive resolution encountered an active `.bzl`
       load cycle in `visiting`, signaling callers not to cache partial results.
     """
@@ -194,9 +245,12 @@ def _resolve_bzl_exports(
 
         pkg = mod_label[2:].split(":", 1)[0] or "."
         local_test_rules: dict[str, str] = {}
+        e2e_tag_names: set[str] = set()
         for local_name, (sub_mod, exported_name) in _extract_bzl_loads(
             tree, pkg
         ).items():
+            if sub_mod == _TEST_TAGS_BZL and exported_name in _E2E_TAG_SYMBOLS:
+                e2e_tag_names.add(local_name)
             kind = LEAF_TEST_RULES.get((sub_mod, exported_name))
             if kind is None:
                 sub_exports, sub_cycle = _resolve_bzl_exports(
@@ -251,7 +305,12 @@ def _resolve_bzl_exports(
                         continue
                     if not _forwards_primary_name(fn, node):
                         continue
-                    local_test_rules[fn_name] = local_test_rules[node.func.id]
+                    callee_kind = local_test_rules[node.func.id]
+                    if callee_kind == "host" and _fn_marks_e2e(
+                        fn, e2e_tag_names
+                    ):
+                        callee_kind = "e2e"
+                    local_test_rules[fn_name] = callee_kind
                     changed = True
                     break
 

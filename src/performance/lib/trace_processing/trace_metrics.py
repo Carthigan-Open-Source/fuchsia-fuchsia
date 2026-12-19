@@ -10,7 +10,7 @@ import logging
 from collections.abc import Collection, Sequence, Set
 
 from reporting import metrics
-from trace_processing import trace_model
+from trace_processing import trace_importing, trace_model
 
 _LOGGER: logging.Logger = logging.getLogger("Performance")
 
@@ -51,48 +51,56 @@ class MetricsProcessor(metaclass=abc.ABCMeta):
         return self.__class__.__name__
 
     @property
+    def event_filter(self) -> trace_importing.EventFilter:
+        """Filter describing the trace events needed to generate these metrics.
+
+        Metrics may be calculated from kernel scheduler records, named trace
+        events, or a combination of the two. To reduce processing time and
+        memory usage, subclasses should return the narrowest `EventFilter` that
+        includes all events required to generate metrics (e.g.
+        `EventFilter.from_patterns(...)`, or `NO_EVENTS` for processors that
+        only use kernel scheduler records or query FXT directly via Perfetto
+        SQL).
+
+        ** Please prefer name patterns (`EventFilter.from_patterns(...)`) if at
+        all reasonable. ** Providing a precise set of event name patterns
+        enables much more significant RAM savings. Use categories
+        (`EventFilter.from_categories(...)`) only when a metric depends on
+        multi-event flows that are onerous or brittle to list by name.
+
+        Filters use OR semantics: an event is kept if its name full-matches any
+        pattern OR its category is listed. Leaving a category out does not
+        exclude an event that matches by name.
+
+        Scheduler records cannot be filtered out and will always be present in
+        the traces provided for metrics processing.
+        """
+        # TODO(b/587038888): Remove legacy `event_patterns`/`category_names`
+        # fallback once all subclasses migrate to `event_filter`.
+        return trace_importing.EventFilter._from_legacy_args(
+            self.event_patterns, self.category_names
+        )
+
+    @property
     def event_patterns(self) -> Set[str]:
-        """Patterns describing the trace events needed to generate these metrics.
+        """Deprecated (TODO(b/587038888)): Override `event_filter` instead.
 
-        Metrics may be calculated from kernel scheduler records, named trace events or a combination
-        of the two. In order to reduce processing time and memory usage, an implementation must
-        provide a set of patterns that describe all the events required to generate metrics. This
-        can be as simple as a list of event names, or a full regexp. Filters are applied with OR
-        semantics, so if an event passes any filter, it will appear in the final trace model.
+        Patterns describing the trace events needed to generate these metrics.
+        An empty set matches no event names, so nothing is imported unless
+        `category_names` is non-empty.
 
-        If your metrics processor requires no events, return the empty set.
-
-        Scheduler records cannot be filtered out and will always be present in the traces provided
-        for metrics processing.
+        Warning: A processor must not override only `event_filter` until its
+        readers have migrated to `event_filter`. A reader of `event_patterns`
+        gets the default (`{r".*"}`) and imports every event, with no error.
         """
         return {r".*"}  # Default to requesting all events.
 
     @property
     def category_names(self) -> Set[str]:
-        """Categories needed to generate these metrics.
+        """Deprecated (TODO(b/587038888)): Override `event_filter` instead.
 
-        Metrics may be calculated from kernel scheduler records, named trace events or a combination
-        of the two. In order to reduce processing time and memory usage, an implementation must
-        provide for excluding unneeded trace events.
-
-        ** Please use `event_patterns` if at all reasonable. **
-
-        Providing a precise set of event patterns enables much more significant RAM savings.
-        That said, some metrics require the presence of "flows" in the traces that are made up of
-        multiple duration events and flow events all working in concert. In those cases, it can be
-        onerous and brittle to specify the full list of events needed for a metric and listing one
-        or more categories by name is acceptable.
-
-        As filters are applied using OR semantics, it is not necessary to include an event by both
-        category AND by providing a pattern that matches it by name. For the same reason, an event
-        cannot be excluded by declining to reference its category here; if the name matches one of
-        the provided `event_patterns`, the event will be filtered in.
-
-        Thus, returning the empty set does _not_ filter out all events. Rather, it defers filtering
-        entirely to `event_patterns`.
-
-        Scheduler records cannot be filtered out and will always be present in the traces provided
-        for metrics processing.
+        Categories needed to generate these metrics. An empty set defers to
+        `event_patterns`.
         """
         return set()
 

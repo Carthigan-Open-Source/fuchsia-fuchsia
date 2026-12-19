@@ -1001,6 +1001,25 @@ platform power driver when `kernel.power.rppm` is enabled). Currently only arm64
 PSCI CPU_SUSPEND idle states are supported; states that stop the local
 architectural timer are skipped unless an always-on wakeup timer is configured.
 
+### kernel.power.deep-suspend-keep-cpu-state=\<bool>
+
+**Default:** `false`
+
+Controls whether a deep system suspend (`zx_system_suspend_enter` with
+`ZX_SYSTEM_SUSPEND_OPTION_DEEP`) powers the secondary CPUs off in place with
+their state kept.
+
+When false (the default), deep suspend takes each secondary CPU offline before
+the system suspends, and boots it from scratch on resume.
+
+When true, deep suspend instead powers each secondary CPU off in place, with its
+state kept, and resumes it from where it left off. This only applies when the
+platform supports powering a CPU off this way. Otherwise the option has no
+effect.
+
+This option is temporary. It will be removed, together with the path that
+takes CPUs offline, once powering CPUs off in place has proven itself.
+
 ### kernel.power.opp-down-hysteresis-us=\<u64>
 
 **Default:** `0x1f4`
@@ -1524,12 +1543,23 @@ If unset, the per-mitigation defaults will be used.
 **Default:** `false`
 
 This enables kernel use of the Arm Activity Monitors Unit (FEAT_AMUv1) when
-supported by hardware. When disabled, the kernel does not access the AMU
-system registers, and the `k amu` console command reads nothing.
+supported by hardware. When enabled, each CPU that has an AMU clears
+`AMUSERENR_EL0` and checks that its four architected group 0 counters are
+present, 64 bits wide and enabled. A CPU that fails the check is left out.
+The kernel keeps the counter totals of a CPU across CPU power-down and
+suspend.
+
+When disabled, the kernel only reads the ID register that says whether a CPU
+has an AMU. It does not access the AMU system registers: it leaves the EL0 AMU
+access control (`AMUSERENR_EL0`) as firmware configured it, and the `k amu`
+console command reads nothing.
 
 Disabled by default because a higher exception level can trap accesses to the
 AMU system registers: EL3 firmware with `CPTR_EL3.TAM`, or EL2 with `CPTR_EL2.TAM`
-when the kernel runs at EL1.
+when the kernel runs at EL1. With the option set, every CPU accesses AMU
+registers during boot, each time it is turned on, and after a suspend that
+powered it down. On firmware that traps the access a CPU can hang at any of
+those points, not only when `k amu` is run.
 
 ### kernel.arm64.enable-asid=\<bool>
 

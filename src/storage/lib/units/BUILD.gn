@@ -38,6 +38,7 @@ rustc_library("units") {
   visibility = [
     ":*",
     "//src/devices/block/drivers/*",
+    "//src/starnix/modules/f2fs:*",
     "//src/storage/*",
   ]
   if (is_fuchsia) {

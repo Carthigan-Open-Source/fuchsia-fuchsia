@@ -28,6 +28,7 @@ load(
     "CollectedFuchsiaHostTestDataInfo",
     "collect_fuchsia_host_test_data_aspect",
 )
+load("//build/bazel/rules/host_tests:test_tags.bzl", "E2E_TAG")
 load(
     "//build/bazel/rules/python:py_toolchain.bzl",
     "PY_TOOLCHAIN_ATTRS",
@@ -282,6 +283,9 @@ def _host_test_impl(ctx):
     if ctx.attr.require_environments and not runs_against_device:
         fail("`environments` must include a device environment (with a " +
              "`device_type`), since this test runs against a device.")
+    if runs_against_device and E2E_TAG not in ctx.attr.tags:
+        fail("Host tests with device environments must include the " +
+             "`{}` tag (or use `python_mobly_test()`).".format(E2E_TAG))
     if ctx.attr.product_bundle and not runs_against_device:
         fail("`product_bundle` requires a device environment (with a " +
              "`device_type`), since only tests that run against a device use a " +

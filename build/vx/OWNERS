@@ -1,3 +1,6 @@
 abarth@google.com
 drewry@google.com
 joshlf@google.com
+
+per-file fidl_curry_library.bzl = file: /src/fidl/OWNERS
+per-file zx_curry_library.bzl = file: /src/fidl/OWNERS

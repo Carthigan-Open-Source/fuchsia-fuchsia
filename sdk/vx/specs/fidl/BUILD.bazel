@@ -12,6 +12,7 @@ package(default_applicable_licenses = ["//:license"])
 lean_library(
     name = "wire_predicates",
     src = "WirePredicates.lean",
+    is_module = False,
     role = "spec",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
@@ -27,6 +28,7 @@ lean_library(
 lean_library(
     name = "encoder",
     src = "Encoder.lean",
+    is_module = False,
     role = "spec",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
@@ -43,6 +45,7 @@ lean_library(
 lean_library(
     name = "validator_contract",
     src = "ValidatorContract.lean",
+    is_module = False,
     role = "spec",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
@@ -58,6 +61,7 @@ lean_library(
 lean_library(
     name = "persist_spec",
     src = "PersistSpec.lean",
+    is_module = False,
     role = "spec",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [

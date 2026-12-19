@@ -16,10 +16,6 @@ host_py_test(
 host_py_test(
     name = "thread_test",
     srcs = ["thread_test.py"],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # thread_test.py (bad-argument-type and unused-type-ignore on
-    # add_on_mesh_prefix) and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = [
         "//sdk/fidl/fuchsia.lowpan.device:fuchsia.lowpan.device_python",

@@ -205,6 +205,7 @@ void TableSmallArray::Decode(::fidl::Decoder* _decoder, TableSmallArray* _value,
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -332,6 +333,7 @@ void TableLargeArray::Decode(::fidl::Decoder* _decoder, TableLargeArray* _value,
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

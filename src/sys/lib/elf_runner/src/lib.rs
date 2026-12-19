@@ -529,20 +529,55 @@ impl ElfRunner {
             .await?;
 
         // Launch the process.
-        let (status, process) = launcher
-            .launch(launch_info)
-            .await
-            .map_err(StartComponentError::ProcessLauncherFidlError)?;
+        let process = if program_config.main_process_critical {
+            // Create the process without starting it so we can mark it critical
+            // before it can execute or exit; otherwise a fast non-zero exit can
+            // race ahead of `set_critical` and fail to kill the job.
+            let (status, process_start_data) = launcher
+                .create_without_starting(launch_info)
+                .await
+                .map_err(StartComponentError::ProcessLauncherFidlError)?;
 
-        zx::Status::ok(status).map_err(StartComponentError::CreateProcessFailed)?;
-        let process = process.unwrap(); // Process is present iff status is OK.
+            zx::Status::ok(status).map_err(StartComponentError::CreateProcessFailed)?;
+            let process_start_data = process_start_data.unwrap();
 
-        if program_config.main_process_critical {
             job_default()
-                .set_critical(zx::JobCriticalOptions::RETCODE_NONZERO, &process)
+                .set_critical(zx::JobCriticalOptions::RETCODE_NONZERO, &process_start_data.process)
                 .map_err(StartComponentError::ProcessMarkCriticalFailed)
                 .expect("failed to set process as critical");
-        }
+
+            let entry = process_start_data
+                .entry
+                .try_into()
+                .map_err(|_| StartComponentError::StartProcessFailed(zx::Status::OUT_OF_RANGE))?;
+            let stack = process_start_data
+                .stack
+                .try_into()
+                .map_err(|_| StartComponentError::StartProcessFailed(zx::Status::OUT_OF_RANGE))?;
+            let vdso_base = process_start_data
+                .vdso_base
+                .try_into()
+                .map_err(|_| StartComponentError::StartProcessFailed(zx::Status::OUT_OF_RANGE))?;
+            process_start_data
+                .process
+                .start(
+                    &process_start_data.thread,
+                    entry,
+                    stack,
+                    process_start_data.bootstrap.into_handle(),
+                    vdso_base,
+                )
+                .map_err(StartComponentError::StartProcessFailed)?;
+            process_start_data.process
+        } else {
+            let (status, process) = launcher
+                .launch(launch_info)
+                .await
+                .map_err(StartComponentError::ProcessLauncherFidlError)?;
+
+            zx::Status::ok(status).map_err(StartComponentError::CreateProcessFailed)?;
+            process.unwrap() // Process is present iff status is OK.
+        };
 
         let pid = process.koid().map_err(StartComponentError::ProcessGetKoidFailed)?.raw_koid();
 
@@ -1556,6 +1591,162 @@ mod tests {
             .await
             .map(|_: Option<fcrunner::ComponentControllerEvent>| ()) // Discard.
             .unwrap_or_else(|error| warn!(error:%; "error reading from event stream"));
+    }
+
+    struct CriticalLauncherConnector {
+        created_process_tx: mpsc::UnboundedSender<zx::Process>,
+        strip_thread_rights: bool,
+        scope: fasync::Scope,
+    }
+
+    impl Connect for CriticalLauncherConnector {
+        type Proxy = fproc::LauncherProxy;
+
+        fn connect(&self) -> Result<Self::Proxy, anyhow::Error> {
+            let real_launcher = process_launcher::BuiltInConnector {}.connect()?;
+            let (proxy, mut stream) =
+                fidl::endpoints::create_proxy_and_stream::<fproc::LauncherMarker>();
+            let created_process_tx = self.created_process_tx.clone();
+            let strip_thread_rights = self.strip_thread_rights;
+            self.scope.spawn(async move {
+                while let Some(req) = stream.try_next().await.unwrap() {
+                    match req {
+                        fproc::LauncherRequest::Launch { .. } => {
+                            panic!(
+                                "main_process_critical component must use \
+                                 CreateWithoutStarting instead of Launch"
+                            );
+                        }
+                        fproc::LauncherRequest::CreateWithoutStarting { info, responder } => {
+                            let (status, data) =
+                                real_launcher.create_without_starting(info).await.unwrap();
+                            let data = data.map(|data| {
+                                let mut data = *data;
+                                let dup =
+                                    data.process.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                created_process_tx.unbounded_send(dup).unwrap();
+                                if strip_thread_rights {
+                                    data.thread =
+                                        data.thread.replace_handle(zx::Rights::BASIC).unwrap();
+                                }
+                                data
+                            });
+                            responder.send(status, data).unwrap();
+                        }
+                        fproc::LauncherRequest::AddArgs { args, .. } => {
+                            real_launcher.add_args(&args).unwrap();
+                        }
+                        fproc::LauncherRequest::AddEnvirons { environ, .. } => {
+                            real_launcher.add_environs(&environ).unwrap();
+                        }
+                        fproc::LauncherRequest::AddNames { names, .. } => {
+                            real_launcher.add_names(names).unwrap();
+                        }
+                        fproc::LauncherRequest::AddHandles { handles, .. } => {
+                            real_launcher.add_handles(handles).unwrap();
+                        }
+                        fproc::LauncherRequest::SetOptions { options, .. } => {
+                            real_launcher.set_options(options).unwrap();
+                        }
+                    }
+                }
+            });
+            Ok(proxy)
+        }
+    }
+
+    fn critical_runner_and_policy(
+        strip_thread_rights: bool,
+    ) -> (ElfRunner, mpsc::UnboundedReceiver<zx::Process>, ScopedPolicyChecker) {
+        let (created_process_tx, created_process_rx) = mpsc::unbounded();
+        let runner = ElfRunner::new(
+            job_default().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            Box::new(CriticalLauncherConnector {
+                created_process_tx,
+                strip_thread_rights,
+                scope: fasync::Scope::new(),
+            }),
+            Some(new_utc_clock_for_tests()),
+            CrashRecords::new(),
+            vec![],
+        );
+        let policy = SecurityPolicy {
+            job_policy: JobPolicyAllowlists {
+                main_process_critical: vec![AllowlistEntryBuilder::new().build()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let policy_checker = ScopedPolicyChecker::new(Arc::new(policy), Moniker::root());
+        (runner, created_process_rx, policy_checker)
+    }
+
+    #[fuchsia::test]
+    async fn critical_process_created_without_starting_and_marked_critical() -> Result<(), Error> {
+        let (runner, mut created_process_rx, policy_checker) = critical_runner_and_policy(false);
+
+        let start_info = with_main_process_critical(exit_with_code_startinfo(0));
+
+        let elf_component = runner
+            .start_component(start_info, &policy_checker)
+            .await
+            .context("failed to start critical component")?;
+
+        // Wait for exit_with_code(0) to exit cleanly with status 0 before checking critical
+        // binding or dropping elf_component; otherwise a failing assertion would bind the live
+        // process to job_default() and trigger critical job kill when ElfComponent::drop kills
+        // the component job during unwind.
+        let proc_dup = created_process_rx.next().await.expect("expected created process");
+        fasync::OnSignals::new(&proc_dup, zx::Signals::PROCESS_TERMINATED).await?;
+        assert_eq!(proc_dup.info()?.return_code, 0);
+
+        // Verify the process was marked critical on job_default() (the kernel retains the
+        // critical binding after process exit, so a second set_critical returns ALREADY_BOUND).
+        assert_eq!(
+            job_default().set_critical(zx::JobCriticalOptions::RETCODE_NONZERO, &proc_dup),
+            Err(zx::Status::ALREADY_BOUND)
+        );
+        drop(elf_component);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn critical_process_marked_critical_before_starting() -> Result<(), Error> {
+        // Strip ZX_RIGHT_WRITE from the initial thread handle so zx::Process::start fails with
+        // ACCESS_DENIED while the process remains unstarted. Calling `start_component_helper`
+        // directly avoids `start_component`'s abort-on-panic for critical launch failures.
+        let (runner, mut created_process_rx, policy_checker) = critical_runner_and_policy(true);
+
+        let start_info: StartInfo =
+            with_main_process_critical(exit_with_code_startinfo(0)).try_into()?;
+        let program_config =
+            ElfProgramConfig::parse_and_check(&start_info.program, Some(&policy_checker))?;
+
+        match runner
+            .start_component_helper(start_info, Some(policy_checker.scope.clone()), program_config)
+            .await
+        {
+            Ok(_) => panic!("start should fail when thread handle lacks WRITE right"),
+            Err(err) => {
+                assert_matches!(
+                    err,
+                    StartComponentError::StartProcessFailed(zx::Status::ACCESS_DENIED)
+                );
+            }
+        }
+
+        // The process was never started, yet set_critical already bound it to job_default()
+        // before zx::Process::start ran. Dropping an unstarted process keeps return_code == 0,
+        // so RETCODE_NONZERO does not kill job_default().
+        let proc_dup = created_process_rx.next().await.expect("expected created process");
+        let info = proc_dup.info()?;
+        assert!(!info.flags.contains(zx::ProcessInfoFlags::STARTED));
+        assert_eq!(info.return_code, 0);
+        assert_eq!(
+            job_default().set_critical(zx::JobCriticalOptions::RETCODE_NONZERO, &proc_dup),
+            Err(zx::Status::ALREADY_BOUND)
+        );
+        Ok(())
     }
 
     fn hello_world_startinfo_forward_stdout_to_log(

@@ -1726,7 +1726,7 @@ TEST_F(ChannelTest, CallConsumesHandlesOnError) {
   EXPECT_EQ(ZX_ERR_PEER_CLOSED, read.status_value());
 
   for (uint32_t i = 0; i < kNumHandles; i++) {
-    ASSERT_EQ(ZX_ERR_BAD_HANDLE, zx_handle_close(handles[i]));
+    ASSERT_EQ(ZX_ERR_NOT_FOUND, zx_handle_check_valid(handles[i]));
   }
 }
 

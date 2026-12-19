@@ -7122,6 +7122,26 @@ static zx_status_t brcmf_indicate_client_connect(struct brcmf_if* ifp,
   return status;
 }
 
+static fuchsia_wlan_ieee80211_wire::StatusCode brcmf_status_code_from_event_status(
+    brcmf_fweh_event_status_t status) {
+  switch (status) {
+    case BRCMF_E_STATUS_SUCCESS:
+      return fuchsia_wlan_ieee80211_wire::StatusCode::kSuccess;
+    case BRCMF_E_STATUS_NO_ACK:
+      return fuchsia_wlan_ieee80211_wire::StatusCode::kNoAckFromPeer;
+    case BRCMF_E_STATUS_TIMEOUT:
+      return fuchsia_wlan_ieee80211_wire::StatusCode::kResponseTimeout;
+    case BRCMF_E_STATUS_UNSOLICITED:
+      return fuchsia_wlan_ieee80211_wire::StatusCode::kUnexpectedResponse;
+    case BRCMF_E_STATUS_ABORT:
+      return fuchsia_wlan_ieee80211_wire::StatusCode::kCanceled;
+    case BRCMF_E_STATUS_NO_NETWORKS:
+      return fuchsia_wlan_ieee80211_wire::StatusCode::kJoinFailure;
+    default:
+      return fuchsia_wlan_ieee80211_wire::StatusCode::kInternalFailure;
+  }
+}
+
 static fuchsia_wlan_ieee80211_wire::StatusCode brcmf_status_code_from_event_reason(
     const brcmf_event_msg* e) {
   if (e->reason > std::numeric_limits<uint16_t>::max()) {
@@ -7137,26 +7157,7 @@ static fuchsia_wlan_ieee80211_wire::StatusCode brcmf_status_code_from_event_reas
   // firmware.
   if ((BRCMF_E_STATUS_SUCCESS != e->status) &&
       (fuchsia_wlan_ieee80211_wire::StatusCode::kSuccess == reason_code)) {
-    switch (e->status) {
-      case BRCMF_E_STATUS_NO_ACK:
-        reason_code = fuchsia_wlan_ieee80211_wire::StatusCode::kNoAckFromPeer;
-        break;
-      case BRCMF_E_STATUS_TIMEOUT:
-        reason_code = fuchsia_wlan_ieee80211_wire::StatusCode::kResponseTimeout;
-        break;
-      case BRCMF_E_STATUS_UNSOLICITED:
-        reason_code = fuchsia_wlan_ieee80211_wire::StatusCode::kUnexpectedResponse;
-        break;
-      case BRCMF_E_STATUS_ABORT:
-        reason_code = fuchsia_wlan_ieee80211_wire::StatusCode::kCanceled;
-        break;
-      case BRCMF_E_STATUS_NO_NETWORKS:
-        reason_code = fuchsia_wlan_ieee80211_wire::StatusCode::kJoinFailure;
-        break;
-      default:
-        reason_code = fuchsia_wlan_ieee80211_wire::StatusCode::kInternalFailure;
-        break;
-    }
+    reason_code = brcmf_status_code_from_event_status(e->status);
     BRCMF_INFO("Reason is SUCCESS(%u) while status indicates error: %u. Overriding reason to %u.",
                fidl::ToUnderlying(fuchsia_wlan_ieee80211_wire::StatusCode::kSuccess), e->status,
                fidl::ToUnderlying(reason_code));
@@ -7847,10 +7848,38 @@ static zx_status_t brcmf_process_set_ssid_event(struct brcmf_if* ifp,
   if (e->status == BRCMF_E_STATUS_SUCCESS) {
     BRCMF_DBG(CONN, "set ssid success\n");
     memcpy(ifp->vif->profile.bssid, e->addr, ETH_ALEN);
-  } else {
-    BRCMF_DBG(CONN, "set ssid failed - no network found\n");
-    brcmf_indicate_no_network(ifp);
+    return ZX_OK;
   }
+
+  BRCMF_INFO("SET_SSID failed: status %s (%u) reason %u flags 0x%x",
+             brcmf_fweh_get_event_status_str(e->status), static_cast<uint32_t>(e->status),
+             e->reason, e->flags);
+
+  if (e->status == BRCMF_E_STATUS_NO_NETWORKS) {
+    brcmf_indicate_no_network(ifp);
+    return ZX_OK;
+  }
+
+  struct brcmf_cfg80211_info* cfg = ifp->drvr->config;
+  const auto status_code = brcmf_status_code_from_event_status(e->status);
+  if (brcmf_test_bit(brcmf_vif_status_bit_t::ROAMING, &ifp->vif->sme_state)) {
+    brcmf_bss_roam_done(ifp, brcmf_connect_status_t::INTERNAL_ERROR, status_code);
+  } else if (brcmf_test_bit(brcmf_vif_status_bit_t::CONNECTING, &ifp->vif->sme_state)) {
+    brcmf_bss_connect_done(ifp, brcmf_connect_status_t::INTERNAL_ERROR, status_code);
+  }
+  brcmf_disconnect_done(cfg);
+  return ZX_OK;
+}
+
+static zx_status_t brcmf_process_prune_event(struct brcmf_if* ifp, const struct brcmf_event_msg* e,
+                                             void* data) {
+  BRCMF_DBG_EVENT(ifp, e, "%u", [](uint32_t reason) { return reason; });
+  if (ifp->vif == nullptr || brcmf_is_apmode(ifp->vif)) {
+    return ZX_OK;
+  }
+  BRCMF_INFO_THROTTLE("FW pruned BSS: status %s (%u) reason %s (%u) flags 0x%x",
+                      brcmf_fweh_get_event_status_str(e->status), static_cast<uint32_t>(e->status),
+                      brcmf_fweh_get_prune_reason_str(e->reason), e->reason, e->flags);
   return ZX_OK;
 }
 
@@ -8166,6 +8195,7 @@ static void brcmf_register_event_handlers(struct brcmf_cfg80211_info* cfg) {
   brcmf_fweh_register(cfg->pub, BRCMF_E_ASSOC_IND, brcmf_handle_assoc_ind);
   brcmf_fweh_register(cfg->pub, BRCMF_E_REASSOC_IND, brcmf_handle_assoc_ind);
   brcmf_fweh_register(cfg->pub, BRCMF_E_MIC_ERROR, brcmf_notify_mic_status);
+  brcmf_fweh_register(cfg->pub, BRCMF_E_PRUNE, brcmf_process_prune_event);
   brcmf_fweh_register(cfg->pub, BRCMF_E_SET_SSID, brcmf_process_set_ssid_event);
   brcmf_fweh_register(cfg->pub, BRCMF_E_IF, brcmf_notify_vif_event);
   brcmf_fweh_register(cfg->pub, BRCMF_E_CSA_COMPLETE_IND, brcmf_notify_channel_switch);

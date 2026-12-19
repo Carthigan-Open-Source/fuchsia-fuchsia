@@ -6,9 +6,12 @@
 set -euo pipefail
 
 # Deterministic static check for Planter shell scripts, inline Python heredocs,
-# Python modules, and JSON manifests across both active `$PLANTER_PROJECT_DIR`
-# machinery (enabled by default; disable with `--no-project-dir` or
-# `PLANTER_LINT_PROJECT_DIR=0`) and modified `build/beads/planter/` repo files:
+# Python modules, and JSON manifests across modified `build/beads/planter/` repo
+# files and active `$PLANTER_PROJECT_DIR` machinery (audited by default when
+# invoked standalone, by `evolver`, via `--project-dir`, or with
+# `PLANTER_LINT_PROJECT_DIR=1`; skipped during non-evolver migration check runs
+# where `$PLANTER_PROJECT_DIR` is a read-only pin outside `$PLANTER_WORKDIR`;
+# disable explicitly with `--no-project-dir` or `PLANTER_LINT_PROJECT_DIR=0`):
 # 1. Validates shell syntax via `bash -n` (`machinery_shell_syntax_error`).
 # 2. Validates Python AST syntax (`machinery_python_syntax_error`).
 # 3. Checks lexical scopes via `symtable` and local helper module imports/attrs
@@ -28,7 +31,7 @@ TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${PLANTER_PROJECT_DIR:-$(dirname "$SCRIPT_DIR")}"
-LINT_PROJECT_DIR="${PLANTER_LINT_PROJECT_DIR:-1}"
+LINT_PROJECT_DIR="${PLANTER_LINT_PROJECT_DIR:-auto}"
 EXPLICIT_INVOCATION=0
 
 while [[ $# -gt 0 ]]; do
@@ -79,10 +82,33 @@ import subprocess
 import symtable
 import sys
 
+
+# Decide whether to audit `$PLANTER_PROJECT_DIR` files. Explicit `--project-dir`
+# / `PLANTER_LINT_PROJECT_DIR=1` (or `0` / `--no-project-dir`) always wins. In
+# default `auto` mode, skip read-only pinned `$PLANTER_PROJECT_DIR` files during
+# non-evolver migration check runs so coders are not blocked on uneditable
+# machinery files outside `$PLANTER_WORKDIR` (modified `build/beads/planter/`
+# workspace files are still audited).
+def should_lint_project_dir(mode):
+    if mode == "1":
+        return True
+    if mode in ("", "auto"):
+        agent_role = os.environ.get("PLANTER_AGENT_ROLE", "").strip()
+        if agent_role == "evolver":
+            return True
+        is_migration_check = (
+            bool(os.environ.get("PLANTER_CHECK_NAME", "").strip())
+            or os.environ.get("PLANTER_IN_RUN_CHECKS", "").strip() == "1"
+            or agent_role in ("coder", "reviewer")
+        )
+        return not is_migration_check
+    return False
+
+
 workdir = os.path.abspath(sys.argv[1])
 raw_change_base = sys.argv[2].strip() or "HEAD"
 project_dir = os.path.abspath(sys.argv[3])
-lint_project_dir = sys.argv[4].strip() == "1"
+lint_project_dir = should_lint_project_dir(sys.argv[4].strip())
 script_dir = os.path.abspath(sys.argv[5])
 raw_target_dirs = sys.argv[6]
 extra_args = sys.argv[7:]

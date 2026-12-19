@@ -10,11 +10,10 @@ use starnix_core::ptrace::{
 use starnix_core::security;
 use starnix_core::task::syscalls::do_clone;
 use starnix_core::task::{
-    CurrentTask, ExitStatus, RUsagePtr, SeccompAction, SeccompStateValue, Task, ThreadGroup,
+    CurrentTask, ExitStatus, RUsagePtr, SeccompAction, SeccompStateValue, Task, TaskExecReadScope,
+    ThreadGroup,
 };
-use starnix_core::vfs::{
-    FdNumber, FileHandle, MountNamespaceFile, PidFdFileObject, VecOutputBuffer,
-};
+use starnix_core::vfs::{FdNumber, MountNamespaceFile, PidFdFileObject, VecOutputBuffer};
 use starnix_logging::{log_info, log_trace, track_stub};
 use starnix_syscalls::SyscallResult;
 use starnix_types::time::timeval_from_duration;
@@ -26,22 +25,29 @@ use starnix_uapi::errors::{ENAMETOOLONG, Errno};
 use starnix_uapi::kcmp::KcmpResource;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::resource_limits::Resource;
+#[cfg(target_arch = "x86_64")]
+use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_HIGHEST_ADDRESS;
+#[cfg(target_arch = "x86_64")]
+use starnix_uapi::signals::SIGCHLD;
 use starnix_uapi::signals::{Signal, UncheckedSignal};
 use starnix_uapi::user_address::{UserAddress, UserCString, UserCStringPtr, UserRef};
 use starnix_uapi::{
     __user_cap_data_struct, __user_cap_header_struct, _LINUX_CAPABILITY_VERSION_1,
     _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW,
     BPF_MAXINSNS, CLONE_ARGS_SIZE_VER0, CLONE_ARGS_SIZE_VER1, CLONE_ARGS_SIZE_VER2, CLONE_FILES,
-    CLONE_FS, CLONE_NEWNS, CLONE_NEWUTS, NGROUPS_MAX, PR_GET_CHILD_SUBREAPER, PR_GET_DUMPABLE,
-    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG, PR_GET_SECCOMP, PR_GET_TIMERSLACK,
-    PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG,
-    PR_SET_PTRACER, PR_SET_SECCOMP, PR_SET_TIMERSLACK, PR_SET_VMA, PR_SET_VMA_ANON_NAME,
-    PTRACE_ATTACH, PTRACE_SEIZE, PTRACE_TRACEME, RUSAGE_CHILDREN, SECCOMP_FILTER_FLAG_LOG,
-    SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC,
-    SECCOMP_FILTER_FLAG_TSYNC_ESRCH, SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES,
-    SECCOMP_MODE_FILTER, SECCOMP_MODE_STRICT, SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT,
-    c_char, c_int, clone_args, errno, error, gid_t, pid_t, rusage, sock_filter, uapi, uid_t,
+    CLONE_FS, CLONE_NEWNS, CLONE_NEWUTS, CSIGNAL, NGROUPS_MAX, PR_GET_CHILD_SUBREAPER,
+    PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG, PR_GET_SECCOMP,
+    PR_GET_TIMERSLACK, PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS,
+    PR_SET_PDEATHSIG, PR_SET_PTRACER, PR_SET_SECCOMP, PR_SET_TIMERSLACK, PR_SET_VMA,
+    PR_SET_VMA_ANON_NAME, PTRACE_ATTACH, PTRACE_SEIZE, PTRACE_TRACEME, RUSAGE_CHILDREN,
+    SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_FILTER_FLAG_SPEC_ALLOW,
+    SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_TSYNC_ESRCH, SECCOMP_GET_ACTION_AVAIL,
+    SECCOMP_GET_NOTIF_SIZES, SECCOMP_MODE_FILTER, SECCOMP_MODE_STRICT, SECCOMP_SET_MODE_FILTER,
+    SECCOMP_SET_MODE_STRICT, c_char, c_int, clone_args, errno, error, gid_t, pid_t, rusage,
+    sock_filter, tid_t, uapi, uid_t,
 };
+#[cfg(target_arch = "x86_64")]
+use starnix_uapi::{ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, CLONE_VFORK, CLONE_VM};
 use static_assertions::const_assert;
 use std::cmp;
 use std::ffi::CString;
@@ -66,6 +72,74 @@ uapi::translate_data! {
 
 #[cfg(target_arch = "aarch64")]
 use starnix_uapi::{PR_GET_TAGGED_ADDR_CTRL, PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE};
+
+fn do_clone_legacy(
+    current_task: &mut CurrentTask,
+    flags: u64,
+    user_stack: UserAddress,
+    user_parent_tid: UserRef<tid_t>,
+    user_child_tid: UserRef<tid_t>,
+    user_tls: UserAddress,
+) -> Result<tid_t, Errno> {
+    // Our flags parameter uses the low 8 bits (CSIGNAL mask) of flags to indicate the exit
+    // signal. The CloneArgs struct separates these as `flags` and `exit_signal`.
+    do_clone(
+        current_task,
+        &clone_args {
+            flags: flags & !(CSIGNAL as u64),
+            child_tid: user_child_tid.addr().ptr() as u64,
+            parent_tid: user_parent_tid.addr().ptr() as u64,
+            pidfd: user_parent_tid.addr().ptr() as u64,
+            exit_signal: flags & (CSIGNAL as u64),
+            stack: user_stack.ptr() as u64,
+            tls: user_tls.ptr() as u64,
+            ..Default::default()
+        },
+    )
+}
+
+/// The parameter order for `clone` varies by architecture.
+#[cfg(target_arch = "x86_64")]
+pub fn sys_clone(
+    current_task: &mut CurrentTask,
+    flags: u64,
+    user_stack: UserAddress,
+    user_parent_tid: UserRef<tid_t>,
+    user_child_tid: UserRef<tid_t>,
+    user_tls: UserAddress,
+) -> Result<tid_t, Errno> {
+    do_clone_legacy(current_task, flags, user_stack, user_parent_tid, user_child_tid, user_tls)
+}
+
+/// The parameter order for `clone` varies by architecture.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub fn sys_clone(
+    current_task: &mut CurrentTask,
+    flags: u64,
+    user_stack: UserAddress,
+    user_parent_tid: UserRef<tid_t>,
+    user_tls: UserAddress,
+    user_child_tid: UserRef<tid_t>,
+) -> Result<tid_t, Errno> {
+    do_clone_legacy(current_task, flags, user_stack, user_parent_tid, user_child_tid, user_tls)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_fork(current_task: &mut CurrentTask) -> Result<tid_t, Errno> {
+    do_clone(current_task, &clone_args { exit_signal: uapi::SIGCHLD.into(), ..Default::default() })
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_vfork(current_task: &mut CurrentTask) -> Result<tid_t, Errno> {
+    do_clone(
+        current_task,
+        &clone_args {
+            flags: (CLONE_VFORK | CLONE_VM) as u64,
+            exit_signal: SIGCHLD.number() as u64,
+            ..Default::default()
+        },
+    )
+}
 
 pub fn sys_clone3(
     current_task: &mut CurrentTask,
@@ -298,6 +372,11 @@ pub fn sys_getsid(current_task: &CurrentTask, pid: pid_t) -> Result<pid_t, Errno
     }
     let sid = target_task.thread_group().read().session.id;
     Ok(sid)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_getpgrp(current_task: &CurrentTask) -> Result<pid_t, Errno> {
+    Ok(current_task.thread_group().pgid().id)
 }
 
 pub fn sys_getpgid(current_task: &CurrentTask, pid: pid_t) -> Result<pid_t, Errno> {
@@ -636,6 +715,46 @@ pub fn sys_ioprio_set(
 ) -> Result<(), Errno> {
     track_stub!(TODO("https://fxbug.dev/297591758"), "ioprio_set()");
     error!(ENOSYS)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_arch_prctl(
+    current_task: &mut CurrentTask,
+    code: u32,
+    addr: UserAddress,
+) -> Result<(), Errno> {
+    // From `arch_prctl(2)`:
+    // EPERM: `addr` is outside the process address space.
+    match code {
+        ARCH_SET_FS => {
+            if addr.ptr() >= RESTRICTED_ASPACE_HIGHEST_ADDRESS {
+                return error!(EPERM);
+            }
+            current_task.thread_state.registers.fs_base = addr.ptr() as u64;
+            Ok(())
+        }
+        ARCH_SET_GS => {
+            if addr.ptr() >= RESTRICTED_ASPACE_HIGHEST_ADDRESS {
+                return error!(EPERM);
+            }
+            current_task.thread_state.registers.gs_base = addr.ptr() as u64;
+            Ok(())
+        }
+        ARCH_GET_FS => {
+            current_task
+                .write_object(UserRef::new(addr), &current_task.thread_state.registers.fs_base)?;
+            Ok(())
+        }
+        ARCH_GET_GS => {
+            current_task
+                .write_object(UserRef::new(addr), &current_task.thread_state.registers.gs_base)?;
+            Ok(())
+        }
+        _ => {
+            track_stub!(TODO("https://fxbug.dev/322874054"), "arch_prctl", code);
+            error!(ENOSYS)
+        }
+    }
 }
 
 pub fn sys_prctl(
@@ -1422,10 +1541,69 @@ pub fn sys_kcmp(
     let task1 = current_task.get_task(pid1)?;
     let task2 = current_task.get_task(pid2)?;
 
-    current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task1)?;
-    current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task2)?;
+    // Validated after the access checks, so that access errors take precedence.
+    let resource_type = KcmpResource::from_raw(resource_type);
 
-    let resource_type = KcmpResource::from_raw(resource_type)?;
+    // Returns an obfuscated identifier for the resource of the scoped task (identified by
+    // `index` if applicable) to compare, together with an owning reference to the resource. The
+    // reference keeps the resource alive until the comparison is done, so that its identifier
+    // cannot be reused by another resource in the meantime, and ensures that the resource is not
+    // released while holding the exec update lock.
+    let get_resource = |scope: &mut TaskExecReadScope<'_>,
+                        index: u64|
+     -> Result<(usize, Arc<dyn Send + Sync>), Errno> {
+        match resource_type.clone()? {
+            KcmpResource::FILE => {
+                // TODO: Test whether O_PATH is allowed here. Conceptually, seems like
+                //       O_PATH should be allowed, but we haven't tested it yet.
+                let fd = FdNumber::from_raw(index.try_into().map_err(|_| errno!(EBADF))?);
+                let file = scope.files()?.get_allowing_opath(fd)?;
+                Ok((obfuscate_arc(&file), file as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::FILES => {
+                let files = scope.files()?;
+                Ok((obfuscate_value(files.id().raw()), files.clone() as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::FS => {
+                let fs = scope.fs()?;
+                Ok((obfuscate_arc(fs), fs.clone() as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::SIGHAND => {
+                let signal_actions = scope.task().thread_group().clone_signal_actions();
+                Ok((obfuscate_arc(&signal_actions), signal_actions as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::VM => {
+                let mm = scope.mm()?;
+                Ok((obfuscate_arc(mm), mm.clone() as Arc<dyn Send + Sync>))
+            }
+            KcmpResource::SYSVSEM => error!(EOPNOTSUPP),
+            _ => error!(EINVAL),
+        }
+    };
+
+    // `execve(2)` replaces the memory manager, modifies the file descriptor table, and resets
+    // signal handlers, so capture each task's resource consistently with the credentials that are
+    // checked. The two captures are taken one at a time, rather than holding both tasks' exec
+    // update locks, which would require ordering them. As a result, if one of the tasks execs
+    // between the two captures, a resource that was shared may compare as different. This never
+    // reveals more than either capture alone.
+    let resource1 =
+        current_task.check_ptrace_access_with(PTRACE_MODE_READ_REALCREDS, &task1, |scope| {
+            get_resource(scope, index1)
+        })?;
+    let (id1, _resource1) = match resource1 {
+        Ok(resource1) => resource1,
+        Err(err) => {
+            // Preserve ptrace `EPERM` precedence for `task2` before returning a resource error
+            // from `task1`, without performing a discarded resource lookup.
+            current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task2)?;
+            return Err(err);
+        }
+    };
+    let (id2, _resource2) =
+        current_task.check_ptrace_access_with(PTRACE_MODE_READ_REALCREDS, &task2, |scope| {
+            get_resource(scope, index2)
+        })??;
 
     // Output encoding (see <https://man7.org/linux/man-pages/man2/kcmp.2.html>):
     //
@@ -1442,42 +1620,7 @@ pub fn sys_kcmp(
         }
     }
 
-    match resource_type {
-        KcmpResource::FILE => {
-            fn get_file(task: &Task, index: u64) -> Result<FileHandle, Errno> {
-                // TODO: Test whether O_PATH is allowed here. Conceptually, seems like
-                //       O_PATH should be allowed, but we haven't tested it yet.
-                task.files()?.get_allowing_opath(FdNumber::from_raw(
-                    index.try_into().map_err(|_| errno!(EBADF))?,
-                ))
-            }
-            let file1 = get_file(&task1, index1)?;
-            let file2 = get_file(&task2, index2)?;
-            Ok(encode_ordering(obfuscate_arc(&file1).cmp(&obfuscate_arc(&file2))))
-        }
-        KcmpResource::FILES => {
-            let files1 = task1.files()?.id();
-            let files2 = task2.files()?.id();
-            Ok(encode_ordering(obfuscate_value(files1.raw()).cmp(&obfuscate_value(files2.raw()))))
-        }
-        KcmpResource::FS => {
-            let fs1 = task1.fs()?;
-            let fs2 = task2.fs()?;
-            Ok(encode_ordering(obfuscate_arc(&fs1).cmp(&obfuscate_arc(&fs2))))
-        }
-        KcmpResource::SIGHAND => {
-            let sighand1 = task1.thread_group().signal_actions();
-            let sighand2 = task2.thread_group().signal_actions();
-            Ok(encode_ordering(
-                obfuscate_ptr(sighand1.as_ptr()).cmp(&obfuscate_ptr(sighand2.as_ptr())),
-            ))
-        }
-        KcmpResource::VM => {
-            Ok(encode_ordering(obfuscate_arc(&task1.mm()?).cmp(&obfuscate_arc(&task2.mm()?))))
-        }
-        KcmpResource::SYSVSEM => error!(EOPNOTSUPP),
-        _ => error!(EINVAL),
-    }
+    Ok(encode_ordering(id1.cmp(&id2)))
 }
 
 pub fn sys_vhangup(current_task: &CurrentTask) -> Result<(), Errno> {

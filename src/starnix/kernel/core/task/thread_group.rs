@@ -345,12 +345,22 @@ pub struct ThreadGroup {
     /// `execve`) against `ptrace_attach`.
     pub(in crate::task) creds_lock: RwQueue<TaskCredsLock>,
 
-    /// Serializes `CurrentTask::mm_access()` against the atomic `mm` and credential publication
-    /// in `CurrentTask::finish_exec()` (matching Linux's `exec_update_lock`).
+    /// Serializes `execve(2)` replacing the memory manager and committing new credentials against
+    /// readers that need a consistent view of a task's credentials and exec-replaced state (`mm`,
+    /// `files`, `fs`, `signal_actions`, `robust_list_head`).
     ///
-    /// Ordered below `TaskCredsLock` and recursive filesystem locks so
-    /// `FsNodeOps::create_file_ops()` (including `overlayfs` copy-up) can call `mm_access()`
-    /// without lock-order inversions or `execve()` re-entrancy hazards.
+    /// Ordered below `TaskCredsLock` and recursive filesystem locks so `FsNodeOps::create_file_ops`
+    /// (including `overlayfs` copy-up) can call [`CurrentTask::mm_access`] or
+    /// [`Task::exec_snapshot`] without lock-order inversions or `execve(2)` re-entrancy hazards.
+    ///
+    /// `execve(2)` holds this lock for writing only across the window in which the new memory
+    /// manager is published and the new credentials are committed. Signal-action and
+    /// file-descriptor table updates before that window (`reset_signal_actions_for_exec`,
+    /// `unshare_files`, close-on-exec, and LSM revocation) replace shared `SignalActions` /
+    /// `FdTable` `Arc`s and only reset caught handlers or close / remap-to-null descriptors from
+    /// the old image rather than exposing state from the new program; state created by the new
+    /// program can only appear after the new credentials are committed. Readers should use
+    /// [`Task::exec_snapshot`] or [`Task::exec_snapshot_with`].
     pub(in crate::task) exec_update_lock: LockDepRwLock<(), TaskExecUpdateLock>,
 
     /// The signals that are currently pending for this thread group.

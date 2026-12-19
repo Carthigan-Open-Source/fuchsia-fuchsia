@@ -109,6 +109,10 @@ class Session : public fidl::WireServer<netdev::Session> {
 
   // Installs session tx listeners. Panics if called twice.
   void InstallTx() __TA_REQUIRES(parent_->tx_lock());
+  // Stops fetching new TX buffers for this session while keeping it installed
+  // so in-flight TX completions can still return buffers. No-op if
+  // |InstallTx| was not called.
+  void StopTx() __TA_REQUIRES(parent_->tx_lock());
   // Uninstalls session tx listeners. Must be called before destroying if
   // |InstallTx| was called. No-op if |InstallTx| was not called.
   void UninstallTx() __TA_REQUIRES(parent_->tx_lock());
@@ -203,6 +207,8 @@ class Session : public fidl::WireServer<netdev::Session> {
   const buffer_descriptor_t* checked_descriptor(uint16_t index) const;
 
   bool IsDying() const __TA_REQUIRES_SHARED(parent_->control_lock()) { return dying_; }
+  // Marks the session as dying and detaches all attached ports.
+  void MarkDying() __TA_REQUIRES(parent_->control_lock());
 
   // Notifies session of port destruction.
   //

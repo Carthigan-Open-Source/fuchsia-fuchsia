@@ -322,7 +322,8 @@ class FakeNetworkDeviceImpl
     return front;
   }
 
-  std::optional<uint8_t> first_vmo_id() {
+  std::optional<uint8_t> first_vmo_id() __TA_EXCLUDES(vmo_lock_) {
+    fbl::AutoLock lock(&vmo_lock_);
     for (size_t i = 0; i < vmos_.size(); i++) {
       if (vmos_[i].is_valid()) {
         return i;
@@ -333,7 +334,10 @@ class FakeNetworkDeviceImpl
 
   void set_auto_start(std::optional<zx_status_t> auto_start) { auto_start_ = auto_start; }
 
-  void set_auto_stop(bool auto_stop) { auto_stop_ = auto_stop; }
+  void set_auto_stop(bool auto_stop) __TA_EXCLUDES(lock_) {
+    fbl::AutoLock lock(&lock_);
+    auto_stop_ = auto_stop;
+  }
 
   bool TriggerStart();
   bool TriggerStop();
@@ -346,18 +350,23 @@ class FakeNetworkDeviceImpl
   void set_release_vmo_handler(ReleaseVmoHandler handler) {
     release_vmo_handler_ = std::move(handler);
   }
+  void set_dispatcher(fdf_dispatcher_t* dispatcher) { dispatcher_ = dispatcher; }
 
   fdf::WireSharedClient<fuchsia_hardware_network_driver::NetworkDeviceIfc>& client() {
     return device_client_;
   }
 
-  void WaitReleased() {
+  void WaitReleased() __TA_EXCLUDES(vmo_lock_) {
     // TODO(nahurley): Figure out why we need to wait based on a signal. Why
     // isn't shutting down the server/client sufficient?
     bool all_released = true;
-    for (auto& vmo : vmos_) {
-      if (vmo.is_valid()) {
-        all_released = false;
+    {
+      fbl::AutoLock lock(&vmo_lock_);
+      for (auto& vmo : vmos_) {
+        if (vmo.is_valid()) {
+          all_released = false;
+          break;
+        }
       }
     }
 
@@ -370,6 +379,21 @@ class FakeNetworkDeviceImpl
   void SetOnStart(fit::function<void()>&& on_start) __TA_EXCLUDES(lock_) {
     fbl::AutoLock lock(&lock_);
     on_start_ = std::move(on_start);
+  }
+
+  // Note that |on_stop| will be called with the internal lock held, be careful of deadlocks.
+  void SetOnStop(fit::function<void()>&& on_stop) __TA_EXCLUDES(lock_) {
+    fbl::AutoLock lock(&lock_);
+    on_stop_ = std::move(on_stop);
+  }
+
+  void MaybeSignalAllReleasedLocked() __TA_REQUIRES(vmo_lock_) {
+    for (const auto& vmo : vmos_) {
+      if (vmo.is_valid()) {
+        return;
+      }
+    }
+    sync_completion_signal(&released_completer_);
   }
 
   cpp20::span<const zx::vmo> vmos() { return cpp20::span(vmos_.begin(), vmos_.end()); }
@@ -392,6 +416,7 @@ class FakeNetworkDeviceImpl
   };
 
   fbl::Mutex lock_;
+  fbl::Mutex vmo_lock_;
   sync_completion_t released_completer_;
   fdf_dispatcher_t* dispatcher_ = nullptr;
   std::array<zx::vmo, fuchsia_hardware_network::wire::kMaxDataVmos> vmos_;
@@ -403,13 +428,14 @@ class FakeNetworkDeviceImpl
   std::deque<size_t> queue_rx_space_called_ __TA_GUARDED(lock_);
   zx::event event_;
   std::optional<zx_status_t> auto_start_ = ZX_OK;
-  bool auto_stop_ = true;
+  bool auto_stop_ __TA_GUARDED(lock_) = true;
   bool immediate_return_tx_ = false;
   bool immediate_return_rx_ = false;
   bool device_started_ __TA_GUARDED(lock_) = false;
   fit::function<void()> pending_start_callback_ __TA_GUARDED(lock_);
   fit::function<void()> pending_stop_callback_ __TA_GUARDED(lock_);
   fit::function<void()> on_start_ __TA_GUARDED(lock_);
+  fit::function<void()> on_stop_ __TA_GUARDED(lock_);
   PrepareVmoHandler prepare_vmo_handler_;
   ReleaseVmoHandler release_vmo_handler_;
 };

@@ -42,6 +42,7 @@ if (is_host) {
   rustc_library("lib") {
     sources = [
       "src/lib.rs",
+      "src/plan.rs",
       "src/v1.rs",
       "src/v2.rs",
       "src/v3.rs",
@@ -68,6 +69,7 @@ if (is_host) {
   rustc_test("lib_test") {
     sources = [
       "src/lib.rs",
+      "src/plan.rs",
       "src/v1.rs",
       "src/v2.rs",
       "src/v3.rs",

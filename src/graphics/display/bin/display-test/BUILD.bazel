@@ -3,6 +3,16 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -18,7 +28,6 @@ fx_cc_binary(
         "virtual-layer.cc",
         "virtual-layer.h",
     ],
-    gn_output_name = "display-test",
     deps = [
         "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
         "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
@@ -34,4 +43,29 @@ fx_cc_binary(
         "//zircon/system/ulib/zircon-internal",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "display-test",
+)
+
+fx_component_manifest(
+    name = "display_test_manifest",
+    component_name = "display-test",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/display-test.cml",
+)
+
+fx_component(
+    name = "display_test_component",
+    compiled_manifest = ":display_test_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "display-test",
+    components = [":display_test_component"],
+    package_repository_name = "fuchsia.com",
 )

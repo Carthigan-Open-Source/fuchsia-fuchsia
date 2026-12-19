@@ -11,9 +11,6 @@ host_py_test(
     name = "unit_tests",
     testonly = True,
     srcs = ["unit_tests.py"],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing implicit-any-lambda
-    # Pyrefly errors in unit_tests.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = [
         "//sdk/fidl/fuchsia.net:fuchsia.net_python",

@@ -8,6 +8,7 @@ import("//build/bazel/bazel_test_suite.gni")
 # :battery_manager_test directly.
 bazel_test_suite("battery_manager_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/power/battery_manager/tests/functional_tests:battery_manager_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 group("tests") {

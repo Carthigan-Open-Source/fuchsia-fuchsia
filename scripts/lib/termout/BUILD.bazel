@@ -4,6 +4,7 @@
 
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -20,4 +21,20 @@ py_library(
         "//tools/devshell/python/system-status:__pkg__",
     ],
     deps = ["//third_party/colorama"],
+)
+
+# Uses host_py_test()'s default main_callable = "unittest.main" because
+# tests/termout_test.py has no `__main__` block.
+host_py_test(
+    name = "termout_test",
+    srcs = ["tests/termout_test.py"],
+    main = "tests/termout_test.py",
+    # TODO(https://fxbug.dev/575968075): Fix implicit-any-lambda in tests/termout_test.py.
+    tags = ["no-pyrefly"],
+    test_args = ["-v"],
+    deps = [
+        ":termout",
+        "//scripts/lib/termout/tests/termsim",
+        "//third_party/colorama",
+    ],
 )

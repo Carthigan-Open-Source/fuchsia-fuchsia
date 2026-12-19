@@ -7,15 +7,32 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/testing:golden_test.bzl", "golden_test")
 load("//build/vx:lean_library.bzl", "lean_library")
-load("//build/vx:zx_curry_library.bzl", "zx_curry_lean")
+load("//build/vx:zx_curry_library.bzl", "VX_SYSCALLS", "zx_curry_lean")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Regenerates `zx.lean` from `//zircon/vdso:zx` and `VX_SYSCALLS` via zither so
+# 142 modeled TCB syscalls: `VX_SYSCALLS` (137 stable public vDSO syscalls,
+# slots `0..136`) followed by the 5 `@internal` kernel-trap entry points
+# (slots `137..141`), which are not exported by the vDSO ELF and therefore
+# cannot appear in `VX_SYSCALLS`. The 4 remaining `@internal` `*_via_kernel`
+# syscalls (`clock_get_monotonic`, `clock_get_boot`, `ticks_get`,
+# `ticks_get_boot`) are omitted here and modeled directly by trap number in
+# `SvcStep`.
+_TCB_SYSCALLS = VX_SYSCALLS + [
+    "zx_cprng_draw_once",
+    "zx_channel_call_noretry",
+    "zx_channel_call_finish",
+    "zx_channel_call_etc_noretry",
+    "zx_channel_call_etc_finish",
+]
+
+# Regenerates `zx.lean` from `//zircon/vdso:zx` and `_TCB_SYSCALLS` via zither so
 # `:zx_golden_test` (covered by `//sdk:bazel_tests` and `fx check-goldens`)
 # ensures the checked-in `Zx.lean` TCB file never drifts from `//zircon/vdso:zx`.
 zx_curry_lean(
     name = "zx_generated",
+    allow_internal_syscalls = True,
+    syscalls = _TCB_SYSCALLS,
 )
 
 golden_test(
@@ -25,13 +42,10 @@ golden_test(
     },
 )
 
-# Lean targets remain tagged manual while `//build/prebuilt/third_party/lean` is
-# gated behind the optional `formal_verification` Jiri attribute.
 lean_library(
     name = "bytes",
     src = "Bytes.lean",
     role = "trusted",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//sdk/vx:__subpackages__"],
     deps = [
@@ -44,7 +58,6 @@ lean_library(
     name = "zx",
     src = "Zx.lean",
     role = "trusted",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//sdk/vx:__subpackages__"],
 )
@@ -53,7 +66,6 @@ lean_library(
     name = "types",
     src = "Types.lean",
     role = "trusted",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//sdk/vx:__subpackages__"],
     deps = [

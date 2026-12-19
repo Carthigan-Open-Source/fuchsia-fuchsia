@@ -19,7 +19,7 @@ json_merge(
         "data/config.json",
         "//src/developer/ffx/frontends/ffx:ffx_lib_config",
         "//src/developer/ffx/lib/pbms:data/config.json",
-        "//src/developer/ffx/plugins/emulator:data/config.json",
+        "//src/developer/ffx/plugins/emulator:ffx_emulator_config",
         "//src/developer/ffx/plugins/log:ffx_log_config",
         "//src/developer/ffx/plugins/product:data/config.json",
         "//src/developer/ffx/plugins/repository:ffx_repository_config",

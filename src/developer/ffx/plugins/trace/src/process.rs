@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::dump::trace_input::read_trace_file_sniffed;
 use anyhow::{Context, Result, anyhow};
 use errors::ffx_bail;
 use ffx_config::EnvironmentContext;
@@ -9,6 +10,7 @@ use ffx_tracing::FidlLibraries;
 use fxt::{ArgValue, RawArg, RawArgValue, RawEventRecord, SessionParser, StringRef, TraceRecord};
 use log::warn;
 use std::collections::{BTreeMap, HashMap};
+use std::io::BufWriter;
 use std::path::Path;
 use termion::{color, style};
 use zerocopy::IntoBytes;
@@ -114,6 +116,9 @@ fn process_event_records<F: FnMut(fxt::EventRecord, Vec<u8>) -> RecordBytes>(
 
 /// Process a trace file.
 /// Optionally symbolize and apply a category check.
+///
+/// Input compression (zstd or gzip) is detected strictly by magic bytes, and
+/// any written output preserves the input compression format.
 pub fn process_trace_file(
     trace_file: impl AsRef<Path>,
     outfile: impl AsRef<Path>,
@@ -149,8 +154,11 @@ pub fn process_trace_file(
         None
     };
 
-    // Read the trace into memory.
-    let mut trace = std::fs::read(&trace_file)?;
+    let trace_file = trace_file.as_ref();
+    let outfile = outfile.as_ref();
+
+    // Read the trace into memory, decompressing if magic bytes indicate zstd or gzip.
+    let (mut trace, compression) = read_trace_file_sniffed(trace_file)?;
 
     // Process all of the event records.
     let mut modified = false;
@@ -275,8 +283,14 @@ pub fn process_trace_file(
     }
 
     // Write the trace if there's a different output path specified or if the processing actually modified the trace.
-    if trace_file.as_ref() != outfile.as_ref() || modified {
-        std::fs::write(outfile, trace)?;
+    if trace_file != outfile || modified {
+        const WRITE_BUFFER_SIZE: usize = 128 * 1024;
+        let file = std::fs::File::create(outfile)
+            .with_context(|| format!("Failed to create output trace {}", outfile.display()))?;
+        let writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
+        compression
+            .encode_to(writer, &trace)
+            .with_context(|| format!("Failed to write trace to {}", outfile.display()))?;
     }
     Ok(warning_list)
 }
@@ -524,6 +538,8 @@ impl CategoryCounter {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::dump::test_helpers::{INSTANT, event, gzip, write_temp, zstd};
+    use crate::dump::trace_input::Compression;
 
     #[test]
     fn process_event_records_preserves_raw_bytes_and_appends_serialized_words() {
@@ -705,5 +721,199 @@ mod test {
         let missing = counter.get_invalid_category_list();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0], "other:category");
+    }
+
+    const FAKE_FIDL_ORDINAL: u64 = 12345678;
+    const FAKE_FIDL_METHOD: &str = "fake_protocol_name.fake_method_name";
+
+    fn setup_fidl_test_env(dir: &tempfile::TempDir) -> ffx_config::TestEnv {
+        let ir_json = serde_json::json!({
+            "name": "fake.library",
+            "platform": "",
+            "available": {},
+            "experiments": [],
+            "library_dependencies": [],
+            "bits_declarations": [],
+            "const_declarations": [],
+            "enum_declarations": [],
+            "experimental_resource_declarations": [],
+            "service_declarations": [],
+            "struct_declarations": [],
+            "external_struct_declarations": [],
+            "table_declarations": [],
+            "union_declarations": [],
+            "alias_declarations": [],
+            "new_type_declarations": [],
+            "declaration_order": [],
+            "declarations": {
+                "fake_protocol_name": "protocol",
+            },
+            "protocol_declarations": [
+                {
+                    "name": "fake_protocol_name",
+                    "methods": [
+                        {
+                            "ordinal": FAKE_FIDL_ORDINAL,
+                            "name": "fake_method_name",
+                            "is_composed": false,
+                            "strict": false,
+                            "has_request": true,
+                            "has_response": true,
+                        },
+                    ],
+                    "composed_protocols": [],
+                    "deprecated": [],
+                },
+            ],
+        });
+        std::fs::write(dir.path().join("fake.fidl.json"), ir_json.to_string()).unwrap();
+        std::fs::write(dir.path().join("all_fidl_json.txt"), "fake.fidl.json\n").unwrap();
+        ffx_config::test_env().in_tree(dir.path()).build().unwrap()
+    }
+
+    fn build_event_trace(category: &str, name: &str, ordinal: Option<u64>) -> Vec<u8> {
+        let base_event = event(INSTANT, category, name);
+        let event_bytes = if let Some(ordinal) = ordinal {
+            let (_, mut raw) = RawEventRecord::parse(&base_event).expect("parse base event");
+            raw.args.push(RawArg {
+                name: StringRef::Inline(ORDINAL_ARG_NAME),
+                value: RawArgValue::Unsigned64(ordinal),
+            });
+            raw.serialize().expect("serialize event").as_slice().as_bytes().to_vec()
+        } else {
+            base_event
+        };
+        let mut trace = fxt::FXT_MAGIC_BYTES.to_vec();
+        trace.extend_from_slice(&event_bytes);
+        trace
+    }
+
+    fn encode_trace(raw: &[u8], compression: Compression) -> Vec<u8> {
+        match compression {
+            Compression::None => raw.to_vec(),
+            Compression::Zstd => zstd(raw),
+            Compression::Gzip => gzip(raw),
+        }
+    }
+
+    fn assert_contains_symbolized_method(fxt_bytes: &[u8]) {
+        let mut found = false;
+        for record in SessionParser::new(std::io::Cursor::new(fxt_bytes)) {
+            if let Ok(TraceRecord::Event(event)) = record {
+                if event.name == FAKE_FIDL_METHOD {
+                    let has_method_arg = event.args.iter().any(|arg| {
+                        arg.name == "method"
+                            && matches!(&arg.value, ArgValue::String(s) if s == FAKE_FIDL_METHOD)
+                    });
+                    assert!(has_method_arg, "expected 'method' arg in symbolized event: {event:?}");
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "did not find symbolized event {FAKE_FIDL_METHOD:?}");
+    }
+
+    #[fuchsia::test]
+    fn process_trace_file_symbolizes_preserving_compression() {
+        let cases = [
+            // (input_name, outfile_name, compression)
+            ("trace.fxt", None, Compression::None),
+            ("trace.fxt", Some("out.fxt"), Compression::None),
+            // Raw FXT with a `.zst` filename is sniffed as uncompressed and stays uncompressed.
+            ("raw.fxt.zst", None, Compression::None),
+            ("trace.fxt.zst", None, Compression::Zstd),
+            ("trace.fxt.zst", Some("out.fxt"), Compression::Zstd),
+            ("sniffed.fxt", None, Compression::Zstd),
+            ("sniffed.fxt", Some("out.fxt"), Compression::Zstd),
+            ("trace.fxt.gz", None, Compression::Gzip),
+            ("trace.fxt.gz", Some("out.fxt"), Compression::Gzip),
+        ];
+
+        let raw_trace = build_event_trace("kernel:ipc", "ChannelWrite", Some(FAKE_FIDL_ORDINAL));
+        for (input_name, outfile_name, compression) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let env = setup_fidl_test_env(&dir);
+            let in_path = write_temp(&dir, input_name, &encode_trace(&raw_trace, compression));
+            let out_path = match outfile_name {
+                Some(name) => dir.path().join(name),
+                None => in_path.clone(),
+            };
+
+            let warnings =
+                process_trace_file(&in_path, &out_path, true, false, None, &env.context).unwrap();
+            assert!(
+                warnings.is_empty(),
+                "case ({input_name}, {outfile_name:?}): unexpected warnings: {warnings:?}"
+            );
+
+            let (decoded, actual_compression) = read_trace_file_sniffed(&out_path).unwrap();
+            assert_eq!(actual_compression, compression, "case ({input_name}, {outfile_name:?})");
+            assert_ne!(decoded, raw_trace, "case ({input_name}, {outfile_name:?})");
+            assert_contains_symbolized_method(&decoded);
+        }
+    }
+
+    #[fuchsia::test]
+    fn process_trace_file_unmodified_writes_to_different_outfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = setup_fidl_test_env(&dir);
+        let raw_trace = build_event_trace("gfx", "Present", None);
+
+        for (input_name, outfile_name, compression) in [
+            ("trace.fxt.zst", "copy.fxt.zst", Compression::Zstd),
+            ("trace.fxt", "copy.fxt", Compression::None),
+        ] {
+            let in_path = write_temp(&dir, input_name, &encode_trace(&raw_trace, compression));
+            let out_path = dir.path().join(outfile_name);
+            let warnings =
+                process_trace_file(&in_path, &out_path, true, false, None, &env.context).unwrap();
+            assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+            let (decoded, actual_compression) = read_trace_file_sniffed(&out_path).unwrap();
+            assert_eq!(actual_compression, compression);
+            assert_eq!(decoded, raw_trace);
+        }
+    }
+
+    #[fuchsia::test]
+    fn process_trace_file_unmodified_zst_in_place_leaves_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = setup_fidl_test_env(&dir);
+        let raw_trace = build_event_trace("gfx", "Present", None);
+        // Compress as two frames so rewriting as a single zstd frame would change the file bytes.
+        let (first, second) = raw_trace.split_at(fxt::FXT_MAGIC_BYTES.len());
+        let mut original_compressed = zstd(first);
+        original_compressed.extend(zstd(second));
+        let path = write_temp(&dir, "trace.fxt.zst", &original_compressed);
+
+        let warnings = process_trace_file(&path, &path, true, false, None, &env.context).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        assert_eq!(std::fs::read(&path).unwrap(), original_compressed);
+        let (decoded, compression) = read_trace_file_sniffed(&path).unwrap();
+        assert_eq!(compression, Compression::Zstd);
+        assert_eq!(decoded, raw_trace);
+    }
+
+    #[fuchsia::test]
+    fn process_trace_file_corrupt_compressed_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = setup_fidl_test_env(&dir);
+
+        let mut bad_zstd = vec![0x28, 0xB5, 0x2F, 0xFD];
+        bad_zstd.extend_from_slice(b"corrupt zstd payload");
+        let zstd_path = write_temp(&dir, "corrupt.fxt.zst", &bad_zstd);
+        let err = process_trace_file(&zstd_path, &zstd_path, true, false, None, &env.context)
+            .unwrap_err();
+        assert!(err.to_string().contains("bad zstd data"), "unexpected error: {err:#}");
+        assert_eq!(std::fs::read(&zstd_path).unwrap(), bad_zstd);
+
+        let mut bad_gzip = vec![0x1F, 0x8B];
+        bad_gzip.extend_from_slice(b"corrupt gzip payload");
+        let gzip_path = write_temp(&dir, "corrupt.fxt.gz", &bad_gzip);
+        let err = process_trace_file(&gzip_path, &gzip_path, true, false, None, &env.context)
+            .unwrap_err();
+        assert!(err.to_string().contains("bad gzip data"), "unexpected error: {err:#}");
+        assert_eq!(std::fs::read(&gzip_path).unwrap(), bad_gzip);
     }
 }

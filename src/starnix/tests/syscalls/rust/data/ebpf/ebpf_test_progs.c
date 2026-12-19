@@ -60,6 +60,10 @@ struct test_result {
   __u32 sk_state;
   __u32 socket_uid;
   __u32 pkt_type;
+  // Explicit trailing padding so designated initializers zero all bytes of the
+  // 8-byte-aligned struct (the verifier rejects uninitialized stack bytes
+  // passed to `bpf_map_update_elem`).
+  __u32 _padding;
 };
 
 // Global variable that will be stored in a .data section (which is a BPF map).
@@ -525,7 +529,7 @@ struct bpf_map_def ro_mmap_map = {
 
 int test_read_only_prog_map_update(struct __sk_buff* skb) {
   int key = 0;
-  int value = 42;
+  char value[64] = {42};
   bpf_map_update_elem(&ro_array_map, &key, &value, 0);
   return 0;
 }

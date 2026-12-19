@@ -36,6 +36,16 @@ closed protocol PeerManagerExt {
     }) -> () error zx.Status;
 };
 
+/// AV/C command types as defined in the AV/C Digital Interface Command Set
+/// General Specification Section 5.3.1.
+type AvcCommandType = strict enum : uint8 {
+    CONTROL = 0x00;
+    STATUS = 0x01;
+    SPECIFIC_INQUIRY = 0x02;
+    NOTIFY = 0x03;
+    GENERAL_INQUIRY = 0x04;
+};
+
 /// Provides additional methods not in `Controller` that are strictly for testing and debug.
 closed protocol ControllerExt {
     /// Returns whether there is an underlying connection open with the remote device currently.
@@ -50,10 +60,14 @@ closed protocol ControllerExt {
         events_supported vector<avrcp.NotificationEvent>:avrcp.MAX_NOTIFICATIONS;
     }) error avrcp.ControllerError;
 
-    /// Send raw vendor depedent "Control" command packet to a specific PDU on the remote peer.
+    /// Send a raw vendor dependent command packet of type `command_type` to a specific PDU on the
+    /// remote peer.
+    /// For `NOTIFY` commands, this returns the initial `INTERIM` response and releases the
+    /// transaction without waiting for a `CHANGED` response.
     /// Returns the entire response packet including the headers or error if the remote endpoint
     /// disconnects or does not return a response in set amount of time.
     strict SendRawVendorDependentCommand(struct {
+        command_type AvcCommandType;
         pdu_id uint8;
         command vector<uint8>:MAX;
     }) -> (struct {

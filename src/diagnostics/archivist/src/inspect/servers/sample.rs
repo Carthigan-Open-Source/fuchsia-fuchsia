@@ -1,7 +1,9 @@
 // Copyright 2025 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-use crate::accessor::{BatchIterator, BatchRetrievalTimeout, PerformanceConfig};
+use crate::accessor::{
+    BatchIterator, BatchIteratorConfig, BatchRetrievalTimeout, PerformanceConfig,
+};
 use crate::diagnostics::AccessorStats;
 use crate::error::AccessorError;
 use crate::inspect::reader::stream_filtered_inspect_data;
@@ -381,11 +383,14 @@ async fn serve_iterator(
         stream.peekable(),
         StreamMode::Snapshot,
         stats,
-        None,
         trace_id,
-        // This has to become JSON if we stabilize this protocol before CBOR is stabilized.
-        // For now, Sample is only available at HEAD.
-        Format::Cbor,
+        BatchIteratorConfig {
+            // This has to become JSON if we stabilize this protocol before CBOR is stabilized.
+            // For now, Sample is only available at HEAD.
+            format: Format::Cbor,
+            per_component_byte_limit: None,
+            offload_worker: None,
+        },
     )?
     .run()
     .await?;

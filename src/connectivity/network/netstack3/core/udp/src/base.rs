@@ -4849,6 +4849,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_connect_broadcast_requires_so_broadcast() {
+        set_logger_for_test();
+
+        let local_ip = local_ip::<Ipv4>();
+        let broadcast_ip = Ipv4::LIMITED_BROADCAST_ADDRESS;
+        let mut ctx = UdpFakeDeviceCtx::with_core_ctx(
+            UdpFakeDeviceCoreCtx::with_local_remote_ip_addrs(vec![local_ip], vec![broadcast_ip]),
+        );
+        let mut api = UdpApi::<Ipv4, _>::new(ctx.as_mut());
+
+        let socket = api.create();
+        assert_eq!(
+            api.connect(&socket, Some(ZonedAddr::Unzoned(broadcast_ip)), REMOTE_PORT.into()),
+            Err(ConnectError::Ip(IpSockCreationError::BroadcastNotAllowed))
+        );
+
+        api.set_broadcast(&socket, true);
+        api.connect(&socket, Some(ZonedAddr::Unzoned(broadcast_ip)), REMOTE_PORT.into())
+            .expect("connect to broadcast should succeed with SO_BROADCAST");
+    }
+
+    #[test]
+    fn test_connect_dual_stack_broadcast_requires_so_broadcast() {
+        set_logger_for_test();
+
+        let local_ip = local_ip::<Ipv4>();
+        let broadcast_ip = Ipv4::LIMITED_BROADCAST_ADDRESS;
+        let mapped_broadcast_ip = SpecifiedAddr::new(net_ip_v6!("::ffff:255.255.255.255")).unwrap();
+        let mut ctx = UdpFakeDeviceCtx::with_core_ctx(
+            UdpFakeDeviceCoreCtx::with_local_remote_ip_addrs(vec![local_ip], vec![broadcast_ip]),
+        );
+        let mut api = UdpApi::<Ipv6, _>::new(ctx.as_mut());
+
+        let socket = api.create();
+        assert_eq!(
+            api.connect(
+                &socket,
+                Some(ZonedAddr::Unzoned(mapped_broadcast_ip)),
+                REMOTE_PORT.into(),
+            ),
+            Err(ConnectError::Ip(IpSockCreationError::BroadcastNotAllowed))
+        );
+
+        api.set_broadcast(&socket, true);
+        api.connect(&socket, Some(ZonedAddr::Unzoned(mapped_broadcast_ip)), REMOTE_PORT.into())
+            .expect("dual-stack connect to broadcast should succeed with SO_BROADCAST");
+    }
+
     #[ip_test(I)]
     fn test_send_to<I: TestIpExt>() {
         set_logger_for_test();

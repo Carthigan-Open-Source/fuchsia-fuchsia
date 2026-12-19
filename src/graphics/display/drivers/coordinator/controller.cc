@@ -544,6 +544,107 @@ display::DriverBufferCollectionId Controller::GetNextDriverBufferCollectionId() 
   return next_driver_buffer_collection_id_++;
 }
 
+zx::result<> Controller::ImportImage(ClientId client_id, display::ImageId image_id,
+                                     const display::ImageMetadata& image_metadata,
+                                     display::DriverBufferCollectionId driver_buffer_collection_id,
+                                     uint32_t buffer_index) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+  ZX_DEBUG_ASSERT(!unbinding_);
+
+  // Allocated before the engine call, so posting the completion task cannot
+  // fail for lack of memory while a client waits for the reply. The callback
+  // below fits in `ImportImageCallback`'s inline storage.
+  fbl::AllocChecker alloc_checker;
+  auto completion_task_state = fbl::make_unique_checked<DisplayTaskState>(&alloc_checker);
+  if (!alloc_checker.check()) {
+    fdf::error("Failed to allocate memory for ImportImage completion task");
+    return zx::error(ZX_ERR_NO_MEMORY);
+  }
+
+  ++outstanding_imports_by_collection_[driver_buffer_collection_id].count;
+
+  // Capturing `this` is safe, because `engine_driver_client_` drops outstanding
+  // callbacks when it is destroyed, and the Controller outlives the driver
+  // dispatcher, which drops pending tasks when it shuts down.
+  engine_driver_client_->ImportImage(
+      image_metadata, driver_buffer_collection_id, buffer_index,
+      [this, client_id, image_id, driver_buffer_collection_id,
+       completion_task_state =
+           std::move(completion_task_state)](zx::result<display::DriverImageId> result) mutable {
+        // The callback may run on an engine driver thread, while the engine
+        // driver waits for it to return.
+        //
+        // TODO(https://fxbug.dev/438325925): Remove the PostTask after this call
+        // is guaranteed not to block an engine driver thread.
+        zx::result<> post_task_result = display::PostTask<kDisplayTaskTargetSize>(
+            std::move(completion_task_state), *driver_dispatcher()->async_dispatcher(),
+            [this, client_id, image_id, driver_buffer_collection_id, result]() {
+              OnImportImageComplete(client_id, image_id, driver_buffer_collection_id, result);
+            });
+        if (post_task_result.is_error()) {
+          // The driver dispatcher is shutting down, so `PrepareStop()` has
+          // already closed all client connections.
+          fdf::error("Failed to dispatch ImportImage completion task: {}", post_task_result);
+        }
+      });
+  return zx::ok();
+}
+
+void Controller::OnImportImageComplete(
+    ClientId client_id, display::ImageId image_id,
+    display::DriverBufferCollectionId driver_buffer_collection_id,
+    zx::result<display::DriverImageId> result) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+
+  if (unbinding_) {
+    // `PrepareStop()` has run, after which the coordinator stops tracking
+    // engine driver resources, as it does for displayed images. The engine
+    // driver keeps the image and the buffer collection; this assumes that the
+    // engine driver is torn down with the coordinator. Driver stop does not
+    // wait for outstanding imports, so a stalled import cannot block it.
+    return;
+  }
+
+  Client* client = clients_.FindClientById(client_id);
+  if (client != nullptr) {
+    client->OnImportImageComplete(image_id, result);
+  } else if (result.is_ok()) {
+    // The client disconnected while the import was outstanding.
+    engine_driver_client_->ReleaseImage(result.value());
+  }
+
+  auto collection_imports_it = outstanding_imports_by_collection_.find(driver_buffer_collection_id);
+  ZX_ASSERT(collection_imports_it != outstanding_imports_by_collection_.end());
+  ZX_DEBUG_ASSERT(collection_imports_it->second.count > 0);
+  --collection_imports_it->second.count;
+  if (collection_imports_it->second.count == 0) {
+    const bool release_deferred = collection_imports_it->second.release_deferred;
+    outstanding_imports_by_collection_.erase(collection_imports_it);
+    if (release_deferred) {
+      ReleaseDriverBufferCollection(driver_buffer_collection_id);
+    }
+  }
+}
+
+void Controller::ReleaseDriverBufferCollection(
+    display::DriverBufferCollectionId driver_buffer_collection_id) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+
+  auto collection_imports_it = outstanding_imports_by_collection_.find(driver_buffer_collection_id);
+  if (collection_imports_it != outstanding_imports_by_collection_.end()) {
+    ZX_DEBUG_ASSERT(!collection_imports_it->second.release_deferred);
+    collection_imports_it->second.release_deferred = true;
+    return;
+  }
+
+  zx::result<> result = engine_driver_client_->ReleaseBufferCollection(driver_buffer_collection_id);
+  if (result.is_error()) {
+    // TODO(https://fxbug.dev/42180237): Consider handling the error instead of ignoring it.
+    fdf::warn("Failed to release buffer collection {} on driver: {}",
+              driver_buffer_collection_id.value(), result.status_string());
+  }
+}
+
 void Controller::OpenCoordinator(OpenCoordinatorRequestView request,
                                  OpenCoordinatorCompleter::Sync& completer) {
   ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());

@@ -18,7 +18,7 @@ hlcpp_visibility = [
   # FIDL implementation, tests, examples.
   "//build/bazel/rules/fidl/*",
   "//examples/fidl/fuchsia.examples:*",
-  "//sdk/ctf/tests/pkg/fidl/cpp:*",
+  "//sdk/lib/fidl/hlcpp/tests/*",
   "//src/lib/fostr/*",
   "//src/sys/fuzzing/fidl:*",
   "//src/testing/fidl/*",
@@ -66,7 +66,6 @@ hlcpp_visibility = [
   "//src/camera/bin/factory_cli:camera_factory_cli_bin",
   "//src/camera/bin/sensor_cli:*",
   "//src/camera/bin/usb_device:*",
-  "//src/camera/bin/virtual_camera:*",
   "//src/camera/drivers/controller/*",
   "//src/camera/drivers/sensors/imx227:*",
   "//src/camera/drivers/usb_video/uvc-tester:bin",

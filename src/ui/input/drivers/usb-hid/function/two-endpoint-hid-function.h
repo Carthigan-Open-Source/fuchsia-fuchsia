@@ -20,9 +20,8 @@
 
 #include <fbl/condition_variable.h>
 #include <usb-endpoint/usb-endpoint-client.h>
+#include <usb/descriptors.h>
 #include <usb/hid.h>
-#include <usb/request-cpp.h>
-#include <usb/usb.h>
 
 namespace two_endpoint_hid_function {
 
@@ -61,9 +60,9 @@ class FakeUsbHidFunction
   std::vector<uint8_t> report_;
 
   struct fake_usb_hid_descriptor_t {
-    usb_interface_descriptor_t interface;
-    usb_endpoint_descriptor_t interrupt_in;
-    usb_endpoint_descriptor_t interrupt_out;
+    usb_interface_info_descriptor_t interface;
+    usb_endpoint_info_descriptor_t interrupt_in;
+    usb_endpoint_info_descriptor_t interrupt_out;
     usb_hid_descriptor_t hid_descriptor;
   } __PACKED;
 

@@ -609,6 +609,7 @@ mod tests {
 
     #[test]
     fn test_device_descriptor_from() {
+        #[allow(clippy::needless_update)]
         let fidl_desc = fidl_input_report::DeviceDescriptor {
             device_information: Some(fidl_input_report::DeviceInformation {
                 vendor_id: Some(0x1234),
@@ -661,6 +662,7 @@ mod tests {
                     buttons: Some(vec![fidl_input_report::ConsumerControlButton::VolumeUp]),
                 }),
             }),
+            ..Default::default()
         };
         let desc = DeviceDescriptor::from(fidl_desc);
         assert_eq!(desc.device_information.unwrap().vendor_id, Some(0x1234));

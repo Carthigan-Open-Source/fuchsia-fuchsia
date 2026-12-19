@@ -33,10 +33,10 @@ fx_cc_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//visibility:private"],
     deps = [
-        "//sdk/ctf/tests/pkg/fidl/cpp:handle_util",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/fidl",
+        "//sdk/lib/fidl/hlcpp/tests:handle_util",
         "//zircon/system/ulib/perftest",
         "//zircon/system/ulib/sync:sync-cpp",
     ],

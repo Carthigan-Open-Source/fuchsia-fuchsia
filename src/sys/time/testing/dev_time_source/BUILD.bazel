@@ -67,4 +67,8 @@ fx_package(
     package_name = "dev_time_source",
     testonly = True,
     components = [":component"],
+    visibility = [
+        "//src/starnix/tests:starnix_test_subpackages_users",
+        "//src/sys/time/timekeeper:__pkg__",
+    ],
 )

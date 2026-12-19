@@ -10,7 +10,6 @@ License File: libkeyutils/NOTICE
 License File: libnetutils/NOTICE
 License File: libsync/NOTICE
 License File: run-as/NOTICE
-Non-License File: MODULE_LICENSE_APACHE2
 
 Description:
   Android system core libraries and utilities.

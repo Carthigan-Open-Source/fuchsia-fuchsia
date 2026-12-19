@@ -16,7 +16,9 @@ mod allocator;
 mod boxed;
 
 pub use allocator::{AllocError, Allocator, DefaultAllocator, NoOpAllocator, PinSafeAllocator};
-pub use boxed::Box;
+pub use boxed::{
+    Box, BoxExt, BoxInExt, BoxSliceExt, BoxSliceInExt, BoxUninitSliceExt, PinInitError, prelude,
+};
 
 /// Fallible allocation matching standard alloc interface.
 ///
@@ -190,5 +192,112 @@ mod tests {
             assert!(slice.iter().all(|&b| b == 0));
             crate::dealloc(ptr.as_ptr(), layout);
         }
+    }
+}
+
+/// Tests of the extension traits through `kalloc`'s public interface only.
+#[cfg(test)]
+mod prelude_tests {
+    use crate::prelude::*;
+    use crate::{AllocError, Box, DefaultAllocator, PinInitError};
+    use core::convert::Infallible;
+    use core::mem::MaybeUninit;
+
+    #[pin_init::pin_data]
+    struct Pinned {
+        value: u32,
+        #[pin]
+        _pin: core::marker::PhantomPinned,
+    }
+
+    fn pinned(value: u32) -> impl pin_init::PinInit<Pinned> {
+        pin_init::pin_init!(Pinned { value, _pin: core::marker::PhantomPinned })
+    }
+
+    #[test]
+    fn test_box_ext() {
+        assert_eq!(*Box::try_new(7u32).unwrap(), 7);
+        assert_eq!(Box::try_pin_init(pinned(8)).unwrap().value, 8);
+        let mut uninit = Box::<u32>::try_new_uninit().unwrap();
+        uninit.write(9);
+        // SAFETY: The value was written above.
+        assert_eq!(*unsafe { uninit.assume_init() }, 9);
+        let zeroed = Box::<u32>::try_new_zeroed().unwrap();
+        // SAFETY: All zeroes is a valid `u32`.
+        assert_eq!(*unsafe { zeroed.assume_init() }, 0);
+    }
+
+    #[test]
+    fn test_box_in_ext() {
+        assert_eq!(*Box::try_new_in(7u32, DefaultAllocator).unwrap(), 7);
+        assert_eq!(Box::try_pin_init_in(pinned(8), DefaultAllocator).unwrap().value, 8);
+        let mut uninit = Box::<u32, _>::try_new_uninit_in(DefaultAllocator).unwrap();
+        uninit.write(9);
+        // SAFETY: The value was written above.
+        assert_eq!(*unsafe { uninit.assume_init() }, 9);
+        let zeroed = Box::<u32, _>::try_new_zeroed_in(DefaultAllocator).unwrap();
+        // SAFETY: All zeroes is a valid `u32`.
+        assert_eq!(*unsafe { zeroed.assume_init() }, 0);
+    }
+
+    #[test]
+    fn test_box_slice_ext() {
+        assert_eq!(Box::<[u32]>::try_new_uninit_slice(3).unwrap().len(), 3);
+        assert_eq!(Box::<[u32]>::try_new_zeroed_slice(4).unwrap().len(), 4);
+        let from_fn = Box::<[usize]>::try_from_fn::<AllocError, _>(3, |i| Ok(i * 2)).unwrap();
+        assert_eq!(&*from_fn, &[0, 2, 4]);
+        let cloned = Box::<[u32]>::try_clone_from_slice(&[1, 2, 3]).unwrap();
+        assert_eq!(&*cloned, &[1, 2, 3]);
+        assert_eq!(&*Box::<[u32]>::try_new_zeroed_init_slice(2).unwrap(), &[0, 0]);
+        assert_eq!(&*Box::<[u32]>::try_new_default_slice(2).unwrap(), &[0, 0]);
+        let pinned = Box::<[Pinned]>::try_pin_init_slice(2, || pinned(5)).unwrap();
+        assert_eq!(pinned.len(), 2);
+        assert!(pinned.iter().all(|p| p.value == 5));
+    }
+
+    #[test]
+    fn test_box_slice_in_ext() {
+        assert_eq!(Box::<[u32], _>::try_new_uninit_slice_in(3, DefaultAllocator).unwrap().len(), 3);
+        assert_eq!(Box::<[u32], _>::try_new_zeroed_slice_in(4, DefaultAllocator).unwrap().len(), 4);
+        let from_fn =
+            Box::<[usize], _>::try_from_fn_in::<AllocError, _>(3, DefaultAllocator, |i| Ok(i * 2))
+                .unwrap();
+        assert_eq!(&*from_fn, &[0, 2, 4]);
+        let cloned =
+            Box::<[u32], _>::try_clone_from_slice_in(&[1, 2, 3], DefaultAllocator).unwrap();
+        assert_eq!(&*cloned, &[1, 2, 3]);
+        assert_eq!(
+            &*Box::<[u32], _>::try_new_zeroed_init_slice_in(2, DefaultAllocator).unwrap(),
+            &[0, 0]
+        );
+        assert_eq!(
+            &*Box::<[u32], _>::try_new_default_slice_in(2, DefaultAllocator).unwrap(),
+            &[0, 0]
+        );
+        let pinned =
+            Box::<[Pinned], _>::try_pin_init_slice_in(2, || pinned(5), DefaultAllocator).unwrap();
+        assert!(pinned.iter().all(|p| p.value == 5));
+    }
+
+    #[test]
+    fn test_box_uninit_slice_ext() {
+        let mut b: Box<[MaybeUninit<u32>]> = Box::<[u32]>::try_new_uninit_slice(2).unwrap();
+        Box::try_grow(&mut b, 4).unwrap();
+        assert_eq!(b.len(), 4);
+        // SAFETY: No element is initialized, so none is dropped by the shrink.
+        unsafe { Box::try_shrink(&mut b, 1).unwrap() };
+        assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn test_pin_init_error() {
+        assert_eq!(<Infallible as PinInitError>::from_alloc_error(AllocError), AllocError);
+        assert_eq!(AllocError.into_error(), AllocError);
+        let status = zx_status::Status::INVALID_ARGS;
+        assert_eq!(status.into_error(), zx_status::Status::INVALID_ARGS);
+        assert_eq!(
+            <zx_status::Status as PinInitError>::from_alloc_error(AllocError),
+            zx_status::Status::NO_MEMORY
+        );
     }
 }

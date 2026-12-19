@@ -3,39 +3,8 @@
 # found in the LICENSE file.
 
 import("//build/cpp/extract_imported_symbols.gni")
-import("//build/cpp/library_headers.gni")
 import("//build/cpp/verify_imported_symbols.gni")
 import("//build/cpp/verify_public_symbols.gni")
-
-# This is a header-only library that provides type safe C++ wrappers around the
-# zxio_create_with_type() entry point.
-library_headers("create_with_type") {
-  headers = [ "lib/zxio/cpp/create_with_type.h" ]
-
-  public_deps = [
-    ":headers",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-shared_library("zxio_standalone") {
-  visibility = [ ":*" ]
-
-  public_deps = [ ":zxio" ]
-
-  configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
-
-  version_script = "zxio_standalone.ld"
-  inputs = [ version_script ]
-  ldflags =
-      [ "-Wl,--version-script=" + rebase_path(version_script, root_build_dir) ]
-}
-
-static_library("zxio_static") {
-  public_deps = [ ":zxio" ]
-  public_configs = [ "//build/config/fuchsia:dynamic_cpp_standard_library" ]
-}
 
 shared_out_dir =
     get_label_info(":zxio_standalone($shlib_toolchain)", "root_out_dir")
@@ -171,7 +140,6 @@ source_set("zxio") {
     "socket_address.cc",
     "transferable.cc",
     "transitional.cc",
-    "vector.h",
     "vmo.cc",
     "zxio.cc",
   ]
@@ -203,4 +171,36 @@ source_set("zxio") {
   ]
   visibility = [ "*" ]
   public_deps = [ ":headers" ]
+}
+
+library_headers("create_with_type") {
+  public = [ "include/lib/zxio/cpp/create_with_type.h" ]
+  include_dir = "include"
+  visibility = [
+    ":*",
+    "//sdk/lib/zxio/*",
+  ]
+  public_deps = [
+    ":headers",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+shared_library("zxio_standalone") {
+  configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/zxio/tests:*",
+  ]
+  public_deps = [ ":zxio" ]
+  inputs = [ "zxio_standalone.ld" ]
+  ldflags = [ "-Wl,--version-script=" +
+              rebase_path("zxio_standalone.ld", root_build_dir) ]
+}
+
+static_library("zxio_static") {
+  public_configs = [ "//build/config/fuchsia:dynamic_cpp_standard_library" ]
+  visibility = [ "//*" ]
+  public_deps = [ ":zxio" ]
 }

@@ -2,6 +2,24 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -13,4 +31,278 @@ exports_files(
         "//src/starnix:__subpackages__",
         "//src/starnix/tests:__pkg__",
     ],
+)
+
+_SAG_SOURCES = [
+    "src/activity_governor_request_frontend.rs",
+    "src/cpu_element_manager.rs",
+    "src/cpu_manager.rs",
+    "src/events.rs",
+    "src/main.rs",
+    "src/power_observability.rs",
+    "src/system_activity_governor.rs",
+]
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "system-activity-governor",
+    includes = [
+        "meta/system-activity-governor.shard.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/system-activity-governor.cml",
+)
+
+fx_component_manifest(
+    name = "manifest_fake_time",
+    component_name = "system-activity-governor-fake-time",
+    includes = [
+        "meta/system-activity-governor.shard.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+        "//src/lib/fake-clock/lib:client.shard",
+    ],
+    manifest = "meta/system-activity-governor-fake-time.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "sag_config",
+    cm_label = ":manifest",
+)
+
+rustc_binary(
+    name = "bin",
+    srcs = _SAG_SOURCES,
+    binary_name = "system_activity_governor",
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+        "//third_party/rust_crates/vendor:strum_macros",
+    ],
+    deps = [
+        ":sag_config",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_rust",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+        "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_rust",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+        "//sdk/fidl/fuchsia.power.cpu.manager:fuchsia.power.cpu.manager_rust",
+        "//sdk/fidl/fuchsia.power.observability:fuchsia.power.observability_rust",
+        "//sdk/fidl/fuchsia.power.suspend:fuchsia.power.suspend_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/lib/power/state_recorder/rust",
+        "//sdk/lib/scheduler/rust",
+        "//sdk/rust/zx",
+        "//src/lib/async-utils",
+        "//src/lib/diagnostics/inspect/contrib/rust:fuchsia-inspect-contrib",
+        "//src/lib/diagnostics/inspect/format/rust:lib",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/trace/rust:trace",
+        "//src/lib/trace/rust:trace-provider",
+        "//src/power/broker/client",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:async-lock",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:strum",
+    ],
+)
+
+# Unit tests for `bin`, built by bazel2gn as the GN target `bin_test`.
+rustc_test(
+    name = "bin_test",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate = ":bin",
+    crate_name = "system_activity_governor_bin_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/test_util",
+    ],
+)
+
+rustc_binary(
+    name = "bin_with_fake_time",
+    testonly = True,
+    srcs = _SAG_SOURCES,
+    binary_name = "system_activity_governor_fake_time",
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    link_deps = ["//src/lib/fake-clock/lib:lib_with_utc"],
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+        "//third_party/rust_crates/vendor:strum_macros",
+    ],
+    deps = [
+        ":sag_config",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_rust",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+        "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_rust",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+        "//sdk/fidl/fuchsia.power.cpu.manager:fuchsia.power.cpu.manager_rust",
+        "//sdk/fidl/fuchsia.power.observability:fuchsia.power.observability_rust",
+        "//sdk/fidl/fuchsia.power.suspend:fuchsia.power.suspend_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/lib/power/state_recorder/rust",
+        "//sdk/lib/scheduler/rust",
+        "//sdk/rust/zx",
+        "//src/lib/async-utils",
+        "//src/lib/diagnostics/inspect/contrib/rust:fuchsia-inspect-contrib",
+        "//src/lib/diagnostics/inspect/format/rust:lib",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/trace/rust:trace",
+        "//src/lib/trace/rust:trace-provider",
+        "//src/power/broker/client",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:async-lock",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:strum",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "system_activity_governor",
+)
+
+fx_packaged_binary(
+    name = "bin_with_fake_time_packaged",
+    testonly = True,
+    binary = ":bin_with_fake_time",
+    binary_name = "system_activity_governor_fake_time",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    visibility = [
+        "//src/developer/forensics/exceptions/tests:__pkg__",
+        "//src/power/bench/power_framework:__pkg__",
+        "//src/power/system-activity-governor-controller/tests:__pkg__",
+        "//src/power/system-activity-governor/fake:__pkg__",
+        "//src/power/system-activity-governor/integration/testing/realm-factory:__pkg__",
+    ],
+    deps = [":bin_packaged"],
+)
+
+fx_component(
+    name = "component_fake_time",
+    testonly = True,
+    compiled_manifest = ":manifest_fake_time",
+    visibility = [
+        "//src/power/system-activity-governor/integration/testing/realm-factory:__pkg__",
+    ],
+    deps = [":bin_with_fake_time_packaged"],
+)
+
+# GN still defines `fuchsia_package("package")` and the `config-*`
+# `fuchsia_package_with_single_component()` targets above the sentinel for GN
+# package/subpackage consumers and the assembly bridge.
+fx_package(
+    name = "package",
+    package_name = "system-activity-governor",
+    components = [":component"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//examples/power/wake_lease:__subpackages__",
+        "//src/starnix:__subpackages__",
+    ],
+)
+
+fx_component_manifest(
+    name = "config-no-suspender_manifest",
+    component_name = "config-no-suspender",
+    includes = [
+        "meta/config-long-wake-lease-timeout.cml",
+        "meta/config-suspend-failures.cml",
+    ],
+    manifest = "meta/config-no-suspender.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "config-no-suspender_component",
+    compiled_manifest = ":config-no-suspender_manifest",
+)
+
+fx_package(
+    name = "config-no-suspender",
+    components = [":config-no-suspender_component"],
+    visibility = [
+        "//examples/power/wake_lease:__subpackages__",
+        "//src/developer/forensics/exceptions/tests:__pkg__",
+        "//src/power:__subpackages__",
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_component_manifest(
+    name = "config-use-suspender_manifest",
+    component_name = "config-use-suspender",
+    includes = [
+        "meta/config-long-wake-lease-timeout.cml",
+        "meta/config-suspend-failures.cml",
+    ],
+    manifest = "meta/config-use-suspender.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "config-use-suspender_component",
+    compiled_manifest = ":config-use-suspender_manifest",
+)
+
+fx_package(
+    name = "config-use-suspender",
+    components = [":config-use-suspender_component"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/connectivity/network/tests/integration:__pkg__",
+        "//src/power/testing/client:__pkg__",
+        "//src/starnix:__subpackages__",
+    ],
+)
+
+fx_component_manifest(
+    name = "config-wait-for-token_manifest",
+    component_name = "config-wait-for-token",
+    manifest = "meta/config-wait-for-token.cml",
+)
+
+# @bazel2gn:skip
+fx_component(
+    name = "config-wait-for-token_component",
+    compiled_manifest = ":config-wait-for-token_manifest",
+)
+
+fx_package(
+    name = "config-wait-for-token",
+    components = [":config-wait-for-token_component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_unittest_package(
+    name = "system-activity-governor-unittests",
+    unit_tests = [":bin_test"],
 )

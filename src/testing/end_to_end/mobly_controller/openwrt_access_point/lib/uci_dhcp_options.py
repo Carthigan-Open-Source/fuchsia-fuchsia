@@ -5,14 +5,26 @@
 
 import dataclasses
 from collections.abc import Mapping
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 
 class UciDhcpOptions(TypedDict, total=False):
     """Typed dictionary for OpenWrt UCI `config dhcp` section options."""
 
+    dhcp_option: list[str]
+    """DHCP options advertised to clients (`uci add_list dhcp.<section>.dhcp_option`). An option code with no value (e.g., `"3"`, `"6"`) omits that default option."""
+
     dhcp_option_force: list[str]
     """Unconditional DHCP options sent regardless of client request (`uci add_list dhcp.<section>.dhcp_option_force`)."""
+
+    ra: Literal["server", "relay", "hybrid", "disabled"]
+    """IPv6 Router Advertisement mode (`"server"`, `"relay"`, `"hybrid"`, or `"disabled"`)."""
+
+    dhcpv6: Literal["server", "relay", "hybrid", "disabled"]
+    """DHCPv6 service mode (`"server"`, `"relay"`, `"hybrid"`, or `"disabled"`)."""
+
+    ndp: Literal["relay", "hybrid", "disabled"]
+    """NDP proxy mode (`"relay"`, `"hybrid"`, or `"disabled"`)."""
 
 
 class UciDnsmasqOptions(TypedDict, total=False):

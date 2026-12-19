@@ -43,6 +43,7 @@ if (is_fuchsia) {
       ":*",
       "//src/devices/block/bin:*",
       "//src/devices/block/drivers/ufs/test/e2e:*",
+      "//src/devices/usb/drivers/xhci/tests/e2e:*",
     ]
     deps = [
       "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",

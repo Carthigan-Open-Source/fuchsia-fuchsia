@@ -51,6 +51,65 @@ TEST(VulkanUtils, ClipToRect) {
   EXPECT_EQ(rect, copy);
 }
 
+TEST(VulkanUtils, ClipToRectDisjointAndNegativeOffset) {
+  const vk::Rect2D clipper{{0, 0}, {128, 128}};
+
+  // Disjoint right.
+  vk::Rect2D rect{{200, 0}, {10, 10}};
+  impl::ClipToRect(&rect, clipper);
+  EXPECT_EQ(rect, vk::Rect2D({0, 0}, {0, 0}));
+
+  // Disjoint bottom.
+  rect = vk::Rect2D({0, 200}, {10, 10});
+  impl::ClipToRect(&rect, clipper);
+  EXPECT_EQ(rect, vk::Rect2D({0, 0}, {0, 0}));
+
+  // Disjoint negative-x (guards against signed+unsigned wraparound).
+  rect = vk::Rect2D({-20, 0}, {10, 10});
+  impl::ClipToRect(&rect, clipper);
+  EXPECT_EQ(rect, vk::Rect2D({0, 0}, {0, 0}));
+
+  // Disjoint negative-y (guards against signed+unsigned wraparound).
+  rect = vk::Rect2D({0, -20}, {10, 10});
+  impl::ClipToRect(&rect, clipper);
+  EXPECT_EQ(rect, vk::Rect2D({0, 0}, {0, 0}));
+
+  // Partially overlapping negative offset.
+  rect = vk::Rect2D({-20, -10}, {30, 25});
+  impl::ClipToRect(&rect, clipper);
+  EXPECT_EQ(rect, vk::Rect2D({0, 0}, {10, 15}));
+
+  // Partially overlapping past right and bottom.
+  rect = vk::Rect2D({100, 110}, {50, 50});
+  impl::ClipToRect(&rect, clipper);
+  EXPECT_EQ(rect, vk::Rect2D({100, 110}, {28, 18}));
+
+  // Non-zero clipper offset `[10, 138) x [20, 148)`: disjoint, edge-touching, and zero-extent
+  // interior rects must clamp to `clipper.offset` with `{0, 0}` extent.
+  const vk::Rect2D offset_clipper{{10, 20}, {128, 128}};
+  const vk::Rect2D expected_empty{{10, 20}, {0, 0}};
+  const vk::Rect2D kEmptyCases[] = {
+      // Disjoint on all four sides.
+      {{0, 30}, {5, 10}},
+      {{200, 30}, {10, 10}},
+      {{20, 5}, {10, 10}},
+      {{20, 200}, {10, 10}},
+      // Edge-touching (`max_x == min_x` or `max_y == min_y`).
+      {{0, 30}, {10, 10}},
+      {{138, 30}, {10, 10}},
+      {{20, 10}, {10, 10}},
+      {{20, 148}, {10, 10}},
+      // Zero-width and zero-height interior rects.
+      {{50, 60}, {0, 20}},
+      {{50, 60}, {20, 0}},
+  };
+  for (const vk::Rect2D& input : kEmptyCases) {
+    rect = input;
+    impl::ClipToRect(&rect, offset_clipper);
+    EXPECT_EQ(rect, expected_empty);
+  }
+}
+
 TEST(VulkanUtils, GetMemoryTypeIndices) {
   vk::PhysicalDeviceMemoryProperties properties;
 

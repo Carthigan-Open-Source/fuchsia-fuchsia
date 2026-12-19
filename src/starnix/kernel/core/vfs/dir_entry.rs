@@ -384,6 +384,9 @@ impl DirEntry {
             if info.uid != current_task.current_creds().fsuid {
                 security::check_task_capable(current_task, CAP_FOWNER)?;
             }
+            if self.node.fs().has_permanent_entries() && children.has_live_children() {
+                return error!(ENOTEMPTY);
+            }
             info.casefold = casefold;
             Ok(())
         })?;
@@ -2180,6 +2183,19 @@ impl DirEntryChildren {
         self.entries.range(range).filter_map(|(k, v)| Some((k, v.as_positive()?)))
     }
 
+    /// Returns true if any cached positive child entry still has a live strong reference.
+    ///
+    /// In `CacheMode::Permanent` filesystems, live children are retained until unlinked, whereas
+    /// stale or dropped entries have `strong_count() == 0`.
+    ///
+    /// Callers hold the parent's `children` write lock, so this checks `strong_count()` instead of
+    /// calling `upgrade()`: upgrading could acquire and drop the last [`DirEntryHandle`] while
+    /// holding the write lock, whose `Drop` re-acquires the parent's `children` write lock and
+    /// would deadlock.
+    fn has_live_children(&self) -> bool {
+        self.iter().any(|(_, weak)| weak.strong_count() > 0)
+    }
+
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -2483,12 +2499,31 @@ impl<'a> DirEntryLockedChildren<'a> {
             self.entry.node.fscrypt_unlocked_since(&self.entry.node.info(), &parent_key_gen_before);
         let parent_uncached = self.entry.is_uncached();
 
+        let is_nokey_lookup = !parent_unlocked_before
+            || (matches!(status, CreationStatus::Existed) && !parent_unlocked);
         let reusable_dir = if node_mode.is_dir() && !parent_uncached {
-            let canonical = node.canonical_dir_entry.lock();
-            if std::ptr::eq(canonical.parent.as_ptr(), Arc::as_ptr(self.entry)) {
-                canonical.entry.upgrade()
-            } else {
-                None
+            let candidate = {
+                let canonical = node.canonical_dir_entry.lock();
+                if std::ptr::eq(canonical.parent.as_ptr(), Arc::as_ptr(self.entry)) {
+                    canonical.entry.upgrade()
+                } else {
+                    None
+                }
+            };
+            // Only splice canonical directory entries across fscrypt NO_KEY transitions
+            // (unlock/relock). Outside NO_KEY transitions (for example, an external same-parent
+            // rename on an uncached mount), reusing the entry would silently relocate it and any
+            // attached submounts onto the new name instead of letting revalidation evict the
+            // stale entry. Defer dropping any rejected entry while holding `self.children` so
+            // `DirEntry::drop` cannot re-enter `internal_remove_child` if the last external
+            // reference vanished concurrently.
+            match candidate {
+                Some(entry) if entry.has_nokey_name() || is_nokey_lookup => Some(entry),
+                Some(rejected) => {
+                    DirEntry::drop_deferred(rejected);
+                    None
+                }
+                None => None,
             }
         } else {
             None
@@ -2525,9 +2560,7 @@ impl<'a> DirEntryLockedChildren<'a> {
         if parent_uncached {
             child.raise_flags(DirEntryFlags::IS_EVICTED);
         }
-        if !parent_unlocked_before
-            || (matches!(status, CreationStatus::Existed) && !parent_unlocked)
-        {
+        if is_nokey_lookup {
             child.raise_flags(DirEntryFlags::NO_KEY);
         } else {
             child.lower_flags(DirEntryFlags::NO_KEY);
@@ -3039,6 +3072,85 @@ mod tests {
             assert!(sub.read_children().is_casefold());
             assert!(sub.node.info().casefold);
             assert!(sub.children.read().is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dir_entry_set_casefold_permanent_non_empty() {
+        spawn_kernel_and_run(async |current_task| {
+            // `CountingTestFs` enables casefold support while leaving `FsNodeOps::update_attributes`
+            // as a no-op, so this directly tests `DirEntry::set_casefold`'s `CacheMode::Permanent`
+            // non-empty guard.
+            let (fs, _) = create_counting_fs_with_options(
+                current_task,
+                CacheMode::Permanent,
+                CountingTestFs::default(),
+            );
+            assert!(fs.has_permanent_entries());
+            let root = Namespace::new(fs).root();
+            let dir = root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            let child = dir
+                .create_node(current_task, "Child".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Child");
+            // Drop the caller handle; `CacheMode::Permanent` retains the child entry.
+            drop(child);
+
+            // An unprivileged non-owner must still receive `EPERM` rather than `ENOTEMPTY` on a
+            // non-empty permanent-cache directory.
+            let unprivileged_creds = Credentials::with_ids(1000, 1000).into();
+            let err = current_task
+                .override_creds(unprivileged_creds, || dir.entry.set_casefold(current_task, true));
+            assert_eq!(err, error!(EPERM));
+            assert!(!dir.entry.read_children().is_casefold());
+            assert!(!dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("Child".into()).is_some());
+
+            assert_eq!(dir.entry.set_casefold(current_task, true), error!(ENOTEMPTY));
+            assert!(!dir.entry.read_children().is_casefold());
+            assert!(!dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("Child".into()).is_some());
+
+            // Even if `info.casefold` already matches the requested value while
+            // `DirEntryFlags::CASEFOLD` is out of sync, `set_casefold` must not clear `children`
+            // or flip `DirEntryFlags::CASEFOLD` while a live child exists.
+            dir.entry.node.update_info(|info| info.casefold = true);
+            assert_eq!(dir.entry.set_casefold(current_task, true), error!(ENOTEMPTY));
+            assert!(!dir.entry.read_children().is_casefold());
+            assert!(dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("Child".into()).is_some());
+            dir.entry.node.update_info(|info| info.casefold = false);
+
+            // Unlinking the child allows enabling casefolding; inserting a new live child blocks
+            // disabling it (both normally and when `info.casefold` is out of sync).
+            dir.unlink(
+                current_task,
+                "Child".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink Child");
+            assert_eq!(dir.entry.set_casefold(current_task, true), Ok(()));
+            assert!(dir.entry.read_children().is_casefold());
+            assert!(dir.entry.node.info().casefold);
+
+            let child2 = dir
+                .create_node(current_task, "Child2".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Child2");
+            drop(child2);
+
+            assert_eq!(dir.entry.set_casefold(current_task, false), error!(ENOTEMPTY));
+            assert!(dir.entry.read_children().is_casefold());
+            assert!(dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("child2".into()).is_some());
+
+            dir.entry.node.update_info(|info| info.casefold = false);
+            assert_eq!(dir.entry.set_casefold(current_task, false), error!(ENOTEMPTY));
+            assert!(dir.entry.read_children().is_casefold());
+            assert!(!dir.entry.node.info().casefold);
+            assert!(dir.entry.read_children().get("child2".into()).is_some());
         })
         .await;
     }
@@ -6644,6 +6756,44 @@ mod tests {
                 errno!(ENOENT)
             );
             assert_eq!(lookups.load(Ordering::SeqCst), n, "miss should have been cached");
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_get_or_create_child_does_not_splice_unlocked_dir() {
+        spawn_kernel_and_run(async |current_task| {
+            let (_fs, root) = create_permanent_counting_fs(current_task);
+            let orig = root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            assert!(!orig.entry.has_nokey_name());
+            {
+                let canonical = orig.entry.node.canonical_dir_entry.lock();
+                assert_eq!(
+                    canonical.entry.upgrade().as_ref().map(Arc::as_ptr),
+                    Some(Arc::as_ptr(&orig.entry))
+                );
+            }
+
+            // Simulate an external same-parent rename where lookup returns the same unlocked
+            // directory node under a new name without an fscrypt NO_KEY transition.
+            dir_entries(&root.entry.node).lock().insert("dir.001".into(), orig.entry.node.clone());
+            let renamed = root
+                .lookup_child(current_task, &mut LookupContext::default(), "dir.001".into())
+                .expect("lookup dir.001");
+
+            assert!(Arc::ptr_eq(&renamed.entry.node, &orig.entry.node));
+            assert!(!Arc::ptr_eq(&renamed.entry, &orig.entry));
+            {
+                let scope = RcuReadScope::new();
+                assert_eq!(orig.entry.local_name(&scope), "dir");
+                assert_eq!(renamed.entry.local_name(&scope), "dir.001");
+            }
+            let orig_again = root
+                .lookup_child(current_task, &mut LookupContext::default(), "dir".into())
+                .expect("existing entry remains cached under original name");
+            assert!(Arc::ptr_eq(&orig_again.entry, &orig.entry));
         })
         .await;
     }

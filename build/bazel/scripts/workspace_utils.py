@@ -639,6 +639,7 @@ def record_fuchsia_workspace(
     )
 
     _record_abseil_cpp_repository(generated, fuchsia_dir)
+    _record_zlib_repository(generated, fuchsia_dir)
 
 
 def _record_abseil_cpp_repository(
@@ -695,7 +696,7 @@ def _record_abseil_cpp_repository(
             "@platforms//os:fuchsia": [
                 "@@//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
                 "@@//sdk/lib/async-loop:async-loop-cpp",
-                "@@//sdk/lib/fdio",
+                "@@//sdk/lib/fdio:directory_headers",
             ],
             "//conditions:default": [],
         },
@@ -710,6 +711,36 @@ def _record_abseil_cpp_repository(
                 )
             else:
                 generated.record_symlink(dst_path, src_dir / name)
+
+
+def _record_zlib_repository(
+    generated: GeneratedWorkspaceFiles,
+    fuchsia_dir: Path,
+) -> None:
+    """Record the @zlib repository in workspace/fuchsia_build_generated/zlib.
+
+    Overlay //third_party/zlib/BUILD.bazel with Fuchsia's checked-in
+    //build/bazel/zlib.BUILD.bazel so @zlib builds libz.so as a shared library
+    on Fuchsia and a static library on host/default, while symlinking all other
+    entries directly to //third_party/zlib.
+    """
+    zlib_src = fuchsia_dir / "third_party" / "zlib"
+    if not zlib_src.exists():
+        return
+
+    zlib_build_overlay = fuchsia_dir / "build" / "bazel" / "zlib.BUILD.bazel"
+    assert (
+        zlib_build_overlay.exists()
+    ), f"Expected @zlib overlay BUILD file not found at {zlib_build_overlay}"
+
+    # LINT.IfChange
+    dst_root = "workspace/fuchsia_build_generated/zlib"
+    # LINT.ThenChange(//build/bazel/toplevel.MODULE.bazel)
+    for name in sorted(os.listdir(zlib_src)):
+        if name in (".git", "BUILD.bazel"):
+            continue
+        generated.record_symlink(f"{dst_root}/{name}", zlib_src / name)
+    generated.record_symlink(f"{dst_root}/BUILD.bazel", zlib_build_overlay)
 
 
 def _sync_toplevel_symlinks(

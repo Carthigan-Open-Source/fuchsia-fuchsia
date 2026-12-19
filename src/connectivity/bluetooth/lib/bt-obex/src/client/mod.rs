@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fuchsia_bluetooth::types::Channel;
+use bt_channel::Channel;
 use futures::SinkExt;
 use log::{trace, warn};
 
@@ -91,7 +91,7 @@ impl ConnectionStatus {
 /// Provides an interface for connecting to a remote OBEX server and initiating the operations
 /// specified in OBEX 1.5.
 #[derive(Debug)]
-pub struct ObexClient {
+pub struct ObexClient<C> {
     /// Whether the CONNECT operation has completed.
     connected: ConnectionStatus,
     /// Maximum inbound OBEX packet size in bytes advertised in CONNECT (OBEX v1.5 §3.4.1.4).
@@ -100,13 +100,13 @@ pub struct ObexClient {
     /// negotiated with the peer during CONNECT.
     max_tx_packet_size: u16,
     /// The underlying RFCOMM or L2CAP transport for this OBEX session.
-    transport: ObexTransport,
+    transport: ObexTransport<C>,
 }
 
-impl ObexClient {
-    pub fn new(channel: Channel, type_: TransportType) -> Self {
-        let max_rx_packet_size = max_packet_size_from_transport(channel.max_tx_size());
-        let max_tx_packet_size = u16::try_from(channel.max_tx_size()).unwrap_or(u16::MAX);
+impl<C: Channel> ObexClient<C> {
+    pub fn new(channel: C, type_: TransportType) -> Self {
+        let max_rx_packet_size = max_packet_size_from_transport(channel.max_tx_packet_size());
+        let max_tx_packet_size = u16::try_from(channel.max_tx_packet_size()).unwrap_or(u16::MAX);
         let transport = ObexTransport::new(channel, type_);
         Self {
             connected: ConnectionStatus::default(),
@@ -225,7 +225,7 @@ impl ObexClient {
 
     /// Initializes a GET Operation to retrieve data from the remote OBEX Server.
     /// Returns a `GetOperation` on success, Error if the new operation couldn't be started.
-    pub fn get(&mut self) -> Result<GetOperation<'_>, Error> {
+    pub fn get(&mut self) -> Result<GetOperation<'_, C>, Error> {
         // A GET can only be initiated after the OBEX session is connected.
         if !self.is_connected() {
             return Err(Error::operation(OpCode::Get, "session not connected"));
@@ -239,7 +239,7 @@ impl ObexClient {
 
     /// Initializes a PUT Operation to write data to the remote OBEX Server.
     /// Returns a `PutOperation` on success, Error if the new operation couldn't be started.
-    pub fn put(&mut self) -> Result<PutOperation<'_>, Error> {
+    pub fn put(&mut self) -> Result<PutOperation<'_, C>, Error> {
         // A PUT can only be initiated after the OBEX session is connected.
         if !self.is_connected() {
             return Err(Error::operation(OpCode::Put, "session not connected"));
@@ -294,6 +294,7 @@ mod tests {
     use assert_matches::assert_matches;
     use async_utils::PollExt;
     use fuchsia_async as fasync;
+    use fuchsia_bluetooth::types::Channel;
     use std::pin::pin;
 
     use crate::transport::test_utils::{expect_code, expect_request_and_reply};
@@ -316,7 +317,10 @@ mod tests {
     /// Returns a new ObexClient and the remote end of the transport.
     /// If `connected` is set, returns an ObexClient in the connected state, indicating the
     /// completion of the OBEX CONNECT procedure.
-    fn new_obex_client(connected: ConnectionStatus, transport: Transport) -> (ObexClient, Channel) {
+    fn new_obex_client(
+        connected: ConnectionStatus,
+        transport: Transport,
+    ) -> (ObexClient<Channel>, Channel) {
         let (local, remote) = create_test_channels(transport);
         let mut client = ObexClient::new(local, TransportType::Rfcomm);
         client.set_connection_status(connected);
@@ -758,8 +762,8 @@ mod tests {
     #[fuchsia::test]
     fn client_and_operations_are_send() {
         fn assert_send<T: Send>() {}
-        assert_send::<ObexClient>();
-        assert_send::<GetOperation<'_>>();
-        assert_send::<PutOperation<'_>>();
+        assert_send::<ObexClient<Channel>>();
+        assert_send::<GetOperation<'_, Channel>>();
+        assert_send::<PutOperation<'_, Channel>>();
     }
 }

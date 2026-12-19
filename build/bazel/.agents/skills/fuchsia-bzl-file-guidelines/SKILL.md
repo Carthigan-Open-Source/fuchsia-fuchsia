@@ -81,7 +81,7 @@ Checks `INFO`):
 ## Verification workflow
 
 Format and run SHAC static checks (`fx lint`, including
-`bazel_bzl_require_load_visibility` and `bazel_load_visibility`) from the
+`bazel_bzl_files_have_load_visibility` and `bazel_load_visibility`) from the
 modified repository root before committing:
 
 ```posix-terminal

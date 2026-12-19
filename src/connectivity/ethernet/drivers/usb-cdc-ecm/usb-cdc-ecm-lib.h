@@ -6,26 +6,31 @@
 #define SRC_CONNECTIVITY_ETHERNET_DRIVERS_USB_CDC_ECM_USB_CDC_ECM_LIB_H_
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/ethernet/c/banjo.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
-#include <fuchsia/hardware/usb/descriptor/c/banjo.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/fit/function.h>
 #include <lib/sync/completion.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <lib/zx/result.h>
 #include <threads.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
+#include <vector>
 
 #include <fbl/auto_lock.h>
 #include <usb/cdc.h>
-#include <usb/usb.h>
+#include <usb/descriptors.h>
 
 namespace usb_cdc_ecm {
 
 class EcmEndpoint {
  public:
-  explicit EcmEndpoint(const usb_endpoint_descriptor_t* desc)
+  explicit EcmEndpoint(const usb_endpoint_info_descriptor_t* desc)
       : addr(desc->b_endpoint_address), max_packet_size(desc->w_max_packet_size) {}
 
   uint8_t addr;
@@ -34,7 +39,7 @@ class EcmEndpoint {
 
 class EcmInterface {
  public:
-  explicit EcmInterface(const usb_interface_descriptor_t* desc)
+  explicit EcmInterface(const usb_interface_info_descriptor_t* desc)
       : number(desc->b_interface_number), alternate_setting(desc->b_alternate_setting) {}
   uint8_t number;
   uint8_t alternate_setting;
@@ -44,7 +49,13 @@ using MacAddress = std::array<uint8_t, ETH_MAC_SIZE>;
 
 class UsbCdcDescriptorParser {
  public:
-  static zx::result<UsbCdcDescriptorParser> Parse(usb::UsbDevice& usb);
+  using StringDescriptorReader =
+      fit::function<zx::result<std::vector<uint8_t>>(uint8_t string_index, size_t max_len)>;
+
+  static zx::result<UsbCdcDescriptorParser> Parse(
+      fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb);
+  static zx::result<UsbCdcDescriptorParser> Parse(std::span<const uint8_t> descriptors,
+                                                  StringDescriptorReader read_string_descriptor);
 
   EcmEndpoint GetInterruptEndpoint() const { return int_ep_; }
   EcmEndpoint GetTxEndpoint() const { return tx_ep_; }
@@ -77,8 +88,9 @@ class UsbCdcDescriptorParser {
   static constexpr size_t kExpectedStringSize =
       sizeof(usb_string_descriptor_t) + ETH_MAC_SIZE * sizeof(uint32_t);
 
-  static zx::result<MacAddress> ParseMacAddress(usb::UsbDevice& usb,
-                                                const usb_cs_ethernet_interface_descriptor_t* desc);
+  static zx::result<MacAddress> ParseMacAddress(
+      const StringDescriptorReader& read_string_descriptor,
+      const usb_cs_ethernet_interface_descriptor_t* desc);
 
   EcmEndpoint int_ep_;
   EcmEndpoint tx_ep_;

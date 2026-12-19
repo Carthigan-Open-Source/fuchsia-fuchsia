@@ -108,6 +108,10 @@
                 "fuchsia.hwinfo.ProductManufacturer",
                 "fuchsia.hwinfo.ProductModel",
                 "fuchsia.hwinfo.ProductName",
+                "fuchsia.kernel.oom.CriticalMb",
+                "fuchsia.kernel.oom.ImminentOomDeltaMb",
+                "fuchsia.kernel.oom.OutOfMemoryMb",
+                "fuchsia.kernel.oom.WarningMb",
                 "fuchsia.keymint.OsVersion",
                 "fuchsia.keymint.SecurityPatch",
                 "fuchsia.keymint.VendorSecurityPatch",
@@ -555,6 +559,7 @@
             protocol: [
                 "fuchsia.power.broker.Topology",
                 "fuchsia.power.cpu.DomainController",
+                "fuchsia.power.cpu.IdleStats",
                 "fuchsia.power.powercap.Client",
                 "fuchsia.power.suspend.Stats",
                 "fuchsia.power.system.ActivityGovernor",

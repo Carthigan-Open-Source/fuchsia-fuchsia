@@ -7,7 +7,6 @@
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 visibility([
-    "//sdk/ctf/tests/pkg/fidl/...",
     "//sdk/lib/fidl/...",
     "//src/developer/fuchsia-controller/...",
     "//src/lib/dynfidl/...",
@@ -73,6 +72,7 @@ _gidl = rule(
                 "lean_curry",
                 "rust",
                 "rust_codec",
+                "rust_curry",
                 "rust_next",
                 "python",
                 "fuzzer_corpus",

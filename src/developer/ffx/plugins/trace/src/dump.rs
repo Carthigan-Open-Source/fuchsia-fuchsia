@@ -17,8 +17,8 @@ mod check;
 mod records;
 mod report;
 #[cfg(test)]
-mod test_helpers;
-mod trace_input;
+pub(crate) mod test_helpers;
+pub(crate) mod trace_input;
 
 /// Exit status of `ffx trace dump check` for a trace that is TRUNCATED or
 /// UNUSABLE.

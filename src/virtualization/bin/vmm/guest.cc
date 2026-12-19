@@ -356,7 +356,6 @@ zx_status_t Guest::Init(uint64_t guest_memory, uint64_t pluggable_region_size,
 
 zx_status_t Guest::CreateMapping(TrapType type, uint64_t addr, size_t size, uint64_t offset,
                                  IoHandler* handler, async_dispatcher_t* dispatcher) {
-  FX_DCHECK(guest_.is_valid());
   uint32_t kind = trap_kind(type);
   mappings_.emplace_front(kind, addr, size, offset, handler);
   zx_status_t status = mappings_.front().SetTrap(this, dispatcher);
@@ -368,14 +367,12 @@ zx_status_t Guest::CreateMapping(TrapType type, uint64_t addr, size_t size, uint
 }
 
 zx_status_t Guest::CreateSubVmar(uint64_t addr, size_t size, zx::vmar* vmar) {
-  FX_DCHECK(vmar_.is_valid());
   uintptr_t guest_addr;
   return vmar_.allocate(ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE | ZX_VM_SPECIFIC, addr, size, vmar,
                         &guest_addr);
 }
 
 zx_status_t Guest::StartVcpu(uint64_t id, zx_gpaddr_t entry, zx_gpaddr_t boot_ptr) {
-  FX_DCHECK(guest_.is_valid());
   if (id >= kMaxVcpus) {
     FX_PLOGS(ERROR, ZX_ERR_OUT_OF_RANGE)
         << "Failed to start VCPU-" << id << ", up to " << kMaxVcpus << " VCPUs are supported";

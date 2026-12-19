@@ -21,6 +21,7 @@ alias(
         "//src/power/testing/system-integration/msd-arm-mali:__pkg__",
         "//third_party/gfxstream/src/guest:__pkg__",
         "//third_party/github.com/ARM-software/HWCPipe:__pkg__",
+        "//third_party/github.com/ARM-software/HWCPipe/src:__pkg__",
         "//third_party/intel/libva-utils:__pkg__",
         "//third_party/intel/media-driver/fuchsia:__subpackages__",
         "//third_party/mesa-migrating:__subpackages__",

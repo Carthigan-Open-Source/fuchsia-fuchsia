@@ -48,6 +48,12 @@ class FakeNodeManager : public TestNodeManagerBase {
     return zx::ok();
   }
 
+  void TryResolvePendingNodes() override {
+    if (on_try_resolve_pending_nodes_) {
+      on_try_resolve_pending_nodes_();
+    }
+  }
+
   struct StartDriverCall {
     std::string name;
     std::string url;
@@ -55,6 +61,7 @@ class FakeNodeManager : public TestNodeManagerBase {
 
   fidl::WireClient<fuchsia_driver_index::DriverIndex> driver_index_;
   std::vector<StartDriverCall> start_drivers_;
+  fit::function<void()> on_try_resolve_pending_nodes_;
 };
 
 class PendingNodeManagerTest : public DriverManagerTestBase {
@@ -92,6 +99,42 @@ class PendingNodeManagerTest : public DriverManagerTestBase {
   }
 
  protected:
+  fidl::ClientEnd<fdfw::NodeController> AddSingleParentPendingNode() {
+    fdfw::DriverInfo driver_info;
+    driver_info.url("fuchsia-boot:///#meta/test_composite.cm");
+    fdfw::CompositeDriverInfo composite_driver;
+    composite_driver.composite_name("test_composite");
+    composite_driver.driver_info(std::move(driver_info));
+    fdfw::CompositeDriverMatch match;
+    match.composite_driver(std::move(composite_driver));
+    match.parent_names({{"parent_1"}});
+    match_pending_node_result_ = std::move(match);
+
+    fdfw::Selector selector;
+    selector.include_properties({{MakeResourceProperty("key_1", "val_1")}});
+    fdfw::Dependency dep;
+    dep.selector(std::move(selector));
+    fdfw::Node2 node;
+    node.name("composite_node");
+    node.dependencies({{std::move(dep)}});
+
+    auto controller = fidl::Endpoints<fdfw::NodeController>::Create();
+    EXPECT_TRUE(
+        pending_node_manager_
+            ->AddNode(std::move(node), std::move(controller.server), fidl::ServerEnd<fdfw::Node>{})
+            .is_ok());
+    RunLoopUntilIdle();
+    EXPECT_EQ(pending_node_manager_->pending_nodes().size(), 1u);
+    return std::move(controller.client);
+  }
+
+  std::shared_ptr<Resource> MakeMatchingResource(const std::shared_ptr<Node>& owner) {
+    return std::make_shared<Resource>(
+        GetNodeManager()->GetNextResourceId(), owner, "my_resource",
+        std::vector<fdfw::NodeProperty2>{MakeProperty("key_1", "val_1")}, std::vector<NodeOffer>{},
+        std::nullopt, dispatcher());
+  }
+
   std::optional<FakeDriverIndex> fake_driver_index_;
   std::unique_ptr<FakeNodeManager> node_manager_;
   std::optional<PendingNodeManager> pending_node_manager_;
@@ -357,4 +400,99 @@ TEST_F(PendingNodeManagerTest, AddNodeAndResolveNoDriver) {
 
   // Verify that the driver has NOT been started.
   EXPECT_TRUE(node_manager_->start_drivers_.empty());
+}
+
+TEST_F(PendingNodeManagerTest, TryResolvePendingNodesSkipsShuttingDownOwner) {
+  auto controller = AddSingleParentPendingNode();
+
+  // Hold owner in kWaitingOnChildren via a child waiting on component destroy.
+  auto owner = CreateNode("owner");
+  auto existing_child = CreateNode("existing_child", owner);
+  auto [controller_client, controller_server] =
+      fidl::Endpoints<fuchsia_component::Controller>::Create();
+  existing_child->SetController(std::move(controller_client));
+
+  owner->Remove(RemovalSet::kAll, nullptr);
+  RunLoopUntilIdle();
+  ASSERT_EQ(owner->GetNodeState(), NodeState::kWaitingOnChildren);
+
+  auto resource = MakeMatchingResource(owner);
+  std::unordered_map<ResourceId, std::weak_ptr<Resource>> multibind_resources;
+  multibind_resources[resource->id()] = resource;
+  pending_node_manager_->TryResolvePendingNodes(multibind_resources);
+  RunLoopUntilIdle();
+
+  // Must not attach to the shutting-down owner and must keep the pending node.
+  EXPECT_EQ(owner->children().size(), 1u);
+  EXPECT_EQ(pending_node_manager_->pending_nodes().size(), 1u);
+  EXPECT_TRUE(node_manager_->start_drivers_.empty());
+
+  controller_server.reset();
+  RunLoopUntilIdle();
+  EXPECT_EQ(owner->GetNodeState(), NodeState::kDestroyed);
+
+  // A live replacement owner resolves the preserved pending node.
+  auto live_owner = CreateNode("live_owner");
+  auto live_resource = MakeMatchingResource(live_owner);
+  multibind_resources[live_resource->id()] = live_resource;
+  pending_node_manager_->TryResolvePendingNodes(multibind_resources);
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(pending_node_manager_->pending_nodes().empty());
+  ASSERT_EQ(node_manager_->start_drivers_.size(), 1u);
+  EXPECT_EQ(node_manager_->start_drivers_[0].name, "composite_node");
+}
+
+TEST_F(PendingNodeManagerTest, TryResolvePendingNodesSkipsAndRetriesUnbindingOwner) {
+  auto controller = AddSingleParentPendingNode();
+
+  // Hold owner in UnbindChildren() via an existing child waiting on component destroy.
+  auto owner = CreateNode("owner");
+  auto existing_child = CreateNode("existing_child", owner);
+  auto [comp_controller_client, comp_controller_server] =
+      fidl::Endpoints<fuchsia_component::Controller>::Create();
+  existing_child->SetController(std::move(comp_controller_client));
+
+  auto [dev_controller_client, dev_controller_server] =
+      fidl::Endpoints<fuchsia_device::Controller>::Create();
+  fidl::ServerBindingGroup<fuchsia_device::Controller> dev_controller_bindings;
+  dev_controller_bindings.AddBinding(dispatcher(), std::move(dev_controller_server), owner.get(),
+                                     fidl::kIgnoreBindingClosure);
+  fidl::WireClient<fuchsia_device::Controller> dev_controller(std::move(dev_controller_client),
+                                                              dispatcher());
+
+  bool unbind_completed = false;
+  dev_controller->UnbindChildren().ThenExactlyOnce([&unbind_completed](auto& result) {
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_ok());
+    unbind_completed = true;
+  });
+  RunLoopUntilIdle();
+  ASSERT_FALSE(unbind_completed);
+  ASSERT_FALSE(owner->IsShuttingDown());
+
+  auto resource = MakeMatchingResource(owner);
+  std::unordered_map<ResourceId, std::weak_ptr<Resource>> multibind_resources;
+  multibind_resources[resource->id()] = resource;
+  node_manager_->on_try_resolve_pending_nodes_ = [&]() {
+    pending_node_manager_->TryResolvePendingNodes(multibind_resources);
+  };
+
+  pending_node_manager_->TryResolvePendingNodes(multibind_resources);
+  RunLoopUntilIdle();
+
+  // Must not attach while owner is unbinding children and must preserve the pending node.
+  EXPECT_EQ(owner->children().size(), 1u);
+  EXPECT_EQ(pending_node_manager_->pending_nodes().size(), 1u);
+  EXPECT_TRUE(node_manager_->start_drivers_.empty());
+
+  // Finishing UnbindChildren() automatically retries and resolves the pending node.
+  comp_controller_server.reset();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(unbind_completed);
+  EXPECT_TRUE(pending_node_manager_->pending_nodes().empty());
+  ASSERT_EQ(node_manager_->start_drivers_.size(), 1u);
+  EXPECT_EQ(node_manager_->start_drivers_[0].name, "composite_node");
+  EXPECT_EQ(owner->children().size(), 1u);
+  EXPECT_EQ(owner->children().front()->name(), "composite_node");
 }

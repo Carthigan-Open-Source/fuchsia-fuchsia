@@ -65,6 +65,13 @@ generated_file("assembly_developer_overrides") {
   output_conversion = "json"
 }
 
+# Marker target depended on by `bazel_test_suite()` targets whose `test_kinds`
+# includes `"e2e"`, so `assert_no_deps = e2e_test_libs` prevents E2E Bazel
+# tests from being placed under `no_e2e` test groups.
+group("e2e_test_marker") {
+  testonly = true
+}
+
 group("tests") {
   testonly = true
   deps = [

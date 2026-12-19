@@ -5,16 +5,16 @@
 #
 # Deterministic check mirroring the CQ static-checks `gn_format` and
 # `verify_bazel2gn` GN-formatter version requirements:
-# 1. Verifies that the local `prebuilt/third_party/gn/<platform>/gn` binary
-#    matches the `gn/gn/<platform>` `git_revision` pinned in `manifests/jiri.lock`
-#    or `manifests/toolchain` (catching checkouts where `git rebase origin/main`
-#    advanced the manifest across a GN roll without updating gitignored CIPD
-#    prebuilts, which causes local `fx bazel2gn` and `shac check` to format
-#    `BUILD.gn` with the stale GN binary and fail `gn_format` + `verify_bazel2gn`
-#    in CQ).
-# 2. Runs `gn format --dry-run` (using the manifest-pinned GN version via a
-#    `/tmp` CIPD cache when the local prebuilt is stale) on every GN file
-#    (`BUILD.gn`, `*.gni`, `*.gn`) added or modified by the change.
+# 1. Runs `gn format --dry-run` on every GN file (`BUILD.gn`, `*.gni`, `*.gn`)
+#    added or modified by the change, using the `gn/gn/<platform>` `git_revision`
+#    pinned in `manifests/jiri.lock` or `manifests/toolchain` (preferring
+#    `origin/main` when `origin/main` rolled GN) via a temp CIPD cache when the
+#    local `prebuilt/third_party/gn/<platform>/gn` binary is stale.
+# 2. Reports `stale_gn_prebuilt` as an ERROR only when formatting actually drifts
+#    under the manifest-pinned GN formatter or when the pinned GN binary cannot
+#    be fetched/executed to verify all modified GN files; when all modified GN
+#    files pass the manifest-pinned formatter, reports `stale_gn_prebuilt` as
+#    non-blocking INFO instead of failing on benign upstream GN rolls.
 # Prints a JSON array of findings on stdout.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 workdir = os.path.abspath(sys.argv[1])
 raw_target_dirs = sys.argv[3]
@@ -209,12 +210,16 @@ def get_gn_binary_short_rev(gn_bin_path):
     return m.group(1) if m else None
 
 
-# Export the manifest-pinned GN binary into a /tmp cache when the local prebuilt is stale.
+# Export the manifest-pinned GN binary into a temp cache when the local prebuilt is stale.
 def ensure_pinned_gn_in_tmp(cipd_pkg, pinned_version, pinned_rev):
-    cache_dir = f"/tmp/planter-cipd-gn-{pinned_rev[:12]}"
+    cache_dir = os.path.join(
+        tempfile.gettempdir(), f"planter-cipd-gn-{pinned_rev[:12]}"
+    )
     cached_gn = os.path.join(cache_dir, "gn")
     if os.path.isfile(cached_gn) and os.access(cached_gn, os.X_OK):
-        return cached_gn
+        cached_rev = get_gn_binary_short_rev(cached_gn)
+        if cached_rev and pinned_rev.startswith(cached_rev):
+            return cached_gn
     cipd_bin = os.path.join(workdir, ".jiri_root", "bin", "cipd")
     if not os.path.isfile(cipd_bin):
         cipd_bin = shutil.which("cipd")
@@ -232,7 +237,11 @@ def ensure_pinned_gn_in_tmp(cipd_pkg, pinned_version, pinned_rev):
         )
     except Exception:
         return None
-    return cached_gn if os.path.isfile(cached_gn) else None
+    if os.path.isfile(cached_gn) and os.access(cached_gn, os.X_OK):
+        cached_rev = get_gn_binary_short_rev(cached_gn)
+        if cached_rev and pinned_rev.startswith(cached_rev):
+            return cached_gn
+    return None
 
 
 # Check whether a GN file is managed by bazel2gn via the sentinel comment.
@@ -242,6 +251,181 @@ def has_bazel2gn_sentinel(rel_path):
             return SENTINEL in f.read()
     except Exception:
         return False
+
+
+# Run `gn format --dry-run` on each modified GN file and collect formatting/syntax findings.
+def check_gn_files_formatting(
+    files, fmt_bin, gn_rel_path, is_stale, is_upstream_roll, update_cmd
+):
+    fmt_findings = []
+    checked_count = 0
+    drift_files = []
+    syntax_files = []
+    if not (files and fmt_bin):
+        return fmt_findings, checked_count, drift_files, syntax_files
+
+    for rel in files:
+        try:
+            res = subprocess.run(
+                [fmt_bin, "format", "--dry-run", rel],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except Exception:
+            continue
+        if res.returncode not in (0, 1, 2):
+            continue
+        checked_count += 1
+        if res.returncode == 2:
+            drift_files.append(rel)
+            is_sentinel = (
+                os.path.basename(rel) == "BUILD.gn" and has_bazel2gn_sentinel(rel)
+            )
+            rel_dir = os.path.dirname(rel) or "."
+            if is_stale and update_cmd:
+                rebase_step = (
+                    "`git rebase origin/main` and " if is_upstream_roll else ""
+                )
+                sync_or_fmt = (
+                    f"`fx bazel2gn -d {rel_dir}` (so both `gn_format` and "
+                    "`verify_bazel2gn` are satisfied)."
+                    if is_sentinel
+                    else f"`{gn_rel_path} format {rel}`."
+                )
+                rem = (
+                    f"First run {rebase_step}`{update_cmd}` to update the stale "
+                    "local GN prebuilt to match manifests/jiri.lock, then run "
+                    f"{sync_or_fmt}"
+                )
+            elif is_sentinel:
+                rem = (
+                    f"Run `fx bazel2gn -d {rel_dir}` (or `{gn_rel_path} format "
+                    f"{rel}`) so BUILD.gn is formatted and in sync with "
+                    "BUILD.bazel."
+                )
+            else:
+                rem = (
+                    f"Run `{gn_rel_path} format {rel}` (or `fx format-code` from "
+                    "the repository root) after every hand edit or bazel2gn run; "
+                    "for sorted label lists such as verification .gni files, "
+                    "insert new entries in the position `gn format` expects."
+                )
+            fmt_findings.append({
+                "source": "gn_format",
+                "category": "gn_format",
+                "severity": "error",
+                "file": rel,
+                "line": 1,
+                "message": (
+                    f"GN file '{rel}' is not formatted according to the "
+                    "manifest-pinned `gn format` (CQ static-checks `gn_format` "
+                    "and `verify_bazel2gn` fail)."
+                ),
+                "remediation": rem,
+            })
+        elif res.returncode == 1:
+            syntax_files.append(rel)
+            err_excerpt = (res.stderr or res.stdout).strip()[:300]
+            fmt_findings.append({
+                "source": "gn_format",
+                "category": "gn_syntax_error",
+                "severity": "error",
+                "file": rel,
+                "line": 1,
+                "message": f"`gn format` could not parse '{rel}': {err_excerpt}",
+                "remediation": (
+                    f"Fix the GN syntax error in '{rel}', then run "
+                    f"`{gn_rel_path} format {rel}`."
+                ),
+            })
+    return fmt_findings, checked_count, drift_files, syntax_files
+
+
+# Report a stale local GN prebuilt: ERROR when formatting drifted or the pinned GN binary
+# could not be verified on all modified files, and non-blocking INFO when all files passed.
+def build_stale_prebuilt_finding(
+    files,
+    s_dirs,
+    gn_rel_path,
+    cur_rev,
+    pin_ver,
+    is_upstream_roll,
+    update_cmd,
+    pinned_verified,
+    checked_count,
+    drift_files,
+    syntax_files,
+):
+    manifest_ref = "origin/main" if is_upstream_roll else "HEAD"
+    all_checked_with_pinned = pinned_verified and checked_count == len(files)
+    if all_checked_with_pinned and not drift_files:
+        if syntax_files:
+            detail = (
+                "Checked modified GN file(s) with the manifest-pinned GN binary "
+                "(fix syntax error findings above before verifying formatting)."
+            )
+        else:
+            detail = (
+                f"Verified all {len(files)} modified GN file(s) with the "
+                "manifest-pinned GN formatter with no formatting drift."
+            )
+        return {
+            "source": "gn_format",
+            "category": "stale_gn_prebuilt",
+            "severity": "info",
+            "file": files[0],
+            "line": 1,
+            "message": (
+                f"Local GN prebuilt '{gn_rel_path}' is at revision "
+                f"'{cur_rev or 'unknown'}', while manifests/jiri.lock "
+                f"(on {manifest_ref}) pins '{pin_ver}'. {detail}"
+            ),
+            "remediation": "No action needed for this change.",
+        }
+
+    target_file = drift_files[0] if drift_files else files[0]
+    if drift_files:
+        impact = (
+            f"{len(drift_files)} modified GN file(s) failed formatting under the "
+            "manifest-pinned GN binary; running `fx bazel2gn` or `fx lint` with "
+            "the stale binary produces `BUILD.gn` files that fail `gn_format` "
+            "and `verify_bazel2gn` in CQ."
+        )
+    else:
+        impact = (
+            "The manifest-pinned GN binary could not be verified locally. "
+            "Because `prebuilt/` is gitignored, `git rebase origin/main` does "
+            "not update the GN binary; running `fx bazel2gn` or `fx lint` with "
+            "the stale binary may produce `BUILD.gn` files that fail `gn_format` "
+            "and `verify_bazel2gn` in CQ."
+        )
+    if s_dirs:
+        b2g_sync_cmd = "fx bazel2gn " + " ".join(f"-d {d}" for d in s_dirs)
+        follow_up = (
+            f"then re-sync bazel2gn directories with `{b2g_sync_cmd}` and "
+            f"format any hand-edited GN files with `{gn_rel_path} format <file>`."
+        )
+    else:
+        follow_up = f"then format modified GN files with `{gn_rel_path} format <file>`."
+    rem = (
+        "Update the local GN prebuilt in place to match manifests/jiri.lock by "
+        f"running `{update_cmd}`, {follow_up}"
+    )
+    return {
+        "source": "gn_format",
+        "category": "stale_gn_prebuilt",
+        "severity": "error",
+        "file": target_file,
+        "line": 1,
+        "message": (
+            f"Local GN prebuilt '{gn_rel_path}' is at revision "
+            f"'{cur_rev or 'unknown'}', but manifests/jiri.lock "
+            f"(on {manifest_ref}) pins '{pin_ver}'. {impact}"
+        ),
+        "remediation": rem,
+    }
 
 
 gn_files = collect_changed_gn_files()
@@ -257,10 +441,12 @@ stale_prebuilt = bool(
 )
 
 check_gn_bin = gn_bin
+pinned_gn_verified = False
 if stale_prebuilt:
     cached = ensure_pinned_gn_in_tmp(cipd_pkg, pinned_version, pinned_rev)
     if cached:
         check_gn_bin = cached
+        pinned_gn_verified = True
 
 sentinel_dirs = sorted(
     {
@@ -269,12 +455,11 @@ sentinel_dirs = sorted(
         if os.path.basename(p) == "BUILD.gn" and has_bazel2gn_sentinel(p)
     }
 )
-b2g_sync_cmd = (
-    "fx bazel2gn " + " ".join(f"-d {d}" for d in sentinel_dirs)
-    if sentinel_dirs
-    else "fx bazel2gn -d <dir>"
+gn_dir_rel = (
+    os.path.dirname(gn_rel)
+    if gn_rel != "gn"
+    else "prebuilt/third_party/gn/linux-x64"
 )
-gn_dir_rel = os.path.dirname(gn_rel) if gn_rel != "gn" else "prebuilt/third_party/gn/linux-x64"
 cipd_update_cmd = (
     f'.jiri_root/bin/cipd export -root {gn_dir_rel} -ensure-file - '
     f'<<< "{cipd_pkg} {pinned_version}"'
@@ -282,99 +467,35 @@ cipd_update_cmd = (
     else ""
 )
 
+format_findings, checked_gn_count, format_drift_files, syntax_error_files = (
+    check_gn_files_formatting(
+        gn_files,
+        check_gn_bin,
+        gn_rel,
+        stale_prebuilt,
+        upstream_gn_roll,
+        cipd_update_cmd,
+    )
+)
+
 findings = []
-
-# Report a stale local GN prebuilt binary (or unmerged origin/main GN roll) so local fx bazel2gn and shac match CQ.
 if gn_files and stale_prebuilt:
-    target_file = gn_files[0]
-    msg = (
-        f"Local GN prebuilt '{gn_rel}' is at revision '{local_rev or 'unknown'}', "
-        f"but manifests/jiri.lock (on {'origin/main' if upstream_gn_roll else 'HEAD'}) "
-        f"pins '{pinned_version}'. Because `prebuilt/` is gitignored, `git rebase origin/main` "
-        "does not update the GN binary; running `fx bazel2gn` or `fx lint` "
-        "with the stale binary produces `BUILD.gn` files that fail `gn_format` and "
-        "`verify_bazel2gn` in CQ."
+    findings.append(
+        build_stale_prebuilt_finding(
+            gn_files,
+            sentinel_dirs,
+            gn_rel,
+            local_rev,
+            pinned_version,
+            upstream_gn_roll,
+            cipd_update_cmd,
+            pinned_gn_verified,
+            checked_gn_count,
+            format_drift_files,
+            syntax_error_files,
+        )
     )
-    rem = (
-        "Update the local GN prebuilt in place to match manifests/jiri.lock by running "
-        f"`{cipd_update_cmd}`, then re-sync bazel2gn directories with `{b2g_sync_cmd}` "
-        f"and format any hand-edited GN files with `{gn_rel} format <file>`."
-    )
-    findings.append({
-        "source": "gn_format",
-        "category": "stale_gn_prebuilt",
-        "severity": "error",
-        "file": target_file,
-        "line": 1,
-        "message": msg,
-        "remediation": rem,
-    })
-
-# Check each modified GN file with the manifest-pinned GN formatter.
-if gn_files and check_gn_bin:
-    for rel in gn_files:
-        try:
-            res = subprocess.run(
-                [check_gn_bin, "format", "--dry-run", rel],
-                cwd=workdir,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        except Exception:
-            continue
-        if res.returncode == 2:
-            is_sentinel = os.path.basename(rel) == "BUILD.gn" and has_bazel2gn_sentinel(rel)
-            rel_dir = os.path.dirname(rel) or "."
-            if stale_prebuilt and cipd_update_cmd:
-                rebase_step = "`git rebase origin/main` and " if upstream_gn_roll else ""
-                rem = (
-                    f"First run {rebase_step}`{cipd_update_cmd}` to update the stale local GN "
-                    "prebuilt to match manifests/jiri.lock, then run "
-                    + (
-                        f"`fx bazel2gn -d {rel_dir}` (so both `gn_format` and "
-                        "`verify_bazel2gn` are satisfied)."
-                        if is_sentinel
-                        else f"`{gn_rel} format {rel}`."
-                    )
-                )
-            elif is_sentinel:
-                rem = (
-                    f"Run `fx bazel2gn -d {rel_dir}` (or `{gn_rel} format {rel}`) "
-                    "so BUILD.gn is formatted and in sync with BUILD.bazel."
-                )
-            else:
-                rem = (
-                    f"Run `{gn_rel} format {rel}` (or `fx format-code` from the "
-                    "repository root) after every hand edit or bazel2gn run; for "
-                    "sorted label lists such as verification .gni files, insert new "
-                    "entries in the position `gn format` expects."
-                )
-            findings.append({
-                "source": "gn_format",
-                "category": "gn_format",
-                "severity": "error",
-                "file": rel,
-                "line": 1,
-                "message": (
-                    f"GN file '{rel}' is not formatted according to the manifest-pinned "
-                    "`gn format` (CQ static-checks `gn_format` and `verify_bazel2gn` fail)."
-                ),
-                "remediation": rem,
-            })
-        elif res.returncode == 1:
-            err_excerpt = (res.stderr or res.stdout).strip()[:300]
-            findings.append({
-                "source": "gn_format",
-                "category": "gn_syntax_error",
-                "severity": "error",
-                "file": rel,
-                "line": 1,
-                "message": f"`gn format` could not parse '{rel}': {err_excerpt}",
-                "remediation": (
-                    f"Fix the GN syntax error in '{rel}', then run `{gn_rel} format {rel}`."
-                ),
-            })
+findings.extend(format_findings)
 
 print(json.dumps(findings, indent=2))
 PYEOF

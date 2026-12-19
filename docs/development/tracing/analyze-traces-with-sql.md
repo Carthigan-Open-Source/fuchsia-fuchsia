@@ -84,7 +84,7 @@ activity, excessive wakeups, and power blockers:
 
 * **Per-Core Utilization & Processing Rate:** Evaluates core duty cycles (%
   active non-idle time) weighted by DVFS frequency scaling counters
-  (`Rate:CPU:N`).
+  (`CpuMask:Rate:M` keyed by 64-bit CPU bitmask, or legacy `Rate:CPU:N`).
 
 * **Top CPU Consumers (Usual Suspects):** Ranks threads by total accumulated
   CPU runtime.
@@ -203,8 +203,9 @@ Key concepts and ID relationships specific to Fuchsia traces include:
 * **Kernel Counters & Power Categories:**
 
   * Traces captured with specialized categories emit counters under the
-    `kernel` process (such as `Rate:CPU:N` for CPU frequency
-    scaling under `kernel:power`).
+    `kernel` process (such as per-domain `CpuMask:Rate:M`, `CpuMask:Freq:M`,
+    `CpuMask:OPP:M` keyed by 64-bit CPU bitmask, and legacy
+    `Rate:CPU:N` for CPU frequency scaling under `kernel:power`).
 
   * For details on how CPU frequency and bandwidth demand counters are captured
     and scaled, see [Recording CPU frequency in a

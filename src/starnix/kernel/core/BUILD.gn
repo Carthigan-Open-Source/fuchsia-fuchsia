@@ -59,6 +59,7 @@ rustc_library("core") {
     "//src/starnix/kernel/core/fs/fuchsia/zxio.rs",
     "arch/mod.rs",
     "bpf/attachments.rs",
+    "bpf/btf.rs",
     "bpf/context.rs",
     "bpf/fs.rs",
     "bpf/map.rs",
@@ -234,11 +235,11 @@ rustc_library("core") {
     "vfs/socket/socket_generic_netlink/mod.rs",
     "vfs/socket/socket_generic_netlink/nl80211.rs",
     "vfs/socket/socket_generic_netlink/taskstats.rs",
+    "vfs/socket/socket_messaging.rs",
     "vfs/socket/socket_netlink.rs",
     "vfs/socket/socket_types.rs",
     "vfs/socket/socket_unix.rs",
     "vfs/socket/socket_unix_kernel.rs",
-    "vfs/socket/syscalls.rs",
     "vfs/splice.rs",
     "vfs/symlink_node.rs",
     "vfs/syscalls.rs",
@@ -250,7 +251,6 @@ rustc_library("core") {
       "arch/arm64/execution.rs",
       "arch/arm64/mod.rs",
       "arch/arm64/signal_handling.rs",
-      "arch/arm64/syscalls.rs",
       "arch/arm64/task.rs",
       "arch/arm64/vdso.rs",
     ]
@@ -259,7 +259,6 @@ rustc_library("core") {
       "arch/riscv64/execution.rs",
       "arch/riscv64/mod.rs",
       "arch/riscv64/signal_handling.rs",
-      "arch/riscv64/syscalls.rs",
       "arch/riscv64/task.rs",
       "arch/riscv64/vdso.rs",
     ]
@@ -268,15 +267,10 @@ rustc_library("core") {
       "arch/x64/execution.rs",
       "arch/x64/mod.rs",
       "arch/x64/signal_handling.rs",
-      "arch/x64/syscalls.rs",
       "arch/x64/task.rs",
       "arch/x64/vdso.rs",
     ]
   }
-  inputs = [
-    "//src/starnix/lib/selinux/testdata/micro_policies/hooks_tests_policy",
-    "//src/starnix/lib/selinux/testdata/policies/prebuilt/bounded_transition_policy",
-  ]
   if (compilation_mode != "release" ||
       starnix_enable_trace_and_debug_logs_in_release) {
     features = [ "debug_and_trace_logs_enabled" ]

@@ -426,6 +426,8 @@ fx_package(
         "//src/developer/remote-control:__pkg__",
         "//src/lib/http-sse:__pkg__",
         "//src/lib/testing/fuchsia-hyper-test-support:__pkg__",
+        "//src/starnix/tests:starnix_test_subpackages_users",
+        "//src/sys/pkg/lib/fuchsia-pkg-testing:__pkg__",
         "//src/sys/pkg/testing/mock-omaha-server-fuchsia:__pkg__",
         "//src/sys/pkg/tests/omaha-client:__pkg__",
     ],

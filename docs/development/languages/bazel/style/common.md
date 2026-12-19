@@ -36,12 +36,11 @@ This rule is specific to Fuchsia. The official Bazel style guide allows
 non-recursive globs, and they may be allowed again once Bazel no longer runs
 inside Ninja.
 
-Existing uses of `glob()` are listed in `build/bazel/shac/glob_allowlist.json`
+Existing uses of `glob()` are listed in `build/bazel/shac/bazel_no_glob.json`
 at the root of each repository that runs the check (for example,
-`//build/bazel/shac/glob_allowlist.json` and
-`//vendor/google/build/bazel/shac/glob_allowlist.json`). Don't add new entries
-without approval from the Build team. Upstream code under `third_party/`
-directories is not checked.
+`//build/bazel/shac/bazel_no_glob.json` in `fuchsia.git` and the corresponding
+file in `vendor/google`). Don't add new entries without approval from the Build
+team. Upstream code under `third_party/` directories is not checked.
 
 ### Never use recursive globs {:#never-use-recursive-globs}
 
@@ -56,7 +55,7 @@ a `BUILD.bazel` file in each directory.
 The only exceptions are specific cases for third-party libraries and other
 repositories, such as `//vendor/...` repositories, where it isn't practical to
 list every path. Outside `third_party/` directories, these still need an
-entry in `build/bazel/shac/recursive_glob_allowlist.json`, which is separate from
+entry in `build/bazel/shac/bazel_no_recursive_glob.json`, which is separate from
 the `glob()` allowlist.
 
 ## Visibility {:#visibility}

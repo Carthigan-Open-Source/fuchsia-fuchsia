@@ -2,8 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load(
     "//build/bazel/rules/testing:fx_unittest_component.bzl",
@@ -11,6 +21,412 @@ load(
 )
 
 package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "driver_manager_test_base",
+    testonly = True,
+    srcs = ["driver_manager_test_base.cc"],
+    hdrs = ["driver_manager_test_base.h"],
+    # Depends on Fuchsia-only targets (//src/devices/bin/driver_manager:driver_runner,
+    # //src/lib/testing/loop_fixture).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "pending_node_manager_test",
+    srcs = ["pending_node_manager_test.cc"],
+    # Depends on Fuchsia-only targets (:driver_manager_test_base,
+    # //src/devices/bin/driver_manager:driver_runner).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":driver_manager_test_base",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "pending-node-manager-test",
+    binary = ":pending_node_manager_test",
+)
+
+fx_cc_test_binary(
+    name = "all_drivers_element_test",
+    srcs = ["all_drivers_element_test.cc"],
+    # Includes Zircon headers (<zircon/assert.h>) and Fuchsia-only deps
+    # (:driver_manager_test_base, //src/devices/bin/driver_manager:driver_runner).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":driver_manager_test_base",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//src/devices/bin/driver_manager:driver_runner",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "all-drivers-element-test",
+    binary = ":all_drivers_element_test",
+)
+
+fx_cc_test_binary(
+    name = "bind_manager_test",
+    srcs = [
+        "bind_manager_test.cc",
+        "bind_manager_test_base.cc",
+        "bind_manager_test_base.h",
+        "multibind_test.cc",
+    ],
+    # Depends on Fuchsia-only targets (:driver_manager_test_base,
+    # //src/devices/bin/driver_manager:driver_runner).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":driver_manager_test_base",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "bind-manager-test",
+    binary = ":bind_manager_test",
+)
+
+fx_cc_test_binary(
+    name = "composite_node_spec_impl_test",
+    srcs = ["composite_node_spec_impl_test.cc"],
+    # Depends on Fuchsia-only targets (:driver_manager_test_base,
+    # //src/devices/bin/driver_manager:driver_runner).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":driver_manager_test_base",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//src/devices/bin/driver_manager:driver_runner",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "composite-node-spec-impl-test",
+    binary = ":composite_node_spec_impl_test",
+)
+
+fx_cc_test_binary(
+    name = "dictionary_util_test",
+    srcs = ["dictionary_util_test.cc"],
+    # Depends on Fuchsia-only targets (//src/devices/bin/driver_manager:driver_runner,
+    # //src/lib/testing/loop_fixture).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_cpp_testing",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "dictionary-util-test",
+    binary = ":dictionary_util_test",
+)
+
+fx_cc_test_binary(
+    name = "memory_attribution_test",
+    srcs = ["memory_attribution_test.cc"],
+    # Includes Zircon headers (<zircon/assert.h>, <zircon/errors.h>) and
+    # Fuchsia-only deps (//src/devices/bin/driver_manager:driver_runner).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "memory-attribution-test",
+    binary = ":memory_attribution_test",
+)
+
+fx_cc_test_binary(
+    name = "node_removal_tracker_test",
+    srcs = ["node_removal_tracker_test.cc"],
+    # Depends on Fuchsia-only targets (//src/devices/bin/driver_manager:driver_runner,
+    # //src/lib/testing/loop_fixture).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "node-removal-tracker-test",
+    binary = ":node_removal_tracker_test",
+)
+
+fx_cc_test_binary(
+    name = "node_shutdown_test",
+    srcs = ["node_shutdown_test.cc"],
+    # Depends on Fuchsia-only targets (:driver_manager_test_base,
+    # //src/devices/bin/driver_manager:driver_runner).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":driver_manager_test_base",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp_testing",
+        "//src/devices/bin/driver_manager:driver_runner",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "node-shutdown-test",
+    binary = ":node_shutdown_test",
+)
+
+fx_cc_test_binary(
+    name = "shutdown_manager_test",
+    srcs = ["shutdown_manager_test.cc"],
+    # Includes Zircon headers (<zircon/syscalls/system.h>) and Fuchsia-only
+    # deps (//src/devices/bin/driver_manager:driver_runner).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-resource/cpp",
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/public",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+# TODO(https://fxbug.dev/592360908): partial migration: awaiting //src/devices/bin/driver_manager/tests/modules:modules.basic for driver-runner-tests.
+fx_unittest_component(
+    name = "shutdown-manager-test",
+    binary = ":shutdown_manager_test",
+)
+
+# Transitively #includes headers from dependencies without declaring direct
+# dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_test_binary(
+    name = "driver_manager_devfs_test",
+    srcs = ["devfs_test.cc"],
+    # Depends on Fuchsia-only targets (//src/devices/bin/driver_manager/devfs,
+    # //sdk/lib/fdio).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fdio",
+        "//src/devices/bin/driver_manager/devfs",
+        "//src/storage/lib/vfs/cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "driver-manager-devfs-test",
+    binary = ":driver_manager_devfs_test",
+)
+
+# This is a separate test binary because this test fixture uses gtest, not
+# zxtest
+# Note: Verify whether driver_host_loader_service_test should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_test_binary(
+    name = "driver_host_loader_service_test",
+    srcs = ["driver_host_loader_service_test.cc"],
+    # Includes Zircon headers (<zircon/errors.h>) and Fuchsia-only deps
+    # (//src/devices/bin/driver_manager:driver_host_loader_service).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/devices/bin/driver_manager:driver_host_loader_service",
+        "//src/lib/loader_service:loader_service_test_fixture",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "driver_host_loader_service_test_packaged",
+    testonly = True,
+    binary = ":driver_host_loader_service_test",
+    binary_name = "driver_host_loader_service_test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "driver-host-loader-service-test_manifest",
+    testonly = True,
+    component_name = "driver-host-loader-service-test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/driver-host-loader-service-test.cml",
+)
+
+fx_test_component(
+    name = "driver-host-loader-service-test",
+    compiled_manifest = ":driver-host-loader-service-test_manifest",
+    test_type = "system",
+    deps = [":driver_host_loader_service_test_packaged"],
+)
+
+fx_cc_test_binary(
+    name = "composite_node_spec_manager_test",
+    srcs = ["composite_node_spec_manager_test.cc"],
+    # Depends on Fuchsia-only targets (//src/devices/bin/driver_manager:driver_runner,
+    # //sdk/lib/fdio).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/fdio",
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+)
+
+fx_unittest_component(
+    name = "composite-node-spec-manager-test",
+    binary = ":composite_node_spec_manager_test",
+)
+
+fx_cc_test_binary(
+    name = "bootup_tracker_test",
+    srcs = [
+        "bind_manager_test_base.cc",
+        "bind_manager_test_base.h",
+        "bootup_tracker_test.cc",
+    ],
+    # Depends on Fuchsia-only targets (:driver_manager_test_base,
+    # //src/devices/bin/driver_manager:driver_runner).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":driver_manager_test_base",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bin/driver_manager:driver_runner",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_unittest_component(
+    name = "bootup-tracker-test",
+    binary = ":bootup_tracker_test",
+)
+
+fx_package(
+    name = "driver-manager-tests_package",
+    package_name = "driver-manager-tests",
+    testonly = True,
+    test_components = [
+        ":bootup-tracker-test",
+        ":composite-node-spec-manager-test",
+        ":driver-host-loader-service-test",
+        ":driver-manager-devfs-test",
+    ],
+)
+
+fx_test(
+    name = "driver-manager-tests",
+    # TODO(https://fxbug.dev/42167791): Failed test disabled on coverage.
+    # Please fix the failure and remove the condition below.
+    # bazel2gn doesn't translate a `select()` here; GN's `tests` group in
+    # BUILD.gn leaves out the package on coverage builds instead.
+    # @bazel2gn:skip
+    build_only = select({
+        "//build/bazel/config/select/is_coverage:true": True,
+        "//conditions:default": False,
+    }),
+    max_log_severity = "ERROR",
+    package = ":driver-manager-tests_package",
+)
+
+# Bazel-only test package for the 9 unblocked driver-runner-tests components
+# while GN's fuchsia_test_package("driver-runner-tests") remains above the
+# sentinel awaiting //src/devices/bin/driver_manager/tests/modules.
+# @bazel2gn:skip
+fx_package(
+    name = "driver-runner-unit-tests_package",
+    package_name = "driver-runner-unit-tests",
+    testonly = True,
+    test_components = [
+        ":all-drivers-element-test",
+        ":bind-manager-test",
+        ":composite-node-spec-impl-test",
+        ":dictionary-util-test",
+        ":memory-attribution-test",
+        ":node-removal-tracker-test",
+        ":node-shutdown-test",
+        ":pending-node-manager-test",
+        ":shutdown-manager-test",
+    ],
+)
+
+fx_test(
+    name = "driver-runner-unit-tests",
+    # TODO(https://fxbug.dev/42167791): Failed test disabled on coverage.
+    # Please fix the failure and remove the condition below.
+    # @bazel2gn:skip
+    build_only = select({
+        "//build/bazel/config/select/is_coverage:true": True,
+        "//conditions:default": False,
+    }),
+    max_log_severity = "ERROR",
+    package = ":driver-runner-unit-tests_package",
+)
 
 fx_cc_test_binary(
     name = "firmware_crash_test",

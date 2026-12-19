@@ -15,17 +15,19 @@ use std::sync::atomic::Ordering;
 /// [`Self::interrupt`] will terminate the wait.
 ///
 /// After `begin_wait` (or `begin_wait_requeueable`) returns, call [`EventWaitGuard::block_until`]
-/// on the returned guard to block the current thread until one of the following conditions occurs:
+/// (or [`EventWaitGuard::notify_and_block_until`]) on the returned guard to block the current
+/// thread until one of the following conditions occurs:
 ///
 ///  1. The given deadline expires.
 ///  2. At least one of the `notify` or `interrupt` functions was called after the wait began.
 ///
-/// Alternatively, dropping the [`EventWaitGuard`] without calling `block_until` cancels the wait
-/// and resets the event back to the ready state.
+/// Alternatively, dropping the [`EventWaitGuard`] without calling `block_until` (or
+/// `notify_and_block_until`) cancels the wait and resets the event back to the ready state.
 ///
 /// It's safe to call `notify` or `interrupt` at any time. However, only one wait cycle can be
 /// active at a time: `begin_wait` or `begin_wait_requeueable` cannot be called again until the
-/// [`EventWaitGuard`] it returns is consumed by `block_until` or dropped. When an
+/// [`EventWaitGuard`] it returns is consumed by `block_until` (or `notify_and_block_until`) or
+/// dropped. When an
 /// `InterruptibleEvent` is reused across multiple wait cycles, `notify`, `interrupt`, and
 /// [`Self::assign_new_owner`] are not bound to a specific cycle token; see [`Self::begin_wait`] and
 /// [`Self::assign_new_owner`] for cross-cycle concurrency considerations.
@@ -47,7 +49,7 @@ use std::sync::atomic::Ordering;
 /// item. `assign_new_owner` uses `zx_futex_requeue` to atomically transfer waiting threads to a
 /// secondary `requeue_target` futex while designating the worker thread as the futex PI owner.
 /// Waits started with [`Self::begin_wait`] reject `assign_new_owner` so a known PI owner cannot be
-/// overridden.
+/// overridden, unless [`EventWaitGuard::allow_requeue`] is called.
 ///
 /// TODO(https://fxbug.dev/542307988): The long-term solution is a dedicated Zircon syscall (such as
 /// `zx_futex_assign_owner`) to assign or update the PI owner of an existing futex without
@@ -81,10 +83,13 @@ pub struct InterruptibleEvent {
 const READY: i32 = 0;
 
 /// The event is waiting for a notification or an interruption, and does not allow dynamic PI
-/// owner assignment via `assign_new_owner` (also used on `requeue_target` after requeuing).
+/// owner assignment via `assign_new_owner` unless `EventWaitGuard::allow_requeue` is called (also
+/// used on `requeue_target` after requeuing).
 ///
 ///  * Transitions to `NOTIFIED` after `notify`.
 ///  * Transitions to `INTERRUPTED` after `interrupt`.
+///  * Transitions to `WAITING_REQUEUEABLE` after `EventWaitGuard::allow_requeue` (on the primary
+///    `futex` only).
 ///  * Transitions to `READY` when `EventWaitGuard` is dropped (either at the end of `block_until`
 ///    or if dropped early).
 const WAITING: i32 = 1;
@@ -115,11 +120,13 @@ const REQUEUED: i32 = 4;
 ///    or if dropped early).
 const WAITING_REQUEUEABLE: i32 = 5;
 
-/// A guard object to enforce that clients call `begin_wait` before `block_until`.
+/// A guard object to enforce that clients call `begin_wait` before `block_until` (or
+/// `notify_and_block_until`).
 ///
-/// Dropping the guard (whether at the end of `block_until` or on an early abort before blocking)
-/// resets the underlying [`InterruptibleEvent`] back to the `READY` state so it can be reused.
-#[must_use = "call block_until to advance the event state machine"]
+/// Dropping the guard (whether at the end of `block_until` / `notify_and_block_until` or on an
+/// early abort before blocking) resets the underlying [`InterruptibleEvent`] back to the `READY`
+/// state so it can be reused.
+#[must_use = "call block_until or notify_and_block_until to advance the event state machine"]
 #[derive(Debug)]
 pub struct EventWaitGuard<'a> {
     event: &'a InterruptibleEvent,
@@ -142,6 +149,17 @@ impl<'a> EventWaitGuard<'a> {
         self.event.get_owner()
     }
 
+    /// Enables dynamic PI owner assignment via [`InterruptibleEvent::assign_new_owner`] for
+    /// this wait cycle if the event is still in `WAITING`.
+    pub fn allow_requeue(&mut self) {
+        let _ = self.event.futex.compare_exchange(
+            WAITING,
+            WAITING_REQUEUEABLE,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+
     /// Block the thread until either `deadline` expires, the event is notified, or the event is
     /// interrupted.
     pub fn block_until(
@@ -150,6 +168,17 @@ impl<'a> EventWaitGuard<'a> {
         deadline: zx::MonotonicInstant,
     ) -> Result<(), WakeReason> {
         self.event.block_until_with_cleaner(new_owner, deadline, StackCleaner::global())
+    }
+
+    /// Notify `wake_event` and block the thread until either `deadline` expires, this event is
+    /// notified, or this event is interrupted.
+    pub fn notify_and_block_until(
+        self,
+        wake_event: &InterruptibleEvent,
+        new_owner: Option<&zx::Thread>,
+        deadline: zx::MonotonicInstant,
+    ) -> Result<(), WakeReason> {
+        self.event.notify_and_wait(wake_event, self, new_owner, deadline)
     }
 
     #[cfg(test)]
@@ -215,7 +244,7 @@ impl InterruptibleEvent {
     }
 
     /// Called to initiate a wait cycle that does not allow dynamic PI owner assignment via
-    /// [`Self::assign_new_owner`].
+    /// [`Self::assign_new_owner`] unless [`EventWaitGuard::allow_requeue`] is called.
     ///
     /// Calls to [`Self::notify`] or [`Self::interrupt`] after this function returns, and before the
     /// returned [`EventWaitGuard`] is dropped, will cause the event to wake up. Calls that complete
@@ -223,9 +252,9 @@ impl InterruptibleEvent {
     /// dropped) are ignored.
     ///
     /// Calls to [`Self::assign_new_owner`] during a wait started with `begin_wait` fail with
-    /// `Err(zx::Status::BAD_STATE)`, preserving any PI owner passed directly to
-    /// [`EventWaitGuard::block_until`]. Use [`Self::begin_wait_requeueable`] when dynamic PI owner
-    /// assignment is needed.
+    /// `Err(zx::Status::BAD_STATE)` unless [`EventWaitGuard::allow_requeue`] is called, preserving
+    /// any PI owner passed directly to [`EventWaitGuard::block_until`]. Use
+    /// [`Self::begin_wait_requeueable`] when dynamic PI owner assignment is needed.
     ///
     /// When reusing an `InterruptibleEvent` across multiple wait cycles, `notify` and `interrupt`
     /// are not tied to a specific wait cycle: an in-flight call intended for cycle `N` that races
@@ -234,7 +263,8 @@ impl InterruptibleEvent {
     /// `interrupt`).
     ///
     /// Once called, neither `begin_wait` nor `begin_wait_requeueable` can be called again until the
-    /// returned [`EventWaitGuard`] is consumed by [`EventWaitGuard::block_until`] or dropped.
+    /// returned [`EventWaitGuard`] is consumed by [`EventWaitGuard::block_until`] (or
+    /// [`EventWaitGuard::notify_and_block_until`]) or dropped.
     ///
     /// # Panics
     ///
@@ -268,7 +298,8 @@ impl InterruptibleEvent {
 
     /// Assigns `new_owner` as the Priority Inheritance (PI) owner for waiting thread(s).
     ///
-    /// If the event is in a requeueable wait (started via [`Self::begin_wait_requeueable`]), this
+    /// If the event is in a requeueable wait (started via [`Self::begin_wait_requeueable`], or via
+    /// [`Self::begin_wait`] followed by [`EventWaitGuard::allow_requeue`]), this
     /// dynamically requeues any threads waiting on `futex` to `requeue_target`, designating
     /// `new_owner` as the futex PI owner.
     ///
@@ -276,13 +307,15 @@ impl InterruptibleEvent {
     /// `new_owner` when the owner was not known when waiting began.
     ///
     /// Note: This can only succeed once per [`Self::begin_wait_requeueable`] cycle (while `futex`
-    /// is `WAITING_REQUEUEABLE`). Waits started with [`Self::begin_wait`], idle events, and events
+    /// is `WAITING_REQUEUEABLE`). Waits started with [`Self::begin_wait`] (unless
+    /// [`EventWaitGuard::allow_requeue`] is called), idle events, and events
     /// that have already been requeued or woken return `Err(zx::Status::BAD_STATE)`.
     ///
     /// # Event Reuse and Cycle Turnover
     ///
     /// `assign_new_owner` is not bound to a specific wait-cycle token. Waits started with
-    /// [`Self::begin_wait`] use `WAITING` rather than `WAITING_REQUEUEABLE`, so an in-flight
+    /// [`Self::begin_wait`] use `WAITING` rather than `WAITING_REQUEUEABLE` (unless
+    /// [`EventWaitGuard::allow_requeue`] is called), so an in-flight
     /// `assign_new_owner` from an earlier cycle cannot requeue them or override a known `new_owner`
     /// passed to [`EventWaitGuard::block_until`]. However, if an `InterruptibleEvent` is reused
     /// across consecutive [`Self::begin_wait_requeueable`] cycles, an in-flight `assign_new_owner`
@@ -339,6 +372,14 @@ impl InterruptibleEvent {
         // `assign_new_owner` can only transition `futex` to `REQUEUED` from `WAITING_REQUEUEABLE`,
         // so we only need to serialize against `assign_new_owner` when `futex` is
         // `WAITING_REQUEUEABLE` or `REQUEUED`.
+        //
+        // `WAITING -> WAITING_REQUEUEABLE` can only occur via `EventWaitGuard::allow_requeue`,
+        // which takes `&mut self` on this unique guard and therefore cannot race with `Drop` /
+        // `reset()`. Once `futex` transitions out of `WAITING`, it never returns to `WAITING`
+        // during the cycle, so `load(Relaxed)` must observe `WAITING` (if the guard drops without
+        // transitioning, e.g. on `WakeReason::DeadlineExpired`, an early `EINTR` before blocking,
+        // or an unused guard), `WAITING_REQUEUEABLE`, `REQUEUED`,
+        // `NOTIFIED`, or `INTERRUPTED`.
         let observed = self.futex.load(Ordering::Relaxed);
         if matches!(observed, WAITING_REQUEUEABLE | REQUEUED) {
             if self.futex.swap(NOTIFIED, Ordering::AcqRel) == REQUEUED {
@@ -357,31 +398,85 @@ impl InterruptibleEvent {
         deadline: zx::MonotonicInstant,
         cleaner: &StackCleaner,
     ) -> Result<(), WakeReason> {
+        self.wait_with_cleaner(None, new_owner, deadline, cleaner)
+    }
+
+    fn wait_with_cleaner(
+        &self,
+        pending_wake_futex: Option<&zx::Futex>,
+        new_owner: Option<&zx::Thread>,
+        deadline: zx::MonotonicInstant,
+        cleaner: &StackCleaner,
+    ) -> Result<(), WakeReason> {
         let loaded = self.load_state();
         match loaded.state {
-            NOTIFIED => return Ok(()),
-            INTERRUPTED => return Err(WakeReason::Interrupted),
+            NOTIFIED => {
+                if let Some(wake_futex) = pending_wake_futex {
+                    wake_futex.wake_all();
+                }
+                return Ok(());
+            }
+            INTERRUPTED => {
+                if let Some(wake_futex) = pending_wake_futex {
+                    wake_futex.wake_all();
+                }
+                return Err(WakeReason::Interrupted);
+            }
             WAITING | WAITING_REQUEUEABLE => {}
             READY if loaded.is_requeued => {}
             other => panic!("Unexpected event state: {other}"),
         }
         if deadline <= zx::MonotonicInstant::ZERO {
-            return self.block_until_loop(new_owner, deadline, loaded, None);
+            return self.wait_loop(pending_wake_futex, new_owner, deadline, loaded, None);
         }
         cleaner.with_interruptible_event(self, |clean_guard| {
-            self.block_until_loop(new_owner, deadline, loaded, Some(clean_guard))
+            self.wait_loop(pending_wake_futex, new_owner, deadline, loaded, Some(clean_guard))
         })
     }
 
-    fn block_until_loop<'a>(
+    /// Notifies `wake_event` and blocks the current thread on `self` in a single `zx_futex_swap`
+    /// syscall.
+    ///
+    /// If `wake_event` is currently waiting (`WAITING` or `WAITING_REQUEUEABLE`, including on its
+    /// `requeue_target`), transitions `wake_event`'s active futex word to `NOTIFIED` and wakes a
+    /// waiter on `wake_event` while atomically entering the wait on `self` (with optional PI owner
+    /// `new_owner`, or the owner assigned via `assign_new_owner` if `self` has already been
+    /// requeued). Otherwise, it only waits on `self`.
+    ///
+    /// If `self` is already notified or interrupted before entering the kernel, `zx_futex_swap` is
+    /// skipped and `wake_event` is notified and woken with `zx_futex_wake`. If `self` transitions
+    /// concurrently before `zx_futex_swap` checks it (`ZX_ERR_BAD_STATE`), `wake_event` is still
+    /// notified and woken.
+    pub fn notify_and_wait(
+        &self,
+        wake_event: &InterruptibleEvent,
+        guard: EventWaitGuard<'_>,
+        new_owner: Option<&zx::Thread>,
+        deadline: zx::MonotonicInstant,
+    ) -> Result<(), WakeReason> {
+        assert!(
+            std::ptr::eq(self, guard.event),
+            "EventWaitGuard does not belong to this InterruptibleEvent"
+        );
+        let _guard = guard;
+        self.wait_with_cleaner(
+            wake_event.prepare_wake(NOTIFIED),
+            new_owner,
+            deadline,
+            StackCleaner::global(),
+        )
+    }
+
+    fn wait_loop<'a>(
         &'a self,
+        mut pending_wake_futex: Option<&zx::Futex>,
         new_owner: Option<&zx::Thread>,
         deadline: zx::MonotonicInstant,
         mut loaded: LoadedState<'a>,
         clean_guard: Option<&StackCleanGuard<'_>>,
     ) -> Result<(), WakeReason> {
-        // We need to loop around the call to zx_futex_wait because we can receive spurious
-        // wakeups or stack-clean wakes from the low-frequency sweeper.
+        // We need to loop around the call to zx_futex_wait (and zx_futex_swap) because we can
+        // receive spurious wakeups or stack-clean wakes from the low-frequency sweeper.
         loop {
             let LoadedState { futex: target_futex, state, is_requeued } = loaded;
             let expected_state = match state {
@@ -390,8 +485,18 @@ impl InterruptibleEvent {
                 // initialized to `WAITING`, `state` briefly reads `READY`; locking `requeue_owner`
                 // below serializes behind `assign_new_owner()` completing the transition.
                 READY if is_requeued => WAITING,
-                NOTIFIED => return Ok(()),
-                INTERRUPTED => return Err(WakeReason::Interrupted),
+                NOTIFIED => {
+                    if let Some(wake_futex) = pending_wake_futex.take() {
+                        wake_futex.wake_all();
+                    }
+                    return Ok(());
+                }
+                INTERRUPTED => {
+                    if let Some(wake_futex) = pending_wake_futex.take() {
+                        wake_futex.wake_all();
+                    }
+                    return Err(WakeReason::Interrupted);
+                }
                 other => panic!("Unexpected event state: {other}"),
             };
 
@@ -406,14 +511,27 @@ impl InterruptibleEvent {
             let requeued_owner = if is_requeued { self.requeue_owner.lock().clone() } else { None };
             let effective_owner = if is_requeued { requeued_owner.as_deref() } else { new_owner };
 
-            match target_futex.wait(expected_state, effective_owner, deadline) {
+            let wait_result = if pending_wake_futex
+                .is_some_and(|wf| !std::ptr::eq(wf, target_futex))
+            {
+                let wake_futex = pending_wake_futex.take().unwrap();
+                wake_futex.wake_and_wait(target_futex, expected_state, effective_owner, deadline)
+            } else {
+                if let Some(wake_futex) = pending_wake_futex.take() {
+                    wake_futex.wake_all();
+                }
+                target_futex.wait(expected_state, effective_owner, deadline)
+            };
+
+            match wait_result {
                 // The deadline expired while we were sleeping.
                 Err(zx::Status::TIMED_OUT) => return Err(WakeReason::DeadlineExpired),
                 // The value changed before we went to sleep, or we woke up (possibly due to a
                 // stack-clean sweep or a spurious wakeup); the next iteration re-loads the active
-                // futex and state via `load_state()`.
+                // futex and state via `load_state()`. If `zx_futex_swap` returned `BAD_STATE`, the
+                // kernel already performed the wake of `wake_futex`.
                 Err(zx::Status::BAD_STATE) | Ok(()) => {}
-                Err(e) => panic!("Unexpected error from zx_futex_wait: {e}"),
+                Err(e) => panic!("Unexpected error from zx_futex_wait/zx_futex_swap: {e}"),
             }
             loaded = self.load_state();
         }
@@ -468,7 +586,9 @@ impl InterruptibleEvent {
         self.wake(INTERRUPTED);
     }
 
-    fn wake(&self, state: i32) {
+    /// Transitions the active futex word to `state` (`NOTIFIED` or `INTERRUPTED`) if the event is
+    /// currently waiting, returning a reference to the futex word that must be woken in the kernel.
+    fn prepare_wake(&self, state: i32) -> Option<&zx::Futex> {
         // Check `self.futex` in Shared cache state before attempting `compare_exchange` to avoid
         // unnecessary exclusive cache-line invalidations when the event is already READY,
         // NOTIFIED, or INTERRUPTED (see <https://marabos.nl/atomics/hardware.html#failing-compare-exchange>).
@@ -479,8 +599,8 @@ impl InterruptibleEvent {
         loop {
             let LoadedState { futex, state: current_state, is_requeued } = self.load_state();
             match current_state {
-                NOTIFIED | INTERRUPTED => return,
-                READY if !is_requeued => return,
+                NOTIFIED | INTERRUPTED => return None,
+                READY if !is_requeued => return None,
                 READY => std::thread::yield_now(),
                 WAITING | WAITING_REQUEUEABLE => {
                     if futex
@@ -492,12 +612,17 @@ impl InterruptibleEvent {
                         )
                         .is_ok()
                     {
-                        futex.wake_all();
-                        return;
+                        return Some(futex);
                     }
                 }
                 other => panic!("Unexpected event state: {other}"),
             }
+        }
+    }
+
+    fn wake(&self, state: i32) {
+        if let Some(futex) = self.prepare_wake(state) {
+            futex.wake_all();
         }
     }
 }
@@ -547,6 +672,323 @@ mod test {
         let result = guard
             .block_until(None, zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(20)));
         assert_eq!(result, Err(WakeReason::DeadlineExpired));
+    }
+
+    fn wait_until_futex_blocked(thread: &zx::Thread) {
+        while thread.info().unwrap().state != zx::ThreadState::Blocked(zx::ThreadBlockType::Futex) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn test_notify_and_wait_round_trip() {
+        let caller_event = InterruptibleEvent::new();
+        let server_event = InterruptibleEvent::new();
+        let server_guard = server_event.begin_wait();
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|s| {
+            let server_thread = s.spawn(|| {
+                let (server_handle, server_koid) = fuchsia_runtime::with_thread_self(|thread| {
+                    (
+                        thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                        thread.koid().unwrap(),
+                    )
+                });
+                handle_tx.send(server_handle).unwrap();
+                server_guard.block_until(None, zx::MonotonicInstant::INFINITE).unwrap();
+                while caller_event.get_owner() != Some(server_koid) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let repark_guard = server_event.begin_wait();
+                // Reply + park via `notify_and_wait`, waking `caller_event` and parking on
+                // `server_event`.
+                server_event.notify_and_wait(
+                    &caller_event,
+                    repark_guard,
+                    None,
+                    zx::MonotonicInstant::INFINITE,
+                )
+            });
+
+            let server_handle = handle_rx.recv().unwrap();
+            wait_until_futex_blocked(&server_handle);
+            let caller_guard = caller_event.begin_wait();
+            caller_guard
+                .notify_and_block_until(
+                    &server_event,
+                    Some(&server_handle),
+                    zx::MonotonicInstant::INFINITE,
+                )
+                .expect("caller should be woken by server notify_and_wait");
+            server_event.notify();
+            assert_eq!(server_thread.join().unwrap(), Ok(()));
+        });
+    }
+
+    #[test]
+    fn test_allow_requeue_enables_dynamic_pi_owner() {
+        let event = InterruptibleEvent::new();
+        let (root_thread_handle, root_thread_koid) = fuchsia_runtime::with_thread_self(|thread| {
+            (
+                Arc::new(thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                thread.koid().unwrap(),
+            )
+        });
+
+        let event_for_blocked_thread = Arc::clone(&event);
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (allow_tx, allow_rx) = std::sync::mpsc::channel();
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let blocked_thread = std::thread::spawn(move || {
+            let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
+                thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+            });
+            let mut guard = event_for_blocked_thread.begin_wait();
+            waiting_tx.send(()).unwrap();
+            allow_rx.recv().unwrap();
+            guard.allow_requeue();
+            handle_tx.send(thread_handle).unwrap();
+            guard.block_until(None, zx::MonotonicInstant::INFINITE).unwrap();
+        });
+
+        waiting_rx.recv().unwrap();
+        // Before `allow_requeue`, `begin_wait` rejects dynamic owner assignment.
+        assert_eq!(event.assign_new_owner(&root_thread_handle), Err(zx::Status::BAD_STATE));
+        allow_tx.send(()).unwrap();
+
+        let blocked_thread_handle = handle_rx.recv().unwrap();
+        wait_until_futex_blocked(&blocked_thread_handle);
+
+        // After `allow_requeue`, dynamic owner assignment succeeds and transfers PI ownership.
+        event.assign_new_owner(&root_thread_handle).unwrap();
+        while event.get_owner() != Some(root_thread_koid) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        event.notify();
+        blocked_thread.join().unwrap();
+
+        // `allow_requeue` after `notify` does not revert `NOTIFIED` back to `WAITING_REQUEUEABLE`.
+        let mut guard = event.begin_wait();
+        event.notify();
+        guard.allow_requeue();
+        assert_eq!(event.assign_new_owner(&root_thread_handle), Err(zx::Status::BAD_STATE));
+        assert_eq!(guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn test_notify_and_wait_still_wakes_when_self_already_notified_or_interrupted() {
+        // Case 1: `self` is already NOTIFIED before `notify_and_wait` enters the kernel.
+        let wake_event = InterruptibleEvent::new();
+        let self_event = InterruptibleEvent::new();
+        let wake_for_waiter = Arc::clone(&wake_event);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
+                thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+            });
+            let guard = wake_for_waiter.begin_wait();
+            ready_tx.send(thread_handle).unwrap();
+            guard.block_until(None, zx::MonotonicInstant::INFINITE)
+        });
+        let waiter_handle = ready_rx.recv().unwrap();
+        wait_until_futex_blocked(&waiter_handle);
+
+        let self_guard = self_event.begin_wait();
+        self_event.notify();
+        assert_eq!(
+            self_event.notify_and_wait(
+                &wake_event,
+                self_guard,
+                None,
+                zx::MonotonicInstant::INFINITE,
+            ),
+            Ok(())
+        );
+        assert_eq!(waiter.join().unwrap(), Ok(()));
+
+        // Case 2: `self` is already INTERRUPTED before `notify_and_wait` enters the kernel.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let wake_for_waiter = Arc::clone(&wake_event);
+        let waiter = std::thread::spawn(move || {
+            let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
+                thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+            });
+            let guard = wake_for_waiter.begin_wait();
+            ready_tx.send(thread_handle).unwrap();
+            guard.block_until(None, zx::MonotonicInstant::INFINITE)
+        });
+        let waiter_handle = ready_rx.recv().unwrap();
+        wait_until_futex_blocked(&waiter_handle);
+
+        let self_guard = self_event.begin_wait();
+        self_event.interrupt();
+        assert_eq!(
+            self_event.notify_and_wait(
+                &wake_event,
+                self_guard,
+                None,
+                zx::MonotonicInstant::INFINITE,
+            ),
+            Err(WakeReason::Interrupted)
+        );
+        assert_eq!(waiter.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn test_notify_and_wait_with_requeued_events() {
+        let (main_handle, main_koid) = fuchsia_runtime::with_thread_self(|thread| {
+            (
+                Arc::new(thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                thread.koid().unwrap(),
+            )
+        });
+
+        // Case 1: `wake_event` has been requeued onto `requeue_target` before `notify_and_wait`.
+        let wake_event = InterruptibleEvent::new();
+        let caller_event = InterruptibleEvent::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let (waiter_handle, waiter_koid) = fuchsia_runtime::with_thread_self(|thread| {
+                    (
+                        thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                        thread.koid().unwrap(),
+                    )
+                });
+                let guard = wake_event.begin_wait_requeueable();
+                tx.send((waiter_handle, waiter_koid)).unwrap();
+                let res = guard.block_until(None, zx::MonotonicInstant::INFINITE);
+                while caller_event.get_owner() != Some(waiter_koid) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                caller_event.notify();
+                res
+            });
+
+            let (waiter_handle, _waiter_koid) = rx.recv().unwrap();
+            wait_until_futex_blocked(&waiter_handle);
+            wake_event.assign_new_owner(&main_handle).unwrap();
+            while wake_event.get_owner() != Some(main_koid) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            let caller_guard = caller_event.begin_wait();
+            assert_eq!(
+                caller_guard.notify_and_block_until(
+                    &wake_event,
+                    Some(&waiter_handle),
+                    zx::MonotonicInstant::INFINITE,
+                ),
+                Ok(())
+            );
+            assert_eq!(waiter.join().unwrap(), Ok(()));
+        });
+
+        // Case 2: `self` has been requeued before `notify_and_wait`, propagating `requeue_owner`.
+        let wake_event = InterruptibleEvent::new();
+        let self_event = InterruptibleEvent::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let (waiter_handle, waiter_koid) = fuchsia_runtime::with_thread_self(|thread| {
+                    (
+                        Arc::new(thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                        thread.koid().unwrap(),
+                    )
+                });
+                let guard = wake_event.begin_wait();
+                tx.send((waiter_handle, waiter_koid)).unwrap();
+                let res = guard.block_until(None, zx::MonotonicInstant::INFINITE);
+                while self_event.get_owner() != Some(waiter_koid) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                self_event.notify();
+                res
+            });
+
+            let (waiter_handle, _waiter_koid) = rx.recv().unwrap();
+            wait_until_futex_blocked(&waiter_handle);
+
+            let self_guard = self_event.begin_wait_requeueable();
+            self_event.assign_new_owner(&waiter_handle).unwrap();
+            assert_eq!(
+                self_event.notify_and_wait(
+                    &wake_event,
+                    self_guard,
+                    None,
+                    zx::MonotonicInstant::INFINITE,
+                ),
+                Ok(())
+            );
+            assert_eq!(waiter.join().unwrap(), Ok(()));
+        });
+    }
+
+    #[test]
+    fn test_notify_and_wait_timeout_and_interrupt() {
+        // Case 1: `notify_and_wait` times out on `self` while still waking `wake_event`.
+        let wake_event = InterruptibleEvent::new();
+        let self_event = InterruptibleEvent::new();
+        let wake_for_waiter = Arc::clone(&wake_event);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
+                thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+            });
+            let guard = wake_for_waiter.begin_wait();
+            ready_tx.send(thread_handle).unwrap();
+            guard.block_until(None, zx::MonotonicInstant::INFINITE)
+        });
+        let waiter_handle = ready_rx.recv().unwrap();
+        wait_until_futex_blocked(&waiter_handle);
+
+        let self_guard = self_event.begin_wait();
+        assert_eq!(
+            self_event.notify_and_wait(
+                &wake_event,
+                self_guard,
+                None,
+                zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(10)),
+            ),
+            Err(WakeReason::DeadlineExpired)
+        );
+        assert_eq!(waiter.join().unwrap(), Ok(()));
+
+        // Case 2: `notify_and_wait` is interrupted while blocked in `zx_futex_swap`, after waking
+        // `wake_event`.
+        let caller_handle = fuchsia_runtime::with_thread_self(|thread| {
+            thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+        });
+        let wake_for_waiter = Arc::clone(&wake_event);
+        let self_for_waiter = Arc::clone(&self_event);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
+                thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+            });
+            let guard = wake_for_waiter.begin_wait();
+            ready_tx.send(thread_handle).unwrap();
+            let res = guard.block_until(None, zx::MonotonicInstant::INFINITE);
+            wait_until_futex_blocked(&caller_handle);
+            self_for_waiter.interrupt();
+            res
+        });
+        let waiter_handle = ready_rx.recv().unwrap();
+        wait_until_futex_blocked(&waiter_handle);
+
+        let self_guard = self_event.begin_wait();
+        assert_eq!(
+            self_event.notify_and_wait(
+                &wake_event,
+                self_guard,
+                None,
+                zx::MonotonicInstant::INFINITE,
+            ),
+            Err(WakeReason::Interrupted)
+        );
+        assert_eq!(waiter.join().unwrap(), Ok(()));
     }
 
     #[test]

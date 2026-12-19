@@ -4,6 +4,7 @@
 """Unit tests for the Honeydew battery_manager affordance."""
 
 import datetime
+import typing
 import unittest
 from unittest import mock
 
@@ -63,7 +64,10 @@ def _charge_control() -> spower.ChargeControlState:
 
 
 def _mock_debug_proxy() -> mock.MagicMock:
-    proxy = mock.create_autospec(spower.GovernorDebugClient, instance=True)
+    proxy = typing.cast(
+        mock.MagicMock,
+        mock.create_autospec(spower.GovernorDebugClient, instance=True),
+    )
     proxy.get_state = mock.AsyncMock()
     proxy.open_governor = mock.AsyncMock()
     proxy.set_control = mock.AsyncMock()
@@ -72,7 +76,10 @@ def _mock_debug_proxy() -> mock.MagicMock:
 
 
 def _mock_governor_proxy() -> mock.MagicMock:
-    proxy = mock.create_autospec(spower.GovernorClient, instance=True)
+    proxy = typing.cast(
+        mock.MagicMock,
+        mock.create_autospec(spower.GovernorClient, instance=True),
+    )
     proxy.get_state = mock.AsyncMock()
     proxy.pause = mock.AsyncMock()
     proxy.resume = mock.AsyncMock()

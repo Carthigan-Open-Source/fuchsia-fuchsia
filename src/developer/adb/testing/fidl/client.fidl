@@ -17,6 +17,11 @@ open protocol Client {
 
     /// Sends a `CNXN` handshake on the USB bus and waits for response.
     ///
+    /// If the client isn't reading from the device, e.g. after `Setup()` or
+    /// `OpenStreamAndStopReading()`, it starts reading only once the `CNXN` has been sent, so
+    /// anything the device still has queued from an earlier session is still queued when the
+    /// device receives the `CNXN`.
+    ///
     /// Returns the connection banner from the device's `CNXN` response, formatted as
     /// `<systemtype>:<serialno>:<banner>` (e.g. `sideload::ro.product.name=...;`).
     ///
@@ -50,4 +55,20 @@ open protocol Client {
     }) -> (struct {
         output vector<uint8>:MAX;
     }) error zx.Status;
+
+    /// Opens a stream to `service` and stops reading from the device as soon as the device starts
+    /// writing to it, the way a host adb server that is killed during a command leaves the device.
+    ///
+    /// Returns once the client has read the header of the device's first `WRTE` on the stream.
+    /// The client drops anything else in the transfer that contained the header, and then reads
+    /// and acknowledges nothing, so whatever the device hasn't sent yet stays queued on it. With a
+    /// device that writes a packet's header and payload separately, as adbd does, that includes
+    /// the `WRTE`'s payload. Until `Connect()` starts a new session, `ExecuteCommand()`,
+    /// `RunService()` and `OpenStreamAndStopReading()` return `ZX_ERR_BAD_STATE`.
+    ///
+    /// Returns `ZX_ERR_NOT_SUPPORTED` if the device rejects the stream, or `ZX_ERR_PEER_CLOSED` if
+    /// the device closes the stream without writing to it.
+    flexible OpenStreamAndStopReading(struct {
+        service string:MAX_COMMAND_LENGTH;
+    }) -> () error zx.Status;
 };

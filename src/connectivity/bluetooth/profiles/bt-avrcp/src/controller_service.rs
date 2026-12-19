@@ -84,6 +84,15 @@ fn should_notify_playback_pos(
     pos.abs_diff(last_pos) >= interval_secs.saturating_mul(MS_PER_SECOND)
 }
 
+fn avc_command_type_from_fidl(command_type: AvcCommandType) -> bt_avctp::AvcCommandType {
+    match command_type {
+        AvcCommandType::Control => bt_avctp::AvcCommandType::Control,
+        AvcCommandType::Status => bt_avctp::AvcCommandType::Status,
+        AvcCommandType::SpecificInquiry => bt_avctp::AvcCommandType::SpecificInquiry,
+        AvcCommandType::Notify => bt_avctp::AvcCommandType::Notify,
+        AvcCommandType::GeneralInquiry => bt_avctp::AvcCommandType::GeneralInquiry,
+    }
+}
 impl From<PeerError> for ControllerError {
     fn from(e: PeerError) -> Self {
         match e {
@@ -507,9 +516,22 @@ impl ControllerExtService {
                     Err(peer_error) => responder.send(Err(ControllerError::from(peer_error)))?,
                 }
             }
-            ControllerExtRequest::SendRawVendorDependentCommand { pdu_id, command, responder } => {
+            ControllerExtRequest::SendRawVendorDependentCommand {
+                command_type,
+                pdu_id,
+                command,
+                responder,
+            } => {
                 responder.send(
-                    match self.controller.send_raw_vendor_command(pdu_id, &command[..]).await {
+                    match self
+                        .controller
+                        .send_raw_vendor_command(
+                            avc_command_type_from_fidl(command_type),
+                            pdu_id,
+                            &command[..],
+                        )
+                        .await
+                    {
                         Ok(ref response) => Ok(response),
                         Err(e) => Err(ControllerError::from(e)),
                     },
@@ -574,7 +596,9 @@ mod tests {
     use assert_matches::assert_matches;
     use async_test_helpers::run_while;
     use async_utils::PollExt;
-    use bt_avctp::{AvcCommand, AvcCommandStream, AvcOpCode, AvcPeer, AvcResponseType, AvctpPeer};
+    use bt_avctp::{
+        AvcCommand, AvcCommandStream, AvcOpCode, AvcPacketType, AvcPeer, AvcResponseType, AvctpPeer,
+    };
     use bt_channel_test_support::{Transport, create_test_channels};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
@@ -1830,6 +1854,69 @@ mod tests {
                 exec.run_until_stalled(&mut request_fut).expect("request ready"),
                 Ok(Err(ControllerError::RemoteNotConnected))
             );
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn ext_client_send_raw_vendor_dependent_command_types(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerExtMarker>();
+        let mut client = ControllerExtService { controller, fidl_stream: server };
+        let run_fut = client.run();
+        let mut run_fut = pin!(run_fut);
+        exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+
+        let cases = [
+            (
+                AvcCommandType::Status,
+                bt_avctp::AvcCommandType::Status,
+                AvcResponseType::ImplementedStable,
+                PduId::GetPlayStatus,
+                &[][..],
+                &[0x01, 0x02, 0x03][..],
+            ),
+            (
+                AvcCommandType::Notify,
+                bt_avctp::AvcCommandType::Notify,
+                AvcResponseType::Interim,
+                PduId::RegisterNotification,
+                &[0x01, 0x00, 0x00, 0x00, 0x00][..],
+                &[0x01, 0x01][..],
+            ),
+        ];
+
+        for (fidl_type, wire_type, response_type, pdu_id, payload, response_payload) in cases {
+            let mut request_fut =
+                proxy.send_raw_vendor_dependent_command(fidl_type, u8::from(&pdu_id), payload);
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+            let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(command.avc_header().packet_type(), AvcPacketType::Command(wire_type));
+            let (received_pdu_id, received_body) =
+                decode_avc_vendor_command(&command).expect("valid vendor command");
+            assert_eq!(received_pdu_id, pdu_id);
+            assert_eq!(received_body, payload);
+
+            let resp_packet = RawVendorDependentPacket::new(wire_type, pdu_id, response_payload)
+                .encode_packet()
+                .expect("encode response");
+            command.send_response(response_type, &resp_packet[..]).expect("send response");
+
+            exec.run_until_stalled(&mut run_fut).expect_pending("should still be running");
+            let result = exec
+                .run_until_stalled(&mut request_fut)
+                .expect("request should resolve")
+                .expect("FIDL call should succeed");
+            assert_eq!(result, Ok(response_payload.to_vec()));
         }
     }
 }

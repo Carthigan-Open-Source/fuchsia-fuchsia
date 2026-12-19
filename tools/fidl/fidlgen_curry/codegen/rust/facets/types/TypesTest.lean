@@ -693,7 +693,7 @@ private def testComprehensiveEmission : IO Unit := do
   assertTrue "comprehensive.codec_encode_at" (containsSubstr rendered "pub(crate) fn encode_at(")
   assertTrue "comprehensive.codec_decode_at" (containsSubstr rendered "pub(crate) fn decode_at(")
   assertTrue "comprehensive.codec_decode_cursor" (containsSubstr rendered "DecodeCursor")
-  assertTrue "comprehensive.codec_take_handle_slice" (containsSubstr rendered "take_handle_slice(__ct_rem)")
+  assertTrue "comprehensive.codec_advance_ool_to" (containsSubstr rendered "advance_ool_to(__ct_ool)")
   assertTrue "comprehensive.codec_no_mem_replace" (!containsSubstr rendered "mem::replace")
   assertTrue "comprehensive.codec_no_unsafe" (!containsSubstr rendered "unsafe ")
 
@@ -1508,6 +1508,81 @@ private def testWave3Regressions : IO Unit := do
     (!containsSubstr opqRs "take_env_handles")
   assertTrue "opq_handles.no_unattenuated_view_slice"
     (!containsSubstr opqRs "let __ct_evh = cur.take_handle_slice")
+
+  -- 6. Handle-free compound vector views (`vector<ValUnion>`, `vector<ValTable>`, `vector<PlainPt>`)
+  --    use `DecodeCursor::new_decoded_value` for lazy re-traversal (`next`, `get`, `encode_at`),
+  --    preserve mode across `advance_ool_to`, and close unknown handles in `decode_env_at` while
+  --    resource compound vector views keep `DecodeCursor::new(msg, rem_h, ...)` + `take_env_handles`.
+  let shU := mkShape 16 8 0 0
+  let shRU := mkShape 16 8 1 0
+  let shT := mkShape 16 8 0 8
+  let shPt := mkShape 8 4 0 0
+  let tEvt := IrType.handle "event" 5 0x80000000 false (mkShape 4 4 1 0)
+  let valUnion : IrUnion := {
+    name := "test.cvec/ValUnion"
+    members := [{ ordinal := 1, name := "x", type := tU32 }]
+    strict := false, resource := false, isResult := false, shape := shU
+  }
+  let resUnion : IrUnion := {
+    name := "test.cvec/ResUnion"
+    members := [{ ordinal := 1, name := "h", type := tEvt }]
+    strict := false, resource := true, isResult := false, shape := shRU
+  }
+  let valTable : IrTable := {
+    name := "test.cvec/ValTable"
+    members := [{ ordinal := 1, name := "x", type := tU32 }]
+    strict := false, resource := false, shape := shT
+  }
+  let plainPt : IrStruct := {
+    name := "test.cvec/PlainPt"
+    members := [
+      { name := "x", type := tU32, fieldShape := { offset := 0, padding := 0 } },
+      { name := "y", type := tU32, fieldShape := { offset := 4, padding := 0 } }
+    ]
+    resource := false, isAnonymous := false, shape := shPt
+  }
+  let holderTbl : IrTable := {
+    name := "test.cvec/Holder"
+    members := [
+      { ordinal := 1, name := "uvec", type := IrType.vector (IrType.identifier valUnion.name false shU) (some 2) false (mkShape 16 8 0 32) },
+      { ordinal := 2, name := "tvec", type := IrType.vector (IrType.identifier valTable.name false shT) (some 2) false (mkShape 16 8 0 48) },
+      { ordinal := 3, name := "pvec", type := IrType.vector (IrType.identifier plainPt.name false shPt) (some 2) false (mkShape 16 8 0 16) },
+      { ordinal := 4, name := "rvec", type := IrType.vector (IrType.identifier resUnion.name false shRU) (some 2) false (mkShape 16 8 2 32) }
+    ]
+    strict := false, resource := true, shape := mkShape 16 8 2 224
+  }
+  let cvecLib : IrLibrary := {
+    name := "test.cvec", protocols := [], structs := [plainPt],
+    tables := [valTable, holderTbl], unions := [valUnion, resUnion], enums := [], bits := []
+  }
+  let cvecRs ← match renderValidatedTypesModule cvecLib with
+    | .ok s => pure s
+    | .error e => throw <| IO.userError s!"cvecLib failed: {e}"
+  let vecImplFor (name : String) : String :=
+    let after := (cvecRs.splitOn s!"impl<'a> {name}<'a> \{").drop 1 |>.headD ""
+    (after.splitOn s!"impl<'a> core::iter::Iterator for {name}<'a>").headD ""
+  let valUnionVecCode := vecImplFor "ValUnionVec"
+  let valTableVecCode := vecImplFor "ValTableVec"
+  let plainPtVecCode := vecImplFor "PlainPtVec"
+  let resUnionVecCode := vecImplFor "ResUnionVec"
+  assertTrue "cvec.val_union_decoded_value_cursor"
+    (containsSubstr valUnionVecCode "DecodeCursor::new_decoded_value(msg, *cur_ool)" &&
+     containsSubstr valUnionVecCode "DecodeCursor::new_decoded_value(msg, *start_ool)" &&
+     !containsSubstr valUnionVecCode "DecodeCursor::new(msg, &mut []")
+  assertTrue "cvec.val_union_decode_env_closes_handles"
+    (containsSubstr valUnionVecCode "cur.close_env_handles(env_off)")
+  assertTrue "cvec.val_table_decoded_value_cursor"
+    (containsSubstr valTableVecCode "DecodeCursor::new_decoded_value(msg, *cur_ool)" &&
+     containsSubstr valTableVecCode "DecodeCursor::new_decoded_value(msg, *start_ool)")
+  assertTrue "cvec.val_table_decode_env_closes_handles"
+    (containsSubstr valTableVecCode "cur.close_env_handles(env_off)")
+  assertTrue "cvec.plain_pt_get_decoded_value_cursor"
+    (containsSubstr plainPtVecCode "DecodeCursor::new_decoded_value(msg, start_ool)")
+  assertTrue "cvec.plain_pt_decode_env_rejects_handles"
+    (containsSubstr plainPtVecCode "cur.table_envelope(env_off)?.num_handles != 0")
+  assertTrue "cvec.res_union_keeps_live_handles"
+    (containsSubstr resUnionVecCode "DecodeCursor::new(msg, rem_h, *cur_ool)" &&
+     containsSubstr resUnionVecCode "cur.take_env_handles(env_off)")
 
 /-! ## 5. Real `*.fidl.json` CLI Render & Echo Golden Verification -/
 

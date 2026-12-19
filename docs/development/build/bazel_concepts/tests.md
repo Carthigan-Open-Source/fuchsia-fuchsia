@@ -462,9 +462,9 @@ product bundle.
 - **Keep it where the GN E2E tests are.** E2E tests are usually only in an
   area's `:e2e_tests` group, for example to skip asan builds, or listed in a
   `product_bundle_test_group()`'s `host_tests`, rather than in the area's
-  `:tests` group. So don't rely on the area's `bazel_test_suite()` pattern: add
-  a `bazel_test_suite()` for the E2E tests where the GN test was listed, and
-  exclude them from the area's suite with `exclude_tests`.
+  `:tests` group. The area suite's default `test_kinds` already skips E2E tests,
+  so add a `bazel_test_suite()` with `test_kinds = [ "e2e" ]` where the GN test
+  was listed (no `exclude_tests` entry is needed in the parent suite).
 
 ## Testing libraries in both build systems {#tests-in-both-build-systems}
 
@@ -566,8 +566,9 @@ In practice:
     directory, so tests outside `//src/bringup/tests` cannot use
     `//src/bringup/tests:bazel_bootfs_tests`), depend on that suite only from
     `//src/bringup/tests:bootfs-tests` (not the area's `group("tests")`), and
-    add it to the `exclude_tests` of any suite whose `tests` pattern matches it,
-    such as `//src/bringup:bazel_tests`.
+    make sure any suite whose `tests` pattern matches it excludes bootfs tests
+    via `test_kinds = [ "device", "host" ]` (like `//src/bringup:bazel_tests`)
+    or `exclude_tests`.
   - Delete the GN `bootfs_test()` and remove it from
     `//src/bringup/tests:bootfs-tests`. Delete `BUILD.gn` if no GN target
     still depends on the directory (and drop any unused `gn_output_name`);

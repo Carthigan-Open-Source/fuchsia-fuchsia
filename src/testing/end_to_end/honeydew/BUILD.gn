@@ -131,6 +131,7 @@ group("unit_tests") {
 
 bazel_test_suite("cpu_load_functional_tests") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/cpu_load/tests/functional_tests:cpu_load_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 # Honeydew functional tests
@@ -143,25 +144,18 @@ group("functional_tests") {
       ":bazel_functional_tests",
       ":bazel_hello_fuchsia_functional_tests",
       ":cpu_load_functional_tests",
-      "honeydew/affordances/android_settings/tests/functional_tests:tests",
       "honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
       "honeydew/affordances/drivers/charger/tests/functional_tests:tests",
-      "honeydew/affordances/hello_world/tests/functional_tests:tests",
       "honeydew/affordances/location/tests:functional_tests($host_toolchain)",
-      "honeydew/affordances/media/tests/functional_tests:tests",
       "honeydew/affordances/power/battery_manager/tests/functional_tests:tests",
-      "honeydew/affordances/power/system_power_state_controller/tests/functional_tests/test_system_power_state_controller:tests",
       "honeydew/affordances/rtc/tests/functional_tests:tests",
       "honeydew/affordances/session/tests/functional_tests:tests",
-      "honeydew/affordances/starnix/tests/functional_tests:tests",
       "honeydew/affordances/tracing/tests/functional_tests:tests",
       "honeydew/affordances/ui/screenshot/tests/functional_tests:tests",
       "honeydew/affordances/ui/user_input/tests/functional_tests:tests",
       "honeydew/affordances/ui_navigation/tests/functional_tests:tests",
-      "honeydew/affordances/virtual_audio/tests/functional_tests:tests",
       "honeydew/auxiliary_devices/power_switch/tests/functional_tests:tests",
       "honeydew/device_classes/tests/functional_tests:tests",
-      "honeydew/fuchsia_device/tests/functional_tests:tests",
       "honeydew/transports/adb/tests/functional_tests:tests",
       "honeydew/transports/fastboot/tests/functional_tests:tests",
       "honeydew/transports/ffx/tests/functional_tests:tests",
@@ -170,40 +164,70 @@ group("functional_tests") {
   }
 }
 
-# Honeydew Mobly E2E tests migrated to Bazel. They're excluded from
-# //src/testing:bazel_tests so they only run where :functional_tests is
-# included.
+# Honeydew Mobly E2E tests migrated to Bazel.
 bazel_test_suite("bazel_functional_tests") {
   tests = [
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_idle/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/android_session/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_settings/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/bluetooth/gap/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_world/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/media/tests/functional_tests/test_media/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/power/system_power_state_controller/tests/functional_tests/test_system_power_state_controller/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/starnix/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/trace_session/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/virtual_audio/tests/functional_tests/...",
     "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
+    "//src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/functional_tests/...",
   ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("bazel_hello_fuchsia_functional_tests") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/tests/functional_tests/..." ]
+  test_kinds = [ "e2e" ]
 }
 
 # Individual wrappers so product_bundle_test_group() targets can stage or
 # promote these Bazel-migrated functional tests independently.
 bazel_test_suite("component_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests:component_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("usb_power_hub_test") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 bazel_test_suite("usb_power_hub_test_using_cable_breaker") {
   tests = [ "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests:usb_power_hub_test_using_cable_breaker" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("bazel_core_x64_stable_tests") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_world/tests/functional_tests:hello_world_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("fuchsia_device_x64_emu_test") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_emu_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("fuchsia_device_x64_nuc_test") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_nuc_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("fuchsia_device_vim3_test") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/functional_tests:vim3_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

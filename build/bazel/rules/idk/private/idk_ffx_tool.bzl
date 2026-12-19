@@ -62,7 +62,7 @@ def _idk_ffx_tool_impl(
     stripped_name = name + "_stripped"
     strip_host_binary(
         name = stripped_name,
-        binary = ":" + name + "_versioned",
+        binary = ":" + name,
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
         testonly = testonly,

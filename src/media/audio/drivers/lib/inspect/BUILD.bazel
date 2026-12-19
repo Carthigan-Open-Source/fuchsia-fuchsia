@@ -2,11 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+fx_cc_library(
     name = "recorder",
     srcs = [
         "buffer-tracker.cc",
@@ -19,9 +21,43 @@ cc_library(
         "string_buffer.h",
         "task-metrics.h",
     ],
-    visibility = ["//visibility:public"],
-    deps = [
-        "@fuchsia_sdk//pkg/driver_logging_cpp",
-        "@fuchsia_sdk//pkg/inspect",
+    # Unconditionally includes Zircon and Inspect headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/media/audio/drivers/aml-g12-tdm:__pkg__",
+        "//vendor/google:__subpackages__",
     ],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/driver/logging/cpp",
+            "//zircon/system/ulib/inspect",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//pkg/driver_logging_cpp",
+            "@fuchsia_sdk//pkg/inspect",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_test_binary(
+    name = "unittest-bin",
+    srcs = [
+        "recorder-test.cc",
+    ],
+    deps = [
+        ":recorder",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "audio_drivers_lib_inspect_unittests",
+    parallel = 4,
+    unit_tests = [":unittest-bin"],
 )

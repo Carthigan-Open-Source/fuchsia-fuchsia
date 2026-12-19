@@ -16,6 +16,8 @@
 #include <lib/driver/fake-clock/cpp/fake-clock.h>
 #include <lib/driver/fake-reset/cpp/fake-reset.h>
 #include <lib/driver/fake-vreg/cpp/fake-vreg.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/function.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/hierarchy.h>
 #include <lib/inspect/cpp/inspect.h>
@@ -1886,6 +1888,9 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
         } else if (cmd_type == DEPCMD::DEPSTRTXFER) {
           ep0_out_start_xfer_count_.fetch_add(1);
         }
+        if (on_ep0_out_depcmd_) {
+          on_ep0_out_depcmd_(cmd_type);
+        }
       });
       env.reg_region()[DEPCMD::Get(1).addr()].SetWriteCallback([this](uint64_t val_raw) {
         const uint32_t cmd_type = DEPCMD::Get(1).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
@@ -1914,6 +1919,7 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
       auto [client_end, server_end] =
           fidl::Endpoints<fuchsia_hardware_usb_dci::UsbDciInterface>::Create();
       dci_client_channel_ = client_end.channel().borrow();
+      dci_server_channel_ = server_end.channel().borrow();
       binding_ = fidl::BindServer(
           fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(server_end), &fake_dci_,
           [this](FakeUsbDciInterface*, fidl::UnbindInfo,
@@ -1927,6 +1933,7 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
   void TearDown() override {
     if (driver_started_) {
       dut_.RunInDriverContext([this](Dwc3&) {
+        on_ep0_out_depcmd_ = nullptr;
         if (!HasFatalFailure()) {
           EXPECT_FALSE(fake_dci_.has_deferred_set_connected());
           EXPECT_FALSE(fake_dci_.has_deferred_control());
@@ -1941,6 +1948,7 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
         binding_.reset();
       }
 
+      dci_server_channel_ = {};
       dci_client_channel_ = {};
       dci_ = {};
 
@@ -2089,12 +2097,14 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
     });
     server_unbound_.Wait();
     client_error_observed_.Wait();
+    dci_server_channel_ = {};
     dci_client_channel_ = {};
     binding_.reset();
   }
 
   void StopDriverWithInFlightControl() {
     ASSERT_TRUE(driver_started_);
+    dut_.RunInDriverContext([this](Dwc3&) { on_ep0_out_depcmd_ = nullptr; });
     dci_client_channel_ = {};
     dci_ = {};
     TearDownAndPowerOffDriver();
@@ -2102,6 +2112,7 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
       server_unbound_.Wait();
       binding_.reset();
     }
+    dci_server_channel_ = {};
     ResetFakeDciState();
     driver_started_ = false;
   }
@@ -2217,6 +2228,12 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
     EXPECT_EQ(dma_payload, kExpectedDescriptor);
   }
 
+  const zx::unowned_channel& dci_server_channel() const { return dci_server_channel_; }
+  // Must be called on the driver dispatcher (inside dut_.RunInDriverContext).
+  void SetEp0OutDepcmdObserver(fit::function<void(uint32_t)> observer) {
+    on_ep0_out_depcmd_ = std::move(observer);
+  }
+
   // Declared before `fake_dci_` and `binding_` so completion and handler pointers outlive all
   // FIDL bindings across normal teardown and early ASSERT_* returns.
   libsync::Completion server_unbound_;
@@ -2234,6 +2251,10 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
   zx::unowned_channel dci_client_channel_;
   fidl::SyncClient<fuchsia_hardware_usb_dci::UsbDci> dci_;
   bool driver_started_{false};
+
+ private:
+  zx::unowned_channel dci_server_channel_;
+  fit::function<void(uint32_t)> on_ep0_out_depcmd_;
 };
 
 TEST_F(ControlDisconnectCancellationTest, StaleControlAfterDisconnectAndBusResetIsIgnoredCleanly) {
@@ -2407,6 +2428,47 @@ TEST_F(ControlDisconnectCancellationTest, StaleControlCompletionPreservesNewInFl
   // Drain the now-stale generation N+1 reply and verify subsequent enumeration recovers cleanly.
   CompleteDeferredControlAndExpectNoActivity(ZX_OK, "stale generation N+1 reply");
 
+  VerifyLiveGetDescriptorRecovery();
+}
+
+TEST_F(ControlDisconnectCancellationTest, HandleDisconnectedEventResetsEp0BeforeSetConnectedFalse) {
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+
+  // Verify the server channel has no unread message before triggering HandleDisconnectedEvent().
+  dut_.RunInDriverContext([this](Dwc3&) {
+    ASSERT_TRUE(dci_server_channel()->is_valid());
+    zx_signals_t observed = 0;
+    ASSERT_EQ(
+        dci_server_channel()->wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(), &observed),
+        ZX_ERR_TIMED_OUT);
+  });
+
+  ResetEp0Counters();
+  set_connected_false_received_.Reset();
+  dut_.RunInDriverContext([this](Dwc3& drv) {
+    fake_dci_.SetDeferSetConnectedFalse(false);
+    {
+      auto clear_observer = fit::defer([this] { SetEp0OutDepcmdObserver(nullptr); });
+      SetEp0OutDepcmdObserver([this](uint32_t cmd_type) {
+        zx_signals_t observed = 0;
+        EXPECT_EQ(dci_server_channel()->wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
+                                                 &observed),
+                  ZX_ERR_TIMED_OUT)
+            << "SetConnected(false) must not be queued on dci_intf_ before "
+               "ResetEndpointsForBusTransition() writes DEPCMD(0) (cmd_type="
+            << cmd_type << ")";
+      });
+      Dwc3TestHelper::HandleDisconnectedEvent(drv);
+    }
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+  });
+
+  EXPECT_EQ(ep0_out_start_xfer_count_.load(), 1u);
+  set_connected_false_received_.Wait();
+  WaitUntilDciClientDrained();
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_ERR_IO_NOT_PRESENT,
+                                             "stale Control after HandleDisconnectedEvent");
   VerifyLiveGetDescriptorRecovery();
 }
 

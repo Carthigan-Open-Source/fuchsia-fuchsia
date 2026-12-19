@@ -122,25 +122,6 @@ void EngineDriverClientFidl::UnsetListener() {
                 fidl_transport_status.FormatDescription().c_str());
 }
 
-zx::result<display::DriverImageId> EngineDriverClientFidl::ImportImage(
-    const display::ImageMetadata& image_metadata, display::DriverBufferCollectionId collection_id,
-    uint32_t index) {
-  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
-  fdf::Arena arena(kArenaTag);
-  fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::ImportImage>
-      fidl_transport_result = fidl_engine_.sync().buffer(arena)->ImportImage(
-          image_metadata.ToFidl(), collection_id.ToFidl(), index);
-  ZX_ASSERT_MSG(fidl_transport_result.ok(), "FIDL error calling ImportImage: %s",
-                fidl_transport_result.FormatDescription().c_str());
-
-  fit::result<zx_status_t, fuchsia_hardware_display_engine::wire::EngineImportImageResponse*>&
-      fidl_domain_result = fidl_transport_result.value();
-  if (fidl_domain_result.is_error()) {
-    return zx::error(fidl_domain_result.error_value());
-  }
-  return zx::ok(display::DriverImageId(fidl_domain_result.value()->image_id.value));
-}
-
 void EngineDriverClientFidl::ImportImage(const display::ImageMetadata& image_metadata,
                                          display::DriverBufferCollectionId collection_id,
                                          uint32_t index, ImportImageCallback callback) {

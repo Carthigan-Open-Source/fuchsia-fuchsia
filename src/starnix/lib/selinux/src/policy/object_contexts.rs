@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn test_object_contexts_minimal_policy() {
-        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
+        let policy_bytes = selinux_test_policies::MINIMAL_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let object_contexts = policy.object_contexts();

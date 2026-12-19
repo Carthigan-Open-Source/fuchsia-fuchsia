@@ -135,15 +135,15 @@ class MlockProcTest : public ProcTestBase {
 
   // Runs `fn(page_size, child_rlim)` in a forked child without `CAP_IPC_LOCK` after setting
   // `RLIMIT_MEMLOCK` to `initial_pages * page_size` (with `rlim_max` at least
-  // `required_pages * page_size`), or skips if the parent cannot raise `rlim_max` that high.
+  // `required_pages * page_size`), or skips/fails if the parent cannot raise `rlim_max` that high.
   template <typename Fn>
   void RunWithoutCapIpcLock(size_t required_pages, size_t initial_pages, Fn&& fn) {
     const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
     struct rlimit rlim;
     ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
-    if (rlim.rlim_max < required_pages * page_size &&
-        !test_helper::HasCapabilityEffective(CAP_SYS_RESOURCE)) {
-      GTEST_SKIP() << "RLIMIT_MEMLOCK max too small";
+    if (rlim.rlim_max < required_pages * page_size) {
+      SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_RESOURCE}))
+          << "RLIMIT_MEMLOCK max too small";
     }
 
     test_helper::ForkHelper helper;
@@ -286,9 +286,7 @@ TEST_F(MlockProcTest, ZeroLengthRlimitMemlockZeroWithoutCapIpcLock) {
 }
 
 TEST_F(MlockProcTest, ZeroLengthRlimitMemlockZeroWithCapIpcLock) {
-  if (!test_helper::HasCapabilityEffective(CAP_IPC_LOCK)) {
-    GTEST_SKIP() << "Requires CAP_IPC_LOCK";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_IPC_LOCK}));
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
   uint8_t* start;
   auto mapping = MapIsolated(page_size, &start);
@@ -314,8 +312,9 @@ TEST_F(MlockProcTest, ZeroLengthExceedingRlimitMemlock) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
   struct rlimit rlim;
   ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
-  if (rlim.rlim_max < (2 * page_size) && !test_helper::HasCapabilityEffective(CAP_SYS_RESOURCE)) {
-    GTEST_SKIP() << "RLIMIT_MEMLOCK max too small to lock two pages";
+  if (rlim.rlim_max < (2 * page_size)) {
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_RESOURCE}))
+        << "RLIMIT_MEMLOCK max too small to lock two pages";
   }
 
   test_helper::ForkHelper helper;
@@ -766,10 +765,7 @@ TEST_F(MlockallTest, UpperFlagBitsAreIgnored) {
 #if !defined(__LP64__)
   GTEST_SKIP() << "Syscall arguments are 32-bit";
 #else
-  if (!CanLockAllMemory()) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
-    GTEST_SKIP() << "Can't lock the whole address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanLockAllMemory()) << "Can't lock the whole address space";
   RunInChild([] {
     AllowLockingAllMemory();
     // The flags argument is an int.
@@ -790,10 +786,7 @@ TEST_F(MlockallTest, ZeroRlimitFailsWithEperm) {
 }
 
 TEST_F(MlockallTest, CapIpcLockBypassesRlimit) {
-  if (!test_helper::HasCapability(CAP_IPC_LOCK)) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Missing CAP_IPC_LOCK on Starnix";
-    GTEST_SKIP() << "Requires CAP_IPC_LOCK";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_IPC_LOCK}));
   RunInChild([this] {
     struct rlimit limit = {0, 0};
     SAFE_SYSCALL(setrlimit(RLIMIT_MEMLOCK, &limit));
@@ -805,11 +798,8 @@ TEST_F(MlockallTest, CapIpcLockBypassesRlimit) {
 }
 
 TEST_F(MlockallTest, CurrentChecksTheWholeAddressSpaceAgainstRlimit) {
-  if (!CanSetAnyMemlockLimit()) {
-    ASSERT_FALSE(test_helper::IsStarnix())
-        << "Can't raise RLIMIT_MEMLOCK to the size of the address space on Starnix";
-    GTEST_SKIP() << "Can't raise RLIMIT_MEMLOCK to the size of the address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanSetAnyMemlockLimit())
+      << "Can't raise RLIMIT_MEMLOCK to the size of the address space";
   RunInChild([this] {
     const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
     // PROT_NONE reservations count, as they are part of VmSize.
@@ -851,10 +841,7 @@ TEST_F(MlockallTest, CurrentChecksTheWholeAddressSpaceAgainstRlimit) {
 }
 
 TEST_F(MlockallTest, CurrentLocksAllMappings) {
-  if (!CanLockAllMemory()) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
-    GTEST_SKIP() << "Can't lock the whole address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanLockAllMemory()) << "Can't lock the whole address space";
   RunInChild([this] {
     AllowLockingAllMemory();
     const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
@@ -928,10 +915,7 @@ TEST_F(MlockallTest, CurrentLocksAllMappings) {
 }
 
 TEST_F(MlockallTest, CurrentLocksFileMappingsPastEndOfFile) {
-  if (!CanLockAllMemory()) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
-    GTEST_SKIP() << "Can't lock the whole address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanLockAllMemory()) << "Can't lock the whole address space";
   RunInChild([this] {
     AllowLockingAllMemory();
     const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
@@ -988,10 +972,7 @@ TEST_F(MlockallTest, CurrentLocksFileMappingsPastEndOfFile) {
 }
 
 TEST_F(MlockallTest, CurrentOnFaultDoesNotPopulate) {
-  if (!CanLockAllMemory()) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
-    GTEST_SKIP() << "Can't lock the whole address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanLockAllMemory()) << "Can't lock the whole address space";
   RunInChild([this] {
     AllowLockingAllMemory();
     const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
@@ -1014,10 +995,7 @@ TEST_F(MlockallTest, CurrentOnFaultDoesNotPopulate) {
 }
 
 TEST_F(MlockallTest, CurrentDoesNotLockNewMappings) {
-  if (!CanLockAllMemory()) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
-    GTEST_SKIP() << "Can't lock the whole address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanLockAllMemory()) << "Can't lock the whole address space";
   RunInChild([this] {
     AllowLockingAllMemory();
     const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
@@ -1030,10 +1008,7 @@ TEST_F(MlockallTest, CurrentDoesNotLockNewMappings) {
 }
 
 TEST_F(MlockallTest, MunlockallUnlocksEverything) {
-  if (!CanLockAllMemory()) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
-    GTEST_SKIP() << "Can't lock the whole address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanLockAllMemory()) << "Can't lock the whole address space";
   RunInChild([this] {
     AllowLockingAllMemory();
     const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
@@ -1057,10 +1032,7 @@ TEST_F(MlockallTest, MunlockallUnlocksEverything) {
 }
 
 TEST_F(MlockallTest, NotInheritedByFork) {
-  if (!CanLockAllMemory()) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
-    GTEST_SKIP() << "Can't lock the whole address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanLockAllMemory()) << "Can't lock the whole address space";
   RunInChild([this] {
     AllowLockingAllMemory();
     const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
@@ -1083,15 +1055,13 @@ TEST_F(MlockallTest, SkipsMappingsThatCantBeLocked) {
   // locked (they aren't backed by a VMO on Starnix, so they can't be pinned).
   fbl::unique_fd ringbuf = CreateRingBuffer(page_size);
   if (!ringbuf.is_valid()) {
-    if (!test_helper::IsStarnix() && (errno == EPERM || errno == EACCES)) {
-      GTEST_SKIP() << "Can't create a BPF ring buffer: " << strerror(errno);
+    const int err = errno;
+    if (err == EPERM || err == EACCES) {
+      SKIP_UNLESS_PRIVILEGED(false) << "Can't create a BPF ring buffer: " << strerror(err);
     }
-    FAIL() << "BPF_MAP_CREATE failed: " << strerror(errno);
+    FAIL() << "BPF_MAP_CREATE failed: " << strerror(err);
   }
-  if (!CanLockAllMemory()) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Can't lock the whole address space on Starnix";
-    GTEST_SKIP() << "Can't lock the whole address space";
-  }
+  SKIP_UNLESS_PRIVILEGED(CanLockAllMemory()) << "Can't lock the whole address space";
   RunInChild([this, &ringbuf, page_size] {
     AllowLockingAllMemory();
     // The producer page and the data pages, mapped twice.
@@ -1136,10 +1106,11 @@ TEST_F(MlockProcTest, MlockSkipsRingBuffers) {
   // so they can't be pinned).
   fbl::unique_fd ringbuf = CreateRingBuffer(page_size);
   if (!ringbuf.is_valid()) {
-    if (errno == EPERM || errno == EACCES) {
-      GTEST_SKIP() << "Can't create a BPF ring buffer: " << strerror(errno);
+    const int err = errno;
+    if (err == EPERM || err == EACCES) {
+      SKIP_UNLESS_PRIVILEGED(false) << "Can't create a BPF ring buffer: " << strerror(err);
     }
-    FAIL() << "BPF_MAP_CREATE failed: " << strerror(errno);
+    FAIL() << "BPF_MAP_CREATE failed: " << strerror(err);
   }
   // The producer page and the data pages, mapped twice.
   const size_t size = page_size + 2 * page_size;
@@ -1156,10 +1127,11 @@ TEST_F(MlockProcTest, MlockSkipsRingBuffersInMixedRange) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
   fbl::unique_fd ringbuf = CreateRingBuffer(page_size);
   if (!ringbuf.is_valid()) {
-    if (errno == EPERM || errno == EACCES) {
-      GTEST_SKIP() << "Can't create a BPF ring buffer: " << strerror(errno);
+    const int err = errno;
+    if (err == EPERM || err == EACCES) {
+      SKIP_UNLESS_PRIVILEGED(false) << "Can't create a BPF ring buffer: " << strerror(err);
     }
-    FAIL() << "BPF_MAP_CREATE failed: " << strerror(errno);
+    FAIL() << "BPF_MAP_CREATE failed: " << strerror(err);
   }
   // Place a BPF ring buffer between two private anonymous pages in a single contiguous range.
   const size_t ringbuf_size = page_size + 2 * page_size;
@@ -1201,8 +1173,9 @@ TEST_F(MlockProcTest, MlockSkippedMappingsCountTowardRlimit) {
 
   struct rlimit rlim;
   ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
-  if (rlim.rlim_max < page_size && !test_helper::HasCapabilityEffective(CAP_SYS_RESOURCE)) {
-    GTEST_SKIP() << "RLIMIT_MEMLOCK max too small to lock one page";
+  if (rlim.rlim_max < page_size) {
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_RESOURCE}))
+        << "RLIMIT_MEMLOCK max too small to lock one page";
   }
 
   test_helper::ForkHelper helper;
@@ -1395,10 +1368,7 @@ TEST_F(MlockProcTest, MremapGrowLockedWithinRlimitSucceeds) {
 }
 
 TEST_F(MlockProcTest, MremapGrowLockedWithCapIpcLockSucceeds) {
-  if (!test_helper::HasCapabilityEffective(CAP_IPC_LOCK)) {
-    ASSERT_FALSE(test_helper::IsStarnix()) << "Requires CAP_IPC_LOCK on Starnix";
-    GTEST_SKIP() << "Requires CAP_IPC_LOCK";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_IPC_LOCK}));
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
 
   test_helper::ForkHelper helper;

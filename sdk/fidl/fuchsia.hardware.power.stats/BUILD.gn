@@ -33,6 +33,7 @@ fidl("fuchsia.hardware.power.stats") {
     ":*",
     "//src/devices/block/drivers/ufs:*",
     "//src/devices/power/bin/power-stats-util:*",
+    "//src/power/cpu-manager:*",
     "//src/starnix/kernel/cpu_class:*",
     "//src/starnix/kernel/power_stats:*",
     "//src/starnix/modules/power_residency:*",

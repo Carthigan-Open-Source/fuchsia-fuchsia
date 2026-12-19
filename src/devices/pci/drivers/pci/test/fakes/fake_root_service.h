@@ -138,7 +138,10 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   static constexpr uint32_t kDefaultLowMemoryAddress = (1u << 10u);
   static constexpr uint16_t kDefaultIoAddress = 0x10;
 
-  explicit FakeRootServer(FakeEcam* ecam = nullptr) : ecam_(ecam) {
+  explicit FakeRootServer(FakeEcam* ecam = nullptr) : enable_cam_(ecam != nullptr) {
+    if (ecam) {
+      ecams_.push_back(ecam);
+    }
     ZX_ASSERT(fake_resource_create(ZX_RSRC_KIND_MMIO, mmio_resource_.reset_and_get_address()) ==
               ZX_OK);
     ZX_ASSERT(fake_resource_create(ZX_RSRC_KIND_IOPORT, ioport_resource_.reset_and_get_address()) ==
@@ -164,18 +167,29 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
       completer.ReplyError(cam_status_);
       return;
     }
-    if (!enable_cam_ || !ecam_) {
+    if (!enable_cam_) {
       completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
       return;
     }
-    zx::vmo dup;
-    if (zx_status_t status = zx_handle_duplicate(ecam_->mmio().get_vmo()->get(),
-                                                 ZX_RIGHT_SAME_RIGHTS, dup.reset_and_get_address());
-        status != ZX_OK) {
-      completer.ReplyError(status);
-      return;
+    fidl::Arena arena;
+    fidl::VectorView<fuchsia_hardware_pci_root::wire::Cam> wire_cams(arena, ecams_.size());
+    for (size_t i = 0; i < ecams_.size(); ++i) {
+      zx::vmo dup;
+      if (zx_status_t status =
+              zx_handle_duplicate(ecams_[i]->mmio().get_vmo()->get(), ZX_RIGHT_SAME_RIGHTS,
+                                  dup.reset_and_get_address());
+          status != ZX_OK) {
+        completer.ReplyError(status);
+        return;
+      }
+      wire_cams[i] = fuchsia_hardware_pci_root::wire::Cam{
+          .vmo = std::move(dup),
+          .start_bus = ecams_[i]->bus_start(),
+          .end_bus = ecams_[i]->bus_end(),
+          .is_extended = static_cast<bool>(ecams_[i]->is_extended()),
+      };
     }
-    completer.ReplySuccess(std::move(dup), ecam_->is_extended());
+    completer.ReplySuccess(wire_cams);
   }
 
   void GetLegacyInterrupt(GetLegacyInterruptRequestView request,
@@ -284,7 +298,13 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   void set_platform_info_fn(std::function<fuchsia_hardware_pci_root::PlatformInfo()> fn) {
     platform_info_fn_ = std::move(fn);
   }
-  void set_ecam(FakeEcam* ecam) { ecam_ = ecam; }
+  void set_ecam(FakeEcam* ecam) {
+    ecams_.clear();
+    if (ecam) {
+      ecams_.push_back(ecam);
+    }
+  }
+  void set_ecams(std::vector<FakeEcam*> ecams) { ecams_ = std::move(ecams); }
   void set_enable_cam(bool enable) { enable_cam_ = enable; }
   void set_cam_status(zx_status_t status) { cam_status_ = status; }
   void set_io_type(fuchsia_hardware_pci_root::AddressSpace io_type) { io_type_ = io_type; }
@@ -294,7 +314,7 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   std::optional<bool> last_msi_can_target_64bit() const { return last_msi_can_target_64bit_; }
 
  private:
-  FakeEcam* ecam_ = nullptr;
+  std::vector<FakeEcam*> ecams_;
   zx::resource mmio_resource_;
   zx::resource ioport_resource_;
   fuchsia_hardware_pci_root::AddressSpace io_type_ = fuchsia_hardware_pci_root::AddressSpace::kIo;

@@ -6,9 +6,9 @@
 
 load("./common.star", "cipd_platform_name", "get_fuchsia_dir", "get_subrepo_prefix", "os_exec")
 
-def _bazel_default_applicable_licenses(ctx):
+def _bazel_no_missing_default_licenses(ctx):
     """Checks that non-third-party BUILD.bazel files have default_applicable_licenses set."""
-    allowlist_path = "build/bazel/shac/allowlists.json"
+    allowlist_path = "build/bazel/shac/bazel_no_missing_default_licenses.json"
     data = json.decode(str(ctx.io.read_file(allowlist_path)))
     ignored_prefixes = data.get("ignored_prefixes", [])
     ignored_files = data.get("ignored_files", [])
@@ -382,8 +382,8 @@ def _bazel_no_repo_rules_canonical_names(ctx):
                     end_col = match.offset + 1 + len(match.groups[0]),
                 )
 
-_GLOB_ALLOWLIST_PATH = "build/bazel/shac/glob_allowlist.json"
-_RECURSIVE_GLOB_ALLOWLIST_PATH = "build/bazel/shac/recursive_glob_allowlist.json"
+_GLOB_ALLOWLIST_PATH = "build/bazel/shac/bazel_no_glob.json"
+_RECURSIVE_GLOB_ALLOWLIST_PATH = "build/bazel/shac/bazel_no_recursive_glob.json"
 
 def _code(line):
     # Mentions in comments are fine.
@@ -505,7 +505,7 @@ def _bazel_no_glob(ctx):
     ban on recursive globs.
 
     Files that already used `glob()` when this check was added are listed in
-    build/bazel/shac/glob_allowlist.json. Entries ending in "/" allow every
+    build/bazel/shac/bazel_no_glob.json. Entries ending in "/" allow every
     file under that directory, for directories like sdk/history where new
     files that use `glob()` show up regularly.
     """
@@ -534,7 +534,7 @@ def _bazel_no_recursive_glob(ctx):
     bazel_no_glob, this applies regardless of whether Ninja drives Bazel.
 
     Existing uses, mostly templates for external repositories and generated
-    files, are listed in build/bazel/shac/recursive_glob_allowlist.json.
+    files, are listed in build/bazel/shac/bazel_no_recursive_glob.json.
 
     Files are scanned line by line, so patterns in docstrings and other
     multi-line strings count too.
@@ -551,34 +551,11 @@ def _bazel_no_recursive_glob(ctx):
         description = "recursive glob patterns",
     )
 
-# Reports an error when build settings are defined outside designated packages
-# via `@bazel_skylib//rules:common_settings.bzl`, `rule(build_setting = ...)`,
-# `label_flag()`, or `label_setting()`.
-_bazel_build_settings = _make_bazel_lint_check(
-    "bazel_build_settings",
-    applies_to_globs = _BUILD_AND_BZL_FILES,
-)
-
 # Reports an error when a .bzl file does not declare top-level load
 # visibility().
-_bazel_bzl_require_load_visibility = _make_bazel_lint_check(
-    "bazel_bzl_require_load_visibility",
+_bazel_bzl_files_have_load_visibility = _make_bazel_lint_check(
+    "bazel_bzl_files_have_load_visibility",
     applies_to_globs = _BZL_FILES,
-)
-
-# Reports an error if a disallowed workspace root package label is used.
-# Workspace root package labels (e.g. `//:...`) should only refer to targets
-# or files defined directly in the root BUILD.bazel file.
-_bazel_disallowed_workspace_root_package_labels = _make_bazel_lint_check(
-    "bazel_disallowed_workspace_root_package_labels",
-    applies_to_globs = _ALL_BAZEL_FILES,
-)
-
-# Reports an error when upstream rules are loaded or called instead of their
-# Fuchsia-specific wrapper macros.
-_bazel_fuchsia_wrappers = _make_bazel_lint_check(
-    "bazel_fuchsia_wrappers",
-    applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
 # Reports an error when several `fx_test()` targets wrap the same
@@ -586,13 +563,6 @@ _bazel_fuchsia_wrappers = _make_bazel_lint_check(
 _bazel_fx_test_unique_package = _make_bazel_lint_check(
     "bazel_fx_test_unique_package",
     applies_to_globs = _BUILD_FILES,
-)
-
-# Reports an error when `HOST_CONSTRAINTS` is loaded from
-# `@platforms//host:constraints.bzl` or used in `target_compatible_with`.
-_bazel_host_constraints = _make_bazel_lint_check(
-    "bazel_host_constraints",
-    applies_to_globs = _ALL_BAZEL_FILES,
 )
 
 # Reports an error when visibility("public") is used and a warning when
@@ -608,10 +578,81 @@ _bazel_migration_bazel2gn_overwrites = _make_bazel_lint_check(
     applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
+# Reports an error when `HOST_CONSTRAINTS` is loaded from
+# `@platforms//host:constraints.bzl` or used in `target_compatible_with`.
+_bazel_no_cpu_specific_host_constraints = _make_bazel_lint_check(
+    "bazel_no_cpu_specific_host_constraints",
+    applies_to_globs = _ALL_BAZEL_FILES,
+)
+
+# Reports an error when public Fuchsia Bazel files reference private
+# //vendor/... subpaths.
+_bazel_no_disallowed_vendor_paths = _make_bazel_lint_check(
+    "bazel_no_disallowed_vendor_paths",
+    applies_to_globs = _ALL_BAZEL_FILES,
+)
+
+# Reports an error when `config_setting()` or `exports_files()` does not
+# explicitly specify `visibility`.
+_bazel_no_implicit_public_target_visibility = _make_bazel_lint_check(
+    "bazel_no_implicit_public_target_visibility",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+)
+
+# Reports an error when build settings are defined outside designated packages
+# via `@bazel_skylib//rules:common_settings.bzl`, `rule(build_setting = ...)`,
+# `label_flag()`, or `label_setting()`.
+_bazel_no_local_build_settings = _make_bazel_lint_check(
+    "bazel_no_local_build_settings",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+)
+
+# Reports an error when main-repository `//...` labels target directories
+# registered as repositories in `//build/bazel/toplevel.MODULE.bazel`.
+# TODO(https://fxbug.dev/594851349): Switch to "all" once rolled out.
+_bazel_no_main_repo_labels_for_external_repos = _make_bazel_lint_check(
+    "bazel_no_main_repo_labels_for_external_repos",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+    enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
+)
+
+# Reports an error when "//visibility:public" is used on targets outside
+# exempted directories.
+_bazel_no_public_target_visibility = _make_bazel_lint_check(
+    "bazel_no_public_target_visibility",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+)
+
+# Reports an error if a disallowed workspace root package label is used.
+# Workspace root package labels (e.g. `//:...`) should only refer to targets
+# or files defined directly in the root BUILD.bazel file.
+_bazel_no_root_package_labels = _make_bazel_lint_check(
+    "bazel_no_root_package_labels",
+    applies_to_globs = _ALL_BAZEL_FILES,
+)
+
+# Reports an error when Fuchsia Bazel SDK repository paths or `bazel_sdk`
+# label paths are used in platform code.
+# TODO(https://fxbug.dev/595339522): Remove `subrepo_enforcement` (reverting to
+# "all" in sub-repositories) once pre-tqr/1933211 CLs drain and sub-repository
+# policy exemptions are tuned (see also https://fxbug.dev/596082117).
+_bazel_no_sdk_references_in_platform = _make_bazel_lint_check(
+    "bazel_no_sdk_references_in_platform",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+    subrepo_enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
+)
+
 # Reports an error when a BUILD.bazel file defines a rollup `test_suite()` or
 # a `stamp_group()`, `alias()`, or `filegroup()` that stands in for one.
 _bazel_no_test_suite_rollups = _make_bazel_lint_check(
     "bazel_no_test_suite_rollups",
+    applies_to_globs = _BUILD_FILES,
+)
+
+# Reports an error when discoverable Bazel test targets specify non-private
+# `visibility`.
+_bazel_no_test_visibility = _make_bazel_lint_check(
+    "bazel_no_test_visibility",
     applies_to_globs = _BUILD_FILES,
 )
 
@@ -623,59 +664,18 @@ _bazel_no_undiscovered_test_targets = _make_bazel_lint_check(
     descendant_trigger_globs = ["BUILD.gn"],
 )
 
+# Reports an error when upstream rules are loaded or called instead of their
+# Fuchsia-specific wrapper macros.
+_bazel_no_unwrapped_upstream_rule_uses = _make_bazel_lint_check(
+    "bazel_no_unwrapped_upstream_rule_uses",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+)
+
 # Reports an error when default_visibility in package() uses broad visibility
 # and a warning when it uses narrower visibility.
 _bazel_package_default_visibility = _make_bazel_lint_check(
     "bazel_package_default_visibility",
     applies_to_globs = _BUILD_FILES,
-)
-
-# Reports an error when main-repository `//...` labels target directories
-# registered as repositories in `//build/bazel/toplevel.MODULE.bazel`.
-# TODO(https://fxbug.dev/594851349): Switch to "all" once rolled out.
-_bazel_registered_repository_labels = _make_bazel_lint_check(
-    "bazel_registered_repository_labels",
-    applies_to_globs = _BUILD_AND_BZL_FILES,
-    enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
-)
-
-# Reports an error when Fuchsia Bazel SDK repository paths or `bazel_sdk`
-# label paths are used in platform code.
-# TODO(https://fxbug.dev/595339522): Remove `subrepo_enforcement` (reverting to
-# "all" in sub-repositories) once pre-tqr/1933211 CLs drain and sub-repository
-# policy exemptions are tuned (see also https://fxbug.dev/596082117).
-_bazel_repository_paths = _make_bazel_lint_check(
-    "bazel_repository_paths",
-    applies_to_globs = _BUILD_AND_BZL_FILES,
-    subrepo_enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
-)
-
-# Reports an error when "//visibility:public" is used on targets outside
-# exempted directories.
-_bazel_target_visibility = _make_bazel_lint_check(
-    "bazel_target_visibility",
-    applies_to_globs = _BUILD_AND_BZL_FILES,
-)
-
-# Reports an error when discoverable Bazel test targets specify non-private
-# `visibility`.
-_bazel_test_visibility = _make_bazel_lint_check(
-    "bazel_test_visibility",
-    applies_to_globs = _BUILD_FILES,
-)
-
-# Reports an error when public Fuchsia Bazel files reference private
-# //vendor/... subpaths.
-_bazel_vendor_paths = _make_bazel_lint_check(
-    "bazel_vendor_paths",
-    applies_to_globs = _ALL_BAZEL_FILES,
-)
-
-# Reports an error when `config_setting()` or `exports_files()` does not
-# explicitly specify `visibility`.
-_bazel_visibility_for_public_by_default_types = _make_bazel_lint_check(
-    "bazel_visibility_for_public_by_default_types",
-    applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
 _ZIRCON_PUBLIC_DIR = "zircon/system/public/"
@@ -788,8 +788,8 @@ def _zircon_public_headers_sync(ctx):
 
 def register_bazel_checks():
     """Registers all Bazel shac checks."""
-    shac.register_check(shac.check(_bazel_default_applicable_licenses, formatter = False))
     shac.register_check(shac.check(_bazel_no_glob, formatter = False))
+    shac.register_check(shac.check(_bazel_no_missing_default_licenses, formatter = False))
     shac.register_check(shac.check(_bazel_no_recursive_glob, formatter = False))
     shac.register_check(shac.check(_bazel_no_repo_rules_canonical_names, formatter = False))
     shac.register_check(shac.check(_zircon_public_headers_sync, formatter = False))
@@ -797,23 +797,23 @@ def register_bazel_checks():
     # Ensure tests are added and the filegroups used by tests are updated along
     # with checks.
     # LINT.IfChange(register_all_checks)
-    shac.register_check(_bazel_build_settings)
-    shac.register_check(_bazel_bzl_require_load_visibility)
-    shac.register_check(_bazel_disallowed_workspace_root_package_labels)
-    shac.register_check(_bazel_fuchsia_wrappers)
+    shac.register_check(_bazel_bzl_files_have_load_visibility)
     shac.register_check(_bazel_fx_test_unique_package)
-    shac.register_check(_bazel_host_constraints)
     shac.register_check(_bazel_load_visibility)
     shac.register_check(_bazel_migration_bazel2gn_overwrites)
+    shac.register_check(_bazel_no_cpu_specific_host_constraints)
+    shac.register_check(_bazel_no_disallowed_vendor_paths)
+    shac.register_check(_bazel_no_implicit_public_target_visibility)
+    shac.register_check(_bazel_no_local_build_settings)
+    shac.register_check(_bazel_no_main_repo_labels_for_external_repos)
+    shac.register_check(_bazel_no_public_target_visibility)
+    shac.register_check(_bazel_no_root_package_labels)
+    shac.register_check(_bazel_no_sdk_references_in_platform)
     shac.register_check(_bazel_no_test_suite_rollups)
+    shac.register_check(_bazel_no_test_visibility)
     shac.register_check(_bazel_no_undiscovered_test_targets)
+    shac.register_check(_bazel_no_unwrapped_upstream_rule_uses)
     shac.register_check(_bazel_package_default_visibility)
-    shac.register_check(_bazel_registered_repository_labels)
-    shac.register_check(_bazel_repository_paths)
-    shac.register_check(_bazel_target_visibility)
-    shac.register_check(_bazel_test_visibility)
-    shac.register_check(_bazel_vendor_paths)
-    shac.register_check(_bazel_visibility_for_public_by_default_types)
-    # Migration-only checks (e.g. `_bazel_migration_unused_bazel2gn_metadata`)
+    # Migration-only checks (e.g. `_bazel_migration_no_unused_bazel2gn_metadata`)
     # are registered in //scripts/shac/bazel_migration.star.
     # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)

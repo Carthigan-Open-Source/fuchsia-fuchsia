@@ -45,8 +45,8 @@ use starnix_core::fs::tmpfs::TmpFs;
 use starnix_core::security;
 use starnix_core::task::container_namespace::ContainerNamespace;
 use starnix_core::task::{
-    CurrentTask, ExitStatus, Kernel, OomWatermarksMb, SCHED_CAPACITY_SCALE, SchedulerManager,
-    parse_cmdline,
+    ArgNameAndValue, CurrentTask, ExitStatus, Kernel, OomWatermarksMb, SCHED_CAPACITY_SCALE,
+    SchedulerManager, parse_cmdline,
 };
 use starnix_core::vfs::{FileSystemOptions, LookupContext, Namespace, WhatToMount};
 use starnix_logging::{
@@ -744,7 +744,9 @@ async fn get_serial_number() -> Result<String, Error> {
         .map_err(|status| anyhow!("Failed to get serial number: {:?}", status))
 }
 
+const ANDROID_HARDWARE_BOOTLOADER_FILE: &str = "androidboot.hardware";
 const ANDROID_HARDWARE_DDR_BOOTLOADER_FILE: &str = "androidboot.hardware.ddr";
+const ANDROID_HW_SOC_REV_BOOTLOADER_FILE: &str = "androidboot.hw.soc.rev";
 const ANDROID_BOOTTIME_BOOTLOADER_FILE: &str = "androidboot.boottime";
 
 /// Name of the bootloader file listing the bootloader devicetree's `/chosen/plat` properties.
@@ -770,19 +772,11 @@ async fn read_bootloader_file(
     Ok(Some(vmo.read_to_vec(0, size).context("Failed to read bootloader file vmo")?))
 }
 
-async fn get_bootloader_file_hardware_ddr(
+async fn get_bootloader_file_non_empty_utf8(
     items: &fboot::ItemsProxy,
+    name: &str,
 ) -> Result<Option<String>, Error> {
-    let Some(bytes) = read_bootloader_file(items, ANDROID_HARDWARE_DDR_BOOTLOADER_FILE).await?
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some(String::from_utf8(bytes).context("Bootloader file is not valid UTF-8")?))
-}
-
-async fn get_bootloader_file_boottime(items: &fboot::ItemsProxy) -> Result<Option<String>, Error> {
-    let Some(bytes) = read_bootloader_file(items, ANDROID_BOOTTIME_BOOTLOADER_FILE).await? else {
+    let Some(bytes) = read_bootloader_file(items, name).await? else {
         return Ok(None);
     };
     if bytes.is_empty() {
@@ -790,6 +784,189 @@ async fn get_bootloader_file_boottime(items: &fboot::ItemsProxy) -> Result<Optio
     }
 
     Ok(Some(String::from_utf8(bytes).context("Bootloader file is not valid UTF-8")?))
+}
+
+fn cmdline_has_arg(kernel_cmdline: &BString, key: &str) -> bool {
+    let cmdline = kernel_cmdline.to_str_lossy();
+    parse_cmdline(&cmdline).any(|item| ArgNameAndValue::from(item).name == key)
+}
+
+/// Replaces an existing `key` / `key=<old>` argument in `kernel_cmdline` with `key=value`, or
+/// appends `key=value` if absent. Returns the effective (last) previous value if one or more
+/// existing `key` entries were replaced.
+fn set_kernel_cmdline_arg(kernel_cmdline: &mut BString, key: &str, value: &str) -> Option<String> {
+    let replacement = format!("{key}={value}");
+    let (updated, previous) = {
+        let cmdline = kernel_cmdline.to_str_lossy();
+        let mut parts: Vec<&str> = Vec::new();
+        let mut previous: Option<&str> = None;
+        let mut replaced = false;
+
+        for item in parse_cmdline(&cmdline) {
+            let arg = ArgNameAndValue::from(item);
+            if arg.name == key {
+                previous = arg.value;
+                if !replaced {
+                    parts.push(&replacement);
+                    replaced = true;
+                }
+            } else {
+                parts.push(item);
+            }
+        }
+
+        if !replaced {
+            parts.push(&replacement);
+        }
+
+        (parts.join(" "), previous.map(str::to_string))
+    };
+
+    *kernel_cmdline = BString::from(updated);
+    previous
+}
+
+/// Android init looks up `fstab.${ro.boot.fstab_suffix}` if set, falling back to
+/// `fstab.${ro.hardware}`. Preserve the replaced container default in `androidboot.fstab_suffix`
+/// when unset so fstab lookup stays intact.
+fn preserve_replaced_hardware_fstab_suffix(
+    kernel_cmdline: &mut BString,
+    previous: Option<String>,
+    new_hardware: &str,
+) {
+    if let Some(prev) = previous
+        && !prev.is_empty()
+        && prev != new_hardware
+        && !cmdline_has_arg(kernel_cmdline, "androidboot.fstab_suffix")
+    {
+        kernel_cmdline.extend(b" androidboot.fstab_suffix=");
+        kernel_cmdline.extend(prev.bytes());
+    }
+}
+
+struct AndroidbootCmdlineResult {
+    devicetree_bootreason: Option<String>,
+    has_serialno: bool,
+}
+
+async fn apply_androidboot_cmdline_args(
+    kernel_cmdline: &mut BString,
+    bootargs: Option<&str>,
+    boot_items: Option<&fboot::ItemsProxy>,
+    android_bootreason: bool,
+) -> AndroidbootCmdlineResult {
+    let mut devicetree_bootreason = None;
+    let mut bootargs_has_serialno = false;
+    let mut bootargs_has_verifiedbootstate = false;
+    let mut bootargs_hardware: Option<&str> = None;
+    let mut replaced_hardware: Option<String> = None;
+    let mut bootargs_has_hardware_ddr = false;
+    let mut bootargs_has_hw_soc_rev = false;
+    let mut bootargs_has_boottime = false;
+
+    if let Some(args) = bootargs {
+        for item in parse_cmdline(args) {
+            let arg = ArgNameAndValue::from(item);
+            if arg.name == "androidboot.force_normal_boot" {
+                // TODO(https://fxbug.dev/424152964): Support force_normal_boot.
+                continue;
+            }
+            match arg.name {
+                "androidboot.serialno" => bootargs_has_serialno = true,
+                "androidboot.verifiedbootstate" => bootargs_has_verifiedbootstate = true,
+                ANDROID_HARDWARE_BOOTLOADER_FILE => {
+                    if let Some(v) = arg.value.filter(|v| !v.is_empty()) {
+                        let previous = set_kernel_cmdline_arg(
+                            kernel_cmdline,
+                            ANDROID_HARDWARE_BOOTLOADER_FILE,
+                            v,
+                        );
+                        if bootargs_hardware.is_none() {
+                            replaced_hardware = previous;
+                        }
+                        bootargs_hardware = Some(v);
+                    }
+                    continue;
+                }
+                ANDROID_HARDWARE_DDR_BOOTLOADER_FILE => {
+                    if let Some(v) = arg.value.filter(|v| !v.is_empty()) {
+                        bootargs_has_hardware_ddr = true;
+                        set_kernel_cmdline_arg(
+                            kernel_cmdline,
+                            ANDROID_HARDWARE_DDR_BOOTLOADER_FILE,
+                            v,
+                        );
+                    }
+                    continue;
+                }
+                ANDROID_HW_SOC_REV_BOOTLOADER_FILE => {
+                    if let Some(v) = arg.value.filter(|v| !v.is_empty()) {
+                        bootargs_has_hw_soc_rev = true;
+                        set_kernel_cmdline_arg(
+                            kernel_cmdline,
+                            ANDROID_HW_SOC_REV_BOOTLOADER_FILE,
+                            v,
+                        );
+                    }
+                    continue;
+                }
+                ANDROID_BOOTTIME_BOOTLOADER_FILE => {
+                    if let Some(v) = arg.value.filter(|v| !v.is_empty()) {
+                        bootargs_has_boottime = true;
+                        set_kernel_cmdline_arg(kernel_cmdline, ANDROID_BOOTTIME_BOOTLOADER_FILE, v);
+                    }
+                    continue;
+                }
+                "androidboot.bootreason" if android_bootreason => {
+                    // androidboot.bootreason is sourced from the Fuchsia reboot reason.
+                    // It is still useful to log it from userspace to learn what the
+                    // possible values are.
+                    log_info!("Original devicetree bootarg {:?}", item);
+                    if let Some(v) = arg.value {
+                        devicetree_bootreason = Some(v.to_string());
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            kernel_cmdline.extend(b" ");
+            kernel_cmdline.extend(item.bytes());
+        }
+    }
+
+    if !bootargs_has_verifiedbootstate {
+        kernel_cmdline.extend(b" androidboot.verifiedbootstate=orange");
+    }
+    if let Some(new_hardware) = bootargs_hardware {
+        preserve_replaced_hardware_fstab_suffix(kernel_cmdline, replaced_hardware, new_hardware);
+    }
+
+    if let Some(items) = boot_items {
+        for (key, already_set) in [
+            (ANDROID_HARDWARE_BOOTLOADER_FILE, bootargs_hardware.is_some()),
+            (ANDROID_HARDWARE_DDR_BOOTLOADER_FILE, bootargs_has_hardware_ddr),
+            (ANDROID_HW_SOC_REV_BOOTLOADER_FILE, bootargs_has_hw_soc_rev),
+            (ANDROID_BOOTTIME_BOOTLOADER_FILE, bootargs_has_boottime),
+        ] {
+            if already_set {
+                continue;
+            }
+            match get_bootloader_file_non_empty_utf8(items, key).await {
+                Ok(Some(value)) => {
+                    let previous = set_kernel_cmdline_arg(kernel_cmdline, key, &value);
+                    if key == ANDROID_HARDWARE_BOOTLOADER_FILE {
+                        preserve_replaced_hardware_fstab_suffix(kernel_cmdline, previous, &value);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log_warn!("Could not get {key} boot item: {err:?}");
+                }
+            }
+        }
+    }
+
+    AndroidbootCmdlineResult { devicetree_bootreason, has_serialno: bootargs_has_serialno }
 }
 
 /// Returns the bootloader devicetree's `/chosen/plat` properties, if the boot shim forwarded it.
@@ -904,57 +1081,37 @@ async fn create_container(
     let mut kernel_cmdline = BString::from(start_info.program.kernel_cmdline.as_bytes());
     let mut devicetree_bootreason = None;
 
-    let mut bootargs_has_serialno = false;
-    let mut bootargs_has_verifiedbootstate = false;
-    let mut bootargs_has_hardware_ddr = false;
-    let mut bootargs_has_boottime = false;
     // TODO(https://fxbug.dev/526770691): Newer versions of Android replace the 'androidboot.*'
     // kernel parameters with 'bootconfig'. We should expose this to the container to avoid having
     // to manage 'androidboot.*' parameters here.
     if features.android_serialno {
-        if let Some(device_tree) = &device_tree {
+        let bootargs = if let Some(device_tree) = &device_tree {
             match device_tree.bootargs() {
-                Ok(Some(args)) => {
-                    for item in parse_cmdline(args) {
-                        if item.starts_with("androidboot.force_normal_boot") {
-                            // TODO(https://fxbug.dev/424152964): Support force_normal_boot.
-                            continue;
-                        }
-                        if item.starts_with("androidboot.serialno") {
-                            bootargs_has_serialno = true;
-                        }
-                        if item.starts_with("androidboot.verifiedbootstate") {
-                            bootargs_has_verifiedbootstate = true;
-                        }
-                        if item.starts_with("androidboot.hardware.ddr") {
-                            bootargs_has_hardware_ddr = true;
-                        }
-                        if item.starts_with("androidboot.boottime=") {
-                            bootargs_has_boottime = true;
-                        }
-                        if item.starts_with("androidboot.bootreason") && features.android_bootreason
-                        {
-                            // androidboot.bootreason is sourced from the Fuchsia reboot reason.
-                            // It is still useful to log it from userspace to learn what the
-                            // possible values are.
-                            log_info!("Original devicetree bootarg {:?}", item);
-                            if let Some((_, v)) = item.split_once('=') {
-                                devicetree_bootreason = Some(v.to_string());
-                            }
-                            continue;
-                        }
-                        kernel_cmdline.extend(b" ");
-                        kernel_cmdline.extend(item.bytes());
-                    }
+                Ok(Some(args)) => Some(args),
+                Ok(None) => {
+                    log_warn!("could not get bootargs: Couldn't find bootargs");
+                    None
                 }
-                Ok(None) => log_warn!("could not get bootargs: Couldn't find bootargs"),
-                Err(err) => log_warn!("Bootargs are not valid UTF-8: {err}"),
+                Err(err) => {
+                    log_warn!("Bootargs are not valid UTF-8: {err}");
+                    None
+                }
             }
         } else {
             log_warn!("No devicetree available to get bootargs for android.serialno");
-        }
+            None
+        };
 
-        if !bootargs_has_serialno {
+        let result = apply_androidboot_cmdline_args(
+            &mut kernel_cmdline,
+            bootargs,
+            boot_items.as_ref(),
+            features.android_bootreason,
+        )
+        .await;
+        devicetree_bootreason = result.devicetree_bootreason;
+
+        if !result.has_serialno {
             match get_serial_number().await {
                 Ok(serial) => {
                     log_info!("Fell back to sysinfo serial number: {}", serial);
@@ -963,37 +1120,6 @@ async fn create_container(
                 }
                 Err(err) => {
                     log_warn!("Could not get serial number from sysinfo: {err:?}");
-                }
-            }
-        }
-        if !bootargs_has_verifiedbootstate {
-            kernel_cmdline.extend(b" androidboot.verifiedbootstate=orange");
-        }
-        if !bootargs_has_hardware_ddr {
-            if let Some(items) = &boot_items {
-                match get_bootloader_file_hardware_ddr(items).await {
-                    Ok(Some(ddr)) => {
-                        kernel_cmdline.extend(b" androidboot.hardware.ddr=");
-                        kernel_cmdline.extend(ddr.bytes());
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        log_warn!("Could not get androidboot.hardware.ddr boot item: {err:?}");
-                    }
-                }
-            }
-        }
-        if !bootargs_has_boottime {
-            if let Some(items) = &boot_items {
-                match get_bootloader_file_boottime(items).await {
-                    Ok(Some(boottime)) => {
-                        kernel_cmdline.extend(b" androidboot.boottime=");
-                        kernel_cmdline.extend(boottime.bytes());
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        log_warn!("Could not get androidboot.boottime boot item: {err:?}");
-                    }
                 }
             }
         }
@@ -1475,10 +1601,13 @@ async fn serve_task_provider(mut job_requests: TaskProviderRequestStream) -> Res
 #[cfg(test)]
 mod test {
     use super::{
-        CHOSEN_PLAT_BOOTLOADER_FILE, ContainerProgram, TaskSchedulerMapping, UclampRange,
-        get_bootloader_file_boottime, get_bootloader_file_chosen_plat, init_remote_block_devices,
-        insert_chosen_plat, load_devicetree, parse_rlimits, wait_for_init_file,
+        ANDROID_BOOTTIME_BOOTLOADER_FILE, CHOSEN_PLAT_BOOTLOADER_FILE, ContainerProgram,
+        TaskSchedulerMapping, UclampRange, apply_androidboot_cmdline_args, cmdline_has_arg,
+        get_bootloader_file_chosen_plat, get_bootloader_file_non_empty_utf8,
+        init_remote_block_devices, insert_chosen_plat, load_devicetree, parse_rlimits,
+        set_kernel_cmdline_arg, wait_for_init_file,
     };
+    use bstr::BString;
     use devicetree::{Entry, RawDevicetree};
     use fidl::endpoints::{
         DiscoverableProtocolMarker as _, RequestStream as _, ServerEnd, create_proxy_and_stream,
@@ -2228,48 +2357,235 @@ mod test {
     }
 
     #[fuchsia::test]
-    async fn get_bootloader_file_boottime_returns_none_when_absent() {
+    async fn get_bootloader_file_non_empty_utf8_returns_none_when_absent() {
         let (items, server) = serve_fake_boot_items(HashMap::new());
 
-        let result = get_bootloader_file_boottime(&items).await.expect("absent item is Ok");
+        let result = get_bootloader_file_non_empty_utf8(&items, ANDROID_BOOTTIME_BOOTLOADER_FILE)
+            .await
+            .expect("absent item is Ok");
         assert!(result.is_none());
         drop(items);
         assert_eq!(server.await, vec!["androidboot.boottime"]);
     }
 
     #[fuchsia::test]
-    async fn get_bootloader_file_boottime_reads_exact_content_size() {
+    async fn get_bootloader_file_non_empty_utf8_reads_exact_content_size() {
         let expected = "0BLE:10,1BLL:200,1BLE:400,2BLL:20,2BLE:80,3BLL:0,3BLE:500,SW:1000,KL:15,KD:0,ODT:25,AVB:90,FWL:0";
         let (items, server) = serve_fake_boot_items(HashMap::from([(
             "androidboot.boottime",
             expected.as_bytes().to_vec(),
         )]));
 
-        let result = get_bootloader_file_boottime(&items).await.expect("read boottime");
+        let result = get_bootloader_file_non_empty_utf8(&items, ANDROID_BOOTTIME_BOOTLOADER_FILE)
+            .await
+            .expect("read boottime");
         assert_eq!(result.as_deref(), Some(expected));
         drop(items);
         assert_eq!(server.await, vec!["androidboot.boottime"]);
     }
 
     #[fuchsia::test]
-    async fn get_bootloader_file_boottime_returns_none_when_empty() {
+    async fn get_bootloader_file_non_empty_utf8_returns_none_when_empty() {
         let (items, server) =
             serve_fake_boot_items(HashMap::from([("androidboot.boottime", vec![])]));
 
-        let result = get_bootloader_file_boottime(&items).await.expect("empty item is Ok");
+        let result = get_bootloader_file_non_empty_utf8(&items, ANDROID_BOOTTIME_BOOTLOADER_FILE)
+            .await
+            .expect("empty item is Ok");
         assert!(result.is_none());
         drop(items);
         assert_eq!(server.await, vec!["androidboot.boottime"]);
     }
 
     #[fuchsia::test]
-    async fn get_bootloader_file_boottime_rejects_invalid_utf8() {
+    async fn get_bootloader_file_non_empty_utf8_rejects_invalid_utf8() {
         let (items, server) =
             serve_fake_boot_items(HashMap::from([("androidboot.boottime", vec![0xff, 0xfe])]));
 
-        assert!(get_bootloader_file_boottime(&items).await.is_err());
+        assert!(
+            get_bootloader_file_non_empty_utf8(&items, ANDROID_BOOTTIME_BOOTLOADER_FILE)
+                .await
+                .is_err()
+        );
         drop(items);
         assert_eq!(server.await, vec!["androidboot.boottime"]);
+    }
+
+    #[fuchsia::test]
+    fn set_kernel_cmdline_arg_replaces_exact_key_and_returns_last_previous_value() {
+        let mut cmdline = BString::from(
+            "androidboot.hardware androidboot.hardware=starnix androidboot.hardware.ddr=16GiB androidboot.enable_vulkan=true",
+        );
+
+        let previous = set_kernel_cmdline_arg(&mut cmdline, "androidboot.hardware", "board_hw");
+        assert_eq!(previous.as_deref(), Some("starnix"));
+        assert_eq!(
+            cmdline,
+            "androidboot.hardware=board_hw androidboot.hardware.ddr=16GiB androidboot.enable_vulkan=true"
+        );
+
+        let previous_rev = set_kernel_cmdline_arg(&mut cmdline, "androidboot.hw.soc.rev", "2");
+        assert_eq!(previous_rev, None);
+        assert_eq!(
+            cmdline,
+            "androidboot.hardware=board_hw androidboot.hardware.ddr=16GiB androidboot.enable_vulkan=true androidboot.hw.soc.rev=2"
+        );
+        assert!(cmdline_has_arg(&cmdline, "androidboot.hardware"));
+        assert!(cmdline_has_arg(&cmdline, "androidboot.hw.soc.rev"));
+        assert!(!cmdline_has_arg(&cmdline, "androidboot.fstab_suffix"));
+    }
+
+    #[fuchsia::test]
+    async fn apply_androidboot_replaces_hardware_preserves_fstab_suffix_and_forwards_soc_rev() {
+        let mut cmdline = BString::from("androidboot.hardware=starnix androidboot.enable_vulkan=1");
+        let (items, server) = serve_fake_boot_items(HashMap::from([
+            ("androidboot.hardware", b"board_hw".to_vec()),
+            ("androidboot.hardware.ddr", vec![]),
+            ("androidboot.hw.soc.rev", b"2".to_vec()),
+        ]));
+
+        let result = apply_androidboot_cmdline_args(&mut cmdline, None, Some(&items), false).await;
+        assert!(!result.has_serialno);
+        assert_eq!(result.devicetree_bootreason, None);
+        assert_eq!(
+            cmdline,
+            "androidboot.hardware=board_hw androidboot.enable_vulkan=1 androidboot.verifiedbootstate=orange androidboot.fstab_suffix=starnix androidboot.hw.soc.rev=2"
+        );
+        drop(items);
+        assert_eq!(
+            server.await,
+            vec![
+                "androidboot.hardware",
+                "androidboot.hardware.ddr",
+                "androidboot.hw.soc.rev",
+                "androidboot.boottime",
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn apply_androidboot_does_not_overwrite_existing_fstab_suffix() {
+        let mut cmdline =
+            BString::from("androidboot.hardware=starnix androidboot.fstab_suffix=custom");
+        let (items, server) =
+            serve_fake_boot_items(HashMap::from([("androidboot.hardware", b"board_hw".to_vec())]));
+
+        apply_androidboot_cmdline_args(&mut cmdline, None, Some(&items), false).await;
+        assert_eq!(
+            cmdline,
+            "androidboot.hardware=board_hw androidboot.fstab_suffix=custom androidboot.verifiedbootstate=orange"
+        );
+        drop(items);
+        let _ = server.await;
+    }
+
+    #[fuchsia::test]
+    async fn apply_androidboot_skips_fstab_suffix_for_equal_or_empty_previous_hardware() {
+        for initial in ["androidboot.hardware=board_hw", "androidboot.hardware="] {
+            let mut cmdline = BString::from(initial);
+            let (items, server) = serve_fake_boot_items(HashMap::from([(
+                "androidboot.hardware",
+                b"board_hw".to_vec(),
+            )]));
+
+            apply_androidboot_cmdline_args(&mut cmdline, None, Some(&items), false).await;
+            assert_eq!(
+                cmdline, "androidboot.hardware=board_hw androidboot.verifiedbootstate=orange",
+                "initial={initial:?}"
+            );
+            drop(items);
+            let _ = server.await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn apply_androidboot_prefers_devicetree_bootargs_over_bootloader_files() {
+        let mut cmdline =
+            BString::from("androidboot.hardware=starnix androidboot.hardware.ddr=4GiB");
+        let bootargs = "androidboot.serialno=SN123 androidboot.verifiedbootstate=green androidboot.hardware=dt_hw androidboot.hardware.ddr=16GiB androidboot.hw.soc.rev=1 androidboot.boottime=0BLE:1 androidboot.bootreason=cold";
+        let (items, server) = serve_fake_boot_items(HashMap::from([
+            ("androidboot.hardware", b"file_hw".to_vec()),
+            ("androidboot.hardware.ddr", b"8GiB".to_vec()),
+            ("androidboot.hw.soc.rev", b"9".to_vec()),
+            ("androidboot.boottime", b"0BLE:9".to_vec()),
+        ]));
+
+        let result =
+            apply_androidboot_cmdline_args(&mut cmdline, Some(bootargs), Some(&items), true).await;
+        assert!(result.has_serialno);
+        assert_eq!(result.devicetree_bootreason.as_deref(), Some("cold"));
+        assert_eq!(
+            cmdline,
+            "androidboot.hardware=dt_hw androidboot.hardware.ddr=16GiB androidboot.serialno=SN123 androidboot.verifiedbootstate=green androidboot.hw.soc.rev=1 androidboot.boottime=0BLE:1 androidboot.fstab_suffix=starnix"
+        );
+        drop(items);
+        // None of the bootloader files should be queried when devicetree bootargs already set them.
+        assert!(server.await.is_empty());
+
+        // When devicetree bootargs sets both hardware and fstab_suffix, keep bootargs' fstab_suffix.
+        let mut cmdline_with_suffix = BString::from("androidboot.hardware=starnix");
+        apply_androidboot_cmdline_args(
+            &mut cmdline_with_suffix,
+            Some("androidboot.hardware=dt_hw androidboot.fstab_suffix=dt_fstab"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(
+            cmdline_with_suffix,
+            "androidboot.hardware=dt_hw androidboot.fstab_suffix=dt_fstab androidboot.verifiedbootstate=orange"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn apply_androidboot_ignores_empty_bootargs_overrides() {
+        let mut cmdline = BString::from("androidboot.hardware=starnix");
+        let bootargs = "androidboot.hardware= androidboot.hardware.ddr androidboot.hw.soc.rev= androidboot.boottime=";
+        let (items, server) = serve_fake_boot_items(HashMap::from([
+            ("androidboot.hardware", b"file_hw".to_vec()),
+            ("androidboot.hw.soc.rev", b"2".to_vec()),
+        ]));
+
+        apply_androidboot_cmdline_args(&mut cmdline, Some(bootargs), Some(&items), false).await;
+        assert_eq!(
+            cmdline,
+            "androidboot.hardware=file_hw androidboot.verifiedbootstate=orange androidboot.fstab_suffix=starnix androidboot.hw.soc.rev=2"
+        );
+        drop(items);
+        assert_eq!(
+            server.await,
+            vec![
+                "androidboot.hardware",
+                "androidboot.hardware.ddr",
+                "androidboot.hw.soc.rev",
+                "androidboot.boottime",
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn apply_androidboot_keeps_default_hardware_on_bootloader_file_error() {
+        let mut cmdline = BString::from("androidboot.hardware=starnix");
+        let (items, server) = serve_fake_boot_items(HashMap::from([
+            ("androidboot.hardware", vec![0xff, 0xfe]),
+            ("androidboot.hw.soc.rev", b"2".to_vec()),
+        ]));
+
+        apply_androidboot_cmdline_args(&mut cmdline, None, Some(&items), false).await;
+        assert_eq!(
+            cmdline,
+            "androidboot.hardware=starnix androidboot.verifiedbootstate=orange androidboot.hw.soc.rev=2"
+        );
+        drop(items);
+        assert_eq!(
+            server.await,
+            vec![
+                "androidboot.hardware",
+                "androidboot.hardware.ddr",
+                "androidboot.hw.soc.rev",
+                "androidboot.boottime",
+            ]
+        );
     }
 
     #[fuchsia::test]

@@ -321,9 +321,10 @@ class EnumerationTests : public ::testing::Test {
     return ::testing::AssertionSuccess();
   }
 
-  ::testing::AssertionResult CompleteDescriptorRead(uint16_t expected_length,
-                                                    uint8_t b_max_packet_size0,
-                                                    zx_status_t completion_status = ZX_OK) {
+  ::testing::AssertionResult CompleteDescriptorRead(
+      uint16_t expected_length, uint8_t b_max_packet_size0, zx_status_t completion_status = ZX_OK,
+      std::optional<size_t> actual_length = std::nullopt,
+      uint8_t descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice)) {
     if (state_.pending_operations.is_empty()) {
       return ::testing::AssertionFailure() << "Expected descriptor read operation";
     }
@@ -334,10 +335,10 @@ class EnumerationTests : public ::testing::Test {
     }
     auto req = std::move(std::get<Request>(*op->request));
     if (req.request()->setup.w_length != expected_length) {
-      const uint16_t actual_length = req.request()->setup.w_length;
+      const uint16_t actual_w_length = req.request()->setup.w_length;
       req.Complete(ZX_ERR_INVALID_ARGS, 0);
       return ::testing::AssertionFailure()
-             << "Expected descriptor w_length=" << expected_length << ", got " << actual_length;
+             << "Expected descriptor w_length=" << expected_length << ", got " << actual_w_length;
     }
     if (completion_status != ZX_OK) {
       req.Complete(completion_status, 0);
@@ -350,9 +351,9 @@ class EnumerationTests : public ::testing::Test {
       req.Complete(status, 0);
       return ::testing::AssertionFailure() << "Request Mmap failed: " << status;
     }
-    descriptor->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
+    descriptor->b_descriptor_type = descriptor_type;
     descriptor->b_max_packet_size0 = b_max_packet_size0;
-    req.Complete(ZX_OK, expected_length);
+    req.Complete(ZX_OK, actual_length.value_or(expected_length));
     driver_test_.driver()->RunUntilIdle(0);
     return ::testing::AssertionSuccess();
   }
@@ -1560,6 +1561,117 @@ TEST_F(EnumerationTests, ScheduledBadStateTaskIgnoredWhenControllerNotRunning) {
 
   EXPECT_EQ(*completion_code, ZX_ERR_BAD_STATE);
   EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, GetDeviceDescriptorErrorsFailAndDisableSlot) {
+  struct DescriptorErrorCase {
+    const char* label;
+    usb_speed_t speed = USB_SPEED_FULL;
+    bool fail_full_descriptor = false;
+    zx_status_t transfer_status = ZX_OK;
+    std::optional<size_t> actual_length = std::nullopt;
+    uint8_t descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
+    zx_status_t expected_status = ZX_ERR_IO;
+  };
+  constexpr uint8_t kConfigType = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration);
+  constexpr DescriptorErrorCase kCases[] = {
+      {
+          .label = "8-byte GetMaxPacketSize zero-length read",
+          .actual_length = 0,
+      },
+      {
+          .label = "8-byte GetMaxPacketSize short read",
+          .actual_length = 4,
+      },
+      {
+          .label = "8-byte GetMaxPacketSize oversized read",
+          .actual_length = 12,
+      },
+      {
+          .label = "18-byte full device descriptor short read",
+          .speed = USB_SPEED_HIGH,
+          .fail_full_descriptor = true,
+          .actual_length = 8,
+      },
+      {
+          .label = "descriptor transfer error passes through unchanged",
+          .transfer_status = ZX_ERR_IO_REFUSED,
+          .expected_status = ZX_ERR_IO_REFUSED,
+      },
+      {
+          .label = "8-byte descriptor bad type returns ZX_ERR_IO",
+          .descriptor_type = kConfigType,
+      },
+      {
+          .label = "18-byte full device descriptor bad type returns ZX_ERR_IO",
+          .speed = USB_SPEED_HIGH,
+          .fail_full_descriptor = true,
+          .descriptor_type = kConfigType,
+      },
+  };
+
+  uint8_t next_slot = 1;
+  for (const DescriptorErrorCase& tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    const uint8_t slot_id = next_slot++;
+    state().speeds[slot_id - 1] = tc.speed;
+    CompletionStatus completion_code;
+    ASSERT_TRUE(StartEnumerationAndCompleteAddressDevice(/*port=*/5, slot_id, &completion_code));
+    ASSERT_TRUE(CompleteTimeout());
+    if (tc.fail_full_descriptor) {
+      ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
+    }
+    const uint16_t expected_length = tc.fail_full_descriptor
+                                         ? static_cast<uint16_t>(sizeof(usb_device_descriptor_t))
+                                         : uint16_t{8};
+    const uint8_t mps0 = tc.transfer_status == ZX_OK ? 64 : 0;
+    ASSERT_TRUE(CompleteDescriptorRead(expected_length, mps0, tc.transfer_status, tc.actual_length,
+                                       tc.descriptor_type));
+    EXPECT_EQ(*completion_code, tc.expected_status);
+    EXPECT_FALSE(state().inspect_nodes_created[slot_id - 1]);
+    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                       {.expected_slot = slot_id}));
+    ASSERT_TRUE(state().pending_operations.is_empty());
+  }
+}
+
+TEST_F(EnumerationTests, EnumerateLowSpeedRejectsInvalidMaxPacketSize0) {
+  uint8_t next_slot = 1;
+  constexpr uint8_t kBadLowSpeedMps[] = {0, 4, 16, 64};
+  for (uint8_t bad_mps : kBadLowSpeedMps) {
+    SCOPED_TRACE(static_cast<int>(bad_mps));
+    const uint8_t slot_id = next_slot++;
+    state().speeds[slot_id - 1] = USB_SPEED_LOW;
+    CompletionStatus completion_code;
+    ASSERT_TRUE(StartEnumerationAndCompleteAddressDevice(/*port=*/5, slot_id, &completion_code));
+    ASSERT_TRUE(CompleteTimeout());
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, bad_mps));
+
+    EXPECT_EQ(*completion_code, ZX_ERR_IO);
+    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                       {.expected_slot = slot_id}));
+    ASSERT_TRUE(state().pending_operations.is_empty());
+  }
+}
+
+TEST_F(EnumerationTests, RetryLowSpeedRejectsInvalidMaxPacketSize0) {
+  uint8_t next_slot = 1;
+  constexpr uint8_t kBadLowSpeedMps[] = {0, 4, 16, 64};
+  for (uint8_t bad_mps : kBadLowSpeedMps) {
+    SCOPED_TRACE(static_cast<int>(bad_mps));
+    const uint8_t initial_slot = next_slot++;
+    const uint8_t retry_slot = next_slot++;
+    state().speeds[initial_slot - 1] = USB_SPEED_LOW;
+    state().speeds[retry_slot - 1] = USB_SPEED_LOW;
+    CompletionStatus completion_code;
+    ASSERT_TRUE(StartRetryEnumeration(/*port=*/5, initial_slot, retry_slot, &completion_code));
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, bad_mps));
+
+    EXPECT_EQ(*completion_code, ZX_ERR_IO);
+    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                       {.expected_slot = retry_slot}));
+    ASSERT_TRUE(state().pending_operations.is_empty());
+  }
 }
 
 }  // namespace

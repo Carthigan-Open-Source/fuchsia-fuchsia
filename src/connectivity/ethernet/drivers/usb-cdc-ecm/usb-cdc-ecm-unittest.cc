@@ -10,6 +10,9 @@
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/test_base.h>
 #include <fuchsia/hardware/ethernet/cpp/banjo.h>
+#include <fuchsia/hardware/usb/composite/c/banjo.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/testing/cpp/driver_test.h>
@@ -50,102 +53,163 @@
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
 #include <gtest/gtest.h>
+#include <usb/cdc.h>
+#include <usb/descriptors.h>
 
 #include "src/lib/testing/predicates/status.h"
 #include "usb-cdc-ecm-lib.h"
-#include "usb/usb.h"
 
 namespace {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace fendpoint = fuchsia_hardware_usb_endpoint;
 namespace frequest = fuchsia_hardware_usb_request;
 
+std::vector<uint8_t> BuildDefaultMacStringDescriptor() {
+  const size_t expected_str_size = sizeof(usb_string_descriptor_t) + ETH_MAC_SIZE * 4;
+  std::vector<uint8_t> out(expected_str_size);
+  usb_string_descriptor_t usb_str = {
+      .b_length = static_cast<uint8_t>(expected_str_size),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kString),
+  };
+  memcpy(out.data(), &usb_str, sizeof(usb_string_descriptor_t));
+  uint8_t* ptr = out.data() + sizeof(usb_string_descriptor_t);
+  for (size_t i = 0; i < ETH_MAC_SIZE; i++) {
+    memcpy(ptr, "F\0F\0", 4);
+    ptr += 4;
+  }
+  return out;
+}
+
+class FakeParserUsbServer : public fidl::testing::TestBase<fuchsia_hardware_usb::Usb> {
+ public:
+  void Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<fuchsia_hardware_usb::Usb> server) {
+    binding_.emplace(dispatcher, std::move(server), this, fidl::kIgnoreBindingClosure);
+  }
+
+  void Unbind() { binding_.reset(); }
+
+  void SetDescriptors(std::vector<uint8_t> descriptors) {
+    std::scoped_lock lock(mutex_);
+    descriptors_ = std::move(descriptors);
+  }
+
+  void SetMacStringResponse(std::optional<std::vector<uint8_t>> response) {
+    std::scoped_lock lock(mutex_);
+    mac_string_response_ = std::move(response);
+  }
+
+  uint16_t last_control_out_index() const {
+    std::scoped_lock lock(mutex_);
+    return last_control_out_index_;
+  }
+
+  void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override {
+    std::scoped_lock lock(mutex_);
+    completer.Reply(fit::ok(descriptors_));
+  }
+
+  void ControlTransfer(ControlTransferRequest& request,
+                       ControlTransferCompleter::Sync& completer) override {
+    const fdescriptor::UsbSetup& setup = request.setup();
+    if (usb_request_is_in(setup.bm_request_type())) {
+      if (!request.write_data().empty() ||
+          setup.b_request() != fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor)) {
+        completer.Reply(fit::as_error(ZX_ERR_INTERNAL));
+        return;
+      }
+      std::optional<std::vector<uint8_t>> custom_response;
+      {
+        std::scoped_lock lock(mutex_);
+        custom_response = mac_string_response_;
+      }
+      if (custom_response.has_value()) {
+        completer.Reply(fit::ok(std::move(*custom_response)));
+        return;
+      }
+      std::vector<uint8_t> mac_str = BuildDefaultMacStringDescriptor();
+      if (setup.w_length() < mac_str.size()) {
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        return;
+      }
+      completer.Reply(fit::ok(std::move(mac_str)));
+      return;
+    }
+
+    if (request.write_data().size() != setup.w_length()) {
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+    {
+      std::scoped_lock lock(mutex_);
+      last_control_out_index_ = setup.w_index();
+    }
+    completer.Reply(fit::ok(std::vector<uint8_t>{}));
+  }
+
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb::Usb> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<uint8_t> descriptors_ __TA_GUARDED(mutex_);
+  std::optional<std::vector<uint8_t>> mac_string_response_ __TA_GUARDED(mutex_);
+  uint16_t last_control_out_index_ __TA_GUARDED(mutex_) = 0;
+  std::optional<fidl::ServerBinding<fuchsia_hardware_usb::Usb>> binding_;
+};
+
 class UsbCdcEcmTest : public ::testing::Test {
  public:
   void SetUp() override {
-    proto_.ops = &ops_;
-    proto_.ctx = this;
-    ops_.get_descriptors_length = UsbGetDescriptorsLength;
-    ops_.get_descriptors = UsbGetDescriptors;
-    ops_.control_in = UsbControlIn;
-    ops_.control_out = UsbControlOut;
-    iter = {};
+    ASSERT_OK(loop_.StartThread("usb-cdc-ecm-parser-test"));
+    loop_started_ = true;
+    auto [client, server] = fidl::Endpoints<fuchsia_hardware_usb::Usb>::Create();
+    client_ = std::move(client);
+    sync_completion_t bound;
+    ASSERT_OK(
+        async::PostTask(loop_.dispatcher(), [this, server = std::move(server), &bound]() mutable {
+          server_.Bind(loop_.dispatcher(), std::move(server));
+          sync_completion_signal(&bound);
+        }));
+    ASSERT_OK(sync_completion_wait(&bound, ZX_TIME_INFINITE));
   }
 
   void TearDown() override {
-    if (iter.desc) {
-      usb_desc_iter_release(&iter);
+    if (loop_started_) {
+      sync_completion_t unbound;
+      if (async::PostTask(loop_.dispatcher(), [this, &unbound] {
+            server_.Unbind();
+            sync_completion_signal(&unbound);
+          }) == ZX_OK) {
+        sync_completion_wait(&unbound, ZX_TIME_INFINITE);
+      }
+      loop_.Shutdown();
+      loop_started_ = false;
     }
   }
 
  protected:
-  static void UsbGetDescriptors(void* ctx, uint8_t* out_descs_buffer, size_t descs_size,
-                                size_t* out_descs_actual) {
-    auto test = reinterpret_cast<UsbCdcEcmTest*>(ctx);
-    size_t descriptors_length = test->GetDescriptorLength();
-    if (descs_size < descriptors_length) {
-      descriptors_length = descs_size;
-    }
-    memcpy(out_descs_buffer, test->GetDescriptors(), descriptors_length);
-    *out_descs_actual = descriptors_length;
+  void SetDescriptors(std::vector<uint8_t> descriptors) {
+    server_.SetDescriptors(std::move(descriptors));
   }
 
-  static size_t UsbGetDescriptorsLength(void* ctx) {
-    auto test = reinterpret_cast<UsbCdcEcmTest*>(ctx);
-    return test->GetDescriptorLength();
+  void SetMacStringResponse(std::optional<std::vector<uint8_t>> response) {
+    server_.SetMacStringResponse(std::move(response));
   }
 
-  static zx_status_t UsbControlIn(void* ctx, uint8_t request_type, uint8_t request, uint16_t value,
-                                  uint16_t index, int64_t timeout, uint8_t* out_read_buffer,
-                                  size_t read_size, size_t* out_read_actual) {
-    if ((request_type & fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn)) == 0 ||
-        request != fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor)) {
-      return ZX_ERR_INTERNAL;
-    }
-    const size_t expected_str_size = sizeof(usb_string_descriptor_t) + ETH_MAC_SIZE * 4;
-    if (read_size < expected_str_size) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-    *out_read_actual = expected_str_size;
-    usb_string_descriptor_t usb_str;
-    usb_str.b_length = expected_str_size;
-    usb_str.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kString);
-    memcpy(out_read_buffer, &usb_str, sizeof(usb_string_descriptor_t));
-    uint8_t* ptr = reinterpret_cast<uint8_t*>(out_read_buffer) + sizeof(usb_string_descriptor_t);
-    for (size_t i = 0; i < ETH_MAC_SIZE; i++) {
-      memcpy(ptr, "F\0F\0", 4);
-      ptr += 4;
-    }
+  uint16_t last_control_out_index() const { return server_.last_control_out_index(); }
 
-    return ZX_OK;
-  }
+  fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb_client() const { return client_.borrow(); }
 
-  void SetDescriptors(void* descriptors) { descriptors_ = descriptors; }
-
-  void* GetDescriptors() { return descriptors_; }
-
-  void SetDescriptorLength(size_t descriptor_length) { descriptor_length_ = descriptor_length; }
-
-  static zx_status_t UsbControlOut(void* ctx, uint8_t request_type, uint8_t request, uint16_t value,
-                                   uint16_t index, int64_t timeout, const uint8_t* write_buffer,
-                                   size_t write_size) {
-    auto test = reinterpret_cast<UsbCdcEcmTest*>(ctx);
-    test->last_control_out_index_ = index;
-    test->last_control_out_request_ = request;
-    return ZX_OK;
-  }
-
-  size_t GetDescriptorLength() { return descriptor_length_; }
-
-  usb_protocol_t* GetUsbProto() { return &proto_; }
-
-  uint16_t last_control_out_index_ = 0;
-  uint8_t last_control_out_request_ = 0;
-  usb_protocol_t proto_{};
-  usb_protocol_ops_t ops_{};
-  void* descriptors_ = nullptr;
-  size_t descriptor_length_ = 0;
-  usb_desc_iter_t iter;
+  // Declare server_ before loop_ so loop_.Shutdown() tears down bindings before server_ is
+  // destroyed.
+  FakeParserUsbServer server_;
+  async::Loop loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
+  bool loop_started_ = false;
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> client_;
 
   // The code under test logs through the DFv2 logger, which requires a global logger instance to
   // be set. These tests do not run inside a driver host, so provide one here.
@@ -156,8 +220,8 @@ class UsbCdcEcmTest : public ::testing::Test {
 
 TEST_F(UsbCdcEcmTest, ParseUsbDescriptorTest) {
   std::vector<uint8_t> buffer;
-  usb_interface_descriptor_t test_default_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_default_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -169,8 +233,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_default_ifc),
                 reinterpret_cast<uint8_t*>(&test_default_ifc) + sizeof(test_default_ifc));
-  usb_interface_descriptor_t test_interrupt_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_interrupt_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -202,8 +266,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_cdc_eth_ifc),
                 reinterpret_cast<uint8_t*>(&test_cdc_eth_ifc) + sizeof(test_cdc_eth_ifc));
-  usb_endpoint_descriptor_t test_int_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_int_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
@@ -212,8 +276,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_int_ep),
                 reinterpret_cast<uint8_t*>(&test_int_ep) + sizeof(test_int_ep));
-  usb_interface_descriptor_t test_data_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_data_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -225,8 +289,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_data_ifc),
                 reinterpret_cast<uint8_t*>(&test_data_ifc) + sizeof(test_data_ifc));
-  usb_endpoint_descriptor_t test_in_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_in_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -235,8 +299,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_in_ep),
                 reinterpret_cast<uint8_t*>(&test_in_ep) + sizeof(test_in_ep));
-  usb_endpoint_descriptor_t test_out_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_out_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -246,18 +310,16 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorTest) {
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_out_ep),
                 reinterpret_cast<uint8_t*>(&test_out_ep) + sizeof(test_out_ep));
 
-  SetDescriptors(buffer.data());
-  SetDescriptorLength(buffer.size());
-  usb::UsbDevice usb = usb::UsbDevice(GetUsbProto());
-  auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(usb);
+  SetDescriptors(std::move(buffer));
+  auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(usb_client());
 
   ASSERT_OK(parser.status_value());
 }
 
 TEST_F(UsbCdcEcmTest, ParseUsbDescriptorZeroMacIndexTest) {
   std::vector<uint8_t> buffer;
-  usb_interface_descriptor_t test_default_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_default_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -269,8 +331,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorZeroMacIndexTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_default_ifc),
                 reinterpret_cast<uint8_t*>(&test_default_ifc) + sizeof(test_default_ifc));
-  usb_interface_descriptor_t test_interrupt_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_interrupt_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -302,8 +364,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorZeroMacIndexTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_cdc_eth_ifc),
                 reinterpret_cast<uint8_t*>(&test_cdc_eth_ifc) + sizeof(test_cdc_eth_ifc));
-  usb_endpoint_descriptor_t test_int_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_int_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
@@ -312,8 +374,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorZeroMacIndexTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_int_ep),
                 reinterpret_cast<uint8_t*>(&test_int_ep) + sizeof(test_int_ep));
-  usb_interface_descriptor_t test_data_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_data_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -325,8 +387,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorZeroMacIndexTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_data_ifc),
                 reinterpret_cast<uint8_t*>(&test_data_ifc) + sizeof(test_data_ifc));
-  usb_endpoint_descriptor_t test_in_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_in_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -335,8 +397,8 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorZeroMacIndexTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_in_ep),
                 reinterpret_cast<uint8_t*>(&test_in_ep) + sizeof(test_in_ep));
-  usb_endpoint_descriptor_t test_out_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_out_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -346,18 +408,16 @@ TEST_F(UsbCdcEcmTest, ParseUsbDescriptorZeroMacIndexTest) {
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_out_ep),
                 reinterpret_cast<uint8_t*>(&test_out_ep) + sizeof(test_out_ep));
 
-  SetDescriptors(buffer.data());
-  SetDescriptorLength(buffer.size());
-  usb::UsbDevice usb = usb::UsbDevice(GetUsbProto());
-  auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(usb);
+  SetDescriptors(std::move(buffer));
+  auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(usb_client());
 
   ASSERT_EQ(ZX_ERR_NOT_SUPPORTED, parser.status_value());
 }
 
 TEST_F(UsbCdcEcmTest, CommInterfaceIndexGreaterThanZeroTest) {
   std::vector<uint8_t> buffer;
-  usb_interface_descriptor_t test_default_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_default_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -369,8 +429,8 @@ TEST_F(UsbCdcEcmTest, CommInterfaceIndexGreaterThanZeroTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_default_ifc),
                 reinterpret_cast<uint8_t*>(&test_default_ifc) + sizeof(test_default_ifc));
-  usb_interface_descriptor_t test_interrupt_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_interrupt_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 2,
       .b_alternate_setting = 0,
@@ -402,8 +462,8 @@ TEST_F(UsbCdcEcmTest, CommInterfaceIndexGreaterThanZeroTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_cdc_eth_ifc),
                 reinterpret_cast<uint8_t*>(&test_cdc_eth_ifc) + sizeof(test_cdc_eth_ifc));
-  usb_endpoint_descriptor_t test_int_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_int_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
@@ -412,8 +472,8 @@ TEST_F(UsbCdcEcmTest, CommInterfaceIndexGreaterThanZeroTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_int_ep),
                 reinterpret_cast<uint8_t*>(&test_int_ep) + sizeof(test_int_ep));
-  usb_interface_descriptor_t test_data_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t test_data_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 3,
       .b_alternate_setting = 0,
@@ -425,8 +485,8 @@ TEST_F(UsbCdcEcmTest, CommInterfaceIndexGreaterThanZeroTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_data_ifc),
                 reinterpret_cast<uint8_t*>(&test_data_ifc) + sizeof(test_data_ifc));
-  usb_endpoint_descriptor_t test_in_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_in_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -435,8 +495,8 @@ TEST_F(UsbCdcEcmTest, CommInterfaceIndexGreaterThanZeroTest) {
   };
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_in_ep),
                 reinterpret_cast<uint8_t*>(&test_in_ep) + sizeof(test_in_ep));
-  usb_endpoint_descriptor_t test_out_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t test_out_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -446,18 +506,96 @@ TEST_F(UsbCdcEcmTest, CommInterfaceIndexGreaterThanZeroTest) {
   buffer.insert(buffer.end(), reinterpret_cast<uint8_t*>(&test_out_ep),
                 reinterpret_cast<uint8_t*>(&test_out_ep) + sizeof(test_out_ep));
 
-  SetDescriptors(buffer.data());
-  SetDescriptorLength(buffer.size());
-  usb::UsbDevice usb = usb::UsbDevice(GetUsbProto());
-  auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(usb);
+  SetDescriptors(std::move(buffer));
+  auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(usb_client());
 
   ASSERT_OK(parser.status_value());
   EXPECT_EQ(parser->GetCommInterface().number, 2);
 
-  zx_status_t status = usb.ControlOut(kClassInterfaceOut, 0, 0, parser->GetCommInterface().number,
-                                      ZX_TIME_INFINITE, nullptr, 0);
-  EXPECT_OK(status);
-  EXPECT_EQ(last_control_out_index_, 2);
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = kClassInterfaceOut,
+      .b_request = 0,
+      .w_value = 0,
+      .w_index = parser->GetCommInterface().number,
+      .w_length = 0,
+  };
+  const fidl::WireResult result =
+      fidl::WireCall(usb_client())->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  ASSERT_OK(result.status());
+  ASSERT_TRUE(result->is_ok());
+  EXPECT_EQ(last_control_out_index(), 2);
+}
+
+TEST_F(UsbCdcEcmTest, ParseUsbDescriptorOversizedMacStringTest) {
+  std::vector<uint8_t> buffer;
+  auto append = [&buffer](const auto& desc) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&desc);
+    buffer.insert(buffer.end(), bytes, bytes + sizeof(desc));
+  };
+  append(usb_interface_info_descriptor_t{
+      .b_length = sizeof(usb_interface_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = 0,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 0,
+      .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kCdc),
+  });
+  append(usb_interface_info_descriptor_t{
+      .b_length = sizeof(usb_interface_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = 0,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 1,
+      .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kComm),
+  });
+  append(usb_cs_header_interface_descriptor_t{
+      .bLength = sizeof(usb_cs_header_interface_descriptor_t),
+      .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
+      .bDescriptorSubType = fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kHeader),
+      .bcdCDC = 0x0110,
+  });
+  append(usb_cs_ethernet_interface_descriptor_t{
+      .bLength = sizeof(usb_cs_ethernet_interface_descriptor_t),
+      .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
+      .bDescriptorSubType = fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kEthernet),
+      .iMACAddress = 1,
+      .wMaxSegmentSize = 1500,
+  });
+  append(usb_endpoint_info_descriptor_t{
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
+      .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
+  });
+  append(usb_interface_info_descriptor_t{
+      .b_length = sizeof(usb_interface_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = 0,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 2,
+      .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kCdc),
+  });
+  append(usb_endpoint_info_descriptor_t{
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
+      .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+  });
+  append(usb_endpoint_info_descriptor_t{
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),
+      .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+  });
+
+  std::vector<uint8_t> oversized = BuildDefaultMacStringDescriptor();
+  oversized.push_back(0);
+  oversized.push_back(0);
+  SetMacStringResponse(std::move(oversized));
+  SetDescriptors(std::move(buffer));
+
+  auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(usb_client());
+  EXPECT_STATUS(parser.status_value(), ZX_ERR_IO);
 }
 
 constexpr uint8_t kTestIntEpAddr = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn) | 0x01;
@@ -474,8 +612,8 @@ std::vector<uint8_t> BuildCommDescriptors(uint16_t mtu = kTestMtu,
     buffer.insert(buffer.end(), bytes, bytes + sizeof(desc));
   };
 
-  usb_interface_descriptor_t interrupt_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t interrupt_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -507,8 +645,8 @@ std::vector<uint8_t> BuildCommDescriptors(uint16_t mtu = kTestMtu,
   };
   append(cdc_eth_ifc);
 
-  usb_endpoint_descriptor_t int_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t int_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = kTestIntEpAddr,
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
@@ -527,8 +665,8 @@ std::vector<uint8_t> BuildDataDescriptors() {
     buffer.insert(buffer.end(), bytes, bytes + sizeof(desc));
   };
 
-  usb_interface_descriptor_t default_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t default_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 1,
       .b_alternate_setting = 0,
@@ -540,8 +678,8 @@ std::vector<uint8_t> BuildDataDescriptors() {
   };
   append(default_ifc);
 
-  usb_interface_descriptor_t data_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t data_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 1,
       .b_alternate_setting = 1,
@@ -553,8 +691,8 @@ std::vector<uint8_t> BuildDataDescriptors() {
   };
   append(data_ifc);
 
-  usb_endpoint_descriptor_t in_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t in_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = kTestRxEpAddr,
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -563,8 +701,8 @@ std::vector<uint8_t> BuildDataDescriptors() {
   };
   append(in_ep);
 
-  usb_endpoint_descriptor_t out_ep = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t out_ep = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = kTestTxEpAddr,
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -1023,6 +1161,8 @@ class FakeCdcEndpoint : public fidl::Server<fendpoint::Endpoint> {
 
 class FakeUsbFidlServer : public fidl::testing::TestBase<fuchsia_hardware_usb::Usb> {
  public:
+  FakeUsbFidlServer() : descriptors_(BuildValidCdcEcmDescriptors()) {}
+
   void SetDispatcher(async_dispatcher_t* dispatcher) {
     std::scoped_lock lock(mutex_);
     dispatcher_ = dispatcher;
@@ -1032,6 +1172,8 @@ class FakeUsbFidlServer : public fidl::testing::TestBase<fuchsia_hardware_usb::U
     SetDispatcher(dispatcher);
     return bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure);
   }
+
+  void CloseBindings() { bindings_.CloseAll(ZX_ERR_PEER_CLOSED); }
 
   void SetWakeupDispatcher(async_dispatcher_t* dispatcher) {
     std::scoped_lock lock(wakeup_mutex_);
@@ -1064,7 +1206,200 @@ class FakeUsbFidlServer : public fidl::testing::TestBase<fuchsia_hardware_usb::U
     return connected_endpoints_;
   }
 
+  size_t ResetEndpointCount(uint8_t ep_addr) const {
+    std::scoped_lock lock(mutex_);
+    if (ep_addr == kTestIntEpAddr) {
+      return int_reset_count_;
+    }
+    if (ep_addr == kTestRxEpAddr) {
+      return rx_reset_count_;
+    }
+    if (ep_addr == kTestTxEpAddr) {
+      return tx_reset_count_;
+    }
+    return 0;
+  }
+
+  uint16_t last_packet_filter() const {
+    std::scoped_lock lock(mutex_);
+    return last_packet_filter_;
+  }
+
+  size_t control_out_count() const {
+    std::scoped_lock lock(mutex_);
+    return control_out_count_;
+  }
+
+  size_t set_interface_count() const {
+    std::scoped_lock lock(mutex_);
+    return set_interface_count_;
+  }
+
+  void set_control_out_status(zx_status_t status) {
+    std::scoped_lock lock(mutex_);
+    control_out_status_ = status;
+    control_out_statuses_.clear();
+  }
+
+  // Queues per-call ControlOut() statuses consumed in FIFO order; once empty,
+  // ControlOut() falls back to control_out_status_.
+  void set_control_out_statuses(std::initializer_list<zx_status_t> statuses) {
+    std::scoped_lock lock(mutex_);
+    control_out_statuses_.assign(statuses.begin(), statuses.end());
+  }
+
+  // When set, invoked outside mutex_ for each OUT ControlTransfer(); the hook must invoke the
+  // provided finish callback to complete the FIDL reply.
+  void set_on_control_out(std::function<void(uint8_t, uint16_t, fit::callback<void()>)> cb) {
+    std::scoped_lock lock(mutex_);
+    on_control_out_ = std::move(cb);
+  }
+
+  void set_reset_endpoint_status(zx_status_t status) {
+    std::scoped_lock lock(mutex_);
+    reset_endpoint_status_ = status;
+  }
+
+  void set_on_reset_endpoint(std::function<void(uint8_t)> cb) {
+    std::scoped_lock lock(mutex_);
+    on_reset_endpoint_ = std::move(cb);
+  }
+
+  void set_descriptors(std::vector<uint8_t> descriptors) {
+    std::scoped_lock lock(mutex_);
+    descriptors_ = std::move(descriptors);
+  }
+
+  void set_get_descriptors_status(zx_status_t status) {
+    std::scoped_lock lock(mutex_);
+    get_descriptors_status_ = status;
+  }
+
+  void AppendDescriptors(std::span<const uint8_t> bytes) {
+    std::scoped_lock lock(mutex_);
+    descriptors_.insert(descriptors_.end(), bytes.begin(), bytes.end());
+  }
+
   // fuchsia_hardware_usb::Usb implementation.
+  void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override {
+    zx_status_t status = ZX_OK;
+    std::vector<uint8_t> descriptors;
+    {
+      std::scoped_lock lock(mutex_);
+      status = get_descriptors_status_;
+      if (status == ZX_OK) {
+        descriptors = descriptors_;
+      }
+    }
+    if (status != ZX_OK) {
+      completer.Reply(fit::as_error(status));
+    } else {
+      completer.Reply(fit::ok(std::move(descriptors)));
+    }
+    NotifyWakeup();
+  }
+
+  void ControlTransfer(ControlTransferRequest& request,
+                       ControlTransferCompleter::Sync& completer) override {
+    const fdescriptor::UsbSetup& setup = request.setup();
+    if (usb_request_is_in(setup.bm_request_type())) {
+      if (!request.write_data().empty() ||
+          setup.b_request() != fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor)) {
+        completer.Reply(fit::as_error(ZX_ERR_INTERNAL));
+        NotifyWakeup();
+        return;
+      }
+      std::vector<uint8_t> mac_str = BuildDefaultMacStringDescriptor();
+      if (setup.w_length() < mac_str.size()) {
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        NotifyWakeup();
+        return;
+      }
+      completer.Reply(fit::ok(std::move(mac_str)));
+      NotifyWakeup();
+      return;
+    }
+
+    if (request.write_data().size() != setup.w_length()) {
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      NotifyWakeup();
+      return;
+    }
+
+    std::function<void(uint8_t, uint16_t, fit::callback<void()>)> on_control_out;
+    {
+      std::scoped_lock lock(mutex_);
+      on_control_out = on_control_out_;
+    }
+
+    auto finish = [this, b_request = setup.b_request(), w_value = setup.w_value(),
+                   completer = completer.ToAsync()]() mutable {
+      zx_status_t status = ZX_OK;
+      {
+        std::scoped_lock lock(mutex_);
+        control_out_count_++;
+        status = control_out_status_;
+        if (!control_out_statuses_.empty()) {
+          status = control_out_statuses_.front();
+          control_out_statuses_.pop_front();
+        }
+        if (status == ZX_OK &&
+            b_request == fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter)) {
+          last_packet_filter_ = w_value;
+        }
+      }
+      if (status != ZX_OK) {
+        completer.Reply(fit::as_error(status));
+      } else {
+        completer.Reply(fit::ok(std::vector<uint8_t>{}));
+      }
+      NotifyWakeup();
+    };
+
+    if (on_control_out) {
+      on_control_out(setup.b_request(), setup.w_value(), std::move(finish));
+    } else {
+      finish();
+    }
+  }
+
+  void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override {
+    {
+      std::scoped_lock lock(mutex_);
+      set_interface_count_++;
+    }
+    completer.Reply(fit::ok());
+    NotifyWakeup();
+  }
+
+  void ResetEndpoint(ResetEndpointRequest& request,
+                     ResetEndpointCompleter::Sync& completer) override {
+    std::function<void(uint8_t)> on_reset_endpoint;
+    zx_status_t status = ZX_OK;
+    const uint8_t ep_address = request.ep_address();
+    {
+      std::scoped_lock lock(mutex_);
+      if (ep_address == kTestIntEpAddr) {
+        int_reset_count_++;
+      } else if (ep_address == kTestRxEpAddr) {
+        rx_reset_count_++;
+      } else if (ep_address == kTestTxEpAddr) {
+        tx_reset_count_++;
+      }
+      status = reset_endpoint_status_;
+      on_reset_endpoint = on_reset_endpoint_;
+    }
+    if (on_reset_endpoint) {
+      on_reset_endpoint(ep_address);
+    }
+    if (status == ZX_OK) {
+      completer.Reply(fit::ok());
+    } else {
+      completer.Reply(fit::as_error(status));
+    }
+    NotifyWakeup();
+  }
+
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override {
     FakeCdcEndpoint* endpoint = nullptr;
@@ -1109,9 +1444,23 @@ class FakeUsbFidlServer : public fidl::testing::TestBase<fuchsia_hardware_usb::U
 
   mutable std::mutex mutex_;
   async_dispatcher_t* dispatcher_ __TA_GUARDED(mutex_) = nullptr;
+  std::vector<uint8_t> descriptors_ __TA_GUARDED(mutex_);
+  zx_status_t get_descriptors_status_ __TA_GUARDED(mutex_) = ZX_OK;
   std::map<uint8_t, std::unique_ptr<FakeCdcEndpoint>> endpoints_ __TA_GUARDED(mutex_);
   std::map<uint8_t, zx_status_t> connect_errors_ __TA_GUARDED(mutex_);
   std::vector<uint8_t> connected_endpoints_ __TA_GUARDED(mutex_);
+  size_t int_reset_count_ __TA_GUARDED(mutex_) = 0;
+  size_t rx_reset_count_ __TA_GUARDED(mutex_) = 0;
+  size_t tx_reset_count_ __TA_GUARDED(mutex_) = 0;
+  uint16_t last_packet_filter_ __TA_GUARDED(mutex_) = 0;
+  size_t control_out_count_ __TA_GUARDED(mutex_) = 0;
+  size_t set_interface_count_ __TA_GUARDED(mutex_) = 0;
+  zx_status_t control_out_status_ __TA_GUARDED(mutex_) = ZX_OK;
+  std::deque<zx_status_t> control_out_statuses_ __TA_GUARDED(mutex_);
+  zx_status_t reset_endpoint_status_ __TA_GUARDED(mutex_) = ZX_OK;
+  std::function<void(uint8_t)> on_reset_endpoint_ __TA_GUARDED(mutex_);
+  std::function<void(uint8_t, uint16_t, fit::callback<void()>)> on_control_out_
+      __TA_GUARDED(mutex_);
 
   std::mutex wakeup_mutex_;
   async_dispatcher_t* wakeup_dispatcher_ __TA_GUARDED(wakeup_mutex_) = nullptr;
@@ -1119,115 +1468,25 @@ class FakeUsbFidlServer : public fidl::testing::TestBase<fuchsia_hardware_usb::U
   fidl::ServerBindingGroup<fuchsia_hardware_usb::Usb> bindings_;
 };
 
-// Banjo USB + USB composite parent fake for control/descriptor/interface/reset ops.
-// Legacy Banjo data-path ops (request_queue, cancel_all, get_request_size) fail the test if
-// called so any regression back to Banjo transfers is caught immediately.
-class FakeUsbParentServer {
+// Banjo USB composite parent fake for claiming additional interfaces when no IAD is present.
+class FakeUsbCompositeServer {
  public:
-  FakeUsbParentServer() : descriptors_(BuildValidCdcEcmDescriptors()) {
-    usb_ops_.get_descriptors_length = UsbGetDescriptorsLength;
-    usb_ops_.get_descriptors = UsbGetDescriptors;
-    usb_ops_.control_in = UsbControlIn;
-    usb_ops_.control_out = UsbControlOut;
-    usb_ops_.set_interface = UsbSetInterface;
-    usb_ops_.get_request_size = UsbGetRequestSize;
-    usb_ops_.request_queue = UsbRequestQueue;
-    usb_ops_.cancel_all = UsbCancelAll;
-    usb_ops_.reset_endpoint = UsbResetEndpoint;
-
+  explicit FakeUsbCompositeServer(fit::function<void(std::span<const uint8_t>)> on_claim_interface)
+      : on_claim_interface_(std::move(on_claim_interface)) {
     composite_ops_.get_additional_descriptor_length = CompositeGetAdditionalDescriptorLength;
     composite_ops_.get_additional_descriptor_list = CompositeGetAdditionalDescriptorList;
     composite_ops_.claim_interface = CompositeClaimInterface;
   }
 
   compat::DeviceServer::BanjoConfig GetBanjoConfig() {
-    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
-    config.callbacks[ZX_PROTOCOL_USB] = usb_banjo_server_.callback();
+    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB_COMPOSITE};
     config.callbacks[ZX_PROTOCOL_USB_COMPOSITE] = composite_banjo_server_.callback();
     return config;
-  }
-
-  size_t ResetEndpointCount(uint8_t ep_addr) const {
-    fbl::AutoLock lock(&mutex_);
-    if (ep_addr == kTestIntEpAddr) {
-      return int_reset_count_;
-    }
-    if (ep_addr == kTestRxEpAddr) {
-      return rx_reset_count_;
-    }
-    if (ep_addr == kTestTxEpAddr) {
-      return tx_reset_count_;
-    }
-    return 0;
-  }
-
-  uint16_t last_packet_filter() const {
-    fbl::AutoLock lock(&mutex_);
-    return last_packet_filter_;
-  }
-
-  size_t control_out_count() const {
-    fbl::AutoLock lock(&mutex_);
-    return control_out_count_;
-  }
-
-  size_t set_interface_count() const {
-    fbl::AutoLock lock(&mutex_);
-    return set_interface_count_;
   }
 
   size_t claimed_interface_count() const {
     fbl::AutoLock lock(&mutex_);
     return claimed_interface_count_;
-  }
-
-  size_t banjo_request_queue_count() const {
-    fbl::AutoLock lock(&mutex_);
-    return banjo_request_queue_count_;
-  }
-
-  size_t banjo_cancel_all_count() const {
-    fbl::AutoLock lock(&mutex_);
-    return banjo_cancel_all_count_;
-  }
-
-  size_t banjo_get_request_size_count() const {
-    fbl::AutoLock lock(&mutex_);
-    return banjo_get_request_size_count_;
-  }
-
-  void set_control_out_status(zx_status_t status) {
-    fbl::AutoLock lock(&mutex_);
-    control_out_status_ = status;
-    control_out_statuses_.clear();
-  }
-
-  // Queues per-call ControlOut() statuses consumed in FIFO order; once empty,
-  // ControlOut() falls back to control_out_status_.
-  void set_control_out_statuses(std::initializer_list<zx_status_t> statuses) {
-    fbl::AutoLock lock(&mutex_);
-    control_out_statuses_.assign(statuses.begin(), statuses.end());
-  }
-
-  // When set, invoked outside mutex_ for each UsbControlOut().
-  void set_on_control_out(std::function<void(uint8_t, uint16_t)> cb) {
-    fbl::AutoLock lock(&mutex_);
-    on_control_out_ = std::move(cb);
-  }
-
-  void set_reset_endpoint_status(zx_status_t status) {
-    fbl::AutoLock lock(&mutex_);
-    reset_endpoint_status_ = status;
-  }
-
-  void set_on_reset_endpoint(std::function<void(uint8_t)> cb) {
-    fbl::AutoLock lock(&mutex_);
-    on_reset_endpoint_ = std::move(cb);
-  }
-
-  void set_descriptors(std::vector<uint8_t> descriptors) {
-    fbl::AutoLock lock(&mutex_);
-    descriptors_ = std::move(descriptors);
   }
 
   void set_additional_descriptors(std::vector<uint8_t> additional_descriptors) {
@@ -1236,125 +1495,8 @@ class FakeUsbParentServer {
   }
 
  private:
-  static size_t UsbGetDescriptorsLength(void* ctx) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    return self->descriptors_.size();
-  }
-
-  static void UsbGetDescriptors(void* ctx, uint8_t* out_descs_buffer, size_t descs_size,
-                                size_t* out_descs_actual) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    size_t len = std::min(descs_size, self->descriptors_.size());
-    memcpy(out_descs_buffer, self->descriptors_.data(), len);
-    *out_descs_actual = len;
-  }
-
-  static zx_status_t UsbControlIn(void* ctx, uint8_t request_type, uint8_t request, uint16_t value,
-                                  uint16_t index, int64_t timeout, uint8_t* out_read_buffer,
-                                  size_t read_size, size_t* out_read_actual) {
-    const size_t expected_str_size = sizeof(usb_string_descriptor_t) + ETH_MAC_SIZE * 4;
-    if (read_size < expected_str_size) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-    *out_read_actual = expected_str_size;
-    usb_string_descriptor_t usb_str = {
-        .b_length = static_cast<uint8_t>(expected_str_size),
-        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kString),
-    };
-    memcpy(out_read_buffer, &usb_str, sizeof(usb_string_descriptor_t));
-    uint8_t* ptr = out_read_buffer + sizeof(usb_string_descriptor_t);
-    for (size_t i = 0; i < ETH_MAC_SIZE; i++) {
-      memcpy(ptr, "F\0F\0", 4);
-      ptr += 4;
-    }
-    return ZX_OK;
-  }
-
-  static zx_status_t UsbControlOut(void* ctx, uint8_t request_type, uint8_t request, uint16_t value,
-                                   uint16_t index, int64_t timeout, const uint8_t* write_buffer,
-                                   size_t write_size) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    std::function<void(uint8_t, uint16_t)> on_control_out;
-    {
-      fbl::AutoLock lock(&self->mutex_);
-      on_control_out = self->on_control_out_;
-    }
-    if (on_control_out) {
-      on_control_out(request, value);
-    }
-    fbl::AutoLock lock(&self->mutex_);
-    self->control_out_count_++;
-    zx_status_t status = self->control_out_status_;
-    if (!self->control_out_statuses_.empty()) {
-      status = self->control_out_statuses_.front();
-      self->control_out_statuses_.pop_front();
-    }
-    if (status != ZX_OK) {
-      return status;
-    }
-    if (request == fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter)) {
-      self->last_packet_filter_ = value;
-    }
-    return ZX_OK;
-  }
-
-  static zx_status_t UsbSetInterface(void* ctx, uint8_t interface_number, uint8_t alt_setting) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    self->set_interface_count_++;
-    return ZX_OK;
-  }
-
-  static size_t UsbGetRequestSize(void* ctx) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    self->banjo_get_request_size_count_++;
-    ADD_FAILURE() << "Legacy Banjo get_request_size must not be called";
-    return 0;
-  }
-
-  static void UsbRequestQueue(void* ctx, usb_request_t* usb_request,
-                              const usb_request_complete_callback_t* complete_cb) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    self->banjo_request_queue_count_++;
-    ADD_FAILURE() << "Legacy Banjo request_queue must not be called";
-  }
-
-  static zx_status_t UsbCancelAll(void* ctx, uint8_t ep_address) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    self->banjo_cancel_all_count_++;
-    ADD_FAILURE() << "Legacy Banjo cancel_all must not be called";
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  static zx_status_t UsbResetEndpoint(void* ctx, uint8_t ep_address) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    std::function<void(uint8_t)> on_reset_endpoint;
-    zx_status_t status = ZX_OK;
-    {
-      fbl::AutoLock lock(&self->mutex_);
-      if (ep_address == kTestIntEpAddr) {
-        self->int_reset_count_++;
-      } else if (ep_address == kTestRxEpAddr) {
-        self->rx_reset_count_++;
-      } else if (ep_address == kTestTxEpAddr) {
-        self->tx_reset_count_++;
-      }
-      status = self->reset_endpoint_status_;
-      on_reset_endpoint = self->on_reset_endpoint_;
-    }
-    if (on_reset_endpoint) {
-      on_reset_endpoint(ep_address);
-    }
-    return status;
-  }
-
   static size_t CompositeGetAdditionalDescriptorLength(void* ctx) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
+    auto* self = static_cast<FakeUsbCompositeServer*>(ctx);
     fbl::AutoLock lock(&self->mutex_);
     return self->additional_descriptors_.size();
   }
@@ -1362,7 +1504,7 @@ class FakeUsbParentServer {
   static zx_status_t CompositeGetAdditionalDescriptorList(void* ctx, uint8_t* out_descs_buffer,
                                                           size_t descs_size,
                                                           size_t* out_descs_actual) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
+    auto* self = static_cast<FakeUsbCompositeServer*>(ctx);
     fbl::AutoLock lock(&self->mutex_);
     if (descs_size < self->additional_descriptors_.size()) {
       return ZX_ERR_BUFFER_TOO_SMALL;
@@ -1377,43 +1519,31 @@ class FakeUsbParentServer {
 
   static zx_status_t CompositeClaimInterface(void* ctx, const usb_interface_descriptor_t* desc,
                                              uint32_t length) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    self->claimed_interface_count_++;
+    auto* self = static_cast<FakeUsbCompositeServer*>(ctx);
     const auto* bytes = reinterpret_cast<const uint8_t*>(desc);
-    self->descriptors_.insert(self->descriptors_.end(), bytes, bytes + length);
+    {
+      fbl::AutoLock lock(&self->mutex_);
+      self->claimed_interface_count_++;
+    }
+    if (self->on_claim_interface_) {
+      self->on_claim_interface_(std::span<const uint8_t>(bytes, length));
+    }
     return ZX_OK;
   }
 
   mutable fbl::Mutex mutex_;
-  std::vector<uint8_t> descriptors_ __TA_GUARDED(mutex_);
+  fit::function<void(std::span<const uint8_t>)> on_claim_interface_;
   std::vector<uint8_t> additional_descriptors_ __TA_GUARDED(mutex_);
   size_t claimed_interface_count_ __TA_GUARDED(mutex_) = 0;
-  usb_protocol_ops_t usb_ops_{};
   usb_composite_protocol_ops_t composite_ops_{};
-  compat::BanjoServer usb_banjo_server_{ZX_PROTOCOL_USB, this, &usb_ops_};
   compat::BanjoServer composite_banjo_server_{ZX_PROTOCOL_USB_COMPOSITE, this, &composite_ops_};
-  size_t int_reset_count_ __TA_GUARDED(mutex_) = 0;
-  size_t rx_reset_count_ __TA_GUARDED(mutex_) = 0;
-  size_t tx_reset_count_ __TA_GUARDED(mutex_) = 0;
-  size_t banjo_request_queue_count_ __TA_GUARDED(mutex_) = 0;
-  size_t banjo_cancel_all_count_ __TA_GUARDED(mutex_) = 0;
-  size_t banjo_get_request_size_count_ __TA_GUARDED(mutex_) = 0;
-  uint16_t last_packet_filter_ __TA_GUARDED(mutex_) = 0;
-  size_t control_out_count_ __TA_GUARDED(mutex_) = 0;
-  size_t set_interface_count_ __TA_GUARDED(mutex_) = 0;
-  zx_status_t control_out_status_ __TA_GUARDED(mutex_) = ZX_OK;
-  std::deque<zx_status_t> control_out_statuses_ __TA_GUARDED(mutex_);
-  zx_status_t reset_endpoint_status_ __TA_GUARDED(mutex_) = ZX_OK;
-  std::function<void(uint8_t)> on_reset_endpoint_ __TA_GUARDED(mutex_);
-  std::function<void(uint8_t, uint16_t)> on_control_out_ __TA_GUARDED(mutex_);
 };
 
 class UsbCdcEcmTestEnvironment : public fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-    device_server_.Initialize("default", std::nullopt, usb_server_.GetBanjoConfig());
+    device_server_.Initialize("default", std::nullopt, composite_server_.GetBanjoConfig());
     zx_status_t status = device_server_.Serve(dispatcher, &to_driver_vfs);
     if (status != ZX_OK) {
       return zx::error(status);
@@ -1424,13 +1554,16 @@ class UsbCdcEcmTestEnvironment : public fdf_testing::Environment {
         }));
   }
 
-  FakeUsbParentServer& usb_server() { return usb_server_; }
+  FakeUsbCompositeServer& composite_server() { return composite_server_; }
   FakeUsbFidlServer& usb_fidl_server() { return usb_fidl_server_; }
 
  private:
-  compat::DeviceServer device_server_;
-  FakeUsbParentServer usb_server_;
+  // Declare usb_fidl_server_ before composite_server_ and device_server_ last so device_server_
+  // tears down first and composite_server_'s claim callback never dangles.
   FakeUsbFidlServer usb_fidl_server_;
+  FakeUsbCompositeServer composite_server_{
+      [this](std::span<const uint8_t> bytes) { usb_fidl_server_.AppendDescriptors(bytes); }};
+  compat::DeviceServer device_server_;
 };
 
 class UsbCdcEcmFixtureConfig final {
@@ -1507,23 +1640,10 @@ size_t GetAutoCompleteCount(DriverTest& driver_test, uint8_t ep_addr) {
 
 size_t GetResetEndpointCount(DriverTest& driver_test, uint8_t ep_addr) {
   size_t count = 0;
-  driver_test.RunInEnvironmentTypeContext(
-      [&](UsbCdcEcmTestEnvironment& env) { count = env.usb_server().ResetEndpointCount(ep_addr); });
-  return count;
-}
-
-void ExpectNoBanjoDataPathCalls(DriverTest& driver_test) {
-  size_t queue_count = 0;
-  size_t cancel_count = 0;
-  size_t req_size_count = 0;
   driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-    queue_count = env.usb_server().banjo_request_queue_count();
-    cancel_count = env.usb_server().banjo_cancel_all_count();
-    req_size_count = env.usb_server().banjo_get_request_size_count();
+    count = env.usb_fidl_server().ResetEndpointCount(ep_addr);
   });
-  EXPECT_EQ(queue_count, 0u);
-  EXPECT_EQ(cancel_count, 0u);
-  EXPECT_EQ(req_size_count, 0u);
+  return count;
 }
 
 // Callers must wrap in ASSERT_NO_FATAL_FAILURE.
@@ -1633,7 +1753,6 @@ class UsbCdcEcmDriverTest : public ::testing::Test {
       ASSERT_OK(driver_test_.StopDriver().status_value());
       driver_started_ = false;
     }
-    ExpectNoBanjoDataPathCalls(driver_test_);
   }
 
   DriverTest& driver_test() { return driver_test_; }
@@ -1652,30 +1771,34 @@ class UsbCdcEcmDriverTest : public ::testing::Test {
 
   uint16_t LastPacketFilter() {
     uint16_t filter = 0;
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](UsbCdcEcmTestEnvironment& env) { filter = env.usb_server().last_packet_filter(); });
+    driver_test_.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      filter = env.usb_fidl_server().last_packet_filter();
+    });
     return filter;
   }
 
   void SetControlOutStatus(zx_status_t status) {
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_control_out_status(status); });
+    driver_test_.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      env.usb_fidl_server().set_control_out_status(status);
+    });
   }
 
   void SetControlOutStatuses(std::initializer_list<zx_status_t> statuses) {
     driver_test_.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_control_out_statuses(statuses);
+      env.usb_fidl_server().set_control_out_statuses(statuses);
     });
   }
 
-  void SetOnControlOut(std::function<void(uint8_t, uint16_t)> cb) {
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_on_control_out(std::move(cb)); });
+  void SetOnControlOut(std::function<void(uint8_t, uint16_t, fit::callback<void()>)> cb) {
+    driver_test_.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      env.usb_fidl_server().set_on_control_out(std::move(cb));
+    });
   }
 
   void SetResetEndpointStatus(zx_status_t status) {
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_reset_endpoint_status(status); });
+    driver_test_.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      env.usb_fidl_server().set_reset_endpoint_status(status);
+    });
   }
 
   void SetAutoCompleteStatus(uint8_t ep_addr, std::optional<zx_status_t> status) {
@@ -1817,7 +1940,6 @@ TEST_F(UsbCdcEcmDriverTest, InterruptHandlingAndStopCancellation) {
   EXPECT_EQ(QueuedCount(kTestIntEpAddr), 0u);
   EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
   EXPECT_EQ(QueuedCount(kTestTxEpAddr), 0u);
-  ExpectNoBanjoDataPathCalls(driver_test());
 }
 
 TEST_F(UsbCdcEcmDriverTest, QueueTxAndStopDrainsPendingTxQueue) {
@@ -2345,8 +2467,8 @@ TEST(UsbCdcEcmStartTest, StartWithIadSkipsClaimingAdditionalInterfaces) {
 
   // Simulate a sibling CDC data interface belonging to a subsequent composite function; Start()
   // must not claim it when the CDC-ECM data interface is already part of usb_'s descriptors.
-  usb_interface_descriptor_t sibling_cdc_ifc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t sibling_cdc_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 2,
       .b_alternate_setting = 0,
@@ -2360,8 +2482,8 @@ TEST(UsbCdcEcmStartTest, StartWithIadSkipsClaimingAdditionalInterfaces) {
   std::vector<uint8_t> additional(sibling_bytes, sibling_bytes + sizeof(sibling_cdc_ifc));
 
   driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-    env.usb_server().set_descriptors(std::move(iad_descriptors));
-    env.usb_server().set_additional_descriptors(std::move(additional));
+    env.usb_fidl_server().set_descriptors(std::move(iad_descriptors));
+    env.composite_server().set_additional_descriptors(std::move(additional));
   });
 
   ASSERT_OK(driver_test.StartDriver().status_value());
@@ -2370,21 +2492,20 @@ TEST(UsbCdcEcmStartTest, StartWithIadSkipsClaimingAdditionalInterfaces) {
   size_t claimed = 0;
   std::vector<uint8_t> connected;
   driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-    claimed = env.usb_server().claimed_interface_count();
+    claimed = env.composite_server().claimed_interface_count();
     connected = env.usb_fidl_server().ConnectedEndpoints();
   });
   EXPECT_EQ(claimed, 0u);
   EXPECT_EQ(connected, (std::vector<uint8_t>{kTestIntEpAddr, kTestTxEpAddr, kTestRxEpAddr}));
   ASSERT_OK(driver_test.StopDriver().status_value());
-  ExpectNoBanjoDataPathCalls(driver_test);
 }
 
 TEST(UsbCdcEcmStartTest, StartWithoutIadClaimsAdditionalDataInterfaces) {
   DriverTest driver_test;
 
   driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-    env.usb_server().set_descriptors(BuildCommDescriptors());
-    env.usb_server().set_additional_descriptors(BuildDataDescriptors());
+    env.usb_fidl_server().set_descriptors(BuildCommDescriptors());
+    env.composite_server().set_additional_descriptors(BuildDataDescriptors());
   });
 
   ASSERT_OK(driver_test.StartDriver().status_value());
@@ -2393,13 +2514,12 @@ TEST(UsbCdcEcmStartTest, StartWithoutIadClaimsAdditionalDataInterfaces) {
   size_t claimed = 0;
   std::vector<uint8_t> connected;
   driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-    claimed = env.usb_server().claimed_interface_count();
+    claimed = env.composite_server().claimed_interface_count();
     connected = env.usb_fidl_server().ConnectedEndpoints();
   });
   EXPECT_EQ(claimed, 1u);
   EXPECT_EQ(connected, (std::vector<uint8_t>{kTestIntEpAddr, kTestTxEpAddr, kTestRxEpAddr}));
   ASSERT_OK(driver_test.StopDriver().status_value());
-  ExpectNoBanjoDataPathCalls(driver_test);
 }
 
 TEST(UsbCdcEcmStartTest, StartFailsWithInvalidMtu) {
@@ -2430,7 +2550,7 @@ TEST(UsbCdcEcmStartTest, StartFailsWithInvalidMtu) {
     DriverTest driver_test;
 
     driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_descriptors(
+      env.usb_fidl_server().set_descriptors(
           BuildValidCdcEcmDescriptors(test_case.mtu, test_case.int_max_packet_size));
     });
 
@@ -2444,23 +2564,43 @@ TEST(UsbCdcEcmStartTest, StartFailsWithInvalidMtu) {
     size_t set_interface_count = 0;
     std::vector<uint8_t> connected;
     driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-      control_out_count = env.usb_server().control_out_count();
-      set_interface_count = env.usb_server().set_interface_count();
+      control_out_count = env.usb_fidl_server().control_out_count();
+      set_interface_count = env.usb_fidl_server().set_interface_count();
       connected = env.usb_fidl_server().ConnectedEndpoints();
     });
     EXPECT_EQ(control_out_count, 0u);
     EXPECT_EQ(set_interface_count, 0u);
     EXPECT_EQ(driver_test.driver()->rx_packet_filter_for_testing(), 0u);
     EXPECT_TRUE(connected.empty());
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
+}
+
+TEST(UsbCdcEcmStartTest, StartFailsWhenGetDescriptorsReturnsError) {
+  DriverTest driver_test;
+
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    env.usb_fidl_server().set_get_descriptors_status(ZX_ERR_IO);
+  });
+
+  zx::result<> start_result = driver_test.StartDriver();
+  if (start_result.is_ok()) {
+    EXPECT_OK(driver_test.StopDriver().status_value());
+  }
+  EXPECT_STATUS(start_result.status_value(), ZX_ERR_IO);
+
+  std::vector<uint8_t> connected;
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    connected = env.usb_fidl_server().ConnectedEndpoints();
+  });
+  EXPECT_TRUE(connected.empty());
 }
 
 TEST(UsbCdcEcmStartTest, StartFailsWhenInitialPacketFilterFails) {
   DriverTest driver_test;
 
-  driver_test.RunInEnvironmentTypeContext(
-      [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_control_out_status(ZX_ERR_IO); });
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    env.usb_fidl_server().set_control_out_status(ZX_ERR_IO);
+  });
 
   zx::result<> start_result = driver_test.StartDriver();
   if (start_result.is_ok()) {
@@ -2470,18 +2610,17 @@ TEST(UsbCdcEcmStartTest, StartFailsWhenInitialPacketFilterFails) {
 
   uint16_t packet_filter = 0;
   driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-    packet_filter = env.usb_server().last_packet_filter();
+    packet_filter = env.usb_fidl_server().last_packet_filter();
   });
   EXPECT_EQ(packet_filter, 0u);
   EXPECT_EQ(driver_test.driver()->rx_packet_filter_for_testing(), 0u);
-  ExpectNoBanjoDataPathCalls(driver_test);
 }
 
 TEST(UsbCdcEcmStartTest, StartCapsRequestCountsForSmallMtu) {
   DriverTest driver_test;
 
   driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-    env.usb_server().set_descriptors(BuildValidCdcEcmDescriptors(/*mtu=*/1));
+    env.usb_fidl_server().set_descriptors(BuildValidCdcEcmDescriptors(/*mtu=*/1));
   });
 
   ASSERT_OK(driver_test.StartDriver().status_value());
@@ -2538,7 +2677,6 @@ TEST(UsbCdcEcmStartTest, StartCapsRequestCountsForSmallMtu) {
 
   stop_driver.cancel();
   ASSERT_OK(driver_test.StopDriver().status_value());
-  ExpectNoBanjoDataPathCalls(driver_test);
 }
 
 TEST_F(UsbCdcEcmDriverTest, ReadCompleteInvalidIncrementsAndCapsRxDelay) {
@@ -2606,7 +2744,7 @@ TEST(UsbCdcEcmStartTest, WriteCompleteInvalidIncrementsAndCapsTxDelay) {
   // Use a 1500-byte MTU so tx_ep_ allocates 21 USB TX requests, enabling batched completions.
   constexpr uint16_t kStandardMtu = 1500;
   driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-    env.usb_server().set_descriptors(BuildValidCdcEcmDescriptors(kStandardMtu));
+    env.usb_fidl_server().set_descriptors(BuildValidCdcEcmDescriptors(kStandardMtu));
   });
   ASSERT_OK(driver_test.StartDriver().status_value());
   auto stop_driver = fit::defer([&] { EXPECT_OK(driver_test.StopDriver().status_value()); });
@@ -2680,7 +2818,6 @@ TEST(UsbCdcEcmStartTest, WriteCompleteInvalidIncrementsAndCapsTxDelay) {
   stop_eth.call();
   stop_driver.cancel();
   ASSERT_OK(driver_test.StopDriver().status_value());
-  ExpectNoBanjoDataPathCalls(driver_test);
 }
 
 TEST_F(UsbCdcEcmDriverTest, NetworkConnectionOnlineRearmsParkedRxWhileOnline) {
@@ -2911,19 +3048,22 @@ TEST_F(UsbCdcEcmDriverTest, WriteCompleteDrainsPendingTxOnRecoverableStatuses) {
 }
 
 // Compact RAII harness for isolated TX lifecycle tests using ForegroundDriverTest; tears down
-// Ethernet, stops the driver, clears fake callbacks, and asserts zero Banjo data-path calls.
+// Ethernet, stops the driver, and clears fake callbacks.
 struct TxTestHarness {
   DriverTest driver_test;
+  FakeUsbFidlServer* fidl_server = nullptr;
+  usb_cdc_ecm::UsbCdcEcm* driver_ptr = nullptr;
   ethernet_info_t info = {};
   bool driver_started = false;
   bool eth_started = false;
 
   explicit TxTestHarness(std::optional<uint16_t> mtu = 1500) {
-    if (mtu.has_value()) {
-      driver_test.RunInEnvironmentTypeContext([mtu](UsbCdcEcmTestEnvironment& env) {
-        env.usb_server().set_descriptors(BuildValidCdcEcmDescriptors(*mtu));
-      });
-    }
+    driver_test.RunInEnvironmentTypeContext([this, mtu](UsbCdcEcmTestEnvironment& env) {
+      fidl_server = &env.usb_fidl_server();
+      if (mtu.has_value()) {
+        fidl_server->set_descriptors(BuildValidCdcEcmDescriptors(*mtu));
+      }
+    });
   }
 
   ~TxTestHarness() {
@@ -2933,16 +3073,17 @@ struct TxTestHarness {
         driver_test.driver()->EthernetImplStop();
       }
       driver_started = false;
+      driver_ptr = nullptr;
       EXPECT_OK(driver_test.StopDriver().status_value());
     }
     ClearResetHook();
     ClearCancelHook();
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 
   void Start() {
     ASSERT_OK(driver_test.StartDriver().status_value());
     driver_started = true;
+    driver_ptr = driver_test.driver();
     RunUntilEvent(driver_test, [&] { return GetQueuedCount(driver_test, kTestIntEpAddr) == 1u; });
     ASSERT_NO_FATAL_FAILURE(StartNoOpEthernet(drv(), &info));
     eth_started = true;
@@ -2955,15 +3096,22 @@ struct TxTestHarness {
     }
     if (driver_started) {
       driver_started = false;
+      // Keep driver_ptr intact until ~TxTestHarness() because ForegroundDriverTest retains the
+      // stopped driver instance until destruction, allowing post-Stop() state assertions.
       ASSERT_OK(driver_test.StopDriver().status_value());
     }
   }
 
-  usb_cdc_ecm::UsbCdcEcm* drv() { return driver_test.driver(); }
+  // Returns the cached driver pointer so hooks running on the environment dispatcher (such as
+  // on_reset_endpoint) can invoke thread-safe EthernetImplQueueTx() without tripping
+  // ForegroundDriverTest::driver()'s foreground-dispatcher assertion.
+  usb_cdc_ecm::UsbCdcEcm* drv() const { return driver_ptr; }
 
-  size_t QueuedTx() { return GetQueuedCount(driver_test, kTestTxEpAddr); }
+  // Directly reads thread-safe endpoint state so hooks running on the environment dispatcher
+  // (such as on_reset_endpoint) do not self-deadlock on RunInEnvironmentTypeContext().
+  size_t QueuedTx() const { return fidl_server->Endpoint(kTestTxEpAddr).QueuedCount(); }
 
-  size_t ResetTxCount() { return GetResetEndpointCount(driver_test, kTestTxEpAddr); }
+  size_t ResetTxCount() const { return fidl_server->ResetEndpointCount(kTestTxEpAddr); }
 
   bool CompleteNextTx(zx_status_t status, size_t actual = 0) {
     bool ok = false;
@@ -2999,14 +3147,14 @@ struct TxTestHarness {
 
   void SetResetEndpointStatus(zx_status_t status) {
     driver_test.RunInEnvironmentTypeContext([status](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_reset_endpoint_status(status);
+      env.usb_fidl_server().set_reset_endpoint_status(status);
     });
   }
 
   void SetOnResetEndpoint(std::function<void(uint8_t)> cb) {
     driver_test.RunInEnvironmentTypeContext(
         [cb = std::move(cb)](UsbCdcEcmTestEnvironment& env) mutable {
-          env.usb_server().set_on_reset_endpoint(std::move(cb));
+          env.usb_fidl_server().set_on_reset_endpoint(std::move(cb));
         });
   }
 
@@ -3443,7 +3591,6 @@ TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
 
   struct ProbeResult {
     bool saw_overlap = false;
-    zx_status_t allow_first_wait_status = ZX_ERR_INTERNAL;
     zx_status_t status1 = ZX_ERR_INTERNAL;
     zx_status_t status2 = ZX_ERR_INTERNAL;
     size_t call_count = 0;
@@ -3455,11 +3602,10 @@ TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
                             const std::function<void()>& while_first_blocked) {
     struct ProbeState {
       sync_completion_t entered_first;
-      sync_completion_t allow_first;
       std::latch t2_started{1};
       std::atomic<bool> saw_overlap{false};
-      std::atomic<zx_status_t> allow_first_wait_status{ZX_ERR_INTERNAL};
       fbl::Mutex lock;
+      fit::callback<void()> first_finish __TA_GUARDED(lock);
       size_t call_count __TA_GUARDED(lock) = 0;
       size_t in_flight __TA_GUARDED(lock) = 0;
       size_t max_in_flight __TA_GUARDED(lock) = 0;
@@ -3468,10 +3614,24 @@ TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
       std::atomic<zx_status_t> status2{ZX_ERR_INTERNAL};
     } state;
 
+    auto release_first = [&] {
+      fit::callback<void()> finish;
+      {
+        fbl::AutoLock guard(&state.lock);
+        if (state.first_finish) {
+          finish = std::move(state.first_finish);
+          state.in_flight--;
+        }
+      }
+      if (finish) {
+        finish();
+      }
+    };
+
     std::thread t1;
     std::thread t2;
     auto cleanup = fit::defer([&] {
-      sync_completion_signal(&state.allow_first);
+      release_first();
       if (t1.joinable()) {
         t1.join();
       }
@@ -3483,30 +3643,41 @@ TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
     });
 
     SetControlOutStatuses(control_out_statuses);
-    SetOnControlOut([&](uint8_t request, uint16_t value) {
+    SetOnControlOut([&](uint8_t request, uint16_t value, fit::callback<void()> finish) {
       if (request != fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter)) {
+        finish();
         return;
       }
-      size_t call_num = 0;
+      fit::callback<void()> overlapped_first;
       {
         fbl::AutoLock guard(&state.lock);
-        call_num = ++state.call_count;
+        const size_t call_num = ++state.call_count;
         state.in_flight++;
         state.max_in_flight = std::max(state.max_in_flight, state.in_flight);
         state.observed_filters.push_back(value);
+        if (call_num == 1) {
+          // Hold the async FIDL completer without blocking the environment dispatcher so a
+          // regression that allows a second concurrent ControlTransfer would be observed
+          // immediately.
+          state.first_finish = std::move(finish);
+          sync_completion_signal(&state.entered_first);
+          return;
+        }
         if (state.in_flight > 1) {
           state.saw_overlap.store(true, std::memory_order_release);
-          sync_completion_signal(&state.allow_first);
+          if (state.first_finish) {
+            overlapped_first = std::move(state.first_finish);
+            state.in_flight--;
+          }
         }
       }
-      auto exit_in_flight = fit::defer([&] {
+      if (overlapped_first) {
+        overlapped_first();
+      }
+      finish();
+      {
         fbl::AutoLock guard(&state.lock);
         state.in_flight--;
-      });
-      if (call_num == 1) {
-        sync_completion_signal(&state.entered_first);
-        state.allow_first_wait_status.store(
-            sync_completion_wait(&state.allow_first, ZX_TIME_INFINITE), std::memory_order_release);
       }
     });
 
@@ -3533,7 +3704,6 @@ TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
     fbl::AutoLock guard(&state.lock);
     return ProbeResult{
         .saw_overlap = state.saw_overlap.load(std::memory_order_acquire),
-        .allow_first_wait_status = state.allow_first_wait_status.load(std::memory_order_acquire),
         .status1 = state.status1.load(std::memory_order_acquire),
         .status2 = state.status2.load(std::memory_order_acquire),
         .call_count = state.call_count,
@@ -3547,7 +3717,6 @@ TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
                          const std::vector<uint16_t>& expected_filters, uint16_t expected_final) {
     SCOPED_TRACE(label);
     EXPECT_FALSE(probe.saw_overlap);
-    EXPECT_OK(probe.allow_first_wait_status);
     EXPECT_STATUS(probe.status1, expected_status1);
     EXPECT_STATUS(probe.status2, expected_status2);
     EXPECT_EQ(probe.call_count, 2u);
@@ -3576,26 +3745,18 @@ TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
                 kInitialFilter);
   }
 
-  // Stress concurrent multi-thread SetParam() updates with a minimal overlap
-  // observer inside a scoped block so threads join before cleanup.
+  // Stress concurrent multi-thread SetParam() updates and verify final driver/device filter
+  // consistency (concurrent overlap detection is verified via async completers in run_pair_probe).
   constexpr size_t kStressThreads = 4;
   constexpr size_t kItersPerThread = 10;
   {
     std::atomic<size_t> call_count{0};
-    std::atomic<size_t> in_flight{0};
-    std::atomic<size_t> max_in_flight{0};
     auto clear_hook = fit::defer([&] { SetOnControlOut(nullptr); });
-    SetOnControlOut([&](uint8_t request, uint16_t) {
-      if (request != fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter)) {
-        return;
+    SetOnControlOut([&](uint8_t request, uint16_t, fit::callback<void()> finish) {
+      if (request == fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter)) {
+        call_count.fetch_add(1, std::memory_order_relaxed);
       }
-      call_count.fetch_add(1, std::memory_order_relaxed);
-      const size_t current = in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
-      size_t prev_max = max_in_flight.load(std::memory_order_relaxed);
-      while (current > prev_max &&
-             !max_in_flight.compare_exchange_weak(prev_max, current, std::memory_order_relaxed)) {
-      }
-      in_flight.fetch_sub(1, std::memory_order_acq_rel);
+      finish();
     });
 
     std::latch stress_ready(kStressThreads);
@@ -3632,7 +3793,6 @@ TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
       EXPECT_OK(status);
     }
     EXPECT_EQ(call_count.load(std::memory_order_acquire), kStressThreads * kItersPerThread);
-    EXPECT_EQ(max_in_flight.load(std::memory_order_acquire), 1u);
     EXPECT_EQ(drv->rx_packet_filter_for_testing(), LastPacketFilter());
   }
 
@@ -3704,7 +3864,6 @@ TEST(UsbCdcEcmStartTest, StartRollsBackEndpointsOnConnectOrRegisterFailure) {
     }
     driver_test.RunInNodeContext(
         [](fdf_testing::TestNode& node) { EXPECT_TRUE(node.children().empty()); });
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 
   // 2. RegisterVmos failure (0 VMOs or partial allocation) on INT, TX, and RX endpoints must fail
@@ -3752,7 +3911,7 @@ TEST(UsbCdcEcmStartTest, StartRollsBackEndpointsOnConnectOrRegisterFailure) {
                  << std::dec << " limit=" << test_case.vmo_limit);
     DriverTest driver_test;
     driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_descriptors(BuildValidCdcEcmDescriptors(test_case.mtu));
+      env.usb_fidl_server().set_descriptors(BuildValidCdcEcmDescriptors(test_case.mtu));
       env.usb_fidl_server().Endpoint(test_case.fail_ep).SetRegisterVmoLimit(test_case.vmo_limit);
     });
 
@@ -3765,7 +3924,6 @@ TEST(UsbCdcEcmStartTest, StartRollsBackEndpointsOnConnectOrRegisterFailure) {
     }
     driver_test.RunInNodeContext(
         [](fdf_testing::TestNode& node) { EXPECT_TRUE(node.children().empty()); });
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 }
 
@@ -3836,7 +3994,6 @@ TEST(UsbCdcEcmStartTest, UnexpectedEndpointUnbindMarksOfflineAndAbortsPendingTx)
 
     stop_eth.call();
     ASSERT_OK(driver_test.StopDriver().status_value());
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 }
 
@@ -4165,7 +4322,6 @@ TEST(UsbCdcEcmStartTest, ReadCompleteParksOnNonRetryableStatusesAndFailedReset) 
 
     stop_eth.call();
     ASSERT_OK(driver_test.StopDriver().status_value());
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 
   // 2. ResetEndpoint returning ZX_ERR_INVALID_ARGS (xHCI non-stalled endpoint) is treated as OK
@@ -4186,7 +4342,7 @@ TEST(UsbCdcEcmStartTest, ReadCompleteParksOnNonRetryableStatusesAndFailedReset) 
                   [&] { return GetQueuedCount(driver_test, kTestRxEpAddr) == kRxPoolSize; });
 
     driver_test.RunInEnvironmentTypeContext([](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_reset_endpoint_status(ZX_ERR_INVALID_ARGS);
+      env.usb_fidl_server().set_reset_endpoint_status(ZX_ERR_INVALID_ARGS);
     });
 
     for (const auto& [err, expected_resets, expected_delay] : {
@@ -4210,7 +4366,6 @@ TEST(UsbCdcEcmStartTest, ReadCompleteParksOnNonRetryableStatusesAndFailedReset) 
 
     stop_eth.call();
     ASSERT_OK(driver_test.StopDriver().status_value());
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 
   // 3. Failed RX ResetEndpoint (ZX_ERR_IO, ZX_ERR_NOT_SUPPORTED) parks buffers without requeuing
@@ -4240,7 +4395,7 @@ TEST(UsbCdcEcmStartTest, ReadCompleteParksOnNonRetryableStatusesAndFailedReset) 
                   [&] { return GetQueuedCount(driver_test, kTestRxEpAddr) == kRxPoolSize; });
 
     driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_reset_endpoint_status(test_case.reset_err);
+      env.usb_fidl_server().set_reset_endpoint_status(test_case.reset_err);
     });
 
     const size_t prev_total = GetTotalQueuedCount(driver_test, kTestRxEpAddr);
@@ -4274,7 +4429,6 @@ TEST(UsbCdcEcmStartTest, ReadCompleteParksOnNonRetryableStatusesAndFailedReset) 
 
     stop_eth.call();
     ASSERT_OK(driver_test.StopDriver().status_value());
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 }
 
@@ -4301,7 +4455,6 @@ TEST(UsbCdcEcmStartTest, InterruptCompleteStopsOnTerminalNonRetryableAndFailedRe
     EXPECT_EQ(GetQueuedCount(driver_test, kTestIntEpAddr), 0u);
 
     ASSERT_OK(driver_test.StopDriver().status_value());
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 
   // 2. Interrupt ResetEndpoint returning ZX_ERR_INVALID_ARGS is treated as OK and keeps polling.
@@ -4312,7 +4465,7 @@ TEST(UsbCdcEcmStartTest, InterruptCompleteStopsOnTerminalNonRetryableAndFailedRe
     RunUntilEvent(driver_test, [&] { return GetQueuedCount(driver_test, kTestIntEpAddr) == 1u; });
 
     driver_test.RunInEnvironmentTypeContext([](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_reset_endpoint_status(ZX_ERR_INVALID_ARGS);
+      env.usb_fidl_server().set_reset_endpoint_status(ZX_ERR_INVALID_ARGS);
     });
 
     for (const auto& [err, expected_resets] : {
@@ -4339,7 +4492,6 @@ TEST(UsbCdcEcmStartTest, InterruptCompleteStopsOnTerminalNonRetryableAndFailedRe
     });
 
     ASSERT_OK(driver_test.StopDriver().status_value());
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 
   // 3. Failed interrupt ResetEndpoint (ZX_ERR_IO, ZX_ERR_NOT_SUPPORTED, ZX_ERR_IO_NOT_PRESENT)
@@ -4355,7 +4507,7 @@ TEST(UsbCdcEcmStartTest, InterruptCompleteStopsOnTerminalNonRetryableAndFailedRe
     RunUntilEvent(driver_test, [&] { return GetQueuedCount(driver_test, kTestIntEpAddr) == 1u; });
 
     driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_reset_endpoint_status(reset_err);
+      env.usb_fidl_server().set_reset_endpoint_status(reset_err);
     });
 
     const size_t prev_total = GetTotalQueuedCount(driver_test, kTestIntEpAddr);
@@ -4371,7 +4523,6 @@ TEST(UsbCdcEcmStartTest, InterruptCompleteStopsOnTerminalNonRetryableAndFailedRe
     EXPECT_EQ(GetQueuedCount(driver_test, kTestIntEpAddr), 0u);
 
     ASSERT_OK(driver_test.StopDriver().status_value());
-    ExpectNoBanjoDataPathCalls(driver_test);
   }
 }
 
@@ -4708,6 +4859,50 @@ TEST(UsbCdcEcmStartTest, DrainPendingTxPreservesFifoOrderWithReentrantAndConcurr
 
     ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
   }
+}
+
+TEST(UsbCdcEcmStartTest, SetParamAndResetEndpointHandleFidlTransportPeerClosed) {
+  constexpr size_t kRxPoolSize = usb_cdc_ecm::UsbCdcEcm::kMaxRxRequests;
+  DriverTest driver_test;
+  ASSERT_OK(driver_test.StartDriver().status_value());
+  RunUntilEvent(driver_test, [&] { return GetQueuedCount(driver_test, kTestIntEpAddr) == 1u; });
+
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test.driver();
+  std::vector<uint32_t> status_history;
+  ethernet_ifc_protocol_t ifc = StatusHistoryEthernetIfc(&status_history);
+  auto stop_eth = fit::defer([drv] { drv->EthernetImplStop(); });
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnectionNotification(driver_test, true));
+  RunUntilEvent(driver_test,
+                [&] { return GetQueuedCount(driver_test, kTestRxEpAddr) == kRxPoolSize; });
+
+  const uint16_t initial_filter = drv->rx_packet_filter_for_testing();
+  driver_test.RunInEnvironmentTypeContext(
+      [](UsbCdcEcmTestEnvironment& env) { env.usb_fidl_server().CloseBindings(); });
+
+  EXPECT_STATUS(drv->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0),
+                ZX_ERR_PEER_CLOSED);
+  EXPECT_EQ(drv->rx_packet_filter_for_testing(), initial_filter);
+
+  const size_t prev_rx_total = GetTotalQueuedCount(driver_test, kTestRxEpAddr);
+  const size_t prev_int_total = GetTotalQueuedCount(driver_test, kTestIntEpAddr);
+  bool rx_completed = false;
+  bool int_completed = false;
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    rx_completed = env.usb_fidl_server().Endpoint(kTestRxEpAddr).CompleteNext(ZX_ERR_IO_REFUSED);
+    int_completed = env.usb_fidl_server().Endpoint(kTestIntEpAddr).CompleteNext(ZX_ERR_IO_REFUSED);
+  });
+  ASSERT_TRUE(rx_completed);
+  ASSERT_TRUE(int_completed);
+  FlushDriverAndEnv(driver_test);
+
+  EXPECT_EQ(GetTotalQueuedCount(driver_test, kTestRxEpAddr), prev_rx_total);
+  EXPECT_EQ(GetQueuedCount(driver_test, kTestRxEpAddr), kRxPoolSize - 1);
+  EXPECT_EQ(GetTotalQueuedCount(driver_test, kTestIntEpAddr), prev_int_total);
+  EXPECT_EQ(GetQueuedCount(driver_test, kTestIntEpAddr), 0u);
+
+  stop_eth.call();
+  ASSERT_OK(driver_test.StopDriver().status_value());
 }
 
 }  // namespace

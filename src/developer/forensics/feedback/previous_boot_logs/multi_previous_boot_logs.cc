@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include <rapidjson/document.h>
+
 #include "src/developer/forensics/feedback/constants.h"
 #include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/production_encoding.h"
@@ -25,7 +27,6 @@
 #include "src/developer/forensics/utils/storage_size.h"
 #include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
-#include "third_party/rapidjson/include/rapidjson/document.h"
 
 namespace forensics::feedback {
 

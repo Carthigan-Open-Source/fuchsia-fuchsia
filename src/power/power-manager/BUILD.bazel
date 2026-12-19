@@ -28,6 +28,7 @@ cml_shard(
         "//sdk/lib/syslog:client.shard",
     ],
     shard = "meta/base.shard.cml",
+    visibility = ["//src/power/power-manager/integration/lib:__pkg__"],
 )
 
 fx_component_manifest(

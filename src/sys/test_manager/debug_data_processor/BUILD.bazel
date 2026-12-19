@@ -19,7 +19,6 @@ package(default_applicable_licenses = ["//:license"])
 
 fx_cc_library(
     name = "lib",
-    testonly = True,
     srcs = [
         "data_processor.cc",
         "data_processor_fidl.cc",
@@ -48,7 +47,6 @@ fx_cc_library(
 
 fx_cc_binary(
     name = "debug_data_processor_bin",
-    testonly = True,
     srcs = ["processor_main.cc"],
     gn_output_name = "debug_data_processor",
     tags = ["manual"],
@@ -65,14 +63,12 @@ fx_cc_binary(
 
 fx_packaged_binary(
     name = "debug_data_processor_packaged_bin",
-    testonly = True,
     binary = ":debug_data_processor_bin",
     binary_name = "debug_data_processor",
 )
 
 fx_component_manifest(
     name = "debug_data_processor_manifest",
-    testonly = True,
     component_name = "debug_data_processor",
     includes = ["//sdk/lib/syslog:client.shard"],
     manifest = "meta/debug_data_processor.cml",
@@ -80,7 +76,6 @@ fx_component_manifest(
 
 fx_component(
     name = "debug_data_processor",
-    testonly = True,
     compiled_manifest = ":debug_data_processor_manifest",
     visibility = ["//src/sys/test_manager:__pkg__"],
     deps = [":debug_data_processor_packaged_bin"],

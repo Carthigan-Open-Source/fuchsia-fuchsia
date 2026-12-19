@@ -52,6 +52,7 @@ rustc_library(
         "//src/developer/ffx/config/domain:lib",
         "//src/developer/ffx/config/macro:config-macros",
         "//src/developer/ffx/lib/errors:lib",
+        "//src/developer/ffx/lib/fho/metadata:lib",
         "//src/developer/ffx/lib/futures:lib",
         "//src/developer/ffx/lib/logging:lib",
         "//src/developer/ffx/lib/sdk:lib",

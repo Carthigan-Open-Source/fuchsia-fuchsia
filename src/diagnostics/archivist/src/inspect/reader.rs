@@ -7,6 +7,7 @@ use crate::diagnostics::{BatchIteratorConnectionStats, TRACE_CATEGORY};
 use crate::inspect::container::{
     PopulatedInspectDataContainer, ReadSnapshot, SnapshotData, UnpopulatedInspectDataContainer,
 };
+use crate::inspect::offload::{InspectOffloadWorker, run_maybe_offloaded};
 use crate::pipeline::{ComponentAllowlist, PrivacyExplicitOption};
 use diagnostics_data::{self as schema, Data, Inspect, InspectDataBuilder, InspectHandleName};
 use diagnostics_hierarchy::{DiagnosticsHierarchy, HierarchyMatcher};
@@ -94,6 +95,28 @@ pub fn stream_filtered_inspect_data(
     stats: Arc<BatchIteratorConnectionStats>,
     parent_trace_id: ftrace::Id,
 ) -> impl Stream<Item = Data<Inspect>> + Send + 'static {
+    stream_filtered_inspect_data_with_offload(
+        unpopulated_diagnostics_sources,
+        performance_configuration,
+        stats,
+        parent_trace_id,
+        None,
+    )
+}
+
+/// Creates a stream of filtered Inspect data, ready to serve.
+///
+/// With an `offload_worker`, each snapshot is filtered as a job of that worker; without one, on
+/// the task that polls the stream. The snapshots are read on that task in both cases, and one
+/// that comes from a `fuchsia.inspect.Tree` connection is also parsed there. One that comes from
+/// a VMO is parsed as part of the filtering.
+pub fn stream_filtered_inspect_data_with_offload(
+    unpopulated_diagnostics_sources: Vec<UnpopulatedInspectDataContainer>,
+    performance_configuration: PerformanceConfig,
+    stats: Arc<BatchIteratorConnectionStats>,
+    parent_trace_id: ftrace::Id,
+    offload_worker: Option<InspectOffloadWorker>,
+) -> impl Stream<Item = Data<Inspect>> + Send + 'static {
     let batch_timeout = performance_configuration.batch_timeout_sec;
     let maximum_concurrent_snapshots_per_reader =
         performance_configuration.maximum_concurrent_snapshots_per_reader;
@@ -107,7 +130,14 @@ pub fn stream_filtered_inspect_data(
         // times out doesn't block the components after it
         .flatten_unordered(maximum_concurrent_snapshots_per_reader as usize)
         // filter each component's inspect
-        .filter_map(move |populated| async move { filter_snapshot(populated, parent_trace_id) })
+        // TODO(https://fxbug.dev/598578231): While a snapshot is filtered, this stage does not
+        // poll the stage above, so the reads that are in flight there make no progress and can
+        // time out. Filter concurrently with the reads. The stage that serializes items in
+        // `BatchIterator::new` waits in the same way.
+        .filter_map(move |populated| {
+            let offload_worker = offload_worker.clone();
+            run_maybe_offloaded(offload_worker, move || filter_snapshot(populated, parent_trace_id))
+        })
 }
 
 fn filter_single_components_snapshot(
@@ -282,6 +312,7 @@ mod tests {
         read_snapshot_verify_batch_count_and_batch_size, verify_reader, verify_reader_with_mode,
     };
     use crate::pipeline::Pipeline;
+    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_inspect::{TreeMarker, TreeProxy, TreeRequestStream};
@@ -624,5 +655,63 @@ mod tests {
             test_batch_iterator_stats1,
         )
         .await;
+    }
+
+    #[fuchsia::test]
+    fn stream_filtered_inspect_data_with_offload_filters_as_worker_job() {
+        let mut executor = fasync::TestExecutor::new();
+        let scope = fasync::Scope::new();
+        let tree_proxy = service::spawn_tree_server(
+            inspector_for_reader_test(),
+            TreeServerSendPreference::default(),
+            &scope,
+        )
+        .into_proxy();
+
+        let pipeline = Arc::new(Pipeline::for_test(None));
+        let inspect_repo =
+            Arc::new(InspectRepository::new(vec![Arc::downgrade(&pipeline)], scope.new_child()));
+        let identity = Arc::new(ComponentIdentity::new(
+            ExtendedMoniker::parse_str("./offloaded").unwrap(),
+            TEST_URL,
+        ));
+        inspect_repo.add_inspect_handle(identity, InspectHandle::tree(tree_proxy, None::<&str>));
+        let sources = inspect_repo.fetch_inspect_data(&None, pipeline.static_hierarchy_allowlist());
+
+        let stats_inspector = Inspector::default();
+        let accessor_stats = Arc::new(AccessorStats::new(
+            stats_inspector.root().create_child("test_archive_accessor_node"),
+        ));
+        let stats = Arc::new(accessor_stats.new_inspect_batch_iterator());
+        let (worker, jobs) = InspectOffloadWorker::manual();
+
+        let mut stream = stream_filtered_inspect_data_with_offload(
+            sources,
+            PerformanceConfig {
+                batch_timeout_sec: BATCH_RETRIEVAL_TIMEOUT_SECONDS,
+                aggregated_content_limit_bytes: None,
+                maximum_concurrent_snapshots_per_reader: 4,
+            },
+            stats,
+            ftrace::Id::new(),
+            Some(worker),
+        )
+        .boxed();
+
+        // The snapshot is read on the executor. Filtering it is queued on the worker.
+        let mut next_fut = stream.next();
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+        let job = jobs.try_recv().expect("filtering queued on the worker");
+        job();
+        let item = assert_matches!(
+            executor.run_until_stalled(&mut next_fut),
+            std::task::Poll::Ready(Some(item)) => item
+        );
+        assert_eq!(item.moniker.to_string(), moniker_string("./offloaded"));
+        assert!(item.payload.is_some());
+
+        let end = executor.run_until_stalled(&mut stream.next());
+        assert_matches!(end, std::task::Poll::Ready(None));
+        assert!(jobs.try_recv().is_err());
     }
 }

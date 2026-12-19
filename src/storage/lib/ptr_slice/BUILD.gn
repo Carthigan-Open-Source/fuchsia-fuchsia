@@ -43,6 +43,7 @@ rustc_library("ptr_slice") {
   edition = "2024"
   visibility = [
     ":*",
+    "//src/storage/f2fs_reader:*",
     "//src/storage/fvm:*",
     "//src/storage/fxfs/*",
     "//src/storage/lib/*",

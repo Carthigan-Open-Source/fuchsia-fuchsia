@@ -215,7 +215,7 @@
 
     <!-- Perfetto trace processor -->
     <package name="perfetto/trace_processor_shell/${platform}"
-             version="git_revision:9ae7547be039ac8d6f3091819096930682a053ee"
+             version="git_tag:v60.0"
              platforms="linux-amd64,linux-arm64"
              path="prebuilt/third_party/perfetto/trace_processor_shell/{{.OS}}-{{.Arch}}"/>
 
@@ -518,24 +518,24 @@
     <!-- Packages in /infra/tools/ -->
     <package name="infra/tools/bb/${platform}"
              path="prebuilt/tools/buildbucket"
-             version="git_revision:edfa0ad4c04a0762610155fe39455b91af37d014"
+             version="git_revision:b304fe77f3a125885db732a6e6a248d408e232b0"
              platforms="linux-amd64,linux-arm64"/>
     <package name="infra/tools/luci/gsutil/${platform}"
              path="prebuilt/tools/gsutil"
              platforms="linux-amd64,linux-arm64"
-             version="git_revision:edfa0ad4c04a0762610155fe39455b91af37d014"/>
+             version="git_revision:b304fe77f3a125885db732a6e6a248d408e232b0"/>
     <package name="infra/tools/luci/logdog/logdog/${platform}"
              path="prebuilt/tools/logdog"
              platforms="linux-amd64,linux-arm64"
-             version="git_revision:edfa0ad4c04a0762610155fe39455b91af37d014"/>
+             version="git_revision:b304fe77f3a125885db732a6e6a248d408e232b0"/>
     <package name="infra/tools/luci/cas/${platform}"
              path="prebuilt/tools/cas"
              platforms="linux-amd64,linux-arm64"
-             version="git_revision:edfa0ad4c04a0762610155fe39455b91af37d014"/>
+             version="git_revision:b304fe77f3a125885db732a6e6a248d408e232b0"/>
     <package name="infra/tools/luci-auth/${platform}"
              path="prebuilt/tools/luci-auth"
              platforms="linux-amd64,linux-arm64"
-             version="git_revision:edfa0ad4c04a0762610155fe39455b91af37d014"/>
+             version="git_revision:b304fe77f3a125885db732a6e6a248d408e232b0"/>
     <package name="infra/tools/rdb/${platform}"
              path="prebuilt/tools/resultdb"
              platforms="linux-amd64,linux-arm64"
@@ -548,7 +548,7 @@
              platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/casfs-tree/${platform}"
              path="prebuilt/tools/casfs-tree"
-             version="git_revision:c91372259f144ae3f64ed13259261189ea7a51c6"
+             version="git_revision:ec5f30444c93cfbffd15f58666239d388fa638b1"
              platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/lkg/${platform}"
              path="prebuilt/tools/lkg"
@@ -626,45 +626,45 @@
      <!-- Components built OOT -->
     <package name="fuchsia/prebuilt/bt-host/arm64"
              path="prebuilt/connectivity/bluetooth/bt-host/arm64"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"/>
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"/>
     <package name="fuchsia/prebuilt/bt-host/debug-symbols-arm64"
              path="prebuilt/.build-id"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"
              attributes="debug-symbols,debug-symbols-arm64"/>
     <package name="fuchsia/prebuilt/bt-host/x86_64"
              path="prebuilt/connectivity/bluetooth/bt-host/x64"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"/>
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"/>
     <package name="fuchsia/prebuilt/bt-host/debug-symbols-x86_64"
              path="prebuilt/.build-id"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"
              attributes="debug-symbols,debug-symbols-x64"/>
     <package name="fuchsia/prebuilt/bt-host/riscv64"
              path="prebuilt/connectivity/bluetooth/bt-host/riscv64"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"/>
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"/>
     <package name="fuchsia/prebuilt/bt-host/debug-symbols-riscv64"
              path="prebuilt/.build-id"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"
              attributes="debug-symbols,debug-symbols-riscv64"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/arm64"
              path="prebuilt/connectivity/bluetooth/bt-hci-virtual/arm64"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"/>
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/debug-symbols-arm64"
              path="prebuilt/.build-id"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"
              attributes="debug-symbols,debug-symbols-arm64"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/x86_64"
              path="prebuilt/connectivity/bluetooth/bt-hci-virtual/x64"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"/>
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/debug-symbols-x86_64"
              path="prebuilt/.build-id"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"
              attributes="debug-symbols,debug-symbols-x64"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/riscv64"
              path="prebuilt/connectivity/bluetooth/bt-hci-virtual/riscv64"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"/>
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/debug-symbols-riscv64"
              path="prebuilt/.build-id"
-             version="git_revision:aa4d644b650bb6bc22c53973163f87d5b8619aa1"
+             version="git_revision:d703891338a0cab69d8f8cbefb31530d5e2e0cee"
              attributes="debug-symbols,debug-symbols-riscv64"/>
 
      <!-- Linux iptables binary used for Starnix tests.

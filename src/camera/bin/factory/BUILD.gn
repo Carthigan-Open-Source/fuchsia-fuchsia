@@ -2,19 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("factory") {
   deps = [ ":camera_factory" ]
 }
 
-# TODO(https://fxbug.dev/570694755): Migrate this package to Bazel. It
-# stays in GN because //src/camera/bin:bin (pulled into
-# //bundles/kitchen_sink via //src/camera) still depends on it through
-# group("factory").
-fuchsia_package_with_single_component("camera_factory") {
-  manifest = "meta/camera_factory.cml"
-  deps = [ ":camera_factory_bin" ]
+bazel_fuchsia_package("camera_factory") {
+  bazel_config = "fuchsia_platform"
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -91,6 +86,16 @@ executable("camera_factory_bin") {
     "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
   ]
+}
+
+fuchsia_component_manifest("camera_factory_manifest") {
+  component_name = "camera_factory"
+  manifest = "meta/camera_factory.cml"
+}
+
+fuchsia_component("camera_factory_component") {
+  cm_label = ":camera_factory_manifest"
+  deps = [ ":camera_factory_bin" ]
 }
 
 fidl("fuchsia.factory.camera") {

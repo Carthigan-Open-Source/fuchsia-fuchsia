@@ -2,77 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-###############################################################################
-# SOURCES
-###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback/attachments:attachments, //src/developer/forensics/feedback/attachments:file_backed_provider, //src/developer/forensics/feedback_data/system_log_recorder:log_files migrate
-source_set("previous_boot_logs") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "multi_previous_boot_logs.cc",
-    "multi_previous_boot_logs.h",
-    "previous_boot_logs_factory.cc",
-    "previous_boot_logs_factory.h",
-    "single_previous_boot_logs.cc",
-    "single_previous_boot_logs.h",
-  ]
-
-  public_deps = [
-    ":boot_info",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/fit-promise",
-    "//src/developer/forensics/feedback:config",
-    "//src/developer/forensics/feedback/attachments",
-    "//src/developer/forensics/feedback/attachments:file_backed_provider",
-    "//src/developer/forensics/utils:errors",
-    "//src/developer/forensics/utils:storage_size",
-    "//src/lib/fxl",
-    "//src/lib/timekeeper",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    "//sdk/lib/fit",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback:constants",
-    "//src/developer/forensics/feedback:namespace_init",
-    "//src/developer/forensics/feedback_data:constants",
-    "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
-    "//src/developer/forensics/feedback_data/system_log_recorder:reader",
-    "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
-    "//src/lib/files",
-    "//third_party/rapidjson",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback/annotations:annotations, //src/developer/forensics/feedback:namespace_init, //src/developer/forensics/feedback_data/system_log_recorder:log_files migrate
-source_set("startup") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "startup.cc",
-    "startup.h",
-  ]
-
-  public_deps = [
-    "//src/developer/forensics/feedback/annotations",
-    "//src/developer/forensics/utils:storage_size",
-    "//src/developer/forensics/utils/cobalt",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    ":boot_info",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback:constants",
-    "//src/developer/forensics/feedback:namespace_init",
-    "//src/developer/forensics/feedback_data:constants",
-    "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
-    "//src/lib/files",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -108,5 +37,73 @@ if (is_fuchsia) {
       "//src/developer/forensics/*",
     ]
     public_deps = [ "//zircon/system/ulib/zx" ]
+  }
+}
+if (is_fuchsia) {
+  source_set("previous_boot_logs") {
+    sources = [
+      "multi_previous_boot_logs.cc",
+      "previous_boot_logs_factory.cc",
+      "single_previous_boot_logs.cc",
+    ]
+    public = [
+      "multi_previous_boot_logs.h",
+      "previous_boot_logs_factory.h",
+      "single_previous_boot_logs.h",
+    ]
+    deps = [
+      "//sdk/lib/fit",
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/feedback:constants",
+      "//src/developer/forensics/feedback:namespace_init",
+      "//src/developer/forensics/feedback_data:constants",
+      "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
+      "//src/developer/forensics/feedback_data/system_log_recorder:reader",
+      "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+      "//src/lib/files",
+      "//third_party/rapidjson",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      ":boot_info",
+      "//sdk/lib/async:async-cpp",
+      "//sdk/lib/fit-promise",
+      "//src/developer/forensics/feedback:config",
+      "//src/developer/forensics/feedback/attachments",
+      "//src/developer/forensics/feedback/attachments:file_backed_provider",
+      "//src/developer/forensics/utils:errors",
+      "//src/developer/forensics/utils:storage_size",
+      "//src/lib/fxl",
+      "//src/lib/timekeeper",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("startup") {
+    sources = [ "startup.cc" ]
+    public = [ "startup.h" ]
+    deps = [
+      ":boot_info",
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/feedback:constants",
+      "//src/developer/forensics/feedback:namespace_init",
+      "//src/developer/forensics/feedback_data:constants",
+      "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
+      "//src/lib/files",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      "//src/developer/forensics/feedback/annotations",
+      "//src/developer/forensics/utils:storage_size",
+      "//src/developer/forensics/utils/cobalt",
+      "//zircon/system/ulib/zx",
+    ]
   }
 }

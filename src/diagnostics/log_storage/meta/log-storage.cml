@@ -1,0 +1,31 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "syslog/client.shard.cml" ],
+    program: {
+        runner: "elf",
+        binary: "bin/log_storage",
+        lifecycle: { stop_event: "notify" },
+    },
+    capabilities: [
+        {
+            directory: "log-storage",
+            rights: [ "rw*" ],
+            path: "/log-storage",
+        },
+    ],
+    use: [
+        {
+            storage: "cache",
+            path: "/cache",
+        },
+    ],
+    expose: [
+        {
+            directory: "log-storage",
+            from: "self",
+            rights: [ "rw*" ],
+        },
+    ],
+}

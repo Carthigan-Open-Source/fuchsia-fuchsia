@@ -9,13 +9,11 @@ import asyncio
 import logging
 import struct
 import time
-from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
 
 import fuchsia_wlan_base_test
 import wlanix_testing
-from common.utils.ies import read_ssid
 from honeydew.utils.deadline import Deadline
 from legacy_access_point.access_point import AccessPoint, setup_ap
 from legacy_access_point.ap_lib.hostapd_constants import (
@@ -44,20 +42,16 @@ from openwrt_access_point.lib.access_point_config import (
 )
 from wlan_test_utils import odpm_utils
 from wlanix_testing import (
-    NL80211_ATTR_BSS,
     NL80211_ATTR_IFINDEX,
     NL80211_ATTR_SCAN_FREQUENCIES,
     NL80211_ATTR_SCAN_SSIDS,
     NL80211_ATTR_SCHED_SCAN_MATCH,
     NL80211_ATTR_SCHED_SCAN_PLANS,
-    NL80211_BSS_INFORMATION_ELEMENTS,
-    NL80211_CMD_GET_SCAN,
     NL80211_CMD_SCHED_SCAN_RESULTS,
     NL80211_CMD_STOP_SCHED_SCAN,
     NL80211_SCHED_SCAN_PLAN_INTERVAL,
     NL80211_SCHED_SCAN_PLAN_ITERATIONS,
     build_nla,
-    parse_netlink_attributes,
 )
 from wlanix_testing.sched_scan_utils import (
     build_match_set,
@@ -223,66 +217,10 @@ class SchedScanTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                             logger.info(
                                 "Sending get scan netlink message to verify results"
                             )
-                            get_scan_payload = [
-                                NL80211_CMD_GET_SCAN,  # Command: GetScan
-                                0x01,  # Version
-                                0x00,
-                                0x00,  # Reserved
-                                *list(
-                                    build_nla(
-                                        NL80211_ATTR_IFINDEX,
-                                        struct.pack("<I", iface_index),
-                                    )
-                                ),
-                            ]
-                            get_scan_response = (
-                                await self.iface.nl80211.send_message(
-                                    get_scan_payload
+                            found_ssids = (
+                                await self.iface.nl80211.get_scan_ssids(
+                                    iface_index
                                 )
-                            )
-
-                            def get_ssids_from_responses(
-                                responses: Any,
-                            ) -> Iterator[str]:
-                                for resp in responses:
-                                    if (
-                                        resp.done
-                                        or resp.message is None
-                                        or resp.message.payload is None
-                                    ):
-                                        continue
-                                    if resp.error is not None:
-                                        logger.warning(
-                                            f"Error in get scan response: {resp.error}"
-                                        )
-                                        continue
-
-                                    resp_attrs = parse_netlink_attributes(
-                                        bytes(resp.message.payload)
-                                    )
-                                    if NL80211_ATTR_BSS not in resp_attrs:
-                                        continue
-
-                                    bss_attrs = parse_netlink_attributes(
-                                        resp_attrs[NL80211_ATTR_BSS],
-                                        start_offset=0,
-                                    )
-                                    if (
-                                        NL80211_BSS_INFORMATION_ELEMENTS
-                                        not in bss_attrs
-                                    ):
-                                        continue
-
-                                    ssid_str = read_ssid(
-                                        bss_attrs[
-                                            NL80211_BSS_INFORMATION_ELEMENTS
-                                        ]
-                                    )
-                                    if ssid_str is not None:
-                                        yield ssid_str
-
-                            found_ssids = set(
-                                get_ssids_from_responses(get_scan_response)
                             )
                             for expected_ssid in expected_ssids:
                                 if expected_ssid in found_ssids:

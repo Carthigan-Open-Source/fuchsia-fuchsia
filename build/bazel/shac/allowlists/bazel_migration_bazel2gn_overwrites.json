@@ -1,4 +1,5 @@
 {
+    "_comment": "Files and targets whose `# @bazel2gn:*_overwrite` comments `//build/bazel/BAZEL_OWNERS` has approved (outside known unresolved migration patterns exempted automatically). Overwrites need approval because they make the generated `BUILD.gn` differ from `BUILD.bazel`, which can hide a bug. Remove the entry when the annotation is deleted. Carefully review changes that remove an entry to make sure that Bazel is doing the correct thing and no historical context has been lost. This is especially important when the `BUILD.gn` file is being deleted rather than some other fix being made.",
     "entries": [
         {
             "bug": "https://fxbug.dev/584376026",

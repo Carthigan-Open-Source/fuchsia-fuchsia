@@ -546,6 +546,18 @@ void EmptyResourceUnion::Decode(::fidl::Decoder* _decoder, EmptyResourceUnion* v
   }
 
   value->EnsureStorageInitialized(_union->tag);
+
+  switch (value->tag_) {
+    case static_cast<fidl_union_tag_t>(::test::handlesintypes::EmptyResourceUnion::Tag::Invalid):
+      break;
+    default: {
+      auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
+      value->unknown_data_.bytes.resize(unknown_info.num_bytes);
+      value->unknown_data_.handles.resize(unknown_info.num_handles);
+      ::fidl::DecodeUnknownDataContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      break;
+    }
+  }
 }
 
 zx_status_t EmptyResourceUnion::Clone(EmptyResourceUnion* result) const {

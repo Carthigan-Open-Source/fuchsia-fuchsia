@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import datetime
 import unittest
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 from unittest import mock
 
@@ -393,7 +393,7 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
     def _make_battery(
         self,
         *,
-        charger: mock.Mock | object = None,
+        charger: Callable[[], charger_affordance.Charger] | None = None,
     ) -> Battery:
         return Battery(
             device_name="fuchsia-test-device",
@@ -410,7 +410,7 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
                 affordances_capable.FuchsiaDeviceClose, instance=True
             ),
             moniker=_BATTERY_MONIKER,
-            charger=charger,  # type: ignore[arg-type]
+            charger=charger,
         )
 
     async def test_drain_to_target(self) -> None:

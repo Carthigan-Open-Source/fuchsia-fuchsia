@@ -43,7 +43,7 @@
   "pkg/fidl_cpp_wire/include/lib/fidl/cpp/wire/string_view.h": "416fa2cf3301b175e15193f8386fd114",
   "pkg/fidl_cpp_wire/include/lib/fidl/cpp/wire/sync_call.h": "411153007795dc8052c5336fc50d28f7",
   "pkg/fidl_cpp_wire/include/lib/fidl/cpp/wire/traits.h": "0eb49e17c23825af780e9d0372c162d9",
-  "pkg/fidl_cpp_wire/include/lib/fidl/cpp/wire/transaction.h": "cf343789b9b6169e3ba91057d9e43174",
+  "pkg/fidl_cpp_wire/include/lib/fidl/cpp/wire/transaction.h": "64f50ac6c2851e66102035452ce98476",
   "pkg/fidl_cpp_wire/include/lib/fidl/cpp/wire/unknown_interaction_handler.h": "898a0bccf419a2b6ac51434e95221dea",
   "pkg/fidl_cpp_wire/include/lib/fidl/cpp/wire/unknown_interactions.h": "84512500e07d5a1e29b4fbd4b2388c03",
   "pkg/fidl_cpp_wire/include/lib/fidl/cpp/wire/vector_view.h": "4e44093f75236e8260b9406f42cbbc9c",

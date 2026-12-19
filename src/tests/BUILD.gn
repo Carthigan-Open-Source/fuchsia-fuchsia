@@ -13,6 +13,7 @@ group("tests") {
   # E2E tests, by contrast, must be added directly to the product they test, so
   # that they get executed only against their product, and not others.
   deps = [
+    ":bazel_e2e_tests",
     ":bazel_tests",
     "assembly:tests",
     "coverage:tests",
@@ -36,12 +37,39 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/tests/..." ]
+}
+
+# Emulator-based E2E tests under //src/tests that boot their own QEMU instance
+# and run as part of :tests (unlike product-specific Mobly tests under
+# //src/tests/end_to_end/...).
+bazel_test_suite("bazel_e2e_tests") {
+  tests = [
+    "//src/tests/disable_shell/...",
+    "//src/tests/disable_syscalls/...",
+    "//src/tests/dlog/...",
+    "//src/tests/end_to_end/component_tool/...",
+    "//src/tests/kernel_crashlog/...",
+    "//src/tests/kernel_lockup_detector/...",
+    "//src/tests/kernel_panic/...",
+    "//src/tests/limited_netsvc/...",
+    "//src/tests/oom/...",
+    "//src/tests/reboot/...",
+    "//src/tests/shutdown/...",
+  ]
+  test_kinds = [ "e2e" ]
   exclude_tests = [
-    # Bringup-only E2E tests, which run from //src/bringup/tests:emulator_tests
+    # Bringup-only E2E test, which runs from //src/bringup/tests:emulator_tests
     # instead.
-    "//src/tests/drivers_serial_log/...",
     "//src/tests/reboot/power_reboot_bringup_test/...",
   ]
+}
+
+# Bringup-only E2E tests, which run from //src/bringup/tests:emulator_tests
+# instead.
+bazel_test_suite("bringup_emulator_tests") {
+  visibility = [ "//src/bringup/tests:*" ]
+  tests = [ "//src/tests/reboot/power_reboot_bringup_test/..." ]
+  test_kinds = [ "e2e" ]
 }
 
 # The FIDL subset of :bazel_tests, for //bundles/fidl:tests_no_e2e, which

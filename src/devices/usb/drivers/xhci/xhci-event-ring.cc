@@ -1196,6 +1196,11 @@ void EventRing::HandleTransferInterrupt() {
   }
 
   auto& ring = ep->transfer_ring();
+  // Hold a transfer-completion scope from before CompleteTRB()/l.release()
+  // through out-of-lock ep->GetMapped() and ep->RequestComplete() calls so
+  // Endpoint::OnUnbound() waits before usb::EndpointServer::OnUnbound()
+  // flushes deferred completions and releases registered VMOs.
+  Endpoint::ScopedTransferCompletion completion_guard = ep->BeginTransferCompletion();
   if (transfer_event->CompletionCode() == CommandCompletionEvent::MissedServiceError) {
     fdf::debug("Missed service error on slot {} endpoint {}", transfer_event->SlotID(),
                transfer_event->EndpointID());

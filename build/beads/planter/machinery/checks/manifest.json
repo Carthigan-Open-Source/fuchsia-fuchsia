@@ -82,7 +82,7 @@
         },
         {
             "name": "gn_format",
-            "description": "Checks the GN prebuilt matches the pinned revision and runs `gn format --dry-run` on added or modified GN files (stale_gn_prebuilt, gn_format, gn_syntax_error).",
+            "description": "Runs `gn format --dry-run` on added or modified GN files using the manifest-pinned GN binary (via a temp CIPD cache when the local prebuilt lags), emitting ERROR `stale_gn_prebuilt` only when formatting drifts or the pinned binary cannot be verified and INFO when all modified GN files pass (stale_gn_prebuilt, gn_format, gn_syntax_error).",
             "script_file": "gn_format.sh",
             "enabled": true
         },
@@ -94,7 +94,7 @@
         },
         {
             "name": "commit_message_format",
-            "description": "Validates commit subject/body format, line lengths, footers, test-parity footers (Renamed-Tests:, Skipped-Dual-Tests:, forbidden Deleted-Tests:/Build-Only:), NO_IFTTT lines, and premature pre-upload Git commits (commit_subject_format, commit_subject_overstates_migration, commit_subject_broad_tag, missing_bazel_migration_target_footer, agent_added_no_ifttt, premature_pre_upload_git_commit).",
+            "description": "Validates commit subject/body format, line lengths, footers, `fx build`/`fx test`/`fx bazel` Test: targets against BUILD.gn and configured GN/test graphs, test-parity footers (Renamed-Tests:, Skipped-Dual-Tests:, forbidden Deleted-Tests:/Build-Only:), NO_IFTTT lines, and premature pre-upload Git commits (commit_subject_format, commit_subject_overstates_migration, commit_subject_broad_tag, missing_bazel_migration_target_footer, agent_added_no_ifttt, premature_pre_upload_git_commit, test_footer_unknown_gn_build_target, test_footer_unconfigured_gn_build_target, unconfigured_gn_target_in_build_graph).",
             "script_file": "commit_message_format.sh",
             "enabled": true
         },
@@ -154,7 +154,7 @@
         },
         {
             "name": "machinery_script_lint",
-            "description": "Audits active $PLANTER_PROJECT_DIR and modified repo planter shell/Python scripts, inline Python heredocs, and JSON manifests for syntax errors, undefined names/helper imports, module-level and function-local use-before-assignment, uncalled top-level check_* functions, duplicate function/class definitions, and duplicate dict keys (machinery_shell_syntax_error, machinery_python_syntax_error, machinery_undefined_python_name, machinery_python_use_before_def, machinery_uncalled_check_function, machinery_duplicate_python_def, machinery_duplicate_dict_key, machinery_json_syntax_error).",
+            "description": "Audits modified repo planter shell/Python scripts, inline Python heredocs, and JSON manifests (and active $PLANTER_PROJECT_DIR machinery when run standalone, by evolver, or with --project-dir/PLANTER_LINT_PROJECT_DIR=1, skipping read-only pinned $PLANTER_PROJECT_DIR during migration check runs) for syntax errors, undefined names/helper imports, module-level and function-local use-before-assignment, uncalled top-level check_* functions, duplicate function/class definitions, and duplicate dict keys (machinery_shell_syntax_error, machinery_python_syntax_error, machinery_undefined_python_name, machinery_python_use_before_def, machinery_uncalled_check_function, machinery_duplicate_python_def, machinery_duplicate_dict_key, machinery_json_syntax_error).",
             "script_file": "machinery_script_lint.sh",
             "enabled": true
         },

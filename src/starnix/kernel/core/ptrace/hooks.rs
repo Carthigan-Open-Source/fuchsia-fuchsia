@@ -86,39 +86,44 @@ impl<'a> CurrentTaskPtrace<'a> {
     /// enabled, SIGKILL will trigger an event.  We do not exhibit this
     /// behavior.
     pub fn on_event(self, trace_kind: PtraceOptions, msg: u64) {
+        // `prepare_event` is separated from `block_if_stopped` so callers like `exec` can
+        // record the stop state or queue `SIGTRAP` while holding the credentials lock, and then
+        // drop the lock before blocking in `block_if_stopped`.
+        if self.current_task.ptrace().prepare_event(trace_kind, msg) {
+            self.current_task.block_if_stopped();
+        }
+    }
+
+    /// Emits a ptrace event or `SIGTRAP` if currently being ptraced with `trace_kind`, and returns
+    /// whether the caller must call [`CurrentTask::block_if_stopped`].
+    #[must_use]
+    pub fn prepare_event(self, trace_kind: PtraceOptions, msg: u64) -> bool {
         if trace_kind.is_empty() {
-            return;
+            return false;
         }
-        {
-            let mut state = self.current_task.write();
-            let Some(ptrace) = &mut state.ptrace else {
-                return;
-            };
+        let mut state = self.current_task.write();
+        let Some(ptrace) = &mut state.ptrace else {
+            return false;
+        };
 
-            if !ptrace.has_option(trace_kind) {
-                // If this would be a TRACEEXEC, but TRACEEXEC is not
-                // turned on, then send a SIGTRAP.
-                if trace_kind == PtraceOptions::TRACEEXEC && !ptrace.is_seized() {
-                    // Send a SIGTRAP so that the parent can gain control.
-                    send_signal_first(self.current_task, state, SignalInfo::kernel(SIGTRAP));
-                }
-
-                return;
+        if !ptrace.has_option(trace_kind) {
+            // If this would be a TRACEEXEC, but TRACEEXEC is not
+            // turned on, then send a SIGTRAP.
+            if trace_kind == PtraceOptions::TRACEEXEC && !ptrace.is_seized() {
+                // Send a SIGTRAP so that the parent can gain control.
+                send_signal_first(self.current_task, state, SignalInfo::kernel(SIGTRAP));
             }
-            let event_data = PtraceEventData::new(trace_kind, msg);
-            let siginfo = SignalInfo::with_detail(
-                SIGTRAP,
-                (((event_data.event as u32) << 8) | SIGTRAP.number()) as i32,
-                SignalDetail::None,
-            );
-            state.set_stopped(
-                StopState::PtraceEventStopping,
-                Some(siginfo),
-                None,
-                Some(event_data),
-            );
+
+            return false;
         }
-        self.current_task.block_if_stopped();
+        let event_data = PtraceEventData::new(trace_kind, msg);
+        let siginfo = SignalInfo::with_detail(
+            SIGTRAP,
+            (((event_data.event as u32) << 8) | SIGTRAP.number()) as i32,
+            SignalDetail::None,
+        );
+        state.set_stopped(StopState::PtraceEventStopping, Some(siginfo), None, Some(event_data));
+        true
     }
 
     /// For traced tasks, attaches `child_task` to the same tracer if required by the clone

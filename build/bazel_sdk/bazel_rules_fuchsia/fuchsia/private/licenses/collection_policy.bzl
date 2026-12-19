@@ -79,6 +79,7 @@ ignore_policy = struct(
     packages = bool_dict([
         to_package_str(Label(label))
         for label in [
+            "@rules_cc//cc/private/rules_impl/wrappers",  # Build-rule impl wrappers, not shipping code.
             "@rules_fuchsia//fuchsia/tools",
         ]
     ]),

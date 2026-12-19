@@ -132,9 +132,8 @@ mod tests {
     use diagnostics_assertions::assert_data_tree;
     use starnix_uapi::error;
 
-    const BOUNDED_TRANSITION_BINARY_POLICY: &[u8] = include_bytes!(
-        "../../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-    );
+    const BOUNDED_TRANSITION_BINARY_POLICY: &[u8] =
+        selinux_test_policies::BOUNDED_TRANSITION_POLICY;
 
     async fn assert_policy_bytes(inspector: &fuchsia_inspect::Inspector, expected: usize) {
         let expected = expected as u64;

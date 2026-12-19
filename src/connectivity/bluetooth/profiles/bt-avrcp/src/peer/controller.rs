@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::format_err;
-use bt_avctp::Error as AvctpError;
+use bt_avctp::{AvcCommandType, Error as AvctpError};
 use fidl_fuchsia_bluetooth_avrcp as fidl_avrcp;
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
@@ -450,13 +450,15 @@ impl Controller {
     }
 
     /// Sends a raw vendor dependent AVC command on the control channel. Returns the response
-    /// from from the peer or an error. Used by the test controller and intended only for debugging.
+    /// from the peer or an error. Used by the test controller and intended only for debugging.
     pub async fn send_raw_vendor_command<'a>(
         &'a self,
+        command_type: AvcCommandType,
         pdu_id: u8,
         payload: &'a [u8],
     ) -> Result<Vec<u8>, Error> {
-        let command = RawVendorDependentPacket::new(PduId::try_from(pdu_id)?, payload);
+        let command =
+            RawVendorDependentPacket::new(command_type, PduId::try_from(pdu_id)?, payload);
         self.peer.send_vendor_dependent_command(&command).await
     }
 
@@ -720,7 +722,7 @@ pub mod tests {
 
     use assert_matches::assert_matches;
     use async_utils::PollExt;
-    use bt_avctp::{AvcPeer, AvctpCommandStream, AvctpPeer};
+    use bt_avctp::{AvcPacketType, AvcPeer, AvcResponseType, AvctpCommandStream, AvctpPeer};
     use bt_channel_test_support::{Transport, create_test_channels};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_avrcp::AttributeRequestOption;
@@ -1120,9 +1122,13 @@ pub mod tests {
         playing_time.extend(std::iter::repeat_n(0xE9, 32_768));
         push_attr(&mut payload, MediaAttributeId::PlayingTime, CharsetId::Iso8859_1, &playing_time);
 
-        let fragments = RawVendorDependentPacket::new(PduId::GetElementAttributes, &payload)
-            .encode_packets()
-            .expect("fragmentation should succeed");
+        let fragments = RawVendorDependentPacket::new(
+            AvcCommandType::Status,
+            PduId::GetElementAttributes,
+            &payload,
+        )
+        .encode_packets()
+        .expect("fragmentation should succeed");
         for (i, fragment) in fragments.iter().enumerate() {
             command
                 .send_response(bt_avctp::AvcResponseType::ImplementedStable, fragment)
@@ -1431,5 +1437,65 @@ pub mod tests {
             fidl_avrcp::BrowseControllerError::from(Error::GenericError(format_err!("other"))),
             fidl_avrcp::BrowseControllerError::UnknownFailure
         );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn test_send_raw_vendor_command(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        let cases = [
+            (
+                AvcCommandType::Control,
+                AvcResponseType::Accepted,
+                PduId::SetAbsoluteVolume,
+                &[0x42u8][..],
+                &[0x42u8][..],
+            ),
+            (
+                AvcCommandType::Status,
+                AvcResponseType::ImplementedStable,
+                PduId::GetPlayStatus,
+                &[][..],
+                &[0x00, 0x01, 0x02, 0x03][..],
+            ),
+            (
+                AvcCommandType::Notify,
+                AvcResponseType::Interim,
+                PduId::RegisterNotification,
+                &[0x01, 0x00, 0x00, 0x00, 0x00][..],
+                &[0x01, 0x02][..],
+            ),
+        ];
+
+        for (command_type, response_type, pdu_id, payload, expected_response) in cases {
+            let raw_fut =
+                controller.send_raw_vendor_command(command_type, u8::from(&pdu_id), payload);
+            let mut raw_fut = pin!(raw_fut);
+            exec.run_until_stalled(&mut raw_fut).expect_pending("awaiting response");
+
+            let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert!(command.is_vendor_dependent());
+            assert_eq!(command.avc_header().packet_type(), AvcPacketType::Command(command_type));
+            let (received_pdu_id, received_body) =
+                decode_avc_vendor_command(&command).expect("valid vendor command");
+            assert_eq!(received_pdu_id, pdu_id);
+            assert_eq!(received_body, payload);
+
+            let resp_packet =
+                RawVendorDependentPacket::new(command_type, pdu_id, expected_response)
+                    .encode_packet()
+                    .expect("encode response");
+            command.send_response(response_type, &resp_packet[..]).expect("send response");
+
+            let result = exec.run_until_stalled(&mut raw_fut).expect("should be ready");
+            assert_matches!(result, Ok(response) if response == expected_response);
+        }
     }
 }

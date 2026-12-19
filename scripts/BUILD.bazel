@@ -41,11 +41,6 @@ exports_files(
     visibility = ["//scripts/clang/tests/stack_size_estimator:__pkg__"],
 )
 
-exports_files(
-    ["debug/zxdb_cli/schema.json"],
-    visibility = ["//scripts/debug/zxdb_cli/shared:__pkg__"],
-)
-
 host_py_test(
     name = "build_id_conv_test",
     srcs = [

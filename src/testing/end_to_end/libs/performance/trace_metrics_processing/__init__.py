@@ -69,17 +69,10 @@ def process_trace(
         list(p.process_metrics_with_fxt(str(trace_path)))
         for p in metrics_processors
     ]
-    patterns = {
-        pattern for p in metrics_processors for pattern in p.event_patterns
-    }
-    # Filters use OR semantics, so `r".*"` already requests all events and
-    # filtering by category too would be redundant.
-    categories = (
-        set()
-        if r".*" in patterns
-        else {c for p in metrics_processors for c in p.category_names}
+    event_filter = trace_importing.EventFilter.union(
+        p.event_filter for p in metrics_processors
     )
-    model, perf_metrics = _load_model(trace_path, patterns, categories)
+    model, perf_metrics = _load_model(trace_path, event_filter)
     if model_transform is not None:
         model = model_transform(model)
 
@@ -106,14 +99,13 @@ def process_trace(
 
 
 def _load_model(
-    trace_path: pathlib.Path, patterns: set[str], categories: set[str]
+    trace_path: pathlib.Path, event_filter: trace_importing.EventFilter
 ) -> tuple[trace_model.Model, list[metrics.TestCaseResult]]:
     _LOGGER.info("Processing trace at %s...", trace_path)
     start = time.monotonic_ns()
     model = trace_importing.create_model_from_trace_file_path(
         trace_path,
-        patterns=patterns,
-        categories=categories,
+        event_filter=event_filter,
     )
     duration_ms = (time.monotonic_ns() - start) / 1_000_000
     return model, _import_metrics(trace_path, model, duration_ms)

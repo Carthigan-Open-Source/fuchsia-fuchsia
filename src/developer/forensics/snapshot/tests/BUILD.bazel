@@ -1,0 +1,118 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+fx_cc_test_binary(
+    name = "snapshotter_integration_test_exe",
+    srcs = ["snapshotter_integration_test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//src/developer/forensics/snapshot:snapshotter",
+        "//src/developer/forensics/utils:archive",
+        "//src/lib/files",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "snapshotter_unittest_exe",
+    srcs = ["snapshotter_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/snapshot:snapshotter",
+        "//src/developer/forensics/testing/stubs:data_provider",
+        "//src/developer/forensics/utils:vmo",
+        "//src/lib/files",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_packaged_binary(
+    name = "snapshotter_integration_test_exe_packaged_bin",
+    testonly = True,
+    binary = ":snapshotter_integration_test_exe",
+    binary_name = "snapshotter_integration_test_exe",
+)
+
+fx_component_manifest(
+    name = "snapshotter_integration_test_manifest",
+    testonly = True,
+    component_name = "snapshotter_integration_test",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/snapshotter_integration_test.cml",
+)
+
+fx_test_component(
+    name = "snapshotter_integration_test",
+    compiled_manifest = ":snapshotter_integration_test_manifest",
+    tags = ["manual"],
+    deps = [":snapshotter_integration_test_exe_packaged_bin"],
+)
+
+fx_unittest_component(
+    name = "snapshotter_unittest",
+    binary = ":snapshotter_unittest_exe",
+    tags = ["manual"],
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+fx_package(
+    name = "snapshot-tests.package",
+    package_name = "snapshot-tests",
+    testonly = True,
+    components = [
+        # Other components that we are injecting in the integration tests.
+        "//src/developer/forensics/testing/fakes:fake_data_provider",
+    ],
+    tags = ["manual"],
+    test_components = [
+        ":snapshotter_integration_test",
+        ":snapshotter_unittest",
+    ],
+)
+
+fx_test(
+    name = "snapshot-tests",
+    package = ":snapshot-tests.package",
+)

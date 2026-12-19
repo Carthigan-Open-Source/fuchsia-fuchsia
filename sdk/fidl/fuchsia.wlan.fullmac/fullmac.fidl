@@ -624,8 +624,11 @@ open protocol WlanFullmacImpl {
     // above where a call to stop an AP has been made there will be a call to OnLinkStateChanged.
     // However when the driver confirms this there will be no additional call to OnLinkStateChanged
     // because it was already offline.
-    strict OnLinkStateChanged(table {
+    strict OnLinkStateChanged(resource table {
         1: online bool;
+        /// Optional wake lease to prevent system suspension while the driver and network stack
+        /// process the link state change.
+        2: wake_lease fuchsia.power.system.LeaseToken;
     }) -> ();
 
     /// Sets the MAC address for the interface, which may be retrieved via the Query() method. To

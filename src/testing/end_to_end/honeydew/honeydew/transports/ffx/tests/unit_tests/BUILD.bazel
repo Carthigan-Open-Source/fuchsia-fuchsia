@@ -10,9 +10,6 @@ host_py_test(
     name = "ffx_config_test",
     srcs = ["config_test.py"],
     main = "config_test.py",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # config_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = ["//src/testing/end_to_end/honeydew"],
 )
@@ -31,9 +28,6 @@ host_py_test(
 host_py_test(
     name = "ffx_with_monitor_test",
     srcs = ["ffx_with_monitor_test.py"],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # ffx_with_monitor_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = [
         "//src/testing/end_to_end/honeydew",

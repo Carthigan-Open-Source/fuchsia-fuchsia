@@ -81,6 +81,7 @@ class RenderPass : public Resource {
   uint32_t num_color_attachments() const { return num_color_attachments_; }
 
   vk::RenderPass vk() const { return render_pass_; }
+  vk::Extent2D render_area_granularity() const { return render_area_granularity_; }
 
   vk::ImageLayout GetColorAttachmentFinalLayout(size_t index) const {
     FX_DCHECK(index < num_color_attachments_);
@@ -117,6 +118,7 @@ class RenderPass : public Resource {
 
  private:
   vk::RenderPass render_pass_;
+  vk::Extent2D render_area_granularity_;
   uint32_t num_color_attachments_ = 0;
 
   vk::Format color_formats_[VulkanLimits::kNumColorAttachments];

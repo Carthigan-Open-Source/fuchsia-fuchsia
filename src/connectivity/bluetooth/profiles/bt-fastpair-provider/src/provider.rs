@@ -25,7 +25,7 @@ use std::pin::pin;
 
 use crate::advertisement::LowEnergyAdvertiser;
 use crate::config::Config;
-use crate::fidl_client::FastPairConnectionManager;
+use crate::fidl_client::{ConnectionState, FastPairConnectionManager};
 use crate::gatt_service::{GattRequest, GattService, GattServiceResponder};
 use crate::message_stream::MessageStream;
 use crate::pairing::{PairingArgs, PairingManager, PairingType};
@@ -190,7 +190,16 @@ impl Provider {
     async fn disable_fast_pair(&mut self) {
         // Stop advertising over LE.
         let _ = self.advertiser.stop_advertising().await;
-        // TODO(https://fxbug.dev/42056746): Close ongoing pairing procedures.
+        if let Some(pairing) = self.pairing.inner_mut() {
+            if let Err(e) = pairing.cancel_all_pairing_procedures() {
+                warn!("Failed to cancel ongoing pairing procedures: {e:?}");
+                // `close_delegate()` may have closed `pairing_requests` before
+                // `set_pairing_delegate` failed, so drop the broken `PairingManager` to allow
+                // a new `sys.Pairing` delegate to be registered.
+                self.pairing = Default::default();
+            }
+        }
+        self.gatt.clear_pending_notifications();
         self.message_stream.disconnect_all();
 
         // Reset the upstream connection.
@@ -597,20 +606,25 @@ impl Provider {
                 }
             }
             ServiceRequest::EnableFastPair { watcher, responder } => {
-                match self.upstream.set(watcher) {
-                    Ok(()) => {
-                        let _ = responder.send(Ok(()));
-                        if let Some(discoverable) = self.host_watcher.pairing_mode() {
-                            self.advertise(discoverable).await?;
-                        }
-                        info!("Enabled Fast Pair");
-                        self.inspect_node.fast_pair_enabled.set(true);
-                    }
-                    Err(e) => {
-                        info!("Couldn't enable Fast Pair: {e:?}");
+                match self.upstream.state() {
+                    ConnectionState::Enabled => {
+                        info!("Couldn't enable Fast Pair: {:?}", Error::AlreadyEnabled);
                         let _ = responder.send(Err(zx::Status::ALREADY_BOUND.into_raw()));
+                        return Ok(());
                     }
+                    ConnectionState::Closed => {
+                        info!("Upstream client disabled Fast Pair before re-enabling");
+                        self.disable_fast_pair().await;
+                    }
+                    ConnectionState::Disabled => {}
                 }
+                self.upstream.set(watcher).expect("just verified disabled or reset");
+                let _ = responder.send(Ok(()));
+                if let Some(discoverable) = self.host_watcher.pairing_mode() {
+                    self.advertise(discoverable).await?;
+                }
+                info!("Enabled Fast Pair");
+                self.inspect_node.fast_pair_enabled.set(true);
             }
         }
         Ok(())
@@ -735,7 +749,7 @@ mod tests {
     use test_case::test_case;
 
     use crate::fidl_client::tests::MockUpstreamClient;
-    use crate::gatt_service::tests::setup_gatt_service;
+    use crate::gatt_service::tests::{exhaust_initial_credits, setup_gatt_service};
     use crate::gatt_service::{
         ACCOUNT_KEY_CHARACTERISTIC_HANDLE, ADDITIONAL_DATA_CHARACTERISTIC_HANDLE,
         KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE, PASSKEY_CHARACTERISTIC_HANDLE,
@@ -2300,5 +2314,296 @@ mod tests {
                 pairing_request_count: 1u64,
             }
         });
+    }
+
+    async fn gatt_write_with_result(
+        gatt: &LocalServiceProxy,
+        handle: Handle,
+        encrypted_buf: Vec<u8>,
+        expected_result: Result<(), gatt::Error>,
+    ) {
+        let result = gatt
+            .write_value(&WriteValueRequest {
+                peer_id: Some(PEER_ID.into()),
+                handle: Some(handle),
+                offset: Some(0),
+                value: Some(encrypted_buf),
+                ..Default::default()
+            })
+            .await
+            .expect("valid FIDL request");
+        assert_eq!(result, expected_result);
+    }
+
+    #[fuchsia::test]
+    fn disabling_fast_pair_cancels_pairing_and_allows_fresh_pairing() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (mut provider, mut le_peripheral, gatt, _host_watcher, mut mock_pairing, mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+
+        // Exhaust initial GATT notification credits so the pairing procedure's KBP notification is
+        // queued in `pending_notifications`.
+        let mut gatt_stream = gatt.take_event_stream();
+        exhaust_initial_credits(&mut exec, &mut provider.gatt, &mut gatt_stream, PEER_ID);
+
+        let (mut sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Start a Key-Based Pairing procedure. Its notification is queued due to exhausted credits.
+        let write_fut = gatt_write_with_result(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Ok(()),
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+        let expect_fut = mock_pairing.expect_set_pairing_delegate();
+        let (_, mut server_fut) = run_while(&mut exec, server_fut, expect_fut);
+        assert_matches!(gatt_stream.next().now_or_never(), None);
+
+        // Peer sends an `OnPairingRequest`, which is held pending passkey verification.
+        let pairing_req_fut = mock_pairing.make_pairing_request(PEER_ID, 0x123456);
+        let mut pairing_req_fut = pin!(pairing_req_fut);
+        let _ = exec.run_until_stalled(&mut pairing_req_fut).expect_pending("waiting for passkey");
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Upstream client disables Fast Pair.
+        drop(mock_upstream);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Pending `OnPairingRequest` is rejected and PairingDelegate is released back to Upstream.
+        let pairing_result = exec
+            .run_until_stalled(&mut pairing_req_fut)
+            .expect("pending request rejected")
+            .expect("fidl response");
+        assert_eq!(pairing_result, (false, 0));
+        let expect_fut = mock_pairing.expect_set_pairing_delegate();
+        let (_, mut server_fut) = run_while(&mut exec, server_fut, expect_fut);
+
+        // Granting GATT notification credits must not emit the discarded notification from the
+        // cancelled procedure.
+        gatt.value_changed_credit(5).expect("fidl send");
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        assert_matches!(gatt_stream.next().now_or_never(), None);
+
+        // Immediately re-enable Fast Pair.
+        let enable_request_fut = pin!(MockUpstreamClient::make_enable_request());
+        let (request_fut, service_request, _mock_upstream1) =
+            exec.run_singlethreaded(enable_request_fut);
+        let send_fut = sender.send(service_request);
+        let (send_result, server_fut) = run_while(&mut exec, server_fut, send_fut);
+        assert_matches!(send_result, Ok(()));
+        let (request_result, server_fut) = run_while(&mut exec, server_fut, request_fut);
+        assert_matches!(request_result, Ok(Ok(())));
+        let _advertise_request = exec
+            .run_until_stalled(&mut le_peripheral.select_next_some())
+            .expect("advertise request received")
+            .expect("request is OK");
+
+        // Stale Passkey and Account Key writes using the pre-disable shared secret are rejected.
+        let stale_passkey_fut = gatt_write_with_result(
+            &gatt,
+            PASSKEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(&PASSKEY_REQUEST),
+            Err(gatt::Error::WriteRequestRejected),
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, stale_passkey_fut);
+        assert_matches!(gatt_stream.next().now_or_never(), None);
+
+        let stale_account_key_fut = gatt_write_with_result(
+            &gatt,
+            ACCOUNT_KEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(random_account_key().as_bytes()),
+            Err(gatt::Error::WriteRequestRejected),
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, stale_account_key_fut);
+        assert_matches!(gatt_stream.next().now_or_never(), None);
+
+        // A fresh Key-Based Pairing request from the same peer succeeds.
+        let fresh_kbp_fut = gatt_write_with_result(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Ok(()),
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, fresh_kbp_fut);
+        let expect_fut = mock_pairing.expect_set_pairing_delegate();
+        let (_, _server_fut) = run_while(&mut exec, server_fut, expect_fut);
+
+        let notify_fut = gatt_stream.select_next_some();
+        let mut notify_fut = pin!(notify_fut);
+        let ValueChangedParameters { peer_ids, handle, .. } = exec
+            .run_until_stalled(&mut notify_fut)
+            .expect("fresh KBP notification sent")
+            .expect("valid event")
+            .into_on_notify_value()
+            .expect("notify event");
+        assert_eq!(peer_ids, Some(vec![PEER_ID.into()]));
+        assert_eq!(handle, Some(KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE));
+    }
+
+    #[fuchsia::test]
+    fn disabling_fast_pair_resets_pairing_manager_on_release_error() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (mut provider, _le_peripheral, _gatt, _host_watcher, mut mock_pairing, mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+
+        // Put `PairingManager` into Fast Pair ownership with an active procedure, then break its
+        // `sys.Pairing` proxy so releasing the delegate during disable fails.
+        provider
+            .pairing
+            .inner_mut()
+            .expect("active pairing manager")
+            .new_pairing_procedure(PEER_ID, keys::tests::example_aes_key(), PairingType::Initial)
+            .expect("can start pairing procedure");
+        {
+            let expect_fut = mock_pairing.expect_set_pairing_delegate();
+            let mut expect_fut = pin!(expect_fut);
+            let () = exec.run_until_stalled(&mut expect_fut).expect("claimed delegate");
+        }
+        provider
+            .pairing
+            .inner_mut()
+            .expect("active pairing manager")
+            .set_read_only_pairing_proxy_for_test();
+
+        let (mut sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Disabling Fast Pair fails to release the delegate and resets `Provider::pairing`.
+        drop(mock_upstream);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // A new `sys.Pairing` delegate can now be registered cleanly.
+        let (delegate, new_upstream_delegate_server) =
+            create_proxy_and_stream::<PairingDelegateMarker>();
+        let client =
+            PairingArgs { input: InputCapability::None, output: OutputCapability::None, delegate };
+        let send_fut = pin!(sender.send(ServiceRequest::Pairing(client)));
+        let (send_result, server_fut) = run_while(&mut exec, server_fut, send_fut);
+        assert_matches!(send_result, Ok(()));
+
+        let expect_fut = pin!(mock_pairing.expect_set_pairing_delegate());
+        let ((), _server_fut) = run_while(&mut exec, server_fut, expect_fut);
+        assert!(!new_upstream_delegate_server.control_handle().is_closed());
+    }
+
+    #[fuchsia::test]
+    fn rapid_disable_then_reenable_still_cancels_ongoing_pairing() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (mut provider, mut le_peripheral, gatt, _host_watcher, mut mock_pairing, mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+
+        // Exhaust initial GATT notification credits so the pairing procedure's KBP notification is
+        // queued in `pending_notifications`.
+        let mut gatt_stream = gatt.take_event_stream();
+        exhaust_initial_credits(&mut exec, &mut provider.gatt, &mut gatt_stream, PEER_ID);
+
+        // Start a Key-Based Pairing procedure directly without driving `Provider::run`.
+        let mut kbp_write_fut = pin!(gatt_write_with_result(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Ok(()),
+        ));
+        let _ = exec.run_until_stalled(&mut kbp_write_fut).expect_pending("waiting for server");
+        let update = exec
+            .run_until_stalled(&mut provider.gatt.next())
+            .expect("gatt request")
+            .expect("valid gatt request");
+        provider.handle_gatt_update(update);
+        let () = exec.run_until_stalled(&mut kbp_write_fut).expect("kbp write handled");
+        {
+            let mut expect_fut = pin!(mock_pairing.expect_set_pairing_delegate());
+            exec.run_until_stalled(&mut expect_fut).expect("claimed delegate");
+        }
+        assert_matches!(gatt_stream.next().now_or_never(), None);
+
+        // Hold an `OnPairingRequest` pending passkey verification.
+        let mut pairing_req_fut = pin!(mock_pairing.make_pairing_request(PEER_ID, 0x123456));
+        let _ = exec.run_until_stalled(&mut provider.pairing.next()).expect_pending("no item");
+        let _ = exec.run_until_stalled(&mut pairing_req_fut).expect_pending("waiting for passkey");
+
+        // Drop the previous `ProviderWatcher` and handle `EnableFastPair` immediately before
+        // `on_upstream_client_closed` fires.
+        drop(mock_upstream);
+        assert_eq!(provider.upstream.state(), ConnectionState::Closed);
+
+        let enable_request_fut = pin!(MockUpstreamClient::make_enable_request());
+        let (mut request_fut, service_request, _mock_upstream1) =
+            exec.run_singlethreaded(enable_request_fut);
+        {
+            let mut handle_fut = pin!(provider.handle_fidl_request(service_request));
+            exec.run_until_stalled(&mut handle_fut)
+                .expect("handle_fidl_request completes")
+                .expect("re-enable succeeds");
+        }
+        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Ready(Ok(Ok(()))));
+        assert!(provider.upstream.is_enabled());
+        assert_eq!(provider.upstream.state(), ConnectionState::Enabled);
+        let _advertise_request = exec
+            .run_until_stalled(&mut le_peripheral.select_next_some())
+            .expect("advertise request received")
+            .expect("request is OK");
+
+        // `disable_fast_pair()` ran: pending `OnPairingRequest` is rejected and `PairingDelegate`
+        // is released back to `Upstream`.
+        let pairing_result = exec
+            .run_until_stalled(&mut pairing_req_fut)
+            .expect("pending request rejected")
+            .expect("fidl response");
+        assert_eq!(pairing_result, (false, 0));
+        {
+            let mut expect_fut = pin!(mock_pairing.expect_set_pairing_delegate());
+            exec.run_until_stalled(&mut expect_fut).expect("released delegate");
+        }
+
+        // Queued GATT notifications from the cancelled procedure were discarded.
+        gatt.value_changed_credit(5).expect("fidl send");
+        let _ = exec.run_until_stalled(&mut provider.gatt.next()).expect_pending("credit handled");
+        assert_matches!(gatt_stream.next().now_or_never(), None);
+
+        // Stale Passkey and Account Key writes using the pre-disable shared secret are rejected.
+        for (handle, payload) in [
+            (PASSKEY_CHARACTERISTIC_HANDLE, encrypt_message(&PASSKEY_REQUEST)),
+            (ACCOUNT_KEY_CHARACTERISTIC_HANDLE, encrypt_message(random_account_key().as_bytes())),
+        ] {
+            let mut stale_fut = pin!(gatt_write_with_result(
+                &gatt,
+                handle,
+                payload,
+                Err(gatt::Error::WriteRequestRejected),
+            ));
+            let _ = exec.run_until_stalled(&mut stale_fut).expect_pending("waiting for server");
+            let update = exec
+                .run_until_stalled(&mut provider.gatt.next())
+                .expect("gatt request")
+                .expect("valid gatt request");
+            provider.handle_gatt_update(update);
+            let () = exec.run_until_stalled(&mut stale_fut).expect("stale write rejected");
+            assert_matches!(gatt_stream.next().now_or_never(), None);
+        }
     }
 }

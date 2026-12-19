@@ -70,6 +70,7 @@ fx_component(
     name = "reader",
     testonly = True,
     compiled_manifest = ":reader-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
     deps = [":archive-reader_packaged_bin"],
 )
 
@@ -91,6 +92,7 @@ fx_component(
     name = "empty-component",
     testonly = True,
     compiled_manifest = ":empty-component-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
     deps = [":empty_packaged_bin"],
 )
 
@@ -112,6 +114,7 @@ fx_component(
     name = "without-use",
     testonly = True,
     compiled_manifest = ":without-use-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
     deps = [":use-unoffered_packaged_bin"],
 )
 
@@ -127,6 +130,7 @@ fx_component(
     name = "use-unoffered-component",
     testonly = True,
     compiled_manifest = ":use-unoffered-component-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
     deps = [":use-unoffered_packaged_bin"],
 )
 
@@ -142,6 +146,7 @@ fx_component(
     name = "optional-use-unoffered-component",
     testonly = True,
     compiled_manifest = ":optional-use-unoffered-component-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
     deps = [":use-unoffered_packaged_bin"],
 )
 
@@ -157,6 +162,7 @@ fx_component(
     name = "optional-use-from-void-component",
     testonly = True,
     compiled_manifest = ":optional-use-from-void-component-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
     deps = [":use-unoffered_packaged_bin"],
 )
 
@@ -175,6 +181,7 @@ fx_component(
     name = "offers-to-children-unavailable",
     testonly = True,
     compiled_manifest = ":offers-to-children-unavailable-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
 )
 
 fx_component_manifest(
@@ -192,6 +199,7 @@ fx_component(
     name = "offers-to-children-unavailable-but-optional",
     testonly = True,
     compiled_manifest = ":offers-to-children-unavailable-but-optional-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
 )
 
 fx_component_manifest(
@@ -209,4 +217,5 @@ fx_component(
     name = "routing-tests",
     testonly = True,
     compiled_manifest = ":routing-tests-manifest",
+    visibility = ["//src/sys/component_manager/tests/attributed_logging:__pkg__"],
 )

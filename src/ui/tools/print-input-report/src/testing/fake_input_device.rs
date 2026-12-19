@@ -34,6 +34,7 @@ struct FakeInputDeviceState {
     scope: fuchsia_async::Scope,
 }
 
+#[allow(clippy::needless_update)]
 fn clone_report(r: &fidl_input_report::InputReport) -> fidl_input_report::InputReport {
     assert!(r.wake_lease.is_none(), "FakeInputDevice does not support wake_lease in InputReport",);
 
@@ -52,6 +53,7 @@ fn clone_report(r: &fidl_input_report::InputReport) -> fidl_input_report::InputR
         // wake_lease is not implemented in the FakeInputDevice, so it must be
         // None.
         wake_lease: None,
+        ..Default::default()
     }
 }
 

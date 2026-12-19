@@ -7,12 +7,8 @@ import("//build/zircon/c_utils.gni")
 build_version_bin = get_label_info(
                         "//src/developer/ffx/lib/version/build:build-version.bin($default_toolchain)",
                         "target_out_dir") + "/build-version.bin"
-version_info_bin = get_label_info(
-                       "//src/developer/ffx/lib/version/build:version-info.bin($default_toolchain)",
-                       "target_out_dir") + "/version-info.bin"
 
 build_info_section = ".ffx_build"
-version_info_section = ".ffx_version"
 
 # Apply FFX version information after ffx has been linked.
 #
@@ -79,7 +75,6 @@ template("ffx_apply_version") {
     }
     outputs = [ "${root_out_dir}/${output_file}" ]
     inputs = [
-      version_info_bin,
       build_version_bin,
       ffx_unversioned_binary_path,
     ]
@@ -93,18 +88,13 @@ template("ffx_apply_version") {
       # most platforms (see clang_toolchain.gni).
       "-x",
 
-      "--update-section=${version_info_section}=" +
-          rebase_path(version_info_bin, root_build_dir),
       "--update-section=${build_info_section}=" +
           rebase_path(build_version_bin, root_build_dir),
       rebase_path(ffx_unversioned_binary_path, root_build_dir),
       rebase_path(outputs[0], root_build_dir),
     ]
 
-    deps += [
-      "//src/developer/ffx/lib/version/build:build-version.bin($default_toolchain)",
-      "//src/developer/ffx/lib/version/build:version-info.bin($default_toolchain)",
-    ]
+    deps += [ "//src/developer/ffx/lib/version/build:build-version.bin($default_toolchain)" ]
 
     all_runtime_files = []
     if (defined(invoker.runtime_files)) {

@@ -12,9 +12,9 @@ go_binary_host_tool(
     srcs = ["main.go"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
-        "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
         "//sdk/lib/fidl/cpp/tests/conformance:__pkg__",
         "//sdk/lib/fidl/cpp/wire/tests/conformance:__pkg__",
+        "//sdk/lib/fidl/hlcpp/tests/conformance:__pkg__",
         "//src/developer/fuchsia-controller:__pkg__",
         "//src/lib/dynfidl/rust:__pkg__",
         "//src/lib/fidl/rust:__pkg__",
@@ -38,6 +38,7 @@ go_binary_host_tool(
         "//tools/fidl/gidl/backend/reference",
         "//tools/fidl/gidl/backend/rust",
         "//tools/fidl/gidl/backend/rust_codec",
+        "//tools/fidl/gidl/backend/rust_curry",
         "//tools/fidl/gidl/backend/rust_next",
         "//tools/fidl/gidl/lib/cli",
         "//tools/fidl/gidl/lib/ir",

@@ -4,80 +4,50 @@
 
 #include <lib/driver/logging/cpp/logger.h>
 
+#include <cstring>
+#include <span>
+#include <vector>
+
 #include "usb-cdc-ecm-lib.h"
 
-struct FuzzInput {
-  const uint8_t* data;
-  const size_t size;
-};
+namespace {
 
-static void UsbGetDescriptors(void* ctx, uint8_t* out_descs_buffer, size_t descs_size,
-                              size_t* out_descs_actual) {
-  auto input = reinterpret_cast<FuzzInput*>(ctx);
-  size_t descriptors_length = input->size;
-  if (descs_size < descriptors_length) {
-    descriptors_length = descs_size;
-  }
-  memcpy(out_descs_buffer, input->data, descriptors_length);
-  *out_descs_actual = descriptors_length;
-}
-
-static size_t UsbGetDescriptorsLength(void* ctx) {
-  auto input = reinterpret_cast<FuzzInput*>(ctx);
-  return input->size;
-}
-
-static zx_status_t UsbControlIn(void* ctx, uint8_t request_type, uint8_t request, uint16_t value,
-                                uint16_t index, int64_t timeout, uint8_t* out_read_buffer,
-                                size_t read_size, size_t* out_read_actual) {
-  if ((request_type &
-       fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::EndpointDirection::kIn)) == 0 ||
-      request !=
-          fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::StandardRequest::kGetDescriptor)) {
-    return ZX_ERR_INTERNAL;
-  }
+zx::result<std::vector<uint8_t>> FakeMacStringDescriptor(uint8_t /*string_index*/, size_t max_len) {
   const size_t expected_str_size = sizeof(usb_string_descriptor_t) + ETH_MAC_SIZE * 4;
-  if (read_size < expected_str_size) {
-    return ZX_ERR_INVALID_ARGS;
+  if (max_len < expected_str_size) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
-  *out_read_actual = expected_str_size;
-  usb_string_descriptor_t usb_str;
-  usb_str.b_length = expected_str_size;
-  usb_str.b_descriptor_type =
-      fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::DescriptorType::kString);
-  memcpy(out_read_buffer, &usb_str, sizeof(usb_string_descriptor_t));
-  uint8_t* ptr = reinterpret_cast<uint8_t*>(out_read_buffer) + sizeof(usb_string_descriptor_t);
+  std::vector<uint8_t> out(expected_str_size);
+  usb_string_descriptor_t usb_str = {
+      .b_length = static_cast<uint8_t>(expected_str_size),
+      .b_descriptor_type =
+          fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::DescriptorType::kString),
+  };
+  std::memcpy(out.data(), &usb_str, sizeof(usb_string_descriptor_t));
+  uint8_t* ptr = out.data() + sizeof(usb_string_descriptor_t);
   for (size_t i = 0; i < ETH_MAC_SIZE; i++) {
-    memcpy(ptr, "F\0F\0", 4);
+    std::memcpy(ptr, "F\0F\0", 4);
     ptr += 4;
   }
-
-  return ZX_OK;
+  return zx::ok(std::move(out));
 }
-
-usb_protocol_ops_t kFuzzedUsbProtocolOps = {
-    .control_in = UsbControlIn,
-    .get_descriptors_length = UsbGetDescriptorsLength,
-    .get_descriptors = UsbGetDescriptors,
-};
 
 // The code under test logs through the DFv2 logger, which requires a global logger instance to be
 // set. The fuzzer does not run inside a driver host, so provide a default-constructed (no-op)
 // logger; emitting real log records would only slow the fuzzer down.
-static fdf::Logger& NoOpLogger() {
+fdf::Logger& NoOpLogger() {
   static fdf::Logger logger;
   return logger;
 }
+
+}  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size) {
   if (!fdf::Logger::HasGlobalInstance()) {
     fdf::Logger::SetGlobalInstance(&NoOpLogger());
   }
 
-  FuzzInput input = {.data = Data, .size = Size};
-  usb_protocol_t protocol = {.ops = &kFuzzedUsbProtocolOps, .ctx = &input};
-  usb::UsbDevice usb = usb::UsbDevice(&protocol);
-
-  [[maybe_unused]] auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(usb);
+  [[maybe_unused]] auto parser = usb_cdc_ecm::UsbCdcDescriptorParser::Parse(
+      std::span<const uint8_t>(Data, Size), FakeMacStringDescriptor);
   return 0;
 }

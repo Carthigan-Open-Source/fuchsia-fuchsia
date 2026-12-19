@@ -199,7 +199,14 @@ void AcpiPciRoot::GetCam(GetCamCompleter::Sync& completer) {
     completer.ReplyError(status);
     return;
   }
-  completer.ReplySuccess(std::move(vmo), /*is_extended=*/true);
+  fuchsia_hardware_pci_root::wire::Cam cam = {
+      .vmo = std::move(vmo),
+      .start_bus = info_.start_bus_num,
+      .end_bus = info_.end_bus_num,
+      .is_extended = true,
+  };
+  completer.ReplySuccess(
+      fidl::VectorView<fuchsia_hardware_pci_root::wire::Cam>::FromExternal(&cam, 1));
 }
 
 void AcpiPciRoot::GetLegacyInterrupt(GetLegacyInterruptRequestView request,

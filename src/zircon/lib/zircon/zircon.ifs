@@ -47,6 +47,7 @@ Symbols:
   - { Name: _zx_futex_get_owner, Type: Func }
   - { Name: _zx_futex_requeue, Type: Func }
   - { Name: _zx_futex_requeue_single_owner, Type: Func }
+  - { Name: _zx_futex_swap, Type: Func }
   - { Name: _zx_futex_wait, Type: Func }
   - { Name: _zx_futex_wake, Type: Func }
   - { Name: _zx_futex_wake_handle_close_thread_exit, Type: Func }
@@ -268,6 +269,7 @@ Symbols:
   - { Name: zx_futex_get_owner, Type: Func, Weak: true }
   - { Name: zx_futex_requeue, Type: Func, Weak: true }
   - { Name: zx_futex_requeue_single_owner, Type: Func, Weak: true }
+  - { Name: zx_futex_swap, Type: Func, Weak: true }
   - { Name: zx_futex_wait, Type: Func, Weak: true }
   - { Name: zx_futex_wake, Type: Func, Weak: true }
   - { Name: zx_futex_wake_handle_close_thread_exit, Type: Func, Weak: true }

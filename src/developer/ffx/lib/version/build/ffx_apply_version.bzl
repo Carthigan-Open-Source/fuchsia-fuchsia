@@ -30,7 +30,6 @@ def _ffx_apply_version_impl(ctx):
     # -x applies a "strip" on the output. Strip is currently performed after the link
     # step in the normal toolchain rules, and uses this same flag on most platforms.
     args.add("-x")
-    args.add("--update-section=.ffx_version=%s" % ctx.file._version_info.path)
     args.add("--update-section=.ffx_build=%s" % ctx.file._build_version.path)
     args.add(unversioned)
     args.add(versioned)
@@ -46,7 +45,7 @@ def _ffx_apply_version_impl(ctx):
     ctx.actions.run(
         executable = ctx.executable._llvm_objcopy,
         arguments = [args],
-        inputs = [unversioned, ctx.file._version_info, ctx.file._build_version],
+        inputs = [unversioned, ctx.file._build_version],
         outputs = [versioned],
         execution_requirements = execution_requirements,
         mnemonic = "FfxApplyVersion",
@@ -81,11 +80,6 @@ ffx_apply_version = rule(
             doc = "Additional files required at runtime (exposed in DefaultInfo.runfiles).",
             default = [],
             allow_files = True,
-        ),
-        "_version_info": attr.label(
-            doc = "Version info binary file",
-            default = "//src/developer/ffx/lib/version/build:version_info.bin",
-            allow_single_file = True,
         ),
         "_build_version": attr.label(
             doc = "Build version binary file",

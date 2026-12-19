@@ -8,11 +8,12 @@ use crate::vfs::memory_directory::MemoryDirectoryFile;
 use crate::vfs::pipe::Pipe;
 use crate::vfs::{
     CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode,
-    FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, MemoryRegularNode, MemoryXattrStorage,
-    PosixAclCachePolicy, RenameContext, SymlinkNode, XattrStorage as _, fs_node_impl_not_dir,
-    fs_node_impl_xattr_delegate,
+    FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, MemoryRegularNode,
+    MemoryXattrStorage, PosixAclCachePolicy, RenameContext, SymlinkNode, XattrStorage as _,
+    fs_node_impl_not_dir, fs_node_impl_xattr_delegate,
 };
 use starnix_logging::{log_warn, track_stub};
+use starnix_sync::WriteProofToken;
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::FsCred;
 use starnix_uapi::device_id::DeviceId;
@@ -269,7 +270,11 @@ impl TmpFs {
         } else {
             default_cred.gid
         };
-        let casefold = mount_options.remove(b"casefold").is_some();
+        let casefold = match mount_options.remove(b"casefold") {
+            Some(val) if val.is_empty() => true,
+            Some(_) => return error!(EINVAL),
+            None => false,
+        };
         let noswap = match mount_options.remove(b"noswap") {
             Some(val) if val.is_empty() => true,
             Some(_) => return error!(EINVAL),
@@ -383,6 +388,21 @@ impl FsNodeOps for TmpFsDirectory {
 
     fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
         PosixAclCachePolicy::InMemory
+    }
+
+    fn update_attributes(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _info: &FsNodeInfo,
+        has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+    ) -> Result<(), Errno> {
+        if has.contains(FsNodeAttrFlags::CASEFOLD) && self.child_count.load(Ordering::Acquire) != 0
+        {
+            return error!(ENOTEMPTY);
+        }
+        Ok(())
     }
 
     fn create_file_ops(
@@ -1205,6 +1225,171 @@ mod test {
                 .create_node(current_task, "regular".into(), mode!(IFREG, 0o600), DeviceId::NONE)
                 .expect("create_node");
             assert_eq!(regular.entry.node.info().link_count, 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_casefold_mount_option_validation() {
+        spawn_kernel_and_run(async |current_task| {
+            let default_fs =
+                tmp_fs(current_task, FileSystemOptions::default()).expect("default tmpfs mount");
+            assert!(!default_fs.has_casefold_support());
+
+            let casefold_fs = tmp_fs(
+                current_task,
+                FileSystemOptions {
+                    params: MountParams::parse(b"casefold".into()).expect("parsed casefold"),
+                    ..Default::default()
+                },
+            )
+            .expect("tmpfs mount with bare casefold");
+            assert!(casefold_fs.has_casefold_support());
+
+            for invalid in [b"casefold=0".as_slice(), b"casefold=1", b"casefold=invalid"] {
+                let err = match tmp_fs(
+                    current_task,
+                    FileSystemOptions {
+                        params: MountParams::parse(invalid.into()).expect("parsed mount option"),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(_) => panic!("expected EINVAL for {}", String::from_utf8_lossy(invalid)),
+                    Err(e) => e,
+                };
+                assert_eq!(err, errno!(EINVAL));
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_casefold_requires_empty_directory() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs_with_options(
+                current_task.kernel(),
+                FileSystemOptions {
+                    params: MountParams::parse(b"casefold".into()).expect("parsed casefold"),
+                    ..Default::default()
+                },
+            )
+            .expect("create casefold tmpfs");
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            // Toggling casefold on an empty directory succeeds in both directions.
+            let dir = root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            assert_eq!(dir.entry.set_casefold(current_task, true), Ok(()));
+            assert!(dir.entry.node.info().casefold);
+            assert_eq!(dir.entry.set_casefold(current_task, false), Ok(()));
+            assert!(!dir.entry.node.info().casefold);
+
+            // Regular file blocks enabling casefold via both `set_casefold` and
+            // `FsNode::update_attributes`, without altering state or entries.
+            let _file = dir
+                .create_node(current_task, "Foo".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Foo");
+            assert_eq!(dir.entry.set_casefold(current_task, true), error!(ENOTEMPTY));
+            assert!(!dir.entry.node.info().casefold);
+            assert_eq!(dir.entry.copy_child_names(), vec!["Foo"]);
+            assert!(
+                dir.lookup_child(current_task, &mut LookupContext::default(), "Foo".into()).is_ok()
+            );
+
+            assert_eq!(
+                dir.entry.node.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
+                    info.casefold = true;
+                    Ok(())
+                }),
+                error!(ENOTEMPTY)
+            );
+            assert!(!dir.entry.node.info().casefold);
+
+            // Unrelated attribute updates remain allowed on a non-empty directory.
+            assert_eq!(
+                dir.entry.node.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
+                    info.chmod(mode!(IFDIR, 0o750));
+                    Ok(())
+                }),
+                Ok(())
+            );
+
+            // Removing the file allows enabling casefold; adding a file then blocks disabling it.
+            dir.unlink(
+                current_task,
+                "Foo".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink Foo");
+            assert_eq!(dir.entry.set_casefold(current_task, true), Ok(()));
+            assert!(dir.entry.node.info().casefold);
+
+            let _file2 = dir
+                .create_node(current_task, "Bar".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Bar");
+            assert_eq!(dir.entry.set_casefold(current_task, false), error!(ENOTEMPTY));
+            assert!(dir.entry.node.info().casefold);
+            assert_eq!(dir.entry.copy_child_names(), vec!["Bar"]);
+            assert!(
+                dir.lookup_child(current_task, &mut LookupContext::default(), "bar".into()).is_ok()
+            );
+
+            assert_eq!(
+                dir.entry.node.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
+                    info.casefold = false;
+                    Ok(())
+                }),
+                error!(ENOTEMPTY)
+            );
+            assert!(dir.entry.node.info().casefold);
+
+            dir.unlink(
+                current_task,
+                "Bar".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink Bar");
+            root.unlink(current_task, "dir".into(), UnlinkKind::Directory, DirectoryMode::AllowAny)
+                .expect("rmdir dir");
+
+            // Subdirectory blocks both enabling and disabling casefold, while remaining removable.
+            let parent = root
+                .create_node(current_task, "parent".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create parent");
+            let _sub = parent
+                .create_node(current_task, "Sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create Sub");
+            assert_eq!(parent.entry.set_casefold(current_task, true), error!(ENOTEMPTY));
+            assert!(!parent.entry.node.info().casefold);
+            assert_eq!(parent.entry.copy_child_names(), vec!["Sub"]);
+
+            parent
+                .unlink(current_task, "Sub".into(), UnlinkKind::Directory, DirectoryMode::AllowAny)
+                .expect("rmdir Sub");
+            assert_eq!(parent.entry.set_casefold(current_task, true), Ok(()));
+            assert!(parent.entry.node.info().casefold);
+
+            let _sub2 = parent
+                .create_node(current_task, "Sub2".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create Sub2");
+            assert_eq!(parent.entry.set_casefold(current_task, false), error!(ENOTEMPTY));
+            assert!(parent.entry.node.info().casefold);
+            assert_eq!(parent.entry.copy_child_names(), vec!["Sub2"]);
+
+            parent
+                .unlink(current_task, "sub2".into(), UnlinkKind::Directory, DirectoryMode::AllowAny)
+                .expect("rmdir Sub2");
+            root.unlink(
+                current_task,
+                "parent".into(),
+                UnlinkKind::Directory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("rmdir parent");
         })
         .await;
     }

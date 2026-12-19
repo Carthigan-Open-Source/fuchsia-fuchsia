@@ -638,6 +638,9 @@ impl Environment {
                 synchronized: entry.synchronized,
                 allow_sync_calls: entry.allow_sync_calls,
                 state,
+                suspended: entry.suspended,
+                num_sleeping_requests: entry.num_sleeping_requests,
+                num_wake_requests: entry.num_wake_requests,
                 destroy_context,
                 destroy_user_initiated: entry
                     .has_destroy_user_initiated
@@ -925,6 +928,12 @@ pub struct DispatcherDumpEntry {
     pub allow_sync_calls: bool,
     /// Current lifecycle state of the dispatcher.
     pub state: DispatcherState,
+    /// Whether the dispatcher is currently suspended.
+    pub suspended: bool,
+    /// Number of deferred requests currently in the sleep queue.
+    pub num_sleeping_requests: usize,
+    /// Number of triggered wake-vector requests currently in the wake queue.
+    pub num_wake_requests: usize,
     /// Name of the dispatcher that initiated destruction, if `Destroy` was called.
     pub destroy_context: String,
     /// Whether `Destroy` was user-initiated (`true`) or environment-initiated (`false`).
@@ -944,4 +953,57 @@ pub struct ThreadDumpEntry {
     pub name: String,
     /// Scheduler role of the thread pool that spawned this thread.
     pub scheduler_role: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libasync_dispatcher::AsAsyncDispatcherRef;
+    use std::sync::mpsc;
+
+    #[test]
+    fn dump_all_dispatchers_reports_suspend_and_sleep_queue() {
+        const DISPATCHER_NAME: &str = "dump_suspend_test";
+        test::with_driver_dispatcher(
+            DISPATCHER_NAME,
+            |_env, builder| builder,
+            |driver, dispatcher| {
+                let find_entry = || {
+                    Environment
+                        .dump_all_dispatchers()
+                        .into_iter()
+                        .find(|entry| entry.name == DISPATCHER_NAME)
+                        .expect("expected test dispatcher in dump")
+                };
+
+                let running = find_entry();
+                assert!(!running.suspended);
+                assert_eq!(running.num_sleeping_requests, 0);
+                assert_eq!(running.num_wake_requests, 0);
+
+                let (suspend_tx, suspend_rx) = mpsc::channel();
+                driver.driver_suspend(SuspendCompleter::new(move || suspend_tx.send(()).unwrap()));
+                suspend_rx.recv().unwrap();
+
+                let (task1_tx, task1_rx) = mpsc::channel();
+                let (task2_tx, task2_rx) = mpsc::channel();
+                dispatcher.post_task_sync(move |_| task1_tx.send(()).unwrap()).unwrap();
+                dispatcher.post_task_sync(move |_| task2_tx.send(()).unwrap()).unwrap();
+
+                let suspended = find_entry();
+                assert!(suspended.suspended);
+                assert_eq!(suspended.num_sleeping_requests, 2);
+                assert_eq!(suspended.num_wake_requests, 0);
+
+                driver.driver_resume();
+                task1_rx.recv().unwrap();
+                task2_rx.recv().unwrap();
+
+                let resumed = find_entry();
+                assert!(!resumed.suspended);
+                assert_eq!(resumed.num_sleeping_requests, 0);
+                assert_eq!(resumed.num_wake_requests, 0);
+            },
+        );
+    }
 }

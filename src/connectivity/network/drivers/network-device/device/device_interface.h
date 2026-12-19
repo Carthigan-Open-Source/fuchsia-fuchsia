@@ -149,7 +149,7 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
   // Called by the session when it's no longer running. If the dead session has any outstanding
   // buffers with the device implementation, it'll be kept until all the buffers
   // are safely returned and we own all the buffers again.
-  void NotifyDeadSession();
+  void NotifyDeadSession() __TA_EXCLUDES(rx_lock_, control_lock_);
 
   // FIDL protocol implementation.
   void GetInfo(GetInfoCompleter::Sync& completer) override;
@@ -352,7 +352,7 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
   void PruneDeadSession() __TA_REQUIRES_SHARED(control_lock_);
   // Once |PruneDeadSession| has confirmed all resources have been released, it calls into this
   // to remove the session and continues teardown.
-  void RemoveDeadSession() __TA_EXCLUDES(rx_lock_) __TA_EXCLUDES(control_lock_);
+  void RemoveDeadSession() __TA_EXCLUDES(rx_lock_, tx_lock_, control_lock_);
   // Notifies all sessions that the transmit queue has available spots to take in transmit frames.
   void NotifyTxQueueAvailable() __TA_REQUIRES_SHARED(control_lock_);
 

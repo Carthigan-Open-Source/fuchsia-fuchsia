@@ -193,6 +193,26 @@ class ClosableEndpoint : public fake_usb_endpoint::FakeEndpoint {
       local_binding->Unbind();
     }
   }
+
+  void set_register_vmo_limit(std::optional<size_t> limit) {
+    std::lock_guard<std::mutex> guard(lock_);
+    register_vmo_limit_ = limit;
+  }
+
+  void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
+    std::optional<size_t> limit;
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      limit = register_vmo_limit_;
+    }
+    if (limit.has_value() && request.vmo_ids().size() > *limit) {
+      request.vmo_ids().resize(*limit);
+    }
+    fake_usb_endpoint::FakeEndpoint::RegisterVmos(request, completer);
+  }
+
+ private:
+  std::optional<size_t> register_vmo_limit_;
 };
 
 class FakeUsbFunction
@@ -238,6 +258,31 @@ class FakeUsbFunction
     completer.Reply(fit::ok(std::move(response)));
   }
 
+  void ConfigureEndpoint(
+      fidl::Request<fuchsia_hardware_usb_function::UsbFunction::ConfigureEndpoint>& request,
+      fidl::internal::NaturalCompleter<
+          fuchsia_hardware_usb_function::UsbFunction::ConfigureEndpoint>::Sync& completer)
+      override {
+    zx_status_t status = ZX_OK;
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      auto it = configure_endpoint_status_.find(request.endpoint_address());
+      if (it != configure_endpoint_status_.end()) {
+        status = it->second;
+      }
+    }
+    if (status != ZX_OK) {
+      completer.Reply(fit::as_error(status));
+      return;
+    }
+    Base::ConfigureEndpoint(request, completer);
+  }
+
+  void SetConfigureEndpointStatus(uint8_t ep_addr, zx_status_t status) {
+    std::lock_guard<std::mutex> guard(lock_);
+    configure_endpoint_status_[ep_addr] = status;
+  }
+
   fidl::ClientEnd<fuchsia_hardware_usb_function::UsbFunctionInterface> TakeInterface() {
     std::lock_guard<std::mutex> guard(lock_);
     return std::move(interface_);
@@ -258,6 +303,7 @@ class FakeUsbFunction
   std::vector<uint8_t> configuration_;
   fidl::ClientEnd<fuchsia_hardware_usb_function::UsbFunctionInterface> interface_;
   fit::callback<void()> on_configure_;
+  std::map<uint8_t, zx_status_t> configure_endpoint_status_;
 };
 
 class Environment : public fdf_testing::Environment {
@@ -1575,13 +1621,44 @@ TEST_F(UsbCdcTest, SetConfiguredFalseClearsPendingNotification) {
 TEST_F(UsbCdcTest, SpeedNotificationCopiesSuccessfullyWhenRequestRecycled) {
   StartNetworkDevice();
 
+  // Configure first to allocate interrupt requests and drain the initial two notifications.
+  fidl::Result init_result = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(init_result.is_ok()) << init_result.error_value().FormatDescription();
+
+  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
+      [&]() {
+        bool ready = false;
+        driver_test_.RunInEnvironmentTypeContext([&ready](Environment& env) {
+          ready = (env.fake_usb_fidl_.fake_endpoint(kIntrEp).pending_request_count() == 2);
+        });
+        return ready;
+      },
+      zx::duration::infinite()));
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    auto& fake_ep = env.fake_usb_fidl_.fake_endpoint(kIntrEp);
+    fake_ep.RequestComplete(ZX_OK, sizeof(usb_cdc_notification_t));
+    fake_ep.RequestComplete(ZX_OK, sizeof(usb_cdc_speed_change_notification_t));
+  });
+  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
+      [&]() {
+        bool ready = false;
+        driver_test_.RunInDriverContext([&ready](UsbCdcFunction& driver) {
+          ready = (driver.GetInFlightInterruptCountForTesting() == 0u);
+        });
+        return ready;
+      },
+      zx::duration::infinite()));
+
   // Prepare requests in intr_ep_ with a stale size of 8 (simulating recycling requests
   // previously used for network_notification).
   driver_test_.RunInDriverContext([](UsbCdcFunction& driver) {
     UsbCdcTestHelper::PrepareRecycledInterruptRequestsForTesting(driver);
   });
 
-  // SetConfigured(true) calls CdcSendNotifications(), which pops:
+  // Soft-reset SetConfigured(true) calls CdcSendNotifications(), which pops:
   // - req (network_notification) which resets size to 0 via req->clear_buffers()
   // - req2 (speed_notification) which resets size to 0 via req2->clear_buffers()
   fidl::Result result = function_client_->SetConfigured({{
@@ -1693,6 +1770,229 @@ TEST_F(UsbCdcTest, StopWithInFlightTxConsumesSubsequentUsbCompletionWithoutError
   };
   ASSERT_NO_FATAL_FAILURE(
       ExecuteMockNetworkTransaction(kBufferId2, sizeof(data), ZX_OK, complete_both_usb_requests));
+}
+
+TEST_F(UsbCdcTest, VmosRegisteredOnlyWhileConfiguredAndDataActive) {
+  StartNetworkDevice();
+
+  // Before SetConfigured(true): 0 VMOs registered on all endpoints.
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+  });
+
+  // SetConfigured(true) registers only interrupt endpoint VMOs; bulk stays 0 while alt=0.
+  fidl::Result cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_ok()) << cfg.error_value().FormatDescription();
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(),
+              static_cast<size_t>(INTR_COUNT));
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+  });
+
+  // SetInterface(data, alt=1) registers bulk IN and bulk OUT VMOs.
+  fidl::Result iface_on = function_client_->SetInterface({{
+      .interface = kDataInterface,
+      .alt_setting = 1,
+  }});
+  ASSERT_TRUE(iface_on.is_ok()) << iface_on.error_value().FormatDescription();
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(),
+              static_cast<size_t>(INTR_COUNT));
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(),
+              UsbCdcFunction::kTxDepth);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(),
+              UsbCdcFunction::kRxDepth);
+  });
+
+  // SetInterface(data, alt=0) unregisters bulk VMOs while keeping interrupt VMOs registered.
+  fidl::Result iface_off = function_client_->SetInterface({{
+      .interface = kDataInterface,
+      .alt_setting = 0,
+  }});
+  ASSERT_TRUE(iface_off.is_ok()) << iface_off.error_value().FormatDescription();
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(),
+              static_cast<size_t>(INTR_COUNT));
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+  });
+
+  // Re-enable alt=1, then soft reset SetConfigured(true -> true): bulk VMOs are unpinned.
+  iface_on = function_client_->SetInterface({{
+      .interface = kDataInterface,
+      .alt_setting = 1,
+  }});
+  ASSERT_TRUE(iface_on.is_ok()) << iface_on.error_value().FormatDescription();
+  cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_ok()) << cfg.error_value().FormatDescription();
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(),
+              static_cast<size_t>(INTR_COUNT));
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+  });
+
+  // SetConfigured(false) unregisters all VMOs (including interrupt).
+  fidl::Result uncfg = function_client_->SetConfigured({{
+      .configured = false,
+      .speed = fdescriptor::UsbSpeed::kUndefined,
+  }});
+  ASSERT_TRUE(uncfg.is_ok()) << uncfg.error_value().FormatDescription();
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+  });
+
+  // Re-configuring and enabling data interface works end-to-end.
+  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
+  constexpr uint32_t kBufferId = 301;
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(4096, 0, &vmo));
+  uint8_t data[] = {0x11, 0x22, 0x33, 0x44};
+  ASSERT_OK(vmo.write(data, 0, sizeof(data)));
+  fdf::Arena arena(kArenaTag);
+  auto prepare_result = net_impl_client_.buffer(arena)->PrepareVmo(kVmoId, std::move(vmo));
+  ASSERT_OK(prepare_result.status());
+  ASSERT_OK(prepare_result->s);
+  ASSERT_NO_FATAL_FAILURE(ExecuteMockNetworkTransaction(kBufferId, sizeof(data), ZX_OK, [&]() {
+    driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
+      env.fake_usb_fidl_.fake_endpoint(kBulkInEp).RequestComplete(ZX_OK, sizeof(data));
+    });
+  }));
+
+  // Also exercise one RX completion after reconnecting.
+  constexpr uint32_t kRxBufferId = 302;
+  auto rx_completed = std::make_shared<libsync::Completion>();
+  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
+    env.fake_ifc_.set_on_complete_rx([rx_completed]() { rx_completed->Signal(); });
+  });
+  fnetdev::wire::RxSpaceBuffer rx_space{
+      .id = kRxBufferId,
+      .region = {.vmo = kVmoId, .offset = 64, .length = 256},
+  };
+  ASSERT_OK(
+      net_impl_client_.buffer(arena)
+          ->QueueRxSpace(fidl::VectorView<fnetdev::wire::RxSpaceBuffer>::FromExternal(&rx_space, 1))
+          .status());
+  driver_test_.RunInDriverContext([](UsbCdcFunction&) {});
+  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
+    env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, sizeof(data));
+  });
+  ASSERT_OK(rx_completed->Wait(zx::time::infinite()));
+  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
+    auto rx_buf = env.fake_ifc_.PopCompleteRx();
+    ASSERT_TRUE(rx_buf.has_value());
+    ASSERT_EQ(rx_buf->data().size(), 1u);
+    EXPECT_EQ(rx_buf->data()[0].id(), kRxBufferId);
+    EXPECT_EQ(rx_buf->data()[0].length(), sizeof(data));
+  });
+
+  // Direct StopDriver() while configured and data-active must unpin all three endpoints.
+  ASSERT_OK(driver_test_.StopDriver().status_value());
+  driver_stopped_ = true;
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+  });
+}
+
+TEST_F(UsbCdcTest, AddRequestsRollbackAndPartialAllocation) {
+  StartNetworkDevice();
+
+  // 1. SetConfigured(true) rolls back if intr_ep_ allocates fewer than 2 requests.
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.fake_usb_fidl_.fake_endpoint(kIntrEp).set_register_vmo_limit(1);
+  });
+  fidl::Result cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_error());
+  ASSERT_TRUE(cfg.error_value().is_domain_error());
+  EXPECT_EQ(cfg.error_value().domain_error(), ZX_ERR_NO_MEMORY);
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(), 0u);
+    // Partial allocation >= 2 succeeds under memory pressure.
+    env.fake_usb_fidl_.fake_endpoint(kIntrEp).set_register_vmo_limit(3);
+  });
+
+  cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_ok()) << cfg.error_value().FormatDescription();
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(), 3u);
+    env.fake_usb_fidl_.fake_endpoint(kIntrEp).set_register_vmo_limit(std::nullopt);
+  });
+
+  // 2. SetInterface(alt=1) rolls back both bulk endpoints if bulk_in_ep_ allocates 0 requests.
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).set_register_vmo_limit(4);
+    env.fake_usb_fidl_.fake_endpoint(kBulkInEp).set_register_vmo_limit(0);
+  });
+  fidl::Result iface = function_client_->SetInterface({{
+      .interface = kDataInterface,
+      .alt_setting = 1,
+  }});
+  ASSERT_TRUE(iface.is_error());
+  ASSERT_TRUE(iface.error_value().is_domain_error());
+  EXPECT_EQ(iface.error_value().domain_error(), ZX_ERR_NO_MEMORY);
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    // Partial bulk allocation (> 0 on both endpoints) succeeds and queues available RX requests.
+    env.fake_usb_fidl_.fake_endpoint(kBulkInEp).set_register_vmo_limit(4);
+  });
+
+  iface = function_client_->SetInterface({{
+      .interface = kDataInterface,
+      .alt_setting = 1,
+  }});
+  ASSERT_TRUE(iface.is_ok()) << iface.error_value().FormatDescription();
+  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
+      [&]() {
+        bool ready = false;
+        driver_test_.RunInEnvironmentTypeContext([&ready](Environment& env) {
+          ready = (env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).pending_request_count() == 4u);
+        });
+        return ready;
+      },
+      zx::duration::infinite()));
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 4u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 4u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).pending_request_count(), 4u);
+    env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).set_register_vmo_limit(std::nullopt);
+    env.fake_usb_fidl_.fake_endpoint(kBulkInEp).set_register_vmo_limit(std::nullopt);
+  });
+
+  // 3. Soft-reset ConfigureEndpoint(intr) failure must unpin intr_ep_ VMOs.
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.fake_usb_fidl_.SetConfigureEndpointStatus(kIntrEp, ZX_ERR_INTERNAL);
+  });
+  cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_error());
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kIntrEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_fidl_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    env.fake_usb_fidl_.SetConfigureEndpointStatus(kIntrEp, ZX_OK);
+  });
 }
 
 }  // namespace

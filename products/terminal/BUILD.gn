@@ -19,8 +19,6 @@ common_bazel_inputs = [
   "//src/developer/build_info/testing:fake-build-info.bazel_input",
   "//src/diagnostics/archivist:archivist-for-embedding.bazel_input",
   "//src/testing/fidl/intl_property_manager:intl_property_manager.bazel_input",
-  "//src/fonts:fonts_hermetic_for_test.bazel_input",
-  "//src/fonts:fonts_configurable_for_test.bazel_input",
   "//src/media/codec:codec_factory_for_test.bazel_input",
   "//src/ui/testing/test_ui_stack:flatland-scene-manager-test-ui-stack.bazel_input",
   "//src/ui/testing/test_ui_stack:test-ui-stack.bazel_input",

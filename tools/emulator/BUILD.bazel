@@ -80,6 +80,7 @@ go_library(
         "//src/bringup/bin/console-launcher/qemu-tests:__pkg__",
         "//src/connectivity/network/testing/conformance/emulator:__pkg__",
         "//src/devices/block/drivers/ufs/test/e2e:__pkg__",
+        "//src/devices/usb/drivers/xhci/tests/e2e:__pkg__",
         "//src/recovery/simulator:__pkg__",
         "//src/tests:__subpackages__",
         "//third_party/network-conformance/orchestrator:__pkg__",

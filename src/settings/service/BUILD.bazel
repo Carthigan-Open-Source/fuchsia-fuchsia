@@ -25,6 +25,17 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# `bazel2gn` does not translate `filegroup`.
+# @bazel2gn:skip
+filegroup(
+    name = "shared_testdata_configs",
+    srcs = [
+        "src/tests/testdata/display_configuration.json",
+        "src/tests/testdata/interface_configuration.json",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
 icu_rustc_library(
     name = "lib",
     srcs = [

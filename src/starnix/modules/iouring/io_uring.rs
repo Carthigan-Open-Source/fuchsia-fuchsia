@@ -14,9 +14,9 @@ use starnix_core::mm::{
     PAGE_SIZE, ProtectionFlags,
 };
 use starnix_core::task::CurrentTask;
-use starnix_core::vfs::socket::syscalls::{
-    MsgHdr, MsgHdrPtr, MsgHdrRef, WithAlternateBuffer, recvmsg_impl, sys_recvfrom, sys_sendmsg,
-    sys_sendto,
+use starnix_core::vfs::socket::{
+    MsgHdr, MsgHdrPtr, MsgHdrRef, WithAlternateBuffer, recvfrom_impl, recvmsg_impl, sendmsg_impl,
+    sendto_impl,
 };
 use starnix_core::vfs::syscalls::{
     do_pread, do_pwrite, do_read as vfs_do_read, do_readv, do_write as vfs_do_write, do_writev,
@@ -935,7 +935,7 @@ impl IoUringFileObject {
                 if entry.ioprio != 0 {
                     return error!(EINVAL);
                 }
-                sys_sendmsg(
+                sendmsg_impl(
                     current_task,
                     entry.fd(),
                     MsgHdrPtr::new(entry.address()),
@@ -1054,7 +1054,7 @@ impl IoUringFileObject {
                 if entry.ioprio != 0 {
                     return error!(EINVAL);
                 }
-                sys_sendto(
+                sendto_impl(
                     current_task,
                     entry.fd(),
                     entry.address(),
@@ -1072,7 +1072,7 @@ impl IoUringFileObject {
                 if entry.ioprio != 0 {
                     return error!(EINVAL);
                 }
-                sys_recvfrom(
+                recvfrom_impl(
                     current_task,
                     entry.fd(),
                     entry.address(),

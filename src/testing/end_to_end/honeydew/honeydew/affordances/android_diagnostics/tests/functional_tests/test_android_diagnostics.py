@@ -5,6 +5,7 @@
 
 import pathlib
 import tempfile
+import typing
 import zipfile
 
 import fuchsia_base_test
@@ -16,14 +17,13 @@ from mobly import asserts, test_runner
 class AndroidDiagnosticsAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
     """AndroidDiagnostics affordance tests."""
 
-    dut: android_device.AndroidDevice
-
     async def setup_class(self) -> None:
         """setup_class is called once before running tests."""
         await super().setup_class()
         asserts.assert_is_instance(self.dut, android_device.AndroidDevice)
+        android_dut = typing.cast(android_device.AndroidDevice, self.dut)
         self.diagnostics: android_diagnostics.AndroidDiagnostics = (
-            self.dut.diagnostics
+            android_dut.diagnostics
         )
         asserts.assert_is_instance(
             self.diagnostics, android_diagnostics.AndroidDiagnostics

@@ -2,7 +2,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -12,10 +24,80 @@ rustc_test(
     crate_name = "attributed_logging_e2e_test",
     crate_root = "e2e-test.rs",
     edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component-test",
         "//src/sys/lib/component-events",
     ],
+)
+
+fx_packaged_binary(
+    name = "e2e-bin_packaged_bin",
+    testonly = True,
+    binary = ":e2e-bin",
+    binary_name = "attributed_logging_e2e_test",
+)
+
+fx_component_manifest(
+    name = "e2e-test-manifest",
+    testonly = True,
+    component_name = "e2e-test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/lib/fuchsia-component-test:meta/nested_component_manager.shard",
+        "//src/sys/test_runners/rust:next-vdso.shard.cml",
+    ],
+    manifest = "meta/e2e-test.cml",
+)
+
+fx_test_component(
+    name = "e2e-test",
+    compiled_manifest = ":e2e-test-manifest",
+    deps = [":e2e-bin_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "e2e-root-component-manifest",
+    testonly = True,
+    component_name = "e2e-root",
+    includes = [
+        "//src/sys/component_manager/tests:meta/elf_runner_and_environment.shard",
+    ],
+    manifest = "meta/e2e-root.cml",
+)
+
+fx_component(
+    name = "e2e-root-component",
+    testonly = True,
+    compiled_manifest = ":e2e-root-component-manifest",
+)
+
+fx_package(
+    name = "attributed-logging-test_package",
+    package_name = "attributed-logging-test",
+    components = [
+        ":e2e-root-component",
+        "//src/diagnostics/archivist:archivist-for-embedding-bundle",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/sys/component_manager:component-manager-realm-builder-debug-cmp",
+        "//src/sys/component_manager/tests/attributed_logging/components:empty-component",
+        "//src/sys/component_manager/tests/attributed_logging/components:offers-to-children-unavailable",
+        "//src/sys/component_manager/tests/attributed_logging/components:offers-to-children-unavailable-but-optional",
+        "//src/sys/component_manager/tests/attributed_logging/components:optional-use-from-void-component",
+        "//src/sys/component_manager/tests/attributed_logging/components:optional-use-unoffered-component",
+        "//src/sys/component_manager/tests/attributed_logging/components:reader",
+        "//src/sys/component_manager/tests/attributed_logging/components:routing-tests",
+        "//src/sys/component_manager/tests/attributed_logging/components:use-unoffered-component",
+        "//src/sys/component_manager/tests/attributed_logging/components:without-use",
+    ],
+    test_components = [":e2e-test"],
+)
+
+fx_test(
+    name = "attributed-logging-test",
+    package = ":attributed-logging-test_package",
 )

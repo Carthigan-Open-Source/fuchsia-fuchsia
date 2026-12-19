@@ -263,7 +263,7 @@ group("bt_transport_uart_driver") {
 }
 
 group("bus_pci_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/pci/drivers/pci:bus-pci-package" ]
+  deps = []
 }
 
 group("realtek_8211f_driver") {
@@ -283,7 +283,7 @@ group("fake_battery_driver") {
 }
 
 group("fake_power_sensor") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/testing/fake-powersensor:fake_power_sensor_package" ]
+  deps = []
 }
 
 group("fake_display_stack_host") {
@@ -306,7 +306,7 @@ group("cqhci_driver") {
 }
 
 group("ufs_pci_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pci-package" ]
+  deps = []
 }
 
 group("ufs_pdev_driver") {
@@ -465,7 +465,7 @@ group("gce_netboot_fetcher") {
 }
 
 group("netsvc") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/netsvc:package" ]
+  deps = []
 }
 
 group("kernel_args_eng") {
@@ -686,10 +686,7 @@ group("common_standard") {
     ":global_metrics_registry_pb",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
-    "//bundles/assembly/bazel_inputs/src/diagnostics/persistence:diagnostics-persistence",
-    "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
     "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
-    "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
   ]
 }
 
@@ -709,8 +706,7 @@ group("standard_eng") {
 }
 
 group("standard_userdebug_and_eng") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect" ]
+  deps = []
 }
 
 group("memory_monitor") {
@@ -730,6 +726,10 @@ group("memory_monitor2") {
 }
 
 group("memory_monitor_page_refaults") {
+  deps = []
+}
+
+group("archivist_log_storage") {
   deps = []
 }
 
@@ -871,7 +871,6 @@ group("hvdcp_opti_support") {
 group("testing_support_bootstrap") {
   testonly = true
   deps = [
-    "//bundles/assembly/bazel_inputs/src/sys/run_test_suite:package",
     "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg_for_bootstrap",
   ]
 }
@@ -923,7 +922,7 @@ group("fshost_storage") {
 }
 
 group("fshost_storage_host_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_storage_host_gpt_fvm_minfs") {
@@ -939,7 +938,7 @@ group("fshost_storage_host_fvm_minfs") {
 }
 
 group("fshost_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_gpt_fvm_minfs") {
@@ -955,7 +954,7 @@ group("fshost_fvm") {
 }
 
 group("fshost_fvm_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_provision_fxfs") {
@@ -967,7 +966,7 @@ group("fshost_fvm_minfs") {
 }
 
 group("fshost_fvm_minfs_migration") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_fvm_f2fs") {
@@ -1021,11 +1020,11 @@ group("virtualization_support") {
 }
 
 group("vsock_service") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service" ]
+  deps = []
 }
 
 group("vsock_service_bootstrap") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service" ]
+  deps = []
 }
 
 group("socket-proxy-enabled") {
@@ -1157,14 +1156,11 @@ group("media_codecs") {
 
 group("video_development_support") {
   testonly = true
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/media/codec/examples:encode-file" ]
+  deps = []
 }
 
 group("display_driver_development_tools") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/graphics/display/bin/display-tool",
-  ]
+  deps = []
 }
 
 group("media_sessions") {
@@ -1261,7 +1257,7 @@ group("sensors_framework_eng") {
 }
 
 group("brightness_manager") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/ui/bin/brightness_manager:brightness_manager_pkg" ]
+  deps = []
 }
 
 group("legacy_power_framework") {
@@ -1298,7 +1294,7 @@ group("power_test_platform_drivers") {
 }
 
 group("power_framework_development_support") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/tools/cli:package" ]
+  deps = []
 }
 
 group("example_assembly_bundle") {
@@ -1458,7 +1454,12 @@ group("gnss") {
 }
 
 group("resources") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/diagnostics/sampler:default-config",
-  ]
+  deps = [ ":sampler_default_config" ]
+}
+
+bazel_input_file("sampler_default_config") {
+  generator = "//src/diagnostics/config/sampler:default-config"
+  outputs =
+      [ get_label_info("//src/diagnostics/config/sampler:default-config",
+                       "target_gen_dir") + "/default_sampler_config.json5" ]
 }

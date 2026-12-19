@@ -38,17 +38,45 @@ type Finding struct {
 	// If omitted, Endline is assumed to be equal to StartLine.
 	EndLine int `json:"end_line"`
 
-	// Col is the index of the first character within StartLine that the finding
-	// applies to (1-indexed, inclusive).
+	// Col is the 1-indexed inclusive UTF-8 byte offset within Line that the
+	// finding applies to.
 	//
 	// If omitted, the finding will apply to the entire line.
 	Col int `json:"col"`
 
-	// EndCol is the index of the last character within EndLine that the
-	// finding applies to (1-indexed, exclusive).
+	// EndCol is the 1-indexed exclusive UTF-8 byte offset within EndLine that
+	// the finding applies to.
 	EndCol int `json:"end_col"`
 
 	// Replacements is a list of possible strings that could replace the text
-	// highlighted by the finding.
+	// highlighted by the finding. Mutually exclusive with Edits.
 	Replacements []string `json:"replacements"`
+
+	// Edits is a list of non-overlapping text edits within Path representing a
+	// single atomic fix, corresponding to shac's `shac.edit()` API. Mutually
+	// exclusive with Replacements.
+	Edits []Edit `json:"edits,omitempty"`
+}
+
+// Edit represents a single text replacement at a specific span within the
+// finding's file.
+type Edit struct {
+	// Line is the starting line of the edit (1-indexed, inclusive).
+	// If omitted, the edit applies to the entire file.
+	Line int `json:"line,omitempty"`
+
+	// EndLine is the ending line of the edit (1-indexed, inclusive).
+	// If omitted, assumed to be equal to Line.
+	EndLine int `json:"end_line,omitempty"`
+
+	// Col is the 1-indexed inclusive UTF-8 byte offset within Line.
+	// If omitted, the edit applies to whole lines.
+	Col int `json:"col,omitempty"`
+
+	// EndCol is the 1-indexed exclusive UTF-8 byte offset within EndLine.
+	EndCol int `json:"end_col,omitempty"`
+
+	// Replacement is the text to replace the span with (may be empty for
+	// deletions).
+	Replacement string `json:"replacement"`
 }

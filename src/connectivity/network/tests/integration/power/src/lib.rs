@@ -33,18 +33,18 @@ use fidl_test_sagcontrol as fsagcontrol;
 use fidl_test_suspendcontrol as ftest_suspendcontrol;
 use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_component::server::{ServiceFs, ServiceFsDir, ServiceObj};
+use futures::channel::mpsc;
 use futures::future::OptionFuture;
 use futures::stream::FusedStream;
-use futures::{
-    AsyncReadExt as _, AsyncWriteExt as _, FutureExt as _, Stream, StreamExt as _,
-    TryStreamExt as _,
-};
+use futures::{AsyncReadExt as _, AsyncWriteExt as _, FutureExt as _, Stream, StreamExt as _};
 use log::info;
 use net_declare::{fidl_subnet, net_ip_v4, std_socket_addr_v6};
+use net_types::Witness as _;
+use net_types::ethernet::Mac;
 use net_types::ip::{Ip, IpAddress as _, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
 use netemul::{RealmTcpStream as _, RealmUdpSocket as _};
 use netstack_testing_common::ASYNC_EVENT_NEGATIVE_CHECK_TIMEOUT;
-use netstack_testing_common::constants::ipv6 as ipv6_consts;
+use netstack_testing_common::constants::{eth as eth_consts, ipv6 as ipv6_consts};
 use netstack_testing_common::realms::{
     KnownServiceProvider, Netstack3, NetstackVersion, TestRealmExt as _, TestSandboxExt as _,
 };
@@ -55,7 +55,7 @@ use packet::{
 };
 use packet_formats::ethernet::EthernetFrameLengthCheck;
 use packet_formats::icmp::ndp::options::{NdpOptionBuilder, PrefixInformation};
-use packet_formats::icmp::ndp::{NeighborSolicitation, RouterAdvertisement};
+use packet_formats::icmp::ndp::{NeighborSolicitation, RouterAdvertisement, RouterSolicitation};
 use packet_formats::ip::{IpPacket, IpProto};
 use packet_formats::ipv4::{Ipv4Packet, Ipv4PacketBuilder};
 use packet_formats::testutil::parse_icmp_packet_in_ip_packet_in_ethernet_frame;
@@ -1699,6 +1699,39 @@ async fn suspend_while_handling_alarms(
     superseded_count
 }
 
+/// Waits for `fake-suspend` to enter suspend while servicing any `WakeAlarms`
+/// setup/cancel requests that arrive during `BeforeSuspend`.
+///
+/// Returns the number of `SetAndWait` requests processed before suspend
+/// completed.
+async fn await_suspend_while_handling_alarms(
+    suspend_device: &ftest_suspendcontrol::DeviceProxy,
+    wake_alarms_stream: &mut falarms::WakeAlarmsRequestStream,
+    pending_alarm: &mut Option<PendingWakeAlarm>,
+) -> usize {
+    let mut await_suspend = pin!(suspend_device.await_suspend().fuse());
+    let mut set_and_wait_count = 0;
+    loop {
+        futures::select! {
+            res = await_suspend => {
+                assert_eq!(
+                    res.expect("await_suspend FIDL").expect("await_suspend").state_index,
+                    Some(0),
+                );
+                break;
+            }
+            req = wake_alarms_stream.next() => {
+                let req = req.expect("wake alarms stream ended").expect("WakeAlarms FIDL");
+                if matches!(req, falarms::WakeAlarmsRequest::SetAndWait { .. }) {
+                    set_and_wait_count += 1;
+                }
+                let _: bool = apply_wake_alarms_request(req, pending_alarm);
+            }
+        }
+    }
+    set_and_wait_count
+}
+
 /// Sleeps until `alarm.deadline`, resumes SAG to `Active`, acquires a wake
 /// lease, and replies to `SetAndWait` with that lease.
 async fn wake_for_alarm(
@@ -1733,34 +1766,53 @@ async fn wake_for_alarm(
     let _: Result<(), fidl::Error> = alarm.responder.send(Ok(wake_lease));
 }
 
+async fn wait_for_router_solicitation(tx_frame_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) {
+    async {
+        loop {
+            let data = tx_frame_rx.next().await.expect("TX frame channel closed");
+            if parse_icmp_packet_in_ip_packet_in_ethernet_frame::<Ipv6, _, RouterSolicitation, _>(
+                &data,
+                EthernetFrameLengthCheck::NoCheck,
+                |_| {},
+            )
+            .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    .on_timeout(netstack_testing_common::ASYNC_EVENT_POSITIVE_CHECK_TIMEOUT, || {
+        panic!("timed out waiting for Router Solicitation")
+    })
+    .await;
+}
+
 async fn expect_dad_ns_in_prefix(
-    fake_ep: &netemul::TestFakeEndpoint<'_>,
+    tx_frame_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     prefix: net_types::ip::Subnet<Ipv6Addr>,
 ) -> Ipv6Addr {
-    fake_ep
-        .frame_stream()
-        .try_filter_map(|(data, dropped)| {
-            assert_eq!(dropped, 0);
-            let target = parse_icmp_packet_in_ip_packet_in_ethernet_frame::<
-                Ipv6,
-                _,
-                NeighborSolicitation,
-                _,
-            >(&data, EthernetFrameLengthCheck::NoCheck, |_| {})
-            .ok()
-            .and_then(|(_src_mac, _dst_mac, src_ip, _dst_ip, _ttl, message, _code)| {
+    async {
+        loop {
+            let data = tx_frame_rx.next().await.expect("TX frame channel closed");
+            if let Ok((_src_mac, _dst_mac, src_ip, _dst_ip, _ttl, message, _code)) =
+                parse_icmp_packet_in_ip_packet_in_ethernet_frame::<
+                    Ipv6,
+                    _,
+                    NeighborSolicitation,
+                    _,
+                >(&data, EthernetFrameLengthCheck::NoCheck, |_| {})
+            {
                 let target = *message.target_address();
-                (src_ip == Ipv6::UNSPECIFIED_ADDRESS && prefix.contains(&target)).then_some(target)
-            });
-            futures::future::ok(target)
-        })
-        .try_next()
-        .on_timeout(netstack_testing_common::ASYNC_EVENT_POSITIVE_CHECK_TIMEOUT, || {
-            panic!("timed out waiting for DAD NS in {prefix}")
-        })
-        .await
-        .expect("fake endpoint FIDL error")
-        .expect("fake endpoint stream ended")
+                if src_ip == Ipv6::UNSPECIFIED_ADDRESS && prefix.contains(&target) {
+                    return target;
+                }
+            }
+        }
+    }
+    .on_timeout(netstack_testing_common::ASYNC_EVENT_POSITIVE_CHECK_TIMEOUT, || {
+        panic!("timed out waiting for DAD NS in {prefix}")
+    })
+    .await
 }
 
 fn find_assigned_ipv6_addr(
@@ -1781,9 +1833,10 @@ fn find_assigned_ipv6_addr(
     )
 }
 
-/// Tests end-to-end IPv6 provisioning (link-local DAD, Router Solicitation,
-/// Router Advertisement SLAAC, and global address DAD) while the system
-/// suspends between wake alarms.
+/// Tests end-to-end IPv6 provisioning (link-up while suspended with a status
+/// wake lease baton, link-local DAD, Router Solicitation, Router Advertisement
+/// SLAAC with a delegated RX wake lease, and global address DAD) while the
+/// system suspends between wake alarms.
 #[netstack_test]
 async fn ipv6_provisioning_resumes_from_suspend(name: &str) {
     // Use a 5s RetransTimer in the RA so `BeforeSuspend` has ample headroom to
@@ -1791,6 +1844,7 @@ async fn ipv6_provisioning_resumes_from_suspend(name: &str) {
     // timer heap.
     const RA_RETRANS_TIMER_MS: u32 = 5_000;
 
+    let scope = fasync::Scope::new_with_name("ipv6_provisioning_resumes_from_suspend");
     let sandbox = netemul::TestSandbox::new().expect("failed to create sandbox");
     let (realm, mut wake_alarms_fs) =
         create_power_realm_with_wake_alarms(&sandbox, name, true).await;
@@ -1809,28 +1863,58 @@ async fn ipv6_provisioning_resumes_from_suspend(name: &str) {
         .connect_to_protocol::<fpower_system::ActivityGovernorMarker>()
         .expect("connect to SAG");
 
-    let network = sandbox.create_network(name).await.expect("create network");
-    let fake_ep = network.create_fake_endpoint().expect("create fake endpoint");
-    let endpoint = network.create_endpoint("ep").await.expect("create endpoint");
-    let (if_id, control, _device_control) = endpoint
-        .add_to_stack(
-            &realm,
-            netemul::InterfaceConfig {
-                name: Some("eth".into()),
-                // Disable temporary SLAAC addresses so only one stable global
-                // address undergoes DAD.
-                temporary_addresses: Some(false),
-                ..Default::default()
-            },
+    // Create an initially offline, administratively enabled Ethernet TUN
+    // interface so we can exercise `SetOnlineWithLease` while SAG is suspended
+    // and `DelegateRxLease` on Router Advertisement delivery.
+    let (tun_device, device) =
+        netstack_testing_common::devices::create_tun_device_with(fnet_tun::DeviceConfig {
+            blocking: Some(true),
+            ..Default::default()
+        });
+    let (tun_port, port) = netstack_testing_common::devices::create_eth_tun_port(
+        &tun_device,
+        netstack_testing_common::devices::TUN_DEFAULT_PORT_ID,
+        fnet::MacAddress { octets: eth_consts::MAC_ADDR2.bytes() },
+    )
+    .await;
+    let (tx_frame_tx, mut tx_frame_rx) = mpsc::unbounded::<Vec<u8>>();
+    let tun_device_for_tx = tun_device.clone();
+    let _: fasync::JoinHandle<()> = scope.spawn(async move {
+        loop {
+            let fnet_tun::Frame { data, .. } =
+                tun_device_for_tx.read_frame().await.expect("read_frame FIDL").expect("read_frame");
+            let data = data.expect("TX frame missing data");
+            if tx_frame_tx.unbounded_send(data).is_err() {
+                break;
+            }
+        }
+    });
+
+    let device_control = netstack_testing_common::devices::install_device(&realm, device);
+    let port_id = port.get_info().await.expect("get port info").id.expect("port id");
+    let (admin_control, admin_server) =
+        fidl::endpoints::create_proxy::<fnet_interfaces_admin::ControlMarker>();
+    device_control
+        .create_interface(
+            &port_id,
+            admin_server,
+            fnet_interfaces_admin::Options { name: Some("eth".into()), ..Default::default() },
         )
-        .await
-        .expect("add endpoint to stack");
-    // Allow plenty of Router Solicitation retries so RS never exhausts before
-    // the RA arrives, even if test stalls.
+        .expect("create ethernet interface");
+    let control = finterfaces_ext::admin::Control::new(admin_control);
+    let if_id = control.get_id().await.expect("get interface id");
+
+    // Disable temporary SLAAC addresses so only one stable global address
+    // undergoes DAD, and allow plenty of Router Solicitation retries so RS
+    // never exhausts before the RA arrives, even if test stalls.
     let _: fnet_interfaces_admin::Configuration = control
         .set_configuration(&fnet_interfaces_admin::Configuration {
             ipv6: Some(fnet_interfaces_admin::Ipv6Configuration {
                 ndp: Some(fnet_interfaces_admin::NdpConfiguration {
+                    slaac: Some(fnet_interfaces_admin::SlaacConfiguration {
+                        temporary_address: Some(false),
+                        ..Default::default()
+                    }),
                     router_solicitations: Some(
                         fnet_interfaces_admin::RouterSolicitationConfiguration {
                             max: Some(u8::MAX),
@@ -1846,15 +1930,14 @@ async fn ipv6_provisioning_resumes_from_suspend(name: &str) {
         .await
         .expect("set_configuration FIDL")
         .expect("set_configuration");
+    assert_matches!(control.enable().await, Ok(Ok(true)));
 
     let mut wake_alarms_stream = wake_alarms_fs.next().await.expect("wake alarms connection");
 
     let interfaces_state =
         realm.connect_to_protocol::<fnet_interfaces::StateMarker>().expect("connect to state");
-    let mut if_watcher_state = finterfaces_ext::InterfaceState::<
-        (),
-        finterfaces_ext::DefaultInterest,
-    >::Unknown(if_id.into());
+    let mut if_watcher_state =
+        finterfaces_ext::InterfaceState::<(), finterfaces_ext::DefaultInterest>::Unknown(if_id);
     let mut if_event_stream = pin!(
         finterfaces_ext::event_stream_from_state::<finterfaces_ext::DefaultInterest>(
             &interfaces_state,
@@ -1862,18 +1945,62 @@ async fn ipv6_provisioning_resumes_from_suspend(name: &str) {
         )
         .expect("creating interface event stream")
     );
+    finterfaces_ext::wait_interface_with_id(&mut if_event_stream, &mut if_watcher_state, |iface| {
+        assert!(!iface.properties.online);
+        Some(())
+    })
+    .await
+    .expect("wait initial offline state");
 
-    // Bring up the interface and complete initial link-local DAD + RS #1 while
-    // SAG is Active, servicing WakeAlarms as their deadlines arrive.
-    endpoint.set_link_up(true).await.expect("set link up");
-    assert_matches!(control.enable().await, Ok(Ok(true)));
-
+    // Suspend SAG while the interface is offline.
     let mut pending_alarm: Option<PendingWakeAlarm> = None;
+    let _: usize = suspend_while_handling_alarms(
+        &sagctl,
+        &mut sag_state,
+        &suspend_device,
+        &mut wake_alarms_stream,
+        &mut pending_alarm,
+    )
+    .await;
+    assert!(pending_alarm.is_none(), "no wake alarms should be armed while offline");
+
+    // Bring up the interface while SAG is suspended using a real SAG wake lease
+    // baton (`SetOnlineWithLease`). Netstack3 must hold the baton across link-up,
+    // arm its initial IPv6 DAD/RS wake alarm before `BeforeSuspend` completes,
+    // and then allow SAG to re-enter suspend.
+    let (nic_link_up_lease, resume_res) = futures::future::join(
+        sag.acquire_wake_lease("nic-link-up"),
+        suspend_device.resume(&ftest_suspendcontrol::DeviceResumeRequest::Result(
+            ftest_suspendcontrol::SuspendResult { ..Default::default() },
+        )),
+    )
+    .await;
+    let nic_link_up_lease =
+        nic_link_up_lease.expect("acquire_wake_lease FIDL").expect("acquire_wake_lease");
+    resume_res.expect("fake-suspend resume FIDL").expect("fake-suspend resume");
+    tun_port
+        .set_online_with_lease(true, Some(nic_link_up_lease))
+        .await
+        .expect("set_online_with_lease");
+
+    let _: usize = await_suspend_while_handling_alarms(
+        &suspend_device,
+        &mut wake_alarms_stream,
+        &mut pending_alarm,
+    )
+    .await;
+    let first_alarm =
+        pending_alarm.take().expect("IPv6 DAD/RS wake alarm should be armed after link-up");
+
+    // Wake SAG at the first link-up alarm deadline and complete initial
+    // link-local DAD + RS #1 while servicing any subsequent WakeAlarms.
+    wake_for_alarm(first_alarm, &sagctl, &mut sag_state, &sag, &suspend_device).await;
+
     let link_local_addr = {
         let mut alarm_timer = pin!(OptionFuture::default());
         let mut initial_provisioning = pin!(
             futures::future::join(
-                netstack_testing_common::ndp::wait_for_router_solicitation(&fake_ep),
+                wait_for_router_solicitation(&mut tx_frame_rx),
                 finterfaces_ext::wait_interface_with_id(
                     &mut if_event_stream,
                     &mut if_watcher_state,
@@ -1926,12 +2053,28 @@ async fn ipv6_provisioning_resumes_from_suspend(name: &str) {
     let rs_alarm = pending_alarm.take().expect("RS wake alarm should be armed during suspend");
     wake_for_alarm(rs_alarm, &sagctl, &mut sag_state, &sag, &suspend_device).await;
     for _ in 0..=early_rs_count {
-        netstack_testing_common::ndp::wait_for_router_solicitation(&fake_ep).await;
+        wait_for_router_solicitation(&mut tx_frame_rx).await;
     }
 
-    // Send a Router Advertisement with a SLAAC prefix and non-zero router
-    // lifetime (cancelling further RS wake timers), wait for the global SLAAC
-    // DAD NS, and suspend SAG while global DAD is tentative.
+    // Suspend SAG while the next RS wake alarm is armed, then deliver a Router
+    // Advertisement with a SLAAC prefix and non-zero router lifetime
+    // (cancelling further RS wake timers) while SAG is suspended using a
+    // delegated RX wake lease. Netstack3 must hold the RX wake lease across RA
+    // processing, send the global SLAAC DAD NS, arm the global DAD wake alarm
+    // before `BeforeSuspend` completes, and then allow SAG to re-enter suspend.
+    let _: usize = suspend_while_handling_alarms(
+        &sagctl,
+        &mut sag_state,
+        &suspend_device,
+        &mut wake_alarms_stream,
+        &mut pending_alarm,
+    )
+    .await;
+    let rs_alarm_deadline = pending_alarm
+        .as_ref()
+        .expect("RS wake alarm should be armed during suspend before RA")
+        .deadline;
+
     let ra = RouterAdvertisement::new(
         0,                   /* current_hop_limit */
         false,               /* managed_flag */
@@ -1948,21 +2091,62 @@ async fn ipv6_provisioning_resumes_from_suspend(name: &str) {
         99999, /* preferred_lifetime */
         ipv6_consts::GLOBAL_PREFIX.network(),
     ))];
-    netstack_testing_common::ndp::send_ra(&fake_ep, ra, &options, ipv6_consts::LINK_LOCAL_ADDR)
+    let ra_bytes = netstack_testing_common::ndp::create_message(
+        eth_consts::MAC_ADDR,
+        Mac::from(&Ipv6::ALL_NODES_LINK_LOCAL_MULTICAST_ADDRESS),
+        ipv6_consts::LINK_LOCAL_ADDR,
+        Ipv6::ALL_NODES_LINK_LOCAL_MULTICAST_ADDRESS.get(),
+        ra,
+        &options,
+    )
+    .expect("create Router Advertisement");
+    let (ra_rx_lease, resume_res) = futures::future::join(
+        sag.acquire_wake_lease("nic-rx-ra"),
+        suspend_device.resume(&ftest_suspendcontrol::DeviceResumeRequest::Result(
+            ftest_suspendcontrol::SuspendResult { ..Default::default() },
+        )),
+    )
+    .await;
+    let ra_rx_lease = ra_rx_lease.expect("acquire_wake_lease FIDL").expect("acquire_wake_lease");
+    resume_res.expect("fake-suspend resume FIDL").expect("fake-suspend resume");
+    tun_device
+        .delegate_rx_lease(fhardware_network::DelegatedRxLease {
+            handle: Some(fhardware_network::DelegatedRxLeaseHandle::Eventpair(ra_rx_lease)),
+            hold_until_frame: Some(1),
+            ..Default::default()
+        })
+        .expect("delegate RA RX wake lease");
+    tun_device
+        .write_frame(&fnet_tun::Frame {
+            frame_type: Some(fhardware_network::FrameType::Ethernet),
+            data: Some(ra_bytes.as_ref().to_vec()),
+            port: Some(netstack_testing_common::devices::TUN_DEFAULT_PORT_ID),
+            ..Default::default()
+        })
         .await
-        .expect("send router advertisement");
-    let global_dad_addr = expect_dad_ns_in_prefix(&fake_ep, ipv6_consts::GLOBAL_PREFIX).await;
+        .expect("write_frame FIDL")
+        .expect("write_frame RA");
 
-    let _: usize = suspend_while_handling_alarms(
-        &sagctl,
-        &mut sag_state,
+    let ra_set_and_wait_count = await_suspend_while_handling_alarms(
         &suspend_device,
         &mut wake_alarms_stream,
         &mut pending_alarm,
     )
     .await;
+    assert!(
+        ra_set_and_wait_count > 0,
+        "global DAD wake alarm should be armed after RA processing before re-suspend"
+    );
     let dad_alarm =
         pending_alarm.take().expect("global DAD wake alarm should be armed during suspend");
+    assert!(
+        dad_alarm.deadline > rs_alarm_deadline,
+        "expected global DAD alarm ({:?}) to replace earlier RS alarm ({:?})",
+        dad_alarm.deadline,
+        rs_alarm_deadline,
+    );
+    let global_dad_addr =
+        expect_dad_ns_in_prefix(&mut tx_frame_rx, ipv6_consts::GLOBAL_PREFIX).await;
 
     // While SAG is suspended and the DAD wake alarm has not fired, the global
     // SLAAC address must still be tentative.
@@ -1991,4 +2175,6 @@ async fn ipv6_provisioning_resumes_from_suspend(name: &str) {
     )
     .await;
     assert!(pending_alarm.is_none(), "no wake alarms should remain armed after provisioning");
+
+    scope.cancel().await;
 }

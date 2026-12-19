@@ -314,7 +314,7 @@ def compute_sources_by_owner(
     requested_targets: T.Iterable[str],
     extra_targets_by_owner: dict[TargetWithPlatform, list[str]],
     platform_label: str,
-) -> dict[TargetWithPlatform, list[str]]:
+) -> dict[TargetWithPlatform, set[str]]:
     """Maps each requested Bazel target to the source files it is accountable for.
 
     `buildfiles_genquery` keys all build-file inputs for an action by its
@@ -337,8 +337,8 @@ def compute_sources_by_owner(
     ) = _build_owner_lookup(
         requested_targets, extra_targets_by_owner, platform_label
     )
-    sources_by_owner: dict[TargetWithPlatform, list[str]] = {
-        owner: [] for owner in requested_owners
+    sources_by_owner: dict[TargetWithPlatform, set[str]] = {
+        owner: set() for owner in requested_owners
     }
     for target, sources in source_files.items():
         owner = _resolve_target_owner(
@@ -347,7 +347,7 @@ def compute_sources_by_owner(
             requested_owner_by_qualified,
             extra_target_to_owner_map,
         )
-        sources_by_owner[owner].extend(sources)
+        sources_by_owner[owner].update(sources)
     return sources_by_owner
 
 

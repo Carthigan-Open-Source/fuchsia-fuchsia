@@ -4,6 +4,8 @@
 
 """Unit tests for the cpu diagnostic analysis plugin."""
 
+import pathlib
+import tempfile
 import unittest
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -11,10 +13,14 @@ from unittest.mock import MagicMock, patch
 from cpu import (
     CpuPlugin,
     _analyze_binder_overhead,
+    _analyze_core_utilization_and_rate,
     _analyze_core_utilization_from_average,
     _analyze_core_utilization_from_counters,
+    _parse_cpu_mask_rate_track,
 )
 from plugins import PluginArgumentError
+from tp_shell import PerfettoTraceProcessor
+from trace_writing import fxt
 
 
 class CpuPluginTest(unittest.TestCase):
@@ -381,6 +387,235 @@ class CpuPluginTest(unittest.TestCase):
 
         with self.assertRaisesRegex(PluginArgumentError, "invalid int value"):
             plugin.analyze(["--limit", "abc"], "dummy_trace")
+
+    def test_parse_cpu_mask_rate_track(self) -> None:
+        """Tests parsing 64-bit unsigned CPU bitmasks (including bit 63) from track names."""
+        self.assertEqual(_parse_cpu_mask_rate_track("CpuMask:Rate:15"), 0b1111)
+        self.assertEqual(
+            _parse_cpu_mask_rate_track(f"CpuMask:Rate:{1 << 63}"),
+            1 << 63,
+        )
+        self.assertEqual(
+            _parse_cpu_mask_rate_track(f"CpuMask:Rate:{(1 << 64) - 1}"),
+            (1 << 64) - 1,
+        )
+        for invalid in (
+            "CpuMask:Rate:0",
+            f"CpuMask:Rate:{1 << 64}",
+            "CpuMask:Rate:-1",
+            "CpuMask:Rate:abc",
+            "CpuMask:Freq:15",
+            "Rate:CPU:0",
+        ):
+            with self.subTest(track_name=invalid):
+                self.assertIsNone(_parse_cpu_mask_rate_track(invalid))
+
+    def test_analyze_core_utilization_from_cpu_mask_counters_e2e(self) -> None:
+        """Runs CpuMask + legacy fallback SQL against a real Perfetto trace processor."""
+        builder = fxt.Builder()
+        builder.add_process(0, "kernel")
+        builder.add_thread(0, 1, "cpu-0")
+        builder.add_process(100, "app.cm")
+        builder.add_thread(100, 101, "worker0")
+        builder.add_thread(100, 102, "worker1")
+        builder.add_thread(100, 103, "worker2")
+        builder.add_thread(100, 104, "worker63")
+
+        # Trace window: [0ms, 100ms].
+        # CPUs 0, 1, 2, and 63 each run a worker for 50ms (50% utilization).
+        for cpu_idx, tid in ((0, 101), (1, 102), (2, 103), (63, 104)):
+            builder.add_context_switch(0, cpu_idx, 3, 0, tid, 0, 20)
+            builder.add_context_switch(50_000_000, cpu_idx, 3, tid, 0, 20, 0)
+        builder.add_instant("app", "end", 100_000_000, 100, 101)
+
+        # CpuMask 0b11 (3) covers CPUs 0 and 1 at t=0 (rate=500). At t=50ms,
+        # CPU 1 transitions to 1000 on 0b10 while CPU 0 moves to a separate
+        # overlapping CpuMask 0b01 (1) at rate=800 (verifying overlapping masks
+        # merge chronologically per CPU rather than dropping the second track).
+        # CpuMask (1 << 63) covers CPU 63 at t=0 (rate=900), verifying unsigned
+        # 64-bit counter_id formatting through fxt.Builder and Perfetto.
+        #   CPU 0: 500 for [0, 50ms], 800 for [50ms, 100ms] -> avg=65.0%, min=50.0%, max=80.0%, eff=32.5%
+        #   CPU 1: 500 for [0, 50ms], 1000 for [50ms, 100ms] -> avg=75.0%, min=50.0%, max=100.0%, eff=37.5%
+        #   CPU 63: 900 for [0, 100ms] -> avg=90.0%, min=90.0%, max=90.0%, eff=45.0%
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            0,
+            0,
+            1,
+            args={"Rate": 500, "Freq": 1_000_000, "OPP": 1},
+            counter_id=0b11,
+        )
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            50_000_000,
+            0,
+            1,
+            args={"Rate": 1000, "Freq": 2_000_000, "OPP": 3},
+            counter_id=0b10,
+        )
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            50_000_000,
+            0,
+            1,
+            args={"Rate": 800, "Freq": 1_600_000, "OPP": 2},
+            counter_id=0b01,
+        )
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            0,
+            0,
+            1,
+            args={"Rate": 900, "Freq": 2_400_000, "OPP": 3},
+            counter_id=1 << 63,
+        )
+        # Conflicting legacy Rate on CPU 0 must be ignored when CpuMask:Rate covers CPU 0.
+        builder.add_counter(
+            "kernel:power",
+            "Rate",
+            0,
+            0,
+            1,
+            args={"CPU": 100},
+            counter_id=0,
+        )
+        # Uncovered CPU 2 falls back to legacy Rate=400 -> avg=40.0%, effective_load=20.0%.
+        builder.add_counter(
+            "kernel:power",
+            "Rate",
+            0,
+            0,
+            1,
+            args={"CPU": 400},
+            counter_id=2,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trace_path = pathlib.Path(tmpdir) / "cpu_mask_cpu.fxt"
+            trace_path.write_bytes(builder.to_bytes())
+
+            with PerfettoTraceProcessor(str(trace_path), cache=False) as tp:
+                db_objects = tp.get_tables()
+                section = _analyze_core_utilization_and_rate(tp, db_objects)
+
+        self.assertIsNone(section.error)
+        self.assertEqual(
+            section.results,
+            [
+                {
+                    "cpu": 0,
+                    "running_ms": 50.0,
+                    "running_pct": 50.0,
+                    "avg_rate_pct": 65.0,
+                    "min_rate_pct": 50.0,
+                    "max_rate_pct": 80.0,
+                    "effective_load_pct": 32.5,
+                },
+                {
+                    "cpu": 1,
+                    "running_ms": 50.0,
+                    "running_pct": 50.0,
+                    "avg_rate_pct": 75.0,
+                    "min_rate_pct": 50.0,
+                    "max_rate_pct": 100.0,
+                    "effective_load_pct": 37.5,
+                },
+                {
+                    "cpu": 2,
+                    "running_ms": 50.0,
+                    "running_pct": 50.0,
+                    "avg_rate_pct": 40.0,
+                    "min_rate_pct": 40.0,
+                    "max_rate_pct": 40.0,
+                    "effective_load_pct": 20.0,
+                },
+                {
+                    "cpu": 63,
+                    "running_ms": 50.0,
+                    "running_pct": 50.0,
+                    "avg_rate_pct": 90.0,
+                    "min_rate_pct": 90.0,
+                    "max_rate_pct": 90.0,
+                    "effective_load_pct": 45.0,
+                },
+            ],
+        )
+
+    def test_analyze_core_utilization_cpu_mask_same_timestamp_tiebreaker(
+        self,
+    ) -> None:
+        """Verifies same-timestamp CpuMask samples break ties by counter row order (c.id ASC)."""
+        builder = fxt.Builder()
+        builder.add_process(0, "kernel")
+        builder.add_thread(0, 1, "cpu-0")
+        builder.add_process(100, "app.cm")
+        builder.add_thread(100, 101, "worker0")
+
+        # Trace window: [0ms, 100ms], CPU 0 active for 50ms.
+        builder.add_context_switch(0, 0, 3, 0, 101, 0, 20)
+        builder.add_context_switch(50_000_000, 0, 3, 101, 0, 20, 0)
+        builder.add_instant("app", "end", 100_000_000, 100, 101)
+
+        # Starting sample at t=0 (rate=500). At t=50ms, emit two overlapping
+        # CpuMask samples covering CPU 0 at the exact same timestamp; the later
+        # counter row (rate=900) must deterministically win over the earlier row
+        # (rate=200) via `ORDER BY c.ts, c.id ASC`.
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            0,
+            0,
+            1,
+            args={"Rate": 500, "Freq": 1_000_000, "OPP": 1},
+            counter_id=0b11,
+        )
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            50_000_000,
+            0,
+            1,
+            args={"Rate": 200, "Freq": 400_000, "OPP": 0},
+            counter_id=0b11,
+        )
+        builder.add_counter(
+            "kernel:power",
+            "CpuMask",
+            50_000_000,
+            0,
+            1,
+            args={"Rate": 900, "Freq": 1_800_000, "OPP": 3},
+            counter_id=0b01,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trace_path = pathlib.Path(tmpdir) / "cpu_mask_tie.fxt"
+            trace_path.write_bytes(builder.to_bytes())
+
+            with PerfettoTraceProcessor(str(trace_path), cache=False) as tp:
+                db_objects = tp.get_tables()
+                section = _analyze_core_utilization_and_rate(tp, db_objects)
+
+        self.assertIsNone(section.error)
+        # CPU 0: 500 for [0, 50ms], 900 for [50ms, 100ms] -> avg=70.0%, min=50.0%, max=90.0%.
+        self.assertEqual(
+            section.results,
+            [
+                {
+                    "cpu": 0,
+                    "running_ms": 50.0,
+                    "running_pct": 50.0,
+                    "avg_rate_pct": 70.0,
+                    "min_rate_pct": 50.0,
+                    "max_rate_pct": 90.0,
+                    "effective_load_pct": 35.0,
+                }
+            ],
+        )
 
 
 if __name__ == "__main__":

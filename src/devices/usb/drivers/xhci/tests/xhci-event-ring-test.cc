@@ -14,6 +14,7 @@
 #include <lib/fpromise/promise.h>
 #include <lib/inspect/cpp/inspector.h>
 #include <lib/inspect/cpp/reader.h>
+#include <lib/sync/cpp/completion.h>
 
 #include <array>
 #include <atomic>
@@ -3864,6 +3865,87 @@ TEST_F(SinglePortEventRingHarness, InitialConnectPollReturnsEarlyWhenNoPollableP
   ASSERT_TRUE(RunNextDelayedTask());
   EXPECT_EQ(port1_reads, reads_before_poll);
   EXPECT_EQ(pending_delayed_task_count(), 0u);
+}
+
+TEST_F(EventRingHarness, TransferEventCompletionScopeBlocksWaitForTransferCompletions) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+  struct TransferCompletionState {
+    Endpoint* ep = nullptr;
+    libsync::Completion start_wait;
+    libsync::Completion wait_done;
+    bool callback_ran = false;
+    bool aborted = false;
+    zx_status_t transfer_status = ZX_ERR_INTERNAL;
+  } completion_state;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    completion_state.ep = &state->GetEndpoint(0);
+  }
+
+  TRB* start = trb();
+  TRB trb{};
+  trb.ptr = kFakeTrb;
+  Control::FromTRB(&trb).set_Type(Control::TransferEvent).ToTrb(&trb);
+  auto* evt = static_cast<TransferEvent*>(&trb);
+  evt->set_SlotID(1);
+  evt->set_EndpointID(2);
+  evt->set_CompletionCode(CommandCompletionEvent::Success);
+  evt->set_TransferLength(kFinalTransferLength);
+  AddTRB(trb);
+
+  std::thread waiter([&completion_state] {
+    completion_state.start_wait.Wait();
+    completion_state.ep->WaitForTransferCompletions();
+    completion_state.wait_done.Signal();
+  });
+  auto join_waiter = fit::defer([&completion_state, &waiter] {
+    completion_state.start_wait.Signal();
+    if (waiter.joinable()) {
+      waiter.join();
+    }
+  });
+
+  auto ctx = AllocateContext();
+  ctx->trb = start;
+  std::optional<TestRequest> request;
+  ASSERT_OK(AllocateRequest(&request, 1, zx_system_get_page_size(), 0,
+                            [&completion_state](TestRequest req) {
+                              if (completion_state.aborted) {
+                                return;
+                              }
+                              completion_state.callback_ran = true;
+                              completion_state.transfer_status = req.request()->response.status;
+                              completion_state.start_wait.Signal();
+                              // HandleTransferInterrupt() holds completion
+                              // scope across RequestComplete(); this waits
+                              // until the waiter registers on active > 0, and
+                              // wait_done stays unset until this returns.
+                              completion_state.ep->WaitForTransferCompletionWaiterForTesting();
+                              EXPECT_FALSE(completion_state.wait_done.signaled());
+                            }));
+  ASSERT_TRUE(request.has_value());
+  ctx->request = Borrow(std::move(*request));
+  AddContext(std::move(ctx));
+  auto drain_if_uncompleted = fit::defer([&] {
+    if (!completion_state.callback_ran) {
+      completion_state.aborted = true;
+      for (auto& pending : TakePendingTRBs()) {
+        if (pending.request.has_value()) {
+          completion_state.ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*pending.request));
+        }
+      }
+    }
+  });
+  SetCompletion(reinterpret_cast<TRB*>(kFakeTrbVirt));
+
+  Interrupt();
+
+  ASSERT_TRUE(completion_state.callback_ran);
+  EXPECT_OK(completion_state.transfer_status);
+  completion_state.wait_done.Wait();
+  join_waiter.call();
 }
 
 }  // namespace

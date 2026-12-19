@@ -43,6 +43,7 @@ if (is_host) {
     visibility = [
       ":*",
       "//src/developer/ffx/command:*",
+      "//src/developer/ffx/config:*",
       "//src/developer/ffx/lib/fho:*",
     ]
     with_unit_tests = true

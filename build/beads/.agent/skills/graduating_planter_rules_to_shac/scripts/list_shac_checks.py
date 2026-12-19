@@ -40,7 +40,7 @@ JSON output (`--json`):
   {
     "lint_checks": [
       {
-        "name": str,                 # e.g. "bazel_target_visibility"
+        "name": str,                 # e.g. "bazel_no_public_target_visibility"
         "enforcement": str | null,   # "all" or "unchanged_lines_warning_only"
                                      # (bazel.star _VALID_ENFORCEMENT_MODES);
                                      # null if not in bazel.star

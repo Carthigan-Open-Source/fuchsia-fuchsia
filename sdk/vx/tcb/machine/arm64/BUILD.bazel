@@ -9,13 +9,10 @@ load("//build/vx:lean_library.bzl", "lean_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
-# `formal_verification` Jiri attribute.
 lean_library(
     name = "machine",
     src = "Machine.lean",
     role = "trusted",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//sdk/vx:__subpackages__"],
     deps = [

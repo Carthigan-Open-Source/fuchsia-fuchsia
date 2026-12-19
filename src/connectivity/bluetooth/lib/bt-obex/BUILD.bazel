@@ -39,7 +39,7 @@ rustc_library(
     deps = [
         "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
         "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
-        "//sdk/rust/zx",
+        "//src/connectivity/bluetooth/lib/bt-channel",
         "//src/connectivity/bluetooth/lib/bt-obex/objects",
         "//src/connectivity/bluetooth/lib/bt-rfcomm",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
@@ -60,6 +60,7 @@ rustc_test(
     crate = ":bt-obex",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//sdk/rust/zx",
         "//src/connectivity/bluetooth/lib/async-helpers:async-test-helpers",
         "//src/connectivity/bluetooth/testing/bt-channel-test-support",
         "//src/lib/async-utils",

@@ -5,14 +5,11 @@
 import("//build/compiled_action.gni")
 import("//build/components.gni")
 import("//build/components/fuchsia_unittest_component.gni")
-import("//build/fuzz.gni")
 import("//build/rust/config.gni")
-import("//build/rust/rustc_fuzzer.gni")
 import("//build/testing/golden_files.gni")
 import("//build/toolchain/concurrent_jobs.gni")
 import("//src/storage/fs_test/suite.gni")
 import("//src/storage/testing/driver_test_realm.gni")
-import("//tools/cmc/build/expect_includes.gni")
 
 # LINT.IfChange
 fxfs_deps = [
@@ -208,11 +205,7 @@ fuchsia_test_package("fxfs-tests") {
   }
 }
 
-fuchsia_package("package") {
-  package_name = "fxfs"
-  deps = [ ":fxfs_component" ]
-}
-
+# Unused in the configured GN graph; kept unmigrated as dead code.
 fuchsia_package("fxfs-bin") {
   deps = [ ":fxfs" ]
 }
@@ -247,11 +240,6 @@ fs_test_config("fxfs") {
       device_block_size = 512
     },
   ]
-}
-
-expect_includes("test_fxfs_component_manifest_shard") {
-  testonly = true
-  includes = [ "meta/test_fxfs.shard.cml" ]
 }
 
 fs_test_suite("fxfs") {
@@ -318,42 +306,6 @@ group("tests") {
     "//src/storage/fxfs/benches:tests",
     "//src/storage/fxfs/unicode:tests",
   ]
-}
-
-#################
-## Fuzzers
-#################
-
-_fuzzers = [
-  "fuzz_lsm_tree_actions",
-  "fuzz_journal",
-  "fuzz_journal_bytes",
-  "fuzz_object_key_compare",
-  "fuzz_allocator_key_compare",
-]
-
-foreach(fuzzer, _fuzzers) {
-  rustc_fuzzer(fuzzer) {
-    edition = "2024"
-    deps = fxfs_deps + [
-             "//src/lib/fuzzing/rust:fuzz",
-             "//third_party/rust_crates:arbitrary",
-             "//third_party/rust_crates:futures",
-           ]
-    sources = fxfs_sources
-  }
-
-  fuchsia_fuzzer_component("${fuzzer}_component") {
-    manifest = "meta/${fuzzer}.cml"
-    deps = [ ":$fuzzer" ]
-  }
-}
-
-fuchsia_fuzzer_package("fxfs-fuzzers") {
-  rust_fuzzer_components = []
-  foreach(fuzzer, _fuzzers) {
-    rust_fuzzer_components += [ ":${fuzzer}_component" ]
-  }
 }
 
 group("fuzzers") {
@@ -850,4 +802,228 @@ fuchsia_component("fxfs_component") {
   cm_label = ":fxfs_manifest"
   visibility = [ "//*" ]
   deps = [ ":fxfs" ]
+}
+
+expect_includes("test_fxfs_component_manifest_shard") {
+  testonly = true
+  includes = [ "meta/test_fxfs.shard.cml" ]
+  visibility = [
+    ":*",
+    "//src/storage/*",
+  ]
+}
+_FUZZER_SRCS = [
+  "src/bitmap.rs",
+  "src/blob_metadata.rs",
+  "src/checksum.rs",
+  "src/debug_assert_not_too_long.rs",
+  "src/drop_event.rs",
+  "src/errors.rs",
+  "src/filesystem.rs",
+  "src/fsck.rs",
+  "src/fsck/errors.rs",
+  "src/fsck/store_scanner.rs",
+  "src/fsck/tests.rs",
+  "src/future_with_guard.rs",
+  "src/hooks.rs",
+  "src/lib.rs",
+  "src/log.rs",
+  "src/lsm_tree.rs",
+  "src/lsm_tree/bloom_filter.rs",
+  "src/lsm_tree/cache.rs",
+  "src/lsm_tree/merge.rs",
+  "src/lsm_tree/persistent_layer.rs",
+  "src/lsm_tree/skip_list_layer.rs",
+  "src/lsm_tree/testing.rs",
+  "src/lsm_tree/types.rs",
+  "src/metrics.rs",
+  "src/object_handle.rs",
+  "src/object_store.rs",
+  "src/object_store/allocator.rs",
+  "src/object_store/allocator/merge.rs",
+  "src/object_store/allocator/strategy.rs",
+  "src/object_store/caching_object_handle.rs",
+  "src/object_store/data_object_handle.rs",
+  "src/object_store/data_object_handle/allocated_ranges.rs",
+  "src/object_store/data_object_handle/fsverity.rs",
+  "src/object_store/directory.rs",
+  "src/object_store/extent.rs",
+  "src/object_store/extent_mapping_iterator.rs",
+  "src/object_store/extent_record.rs",
+  "src/object_store/flush.rs",
+  "src/object_store/graveyard.rs",
+  "src/object_store/install.rs",
+  "src/object_store/journal.rs",
+  "src/object_store/journal/bootstrap_handle.rs",
+  "src/object_store/journal/checksum_list.rs",
+  "src/object_store/journal/reader.rs",
+  "src/object_store/journal/super_block.rs",
+  "src/object_store/journal/writer.rs",
+  "src/object_store/key_manager.rs",
+  "src/object_store/merge.rs",
+  "src/object_store/object_manager.rs",
+  "src/object_store/object_record.rs",
+  "src/object_store/object_record/legacy.rs",
+  "src/object_store/project_id.rs",
+  "src/object_store/store_object_handle.rs",
+  "src/object_store/transaction.rs",
+  "src/object_store/tree.rs",
+  "src/object_store/tree_cache.rs",
+  "src/object_store/volume.rs",
+  "src/range.rs",
+  "src/round.rs",
+  "src/serialized_types.rs",
+  "src/serialized_types/serialized_key.rs",
+  "src/serialized_types/test_traits.rs",
+  "src/serialized_types/tests.rs",
+  "src/serialized_types/traits.rs",
+  "src/serialized_types/types.rs",
+  "src/serialized_types/varint.rs",
+  "src/stable_hash.rs",
+  "src/testing.rs",
+  "src/testing/fake_object.rs",
+  "src/testing/writer.rs",
+  "src/virtual_device.rs",
+  "src/zerocopy_serialization.rs",
+]
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_FUZZER_SRCS" ])
+
+_FUZZER_PROC_MACRO_DEPS = [
+  ":fxfs_macros",
+  "//src/lib/fuzzing/rust:fuzz",
+  "//third_party/rust_crates:async-trait",
+]
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_FUZZER_PROC_MACRO_DEPS" ])
+
+_FUZZER_DEPS = []
+_FUZZER_DEPS += [
+  "//sdk/rust/zx-status",
+  "//src/lib/diagnostics/inspect/rust",
+  "//src/lib/fuchsia-async",
+  "//src/lib/fuchsia-sync",
+  "//src/storage/fxfs/crypto",
+  "//src/storage/fxfs/trace",
+  "//src/storage/fxfs/unicode",
+  "//src/storage/lib/blob_metadata",
+  "//src/storage/lib/fscrypt",
+  "//src/storage/lib/fsverity-merkle",
+  "//src/storage/lib/ptr_slice",
+  "//src/storage/lib/storage_device",
+  "//src/storage/lib/units",
+  "//src/storage/type-fprint:fprint",
+  "//src/sys/pkg/lib/fuchsia-merkle",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:arbitrary",
+  "//third_party/rust_crates:assert_matches",
+  "//third_party/rust_crates:bincode",
+  "//third_party/rust_crates:bit-vec",
+  "//third_party/rust_crates:byteorder",
+  "//third_party/rust_crates:either",
+  "//third_party/rust_crates:event-listener",
+  "//third_party/rust_crates:futures",
+  "//third_party/rust_crates:linked-hash-map",
+  "//third_party/rust_crates:log",
+  "//third_party/rust_crates:num-traits",
+  "//third_party/rust_crates:pin-project",
+  "//third_party/rust_crates:rand",
+  "//third_party/rust_crates:rapidhash",
+  "//third_party/rust_crates:rustc-hash",
+  "//third_party/rust_crates:scopeguard",
+  "//third_party/rust_crates:serde",
+  "//third_party/rust_crates:smallvec",
+  "//third_party/rust_crates:static_assertions",
+  "//third_party/rust_crates:thiserror",
+  "//third_party/rust_crates:uuid",
+  "//third_party/rust_crates:zerocopy",
+]
+if (is_fuchsia) {
+  _FUZZER_DEPS += [
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/rust/zx",
+    "//src/lib/debug/rust",
+  ]
+} else {
+  _FUZZER_DEPS += [ "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common" ]
+}
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_FUZZER_DEPS" ])
+
+rustc_fuzzer("fuzz_lsm_tree_actions") {
+  sources = _FUZZER_SRCS
+  edition = "2024"
+  proc_macro_deps = _FUZZER_PROC_MACRO_DEPS
+  deps = _FUZZER_DEPS
+}
+
+fuchsia_fuzzer_component("fuzz_lsm_tree_actions_component") {
+  manifest = "meta/fuzz_lsm_tree_actions.cml"
+  deps = [ ":fuzz_lsm_tree_actions" ]
+}
+
+rustc_fuzzer("fuzz_journal") {
+  sources = _FUZZER_SRCS
+  edition = "2024"
+  proc_macro_deps = _FUZZER_PROC_MACRO_DEPS
+  deps = _FUZZER_DEPS
+}
+
+fuchsia_fuzzer_component("fuzz_journal_component") {
+  manifest = "meta/fuzz_journal.cml"
+  deps = [ ":fuzz_journal" ]
+}
+
+rustc_fuzzer("fuzz_journal_bytes") {
+  sources = _FUZZER_SRCS
+  edition = "2024"
+  proc_macro_deps = _FUZZER_PROC_MACRO_DEPS
+  deps = _FUZZER_DEPS
+}
+
+fuchsia_fuzzer_component("fuzz_journal_bytes_component") {
+  manifest = "meta/fuzz_journal_bytes.cml"
+  deps = [ ":fuzz_journal_bytes" ]
+}
+
+rustc_fuzzer("fuzz_object_key_compare") {
+  sources = _FUZZER_SRCS
+  edition = "2024"
+  proc_macro_deps = _FUZZER_PROC_MACRO_DEPS
+  deps = _FUZZER_DEPS
+}
+
+fuchsia_fuzzer_component("fuzz_object_key_compare_component") {
+  manifest = "meta/fuzz_object_key_compare.cml"
+  deps = [ ":fuzz_object_key_compare" ]
+}
+
+rustc_fuzzer("fuzz_allocator_key_compare") {
+  sources = _FUZZER_SRCS
+  edition = "2024"
+  proc_macro_deps = _FUZZER_PROC_MACRO_DEPS
+  deps = _FUZZER_DEPS
+}
+
+fuchsia_fuzzer_component("fuzz_allocator_key_compare_component") {
+  manifest = "meta/fuzz_allocator_key_compare.cml"
+  deps = [ ":fuzz_allocator_key_compare" ]
+}
+
+fuchsia_fuzzer_package("fxfs-fuzzers") {
+  package_name = "fxfs-fuzzers-gn"
+  package_target_name = "fxfs-fuzzers_package"
+  rust_fuzzer_components = [
+    ":fuzz_lsm_tree_actions_component",
+    ":fuzz_journal_component",
+    ":fuzz_journal_bytes_component",
+    ":fuzz_object_key_compare_component",
+    ":fuzz_allocator_key_compare_component",
+  ]
 }

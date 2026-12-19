@@ -80,11 +80,13 @@ pub struct Symbolize {
     #[argh(option)]
     pub ordinal: Option<u64>,
 
-    /// trace file to be symbolized.
+    /// trace file to be symbolized (may be raw .fxt, or zstd- or gzip-compressed,
+    /// detected by magic bytes).
     #[argh(option)]
     pub fxt: Option<String>,
 
-    /// symbolized file path. Defaults to overwriting the input file.
+    /// symbolized file path. Defaults to overwriting the input file, preserving
+    /// the input's compression format regardless of filename extension.
     #[argh(option)]
     pub outfile: Option<String>,
 

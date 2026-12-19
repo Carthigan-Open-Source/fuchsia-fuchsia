@@ -2,60 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/dist/renamed_binary.gni")
-
-# Kept in GN because `:netsvc` has `data_deps = [ "//src/developer/zxsh:bin" ]`,
-# which transitively links dual-built `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs_dylib`. Switching `:package` before all bootfs
-# `vfs_dylib` users switch together ships a second copy in BlobFS.
-fuchsia_package("package") {
-  package_name = "netsvc"
-  deps = [ ":component" ]
-}
-
-renamed_binary("netsvc-test-packaged") {
-  testonly = true
-  source = "$root_out_dir/netsvc-test"
-  source_deps = [ ":netsvc-test" ]
-  dest = "test/netsvc-test"
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/bringup/bin/device-name-provider:component migrate
-fuchsia_test_component("netsvc-test-component") {
-  component_name = "netsvc-test"
-  manifest = "meta/netsvc-test.cml"
-  deps = [
-    ":netsvc-test-packaged",
-    "//src/bringup/bin/device-name-provider:component",
-  ]
-}
-
 group("tests") {
   testonly = true
   public_deps = [
     ":netsvc-tests-package",
     "test/integration",
   ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/bringup/bin/device-name-provider:component migrate
-fuchsia_test_package("netsvc-tests-package") {
-  package_name = "netsvc-tests"
-  test_components = [ ":netsvc-test-component" ]
-
-  # TODO(https://fxbug.dev/355757666): Fix cause of ERROR logs
-  if (true || is_coverage) {
-    test_specs = {
-      log_settings = {
-        # We get a test flake only on coverage builders that is not reproducible
-        # locally, owed purely to an error log from driver test realm in an
-        # otherwise-passing test.
-        # See https://fxbug.dev/42081776.
-        max_severity = "ERROR"
-      }
-    }
-  }
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -163,6 +115,35 @@ cc_test_executable("netsvc-test") {
   ]
   testonly = true
   emit_tool_path = false
+}
+
+renamed_binary("netsvc-test-packaged") {
+  testonly = true
+  source = "$root_out_dir/netsvc-test"
+  source_deps = [ ":netsvc-test" ]
+  dest = "test/netsvc-test"
+}
+
+fuchsia_component_manifest("netsvc-test-manifest") {
+  testonly = true
+  component_name = "netsvc-test"
+  manifest = "meta/netsvc-test.cml"
+}
+
+fuchsia_test_component("netsvc-test-component") {
+  cm_label = ":netsvc-test-manifest"
+  deps = [ ":netsvc-test-packaged" ]
+}
+
+fuchsia_test_package("netsvc-tests-package") {
+  package_name = "netsvc-tests-gn"
+  test_components = [ ":netsvc-test-component" ]
+  deps = [ "//src/bringup/bin/device-name-provider:component" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
 
 fuchsia_component("test-component") {

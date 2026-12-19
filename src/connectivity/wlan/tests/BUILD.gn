@@ -41,5 +41,6 @@ group("tests_host") {
     "utils:tests_host($host_toolchain)",
     "wlancfg:tests_host($host_toolchain)",
     "wlanix:tests_host($host_toolchain)",
+    "wlanix/power:tests_host($host_toolchain)",
   ]
 }

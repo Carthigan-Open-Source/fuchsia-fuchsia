@@ -10,6 +10,7 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "ebpf_api",
     srcs = [
+        "src/btf.rs",
         "src/lib.rs",
         "src/program_type.rs",
     ] + select({
@@ -63,6 +64,7 @@ rustc_library(
 rustc_test(
     name = "ebpf_api_lib_test",
     srcs = [
+        "src/btf.rs",
         "src/conformance.rs",
         "src/lib.rs",
         "src/program_type.rs",

@@ -489,8 +489,9 @@ impl FileSystem {
     /// function. The ones who leave to this object to assign the IDs should
     /// call |create_node_and_allocate_node_id|.
     ///
-    /// `info.blksize` will be overriden for some virtual filesystems based on
-    /// `ops.default_blksize()`.
+    /// `info.blksize` will be overridden for some virtual filesystems based on
+    /// `ops.default_blksize()`, and zero `info.size` on regular files will be overridden based
+    /// on `ops.default_file_size()`.
     pub fn create_node_with_flags(
         self: &Arc<Self>,
         ino: Option<ino_t>,
@@ -500,6 +501,12 @@ impl FileSystem {
     ) -> FsNodeHandle {
         if let Some(blksize) = self.ops.default_blksize() {
             info.blksize = blksize;
+        }
+        if info.mode.is_reg()
+            && info.size == 0
+            && let Some(size) = self.ops.default_file_size()
+        {
+            info.size = size;
         }
         let ino = ino.unwrap_or_else(|| self.allocate_ino());
         let node = FsNode::new_uncached(ino, ops, self, info, flags);
@@ -972,6 +979,17 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
 
     /// Returns the default block size (`st_blksize`) for nodes in this filesystem, if any.
     fn default_blksize(&self) -> Option<usize> {
+        None
+    }
+
+    /// Returns the size (`st_size`) to report for regular files that are created in this
+    /// filesystem without a size, if any.
+    ///
+    /// Filesystems whose regular files generate their contents on read can use this to report a
+    /// fixed nominal size. Callers with a known non-zero size can set `FsNodeInfo::size` before
+    /// calling `create_node_with_flags`; setting the size afterward (or creating the node via
+    /// `FsNode::new_uncached`) is only needed when the real size is `0`.
+    fn default_file_size(&self) -> Option<usize> {
         None
     }
 

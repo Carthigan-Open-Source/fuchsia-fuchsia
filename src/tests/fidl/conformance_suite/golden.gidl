@@ -311,7 +311,8 @@ encode_success("GoldenHandleBasicRightsStruct") {
 }
 
 decode_success("GoldenHandleBasicRightsStruct") {
-    bindings_denylist = [dart],
+    // rust_next does not yet validate or reduce handle rights on decode.
+    bindings_denylist = [dart, rust_next],
     handle_defs = {
         #0 = event(rights: event_default),
     },
@@ -383,7 +384,7 @@ decode_failure("GoldenStringStructNullBody") {
 // Golden test for the decode() function.
 encode_success("GoldenHandleBasicRightsStructReEncode") {
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust, lean_curry],
+    bindings_allowlist = [rust, lean_curry, rust_curry],
     handle_defs = {
         // TODO(https://fxbug.dev/42069438): This has to have basic rights. If we use
         // event_default, the rights will get reduced in the decode() function,

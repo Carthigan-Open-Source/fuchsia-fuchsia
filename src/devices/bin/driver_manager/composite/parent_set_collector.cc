@@ -11,13 +11,26 @@
 
 namespace driver_manager {
 
+namespace {
+
+std::shared_ptr<Node> ActiveOwner(const ResourceWkPtr& resource_weak) {
+  auto resource = resource_weak.lock();
+  auto owner = resource ? resource->owner().lock() : nullptr;
+  return (owner && !owner->IsShuttingDown()) ? owner : nullptr;
+}
+
+}  // namespace
+
 zx::result<> ParentSetCollector::AddResource(
     uint32_t index, const std::vector<fuchsia_driver_framework::NodeProperty2>& node_properties,
     ResourceWkPtr resource) {
   ZX_ASSERT(HasCompositeInfo());
   ZX_ASSERT(index < parents_.size());
 
-  if (parents_[index] != std::nullopt && !parents_[index]->expired()) {
+  if (!ActiveOwner(resource)) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  if (const auto& existing = parents_[index]; existing.has_value() && ActiveOwner(*existing)) {
     return zx::error(ZX_ERR_ALREADY_BOUND);
   }
   parents_[index] = std::move(resource);
@@ -49,6 +62,7 @@ void ParentSetCollector::ReleaseNodes() {
     }
     resource.reset();
   }
+  pending_assembly_ = false;
 }
 
 zx::result<std::shared_ptr<Node>> ParentSetCollector::TryToAssemble(
@@ -60,11 +74,18 @@ zx::result<std::shared_ptr<Node>> ParentSetCollector::TryToAssemble(
 
   std::vector<ResourceWkPtr> parent_resources;
   parent_resources.reserve(parents_.size());
+  pending_assembly_ = false;
   for (auto& resource_opt : parents_) {
-    if (resource_opt == std::nullopt) {
+    if (!resource_opt.has_value() || !ActiveOwner(*resource_opt)) {
+      resource_opt.reset();
+      pending_assembly_ = false;
       return zx::error(ZX_ERR_SHOULD_WAIT);
     }
-    parent_resources.push_back(resource_opt.value());
+    pending_assembly_ |= ActiveOwner(*resource_opt)->IsUnbindingChildren();
+    parent_resources.push_back(*resource_opt);
+  }
+  if (pending_assembly_) {
+    return zx::error(ZX_ERR_SHOULD_WAIT);
   }
 
   auto result = Node::CreateCompositeNode(

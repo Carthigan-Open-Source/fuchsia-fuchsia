@@ -312,6 +312,7 @@ def _fidl_curry_spec_decoders_impl(
         tags = tags,
     )
     lean_library(
+        is_module = False,
         name = name,
         src = ":" + decoders_lean,
         role = role,
@@ -417,6 +418,7 @@ def _fidl_curry_schema_impl(
         tags = tags,
     )
     lean_library(
+        is_module = False,
         name = name,
         src = ":" + schema_lean,
         role = role,
@@ -547,6 +549,7 @@ def _fidl_curry_library_impl(
         arch,
         role,
         emit_arm64_proofs,
+        rustc_flags,
         testonly,
         tags):
     _ = emit_arm64_proofs  # Reserved until AArch64 lifting rules land in-tree.
@@ -613,6 +616,7 @@ def _fidl_curry_library_impl(
 
     if schema == None:
         lean_library(
+            is_module = False,
             name = inline_schema_name,
             src = ":" + schema_lean,
             role = role,
@@ -644,6 +648,7 @@ def _fidl_curry_library_impl(
         crate_name = fidl_crate,
         crate_root = ":" + fidl_rs,
         proc_macro_deps = ["//sdk/vx/curry"],
+        rustc_flags = rustc_flags,
         tags = tags,
         testonly = testonly,
         visibility = visibility,
@@ -652,6 +657,7 @@ def _fidl_curry_library_impl(
 
     coding_table_name = name + "_coding_table"
     lean_library(
+        is_module = False,
         name = coding_table_name,
         src = ":" + coding_table_lean,
         role = role,
@@ -754,6 +760,11 @@ _fidl_curry_library = macro(
             default = False,
             configurable = False,
             doc = "Reserved toggle for AArch64 lifted binary proof rules.",
+        ),
+        "rustc_flags": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Optional extra `rustc` flags forwarded to `:<name>_fidl_rs`.",
         ),
         "testonly": attr.bool(
             default = False,

@@ -1845,7 +1845,71 @@ class RecordAbseilCppRepositoryTest(unittest.TestCase):
             '"@@//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp"', cctz_content
         )
         self.assertIn('"@@//sdk/lib/async-loop:async-loop-cpp"', cctz_content)
-        self.assertIn('"@@//sdk/lib/fdio"', cctz_content)
+        self.assertIn('"@@//sdk/lib/fdio:directory_headers"', cctz_content)
+
+
+class RecordZlibRepositoryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self._root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_record_zlib_repository(self) -> None:
+        zlib_src = self._root / "third_party/zlib"
+        zlib_src.mkdir(parents=True)
+        (zlib_src / ".git").mkdir()
+        (zlib_src / "MODULE.bazel").write_text("module(name = 'zlib')\n")
+        (zlib_src / "BUILD.bazel").write_text("# upstream BUILD.bazel\n")
+        (zlib_src / "zlib.h").write_text("/* header */\n")
+        (zlib_src / "contrib").mkdir()
+
+        overlay = self._root / "build/bazel/zlib.BUILD.bazel"
+        overlay.parent.mkdir(parents=True)
+        overlay.write_text("# fuchsia overlay\n")
+
+        generated = workspace_utils.GeneratedWorkspaceFiles()
+        workspace_utils._record_zlib_repository(generated, self._root)
+        generated_json = json.loads(generated.to_json())
+
+        prefix = "workspace/fuchsia_build_generated/zlib"
+        self.assertNotIn(f"{prefix}/.git", generated_json)
+        self.assertEqual(
+            generated_json[f"{prefix}/MODULE.bazel"],
+            {"type": "symlink", "target": str(zlib_src / "MODULE.bazel")},
+        )
+        self.assertEqual(
+            generated_json[f"{prefix}/zlib.h"],
+            {"type": "symlink", "target": str(zlib_src / "zlib.h")},
+        )
+        self.assertEqual(
+            generated_json[f"{prefix}/contrib"],
+            {"type": "symlink", "target": str(zlib_src / "contrib")},
+        )
+        self.assertEqual(
+            generated_json[f"{prefix}/BUILD.bazel"],
+            {"type": "symlink", "target": str(overlay)},
+        )
+
+    def test_record_zlib_repository_without_upstream_build_file(self) -> None:
+        zlib_src = self._root / "third_party/zlib"
+        zlib_src.mkdir(parents=True)
+        (zlib_src / "MODULE.bazel").write_text("module(name = 'zlib')\n")
+
+        overlay = self._root / "build/bazel/zlib.BUILD.bazel"
+        overlay.parent.mkdir(parents=True)
+        overlay.write_text("# fuchsia overlay\n")
+
+        generated = workspace_utils.GeneratedWorkspaceFiles()
+        workspace_utils._record_zlib_repository(generated, self._root)
+        generated_json = json.loads(generated.to_json())
+
+        prefix = "workspace/fuchsia_build_generated/zlib"
+        self.assertEqual(
+            generated_json[f"{prefix}/BUILD.bazel"],
+            {"type": "symlink", "target": str(overlay)},
+        )
 
 
 if __name__ == "__main__":

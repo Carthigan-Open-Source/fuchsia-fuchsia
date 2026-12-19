@@ -941,10 +941,8 @@ pub(crate) mod tests {
     };
 
     const TESTSUITE_BINARY_POLICY: &[u8] = include_bytes!("../testdata/policies/selinux_testsuite");
-    const TESTS_BINARY_POLICY: &[u8] =
-        include_bytes!("../testdata/micro_policies/security_server_tests_policy");
-    const MINIMAL_BINARY_POLICY: &[u8] =
-        include_bytes!("../testdata/policies/prebuilt/minimal_policy");
+    const TESTS_BINARY_POLICY: &[u8] = selinux_test_policies::SECURITY_SERVER_TESTS_POLICY;
+    const MINIMAL_BINARY_POLICY: &[u8] = selinux_test_policies::MINIMAL_POLICY;
 
     pub(crate) fn security_server_with_tests_policy() -> SecurityServer {
         let policy_bytes = TESTS_BINARY_POLICY.to_vec();
@@ -1100,7 +1098,7 @@ pub(crate) mod tests {
         // User and low security level should be copied from the source,
         // and the role and type from the target.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_no_defaults_policy"),
+            selinux_test_policies::FILE_NO_DEFAULTS_POLICY,
             b"user_u:unconfined_r:unconfined_t:s0-s1",
             b"file_u:object_r:file_t:s0",
             b"user_u:object_r:file_t:s0",
@@ -1112,7 +1110,7 @@ pub(crate) mod tests {
         // All fields should be copied from the source, but only the "low" part of the security
         // range.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_source_defaults_policy"),
+            selinux_test_policies::FILE_SOURCE_DEFAULTS_POLICY,
             b"user_u:unconfined_r:unconfined_t:s0-s2:c0",
             b"file_u:object_r:file_t:s1-s3:c0",
             b"user_u:unconfined_r:unconfined_t:s0",
@@ -1123,7 +1121,7 @@ pub(crate) mod tests {
     fn compute_create_sid_target_defaults() {
         // User, role and type copied from target, with source's low security level.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_target_defaults_policy"),
+            selinux_test_policies::FILE_TARGET_DEFAULTS_POLICY,
             b"user_u:unconfined_r:unconfined_t:s0-s2:c0",
             b"file_u:object_r:file_t:s1-s3:c0",
             b"file_u:object_r:file_t:s0",
@@ -1134,7 +1132,7 @@ pub(crate) mod tests {
     fn compute_create_sid_range_source_low_default() {
         // User and low security level copied from source, role and type as default.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_range_source_low_policy"),
+            selinux_test_policies::FILE_RANGE_SOURCE_LOW_POLICY,
             b"user_u:unconfined_r:unconfined_t:s0-s1:c0",
             b"file_u:object_r:file_t:s1",
             b"user_u:object_r:file_t:s0",
@@ -1145,7 +1143,7 @@ pub(crate) mod tests {
     fn compute_create_sid_range_source_low_high_default() {
         // User and full security range copied from source, role and type as default.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_range_source_low_high_policy"),
+            selinux_test_policies::FILE_RANGE_SOURCE_LOW_HIGH_POLICY,
             b"user_u:unconfined_r:unconfined_t:s0-s1:c0",
             b"file_u:object_r:file_t:s1",
             b"user_u:object_r:file_t:s0-s1:c0",
@@ -1156,7 +1154,7 @@ pub(crate) mod tests {
     fn compute_create_sid_range_source_high_default() {
         // User and high security level copied from source, role and type as default.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_range_source_high_policy"),
+            selinux_test_policies::FILE_RANGE_SOURCE_HIGH_POLICY,
             b"user_u:unconfined_r:unconfined_t:s0-s1:c0",
             b"file_u:object_r:file_t:s0",
             b"user_u:object_r:file_t:s1:c0",
@@ -1167,7 +1165,7 @@ pub(crate) mod tests {
     fn compute_create_sid_range_target_low_default() {
         // User copied from source, low security level from target, role and type as default.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_range_target_low_policy"),
+            selinux_test_policies::FILE_RANGE_TARGET_LOW_POLICY,
             b"user_u:unconfined_r:unconfined_t:s1",
             b"file_u:object_r:file_t:s0-s1:c0",
             b"user_u:object_r:file_t:s0",
@@ -1178,7 +1176,7 @@ pub(crate) mod tests {
     fn compute_create_sid_range_target_low_high_default() {
         // User copied from source, full security range from target, role and type as default.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_range_target_low_high_policy"),
+            selinux_test_policies::FILE_RANGE_TARGET_LOW_HIGH_POLICY,
             b"user_u:unconfined_r:unconfined_t:s1",
             b"file_u:object_r:file_t:s0-s1:c0",
             b"user_u:object_r:file_t:s0-s1:c0",
@@ -1189,7 +1187,7 @@ pub(crate) mod tests {
     fn compute_create_sid_range_target_high_default() {
         // User copied from source, high security level from target, role and type as default.
         assert_compute_create_sid(
-            include_bytes!("../testdata/micro_policies/file_range_target_high_policy"),
+            selinux_test_policies::FILE_RANGE_TARGET_HIGH_POLICY,
             b"user_u:unconfined_r:unconfined_t:s0",
             b"file_u:object_r:file_t:s0-s1:c0",
             b"user_u:object_r:file_t:s1:c0",
@@ -1199,8 +1197,7 @@ pub(crate) mod tests {
     #[test]
     fn compute_create_sid_with_name() {
         let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/policies/prebuilt/type_transition_policy").to_vec();
+        let policy_bytes = selinux_test_policies::TYPE_TRANSITION_POLICY.to_vec();
         security_server.load_policy(policy_bytes).expect("binary policy loads");
 
         let source_sid = security_server
@@ -1256,8 +1253,7 @@ pub(crate) mod tests {
     #[test]
     fn permissions_are_fresh_after_different_policy_load() {
         let minimal_bytes = MINIMAL_BINARY_POLICY.to_vec();
-        let allow_fork_bytes =
-            include_bytes!("../testdata/policies/prebuilt/allow_fork_policy").to_vec();
+        let allow_fork_bytes = selinux_test_policies::ALLOW_FORK_POLICY.to_vec();
         let context = b"source_u:object_r:source_t:s0:c0";
 
         let security_server = SecurityServer::new_default();
@@ -1292,10 +1288,9 @@ pub(crate) mod tests {
     #[test]
     fn unknown_sids_are_effectively_unlabeled() {
         let with_unlabeled_access_domain_policy_bytes =
-            include_bytes!("../testdata/policies/prebuilt/with_unlabeled_access_domain_policy")
-                .to_vec();
+            selinux_test_policies::WITH_UNLABELED_ACCESS_DOMAIN_POLICY.to_vec();
         let with_additional_domain_policy_bytes =
-            include_bytes!("../testdata/policies/prebuilt/with_additional_domain_policy").to_vec();
+            selinux_test_policies::WITH_ADDITIONAL_DOMAIN_POLICY.to_vec();
         let allowed_type_context = b"source_u:object_r:allowed_t:s0:c0";
         let additional_type_context = b"source_u:object_r:additional_t:s0:c0";
 
@@ -1787,15 +1782,13 @@ pub(crate) mod tests {
         // Load a policy that is missing some elements, and marked handle_unknown=reject.
         // The policy should be rejected, since not all classes/permissions are defined.
         // Rejecting policy is not controlled by permissive vs enforcing.
-        const REJECT_POLICY: &[u8] =
-            include_bytes!("../testdata/policies/prebuilt/handle_unknown_policy-reject");
+        const REJECT_POLICY: &[u8] = selinux_test_policies::HANDLE_UNKNOWN_POLICY_REJECT;
         assert!(security_server.load_policy(REJECT_POLICY.to_vec()).is_err());
 
         security_server.set_enforcing(true);
 
         // Load a policy that is missing some elements, and marked handle_unknown=deny.
-        const DENY_POLICY: &[u8] =
-            include_bytes!("../testdata/policies/prebuilt/handle_unknown_policy-deny");
+        const DENY_POLICY: &[u8] = selinux_test_policies::HANDLE_UNKNOWN_POLICY_DENY;
         assert!(security_server.load_policy(DENY_POLICY.to_vec()).is_ok());
         let local_cache = Default::default();
         let permission_check = security_server.as_permission_check(&local_cache);
@@ -1841,8 +1834,7 @@ pub(crate) mod tests {
         assert!(!result.permit());
 
         // Load a policy that is missing some elements, and marked handle_unknown=allow.
-        const ALLOW_POLICY: &[u8] =
-            include_bytes!("../testdata/policies/prebuilt/handle_unknown_policy-allow");
+        const ALLOW_POLICY: &[u8] = selinux_test_policies::HANDLE_UNKNOWN_POLICY_ALLOW;
         assert!(security_server.load_policy(ALLOW_POLICY.to_vec()).is_ok());
         let local_cache2 = Default::default();
         let permission_check = security_server.as_permission_check(&local_cache2);
@@ -1914,7 +1906,7 @@ pub(crate) mod tests {
 
     #[test]
     fn genfscon_wildcard_resolves_filesystem_labels() {
-        let policy_bytes = include_bytes!("../testdata/policies/prebuilt/genfscon_wildcard_policy");
+        let policy_bytes = selinux_test_policies::GENFSCON_WILDCARD_POLICY;
         let security_server = SecurityServer::new_default();
         security_server.load_policy(policy_bytes.to_vec()).expect("load wildcard policy");
         assert!(security_server.is_policycap_enabled(PolicyCap::GenfsSeclabelWildcard));
@@ -1953,7 +1945,7 @@ pub(crate) mod tests {
 
     #[test]
     fn genfscon_resolve_fs_label_uses_dir_class() {
-        let policy_bytes = include_bytes!("../testdata/policies/prebuilt/genfscon_policy");
+        let policy_bytes = selinux_test_policies::GENFSCON_POLICY;
         let security_server = SecurityServer::new_default();
         security_server.load_policy(policy_bytes.to_vec()).expect("load genfscon policy");
         assert!(!security_server.is_policycap_enabled(PolicyCap::GenfsSeclabelWildcard));

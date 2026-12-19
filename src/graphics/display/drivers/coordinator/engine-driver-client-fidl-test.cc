@@ -183,64 +183,6 @@ TEST_F(EngineDriverClientFidlTest, ReleaseBufferCollectionFailure) {
   EXPECT_STATUS(result, zx::error(ZX_ERR_INVALID_ARGS));
 }
 
-TEST_F(EngineDriverClientFidlTest, ImportImageSuccess) {
-  static constexpr display::DriverImageId kImageId(1);
-  static constexpr display::DriverBufferCollectionId kCollectionId(2);
-  static constexpr uint32_t kIndex = 3;
-  static constexpr display::ImageMetadata kMetadata = {{
-      .width = 1024,
-      .height = 768,
-      .tiling_type = display::ImageTilingType::kLinear,
-  }};
-
-  mock_.ExpectImportImage(
-      [](fuchsia_hardware_display_engine::wire::EngineImportImageRequest* request,
-         fdf::Arena& arena, testing::MockEngineFidl::ImportImageCompleter::Sync& completer) {
-        EXPECT_EQ(request->image_metadata.dimensions.width,
-                  static_cast<uint32_t>(kMetadata.dimensions().width()));
-        EXPECT_EQ(request->image_metadata.dimensions.height,
-                  static_cast<uint32_t>(kMetadata.dimensions().height()));
-        EXPECT_EQ(display::ImageTilingType(request->image_metadata.tiling_type),
-                  kMetadata.tiling_type());
-        EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id), kCollectionId);
-        EXPECT_EQ(request->buffer_collection_index, kIndex);
-        completer.buffer(arena).ReplySuccess(kImageId.ToFidl());
-      });
-
-  zx::result<display::DriverImageId> result =
-      fidl_client_.ImportImage(kMetadata, kCollectionId, kIndex);
-  ASSERT_OK(result);
-  EXPECT_EQ(result.value(), kImageId);
-}
-
-TEST_F(EngineDriverClientFidlTest, ImportImageFailure) {
-  static constexpr display::DriverBufferCollectionId kCollectionId(2);
-  static constexpr uint32_t kIndex = 3;
-  static constexpr display::ImageMetadata kMetadata = {{
-      .width = 1024,
-      .height = 768,
-      .tiling_type = display::ImageTilingType::kLinear,
-  }};
-
-  mock_.ExpectImportImage(
-      [](fuchsia_hardware_display_engine::wire::EngineImportImageRequest* request,
-         fdf::Arena& arena, testing::MockEngineFidl::ImportImageCompleter::Sync& completer) {
-        EXPECT_EQ(request->image_metadata.dimensions.width,
-                  static_cast<uint32_t>(kMetadata.dimensions().width()));
-        EXPECT_EQ(request->image_metadata.dimensions.height,
-                  static_cast<uint32_t>(kMetadata.dimensions().height()));
-        EXPECT_EQ(display::ImageTilingType(request->image_metadata.tiling_type),
-                  kMetadata.tiling_type());
-        EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id), kCollectionId);
-        EXPECT_EQ(request->buffer_collection_index, kIndex);
-        completer.buffer(arena).ReplyError(ZX_ERR_INVALID_ARGS);
-      });
-
-  zx::result<display::DriverImageId> result =
-      fidl_client_.ImportImage(kMetadata, kCollectionId, kIndex);
-  EXPECT_STATUS(result, zx::error(ZX_ERR_INVALID_ARGS));
-}
-
 TEST_F(EngineDriverClientFidlTest, ImportImageAsyncSuccess) {
   static constexpr display::DriverImageId kImageId(1);
   static constexpr display::DriverBufferCollectionId kCollectionId(2);

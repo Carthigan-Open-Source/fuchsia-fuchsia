@@ -28,6 +28,7 @@
 #include <zircon/types.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -90,6 +91,21 @@ constexpr bool OriginRectangleContains(const display::Rectangle& outer,
 // layers, so we limit the total number of layers to prevent blowing the stack.
 constexpr uint64_t kMaxLayers = 65536;
 
+// Returns the status to report to the client for a failed image import.
+//
+// On `Coordinator.ImportImage()`, `ZX_ERR_CANCELED` means that the client
+// released the image while the import was outstanding. So, an engine driver's
+// `ZX_ERR_CANCELED` is reported as `ZX_ERR_INTERNAL`.
+zx_status_t ImportImageEngineToClientErrorStatus(zx_status_t engine_status,
+                                                 display::ImageId image_id) {
+  ZX_DEBUG_ASSERT(engine_status != ZX_OK);
+  if (engine_status != ZX_ERR_CANCELED) {
+    return engine_status;
+  }
+  fdf::warn("Engine driver failed to import image ID {} with ZX_ERR_CANCELED", image_id.value());
+  return ZX_ERR_INTERNAL;
+}
+
 }  // namespace
 
 namespace display_coordinator {
@@ -112,6 +128,18 @@ void Client::ImportImage(ImportImageRequestView request, ImportImageCompleter::S
     completer.ReplyError(ZX_ERR_ALREADY_EXISTS);
     return;
   }
+  if (outstanding_image_imports_.contains(image_id)) {
+    completer.ReplyError(ZX_ERR_ALREADY_EXISTS);
+    return;
+  }
+
+  // The limit applies to capture images too, even though they are imported
+  // synchronously, so the rule is simple for clients.
+  if (outstanding_image_imports_.size() >=
+      fuchsia_hardware_display::wire::kMaxOutstandingImageImports) {
+    completer.ReplyError(ZX_ERR_SHOULD_WAIT);
+    return;
+  }
 
   if (!display::ImageMetadata::IsValid(request->image_metadata)) {
     completer.ReplyError(ZX_ERR_INVALID_ARGS);
@@ -132,50 +160,87 @@ void Client::ImportImage(ImportImageRequestView request, ImportImageCompleter::S
     return;
   }
 
-  zx_status_t import_status =
-      ImportImageForDisplay(image_metadata, buffer_collection_id, buffer_index, image_id);
-  if (import_status == ZX_OK) {
-    completer.ReplySuccess();
-  } else {
-    completer.ReplyError(import_status);
-  }
+  ImportImageForDisplay(image_metadata, buffer_collection_id, buffer_index, image_id, completer);
 }
 
-zx_status_t Client::ImportImageForDisplay(const display::ImageMetadata& image_metadata,
-                                          display::BufferCollectionId buffer_collection_id,
-                                          uint32_t buffer_index, display::ImageId image_id) {
+void Client::ImportImageForDisplay(const display::ImageMetadata& image_metadata,
+                                   display::BufferCollectionId buffer_collection_id,
+                                   uint32_t buffer_index, display::ImageId image_id,
+                                   ImportImageCompleter::Sync& completer) {
   ZX_DEBUG_ASSERT(image_metadata.tiling_type() != display::ImageTilingType::kCapture);
   ZX_DEBUG_ASSERT(!images_.find(image_id).IsValid());
   ZX_DEBUG_ASSERT(!capture_images_.find(image_id).IsValid());
+  ZX_DEBUG_ASSERT(!outstanding_image_imports_.contains(image_id));
 
   auto collection_map_it = collection_map_.find(buffer_collection_id);
   if (collection_map_it == collection_map_.end()) {
-    return ZX_ERR_INVALID_ARGS;
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
   }
-  const Collections& collections = collection_map_it->second;
+  const display::DriverBufferCollectionId driver_buffer_collection_id =
+      collection_map_it->second.driver_buffer_collection_id;
 
-  zx::result<display::DriverImageId> result = controller_.engine_driver_client()->ImportImage(
-      image_metadata, collections.driver_buffer_collection_id, buffer_index);
+  zx::result<> import_result = controller_.ImportImage(id_, image_id, image_metadata,
+                                                       driver_buffer_collection_id, buffer_index);
+  if (import_result.is_error()) {
+    completer.ReplyError(import_result.error_value());
+    return;
+  }
+
+  // `OnImportImageComplete()` sends the reply, in a later task.
+  //
+  // The `TRACE_DURATION` in `ImportImage()` measures how long the handler holds
+  // the coordinator's dispatcher. This async event spans the import, from the
+  // engine call to the reply.
+  const uint64_t trace_id = TRACE_CATEGORY_ENABLED("gfx") ? TRACE_NONCE() : 0;
+  TRACE_ASYNC_BEGIN("gfx", "Display::Client::ImportImage::Outstanding", trace_id, "image_id",
+                    image_id.value());
+  outstanding_image_imports_.emplace(image_id, OutstandingImageImport{
+                                                   .image_metadata = image_metadata,
+                                                   .buffer_collection_id = buffer_collection_id,
+                                                   .completer = completer.ToAsync(),
+                                                   .trace_id = trace_id,
+                                               });
+}
+
+void Client::OnImportImageComplete(display::ImageId image_id,
+                                   zx::result<display::DriverImageId> result) {
+  ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
+
+  auto outstanding_import_it = outstanding_image_imports_.find(image_id);
+  ZX_ASSERT_MSG(outstanding_import_it != outstanding_image_imports_.end(),
+                "No outstanding ImportImage() for image ID %" PRIu64, image_id.value());
+  OutstandingImageImport outstanding_import = std::move(outstanding_import_it->second);
+  outstanding_image_imports_.erase(outstanding_import_it);
+  TRACE_ASYNC_END("gfx", "Display::Client::ImportImage::Outstanding", outstanding_import.trace_id);
+
+  if (outstanding_import.canceled) {
+    if (result.is_ok()) {
+      controller_.ImageWillBeDestroyed(result.value());
+    }
+    outstanding_import.completer.ReplyError(ZX_ERR_CANCELED);
+    return;
+  }
+
   if (result.is_error()) {
-    return result.error_value();
+    outstanding_import.completer.ReplyError(
+        ImportImageEngineToClientErrorStatus(result.error_value(), image_id));
+    return;
   }
 
   const display::DriverImageId driver_image_id = result.value();
-  auto release_image =
-      fit::defer([this, driver_image_id]() { controller_.ImageWillBeDestroyed(driver_image_id); });
-
   fbl::AllocChecker alloc_checker;
   fbl::RefPtr<Image> image = fbl::AdoptRef(new (&alloc_checker) Image(
-      &controller_, image_metadata, image_id, driver_image_id, &node(), id_));
+      &controller_, outstanding_import.image_metadata, image_id, driver_image_id, &node(), id_));
   if (!alloc_checker.check()) {
     fdf::debug("Alloc checker failed while constructing Image.\n");
-    return ZX_ERR_NO_MEMORY;
+    controller_.ImageWillBeDestroyed(driver_image_id);
+    outstanding_import.completer.ReplyError(ZX_ERR_NO_MEMORY);
+    return;
   }
-  // `dc_image` is now owned by the Image instance.
-  release_image.cancel();
 
   images_.insert(std::move(image));
-  return ZX_OK;
+  outstanding_import.completer.ReplySuccess();
 }
 
 void Client::ReleaseImage(ReleaseImageRequestView request, ReleaseImageCompleter::Sync&) {
@@ -204,7 +269,18 @@ void Client::ReleaseImage(ReleaseImageRequestView request, ReleaseImageCompleter
     return;
   }
 
-  fdf::error("Invalid Image ID requested for release");
+  auto outstanding_import_it = outstanding_image_imports_.find(image_id);
+  if (outstanding_import_it != outstanding_image_imports_.end()) {
+    OutstandingImageImport& outstanding_import = outstanding_import_it->second;
+    if (outstanding_import.canceled) {
+      fdf::warn("Image ID {} released again while its import is outstanding", image_id.value());
+    }
+    // `OnImportImageComplete()` replies with `ZX_ERR_CANCELED`.
+    outstanding_import.canceled = true;
+    return;
+  }
+
+  fdf::warn("Ignoring release of unknown image ID {}", image_id.value());
 }
 
 void Client::ImportEvent(ImportEventRequestView request, ImportEventCompleter::Sync& completer) {
@@ -264,13 +340,21 @@ void Client::ReleaseBufferCollection(ReleaseBufferCollectionRequestView request,
     return;
   }
 
-  [[maybe_unused]] zx::result<> result =
-      controller_.engine_driver_client()->ReleaseBufferCollection(
-          it->second.driver_buffer_collection_id);
-  if (result.is_error()) {
-    // TODO(https://fxbug.dev/42180237) Consider handling the error instead of ignoring it.
+  const bool import_outstanding = std::ranges::any_of(
+      outstanding_image_imports_,
+      [&](const std::pair<const display::ImageId, OutstandingImageImport>& outstanding_import) {
+        return outstanding_import.second.buffer_collection_id == buffer_collection_id;
+      });
+  if (import_outstanding) {
+    fdf::error(
+        "ReleaseBufferCollection() called on buffer collection {} used by an outstanding "
+        "ImportImage()",
+        buffer_collection_id.value());
+    completer.Close(ZX_ERR_BAD_STATE);
+    return;
   }
 
+  controller_.ReleaseDriverBufferCollection(it->second.driver_buffer_collection_id);
   collection_map_.erase(it);
 }
 
@@ -934,6 +1018,7 @@ zx_status_t Client::ImportImageForCapture(const display::ImageMetadata& image_me
   ZX_DEBUG_ASSERT(image_metadata.tiling_type() == display::ImageTilingType::kCapture);
   ZX_DEBUG_ASSERT(!images_.find(image_id).IsValid());
   ZX_DEBUG_ASSERT(!capture_images_.find(image_id).IsValid());
+  ZX_DEBUG_ASSERT(!outstanding_image_imports_.contains(image_id));
 
   // Ensure display driver supports/implements capture.
   if (!controller_.supports_capture()) {
@@ -950,7 +1035,7 @@ zx_status_t Client::ImportImageForCapture(const display::ImageMetadata& image_me
       controller_.engine_driver_client()->ImportImageForCapture(
           collections.driver_buffer_collection_id, buffer_index);
   if (import_result.is_error()) {
-    return import_result.error_value();
+    return ImportImageEngineToClientErrorStatus(import_result.error_value(), image_id);
   }
   const display::DriverCaptureImageId driver_capture_image_id = import_result.value();
   auto release_image = fit::defer([this, driver_capture_image_id]() {
@@ -1643,6 +1728,15 @@ void Client::ReleaseResources() {
   release_resources_called_ = true;
   draft_display_config_was_validated_ = false;
 
+  // The client's Coordinator FIDL connection is closed, so the outstanding
+  // imports cannot be replied to. The Controller releases the engine driver
+  // images they produce, unless `PrepareStop()` has run.
+  for (const auto& [image_id, outstanding_import] : outstanding_image_imports_) {
+    TRACE_ASYNC_END("gfx", "Display::Client::ImportImage::Outstanding",
+                    outstanding_import.trace_id);
+  }
+  outstanding_image_imports_.clear();
+
   CleanUpAllImages();
   fdf::info("Releasing {} capture images cur={}, pending={}", capture_images_.size(),
             current_capture_image_id_.value(), pending_release_capture_image_id_.value());
@@ -1659,14 +1753,10 @@ void Client::ReleaseResources() {
   // The layer's images have already been handled in `CleanUpImageLayerState`.
   layers_.clear();
 
-  // Release all imported buffer collections on display drivers.
+  // Release all imported buffer collections on display drivers. The Controller
+  // defers releasing collections used by outstanding imports.
   for (const auto& [k, v] : collection_map_) {
-    zx::result<> result =
-        controller_.engine_driver_client()->ReleaseBufferCollection(v.driver_buffer_collection_id);
-    if (result.is_error()) {
-      fdf::warn("Failed to release buffer collection {} on driver: {}",
-                v.driver_buffer_collection_id.value(), result.status_string());
-    }
+    controller_.ReleaseDriverBufferCollection(v.driver_buffer_collection_id);
   }
   collection_map_.clear();
 }

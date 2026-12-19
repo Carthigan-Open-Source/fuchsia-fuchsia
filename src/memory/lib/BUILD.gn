@@ -8,5 +8,6 @@ group("tests") {
     "index_table_builder:tests",
     "performance:tests",
     "pprof:tests",
+    "pressure_signaler:tests",
   ]
 }

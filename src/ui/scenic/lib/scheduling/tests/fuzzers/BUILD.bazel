@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fuzzing:cc_fuzzer.bzl", "cc_fuzzer")
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_fuzzer(
+    name = "frame-scheduler-fuzzer",
+    srcs = ["frame_scheduler_fuzztest.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/scheduling:frame_scheduler",
+    ],
+)
+
+fuzzer_component(
+    name = "frame-scheduler-fuzzer-component",
+    manifest = "meta/frame-scheduler-fuzzer.cml",
+    deps = [":frame-scheduler-fuzzer"],
+)
+
+fuzzer_package(
+    name = "fuzzers",
+    package_name = "frame-scheduling-fuzzers",
+    cpp_fuzzer_components = [":frame-scheduler-fuzzer-component"],
+)

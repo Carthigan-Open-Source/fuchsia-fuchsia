@@ -4,6 +4,7 @@
 """Mobly test for AndroidIdle affordance."""
 
 import time
+import typing
 from datetime import timedelta
 
 import fuchsia_base_test
@@ -18,30 +19,43 @@ _DEFAULT_IDLED_AFTER_BOOT_PROP: str = "debug.honeydew.idled_after_boot"
 class AndroidIdleAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
     """AndroidIdle affordance tests."""
 
-    dut: android_device.AndroidDevice
-
     async def setup_class(self) -> None:
         """setup_class is called once before running tests."""
         await super().setup_class()
         asserts.assert_is_instance(self.dut, android_device.AndroidDevice)
-        self._orig_idled_after_boot_prop: str = self.dut.idled_after_boot_prop
-        self._orig_after_boot_duration: timedelta | None = (
-            self.dut.after_boot_duration
+        self._android_dut: android_device.AndroidDevice = typing.cast(
+            android_device.AndroidDevice, self.dut
         )
-        if not self.dut.idled_after_boot_prop:
-            self.dut.idled_after_boot_prop = _DEFAULT_IDLED_AFTER_BOOT_PROP
-        self.dut.after_boot_duration = _AFTER_BOOT_DURATION
-        self.android_idle: android_idle.AndroidIdle = self.dut.android_idle
+        self._orig_idled_after_boot_prop: str = (
+            self._android_dut.idled_after_boot_prop
+        )
+        self._orig_after_boot_duration: timedelta | None = (
+            self._android_dut.after_boot_duration
+        )
+        if not self._android_dut.idled_after_boot_prop:
+            self._android_dut.idled_after_boot_prop = (
+                _DEFAULT_IDLED_AFTER_BOOT_PROP
+            )
+        self._android_dut.after_boot_duration = _AFTER_BOOT_DURATION
+        self.android_idle: android_idle.AndroidIdle = (
+            self._android_dut.android_idle
+        )
         asserts.assert_is_instance(self.android_idle, android_idle.AndroidIdle)
 
     async def teardown_class(self) -> None:
         """teardown_class is called once after running tests."""
         try:
-            if self.dut.idled_after_boot_prop:
-                self.dut.adb.setprop(self.dut.idled_after_boot_prop, "")
+            if self._android_dut.idled_after_boot_prop:
+                self._android_dut.adb.setprop(
+                    self._android_dut.idled_after_boot_prop, ""
+                )
         finally:
-            self.dut.idled_after_boot_prop = self._orig_idled_after_boot_prop
-            self.dut.after_boot_duration = self._orig_after_boot_duration
+            self._android_dut.idled_after_boot_prop = (
+                self._orig_idled_after_boot_prop
+            )
+            self._android_dut.after_boot_duration = (
+                self._orig_after_boot_duration
+            )
             await super().teardown_class()
 
     def test_verify_supported(self) -> None:
@@ -60,12 +74,17 @@ class AndroidIdleAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
     async def test_idle_after_boot(self) -> None:
         """Test case for AndroidIdle.idle_after_boot() on-device property state transitions."""
         asserts.assert_true(
-            bool(self.dut.idled_after_boot_prop),
+            bool(self._android_dut.idled_after_boot_prop),
             "idled_after_boot_prop must be configured for this test",
         )
-        self.dut.adb.setprop(self.dut.idled_after_boot_prop, "")
+        self._android_dut.adb.setprop(
+            self._android_dut.idled_after_boot_prop, ""
+        )
         asserts.assert_equal(
-            self.dut.adb.getprop(self.dut.idled_after_boot_prop).strip(), ""
+            self._android_dut.adb.getprop(
+                self._android_dut.idled_after_boot_prop
+            ).strip(),
+            "",
         )
 
         first_start: float = time.monotonic()
@@ -74,7 +93,9 @@ class AndroidIdleAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
             time.monotonic() - first_start,
             _AFTER_BOOT_DURATION.total_seconds() - 0.05,
         )
-        prop: str = self.dut.adb.getprop(self.dut.idled_after_boot_prop).strip()
+        prop: str = self._android_dut.adb.getprop(
+            self._android_dut.idled_after_boot_prop
+        ).strip()
         asserts.assert_true(
             prop.isdigit(), f"Idle timestamp was not recorded: {prop!r}"
         )
@@ -87,7 +108,10 @@ class AndroidIdleAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
             time.monotonic() - start, _AFTER_BOOT_DURATION.total_seconds()
         )
         asserts.assert_equal(
-            self.dut.adb.getprop(self.dut.idled_after_boot_prop).strip(), prop
+            self._android_dut.adb.getprop(
+                self._android_dut.idled_after_boot_prop
+            ).strip(),
+            prop,
         )
 
 

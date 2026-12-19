@@ -1869,10 +1869,23 @@ void DeviceInterface::QueueTx(cpp20::span<netdriver::wire::TxBuffer> tx) {
 }
 
 void DeviceInterface::NotifyDeadSession() {
+  // Purge the rx queue and stop rx before marking the session as dying. While
+  // dying_ is false, PruneDeadSession() cannot schedule RemoveDeadSession(), so
+  // session_ and rx_queue_->session_ stay valid here and WatchThread cannot
+  // take new rx buffers after ShouldDestroy() runs.
+  rx_queue_->PurgeSession();
+
   control_lock_.Acquire();
-  LOGF_TRACE("%s('%s')", __FUNCTION__, session_->name());
+  session_->AssertParentControlLock(*this);
+  session_->MarkDying();
+  rx_queue_->TriggerSessionChanged();
   bool paused = session_->IsPaused();
-  const char* session_name = session_->name();
+  LOGF_TRACE("%s('%s'): marked dying (paused=%d)", __FUNCTION__, session_->name(), paused);
+  // Schedule cleanup while holding control_lock_ so this method never touches
+  // `session_` after releasing `control_lock_`. When `!paused`, StopDevice()
+  // transitions `device_status_` to STOPPING before releasing `control_lock_`,
+  // keeping `this` alive until StopDeviceInner() completes.
+  PruneDeadSession();
   if (!paused) {
     // Stop the session.
     // NB: SessionStopped releases the control lock.
@@ -1880,19 +1893,6 @@ void DeviceInterface::NotifyDeadSession() {
   } else {
     control_lock_.Release();
   }
-
-  // Tell rx queue this session can't be used anymore.
-  rx_queue_->PurgeSession();
-
-  rx_queue_->TriggerSessionChanged();
-
-  LOGF_TRACE("%s('%s') session is dead, waiting for buffers to be reclaimed", __FUNCTION__,
-             session_name);
-  // The session may also be eligible for immediate destruction if all buffers
-  // are already returned. Let PruneDeadSession do the checking and cleanup
-  // work.
-  SharedAutoLock lock(&control_lock_);
-  PruneDeadSession();
 }
 
 void DeviceInterface::PruneDeadSession() __TA_REQUIRES_SHARED(control_lock_) {
@@ -1969,12 +1969,18 @@ void DeviceInterface::PruneDeadSession() __TA_REQUIRES_SHARED(control_lock_) {
   });
 }
 
-void DeviceInterface::RemoveDeadSession() __TA_EXCLUDES(rx_lock_) __TA_EXCLUDES(control_lock_) {
+void DeviceInterface::RemoveDeadSession() __TA_EXCLUDES(rx_lock_, tx_lock_, control_lock_) {
   {
     fbl::AutoLock rx_lock(&rx_lock_);
     rx_queue_->AssertParentRxLocked(*this);
     rx_queue_->SetSession(nullptr);
     rx_queue_->SetRxVmos({});
+  }
+  {
+    fbl::AutoLock tx_lock(&tx_lock_);
+    fbl::AutoLock control_lock(&control_lock_);
+    session_->AssertParentTxLock(*this);
+    session_->UninstallTx();
   }
   control_lock_.Acquire();
   std::string session_name = session_->name();

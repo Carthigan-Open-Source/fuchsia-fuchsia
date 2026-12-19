@@ -7,7 +7,7 @@ per-file *.json = file: /build/bazel/BAZEL_OWNERS
 
 # Build owners can approve additions and other changes to specific allowlists.
 per-file *_host_constraints.json = file: /build/BUILD_OWNERS
-per-file *_paths.json = file: /build/BUILD_OWNERS
 per-file *_root_package_labels.json = file: /build/BUILD_OWNERS
 per-file *_visibility*.json = file: /build/BUILD_OWNERS
-per-file *_wrappers.json = file: /build/BUILD_OWNERS
+per-file bazel_no_sdk_references_in_platform.json = file: /build/BUILD_OWNERS
+per-file bazel_no_unwrapped_upstream_rule_uses.json = file: /build/BUILD_OWNERS

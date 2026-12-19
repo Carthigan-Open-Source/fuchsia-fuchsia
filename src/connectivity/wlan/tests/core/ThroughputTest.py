@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import asyncio
 from collections.abc import Sequence
 
 import fuchsia_wlan_base_test
@@ -16,7 +15,7 @@ from legacy_access_point.access_point import AccessPoint, setup_ap
 from legacy_access_point.ap_lib.hostapd_security import (
     Security as DeprecatedSecurity,
 )
-from mobly import asserts, signals, test_runner
+from mobly import asserts, test_runner
 from openwrt_access_point import OpenWrtAP
 from openwrt_access_point.lib.access_point_config import (
     AccessPointConfig,
@@ -58,6 +57,8 @@ class ThroughputTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
         self.reporter = throughput_utils.ThroughputReporter(
             self.log_path,
+            publish_fuchsiaperf=True,
+            phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
             fuchsiaperf_suite_name=throughput_utils.FUCHSIAPERF_SUITE_NAME,
         )
         self.reporter.write_initial_json()
@@ -76,42 +77,6 @@ class ThroughputTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.reporter.finalize_reports()
         finally:
             await super().teardown_class()
-
-    async def _sample_dut_metrics(
-        self, iface: wlan_core.ClientIface
-    ) -> throughput_utils.DutLinkMetrics:
-        signal_report = await iface.get_signal_report()
-        conn_report = getattr(signal_report, "connection_signal_report", None)
-        if conn_report is None:
-            raise signals.TestFailure(
-                f"DUT signal report missing connection_signal_report: {signal_report}"
-            )
-        dut_rssi = getattr(conn_report, "rssi_dbm", None)
-        if dut_rssi is None:
-            raise signals.TestFailure(
-                f"DUT connection signal report missing rssi_dbm: {conn_report}"
-            )
-
-        tx_rate_500kbps = getattr(conn_report, "tx_rate_500kbps", None)
-        if tx_rate_500kbps is None:
-            raise signals.TestFailure(
-                f"DUT connection signal report missing tx_rate_500kbps: {conn_report}"
-            )
-        asserts.assert_greater(
-            tx_rate_500kbps,
-            0,
-            f"DUT connection signal report non-positive tx_rate_500kbps: {tx_rate_500kbps}",
-        )
-        # Note: ConnectionSignalReport does not include an RX rate, so
-        # rx_rate_mbps remains None.
-        return throughput_utils.DutLinkMetrics(
-            rssi=dut_rssi,
-            tx_rate_mbps=round(tx_rate_500kbps * 0.5, 2),
-        )
-
-    async def _run_iperf_client(self, args: list[str]) -> str:
-        cmd = f"iperf3 {' '.join(args)}"
-        return await asyncio.to_thread(self.dut.ffx.run_shell_cmd, cmd=cmd)
 
     async def run_channel_performance(
         self, test: throughput_utils.TestParams
@@ -219,8 +184,15 @@ class ThroughputTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 band=test.band,
                 channel_bandwidth=test.channel_bandwidth,
                 max_phy_mbps=max_phy_mbps,
-                run_iperf_client=self._run_iperf_client,
-                sample_dut_metrics=lambda: self._sample_dut_metrics(iface),
+                run_iperf_client=lambda args: throughput_utils.run_fuchsia_iperf_client(
+                    self.dut.ffx,
+                    args,
+                    timeout=throughput_utils.IPERF_SHELL_CMD_TIMEOUT_SECS,
+                ),
+                sample_dut_metrics=lambda: throughput_utils.sample_dut_link_metrics(
+                    iface
+                ),
+                phy_target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
             )
 
         if test.record_odpm and is_primary_ap:
@@ -238,7 +210,10 @@ class ThroughputTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             test, measurements, ap_name=ap_name, is_primary_ap=is_primary_ap
         )
         throughput_utils.assert_phy_rate_targets(
-            measurements, max_phy_mbps, self.dut_board
+            measurements,
+            max_phy_mbps,
+            self.dut_board,
+            target_ratio=throughput_utils.PHY_RATE_TARGET_RATIO,
         )
 
 

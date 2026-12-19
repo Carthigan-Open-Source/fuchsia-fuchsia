@@ -13,6 +13,7 @@
 #include <lib/inspect/cpp/reader.h>
 
 #include <algorithm>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -762,11 +763,27 @@ class FakeNodeController : public fidl::Server<fuchsia_driver_framework::NodeCon
     }
   }
 
-  void ReplyHangingError() {
+  void ReplyHangingMatchError(zx_status_t status) {
     if (!hanging_completers_.empty()) {
       auto completer = std::move(hanging_completers_.back());
       hanging_completers_.pop_back();
-      completer.Reply(fit::error(ZX_ERR_INTERNAL));
+      completer.Reply(fit::success(fuchsia_driver_framework::DriverResult::WithMatchError(status)));
+    }
+  }
+
+  void ReplyHangingStartError(zx_status_t status) {
+    if (!hanging_completers_.empty()) {
+      auto completer = std::move(hanging_completers_.back());
+      hanging_completers_.pop_back();
+      completer.Reply(fit::success(fuchsia_driver_framework::DriverResult::WithStartError(status)));
+    }
+  }
+
+  void ReplyHangingError(zx_status_t status = ZX_ERR_INTERNAL) {
+    if (!hanging_completers_.empty()) {
+      auto completer = std::move(hanging_completers_.back());
+      hanging_completers_.pop_back();
+      completer.Reply(fit::error(status));
     }
   }
 
@@ -788,6 +805,34 @@ class NodeStartTrackerTest : public ::testing::Test {
 
   void TearDown() override {}
 
+  // Creates a tracker that records callbacks and logs in this fixture. Uses `loop_` when
+  // `dispatcher` is null. The fixture and `dispatcher` must outlive the returned tracker.
+  std::unique_ptr<NodeStartTracker> MakeTracker(async_dispatcher_t* dispatcher = nullptr) {
+    auto tracker = std::make_unique<NodeStartTracker>(
+        dispatcher != nullptr ? dispatcher : loop_.dispatcher(),
+        [this](const std::string& key, zx::time_monotonic arm_time) {
+          started_nodes_.push_back(key);
+        },
+        [this] { all_started_count_++; });
+    tracker->SetLogSinkForTesting([this](LogSeverity severity, const std::string& message) {
+      logs_.push_back({.severity = severity, .message = message});
+    });
+    return tracker;
+  }
+
+  // Binds a FakeNodeController on `loop_` and registers its client end with `tracker`.
+  // The binding shares ownership of the fake until the channel unbinds or `loop_` shuts down.
+  std::shared_ptr<FakeNodeController> AddFakeNode(NodeStartTracker& tracker, std::string key) {
+    auto endpoints = fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+    auto fake = std::make_shared<FakeNodeController>();
+    fidl::BindServer(loop_.dispatcher(), std::move(endpoints.server), fake);
+    tracker.AddNode(std::move(key), std::move(endpoints.client));
+    return fake;
+  }
+
+  std::vector<std::string> started_nodes_;
+  uint32_t all_started_count_ = 0;
+  std::vector<LogRecord> logs_;
   async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
   fdf_testing::ScopedGlobalLogger logger_;
 };
@@ -904,6 +949,152 @@ TEST_F(NodeStartTrackerTest, ForceTriggerInvokesCallback) {
 
   NodeStartTracker empty_tracker(loop_.dispatcher(), nullptr, nullptr);
   empty_tracker.ForceTrigger("node-empty", expected_time);
+}
+
+TEST_F(NodeStartTrackerTest, MatchErrorNotFoundLogsInfoWithoutWarning) {
+  auto tracker = MakeTracker();
+  auto fake = AddFakeNode(*tracker, "node-unmatched");
+  loop_.RunUntilIdle();
+  ASSERT_EQ(fake->hanging_completers_.size(), 1u);
+
+  fake->ReplyHangingMatchError(ZX_ERR_NOT_FOUND);
+  loop_.RunUntilIdle();
+
+  EXPECT_TRUE(started_nodes_.empty());
+  EXPECT_EQ(all_started_count_, 1u);
+  ASSERT_EQ(logs_.size(), 1u);
+  EXPECT_EQ(logs_[0].severity, LogSeverity::kInfo);
+  EXPECT_THAT(logs_[0].message, HasSubstr("node-unmatched"));
+  EXPECT_THAT(logs_[0].message, HasSubstr("did not match a driver/composite"));
+}
+
+TEST_F(NodeStartTrackerTest, NonNotFoundMatchErrorAndStartErrorLogWarning) {
+  auto tracker = MakeTracker();
+  auto fake1 = AddFakeNode(*tracker, "node-match-err");
+  auto fake2 = AddFakeNode(*tracker, "node-start-err");
+  loop_.RunUntilIdle();
+  ASSERT_EQ(fake1->hanging_completers_.size(), 1u);
+  ASSERT_EQ(fake2->hanging_completers_.size(), 1u);
+
+  fake1->ReplyHangingMatchError(ZX_ERR_BAD_STATE);
+  loop_.RunUntilIdle();
+  EXPECT_EQ(all_started_count_, 0u);
+
+  fake2->ReplyHangingStartError(ZX_ERR_INTERNAL);
+  loop_.RunUntilIdle();
+
+  EXPECT_TRUE(started_nodes_.empty());
+  EXPECT_EQ(all_started_count_, 1u);
+  ASSERT_EQ(logs_.size(), 2u);
+  EXPECT_EQ(logs_[0].severity, LogSeverity::kWarning);
+  EXPECT_THAT(logs_[0].message, HasSubstr("node-match-err"));
+  EXPECT_THAT(logs_[0].message, HasSubstr("match_error"));
+  EXPECT_THAT(logs_[0].message, HasSubstr("ZX_ERR_BAD_STATE"));
+  EXPECT_EQ(logs_[1].severity, LogSeverity::kWarning);
+  EXPECT_THAT(logs_[1].message, HasSubstr("node-start-err"));
+  EXPECT_THAT(logs_[1].message, HasSubstr("start_error"));
+  EXPECT_THAT(logs_[1].message, HasSubstr("ZX_ERR_INTERNAL"));
+}
+
+TEST_F(NodeStartTrackerTest, DomainErrorCanceledLogsDebugWithoutWarning) {
+  auto tracker = MakeTracker();
+  auto fake = AddFakeNode(*tracker, "node-canceled");
+  loop_.RunUntilIdle();
+  ASSERT_EQ(fake->hanging_completers_.size(), 1u);
+
+  fake->ReplyHangingError(ZX_ERR_CANCELED);
+  loop_.RunUntilIdle();
+
+  EXPECT_TRUE(started_nodes_.empty());
+  EXPECT_EQ(all_started_count_, 1u);
+  ASSERT_EQ(logs_.size(), 1u);
+  EXPECT_EQ(logs_[0].severity, LogSeverity::kDebug);
+  EXPECT_THAT(logs_[0].message, HasSubstr("node-canceled"));
+  EXPECT_THAT(logs_[0].message, HasSubstr("WaitForDriver canceled"));
+}
+
+TEST_F(NodeStartTrackerTest, NonCanceledDomainErrorAndPeerClosedLogWarning) {
+  auto tracker = MakeTracker();
+  auto fake1 = AddFakeNode(*tracker, "node-domain-err");
+  auto fake2 = AddFakeNode(*tracker, "node-closed");
+  loop_.RunUntilIdle();
+  ASSERT_EQ(fake1->hanging_completers_.size(), 1u);
+  ASSERT_EQ(fake2->hanging_completers_.size(), 1u);
+
+  fake1->ReplyHangingError(ZX_ERR_ALREADY_EXISTS);
+  loop_.RunUntilIdle();
+  EXPECT_EQ(all_started_count_, 0u);
+
+  fake2->DropHanging();
+  loop_.RunUntilIdle();
+
+  EXPECT_TRUE(started_nodes_.empty());
+  EXPECT_EQ(all_started_count_, 1u);
+  ASSERT_EQ(logs_.size(), 2u);
+  EXPECT_EQ(logs_[0].severity, LogSeverity::kWarning);
+  EXPECT_THAT(logs_[0].message, HasSubstr("node-domain-err"));
+  EXPECT_THAT(logs_[0].message, HasSubstr("ZX_ERR_ALREADY_EXISTS"));
+  EXPECT_EQ(logs_[1].severity, LogSeverity::kWarning);
+  EXPECT_THAT(logs_[1].message, HasSubstr("node-closed"));
+  EXPECT_THAT(logs_[1].message, HasSubstr("NodeController closed"));
+}
+
+TEST_F(NodeStartTrackerTest, DispatcherShutdownCancelsWithoutWarningOrCallback) {
+  async::Loop tracker_loop{&kAsyncLoopConfigNeverAttachToThread};
+  auto tracker = MakeTracker(tracker_loop.dispatcher());
+  auto fake = AddFakeNode(*tracker, "node-shutdown");
+  tracker_loop.RunUntilIdle();
+  loop_.RunUntilIdle();
+  ASSERT_EQ(fake->hanging_completers_.size(), 1u);
+
+  // Shut down the tracker's dispatcher while WaitForDriver is still pending on an open channel.
+  tracker_loop.Shutdown();
+
+  EXPECT_TRUE(started_nodes_.empty());
+  EXPECT_EQ(all_started_count_, 0u);
+  ASSERT_EQ(logs_.size(), 1u);
+  EXPECT_EQ(logs_[0].severity, LogSeverity::kDebug);
+  EXPECT_THAT(logs_[0].message, HasSubstr("node-shutdown"));
+  EXPECT_THAT(logs_[0].message, HasSubstr("canceled"));
+}
+
+TEST_F(NodeStartTrackerTest, DestroyWhilePendingEmitsNoLogsOrCallbacks) {
+  auto tracker = MakeTracker();
+  auto fake = AddFakeNode(*tracker, "node-pending");
+  loop_.RunUntilIdle();
+  ASSERT_EQ(fake->hanging_completers_.size(), 1u);
+
+  // Replying after tracker destruction must not log or invoke callbacks.
+  tracker.reset();
+  fake->ReplyHangingError(ZX_ERR_CANCELED);
+  loop_.RunUntilIdle();
+
+  EXPECT_TRUE(started_nodes_.empty());
+  EXPECT_EQ(all_started_count_, 0u);
+  EXPECT_TRUE(logs_.empty());
+}
+
+TEST_F(NodeStartTrackerTest, MalformedWireMessageLogsWarningAndFinishesTracking) {
+  auto tracker = MakeTracker();
+  auto endpoints = fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+  tracker->AddNode("node-malformed", std::move(endpoints.client));
+  loop_.RunUntilIdle();
+
+  // Write a truncated/malformed FIDL message on the server end to trigger binding teardown with
+  // kCanceledDueToOtherError rather than dispatcher shutdown.
+  const uint8_t malformed_bytes[4] = {0xff, 0xff, 0xff, 0xff};
+  ASSERT_EQ(
+      endpoints.server.channel().write(0, malformed_bytes, sizeof(malformed_bytes), nullptr, 0),
+      ZX_OK);
+  loop_.RunUntilIdle();
+
+  EXPECT_TRUE(started_nodes_.empty());
+  EXPECT_EQ(all_started_count_, 1u);
+  ASSERT_EQ(logs_.size(), 1u);
+  EXPECT_EQ(logs_[0].severity, LogSeverity::kWarning);
+  EXPECT_THAT(logs_[0].message, HasSubstr("node-malformed"));
+  EXPECT_THAT(logs_[0].message, HasSubstr("WaitForDriver framework error"));
+  EXPECT_THAT(logs_[0].message, HasSubstr("ZX_ERR_CANCELED"));
 }
 }  // namespace
 }  // namespace fdf_resource_vote

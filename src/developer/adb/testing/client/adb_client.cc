@@ -97,13 +97,6 @@ void AdbClientImpl::Connect(AdbClientImpl::ConnectCompleter::Sync& completer) {
   banner_overflow_ = false;
   ResetPacketState();
 
-  // Queue a read request for the handshake response before sending A_CNXN.
-  if (auto status = QueueReadRequest(); status != ZX_OK) {
-    FX_LOGS(ERROR) << "Failed to queue read request: " << zx_status_get_string(status);
-    completer.Reply(fit::error(status));
-    return;
-  }
-
   // Construct A_CNXN packet
   apacket* p = get_apacket();
   FX_LOGS(INFO) << "Sending A_CNXN packet";
@@ -125,6 +118,14 @@ void AdbClientImpl::Connect(AdbClientImpl::ConnectCompleter::Sync& completer) {
     return;
   }
   put_apacket(p);
+
+  // If the client isn't reading from the device, e.g. after Setup() or OpenStreamAndStopReading(),
+  // read the device's answer only once all of the CNXN has been sent (see BulkOutEventHandler). The
+  // device can't answer before that anyway, and this way anything it still has queued from an
+  // earlier session stays queued until it has received the CNXN. usb-virtual-bus completes the
+  // device's request for the CNXN in the same step as this client's, so the device gets the CNXN
+  // before any read that this client queues afterwards completes (assuming the device handles its
+  // endpoints' completions in the order they arrive).
 
   // Save the completer and wait for the response.
   connect_completer_ = completer.ToAsync();
@@ -161,8 +162,24 @@ void AdbClientImpl::RunService(AdbClientImpl::RunServiceRequest& request,
              });
 }
 
+void AdbClientImpl::OpenStreamAndStopReading(
+    AdbClientImpl::OpenStreamAndStopReadingRequest& request,
+    AdbClientImpl::OpenStreamAndStopReadingCompleter::Sync& completer) {
+  FX_LOGS(INFO) << "AdbClientImpl::OpenStreamAndStopReading called with " << request.service();
+  OpenStream(
+      request.service(), {},
+      [completer = completer.ToAsync()](zx::result<std::string> result) mutable {
+        if (result.is_error()) {
+          completer.Reply(fit::error(result.status_value()));
+          return;
+        }
+        completer.Reply(fit::ok());
+      },
+      /*stop_reading_at_first_write=*/true);
+}
+
 void AdbClientImpl::OpenStream(std::string_view destination, std::span<const uint8_t> input,
-                               StreamCallback done) {
+                               StreamCallback done, bool stop_reading_at_first_write) {
   if (!usb_connected_ || !handshake_complete_) {
     done(zx::error(ZX_ERR_BAD_STATE));
     return;
@@ -221,6 +238,7 @@ void AdbClientImpl::OpenStream(std::string_view destination, std::span<const uin
     return;
   }
   stream_done_ = std::move(done);
+  stop_reading_at_first_write_ = stop_reading_at_first_write;
 }
 
 zx_status_t AdbClientImpl::SendNextWrite() {
@@ -254,6 +272,7 @@ void AdbClientImpl::CompleteStream(zx::result<std::string> result) {
   remote_id_ = 0;
   command_output_.clear();
   command_output_overflow_ = false;
+  stop_reading_at_first_write_ = false;
   if (StreamCallback done = std::move(stream_done_); done) {
     done(std::move(result));
   }
@@ -485,6 +504,18 @@ void AdbClientImpl::OnCompletion(
       } else if (msg.command == A_WRTE) {
         if (stream_done_ && msg.arg1 == local_id_ && msg.arg0 != 0 &&
             (remote_id_ == 0 || msg.arg0 == remote_id_)) {
+          if (stop_reading_at_first_write_) {
+            // The device has started writing to the stream: stop reading, as a host adb server that
+            // was killed would. Anything else in this transfer is dropped, and whatever the device
+            // hasn't sent yet stays queued on it (with adbd, at least this WRTE's payload, which it
+            // writes separately). The session can't continue, since the device waits for an OKAY
+            // that never comes.
+            FX_LOGS(INFO) << "ADB device started writing to the stream; stopping reads";
+            handshake_complete_ = false;
+            ResetPacketState();
+            CompleteStream(zx::ok(std::string()));
+            return;
+          }
           if (remote_id_ == 0) {
             remote_id_ = msg.arg0;
           }
@@ -518,7 +549,10 @@ void AdbClientImpl::OnCompletion(
             FX_LOGS(WARNING) << "ADB device rejected the stream";
             CompleteStream(zx::error(ZX_ERR_NOT_SUPPORTED));
           } else if (remote_id_ == 0 || msg.arg0 == remote_id_) {
-            if (command_output_overflow_) {
+            if (stop_reading_at_first_write_) {
+              FX_LOGS(WARNING) << "ADB device closed the stream without writing to it";
+              CompleteStream(zx::error(ZX_ERR_PEER_CLOSED));
+            } else if (command_output_overflow_) {
               FX_LOGS(ERROR) << "ADB stream output exceeded FIDL reply limit";
               CompleteStream(zx::error(ZX_ERR_BUFFER_TOO_SMALL));
             } else {
@@ -567,9 +601,12 @@ void AdbClientImpl::ResetSessionState(zx_status_t status) {
 
 void AdbClientImpl::BulkOutEventHandler::OnCompletion(
     fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>& event) {
+  bool missing_request = false;
   for (auto& completion : event.completion()) {
     if (completion.request().has_value()) {
       parent_->write_reqs_->Put(usb::FidlRequest(std::move(*completion.request())));
+    } else {
+      missing_request = true;
     }
   }
   for (const auto& completion : event.completion()) {
@@ -581,6 +618,23 @@ void AdbClientImpl::BulkOutEventHandler::OnCompletion(
       }
       parent_->ResetSessionState(status);
       return;
+    }
+  }
+  if (missing_request) {
+    // The request can't be returned to the pool, so Connect() would never again see all bulk OUT
+    // requests come back. Require Setup(), which rebuilds the pool, before the next Connect().
+    FX_LOGS(ERROR) << "Bulk OUT completion without its request";
+    parent_->usb_connected_ = false;
+    parent_->ResetSessionState(ZX_ERR_IO);
+    return;
+  }
+
+  // If Connect() isn't reading yet, read the device's answer once all of its CNXN has been sent.
+  if (parent_->connect_completer_ && !parent_->read_request_pending_ &&
+      parent_->write_reqs_->Full()) {
+    if (zx_status_t status = parent_->QueueReadRequest(); status != ZX_OK) {
+      FX_LOGS(ERROR) << "Failed to queue read request: " << zx_status_get_string(status);
+      parent_->ResetSessionState(status);
     }
   }
 }

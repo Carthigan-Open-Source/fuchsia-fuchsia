@@ -150,8 +150,11 @@ pub fn sys_process_vm_readv(
 
     let remote_task = current_task.get_task(tid)?;
 
-    current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &remote_task)?;
-    let remote_mm = remote_task.mm().ok();
+    // Ensure we access the memory manager that the access check was made against, which a
+    // concurrent `execve(2)` may have replaced since.
+    let remote_snapshot =
+        current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &remote_task)?;
+    let remote_mm = remote_snapshot.mm().ok();
 
     let local_iov = current_task.read_iovec(local_iov_addr, local_iov_count)?;
     let remote_iov = current_task.read_iovec(remote_iov_addr, remote_iov_count)?;
@@ -167,12 +170,12 @@ pub fn sys_process_vm_readv(
     // avoid doing two copies like other IPC mechanisms require. We should avoid this too at some
     // point.
     let mut output = UserBuffersOutputBuffer::unified_new(current_task, local_iov)?;
-    if current_task.has_same_address_space(remote_mm.as_ref()) {
+    if current_task.has_same_address_space(remote_mm) {
         let mut input = UserBuffersInputBuffer::unified_new(current_task, remote_iov)?;
         output.write_buffer(&mut input)
     } else {
         let remote_mm = remote_mm.ok_or_else(|| errno!(ESRCH))?;
-        let mut input = UserBuffersInputBuffer::syscall_new(&remote_mm, remote_iov)?;
+        let mut input = UserBuffersInputBuffer::syscall_new(remote_mm, remote_iov)?;
         output.write_buffer(&mut input)
     }
 }
@@ -201,8 +204,11 @@ pub fn sys_process_vm_writev(
 
     let remote_task = current_task.get_task(tid)?;
 
-    current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &remote_task)?;
-    let remote_mm = remote_task.mm().ok();
+    // Ensure we access the memory manager that the access check was made against, which a
+    // concurrent `execve(2)` may have replaced since.
+    let remote_snapshot =
+        current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &remote_task)?;
+    let remote_mm = remote_snapshot.mm().ok();
 
     let local_iov = current_task.read_iovec(local_iov_addr, local_iov_count)?;
     let remote_iov = current_task.read_iovec(remote_iov_addr, remote_iov_count)?;
@@ -218,12 +224,12 @@ pub fn sys_process_vm_writev(
     // avoid doing two copies like other IPC mechanisms require. We should avoid this too at some
     // point.
     let mut input = UserBuffersInputBuffer::unified_new(current_task, local_iov)?;
-    if current_task.has_same_address_space(remote_mm.as_ref()) {
+    if current_task.has_same_address_space(remote_mm) {
         let mut output = UserBuffersOutputBuffer::unified_new(current_task, remote_iov)?;
         output.write_buffer(&mut input)
     } else {
         let remote_mm = remote_mm.ok_or_else(|| errno!(ESRCH))?;
-        let mut output = UserBuffersOutputBuffer::syscall_new(&remote_mm, remote_iov)?;
+        let mut output = UserBuffersOutputBuffer::syscall_new(remote_mm, remote_iov)?;
         output.write_buffer(&mut input)
     }
 }
@@ -546,14 +552,18 @@ pub fn sys_get_robust_list(
     if user_head_ptr.is_null() || user_len_ptr.is_null() {
         return error!(EFAULT);
     }
-    let task = if tid == 0 {
-        current_task.task.clone()
+    let head = if tid == 0 {
+        current_task.read().robust_list_head.addr()
     } else {
         let task = current_task.get_task(tid)?;
-        current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task)?;
-        task
+        // `execve(2)` resets the robust list head before it commits the new credentials, and the
+        // new program can only set it afterwards, so a head read in the scope belongs to the
+        // image whose credentials are checked.
+        current_task.check_ptrace_access_with(PTRACE_MODE_READ_REALCREDS, &task, |scope| {
+            scope.task().read().robust_list_head.addr()
+        })?
     };
-    current_task.write_object(user_head_ptr, &task.read().robust_list_head.addr())?;
+    current_task.write_object(user_head_ptr, &head)?;
     current_task.write_object(user_len_ptr, &std::mem::size_of::<robust_list_head>())?;
     Ok(())
 }

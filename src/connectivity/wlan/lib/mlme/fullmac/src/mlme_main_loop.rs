@@ -16,6 +16,8 @@ use futures::channel::{mpsc, oneshot};
 use futures::{Future, StreamExt, select};
 use log::{error, info};
 use std::pin::Pin;
+use std::sync::Arc;
+use wlan_power_manager::SyncPowerManager;
 
 /// Creates a future that implements the MLME main loop.
 ///
@@ -31,6 +33,7 @@ pub(crate) fn create_mlme_main_loop<D: DeviceOps>(
     driver_event_stream: mpsc::UnboundedReceiver<FullmacDriverEvent>,
     driver_event_sink: FullmacDriverEventSink,
     fullmac_ifc_request_stream: fidl_fullmac::WlanFullmacImplIfcRequestStream,
+    power_manager: Arc<dyn SyncPowerManager>,
 ) -> Pin<Box<impl Future<Output = anyhow::Result<()>>>> {
     let main_loop = MlmeMainLoop {
         device,
@@ -39,6 +42,7 @@ pub(crate) fn create_mlme_main_loop<D: DeviceOps>(
         driver_event_stream,
         is_bss_protected: false,
         device_link_state: fidl_mlme::ControlledPortState::Closed,
+        power_manager,
     };
 
     Box::pin(main_loop.serve(fullmac_ifc_request_stream, driver_event_sink))
@@ -51,6 +55,7 @@ struct MlmeMainLoop<D: DeviceOps> {
     driver_event_stream: mpsc::UnboundedReceiver<FullmacDriverEvent>,
     is_bss_protected: bool,
     device_link_state: fidl_mlme::ControlledPortState,
+    power_manager: Arc<dyn SyncPowerManager>,
 }
 
 impl<D: DeviceOps> MlmeMainLoop<D> {
@@ -131,7 +136,7 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
         match req {
             Scan(req) => self.handle_mlme_scan_request(req)?,
             Connect(req) => {
-                self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                self.set_link_state(fidl_mlme::ControlledPortState::Closed, None)?;
                 self.is_bss_protected = !req.security_ie.is_empty();
                 self.device.connect(mlme_to_fullmac::convert_connect_request(req))?;
             }
@@ -139,7 +144,7 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
                 self.device.reconnect(mlme_to_fullmac::convert_reconnect_request(req))?;
             }
             Roam(req) => {
-                self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                self.set_link_state(fidl_mlme::ControlledPortState::Closed, None)?;
                 self.device.roam(mlme_to_fullmac::convert_roam_request(req))?;
             }
             AuthResponse(resp) => {
@@ -148,7 +153,7 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
             Deauthenticate(req) => {
                 // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed, None)?;
                 }
                 self.device.deauth(mlme_to_fullmac::convert_deauthenticate_request(req))?;
             }
@@ -158,7 +163,7 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
             Disassociate(req) => {
                 // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed, None)?;
                 }
                 self.device.disassoc(mlme_to_fullmac::convert_disassociate_request(req))?;
             }
@@ -192,7 +197,10 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
             }
             SetKeys(req) => self.handle_mlme_set_keys_request(req)?,
             Eapol(req) => self.device.eapol_tx(mlme_to_fullmac::convert_eapol_request(req))?,
-            SetCtrlPort { req, wake_lease: _ } => self.set_link_state(req.state)?,
+            SetCtrlPort { req, wake_lease } => self.set_link_state(
+                req.state,
+                wake_lease.map(wlan_power_manager::WakeLease::into_token),
+            )?,
             QueryDeviceInfo(responder) => {
                 let device_info =
                     fullmac_to_mlme::convert_device_info(self.device.query_device_info()?)?;
@@ -323,7 +331,7 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
                 // point we would receive a request to open the controlled port from SME.
                 if !self.is_bss_protected && resp.result_code == fidl_ieee80211::StatusCode::Success
                 {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Open)?;
+                    self.set_link_state(fidl_mlme::ControlledPortState::Open, None)?;
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::ConnectConf { resp });
             }
@@ -333,14 +341,17 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
                     if !self.is_bss_protected
                         && conf.status_code == fidl_ieee80211::StatusCode::Success
                     {
-                        self.set_link_state(fidl_mlme::ControlledPortState::Open)?;
+                        self.set_link_state(fidl_mlme::ControlledPortState::Open, None)?;
                     }
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::RoamConf { conf });
             }
             FullmacDriverEvent::RoamStartInd { ind, wake_lease } => {
                 if *mac_role == fidl_common::WlanMacRole::Client {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                    let link_wake_lease = wake_lease
+                        .as_ref()
+                        .and_then(|token| token.duplicate_handle(zx::Rights::SAME_RIGHTS).ok());
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed, link_wake_lease)?;
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::RoamStartInd { ind, wake_lease });
             }
@@ -350,7 +361,10 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
                     if !self.is_bss_protected
                         && ind.status_code == fidl_ieee80211::StatusCode::Success
                     {
-                        self.set_link_state(fidl_mlme::ControlledPortState::Open)?;
+                        let link_wake_lease = wake_lease
+                            .as_ref()
+                            .and_then(|token| token.duplicate_handle(zx::Rights::SAME_RIGHTS).ok());
+                        self.set_link_state(fidl_mlme::ControlledPortState::Open, link_wake_lease)?;
                     }
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::RoamResultInd { ind, wake_lease });
@@ -361,14 +375,17 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
             FullmacDriverEvent::DeauthConf { resp } => {
                 // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed, None)?;
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::DeauthenticateConf { resp });
             }
             FullmacDriverEvent::DeauthInd { ind, wake_lease } => {
                 // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                    let link_wake_lease = wake_lease
+                        .as_ref()
+                        .and_then(|token| token.duplicate_handle(zx::Rights::SAME_RIGHTS).ok());
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed, link_wake_lease)?;
                 }
                 self.mlme_event_sink
                     .send(fidl_mlme::MlmeEvent::DeauthenticateInd { ind, wake_lease });
@@ -379,27 +396,30 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
             FullmacDriverEvent::DisassocConf { resp } => {
                 // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed, None)?;
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::DisassociateConf { resp });
             }
             FullmacDriverEvent::DisassocInd { ind, wake_lease } => {
                 // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                    let link_wake_lease = wake_lease
+                        .as_ref()
+                        .and_then(|token| token.duplicate_handle(zx::Rights::SAME_RIGHTS).ok());
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed, link_wake_lease)?;
                 }
                 self.mlme_event_sink
                     .send(fidl_mlme::MlmeEvent::DisassociateInd { ind, wake_lease });
             }
             FullmacDriverEvent::StartConf { resp } => {
                 if resp.result_code == fidl_mlme::StartResultCode::Success {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Open)?;
+                    self.set_link_state(fidl_mlme::ControlledPortState::Open, None)?;
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::StartConf { resp });
             }
             FullmacDriverEvent::StopConf { resp } => {
                 if resp.result_code == fidl_mlme::StopResultCode::Success {
-                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed, None)?;
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::StopConf { resp });
             }
@@ -443,14 +463,22 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
     fn set_link_state(
         &mut self,
         new_link_state: fidl_mlme::ControlledPortState,
+        wake_lease: Option<zx::EventPair>,
     ) -> anyhow::Result<()> {
         // TODO(https://fxbug.dev/42128153): Let SME handle these changes.
         if new_link_state == self.device_link_state {
             return Ok(());
         }
 
+        let wake_lease = wake_lease.or_else(|| {
+            self.power_manager
+                .take_wake_lease("wlan-link-state-changed")
+                .map(wlan_power_manager::WakeLease::into_token)
+        });
+
         let req = fidl_fullmac::WlanFullmacImplOnLinkStateChangedRequest {
             online: Some(new_link_state == fidl_mlme::ControlledPortState::Open),
+            wake_lease,
             ..Default::default()
         };
 
@@ -1007,7 +1035,48 @@ mod handle_mlme_request_tests {
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::OnLinkStateChanged { req }) => {
             assert_eq!(req.online, Some(expected_link_state));
+            assert!(req.wake_lease.is_some());
         });
+        assert_eq!(*h.fake_power_manager.calls.lock(), vec!["wlan-link-state-changed"]);
+    }
+
+    #[test]
+    fn test_set_ctrl_port_forwards_wake_lease() {
+        let mut h = TestHelper::set_up();
+        let (client_token, _server_token) = zx::EventPair::create();
+        let expected_koid = client_token.koid().unwrap();
+        let fidl_req = wlan_sme::MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
+                peer_sta_address: [1u8; 6],
+                state: fidl_mlme::ControlledPortState::Open,
+            },
+            wake_lease: Some(wlan_power_manager::WakeLease::from_token(client_token)),
+        };
+
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
+
+        assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::OnLinkStateChanged { req }) => {
+            assert_eq!(req.online, Some(true));
+            assert_eq!(req.wake_lease.unwrap().koid().unwrap(), expected_koid);
+        });
+        assert!(h.fake_power_manager.calls.lock().is_empty());
+    }
+
+    #[test]
+    fn test_set_ctrl_port_no_op_does_not_acquire_wake_lease() {
+        let mut h = TestHelper::set_up();
+        let fidl_req = wlan_sme::MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
+                peer_sta_address: [1u8; 6],
+                state: fidl_mlme::ControlledPortState::Closed,
+            },
+            wake_lease: None,
+        };
+
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
+
+        assert_matches!(h.driver_calls.try_recv(), Err(_));
+        assert!(h.fake_power_manager.calls.lock().is_empty());
     }
 
     #[test]
@@ -1350,6 +1419,7 @@ mod handle_mlme_request_tests {
 
     pub struct TestHelper {
         fake_device: Arc<Mutex<FakeFullmacDeviceMocks>>,
+        fake_power_manager: Arc<wlan_power_manager_testing::FakeSyncPowerManager>,
         mlme: MlmeMainLoop<FakeFullmacDevice>,
         mlme_event_receiver: mpsc::UnboundedReceiver<fidl_mlme::MlmeEvent>,
         driver_calls: mpsc::UnboundedReceiver<DriverCall>,
@@ -1360,6 +1430,8 @@ mod handle_mlme_request_tests {
     impl TestHelper {
         pub fn set_up_with_link_state(device_link_state: fidl_mlme::ControlledPortState) -> Self {
             let (fake_device, driver_calls) = FakeFullmacDevice::new();
+            let fake_power_manager =
+                Arc::new(wlan_power_manager_testing::FakeSyncPowerManager::new());
             let (mlme_request_sender, mlme_request_stream) = mpsc::unbounded();
             let (mlme_event_sender, mlme_event_receiver) = mpsc::unbounded();
             let mlme_event_sink = UnboundedSink::new(mlme_event_sender);
@@ -1374,9 +1446,11 @@ mod handle_mlme_request_tests {
                 driver_event_stream,
                 is_bss_protected: false,
                 device_link_state,
+                power_manager: Arc::clone(&fake_power_manager) as Arc<dyn SyncPowerManager>,
             };
             Self {
                 fake_device: mocks,
+                fake_power_manager,
                 mlme,
                 mlme_event_receiver,
                 driver_calls,
@@ -1691,13 +1765,15 @@ mod handle_driver_event_tests {
         if mac_role == fidl_common::WlanMacRole::Client {
             assert_matches!(
                 h.driver_calls.try_recv(),
-                Ok(DriverCall::OnLinkStateChanged { req }) =>{
-                  assert_eq!(req.online, Some(false));
-              }
+                Ok(DriverCall::OnLinkStateChanged { req }) => {
+                    assert_eq!(req.online, Some(false));
+                    assert_eq!(req.wake_lease.unwrap().koid().unwrap(), expected_koid);
+                }
             );
         } else {
             assert_matches!(h.driver_calls.try_recv(), Err(_));
         }
+        assert!(h.fake_power_manager.calls.lock().is_empty());
 
         let event = assert_matches!(h.mlme_event_receiver.try_recv(), Ok(ev) => ev);
         let (ind, wake_lease) = assert_matches!(
@@ -1811,13 +1887,15 @@ mod handle_driver_event_tests {
         if mac_role == fidl_common::WlanMacRole::Client {
             assert_matches!(
                 h.driver_calls.try_recv(),
-                Ok(DriverCall::OnLinkStateChanged { req }) =>{
-                  assert_eq!(req.online, Some(false));
-              }
+                Ok(DriverCall::OnLinkStateChanged { req }) => {
+                    assert_eq!(req.online, Some(false));
+                    assert_eq!(req.wake_lease.unwrap().koid().unwrap(), expected_koid);
+                }
             );
         } else {
             assert_matches!(h.driver_calls.try_recv(), Err(_));
         }
+        assert!(h.fake_power_manager.calls.lock().is_empty());
 
         let event = assert_matches!(h.mlme_event_receiver.try_recv(), Ok(ev) => ev);
         let (ind, wake_lease) = assert_matches!(
@@ -2048,10 +2126,12 @@ mod handle_driver_event_tests {
         // Receipt of a roam start causes MLME to close the controlled port.
         assert_matches!(
             h.driver_calls.try_recv(),
-            Ok(DriverCall::OnLinkStateChanged { req })=>{
-              assert_eq!(req.online, Some(false));
-          }
+            Ok(DriverCall::OnLinkStateChanged { req }) => {
+                assert_eq!(req.online, Some(false));
+                assert_eq!(req.wake_lease.unwrap().koid().unwrap(), expected_koid);
+            }
         );
+        assert!(h.fake_power_manager.calls.lock().is_empty());
 
         let event = assert_matches!(h.mlme_event_receiver.try_recv(), Ok(ev) => ev);
         let (ind, wake_lease) = assert_matches!(
@@ -2129,10 +2209,12 @@ mod handle_driver_event_tests {
         // Receipt of a roam result success causes MLME to open the controlled port on an open network.
         assert_matches!(
             h.driver_calls.try_recv(),
-            Ok(DriverCall::OnLinkStateChanged { req })=>{
-              assert_eq!(req.online, Some(true));
-          }
+            Ok(DriverCall::OnLinkStateChanged { req }) => {
+                assert_eq!(req.online, Some(true));
+                assert_eq!(req.wake_lease.unwrap().koid().unwrap(), expected_koid);
+            }
         );
+        assert!(h.fake_power_manager.calls.lock().is_empty());
 
         let event = assert_matches!(h.mlme_event_receiver.try_recv(), Ok(ev) => ev);
         let (ind, wake_lease) = assert_matches!(
@@ -2458,6 +2540,7 @@ mod handle_driver_event_tests {
 
     struct TestHelper {
         fake_device: Arc<Mutex<FakeFullmacDeviceMocks>>,
+        fake_power_manager: Arc<wlan_power_manager_testing::FakeSyncPowerManager>,
         mlme_request_sender: mpsc::UnboundedSender<wlan_sme::MlmeRequest>,
         fullmac_ifc_proxy: fidl_fullmac::WlanFullmacImplIfcProxy,
         mlme_event_receiver: mpsc::UnboundedReceiver<fidl_mlme::MlmeEvent>,
@@ -2479,6 +2562,8 @@ mod handle_driver_event_tests {
             let exec = fasync::TestExecutor::new();
 
             let (fake_device, driver_call_receiver) = FakeFullmacDevice::new();
+            let fake_power_manager =
+                Arc::new(wlan_power_manager_testing::FakeSyncPowerManager::new());
             let (mlme_request_sender, mlme_request_stream) = mpsc::unbounded();
             let (mlme_event_sender, mlme_event_receiver) = mpsc::unbounded();
             let mlme_event_sink = UnboundedSink::new(mlme_event_sender);
@@ -2498,12 +2583,14 @@ mod handle_driver_event_tests {
                 driver_event_stream,
                 is_bss_protected: false,
                 device_link_state,
+                power_manager: Arc::clone(&fake_power_manager) as Arc<dyn SyncPowerManager>,
             };
 
             let test_fut = Box::pin(main_loop.serve(fullmac_ifc_request_stream, driver_event_sink));
 
             let test_helper = TestHelper {
                 fake_device: mocks,
+                fake_power_manager,
                 mlme_request_sender,
                 fullmac_ifc_proxy,
                 mlme_event_receiver,

@@ -192,6 +192,7 @@ NON_BUILD_FFX_TOOLS_ATOMS = _NON_BUILD_FFX_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK + [
     "//src/developer/ffx/plugins/component:ffx_component_tool_idk",
     "//src/developer/ffx/plugins/coverage:ffx_coverage_tool_idk",
     "//src/developer/ffx/plugins/debug:ffx_debug_plugin_tool_idk",
+    "//src/developer/ffx/plugins/emulator:ffx_emulator_tool_idk",
     "//src/developer/ffx/plugins/fuzz:ffx_fuzz_tool_idk",
     "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_idk",
     "//src/developer/ffx/plugins/log:ffx_log_tool_idk",

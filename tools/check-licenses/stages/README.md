@@ -59,9 +59,13 @@ import `config` or `cmd`.
 -   Runs `runtime.NumCPU()` worker goroutines wrapping
     `google/licenseclassifier/v2` (default threshold `0.8`).
 -   Skips classification (emitting empty `Matches`) for `IsNonLicense` files
-    and non-matching `TargetExtensions` unless `IsLicenseFile` or
-    `IsLicenseFilename` (case-insensitive substring `LICENSE`, `NOTICE`, or
-    `COPYING`).
+    and non-matching `TargetExtensions` unless `IsLicenseFile` is set or
+    `IsLicenseFilename` matches (case-insensitive substring `LICENSE`,
+    `NOTICE`, or `COPYING`, excluding Android `MODULE_LICENSE_*` markers and
+    known non-license data/config/build/code/binary extensions, while still
+    preserving `.spdx.json`). Files whose extension is in `TargetExtensions`
+    skip `IsLicenseFilename` so source and script files are classified for
+    headers without being forced into `IsLicenseFile = true`.
 -   Reads license files in full; scans up to 150 leading comment lines for
     source files, decoding invalid UTF-8 as Windows-1252 (`forceUTF8`).
 -   `notice.go` chunks multi-license notice files (`Single License`, auto

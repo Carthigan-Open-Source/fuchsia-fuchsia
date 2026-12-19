@@ -120,9 +120,7 @@
 namespace {
 
 TEST(BpfTest, ProgRun) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   struct bpf_insn prog[] = {
       {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 42},
@@ -201,26 +199,31 @@ void TestMapCreationFail(uint32_t type, uint32_t key_size, uint32_t value_size,
   };
   int result = bpf(BPF_MAP_CREATE, &attr);
   EXPECT_EQ(result, -1);
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (errno == EPERM) {
-    GTEST_SKIP() << "Permission denied.";
-  }
   EXPECT_EQ(errno, expected_errno);
 }
 
 TEST(BpfTest, ArraySizeOverflow) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
   TestMapCreationFail(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, INT_MAX / 8, ENOMEM);
 }
 
 TEST(BpfTest, ArraySizeZero) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
   TestMapCreationFail(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, 0, EINVAL);
 }
 
-TEST(BpfTest, HashMapSizeZero) { TestMapCreationFail(BPF_MAP_TYPE_HASH, 1, 1024, 0, EINVAL); }
+TEST(BpfTest, HashMapSizeZero) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
+  TestMapCreationFail(BPF_MAP_TYPE_HASH, 1, 1024, 0, EINVAL);
+}
 
-TEST(BpfTest, HashMapZeroKeySize) { TestMapCreationFail(BPF_MAP_TYPE_HASH, 0, 1024, 10, EINVAL); }
+TEST(BpfTest, HashMapZeroKeySize) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
+  TestMapCreationFail(BPF_MAP_TYPE_HASH, 0, 1024, 10, EINVAL);
+}
 
 TEST(BpfTest, LpmTrieSizeOverflow) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
   TestMapCreationFail(BPF_MAP_TYPE_LPM_TRIE, 8, UINT32_MAX, UINT32_MAX, EINVAL, BPF_F_NO_PREALLOC);
   TestMapCreationFail(BPF_MAP_TYPE_LPM_TRIE, 5, 0xffffffd0, 0xfffffff8, EINVAL, BPF_F_NO_PREALLOC);
 }
@@ -230,9 +233,7 @@ class BpfTestBase : public testing::Test {
   void SetUp() override {
     testing::Test::SetUp();
 
-    if (!test_helper::HasSysAdmin()) {
-      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
-    }
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
   }
 
   fbl::unique_fd LoadProgram(const bpf_insn* program, size_t len, uint32_t prog_type,
@@ -522,8 +523,9 @@ class BpfMapTest : public BpfTestBase {
   void SetUp() override {
     BpfTestBase::SetUp();
 
-    if (IsSkipped())
+    if (IsSkipped() || HasFatalFailure()) {
       return;
+    }
 
     array_fd_ = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), kArrayMapValueSize, 10);
     map_fd_ = CreateMap(BPF_MAP_TYPE_HASH, sizeof(int), sizeof(int), 10);
@@ -1942,7 +1944,7 @@ class BpfPinTest : public BpfMapTest {
  protected:
   void SetUp() override {
     BpfMapTest::SetUp();
-    if (IsSkipped()) {
+    if (IsSkipped() || HasFatalFailure()) {
       return;
     }
     auto mount_res = test_helper::ScopedMount::Mount("bpf", bpffs_dir_.path(), "bpf");
@@ -2642,9 +2644,11 @@ class BpfMapCapabilityTest
       public ::testing::WithParamInterface<std::tuple<uint32_t, bool, bool, bool, bool>> {
  protected:
   void SetUp() override {
-    if (!test_helper::HasSysAdmin()) {
-      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+    BpfTestBase::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
     }
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_BPF, CAP_NET_ADMIN}));
   }
 };
 
@@ -2779,9 +2783,11 @@ class BpfProgramCapabilityTest
       public ::testing::WithParamInterface<std::tuple<uint32_t, bool, bool, bool, bool, bool>> {
  protected:
   void SetUp() override {
-    if (!test_helper::HasSysAdmin()) {
-      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+    BpfTestBase::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
     }
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN}));
   }
 };
 
@@ -3067,12 +3073,18 @@ class BpfCgroupTest : public BpfTestBase {
   const uint16_t BLOCKED_PORT = 1236;
 
   void SetUp() override {
-    ASSERT_FALSE(temp_dir_.path().empty());
-    int mount_result = mount(nullptr, temp_dir_.path().c_str(), "cgroup2", 0, nullptr);
-    if (mount_result == -1 && errno == EPERM) {
-      GTEST_SKIP() << "Can't mount cgroup2.";
+    BpfTestBase::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
     }
-    ASSERT_EQ(mount_result, 0);
+    ASSERT_FALSE(temp_dir_.path().empty());
+    if (mount(nullptr, temp_dir_.path().c_str(), "cgroup2", 0, nullptr) == -1) {
+      const int err = errno;
+      if (err == EPERM) {
+        SKIP_UNLESS_PRIVILEGED(false) << "Can't mount cgroup2.";
+      }
+      FAIL() << "mount(cgroup2) failed: " << strerror(err);
+    }
 
     root_cgroup_.reset(open(temp_dir_.path().c_str(), O_RDONLY));
     assert(root_cgroup_);
@@ -3292,9 +3304,7 @@ TEST_F(BpfCgroupTest, BindBypassCapNetBindService) {
   if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(5, 12)) {
     GTEST_SKIP() << "BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE requires Linux >= 5.12.";
   }
-  if (!test_helper::HasCapability(CAP_NET_BIND_SERVICE)) {
-    GTEST_SKIP() << "Test requires CAP_NET_BIND_SERVICE initially.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_BIND_SERVICE}));
 
   int unprivileged_port_start = 1024;
   if (!test_helper::IsStarnix()) {
@@ -3494,6 +3504,28 @@ class BpfIdTest : public BpfTestBase {
 
   std::vector<int> GetProgIds() { return GetObjectList(BPF_PROG_GET_NEXT_ID); }
   std::vector<int> GetMapIds() { return GetObjectList(BPF_MAP_GET_NEXT_ID); }
+  std::vector<int> GetBtfIds() { return GetObjectList(BPF_BTF_GET_NEXT_ID); }
+
+  static fbl::unique_fd BtfGetFdById(uint32_t btf_id, uint32_t open_flags = 0,
+                                     uint32_t next_id = 0) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.btf_id = btf_id;
+    attr.open_flags = open_flags;
+    attr.next_id = next_id;
+    return fbl::unique_fd(bpf(BPF_BTF_GET_FD_BY_ID, &attr));
+  }
+
+  static uint32_t BpfGetBtfId(int fd) {
+    bpf_btf_info info = {};
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.info.bpf_fd = static_cast<uint32_t>(fd);
+    attr.info.info_len = sizeof(info);
+    attr.info.info = reinterpret_cast<uint64_t>(&info);
+    EXPECT_THAT(bpf(BPF_OBJ_GET_INFO_BY_FD, &attr), SyscallSucceeds());
+    return info.id;
+  }
 };
 
 TEST_F(BpfIdTest, ProgIds) {
@@ -3539,12 +3571,101 @@ TEST_F(BpfIdTest, MapIds) {
   ASSERT_TRUE(std::find(maps_after.begin(), maps_after.end(), map_id) == maps_after.end());
 }
 
-TEST_F(BpfIdTest, RequiresSysAdmin) {
-  if (!test_helper::HasCapability(CAP_SYS_ADMIN)) {
-    GTEST_SKIP() << "Test expects CAP_SYS_ADMIN";
+TEST_F(BpfIdTest, BtfIds) {
+  auto btfs_before = GetBtfIds();
+
+  fbl::unique_fd btf = LoadIntBtf();
+  ASSERT_THAT(btf.get(), SyscallSucceeds());
+  uint32_t btf_id = BpfGetBtfId(btf.get());
+  ASSERT_GT(btf_id, 0u);
+  int btf_id_int = static_cast<int>(btf_id);
+
+  // Hold a second live BTF object simultaneously so GetBtfIds() steps between user BTF IDs.
+  fbl::unique_fd btf2 = LoadIntBtf();
+  ASSERT_THAT(btf2.get(), SyscallSucceeds());
+  uint32_t btf_id2 = BpfGetBtfId(btf2.get());
+  ASSERT_GT(btf_id2, 0u);
+  ASSERT_NE(btf_id, btf_id2);
+  int btf_id2_int = static_cast<int>(btf_id2);
+
+  auto btfs_after = GetBtfIds();
+  ASSERT_EQ(std::ranges::find(btfs_before, btf_id_int), btfs_before.end());
+  ASSERT_EQ(std::ranges::find(btfs_before, btf_id2_int), btfs_before.end());
+  ASSERT_NE(std::ranges::find(btfs_after, btf_id_int), btfs_after.end());
+  ASSERT_NE(std::ranges::find(btfs_after, btf_id2_int), btfs_after.end());
+
+  // BPF_BTF_GET_NEXT_ID accepts an 8-byte attr_size (start_id + next_id), preserves start_id,
+  // accepts a non-zero input next_id, and leaves bytes past next_id untouched.
+  struct ShortNextIdAttr {
+    uint32_t start_id;
+    uint32_t next_id;
+    uint32_t sentinel;
+  };
+  static_assert(offsetof(bpf_attr, next_id) == 4);
+  static_assert(offsetof(ShortNextIdAttr, sentinel) == 8);
+  const uint32_t low_id = std::min(btf_id, btf_id2);
+  const uint32_t high_id = std::max(btf_id, btf_id2);
+  ShortNextIdAttr short_attr = {
+      .start_id = low_id,
+      .next_id = 0xdeadbeef,
+      .sentinel = 0xa5a5a5a5,
+  };
+  ASSERT_THAT(syscall(__NR_bpf, BPF_BTF_GET_NEXT_ID, &short_attr, 8), SyscallSucceeds());
+  EXPECT_EQ(short_attr.start_id, low_id);
+  EXPECT_GT(short_attr.next_id, low_id);
+  EXPECT_LE(short_attr.next_id, high_id);
+  EXPECT_EQ(short_attr.sentinel, 0xa5a5a5a5u);
+
+  // Re-opening by ID succeeds, opens read-only, matches the ID, and keeps the BTF object alive.
+  fbl::unique_fd reopened = BtfGetFdById(btf_id);
+  ASSERT_THAT(reopened.get(), SyscallSucceeds());
+  EXPECT_EQ(fcntl(reopened.get(), F_GETFL) & O_ACCMODE, O_RDONLY);
+  uint8_t byte = 0;
+  EXPECT_THAT(write(reopened.get(), &byte, sizeof(byte)), SyscallFailsWithErrno(EBADF));
+  EXPECT_EQ(BpfGetBtfId(reopened.get()), btf_id);
+
+  // Non-zero open_flags is rejected on BPF_BTF_GET_FD_BY_ID; non-zero next_id is rejected prior
+  // to Linux 6.15 (which extended the command with BPF token fields).
+  EXPECT_THAT(BtfGetFdById(btf_id, BPF_F_RDONLY).get(), SyscallFailsWithErrno(EINVAL));
+  if (!test_helper::IsKernelVersionAtLeast(6, 15)) {
+    EXPECT_THAT(BtfGetFdById(btf_id, 0, 1).get(), SyscallFailsWithErrno(EINVAL));
   }
 
-  // Create a BPF program and a map while capabilities are still present.
+  // Non-zero open_flags are rejected on BPF_BTF_GET_NEXT_ID.
+  bpf_attr next_attr;
+  memset(&next_attr, 0, sizeof(next_attr));
+  next_attr.open_flags = 1;
+  EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &next_attr), SyscallFailsWithErrno(EINVAL));
+
+  // Querying at INT32_MAX - 1 returns ENOENT; start_id >= INT32_MAX fails with EINVAL.
+  memset(&next_attr, 0, sizeof(next_attr));
+  next_attr.start_id = static_cast<uint32_t>(INT32_MAX) - 1u;
+  EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &next_attr), SyscallFailsWithErrno(ENOENT));
+  memset(&next_attr, 0, sizeof(next_attr));
+  next_attr.start_id = static_cast<uint32_t>(INT32_MAX);
+  EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &next_attr), SyscallFailsWithErrno(EINVAL));
+  memset(&next_attr, 0, sizeof(next_attr));
+  next_attr.start_id = UINT32_MAX;
+  EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &next_attr), SyscallFailsWithErrno(EINVAL));
+
+  btf.reset();
+  btfs_after = GetBtfIds();
+  ASSERT_NE(std::ranges::find(btfs_after, btf_id_int), btfs_after.end());
+
+  reopened.reset();
+  btfs_after = GetBtfIds();
+  ASSERT_EQ(std::ranges::find(btfs_after, btf_id_int), btfs_after.end());
+  ASSERT_NE(std::ranges::find(btfs_after, btf_id2_int), btfs_after.end());
+  EXPECT_THAT(BtfGetFdById(btf_id).get(), SyscallFailsWithErrno(ENOENT));
+
+  btf2.reset();
+  btfs_after = GetBtfIds();
+  ASSERT_EQ(std::ranges::find(btfs_after, btf_id2_int), btfs_after.end());
+  EXPECT_THAT(BtfGetFdById(btf_id2).get(), SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(BpfIdTest, RequiresSysAdmin) {
+  // Create a BPF program, a map, and a BTF object while capabilities are still present.
   bpf_insn program_insns[] = {
       BPF_MOV_IMM(0, 1),
       BPF_RETURN(),
@@ -3556,8 +3677,12 @@ TEST_F(BpfIdTest, RequiresSysAdmin) {
   auto map = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, 10);
   int map_id = BpfGetMapId(map.get());
 
+  fbl::unique_fd btf = LoadIntBtf();
+  ASSERT_THAT(btf.get(), SyscallSucceeds());
+  uint32_t btf_id = BpfGetBtfId(btf.get());
+
   test_helper::ForkHelper fork_helper;
-  fork_helper.RunInForkedProcess([prog_id, map_id] {
+  fork_helper.RunInForkedProcess([prog_id, map_id, btf_id] {
     test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
 
     bpf_attr attr;
@@ -3574,6 +3699,12 @@ TEST_F(BpfIdTest, RequiresSysAdmin) {
     EXPECT_EQ(bpf(BPF_MAP_GET_NEXT_ID, &attr), -1);
     EXPECT_EQ(errno, EPERM);
 
+    // BPF_BTF_GET_NEXT_ID
+    memset(&attr, 0, sizeof(attr));
+    attr.start_id = 0;
+    EXPECT_EQ(bpf(BPF_BTF_GET_NEXT_ID, &attr), -1);
+    EXPECT_EQ(errno, EPERM);
+
     // BPF_PROG_GET_FD_BY_ID
     memset(&attr, 0, sizeof(attr));
     attr.prog_id = prog_id;
@@ -3585,6 +3716,26 @@ TEST_F(BpfIdTest, RequiresSysAdmin) {
     attr.map_id = map_id;
     EXPECT_EQ(bpf(BPF_MAP_GET_FD_BY_ID, &attr), -1);
     EXPECT_EQ(errno, EPERM);
+
+    // BPF_BTF_GET_FD_BY_ID
+    memset(&attr, 0, sizeof(attr));
+    attr.btf_id = btf_id;
+    EXPECT_EQ(bpf(BPF_BTF_GET_FD_BY_ID, &attr), -1);
+    EXPECT_EQ(errno, EPERM);
+
+    // Malformed BTF ID attributes fail with EINVAL before CAP_SYS_ADMIN is checked.
+    memset(&attr, 0, sizeof(attr));
+    attr.open_flags = 1;
+    EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &attr), SyscallFailsWithErrno(EINVAL));
+
+    memset(&attr, 0, sizeof(attr));
+    attr.start_id = static_cast<uint32_t>(INT32_MAX);
+    EXPECT_THAT(bpf(BPF_BTF_GET_NEXT_ID, &attr), SyscallFailsWithErrno(EINVAL));
+
+    memset(&attr, 0, sizeof(attr));
+    attr.btf_id = btf_id;
+    attr.open_flags = BPF_F_RDONLY;
+    EXPECT_THAT(bpf(BPF_BTF_GET_FD_BY_ID, &attr), SyscallFailsWithErrno(EINVAL));
   });
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
@@ -3776,10 +3927,15 @@ TEST(BpfTest, SocketFilterDiamondBranchingBounded) {
                 SyscallSucceeds());
     verified_on_at_least_one_socket = true;
   } else {
-    EXPECT_TRUE(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT)
-        << "Unexpected errno: " << strerror(errno);
-    if (!verified_on_at_least_one_socket) {
-      GTEST_SKIP() << "CAP_NET_RAW required for AF_PACKET socket";
+    const int err = errno;
+    EXPECT_TRUE(err == EPERM || err == EACCES || err == EAFNOSUPPORT)
+        << "Unexpected errno: " << strerror(err);
+    if (err == EPERM || err == EACCES) {
+      if (!verified_on_at_least_one_socket || test_helper::IsPrivilegedTestEnvironment()) {
+        SKIP_UNLESS_PRIVILEGED(false) << "CAP_NET_RAW required for AF_PACKET socket";
+      }
+    } else if (err == EAFNOSUPPORT && !verified_on_at_least_one_socket) {
+      GTEST_SKIP() << "AF_PACKET socket not supported";
     }
   }
 
@@ -3826,10 +3982,15 @@ TEST_F(BpfTestBase, SocketFilterSoAttachBpf) {
           SyscallFailsWithErrno(EINVAL));
     }
   } else {
-    EXPECT_TRUE(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT)
-        << "Unexpected errno: " << strerror(errno);
-    if (!verified_on_at_least_one_socket) {
-      GTEST_SKIP() << "CAP_NET_RAW required for AF_PACKET socket";
+    const int err = errno;
+    EXPECT_TRUE(err == EPERM || err == EACCES || err == EAFNOSUPPORT)
+        << "Unexpected errno: " << strerror(err);
+    if (err == EPERM || err == EACCES) {
+      if (!verified_on_at_least_one_socket || test_helper::IsPrivilegedTestEnvironment()) {
+        SKIP_UNLESS_PRIVILEGED(false) << "CAP_NET_RAW required for AF_PACKET socket";
+      }
+    } else if (err == EAFNOSUPPORT && !verified_on_at_least_one_socket) {
+      GTEST_SKIP() << "AF_PACKET socket not supported";
     }
   }
 
@@ -4079,11 +4240,18 @@ TEST_F(BpfTestBase, BtfLoadChecksMaxSizeBeforeCopy) {
   attr.btf_size = (16 * 1024 * 1024) + 1;
   EXPECT_THAT(fbl::unique_fd(bpf(BPF_BTF_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
 
-  // Capability checks must precede the BTF size limit (EPERM rather than E2BIG).
+  // Flag validation precedes capability checks (EINVAL), which precede the BTF size limit
+  // (EPERM rather than E2BIG).
   test_helper::ForkHelper fork_helper;
   fork_helper.RunInForkedProcess([&]() {
     test_helper::DropAllCapabilities();
     EXPECT_THAT(fbl::unique_fd(bpf(BPF_BTF_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+    bpf_attr bad_flags_attr;
+    memset(&bad_flags_attr, 0, sizeof(bad_flags_attr));
+    bad_flags_attr.btf_flags = 1u << 31;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_BTF_LOAD, &bad_flags_attr)).get(),
+                SyscallFailsWithErrno(EINVAL));
   });
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
@@ -4203,12 +4371,7 @@ TEST_F(BpfTestBase, ProgLoadChecksCapabilitiesBeforeCopy) {
 TEST_F(BpfTestBase, ProgLoadChecksPerTypeCapabilitiesBeforeCopy) {
   // Per-program-type capability checks (e.g., CAP_NET_ADMIN for SCHED_CLS) run after the
   // instruction count check and before validating `prog_name` or copying `insns`.
-  if (!test_helper::HasCapability(CAP_BPF)) {
-    if (test_helper::IsStarnix()) {
-      FAIL() << "CAP_BPF is required on Starnix";
-    }
-    GTEST_SKIP() << "Skipping per-type capability ordering check without CAP_BPF";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_BPF}));
 
   auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
   ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
@@ -4317,12 +4480,7 @@ TEST_F(BpfTestBase, UnprivilegedProgLoadEnforcesMaxInsnsBeforeCopy) {
   });
   ASSERT_TRUE(fork_helper.WaitForChildren());
 
-  if (!test_helper::HasCapability(CAP_BPF)) {
-    if (test_helper::IsStarnix()) {
-      FAIL() << "CAP_BPF is required on Starnix";
-    }
-    GTEST_SKIP() << "Skipping privileged BPF_MAXINSNS bypass check without CAP_BPF";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_BPF}));
 
   fork_helper.RunInForkedProcess([]() {
     test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);

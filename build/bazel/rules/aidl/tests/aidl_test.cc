@@ -6,6 +6,7 @@
 
 #include <aidl/test/pkg/ITestService.h>
 #include <test/base/BaseData.h>
+#include <test/pkg/BnTestService.h>
 #include <test/pkg/ChildParcelable.h>
 #include <test/pkg/ITestService.h>
 

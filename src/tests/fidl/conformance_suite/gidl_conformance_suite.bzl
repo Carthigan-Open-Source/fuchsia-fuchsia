@@ -5,7 +5,6 @@
 """Definitions for the GIDL conformance test suite."""
 
 visibility([
-    "//sdk/ctf/tests/pkg/fidl/...",
     "//sdk/lib/fidl/...",
     "//src/developer/fuchsia-controller/...",
     "//src/lib/dynfidl/...",

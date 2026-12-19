@@ -932,6 +932,8 @@ pub use release_on_error;
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
 
     #[derive(Default)]
     struct Data;
@@ -1141,26 +1143,41 @@ mod test {
 
     #[::fuchsia::test]
     fn test_re_own_concurrent() {
+        const NUM_THREADS: usize = 10;
+        const ITERATIONS: usize = 1000;
+
         let owned = OwnedRef::new(Data::default());
         let weak = WeakRef::from(&owned);
-        let num_threads = 10;
+        let barrier = Arc::new(Barrier::new(NUM_THREADS + 1));
+        let main_released = Arc::new(AtomicBool::new(false));
 
         let mut handles = vec![];
-        for _ in 0..num_threads {
+        for _ in 0..NUM_THREADS {
             let weak = weak.clone();
+            let barrier = barrier.clone();
+            let main_released = main_released.clone();
+            let initial_owned = weak.re_own().unwrap();
             let handle = std::thread::spawn(move || {
-                loop {
+                barrier.wait();
+                initial_owned.release(());
+                let mut remaining = ITERATIONS;
+                while remaining > 0 {
                     if let Some(re_owned) = weak.re_own() {
                         re_owned.release(());
                     } else {
-                        return;
+                        break;
+                    }
+                    if main_released.load(Ordering::Acquire) {
+                        remaining -= 1;
                     }
                 }
             });
             handles.push(handle);
         }
 
+        barrier.wait();
         owned.release(());
+        main_released.store(true, Ordering::Release);
 
         for handle in handles {
             handle.join().unwrap();

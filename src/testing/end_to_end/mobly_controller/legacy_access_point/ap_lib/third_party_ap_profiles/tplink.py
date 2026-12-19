@@ -223,7 +223,7 @@ def tplink_archerc7(
         short_preamble = True
         mode = hostapd_constants.Mode.MODE_11N_MIXED
         spectrum_mgmt = False
-        pwr_constraint = {}
+        pwr_constraint: dict[str, int] = {}
         ac_capabilities = None
         vht_channel_width = None
 

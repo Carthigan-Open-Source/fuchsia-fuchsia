@@ -82,6 +82,7 @@ fuchsia_driver_component("netdevice-migration") {
     ":*",
     "//src/connectivity/ethernet:*",
     "//src/connectivity/ethernet/drivers/asix-88179:*",
+    "//src/connectivity/ethernet/drivers/usb-cdc-ecm:*",
     "//src/connectivity/wlan/tests/helpers/realm-factory:*",
   ]
   deps = [

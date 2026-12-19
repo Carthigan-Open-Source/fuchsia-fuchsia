@@ -44,8 +44,7 @@ use {
         let mut buffer = Buffer::new();
         buffer.encode_next::<{{ .WireValueType }}, _>(value).unwrap();
         assert_eq!(chunks!{{ .Bytes }}.as_slice(), buffer.chunks);
-        // TODO: support handle dispositions
-        {{-  if .RawHandles }}
+        {{- if .RawHandles }}
         assert_eq!(
             buffer.handles.iter().map(|h| h.raw_handle()).collect::<Vec<_>>(),
             &{{ .RawHandles }}
@@ -96,7 +95,13 @@ use {
             Ok(_) => panic!("unexpected successful encoding"),
         }
         // TODO: check that we get the right error.
-        // TODO: check that handles are closed
+        {{- if .HandleDefs }}
+            drop(buffer);
+            assert_eq!(
+                handle_defs.iter().map(get_info_handle_valid).collect::<Vec<_>>(),
+                repeat(Err(Status::BAD_HANDLE), handle_defs.len()),
+            );
+        {{- end }}
     }
 {{ end }}
 

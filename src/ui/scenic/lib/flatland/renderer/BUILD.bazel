@@ -6,8 +6,46 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Keep the renderer source set separate from the rest of Flatland
+# due to its dependencies on Escher which we do not want exposed.
+fx_cc_library(
+    name = "renderer",
+    srcs = [
+        "null_renderer.cc",
+        "vk_renderer.cc",
+    ],
+    hdrs = [
+        "mock_renderer.h",
+        "null_renderer.h",
+        "renderer.h",
+        "vk_renderer.h",
+    ],
+    build_flags = ["//src/ui/scenic/lib/utils:pmr_stack_arena_config"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/lib/async-default",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/trace",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/scenic:__subpackages__"],
+    deps = [
+        ":omitted_layer_tracker",
+        "//:glm",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/lib/fit",
+        "//src/lib/fidl/contrib/fpromise",
+        "//src/ui/lib/escher",
+        "//src/ui/lib/escher/geometry:escher_geometry",
+        "//src/ui/scenic/lib/flatland:flatland_types",
+        "//src/ui/scenic/lib/flatland:image_formats",
+        "//src/ui/scenic/lib/flatland/buffers",
+        "//src/ui/scenic/lib/flatland/image_import",
+    ],
+    alwayslink = True,
+)
+
 # Uses <lib/zx/time.h>, which is only available on Fuchsia.
-# TODO(https://fxbug.dev/570694755): Verify whether omitted_layer_tracker should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_library(
     name = "omitted_layer_tracker",
     hdrs = ["omitted_layer_tracker.h"],

@@ -12,7 +12,9 @@
 #include <memory_resource>
 #include <optional>
 #include <set>
+#include <span>
 #include <unordered_map>
+#include <vector>
 
 #include "src/ui/lib/escher/debug/debug_font.h"
 #include "src/ui/lib/escher/flatland/rectangle_compositor.h"
@@ -32,6 +34,14 @@ using allocation::ImageMetadata;
 // Helper function to normalize UV coordinates and build an escher::Rectangle2D from a
 // ResolvedLayer.
 escher::Rectangle2D GetNormalizedUvRect(const ResolvedLayer& layer);
+
+// Returns pairwise-disjoint, granularity-aligned render areas covering `damage_rects` (at most 3).
+// Returns an empty vector to signal that the caller should fall back to a full-frame render
+// (e.g., when `damage_rects` is empty, all rects clamp to empty, or aligned area exceeds 70%).
+// `resource` must be non-null and must outlive the returned `std::pmr::vector<vk::Rect2D>`.
+std::pmr::vector<vk::Rect2D> ComputeAlignedDamageRenderAreas(
+    std::span<const types::Rectangle> damage_rects, vk::Extent2D fb_extent,
+    vk::Extent2D granularity, std::pmr::memory_resource* resource);
 
 // Implementation of the Flatland Renderer interface that relies on Escher and
 // by extension the Vulkan API.
@@ -113,6 +123,9 @@ class VkRenderer final : public Renderer {
   void set_disable_lazy_pipeline_creation(bool b) { disable_lazy_pipeline_creation_ = b; }
 
   uint32_t layout_transitions_for_testing() const { return layout_transitions_for_testing_; }
+  std::optional<vk::ImageLayout> last_acquire_old_layout_for_testing() const {
+    return last_acquire_old_layout_for_testing_;
+  }
 
  private:
   struct VkGpuCollection;
@@ -203,6 +216,13 @@ class VkRenderer final : public Renderer {
     escher::ImagePtr image;
     escher::impl::FramebufferPtr framebuffer;
     escher::impl::FramebufferPtr color_conversion_framebuffer;
+    // True once `image` has been populated by a full-frame render and transitioned to `eGeneral`.
+    // Partial damage rendering is enabled only when `initialized` is true, so transitioning from
+    // `eGeneral` preserves valid prior pixels.
+    bool initialized = false;
+    // Tracks whether `image`'s existing pixels were rendered with color conversion enabled, so
+    // toggling `apply_color_conversion` forces a full-frame render.
+    bool last_apply_color_conversion = false;
   };
 
   std::pmr::unordered_map<GlobalImageId, RenderTarget> render_target_map_;
@@ -221,6 +241,7 @@ class VkRenderer final : public Renderer {
   const async_dispatcher_t* const main_dispatcher_;
 
   uint32_t layout_transitions_for_testing_ = 0;
+  std::optional<vk::ImageLayout> last_acquire_old_layout_for_testing_;
 };
 
 }  // namespace flatland

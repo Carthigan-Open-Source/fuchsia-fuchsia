@@ -377,8 +377,7 @@ mod tests {
 
     #[test]
     fn test_filename_transition_policy_elements() {
-        let policy_bytes =
-            include_bytes!("../../testdata/policies/prebuilt/type_transition_policy");
+        let policy_bytes = selinux_test_policies::TYPE_TRANSITION_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let transitions = &policy.filename_transitions;
@@ -457,8 +456,7 @@ mod tests {
 
     #[test]
     fn test_filename_transition_validate_rejects_attribute_out_type() {
-        let policy_bytes =
-            include_bytes!("../../testdata/micro_policies/allow_a_t_b_attr_class0_perm0_policy");
+        let policy_bytes = selinux_test_policies::ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let a_t = policy.types().get_by_name(b"a_t").expect("look up a_t").id();

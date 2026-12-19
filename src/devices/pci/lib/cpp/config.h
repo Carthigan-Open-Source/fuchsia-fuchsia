@@ -375,6 +375,9 @@ class MmioConfig : public Config {
 
     zx_vaddr_t config_offset = GetConfigOffsetInCam(bdf, start_bus, /*is_extended=*/is_extended);
     zx_vaddr_t config_size = is_extended ? pci::kExtendedConfigSize : pci::kBaseConfigSize;
+    if (config_offset + config_size > ecam.get_size()) {
+      return zx::error(ZX_ERR_NOT_FOUND);
+    }
 
     return zx::ok(std::make_unique<MmioConfig>(bdf, ecam.View(config_offset, config_size)));
   }

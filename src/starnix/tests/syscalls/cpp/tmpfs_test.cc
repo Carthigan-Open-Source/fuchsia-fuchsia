@@ -67,6 +67,20 @@ TEST(TmpfsTest, CasefoldDisabledByDefault) {
   EXPECT_THAT(test_helper::SetCasefold(dir_path, true), SyscallResultIsErrno(EOPNOTSUPP));
 }
 
+// tmpfs rejects invalid `casefold=` values with EINVAL on both Linux and Starnix (whereas upstream
+// Linux tmpfs accepts encoding values such as `casefold=utf8-12.1.0`).
+TEST(TmpfsTest, CasefoldRejectsInvalidValue) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin())
+      << "need CAP_SYS_ADMIN to mount tmpfs with casefold";
+
+  test_helper::ScopedTempDir temp_dir;
+  for (const char* opt : {"casefold=0", "casefold=1", "casefold=invalid"}) {
+    EXPECT_THAT(test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, opt),
+                SyscallResultIsErrno(EINVAL))
+        << "option: " << opt;
+  }
+}
+
 TEST(TmpfsTest, DefaultUidAndGidUseCallerFsCred) {
   if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SETUID) ||
       !test_helper::HasCapability(CAP_SETGID)) {

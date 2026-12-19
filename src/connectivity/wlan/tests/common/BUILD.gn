@@ -40,6 +40,7 @@ python_library("common") {
     ":*",
     "//src/connectivity/wlan/tests/core:*",
     "//src/connectivity/wlan/tests/wlanix:*",
+    "//src/connectivity/wlan/tests/wlanix/wlanix_testing:*",
   ]
   enable_mypy = false
 }

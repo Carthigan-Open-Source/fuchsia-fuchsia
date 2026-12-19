@@ -9,8 +9,8 @@ package(default_applicable_licenses = ["//:license"])
 # @bazel2gn:transformer=visibility
 _CONFORMANCE_SUITE_VISIBILITY = [
     ":__pkg__",
-    "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
     "//sdk/lib/fidl/cpp/tests/conformance:__pkg__",
+    "//sdk/lib/fidl/hlcpp/tests/conformance:__pkg__",
     "//src/developer/fuchsia-controller:__pkg__",
     "//src/lib/dynfidl/rust:__pkg__",
     "//sdk/lib/fidl/cpp/wire/tests/conformance:__pkg__",

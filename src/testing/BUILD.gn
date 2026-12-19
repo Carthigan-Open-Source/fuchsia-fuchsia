@@ -22,7 +22,6 @@ group("tests") {
     "fuzzing:tests",
     "host-target-testing:tests",
     "realm_client:tests",
-    "sl4f:tests",
     "trf_codegen/bin:tests",
     "trf_codegen/lib/macro:tests",
   ]
@@ -44,31 +43,4 @@ group("e2e_tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/testing/..." ]
-
-  # Mobly E2E tests, which are in their own bazel_test_suite() targets instead
-  # (e.g. end_to_end/examples:bazel_emulator_tests and
-  # end_to_end/mobly_driver/tests/functional_tests:bazel_tests under
-  # :e2e_tests, and end_to_end/honeydew:bazel_functional_tests under
-  # end_to_end/honeydew:functional_tests).
-  exclude_tests = [
-    "//src/testing/end_to_end/examples/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_diagnostics/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_idle/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_session/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/component/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/bluetooth/gap/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/cpu_load/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/drivers/charger/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/input/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/power/battery_manager/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/trace_session/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/auxiliary_devices/usb_power_hub/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/functional_tests/...",
-    "//src/testing/end_to_end/honeydew/honeydew/transports/serial/tests/functional_tests/...",
-    "//src/testing/end_to_end/mobly_driver/tests/functional_tests/...",
-  ]
 }

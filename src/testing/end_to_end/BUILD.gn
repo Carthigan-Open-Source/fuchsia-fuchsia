@@ -55,18 +55,18 @@ template("group_with_no_dir_target_deps") {
 group_with_no_dir_target_deps("core_x64_stable_tests") {
   testonly = true
   public_deps = [
-    "examples/power_cycle_test($host_toolchain)",
+    "examples:bazel_power_cycle_test",
     "examples/test_case_revive_example:run_wo_test_case_revive($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_soft_reboot($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test.hermetic($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test_with_ffx_monitor($host_toolchain)",
-    "honeydew/honeydew/affordances/hello_world/tests/functional_tests:hello_world_test($host_toolchain)",
+    "honeydew:bazel_core_x64_stable_tests",
+    "honeydew:fuchsia_device_x64_emu_test",
+    "honeydew:fuchsia_device_x64_nuc_test",
     "honeydew/honeydew/affordances/tracing/tests/functional_tests:tracing_test($host_toolchain)",
     "honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests:power_switch_dmc_test($host_toolchain)",
-    "honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_emu_test($host_toolchain)",
-    "honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_nuc_test($host_toolchain)",
     "honeydew/honeydew/transports/ffx/tests/functional_tests:ffx_test_on_x64($host_toolchain)",
     "honeydew/honeydew/transports/ffx/tests/functional_tests:ffx_test_with_monitor_on_x64($host_toolchain)",
     "honeydew/honeydew/transports/ffx/tests/functional_tests:ffx_wait_for_rcs_disconnection_test($host_toolchain)",
@@ -95,12 +95,14 @@ group("core_x64_staging_tests") {
 group_with_no_dir_target_deps("workbench_x64_stable_tests") {
   testonly = true
   public_deps = [
-    "examples/power_cycle_test($host_toolchain)",
+    "examples:bazel_power_cycle_test",
     "examples/test_case_revive_example:run_wo_test_case_revive($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_soft_reboot($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test_with_ffx_monitor($host_toolchain)",
+    "honeydew:fuchsia_device_x64_emu_test",
+    "honeydew:fuchsia_device_x64_nuc_test",
     "honeydew/honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
     "honeydew/honeydew/affordances/location/tests:functional_tests($host_toolchain)",
     "honeydew/honeydew/affordances/session/tests/functional_tests:session_no_restart_test($host_toolchain)",
@@ -109,8 +111,6 @@ group_with_no_dir_target_deps("workbench_x64_stable_tests") {
     "honeydew/honeydew/affordances/ui/screenshot/tests/functional_tests:screenshot_test($host_toolchain)",
     "honeydew/honeydew/affordances/ui/user_input/tests/functional_tests:user_input_test($host_toolchain)",
     "honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests:power_switch_dmc_test($host_toolchain)",
-    "honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_emu_test($host_toolchain)",
-    "honeydew/honeydew/fuchsia_device/tests/functional_tests:x64_nuc_test($host_toolchain)",
     "honeydew/honeydew/transports/ffx/tests/functional_tests:ffx_test_on_x64($host_toolchain)",
     "honeydew/honeydew/transports/ffx/tests/functional_tests:ffx_wait_for_rcs_disconnection_test($host_toolchain)",
     "honeydew/honeydew/transports/serial/tests/functional_tests:serial_test($host_toolchain)",
@@ -131,10 +131,10 @@ group("workbench_x64_staging_tests") {
 group_with_no_dir_target_deps("core_vim3_stable_tests") {
   testonly = true
   public_deps = [
-    "examples/power_cycle_test($host_toolchain)",
+    "examples:bazel_power_cycle_test",
     "examples/test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
+    "honeydew:fuchsia_device_vim3_test",
     "honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests:power_switch_dmc_test($host_toolchain)",
-    "honeydew/honeydew/fuchsia_device/tests/functional_tests:vim3_test($host_toolchain)",
     "honeydew/honeydew/transports/ffx/tests/functional_tests:ffx_test_on_vim3($host_toolchain)",
     "honeydew/honeydew/transports/serial/tests/functional_tests:serial_test($host_toolchain)",
   ]
@@ -158,12 +158,13 @@ group("core_vim3_staging_tests") {
 group_with_no_dir_target_deps("workbench_vim3_stable_tests") {
   testonly = true
   public_deps = [
-    "examples/power_cycle_test($host_toolchain)",
+    "examples:bazel_power_cycle_test",
     "examples/test_case_revive_example:run_wo_test_case_revive($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
     "examples/test_case_revive_example:test_case_revive_with_soft_reboot($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test($host_toolchain)",
     "examples/test_soft_reboot:soft_reboot_test_with_ffx_monitor($host_toolchain)",
+    "honeydew:fuchsia_device_vim3_test",
     "honeydew/honeydew/affordances/connectivity/netstack/tests:functional_tests($host_toolchain)",
     "honeydew/honeydew/affordances/location/tests:functional_tests($host_toolchain)",
     "honeydew/honeydew/affordances/session/tests/functional_tests:session_no_restart_test($host_toolchain)",
@@ -172,7 +173,6 @@ group_with_no_dir_target_deps("workbench_vim3_stable_tests") {
     "honeydew/honeydew/affordances/ui/screenshot/tests/functional_tests:screenshot_test($host_toolchain)",
     "honeydew/honeydew/affordances/ui/user_input/tests/functional_tests:user_input_test($host_toolchain)",
     "honeydew/honeydew/auxiliary_devices/power_switch/tests/functional_tests:power_switch_dmc_test($host_toolchain)",
-    "honeydew/honeydew/fuchsia_device/tests/functional_tests:vim3_test($host_toolchain)",
     "honeydew/honeydew/transports/fastboot/tests/functional_tests:fastboot_test($host_toolchain)",
     "honeydew/honeydew/transports/ffx/tests/functional_tests:ffx_test_on_vim3($host_toolchain)",
     "honeydew/honeydew/transports/ffx/tests/functional_tests:ffx_wait_for_rcs_disconnection_test($host_toolchain)",

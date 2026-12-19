@@ -6,6 +6,7 @@
 
 #include <lib/async/cpp/task.h>
 #include <lib/fit/defer.h>
+#include <lib/trace/event.h>
 
 #include "dispatcher_internals.h"
 #include "src/devices/lib/log/log.h"
@@ -161,6 +162,8 @@ zx_status_t DispatcherCoordinator::ShutdownDispatchersAsync(
 // static
 zx_status_t DispatcherCoordinator::SuspendDispatchersAsync(const void* driver,
                                                            fdf_env_suspend_completer_t* completer) {
+  TRACE_DURATION("driver_runtime", "DispatcherCoordinator::SuspendDispatchersAsync", "driver",
+                 TA_POINTER(driver));
   if (!driver || !completer || !completer->handler) {
     return ZX_ERR_INVALID_ARGS;
   }
@@ -201,6 +204,8 @@ zx_status_t DispatcherCoordinator::SuspendDispatchersAsync(const void* driver,
 
 // static
 void DispatcherCoordinator::ResumeDispatchers(const void* driver) {
+  TRACE_DURATION("driver_runtime", "DispatcherCoordinator::ResumeDispatchers", "driver",
+                 TA_POINTER(driver));
   if (!driver) {
     return;
   }

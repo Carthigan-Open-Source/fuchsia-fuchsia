@@ -4,7 +4,10 @@
 
 group("tests") {
   testonly = true
-  deps = [ ":bt-transport-usb-tests" ]
+  deps = [
+    ":bt-transport-usb-tests",
+    "tests",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -88,6 +91,7 @@ fuchsia_driver_component("bt-transport-usb") {
   visibility = [
     ":*",
     "//src/connectivity/bluetooth:*",
+    "//src/connectivity/bluetooth/hci/transport/usb/tests:*",
   ]
   deps = [
     ":bt-transport-usb-driver",

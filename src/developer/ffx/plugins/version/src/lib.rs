@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use chrono::Local;
 use ffx_config::EnvironmentContext;
 use ffx_version_args::VersionCommand;
 use ffx_writer::{MachineWriter, ToolIO};
@@ -33,7 +32,7 @@ impl FfxMain for VersionTool {
         if writer.is_machine() {
             Ok(writer.machine(&versions)?)
         } else {
-            format_versions(&versions, self.cmd.verbose, &mut writer, Local)
+            format_versions(&versions, self.cmd.verbose, &mut writer)
         }
     }
 }

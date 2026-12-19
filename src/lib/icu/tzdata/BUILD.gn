@@ -14,5 +14,11 @@ import("//src/lib/icu/tools/static_icu_data.gni")
 static_icu_data("revision") {
   command = "tz-version"
   output = "${target_gen_dir}/revision.txt"
+  visibility = [
+    "//build/bazel/rules/icu/*",
+    "//bundles/assembly:*",
+    "//src/intl/tzdata_provider:*",
+    "//src/lib/icu_data/rust/icu_data:*",
+  ]
 }
 # LINT.ThenChange(BUILD.bazel)

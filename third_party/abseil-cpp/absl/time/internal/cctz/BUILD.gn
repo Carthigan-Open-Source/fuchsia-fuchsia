@@ -55,7 +55,7 @@ source_set("time_zone") {
     deps += [
       "//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
       "//sdk/lib/async-loop:async-loop-cpp",
-      "//sdk/lib/fdio:constants",
+      "//sdk/lib/fdio:directory_headers",
     ]
   }
 }

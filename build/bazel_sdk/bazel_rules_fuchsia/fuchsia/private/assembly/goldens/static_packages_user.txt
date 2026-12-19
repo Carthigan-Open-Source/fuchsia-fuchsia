@@ -50,6 +50,7 @@ forensics
 ?hwinfo
 ?intl-services-small
 ?intl_services
+?log-storage
 ?lowpan-ot-driver
 ?lowpanservice
 ?mdns

@@ -139,6 +139,7 @@ fx_package(
         "//src/connectivity/network/testing/netemul:__subpackages__",
         "//src/connectivity/network/tests/benchmarks/socket-tun:__pkg__",
         "//src/connectivity/network/tun/examples:__pkg__",
+        "//src/starnix/tests:starnix_test_subpackages_users",
     ],
 )
 

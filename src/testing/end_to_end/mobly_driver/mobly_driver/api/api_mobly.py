@@ -4,11 +4,15 @@
 """Contains all Mobly APIs used in Mobly Driver."""
 
 import copy
+import logging
 import os
+from collections.abc import Mapping
 from typing import Any
 
 from mobly import keys, records
 from mobly_driver.api import api_infra
+
+_LOGGER: logging.Logger = logging.getLogger(__name__)
 
 LATEST_RES_SYMLINK_NAME: str = "latest"
 
@@ -24,6 +28,26 @@ SSH_USER_KEY: str = "user"
 SSH_IDENTITY_FILE_KEY: str = "identity_file"
 HONEYDEW_CONFIG_KEY: str = "honeydew_config"
 ALLOW_REGDB_BYPASS: str = "allow_regdb_bypass"
+
+# FuchsiaDevice keys owned by mobly_controller/fuchsia_device.py rather than
+# Honeydew's `honeydew_config`. Any other key placed directly under
+# `FuchsiaDevice` in a local testbed YAML is folded into `honeydew_config`.
+# LINT.IfChange(fuchsia_device_controller_keys)
+_FUCHSIA_DEVICE_CONTROLLER_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "nodename",
+        "device_serial",
+        "device_ip_port",
+        "device_usb",
+        "ipv4",
+        "ipv6",
+        "serial_socket",
+        "ssh_key",
+        "ssh_private_key",
+    }
+)
+# LINT.ThenChange(//src/testing/end_to_end/mobly_controller/fuchsia_device.py:parse_device_config)
 
 
 MoblyConfigComponent = dict[str, Any]
@@ -356,33 +380,114 @@ def get_config_with_test_params(
         raise ApiException("Unexpected Mobly config content: %s" % e)
 
 
+def _merge_honeydew_configs(
+    base_config: Mapping[str, Any],
+    yaml_config: Mapping[str, Any],
+    device_name: str,
+    key_prefix: str = "",
+) -> dict[str, Any]:
+    """Recursively merges per-device YAML keys into `base_config`.
+
+    Nested mappings are merged recursively so disjoint sibling keys combine.
+    When the same leaf key (or incompatible mapping/non-mapping values) exists
+    in both sources, the per-device local testbed YAML value takes precedence
+    and a warning is logged when the values differ.
+
+    Args:
+      base_config: Test-wide Honeydew config from `python_mobly_test` (plus
+        `mobly_driver` CLI flags).
+      yaml_config: Per-device Honeydew config keys extracted from the local
+        testbed YAML.
+      device_name: Name of the FuchsiaDevice being configured (for logging).
+      key_prefix: Dotted key prefix used for logging.
+
+    Returns:
+      A new deeply copied dictionary with merged contents.
+    """
+    merged: dict[str, Any] = copy.deepcopy(dict(base_config))
+    for key, value in yaml_config.items():
+        dotted_key = f"{key_prefix}.{key}" if key_prefix else str(key)
+        if key in merged:
+            if isinstance(merged[key], Mapping) and isinstance(value, Mapping):
+                merged[key] = _merge_honeydew_configs(
+                    merged[key],
+                    value,
+                    device_name=device_name,
+                    key_prefix=dotted_key,
+                )
+            else:
+                if merged[key] != value:
+                    _LOGGER.warning(
+                        "FuchsiaDevice '%s': Conflicting Honeydew config key "
+                        "'%s' found in both python_mobly_test honeydew_config "
+                        "(%r) and local testbed YAML (%r). Using local testbed "
+                        "YAML value (%r).",
+                        device_name,
+                        dotted_key,
+                        merged[key],
+                        value,
+                        value,
+                    )
+                merged[key] = copy.deepcopy(value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 def set_honeydew_config(
     mobly_config: MoblyConfigComponent, honeydew_config: dict[str, Any]
 ) -> None:
-    """Updates all fuchsia device configs to use the specified honeydew config.
+    """Merges honeydew_config into every FuchsiaDevice entry in mobly_config.
 
-    Overwrites the existing value if the key already exists.
-
-    Args:
-      mobly_config: Mobly config object to update.
-      honeydew_config: Honeydew config to set on fuchsia devices in the Mobly config.
-    """
-    _set_per_device_config(mobly_config, HONEYDEW_CONFIG_KEY, honeydew_config)
-
-
-def _set_per_device_config(
-    mobly_config: MoblyConfigComponent, key: str, value: object
-) -> None:
-    """Updates all fuchsia device configs to contain a key-value pair.
-
-    Overwrites the existing value if the key already exists.
+    For each FuchsiaDevice controller entry in a local testbed YAML:
+      - Raises ApiException if `honeydew_config` is specified directly in the
+        YAML (Honeydew settings must be placed directly under `FuchsiaDevice`).
+      - Pops all non-controller keys (everything not in
+        `_FUCHSIA_DEVICE_CONTROLLER_KEYS`, such as `transports`, `affordances`,
+        `auxiliary_devices`, `screen_size`, etc.) and recursively merges them
+        with `honeydew_config` into `device["honeydew_config"]`.
+      - When a leaf key conflicts between `honeydew_config` (test-wide) and the
+        local testbed YAML (per-device), the local testbed YAML value takes
+        precedence and a warning is logged naming the device, key, and both
+        values.
 
     Args:
-      mobly_config: Mobly config object to update.
-      key: Device config key to update.
-      value: Config value to use.
+      mobly_config: Mobly config object to update in place.
+      honeydew_config: Honeydew config from `python_mobly_test` and
+        `mobly_driver` to merge onto each FuchsiaDevice.
+
+    Raises:
+      ApiException: If a FuchsiaDevice entry specifies a `honeydew_config` key.
     """
     for testbed in mobly_config.get(keys.Config.key_testbed.value, []):
         controllers = testbed.get(keys.Config.key_testbed_controllers.value, {})
         for device in controllers.get(MOBLY_CONTROLLER_FUCHSIA_DEVICE, []):
-            device[key] = value
+            if HONEYDEW_CONFIG_KEY in device:
+                raise ApiException(
+                    f"'{HONEYDEW_CONFIG_KEY}' is not supported under "
+                    f"'{MOBLY_CONTROLLER_FUCHSIA_DEVICE}' in a local Mobly "
+                    "testbed YAML. Specify Honeydew configuration keys (for "
+                    "example, 'transports', 'affordances', or "
+                    "'auxiliary_devices') directly under "
+                    f"'{MOBLY_CONTROLLER_FUCHSIA_DEVICE}' instead."
+                )
+
+            device_name = str(
+                device.get("name") or device.get("nodename") or "<unknown>"
+            )
+            yaml_honeydew_config: dict[str, Any] = {}
+            extra_keys = [
+                key
+                for key in device
+                if key not in _FUCHSIA_DEVICE_CONTROLLER_KEYS
+            ]
+            for key in extra_keys:
+                val = device.pop(key)
+                if val is not None:
+                    yaml_honeydew_config[key] = val
+
+            device[HONEYDEW_CONFIG_KEY] = _merge_honeydew_configs(
+                honeydew_config,
+                yaml_honeydew_config,
+                device_name=device_name,
+            )

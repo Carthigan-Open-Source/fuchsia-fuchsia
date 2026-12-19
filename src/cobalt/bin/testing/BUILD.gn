@@ -2,25 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("testing") {
-  testonly = true
-  deps = [
-    ":fake_clock_lib",
-    "fake_cobalt",
-  ]
-}
-
 group("tests") {
   testonly = true
   deps = [ "fake_cobalt:tests" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/cobalt/bin/utils:clock migrate
-source_set("fake_clock_lib") {
-  testonly = true
-  sources = [ "fake_clock.h" ]
-
-  public_deps = [ "//src/cobalt/bin/utils:clock" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -91,4 +75,15 @@ if (is_fuchsia) {
       "//zircon/system/ulib/zx",
     ]
   }
+}
+
+source_set("fake_clock_lib") {
+  testonly = true
+  public = [ "fake_clock.h" ]
+  visibility = [
+    ":*",
+    "//src/cobalt/bin/app:*",
+    "//src/cobalt/bin/system-metrics:*",
+  ]
+  public_deps = [ "//src/cobalt/bin/utils:clock" ]
 }

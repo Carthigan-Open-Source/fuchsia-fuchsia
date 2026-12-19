@@ -25,7 +25,7 @@ use crate::object_store::transaction::{
 };
 use crate::object_store::volume::{RootVolume, root_volume};
 use crate::object_store::{
-    AttributeId, DataObjectHandle, DirectWriter, Directory, FileExtent, HandleOptions,
+    AttributeId, DataObjectHandle, DirectWriter, Directory, Extent, FileExtent, HandleOptions,
     LastObjectId, LastObjectIdInfo, LocalHandleOwner, ObjectHandle, ObjectStore,
     ReadObjectHandle as _, ReservedId, StoreInfo, StoreOptions, merge,
 };
@@ -185,10 +185,22 @@ impl ObjectStore {
         {
             let start_time = std::time::Instant::now();
             let writer = DirectWriter::new(&new_layer, Options::default()).await;
-            // TODO(https://fxbug.dev/415300916): Our extent mapping iterator may emit more items
-            // than are in the current layer set so `num_items` will likely be too small here. We
-            // should calculate the correct amount ahead of time before emitting the object records.
-            let num_items = inner_layer_set.sum_len();
+            // Estimate total `BloomFilterWriter::insert` hashes in O(1) without a second scan.
+            // `ExtentMappingIterator` splits `Some` extents only at backing `FileExtent`
+            // boundaries, adding at most `extents.len() - 1` records beyond
+            // `inner_layer_set.sum_len()`. Because `ObjectKey::fuzzy_hash` hashes both `Some` and
+            // `None` extents, the metadata ownership object's `Some` and `None` records cover all
+            // of `0..image_end` and the inner volume's `Some` extents cover the used portion a
+            // second time; `2 * image_buckets` covers both passes (any per-extent bucket boundary
+            // crossings fit easily inside `BloomFilterWriter`'s slack).
+            let image_end =
+                extents.last().expect("extents checked non-empty above").logical_range().end;
+            let image_buckets = Extent(0..image_end).fuzzy_hash_partition().len();
+            let max_splits = extents.len().saturating_sub(1);
+            let num_items = inner_layer_set
+                .sum_len()
+                .saturating_add(max_splits)
+                .saturating_add(image_buckets.saturating_mul(2));
             let mut writer = PersistentLayerWriter::new(
                 writer,
                 Some(BloomFilterOptions { num_items }),
@@ -470,6 +482,7 @@ mod tests {
     use crate::object_handle::WriteObjectHandle as _;
     use crate::object_store::NewChildStoreOptions;
     use crate::object_store::directory::Directory;
+    use fuchsia_inspect::{Inspector, reader as inspect_reader};
     use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use storage_device::DeviceHolder;
@@ -1155,6 +1168,150 @@ mod tests {
 
         do_fsck(&fs, DST_NAME).await;
         do_fsck(&fs, "other").await;
+        fs.close().await.unwrap();
+    }
+
+    async fn installed_bloom_filter_stats(root: &RootVolume, volume_name: &str) -> (u64, u64) {
+        let volume = root.volume(volume_name, StoreOptions::default()).await.unwrap();
+        let inspector = Inspector::default();
+        volume.tree().record_inspect_data(inspector.root());
+        let hierarchy = inspect_reader::read(&inspector).await.unwrap();
+        let layers = hierarchy.get_child("layers").expect("missing layers inspect node");
+        let persistent_layer = layers
+            .children
+            .iter()
+            .find(|layer| layer.get_property("persistent").and_then(|p| p.boolean()) == Some(true))
+            .expect("missing persistent layer inspect node");
+        let bloom_filter =
+            persistent_layer.get_child("bloom_filter").expect("missing bloom_filter inspect node");
+        let size = bloom_filter.get_property("size").and_then(|p| p.uint()).expect("missing size");
+        let fill_percentage = bloom_filter
+            .get_property("fill_percentage")
+            .and_then(|p| p.uint())
+            .expect("missing fill_percentage");
+        (size, fill_percentage)
+    }
+
+    async fn create_empty_file(
+        volume: &Arc<ObjectStore>,
+        name: &str,
+    ) -> DataObjectHandle<ObjectStore> {
+        let dir = Directory::open(volume, volume.root_directory_object_id()).await.unwrap();
+        let keys = lock_keys![LockKey::object(volume.store_object_id(), dir.object_id())];
+        let mut transaction = volume.new_transaction(keys, Default::default()).await.unwrap();
+        let handle = dir.create_child_file(&mut transaction, name).await.unwrap();
+        transaction.commit().await.unwrap();
+        handle
+    }
+
+    /// Installing a sparse image must size the installed layer's Bloom filter for the metadata
+    /// ownership object's fuzzy-hash buckets so the filter is neither dropped nor saturated.
+    #[fuchsia::test]
+    async fn test_install_volume_sparse_image_bloom_filter_sizing() {
+        let files = [("file_1", "Hello, world!"), ("file_2", "Goodbye, stranger!")];
+        // 64 MiB sparse inner image (16,384 * 4 KiB blocks) with only 2 small files.
+        let image = create_test_filesystem(16_384, 4096, DST_NAME, &files).await;
+
+        let fs = FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(32_768, 4096)))
+            .await
+            .unwrap();
+        {
+            let root = root_volume(fs.clone()).await.unwrap();
+            let src = root.new_volume(SRC_NAME, NewChildStoreOptions::default()).await.unwrap();
+            write_image_to_file(&src, &image, INSTALL_FILE).await;
+
+            fs.journal().pause_compactions().await;
+            ObjectStore::install_volume(&root, SRC_NAME, INSTALL_FILE, DST_NAME).await.unwrap();
+            verify_volume_contents(&root, DST_NAME, &files).await;
+            ensure_volume_graveyard_is_empty(&root, DST_NAME).await;
+
+            // Without counting the 64 MiB image's fuzzy-hash buckets, `estimate_params` sizes the
+            // filter for only ~15-20 records (<= 64 bytes, or drops it once over budget); the byte
+            // bound below reflects the current `estimate_params` rounding and `TARGET_FP_RATE`.
+            let (filter_size, fill_percentage) =
+                installed_bloom_filter_stats(&root, DST_NAME).await;
+            assert!(
+                filter_size >= 128,
+                "Bloom filter too small for 64 MiB sparse image: {filter_size} bytes"
+            );
+            assert!(
+                fill_percentage < 60,
+                "Bloom filter saturated for 64 MiB sparse image: {fill_percentage}%"
+            );
+        }
+
+        do_fsck(&fs, DST_NAME).await;
+        fs.close().await.unwrap();
+    }
+
+    /// Installing an image backed by many fragmented extents must size the Bloom filter for the
+    /// extra records emitted by `ExtentMappingIterator` so the filter is not dropped.
+    #[fuchsia::test]
+    async fn test_install_volume_fragmented_backing_bloom_filter_sizing() {
+        let files = [("file_1", "Hello, world!"), ("file_2", "Goodbye, stranger!")];
+        // 4 MiB inner image (1,024 * 4 KiB blocks) so `image_buckets` alone is small (4).
+        let image = create_test_filesystem(1_024, 4096, DST_NAME, &files).await;
+
+        let fs =
+            FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(8_192, 4096))).await.unwrap();
+        {
+            let root = root_volume(fs.clone()).await.unwrap();
+            let src = root.new_volume(SRC_NAME, NewChildStoreOptions::default()).await.unwrap();
+            let spacer = root.new_volume("spacer", NewChildStoreOptions::default()).await.unwrap();
+            let image_handle = create_empty_file(&src, INSTALL_FILE).await;
+            let spacer_handle = create_empty_file(&spacer, "spacer_file").await;
+
+            const CHUNK_SIZE: usize = 16 * 1024;
+            let mut inner_buf = image.allocate_buffer(CHUNK_SIZE).await;
+            let mut outer_buf = image_handle.allocate_buffer(CHUNK_SIZE).await;
+            let spacer_buf = spacer_handle.allocate_buffer(4096).await;
+            let total = image.size();
+            let mut offset = 0;
+            let mut spacer_offset = 0;
+            while offset < total {
+                let amount = std::cmp::min(total - offset, CHUNK_SIZE as u64) as usize;
+                image.read(offset, inner_buf.as_mut()).await.unwrap();
+                outer_buf.copy_from_buffer(inner_buf.as_ref());
+                image_handle
+                    .write_or_append(Some(offset), outer_buf.subslice(0..amount))
+                    .await
+                    .unwrap();
+                offset += amount as u64;
+                if offset < total {
+                    spacer_handle
+                        .write_or_append(Some(spacer_offset), spacer_buf.as_ref())
+                        .await
+                        .unwrap();
+                    spacer_offset += 4096;
+                }
+            }
+            image_handle.flush().await.unwrap();
+            spacer_handle.flush().await.unwrap();
+            let backing_extents = image_handle.device_extents().await.unwrap().len();
+            assert!(
+                backing_extents >= 200,
+                "expected heavily fragmented backing file, got {backing_extents} extents"
+            );
+
+            fs.journal().pause_compactions().await;
+            ObjectStore::install_volume(&root, SRC_NAME, INSTALL_FILE, DST_NAME).await.unwrap();
+            verify_volume_contents(&root, DST_NAME, &files).await;
+            ensure_volume_graveyard_is_empty(&root, DST_NAME).await;
+
+            let (filter_size, fill_percentage) =
+                installed_bloom_filter_stats(&root, DST_NAME).await;
+            assert!(
+                filter_size >= 512,
+                "Bloom filter too small for {backing_extents} backing extents: {filter_size} bytes"
+            );
+            assert!(
+                fill_percentage < 60,
+                "Bloom filter saturated for {backing_extents} backing extents: {fill_percentage}%"
+            );
+        }
+
+        do_fsck(&fs, DST_NAME).await;
+        do_fsck(&fs, "spacer").await;
         fs.close().await.unwrap();
     }
 }

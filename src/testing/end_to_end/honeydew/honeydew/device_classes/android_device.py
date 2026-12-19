@@ -722,7 +722,12 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 `RebootCapableDevice.wait_for_online` exception contract).
         """
         start_time: float = time.monotonic()
-        await super().wait_for_online()
+        resolved_timeout: float = (
+            _DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
+            if timeout is None
+            else timeout
+        )
+        await super().wait_for_online(timeout=resolved_timeout)
         try:
             adb = self.adb
             if not adb.is_available:
@@ -735,12 +740,6 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 self.device_name,
             )
             return
-
-        resolved_timeout: float = (
-            _DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
-            if timeout is None
-            else timeout
-        )
 
         _LOGGER.info(
             "Waiting for Android boot complete on %s...", self.device_name

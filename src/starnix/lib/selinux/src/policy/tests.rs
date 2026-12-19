@@ -126,8 +126,7 @@ fn policy_lookup() {
 
 #[test]
 fn initial_contexts() {
-    let policy_bytes =
-        include_bytes!("../../testdata/micro_policies/multiple_levels_and_categories_policy");
+    let policy_bytes = selinux_test_policies::MULTIPLE_LEVELS_AND_CATEGORIES_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let kernel_context = policy.initial_context(InitialSid::Kernel);
@@ -139,8 +138,7 @@ fn initial_contexts() {
 
 #[test]
 fn explicit_allow_type_type() {
-    let policy_bytes =
-        include_bytes!("../../testdata/micro_policies/allow_a_t_b_t_class0_perm0_policy");
+    let policy_bytes = selinux_test_policies::ALLOW_A_T_B_T_CLASS0_PERM0_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let a_t = policy.types().get_by_name(b"a_t").expect("look up type").id();
@@ -151,8 +149,7 @@ fn explicit_allow_type_type() {
 
 #[test]
 fn no_explicit_allow_type_type() {
-    let policy_bytes =
-        include_bytes!("../../testdata/micro_policies/no_allow_a_t_b_t_class0_perm0_policy");
+    let policy_bytes = selinux_test_policies::NO_ALLOW_A_T_B_T_CLASS0_PERM0_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let a_t = policy.types().get_by_name(b"a_t").expect("look up type").id();
@@ -163,8 +160,7 @@ fn no_explicit_allow_type_type() {
 
 #[test]
 fn explicit_allow_type_attr() {
-    let policy_bytes =
-        include_bytes!("../../testdata/micro_policies/allow_a_t_b_attr_class0_perm0_policy");
+    let policy_bytes = selinux_test_policies::ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let a_t = policy.types().get_by_name(b"a_t").expect("look up type").id();
@@ -175,8 +171,7 @@ fn explicit_allow_type_attr() {
 
 #[test]
 fn no_explicit_allow_type_attr() {
-    let policy_bytes =
-        include_bytes!("../../testdata/micro_policies/no_allow_a_t_b_attr_class0_perm0_policy");
+    let policy_bytes = selinux_test_policies::NO_ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let a_t = policy.types().get_by_name(b"a_t").expect("look up type").id();
@@ -187,8 +182,7 @@ fn no_explicit_allow_type_attr() {
 
 #[test]
 fn explicit_allow_attr_attr() {
-    let policy_bytes =
-        include_bytes!("../../testdata/micro_policies/allow_a_attr_b_attr_class0_perm0_policy");
+    let policy_bytes = selinux_test_policies::ALLOW_A_ATTR_B_ATTR_CLASS0_PERM0_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let a_t = policy.types().get_by_name(b"a_t").expect("look up type").id();
@@ -199,8 +193,7 @@ fn explicit_allow_attr_attr() {
 
 #[test]
 fn no_explicit_allow_attr_attr() {
-    let policy_bytes =
-        include_bytes!("../../testdata/micro_policies/no_allow_a_attr_b_attr_class0_perm0_policy");
+    let policy_bytes = selinux_test_policies::NO_ALLOW_A_ATTR_B_ATTR_CLASS0_PERM0_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let a_t = policy.types().get_by_name(b"a_t").expect("look up type").id();
@@ -211,9 +204,8 @@ fn no_explicit_allow_attr_attr() {
 
 #[test]
 fn compute_explicitly_allowed_multiple_attributes() {
-    let policy_bytes = include_bytes!(
-        "../../testdata/micro_policies/allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy"
-    );
+    let policy_bytes =
+        selinux_test_policies::ALLOW_A_T_A1_ATTR_CLASS0_PERM0_A2_ATTR_CLASS0_PERM1_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let a_t = policy.types().get_by_name(b"a_t").expect("look up type").id();
@@ -232,8 +224,7 @@ fn compute_explicitly_allowed_multiple_attributes() {
 
 #[test]
 fn compute_access_decision_with_constraints() {
-    let policy_bytes =
-        include_bytes!("../../testdata/micro_policies/allow_with_constraints_policy");
+    let policy_bytes = selinux_test_policies::ALLOW_WITH_CONSTRAINTS_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let file_class = policy.classes().get_by_name(b"file").expect("file class");
 
@@ -263,7 +254,7 @@ fn compute_access_decision_with_constraints() {
 
 #[test]
 fn compute_ioctl_access_decision_explicitly_allowed() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let file_class = policy.classes().get_by_name(b"file").expect("file class");
 
@@ -329,7 +320,7 @@ fn compute_ioctl_access_decision_explicitly_allowed() {
 
 #[test]
 fn compute_ioctl_access_decision_denied() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy.classes().get_by_name(b"class_one_ioctl").expect("look up class_one_ioctl");
     let source_context: SecurityContext = policy
@@ -358,7 +349,7 @@ fn compute_ioctl_access_decision_denied() {
 
 #[test]
 fn compute_ioctl_access_decision_unmatched() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let file_class = policy.classes().get_by_name(b"file").expect("file class");
 
@@ -385,7 +376,7 @@ fn compute_ioctl_access_decision_unmatched() {
 
 #[test]
 fn compute_ioctl_earlier_redundant_prefixful_not_coalesced_into_prefixless() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -428,7 +419,7 @@ fn compute_ioctl_earlier_redundant_prefixful_not_coalesced_into_prefixless() {
 
 #[test]
 fn compute_ioctl_later_redundant_prefixful_not_coalesced_into_prefixless() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -471,7 +462,7 @@ fn compute_ioctl_later_redundant_prefixful_not_coalesced_into_prefixless() {
 
 #[test]
 fn compute_ioctl_earlier_and_later_redundant_prefixful_not_coalesced_into_prefixless() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -517,7 +508,7 @@ fn compute_ioctl_earlier_and_later_redundant_prefixful_not_coalesced_into_prefix
 
 #[test]
 fn compute_ioctl_prefixfuls_that_coalesce_to_prefixless() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -561,7 +552,7 @@ fn compute_ioctl_prefixfuls_that_coalesce_to_prefixless() {
 
 #[test]
 fn compute_ioctl_prefixfuls_that_coalesce_to_prefixless_just_before_prefixless() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -614,7 +605,7 @@ fn compute_ioctl_prefixfuls_that_coalesce_to_prefixless_just_before_prefixless()
 
 #[test]
 fn compute_ioctl_prefixless_just_before_prefixfuls_that_coalesce_to_prefixless() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -677,7 +668,7 @@ fn compute_ioctl_prefixless_just_before_prefixfuls_that_coalesce_to_prefixless()
 // make correct access decisions.
 #[test]
 fn compute_ioctl_ridiculous_permission_ordering() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -821,7 +812,7 @@ fn compute_ioctl_ridiculous_permission_ordering() {
 
 #[test]
 fn compute_nlmsg_access_decision_explicitly_allowed() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let netlink_class =
         policy.classes().get_by_name(b"netlink_route_socket").expect("netlink_route_socket class");
@@ -888,7 +879,7 @@ fn compute_nlmsg_access_decision_explicitly_allowed() {
 
 #[test]
 fn compute_nlmsg_access_decision_unmatched() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let netlink_class =
         policy.classes().get_by_name(b"netlink_route_socket").expect("netlink_route_socket class");
@@ -916,7 +907,7 @@ fn compute_nlmsg_access_decision_unmatched() {
 
 #[test]
 fn compute_ioctl_grant_does_not_cause_nlmsg_deny() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -957,7 +948,7 @@ fn compute_ioctl_grant_does_not_cause_nlmsg_deny() {
 
 #[test]
 fn compute_nlmsg_grant_does_not_cause_ioctl_deny() {
-    let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+    let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let class = policy
         .classes()
@@ -998,7 +989,7 @@ fn compute_nlmsg_grant_does_not_cause_ioctl_deny() {
 
 #[test]
 fn compute_create_context_minimal() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
+    let policy_bytes = selinux_test_policies::MINIMAL_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1018,7 +1009,7 @@ fn compute_create_context_minimal() {
 
 #[test]
 fn new_security_context_minimal() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
+    let policy_bytes = selinux_test_policies::MINIMAL_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1035,7 +1026,7 @@ fn new_security_context_minimal() {
 
 #[test]
 fn compute_create_context_class_defaults() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/class_defaults_policy");
+    let policy_bytes = selinux_test_policies::CLASS_DEFAULTS_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1055,7 +1046,7 @@ fn compute_create_context_class_defaults() {
 
 #[test]
 fn new_security_context_class_defaults() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/class_defaults_policy");
+    let policy_bytes = selinux_test_policies::CLASS_DEFAULTS_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1075,7 +1066,7 @@ fn new_security_context_class_defaults() {
 
 #[test]
 fn compute_create_context_role_transition() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/role_transition_policy");
+    let policy_bytes = selinux_test_policies::ROLE_TRANSITION_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1095,7 +1086,7 @@ fn compute_create_context_role_transition() {
 
 #[test]
 fn new_security_context_role_transition() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/role_transition_policy");
+    let policy_bytes = selinux_test_policies::ROLE_TRANSITION_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1115,8 +1106,7 @@ fn new_security_context_role_transition() {
 
 #[test]
 fn compute_create_context_role_transition_not_allowed() {
-    let policy_bytes =
-        include_bytes!("../../testdata/policies/prebuilt/role_transition_not_allowed_policy");
+    let policy_bytes = selinux_test_policies::ROLE_TRANSITION_NOT_ALLOWED_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1139,7 +1129,7 @@ fn compute_create_context_role_transition_not_allowed() {
 
 #[test]
 fn compute_create_context_type_transition() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/type_transition_policy");
+    let policy_bytes = selinux_test_policies::TYPE_TRANSITION_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1159,7 +1149,7 @@ fn compute_create_context_type_transition() {
 
 #[test]
 fn new_security_context_type_transition() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/type_transition_policy");
+    let policy_bytes = selinux_test_policies::TYPE_TRANSITION_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1179,7 +1169,7 @@ fn new_security_context_type_transition() {
 
 #[test]
 fn compute_create_context_range_transition() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/range_transition_policy");
+    let policy_bytes = selinux_test_policies::RANGE_TRANSITION_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1199,7 +1189,7 @@ fn compute_create_context_range_transition() {
 
 #[test]
 fn new_security_context_range_transition() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/range_transition_policy");
+    let policy_bytes = selinux_test_policies::RANGE_TRANSITION_POLICY;
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1227,7 +1217,7 @@ fn access_vector_formats() {
 
 #[test]
 fn policy_genfscon_root_path() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_policy");
+    let policy_bytes = selinux_test_policies::GENFSCON_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     assert!(policy.has_genfscon_for_fs("fs_with_path_rules".into()));
@@ -1260,7 +1250,7 @@ fn policy_genfscon_root_path() {
 
 #[test]
 fn policy_genfscon_subpaths() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_policy");
+    let policy_bytes = selinux_test_policies::GENFSCON_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let path_label_expectations = [
@@ -1290,7 +1280,7 @@ fn policy_genfscon_subpaths() {
 
 #[test]
 fn policy_genfscon_mixed_order() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_policy");
+    let policy_bytes = selinux_test_policies::GENFSCON_POLICY;
     let policy = parse_and_validate(policy_bytes);
 
     let path_label_expectations = [
@@ -1312,7 +1302,7 @@ fn policy_genfscon_mixed_order() {
 
 #[test]
 fn policy_genfscon_literal_wildcards_without_policycap() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_policy");
+    let policy_bytes = selinux_test_policies::GENFSCON_POLICY;
     let policy = parse_and_validate(policy_bytes);
     assert!(!policy.has_policycap(PolicyCap::GenfsSeclabelWildcard));
 
@@ -1342,7 +1332,7 @@ fn policy_genfscon_literal_wildcards_without_policycap() {
 
 #[test]
 fn policy_genfscon_wildcard() {
-    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_wildcard_policy");
+    let policy_bytes = selinux_test_policies::GENFSCON_WILDCARD_POLICY;
     let policy = parse_and_validate(policy_bytes);
     assert!(policy.has_policycap(PolicyCap::GenfsSeclabelWildcard));
 
@@ -1453,8 +1443,7 @@ fn is_allowed_by_access_decision(
 #[test]
 fn typebounds_query_time_enforcement_for_unvalidated_binary_policies() {
     // Case 1: Child has `allow` permissions that exceed its `typebounds` parent.
-    let security_server_policy_bytes =
-        include_bytes!("../../testdata/micro_policies/security_server_tests_policy");
+    let security_server_policy_bytes = selinux_test_policies::SECURITY_SERVER_TESTS_POLICY;
     let mut policy = parse_and_validate(security_server_policy_bytes);
     let type0_id = set_type_bounds_for_test(&mut policy, b"type0", Some(b"unconfined_t"));
     assert!(!is_allowed_by_access_decision(&policy, type0_id, type0_id, "process", "fork"));
@@ -1463,8 +1452,7 @@ fn typebounds_query_time_enforcement_for_unvalidated_binary_policies() {
     // Case 2: Paired `(parent_s, child_t)` is allowed without `(parent_s, parent_t)`, which
     // `checkpolicy` refuses to compile. `(child_s, child_t)` must still be denied because it is
     // bounded by `(parent_s, parent_t)`, while standalone `(parent_s, child_t)` remains allowed.
-    let composite_policy_bytes =
-        include_bytes!("../../testdata/policies/prebuilt/with_unlabeled_access_domain_policy");
+    let composite_policy_bytes = selinux_test_policies::WITH_UNLABELED_ACCESS_DOMAIN_POLICY;
     let mut policy = parse_and_validate(composite_policy_bytes);
     let child_s = set_type_bounds_for_test(&mut policy, b"allowed_t", Some(b"unconfined_t"));
     let parent_s = policy.types().get_by_name(b"unconfined_t").unwrap().id();

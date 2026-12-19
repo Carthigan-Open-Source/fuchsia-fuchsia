@@ -24,7 +24,6 @@
 
 #include <fbl/algorithm.h>
 #include <usb/peripheral.h>
-#include <usb/usb-request.h>
 
 constexpr int BULK_MAX_PACKET = 512;
 
@@ -135,7 +134,7 @@ zx::result<> FakeUsbHidFunction::Start(fdf::DriverContext context) {
   descriptor_size_ = sizeof(fake_usb_hid_descriptor_t) + sizeof(usb_hid_descriptor_entry_t);
   descriptor_.reset(static_cast<fake_usb_hid_descriptor_t*>(calloc(1, descriptor_size_)));
   descriptor_->interface = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -146,7 +145,7 @@ zx::result<> FakeUsbHidFunction::Start(fdf::DriverContext context) {
       .i_interface = 0,
   };
   descriptor_->interrupt = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),  // set later
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),

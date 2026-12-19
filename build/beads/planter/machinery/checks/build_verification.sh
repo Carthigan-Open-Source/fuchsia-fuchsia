@@ -68,6 +68,10 @@ set -uo pipefail
 #   PLANTER_BUILD_TIMEOUT=<secs>  per-step timeout (default 5400).
 #   PLANTER_DEPENDENT_BUILD_LIMIT=<n>  max labels for gn_build_dependents
 #                                 (default 40).
+#   PLANTER_CREDHELPER_RETRIES=<n>  retries on transient Bazel credential-helper
+#                                 timeouts (default 2).
+#   PLANTER_CREDHELPER_RETRY_DELAY=<secs>  base linear-backoff delay between
+#                                 credential-helper timeout retries (default 5).
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -143,6 +147,16 @@ timeout = int(os.environ.get("PLANTER_BUILD_TIMEOUT", "5400"))
 dry_run = os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in ("", "0")
 skip_build = os.environ.get("PLANTER_SKIP_BUILD", "").strip() not in ("", "0")
 dependent_limit = int(os.environ.get("PLANTER_DEPENDENT_BUILD_LIMIT", "40"))
+credhelper_retries = max(
+    0,
+    int((os.environ.get("PLANTER_CREDHELPER_RETRIES", "2") or "2").strip()),
+)
+credhelper_retry_delay = max(
+    0.0,
+    float(
+        (os.environ.get("PLANTER_CREDHELPER_RETRY_DELAY", "5") or "5").strip()
+    ),
+)
 
 
 def _to_workspace_path(rel_path):
@@ -783,6 +797,7 @@ BAZEL_DEVICE_TEST_RULES = (
 )
 test_bazel_dirs_set = {d for d in bazel_dirs if _has_substantive_bazel_target_change(d)}
 host_test_targets = []
+host_py_test_targets = set()
 for d in bazel_dirs:
     try:
         with open(os.path.join(workdir, d, "BUILD.bazel"), encoding="utf-8", errors="replace") as f:
@@ -807,17 +822,36 @@ for d in bazel_dirs:
         manual = isinstance(tags, ast.List) and any(
             isinstance(t, ast.Constant) and t.value == "manual" for t in tags.elts
         )
+        envs = kws.get("environments")
+        has_custom_environments = envs is not None and not (
+            (isinstance(envs, ast.List) and not envs.elts)
+            or (isinstance(envs, ast.Constant) and envs.value is None)
+        )
         if fn in BAZEL_HOST_TEST_RULES:
             lbl = f"//{d}:{tname}"
-            # python_mobly_test() is an E2E test that needs a Fuchsia device, which
-            # `bazel test --config=host --config=remote` doesn't have, so only check that
-            # it reaches tests.json.
+            # python_mobly_test() is an E2E test that needs a Fuchsia device,
+            # and host tests with explicit `environments` (e.g., a Swarming
+            # service_account or custom infra dimensions) cannot run under
+            # `bazel test --config=host --config=remote`, so only check that
+            # they reach tests.json. Targets tagged `manual` are also skipped
+            # here (as opt-out targets), and are only expected in tests.json
+            # below when explicitly selected by a suite (for rules that
+            # forward `tags`).
+            forwarded_manual = (
+                manual and fn in _pcl.MANUAL_TAG_FORWARDING_TEST_RULES
+                if _pcl
+                else False
+            )
             if (
                 d in test_bazel_dirs_set
                 and fn != "python_mobly_test"
+                and not forwarded_manual
+                and not has_custom_environments
                 and lbl not in host_test_targets
             ):
                 host_test_targets.append(lbl)
+                if fn in ("host_py_test", "legacy_host_py_test"):
+                    host_py_test_targets.add(lbl)
             _export_unless_left_out("host", lbl, fn, manual)
         elif fn in BAZEL_DEVICE_TEST_RULES:
             _export_unless_left_out("device", f"//{d}:{tname}", fn, manual)
@@ -986,14 +1020,15 @@ def unconfigured_own_gn_note(unconfigured):
     shown = " ".join(unconfigured)
     return (
         f"Not in the default-toolchain GN graph (<build dir>/ninja_outputs.json): {shown}. "
-        f"Do NOT pass unqualified `{shown}` to `fx build` in `CoderReport.test_footers` or "
-        "`Test:` commit footers (Planter's `test_verifier` runs `fx gn desc` in the default "
-        "toolchain and fails with `missing_gn_test_target` / `Unknown GN label` on host-only "
-        "or unconfigured targets); verify migrated Bazel targets with "
-        "`fx bazel build --config=fuchsia_platform @//<dir>:<target>` (or `--config=host` for "
-        "host targets) instead. Using `fx bazel build` here supersedes generic "
-        "`fx build //<dir>:<target>` task-prompt instructions and is NOT a `machinery_conflict` "
-        "(never report it in `disputed_findings`)."
+        f"Do NOT pass unqualified `{shown}` (or shorthand `//<dir>`) to `fx build` in "
+        "`CoderReport.test_footers` or `Test:` commit footers — even if still declared "
+        "below `## BAZEL2GN SENTINEL` after a package cutover removes its GN consumer, "
+        "Planter's `test_verifier` fails with `test_footer_command_failed` / "
+        "`missing_gn_test_target` (`Unknown GN label`). Verify migrated Bazel targets with "
+        "`fx bazel build --config=fuchsia_platform @//<dir>:<target>` (or `--config=host` "
+        "for host targets) instead. Using `fx bazel build` here supersedes generic "
+        "`fx build //<dir>:<target>` task-prompt instructions and is NOT a "
+        "`machinery_conflict` (never report it in `disputed_findings`)."
     )
 
 
@@ -1632,6 +1667,42 @@ fuchsia_bazel_dirs = [
 substantive_host_dirs = [
     d for d in host_dirs if has_non_suite_bazel_targets(d)
 ]
+
+
+# Identify host_py_test targets that are the sole failing tests in a remote
+# `bazel_test_host` run. `host_py_test()` wraps `@prebuilt_python//:runtime_files`
+# via `//build/bazel/rules/python:python_interpreter_as_test_data`, which can
+# break stdlib C-extension imports (e.g. `_posixsubprocess`) under `--config=remote`
+# RBE materialization while passing locally under `--config=host`.
+def _remote_failed_host_py_tests(output, py_targets):
+    if not py_targets or not output:
+        return []
+    clean_out = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    if re.search(
+        r"\bFAILED TO BUILD\b|\bNO STATUS\b|Build did NOT complete successfully",
+        clean_out,
+    ):
+        return []
+    failed_labels = set()
+    for pat in (
+        r"(?m)^FAIL:\s+(?:@@?)?(//[^\s]+)",
+        r"(?m)^(?:@@?)?(//[^\s]+)\s+.*\b(?:FAILED|TIMEOUT|NO STATUS)\b",
+    ):
+        for lbl in re.findall(pat, clean_out):
+            failed_labels.add(lbl)
+    if not failed_labels:
+        return []
+    failed_py = sorted(lbl for lbl in failed_labels if lbl in py_targets)
+    failed_other = [lbl for lbl in failed_labels if lbl not in py_targets]
+    if not failed_py or failed_other:
+        return []
+    m_cnt = re.search(
+        r"(?m)^Executed \d+ out of \d+ tests?:.*?(\d+) fails?\b",
+        clean_out,
+    )
+    if not m_cnt or int(m_cnt.group(1)) != len(failed_py):
+        return []
+    return failed_py
 
 
 # Build Bazel command lines dynamically so `gn_targets_override(...)` reflects any
@@ -2385,14 +2456,15 @@ if uploaded_commit and not dry_run and os.environ.get("PLANTER_BUILD_NO_REUSE", 
         sys.exit(0)
 
 # Check whether `prebuilt/tools/shac/shac` is older than `min_shac_version` in
-# `shac.textproto` and refresh it in place from the CIPD version pinned in
-# `manifests/jiri.lock` or `manifests/prebuilts`.
+# `shac.textproto`, or whether `prebuilt/tools/jiri/jiri` (required by Bazel
+# `cipd_prebuilt_*` rules) is missing, and refresh them in place from the CIPD
+# versions pinned in `manifests/jiri.lock` or `manifests/prebuilts`.
 def _parse_semver_tuple(raw_ver):
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw_ver or "")
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
-def _read_pinned_shac_cipd_version(cipd_pkg):
+def _read_pinned_cipd_version(cipd_pkg, manifest_pkg_prefix):
     lock_txt = read("manifests/jiri.lock") or ""
     if lock_txt:
         try:
@@ -2405,13 +2477,68 @@ def _read_pinned_shac_cipd_version(cipd_pkg):
             pass
     prebuilts_txt = read("manifests/prebuilts") or ""
     m = re.search(
-        r'name="fuchsia/shac/\$\{platform\}"[\s\S]{0,300}?version="([^"]+)"',
+        r'name="'
+        + re.escape(manifest_pkg_prefix)
+        + r'/\$\{platform\}"[\s\S]{0,300}?version="([^"]+)"',
         prebuilts_txt,
     )
     return m.group(1).strip() if m else ""
 
 
+def _export_cipd_binary(
+    cipd_pkg, pinned_ver, exported_name, dest_dir, dest_name, create_dir=False
+):
+    if not pinned_ver:
+        return
+    cipd_bin = os.path.join(workdir, ".jiri_root", "bin", "cipd")
+    if not os.path.isfile(cipd_bin):
+        cipd_bin = shutil.which("cipd") or ""
+    if not cipd_bin:
+        return
+    if create_dir:
+        if not os.path.isdir(os.path.dirname(dest_dir)):
+            return
+    elif not os.path.isdir(dest_dir):
+        return
+    tmp_dir = None
+    tmp_bin = None
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix=f"planter-cipd-{dest_name}-")
+        subprocess.run(
+            [cipd_bin, "export", "-root", tmp_dir, "-ensure-file", "-"],
+            input=f"{cipd_pkg} {pinned_ver}\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        exported_bin = os.path.join(tmp_dir, exported_name)
+        if not os.path.isfile(exported_bin):
+            return
+        if create_dir:
+            os.makedirs(dest_dir, exist_ok=True)
+        fd, tmp_bin = tempfile.mkstemp(dir=dest_dir, prefix=f".{dest_name}-prebuilt.")
+        os.close(fd)
+        shutil.copyfile(exported_bin, tmp_bin)
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, os.path.join(dest_dir, dest_name))
+        tmp_bin = None
+    except Exception:
+        pass
+    finally:
+        if tmp_bin and os.path.lexists(tmp_bin):
+            try:
+                os.unlink(tmp_bin)
+            except OSError:
+                pass
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _refresh_stale_shac_prebuilt():
+    if not sys.platform.startswith("linux"):
+        return
     req_tuple = None
     for cfg_rel in (
         [_to_workspace_path("shac.textproto"), "shac.textproto"]
@@ -2445,50 +2572,34 @@ def _refresh_stale_shac_prebuilt():
         return
     arch = "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
     cipd_pkg = f"fuchsia/shac/linux-{arch}"
-    pinned_ver = _read_pinned_shac_cipd_version(cipd_pkg)
-    if not pinned_ver:
+    pinned_ver = _read_pinned_cipd_version(cipd_pkg, "fuchsia/shac")
+    _export_cipd_binary(cipd_pkg, pinned_ver, "shac", shac_dir, "shac")
+
+
+def _refresh_missing_jiri_prebuilt():
+    if not sys.platform.startswith("linux"):
         return
-    cipd_bin = os.path.join(workdir, ".jiri_root", "bin", "cipd")
-    if not os.path.isfile(cipd_bin):
-        cipd_bin = shutil.which("cipd") or ""
-    if not cipd_bin or not os.path.isdir(shac_dir):
+    jiri_dir = os.path.join(workdir, "prebuilt", "tools", "jiri")
+    jiri_bin = os.path.join(jiri_dir, "jiri")
+    if (
+        os.path.isfile(jiri_bin)
+        and os.access(jiri_bin, os.X_OK)
+        and os.path.getsize(jiri_bin) > 0
+    ):
         return
-    tmp_dir = None
-    tmp_bin = None
-    try:
-        tmp_dir = tempfile.mkdtemp(prefix="planter-cipd-shac-")
-        subprocess.run(
-            [cipd_bin, "export", "-root", tmp_dir, "-ensure-file", "-"],
-            input=f"{cipd_pkg} {pinned_ver}\n",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        exported_shac = os.path.join(tmp_dir, "shac")
-        if not os.path.isfile(exported_shac):
-            return
-        fd, tmp_bin = tempfile.mkstemp(dir=shac_dir, prefix=".shac-prebuilt.")
-        os.close(fd)
-        shutil.copyfile(exported_shac, tmp_bin)
-        os.chmod(tmp_bin, 0o755)
-        os.replace(tmp_bin, shac_bin)
-        tmp_bin = None
-    except Exception:
-        pass
-    finally:
-        if tmp_bin and os.path.lexists(tmp_bin):
-            try:
-                os.unlink(tmp_bin)
-            except OSError:
-                pass
-        if tmp_dir and os.path.isdir(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+    if not os.path.isdir(os.path.join(workdir, "prebuilt", "tools")):
+        return
+    arch = "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
+    cipd_pkg = f"fuchsia/tools/jiri/linux-{arch}"
+    pinned_ver = _read_pinned_cipd_version(cipd_pkg, "fuchsia/tools/jiri")
+    _export_cipd_binary(
+        cipd_pkg, pinned_ver, "jiri", jiri_dir, "jiri", create_dir=True
+    )
 
 
 if not dry_run:
     _refresh_stale_shac_prebuilt()
+    _refresh_missing_jiri_prebuilt()
 
 reuse_path = None
 reuse_key = None
@@ -3134,14 +3245,25 @@ def _golden_comparisons_touch_changed(cmd_line, build_dir, rdep_pkgs, changed_pk
     return False
 
 
-# Build the read-only `ninja -t inputs` command via PATH `ninja` or `fx --dir ... ninja` without touching `prebuilt/` directly.
+# Build the read-only `ninja -t inputs` command via PATH `ninja` or `fx --dir ... ninja -C ...`
+# without touching `prebuilt/` directly (`fx ninja` execs ninja directly without injecting `-C`).
 def _ninja_inputs_cmd(build_dir, abs_build_dir, failed_out):
     ninja_bin = shutil.which("ninja")
     if ninja_bin:
         return [ninja_bin, "-C", abs_build_dir, "-t", "inputs", failed_out]
-    fx_bin = os.path.join(workdir, "scripts", "fx")
+    fx_bin = fx if fx and os.path.isfile(fx) else os.path.join(workdir, "scripts", "fx")
     if os.path.isfile(fx_bin):
-        return [fx_bin, "--dir", build_dir, "ninja", "-t", "inputs", failed_out]
+        return [
+            fx_bin,
+            "--dir",
+            build_dir,
+            "ninja",
+            "-C",
+            abs_build_dir,
+            "-t",
+            "inputs",
+            failed_out,
+        ]
     return None
 
 
@@ -3163,7 +3285,7 @@ def _ninja_action_inputs_touch_changed(failed_out, build_dir, changed_pkgs):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=30,
+            timeout=60,
         )
     except (OSError, subprocess.SubprocessError):
         return True
@@ -3175,15 +3297,57 @@ def _ninja_action_inputs_touch_changed(failed_out, build_dir, changed_pkgs):
     return False
 
 
+# Reverse-map Ninja output paths to `(label, pkg)` via `<build_dir>/ninja_outputs.json`
+# when quiet/no-status Ninja omits `[N/M] ACTION //pkg:target` lines before `FAILED:`.
+_ninja_output_label_cache = {}
+
+
+def _lookup_ninja_output_label(failed_out, build_dir):
+    if not failed_out or not build_dir:
+        return None, None
+    if build_dir not in _ninja_output_label_cache:
+        rev_map = {}
+        outputs_path = os.path.join(workdir, build_dir, "ninja_outputs.json")
+        try:
+            with open(outputs_path, encoding="utf-8") as nf:
+                known = json.load(nf)
+        except (OSError, ValueError):
+            known = None
+        if isinstance(known, dict):
+            for raw_lbl, outs in known.items():
+                if not isinstance(raw_lbl, str) or not isinstance(outs, list):
+                    continue
+                clean_lbl = raw_lbl.split("(", 1)[0]
+                if not clean_lbl.startswith("//") or ":" not in clean_lbl:
+                    continue
+                pkg_part = clean_lbl[2:].split(":", 1)[0].strip("/")
+                if not pkg_part:
+                    continue
+                for out_p in outs:
+                    if isinstance(out_p, str) and out_p and out_p not in rev_map:
+                        rev_map[out_p] = (clean_lbl, pkg_part)
+        _ninja_output_label_cache[build_dir] = rev_map
+    return _ninja_output_label_cache[build_dir].get(failed_out, (None, None))
+
+
 # Check whether a single failed Ninja step is in an unrelated GN target with no dependency path
 # to any changed package (via C/C++ compile, Rust transdeps, Python library_infos, or actions).
 def unrelated_ninja_step_target(lines, idx, build_dir, rdep_pkgs):
     failed_line = lines[idx].strip()
+    cmd_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+    # Bazel-in-Ninja steps may depend on Bazel targets absent from `ninja -t inputs`;
+    # leave them to `unrelated_bazel_failure`'s Bazel query check.
+    if "bazel_ninja_delayed_actions.py" in cmd_line:
+        return None
+    m_out = _FAILED_OUTPUT_PATH.match(failed_line)
+    failed_out = m_out.group(1) if m_out else ""
     pm = NINJA_FAILED_PYTHON_STAMP.match(failed_line)
     cm = NINJA_FAILED_CC_OBJ.match(failed_line)
     sm = NINJA_STEP_TARGET.match(lines[idx - 1].strip()) if idx > 0 else None
-    cmd_line = lines[idx + 1] if idx + 1 < len(lines) else ""
-    gm = NINJA_GOLDEN_LABEL.search(cmd_line) if "verify_golden_files.py" in cmd_line else None
+    has_wrapper_label = (
+        "verify_golden_files.py" in cmd_line or "output_leak_scanner.py" in cmd_line
+    )
+    gm = NINJA_GOLDEN_LABEL.search(cmd_line) if has_wrapper_label else None
     if pm:
         pkg = pm.group(1).strip("/")
         full_lbl = f"//{pkg}:{pm.group(2)}"
@@ -3195,7 +3359,9 @@ def unrelated_ninja_step_target(lines, idx, build_dir, rdep_pkgs):
     elif gm:
         full_lbl, pkg = gm.group(1), gm.group(2).strip("/")
     else:
-        return None
+        full_lbl, pkg = _lookup_ninja_output_label(failed_out, build_dir)
+        if not full_lbl or not pkg:
+            return None
     if any(pkg == d or pkg.startswith(d + "/") or d.startswith(pkg + "/") for d in dirs):
         return None
     changed_pkgs = {_owning_pkg_dir(f) for f in changed_set if _owning_pkg_dir(f)}
@@ -3223,16 +3389,17 @@ def unrelated_ninja_step_target(lines, idx, build_dir, rdep_pkgs):
     # Check golden-file verification and general ACTION steps outside changed/dependent packages.
     if _ninja_step_block_touches_changed(lines, idx):
         return None
-    m_out = _FAILED_OUTPUT_PATH.match(failed_line)
-    failed_out = m_out.group(1) if m_out else ""
-    extra_pkgs = set(rdep_pkgs) | set(changed_pkgs)
+    # `ninja -t inputs` already walks transitive dependencies, so compare inputs against
+    # `changed_pkgs` (and `dirs`/`changed_set`) rather than `rdep_pkgs`: raw substring matches
+    # in `rdep_pkgs` include broad packages (e.g. `build` or `third_party/rust_crates`) that
+    # only mention a migrated package in visibility allowlists and would match every action.
     if "verify_golden_files.py" in cmd_line:
         if _golden_comparisons_touch_changed(cmd_line, build_dir, rdep_pkgs, changed_pkgs):
             return None
-        if _ninja_action_inputs_touch_changed(failed_out, build_dir, extra_pkgs) is True:
+        if _ninja_action_inputs_touch_changed(failed_out, build_dir, changed_pkgs) is True:
             return None
         return full_lbl
-    if _ninja_action_inputs_touch_changed(failed_out, build_dir, extra_pkgs) is False:
+    if _ninja_action_inputs_touch_changed(failed_out, build_dir, changed_pkgs) is False:
         return full_lbl
     return None
 
@@ -4271,8 +4438,8 @@ def _shac_finding_in_change(p, msg):
         return True
     repo_p = _to_repo_path(p)
     if (
-        p in ("build/bazel/shac/glob_allowlist.json", "build/bazel/shac/recursive_glob_allowlist.json")
-        or repo_p in ("build/bazel/shac/glob_allowlist.json", "build/bazel/shac/recursive_glob_allowlist.json")
+        p in ("build/bazel/shac/bazel_no_glob.json", "build/bazel/shac/bazel_no_recursive_glob.json")
+        or repo_p in ("build/bazel/shac/bazel_no_glob.json", "build/bazel/shac/bazel_no_recursive_glob.json")
     ):
         m_entry = _GLOB_ALLOWLIST_STALE_ENTRY.match(msg or "")
         if not m_entry:
@@ -4494,6 +4661,10 @@ def planter_banner_only_shac_failure(output):
     )
 
 # Return any GN prerequisite targets needed before running `bazel_build_fuchsia`.
+# `@fuchsia_platform_sysroot` symlinks to Ninja sysroot outputs (such as `libc.so`,
+# `libzircon.so`, and `Scrt1.o`) that `regenerator.py` initializes as 0-byte
+# placeholders until `//zircon/public/sysroot_sdk:sysroot_for_fuchsia_platform`
+# is built (matching `tools/devshell/build` for `--fuchsia_platform`).
 def fuchsia_platform_gn_prereqs():
     if not fuchsia_bazel_dirs:
         return []
@@ -4501,7 +4672,10 @@ def fuchsia_platform_gn_prereqs():
     if toolchains is None:
         return []
     prereqs = []
-    for cand in ("//build/bazel:generate_main_workspace",):
+    for cand in (
+        "//build/bazel:generate_main_workspace",
+        "//zircon/public/sysroot_sdk:sysroot_for_fuchsia_platform",
+    ):
         if cand in toolchains:
             prereqs.append(cand)
     return prereqs
@@ -5048,15 +5222,81 @@ _RBE_AUTH_FAILURE_RE = re.compile(
 )
 
 
-def is_rbe_auth_failure(output):
-    return bool(output and _RBE_AUTH_FAILURE_RE.search(output))
+# Detect Bazel remote-execution credential helper failures (including transient
+# `process timed out` errors during concurrent Ninja BAZEL actions or fleet load).
+_CREDHELPER_FAILURE_RE = re.compile(
+    r"CredentialHelperException:\s*Failed to get credentials|"
+    r"Failed to get credentials for ['\"]?https?://[^\n]+ from helper",
+    re.I,
+)
+_TRANSIENT_CREDHELPER_TIMEOUT_RE = re.compile(
+    r"(?:CredentialHelperException:\s*Failed to get credentials|"
+    r"Failed to get credentials for ['\"]?https?://[^\n]+ from helper)"
+    r"[^\n]*timed out",
+    re.I,
+)
 
 
-def build_rbe_auth_error_finding(cmd, code, summary_text):
+def is_transient_credhelper_timeout(output):
+    return bool(output and _TRANSIENT_CREDHELPER_TIMEOUT_RE.search(output))
+
+
+def is_rbe_auth_failure(output, step_name=""):
+    if not output:
+        return False
+    if _RBE_AUTH_FAILURE_RE.search(output):
+        return True
+    if step_name != "shac_check" and _CREDHELPER_FAILURE_RE.search(output):
+        return True
+    return False
+
+
+# Run a build/test step and retry briefly on transient Bazel credential-helper
+# timeouts before letting persistent failures surface as `rbe_auth_error`.
+def _run_step_with_credhelper_retry(cmd, step_cwd, step_name):
+    retries_used = 0
+    while True:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=step_cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout,
+            )
+            code, output = proc.returncode, proc.stdout
+        except subprocess.TimeoutExpired as e:
+            code = "timeout"
+            output = (
+                (e.stdout or b"").decode(errors="replace")
+                if isinstance(e.stdout, bytes)
+                else (e.stdout or "")
+            )
+            output += f"\n(timed out after {timeout}s)"
+        if (
+            step_name == "shac_check"
+            or code in (0, "timeout")
+            or retries_used >= credhelper_retries
+            or not is_transient_credhelper_timeout(output)
+            or workspace_write_probe_error() is not None
+        ):
+            return code, output, retries_used
+        retries_used += 1
+        delay = credhelper_retry_delay * retries_used
+        if delay > 0:
+            time.sleep(delay)
+
+
+def build_rbe_auth_error_finding(cmd, code, summary_text, retry_attempts=0):
+    retry_note = (
+        f" after {retry_attempts} retry attempt(s)" if retry_attempts > 0 else ""
+    )
     msg = (
-        f"`{fmt_cmd(cmd)}` failed ({code}) due to expired or unavailable "
-        "remote build (RBE) credentials in the execution environment; "
-        "remaining RBE-backed build/test steps were skipped:\n"
+        f"`{fmt_cmd(cmd)}` failed ({code}){retry_note} due to expired or "
+        "unavailable remote build (RBE) credentials (or repeated credential-"
+        "helper timeouts) in the execution environment; remaining RBE-backed "
+        "build/test steps were skipped:\n"
         f"{summary_text}"
     )
     rem = (
@@ -5255,13 +5495,9 @@ for name, cmd in steps:
             )
         except subprocess.TimeoutExpired:
             pass
-    try:
-        proc = subprocess.run(cmd, cwd=step_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
-        code, output = proc.returncode, proc.stdout
-    except subprocess.TimeoutExpired as e:
-        code = "timeout"
-        output = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        output += f"\n(timed out after {timeout}s)"
+    code, output, credhelper_retries_used = _run_step_with_credhelper_retry(
+        cmd, step_cwd, name
+    )
     # If target-scoped gn_build ran regenerator (updating ninja_outputs.json) and fx build
     # or Ninja rejected a pre-regeneration label/target that left the configured graph
     # (e.g. an unconfigured dependent test or a library whose sole GN caller moved to
@@ -5277,6 +5513,9 @@ for name, cmd in steps:
         )
     ):
         refreshed_labels, refreshed_notes = dependent_labels()
+        for prereq in fuchsia_platform_gn_prereqs():
+            if prereq not in refreshed_labels:
+                refreshed_labels.append(prereq)
         if refreshed_labels != labels:
             labels = refreshed_labels
             cmd = ([fx, "build"] + labels) if labels else [fx, "build"]
@@ -5292,24 +5531,9 @@ for name, cmd in steps:
                 }
                 for n in refreshed_notes
             ]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=workdir,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    timeout=timeout,
-                )
-                code, output = proc.returncode, proc.stdout
-            except subprocess.TimeoutExpired as e:
-                code = "timeout"
-                output = (
-                    (e.stdout or b"").decode(errors="replace")
-                    if isinstance(e.stdout, bytes)
-                    else (e.stdout or "")
-                )
-                output += f"\n(timed out after {timeout}s)"
+            code, output, credhelper_retries_used = (
+                _run_step_with_credhelper_retry(cmd, workdir, name)
+            )
     if code == 0:
         if name == "gn_build_dependents":
             ran_gn_dependents = True
@@ -5323,12 +5547,16 @@ for name, cmd in steps:
         failed.add(name)
         append_workspace_write_error(*mid_write_err)
         break
-    if is_rbe_auth_failure(output):
+    if is_rbe_auth_failure(output, step_name=name):
         failed.add(name)
         if not rbe_auth_failed:
             rbe_auth_failed = True
             text, _, _ = summarize(output, LOCATION)
-            findings.append(build_rbe_auth_error_finding(cmd, code, text))
+            findings.append(
+                build_rbe_auth_error_finding(
+                    cmd, code, text, retry_attempts=credhelper_retries_used
+                )
+            )
         continue
     if name == "shac_check":
         note = planter_banner_only_shac_failure(output) or unrelated_shac_failure(output)
@@ -5361,21 +5589,52 @@ for name, cmd in steps:
         ]
         if own_only and own_only != labels and unrelated_bazel_failure(output):
             own_cmd = [fx, "build"] + own_only
+            own_code, own_output, own_retries = _run_step_with_credhelper_retry(
+                own_cmd, workdir, name
+            )
+            if own_code == 0:
+                if name == "gn_build_dependents":
+                    ran_gn_dependents = True
+                    continue
+            elif own_code != "timeout":
+                cmd, code, output = own_cmd, own_code, own_output
+                credhelper_retries_used = own_retries
+                if is_rbe_auth_failure(output, step_name=name):
+                    failed.add(name)
+                    if not rbe_auth_failed:
+                        rbe_auth_failed = True
+                        text, _, _ = summarize(output, LOCATION)
+                        findings.append(
+                            build_rbe_auth_error_finding(
+                                cmd,
+                                code,
+                                text,
+                                retry_attempts=credhelper_retries_used,
+                            )
+                        )
+                    continue
+    if name == "bazel_test_host" and code != "timeout" and "--config=remote" in cmd:
+        failed_py_tests = _remote_failed_host_py_tests(output, host_py_test_targets)
+        if failed_py_tests:
+            # Retry failing host_py_test targets locally without --config=remote:
+            # host_py_test() uses //build/bazel/rules/python:python_interpreter_as_test_data,
+            # whose flattened runtime files break stdlib C-extension imports on RBE.
+            local_cmd = [
+                a for a in cmd if a != "--config=remote" and a not in host_test_targets
+            ] + failed_py_tests
             try:
-                own_proc = subprocess.run(
-                    own_cmd,
+                local_proc = subprocess.run(
+                    local_cmd,
                     cwd=workdir,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
                     timeout=timeout,
                 )
-                if own_proc.returncode == 0:
-                    if name == "gn_build_dependents":
-                        ran_gn_dependents = True
-                        continue
-                else:
-                    cmd, code, output = own_cmd, own_proc.returncode, own_proc.stdout
+                if local_proc.returncode == 0:
+                    ran_bazel_step = True
+                    continue
+                cmd, code, output = local_cmd, local_proc.returncode, local_proc.stdout
             except subprocess.TimeoutExpired:
                 pass
     if name in ("bazel_build_fuchsia", "bazel_build_host"):

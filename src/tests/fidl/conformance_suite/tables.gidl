@@ -89,7 +89,7 @@ decode_success("TableFieldInlinedReservedDropped") {
 encode_success("TableFieldInlinedReservedDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = TableFieldInlinedStruct{
         t: decode({
             type = TableFieldInlined,
@@ -263,7 +263,7 @@ decode_success("TableFieldUnknownInlinedDropped") {
 encode_success("TableFieldUnknownInlinedDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = TableFieldUnknownStruct{
         t: decode({
             type = TableFieldUnknown,
@@ -339,7 +339,7 @@ decode_success("TableFieldUnknownInlinedHandleDropped") {
 encode_success("TableFieldUnknownInlinedHandleDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     handle_defs = {
         #0 = channel(),
     },
@@ -411,7 +411,7 @@ decode_success("TableFieldUnknownOutOfLineDropped") {
 encode_success("TableFieldUnknownOutOfLineDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = TableFieldUnknownStruct{
         t: decode({
             type = TableFieldUnknown,
@@ -807,7 +807,7 @@ decode_success("ValueTableUnknownReservedInGapDropped") {
 encode_success("ValueTableUnknownReservedInGapDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = StructOfSimpleTable{
         table: decode({
             type = SimpleTable,
@@ -858,7 +858,7 @@ decode_success("ResourceTableUnknownReservedInGapDropped") {
 encode_success("ResourceTableUnknownReservedInGapDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = StructOfSimpleResourceTable{
         table: decode({
             type = SimpleResourceTable,
@@ -961,7 +961,7 @@ decode_success("ValueTableUnknownReservedDropped") {
 encode_success("ValueTableUnknownReservedDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = StructOfSimpleTable{
         table: decode({
             type = SimpleTable,
@@ -1024,7 +1024,7 @@ decode_success("ResourceTableUnknownReservedDropped") {
 encode_success("ResourceTableUnknownReservedDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = StructOfSimpleResourceTable{
         table: decode({
             type = SimpleResourceTable,
@@ -1144,7 +1144,7 @@ decode_success("ValueTableUnknownTrailingDropped") {
 encode_success("ValueTableUnknownTrailingDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = StructOfSimpleTable{
         table: decode({
             type = SimpleTable,
@@ -1209,7 +1209,7 @@ decode_success("ResourceTableUnknownTrailingDropped") {
 encode_success("ResourceTableUnknownTrailingDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     value = StructOfSimpleResourceTable{
         table: decode({
             type = SimpleResourceTable,
@@ -1340,7 +1340,7 @@ decode_success("ValueTableUnknownTrailingHandlesDropped") {
 encode_success("ValueTableUnknownTrailingHandlesDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -1421,7 +1421,7 @@ decode_success("ResourceTableUnknownTrailingHandlesDropped") {
 encode_success("ResourceTableUnknownTrailingHandlesDropped") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -1773,8 +1773,6 @@ decode_failure("TableUnknownEnvelopeBadInlineMarker") {
 }
 
 decode_success("ValueTableWithUnknownHandlesThenResourceTableWithHandle") {
-    // TODO(https://fxbug.dev/579582742): Advance handle_index_ for unknown handles in value tables in hlcpp.
-    bindings_denylist = [hlcpp],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -1810,6 +1808,58 @@ decode_success("ValueTableWithUnknownHandlesThenResourceTableWithHandle") {
     },
     handles = {
         v2 = [#0, #1],
+    },
+}
+
+// Value table with both out-of-line and inline unknown handles followed by a
+// resource table containing a known handle and both inline and out-of-line
+// unknown handles. Decoders must advance their handle cursor past both unknown
+// handles in `first` so `second` does not close or corrupt the known handle #2
+// (or double-close #0/#1 and leak #3/#4).
+decode_success("ValueTableWithUnknownHandlesThenResourceTableWithUnknownHandle") {
+    handle_defs = {
+        #0 = event(),
+        #1 = event(),
+        #2 = channel(),
+        #3 = event(),
+        #4 = event(),
+    },
+    value = ValueTableThenResourceTable{
+        first: SimpleTable{
+            x: 42,
+        },
+        second: TableFieldInlinedHandle{
+            f: #2,
+        },
+    },
+    bytes = {
+        v2 = [
+            // primary object: first (SimpleTable) header
+            num(6):8, // max ordinal
+            repeat(0xff):8, // alloc present
+            // primary object: second (TableFieldInlinedHandle) header
+            num(3):8, // max ordinal
+            repeat(0xff):8, // alloc present
+            // first envelopes
+            num(8):4, num(0):2, num(0):2, // envelope 1 (x: 42)
+            num(8):4, num(1):2, num(0):2, // envelope 2 (unknown OOL handle #0)
+            num(0):8, // envelope 3 (absent)
+            num(0):8, // envelope 4 (absent)
+            num(0):8, // envelope 5 (absent)
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 6 (unknown inline handle #1)
+            // first out-of-line payloads (in ordinal order)
+            num(42):8, // envelope 1 payload
+            repeat(0xff):4, padding:4, // envelope 2 payload
+            // second envelopes
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 1 (f: #2)
+            repeat(0xff):4, num(1):2, num(1):2, // envelope 2 (unknown inline handle #3)
+            num(8):4, num(1):2, num(0):2, // envelope 3 (unknown OOL handle #4)
+            // second out-of-line payload for envelope 3
+            repeat(0xff):4, padding:4,
+        ],
+    },
+    handles = {
+        v2 = [#0, #1, #2, #3, #4],
     },
 }
 
@@ -1895,7 +1945,7 @@ decode_success("ValueTableUnknownInlineHandleDropped") {
 
 encode_success("ValueTableUnknownInlineHandleDropped") {
     // TODO(https://fxbug.dev/42067496): Implement the decode function in all backends.
-    bindings_allowlist = [rust],
+    bindings_allowlist = [rust, rust_curry],
     handle_defs = {
         #0 = event(),
     },
@@ -2147,7 +2197,7 @@ decode_success("ResourceTableUnknownHandlesWithReducedAndEmptyRightsDropped") {
 // outer-envelope byte/handle accounting across an inner discarded unknown envelope.
 decode_success("TableWithNestedUnionUnknownEnvelopeSandwiched") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = channel(),
@@ -2620,8 +2670,6 @@ decode_success("EmptyTableWithUnknownInlineAndOutOfLine") {
 // before a subsequent struct handle; both unknown handles must be closed and the
 // handle cursor must advance so `after` receives #2.
 decode_success("EmptyValueTableUnknownHandlesThenKnownHandle") {
-    // TODO(https://fxbug.dev/579582742): Advance handle_index_ for unknown handles in value tables in hlcpp.
-    bindings_denylist = [hlcpp],
     handle_defs = {
         #0 = event(),
         #1 = event(),

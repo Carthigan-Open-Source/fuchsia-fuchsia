@@ -98,6 +98,7 @@ void Table::Decode(::fidl::Decoder* _decoder, Table* _value, size_t _offset) {
 
     switch (ordinal) {
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -223,10 +224,10 @@ void Union::Decode(::fidl::Decoder* _decoder, Union* value, size_t offset) {
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t Union::Clone(Union* result) const {
@@ -496,7 +497,6 @@ void ResourceUnion::Decode(::fidl::Decoder* _decoder, ResourceUnion* value, size
   break;
     }
   }
-
 }
 
 zx_status_t ResourceUnion::Clone(ResourceUnion* result) const {
@@ -1448,7 +1448,6 @@ void Protocol_ErrorBasic_Result::Decode(::fidl::Decoder* _decoder, Protocol_Erro
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorBasic_Result::Clone(Protocol_ErrorBasic_Result* result) const {
@@ -1655,7 +1654,6 @@ void Protocol_ErrorCompound_Result::Decode(::fidl::Decoder* _decoder, Protocol_E
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorCompound_Result::Clone(Protocol_ErrorCompound_Result* result) const {
@@ -1862,7 +1860,6 @@ void Protocol_ErrorArrayBasic_Result::Decode(::fidl::Decoder* _decoder, Protocol
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorArrayBasic_Result::Clone(Protocol_ErrorArrayBasic_Result* result) const {
@@ -2069,7 +2066,6 @@ void Protocol_ErrorArrayCompound_Result::Decode(::fidl::Decoder* _decoder, Proto
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorArrayCompound_Result::Clone(Protocol_ErrorArrayCompound_Result* result) const {
@@ -2276,7 +2272,6 @@ void Protocol_ErrorVectorBasic_Result::Decode(::fidl::Decoder* _decoder, Protoco
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorVectorBasic_Result::Clone(Protocol_ErrorVectorBasic_Result* result) const {
@@ -2483,7 +2478,6 @@ void Protocol_ErrorVectorCompound_Result::Decode(::fidl::Decoder* _decoder, Prot
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorVectorCompound_Result::Clone(Protocol_ErrorVectorCompound_Result* result) const {
@@ -2690,7 +2684,6 @@ void Protocol_ErrorVectorOptional_Result::Decode(::fidl::Decoder* _decoder, Prot
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorVectorOptional_Result::Clone(Protocol_ErrorVectorOptional_Result* result) const {
@@ -2897,7 +2890,6 @@ void Protocol_ErrorArrayVectorNested_Result::Decode(::fidl::Decoder* _decoder, P
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorArrayVectorNested_Result::Clone(Protocol_ErrorArrayVectorNested_Result* result) const {
@@ -3106,7 +3098,6 @@ void Protocol_ErrorResource_Result::Decode(::fidl::Decoder* _decoder, Protocol_E
   break;
     }
   }
-
 }
 
 zx_status_t Protocol_ErrorResource_Result::Clone(Protocol_ErrorResource_Result* result) const {
@@ -4303,7 +4294,7 @@ zx_status_t Protocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 

@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
 
@@ -61,4 +66,22 @@ linux_resource(
     testonly = True,
     src = ":kernel_client_bin_bin",
     dest = "data/tests/kernel_client_bin",
+)
+
+fx_component_manifest(
+    name = "cpufreq_container_manifest",
+    testonly = True,
+    component_name = "cpufreq_container",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/starnix/containers:container.shard",
+    ],
+    manifest = "meta/cpufreq_container.cml",
+)
+
+fx_component(
+    name = "cpufreq_container",
+    testonly = True,
+    compiled_manifest = ":cpufreq_container_manifest",
 )

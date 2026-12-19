@@ -69,34 +69,27 @@ class FidlReaderTest(fuchsia_base_test.FuchsiaBaseTest):
             progress.record_milestone("ran the test")
         progress.record_milestone("finished tracing")
 
-        # `ffx trace symbolize` only reads uncompressed FXT.
-        # TODO(https://fxbug.dev/587470364): Read the compressed trace directly.
-        trace_path = os.path.join(host_output_path, "trace.fxt")
-        trace_importing.decompress_trace_file(
-            os.path.join(host_output_path, "trace.fxt.zst"), trace_path
+        raw_trace_path = os.path.join(host_output_path, "trace.fxt.zst")
+        symbolized_trace_path = os.path.join(
+            host_output_path, "trace.symbolized.fxt.zst"
         )
-        progress.record_milestone("decompressed the trace")
+        # $ ffx trace symbolize --fxt trace.fxt.zst --outfile trace.symbolized.fxt.zst
+        self.dut.ffx.run(
+            [
+                "trace",
+                "symbolize",
+                "--fxt",
+                raw_trace_path,
+                "--outfile",
+                symbolized_trace_path,
+            ]
+        )
+        progress.record_milestone("symbolized the trace")
 
-        try:
-            # $ ffx trace symbolize --fxt trace.fxt --outfile trace.fxt
-            self.dut.ffx.run(
-                [
-                    "trace",
-                    "symbolize",
-                    "--fxt",
-                    trace_path,
-                    "--outfile",
-                    trace_path,
-                ]
-            )
-            progress.record_milestone("symbolized the trace")
-
-            model = trace_importing.create_model_from_trace_file_path(
-                trace_path
-            )
-            progress.record_milestone("created the model")
-        finally:
-            os.remove(trace_path)
+        model = trace_importing.create_model_from_trace_file_path(
+            symbolized_trace_path
+        )
+        progress.record_milestone("created the model")
 
         scanned_model = EventScanner(model, device_test_url)
         progress.record_milestone("scanned the model")

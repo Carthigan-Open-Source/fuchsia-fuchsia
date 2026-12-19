@@ -505,6 +505,7 @@ mod tests {
             unit: fidl_input::Unit { type_: fidl_input::UnitType::None, exponent: 0 },
         };
 
+        #[allow(clippy::needless_update)]
         let descriptor = fidl_input_report::DeviceDescriptor {
             mouse: Some(fidl_input_report::MouseDescriptor {
                 input: Some(fidl_input_report::MouseInputDescriptor {
@@ -582,6 +583,7 @@ mod tests {
                 product_name: Some("Fuchsia Test Device".to_string()),
                 serial_number: Some("SN123456".to_string()),
             }),
+            ..Default::default()
         };
 
         let shimmed = shim_device_descriptor(&descriptor, None, None);

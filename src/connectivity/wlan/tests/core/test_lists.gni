@@ -56,11 +56,18 @@ core_tests_for_fyi = [
   "//src/connectivity/wlan/tests/core:phy_compliance_ac_test",
   "//src/connectivity/wlan/tests/core:phy_compliance_n_test",
   "//src/connectivity/wlan/tests/core:roam_request_test_should_succeed",
+  "//src/connectivity/wlan/tests/core:testbed_qualification_whirlwind_no_iperf_no_atten_test",
 ]
 
 # FYI Tests that require an iperf server
-core_tests_for_fyi_iperf =
-    [ "//src/connectivity/wlan/tests/core:throughput_test" ]
+core_tests_for_fyi_iperf = [
+  # TODO(https://fxbug.dev/598144958): Route openwrt_* vs whirlwind_*
+  # qualification targets via the access_point_type Swarming dimension instead
+  # of board-level exclusions in vendor/google/bundles/buildbot/wlan/BUILD.gn.
+  "//src/connectivity/wlan/tests/core:testbed_qualification_openwrt_no_atten_test",
+  "//src/connectivity/wlan/tests/core:testbed_qualification_whirlwind_iperf_no_atten_test",
+  "//src/connectivity/wlan/tests/core:throughput_test",
+]
 
 # FYI Tests that require an iperf server and an attenuator
 core_tests_for_fyi_iperf_attenuator = [
@@ -68,6 +75,8 @@ core_tests_for_fyi_iperf_attenuator = [
   "//src/connectivity/wlan/tests/core:rvr_test_2g_rx",
   "//src/connectivity/wlan/tests/core:rvr_test_5g_tx",
   "//src/connectivity/wlan/tests/core:rvr_test_5g_rx",
+  "//src/connectivity/wlan/tests/core:testbed_qualification_openwrt_atten_test",
+  "//src/connectivity/wlan/tests/core:testbed_qualification_whirlwind_iperf_atten_test",
 ]
 
 core_tests_for_fyi_performance = [

@@ -1042,6 +1042,44 @@ Change-Id: I1234567890
             ]
             self.assertEqual(non_build_findings_ok, [], non_build_findings_ok)
 
+    def test_secondary_build_gn_target_in_test_footer_accepted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/secondary/third_party/sec_pkg/BUILD.gn": 'source_set("sec_pkg") {}\n',
+                    "third_party/sec_pkg/src.cc": "// upstream source\n",
+                    "src/foo/BUILD.gn": 'source_set("foo") {}\n',
+                },
+                "base",
+            )
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write('fx_cc_library(name = "foo")\n')
+            _git(tmpdir, "add", "src/foo/BUILD.bazel")
+            msg = (
+                "[bazel_migration] //src/foo\n\n"
+                "Migrate //src/foo to Bazel.\n\n"
+                "Test: fx build //third_party/sec_pkg:sec_pkg\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(tmpdir, "commit", "-q", "-m", msg)
+            res = _run_commit_message_format(
+                tmpdir,
+                base,
+                ["src/foo/BUILD.bazel"],
+                target_dir="src/foo",
+            )
+            unknown = [
+                f
+                for f in res
+                if f["category"] == "test_footer_unknown_gn_build_target"
+            ]
+            self.assertEqual(unknown, [], res)
+
 
 if __name__ == "__main__":
     unittest.main()

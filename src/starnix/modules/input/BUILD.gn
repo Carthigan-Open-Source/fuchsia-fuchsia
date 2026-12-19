@@ -6,7 +6,8 @@ group("tests") {
   testonly = true
   deps = [
     ":starnix-input-tests-package",
-    "//src/starnix/modules/input/event_conversion:tests",
+    "//src/starnix/modules/input/event_conversion/app_event_conversion:tests",
+    "//src/starnix/modules/input/event_conversion/input_report_event_conversion:tests",
   ]
 }
 

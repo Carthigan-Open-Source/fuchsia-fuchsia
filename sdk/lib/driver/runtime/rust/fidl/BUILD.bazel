@@ -2,7 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -40,4 +43,53 @@ rustc_library(
         "//src/lib/fidl/rust_next/fidl_next",
         "//src/lib/fuchsia-sync",
     ],
+)
+
+rustc_test(
+    name = "fidl_test",
+    crate = ":fidl",
+    # Match the original GN output_name ("fdf_fidl_lib_test").
+    crate_name = "fdf_fidl_lib_test",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+rustc_test(
+    name = "fdf_rust_fidl_integration_test",
+    srcs = ["src/integration_test.rs"],
+    crate_root = "src/integration_test.rs",
+    edition = "2024",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fidl",
+        ":fuchsia.examples.gizmo_rust_next",
+        "//sdk/lib/driver/runtime/rust/env",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+    ],
+)
+
+# Sample driver protocol using the Driver transport
+fidl_library(
+    name = "fuchsia.examples.gizmo",
+    srcs = ["gizmo.test.fidl"],
+    contains_drivers = True,
+    visibility = ["//:__subpackages__"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+fx_unittest_package(
+    name = "fdf_rust_fidl_tests",
+    unit_tests = [":fidl_test"],
+)
+
+fx_unittest_package(
+    name = "fdf_rust_fidl_integration_tests",
+    unit_tests = [":fdf_rust_fidl_integration_test"],
 )

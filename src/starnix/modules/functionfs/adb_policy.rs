@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#![allow(dead_code)]
-
 use starnix_logging::{log_info, log_warn};
 
 pub(crate) const EVENT_HOST_RECONNECTED_CNXN_IN_PLACE: &str = "host_reconnected: CNXN in-place";

@@ -12,10 +12,14 @@ Deduplicates `Byte` (single-sourced from `Sdk.Vx.Tcb.Unicode.Byte`) and 16/32/64
 little-endian integer codecs across Zircon and FIDL onto `Arm64.Trusted.Pure.Bytes`.
 All decoders require an exact byte-list length and return `none` otherwise.
 -/
-import Arm64.Trusted.Pure.Bytes
-import sdk.vx.tcb.unicode.Utf8
+module
+
+public import Arm64.Trusted.Pure.Bytes
+public import sdk.vx.tcb.unicode.Utf8
 
 namespace Sdk.Vx.Tcb.Zircon.Types
+
+@[expose] public section
 
 export Sdk.Vx.Tcb.Unicode (Byte)
 
@@ -46,5 +50,7 @@ def decodeU64LE : List Byte → Option (BitVec 64)
   | [b0, b1, b2, b3, b4, b5, b6, b7] =>
     some (Arm64.word64OfBytesLE [b0, b1, b2, b3, b4, b5, b6, b7] 0)
   | _ => none
+
+end
 
 end Sdk.Vx.Tcb.Zircon.Types

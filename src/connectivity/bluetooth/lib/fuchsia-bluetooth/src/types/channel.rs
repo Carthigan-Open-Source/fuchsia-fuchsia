@@ -367,6 +367,8 @@ impl bt_channel::ChannelFactory for Channel {
                 Channel::create_socket_pair_with_max_tx(max_tx_size.into())
             }
             ConnectionBackendType::FidlClient | ConnectionBackendType::FidlServer => {
+                // Return `(FidlServer, FidlClient)` so the `remote` end can be converted back into
+                // a `bredr::Channel`.
                 let (proxy, stream) =
                     fidl::endpoints::create_proxy_and_stream::<fidl_bt::ChannelMarker>();
                 let remote = Channel::from_fidl_client(proxy, max_tx_size.into());

@@ -15,9 +15,9 @@ fidl_library(
     contains_drivers = True,
     enable_hlcpp = True,
     visibility = [
-        "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
         "//sdk/lib/fidl/cpp/tests/integration:__pkg__",
         "//sdk/lib/fidl/cpp/wire/tests/integration:__pkg__",
+        "//sdk/lib/fidl/hlcpp/tests:__pkg__",
         "//sdk/lib/fidl_driver/tests/transport:__pkg__",
         "//src/lib/fidl/rust/external_tests:__pkg__",
     ],

@@ -386,8 +386,8 @@ class WlanFullmacImplBridgeServer : public fidl::Server<fuchsia_wlan_fullmac::Wl
   void OnLinkStateChanged(OnLinkStateChangedRequest& request,
                           OnLinkStateChangedCompleter::Sync& completer) override {
     WLAN_TRACE_DURATION();
-    bridge_client_->OnLinkStateChanged(request).Then(
-        ForwardResult<WlanFullmacImpl::OnLinkStateChanged>(completer.ToAsync()));
+    bridge_client_->OnLinkStateChanged(std::move(request))
+        .Then(ForwardResult<WlanFullmacImpl::OnLinkStateChanged>(completer.ToAsync()));
   }
 
   void handle_unknown_method(

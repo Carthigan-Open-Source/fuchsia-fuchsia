@@ -24,11 +24,19 @@
             protocol: [
                 "fuchsia.power.broker.Topology",
 
+                // For CpuIdleStats, which samples C2 residency around system suspend.
+                "fuchsia.power.system.ActivityGovernor",
+
                 // Trace manager may be excluded from builds where tracing is not expected to be
                 // used for observability, such as in the bringup product and non-eng builds of any
                 // product.
                 "fuchsia.tracing.provider.Registry",
             ],
+            availability: "optional",
+        },
+        {
+            // For CpuIdleStats, which reads firmware C2 residency.
+            service: "fuchsia.hardware.power.stats.Service",
             availability: "optional",
         },
         { service: "fuchsia.hardware.cpu.ctrl.Service" },

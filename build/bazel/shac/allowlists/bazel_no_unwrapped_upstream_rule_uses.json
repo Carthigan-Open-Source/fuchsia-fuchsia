@@ -1,0 +1,943 @@
+{
+    "_comment": "Non-SDK files and targets that currently use wrapped upstream rules directly (e.g. `cc_library`, `rust_library`, `py_test`) instead of the Fuchsia wrappers in `//build/bazel/rules` (e.g. `fx_cc_library`). This list should only shrink.",
+    "entries": [
+        {
+            "path": "build/bazel/bazel_idk/tests/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "test_executable_using_cc_shared_library",
+                "test_executable_using_cc_shared_library_zx",
+                "test_executable_using_cc_source_library",
+                "test_executable_using_cc_source_library_zx",
+                "test_executable_using_cc_static_library",
+                "test_executable_using_cc_static_library_zx",
+                "test_executable_using_imported_cc_static_library",
+                "test_executable_using_platform_dependent_source_library",
+                "test_noop_atom"
+            ]
+        },
+        {
+            "path": "build/bazel/examples/hello_no_sdk/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "hello_no_sdk"
+            ]
+        },
+        {
+            "path": "build/bazel/examples/hello_python/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "test"
+            ]
+        },
+        {
+            "path": "build/bazel/examples/hello_world/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "hello_world_cpp"
+            ]
+        },
+        {
+            "path": "build/bazel/rules/build_flags/tests/build_flags/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "dummy_exec_link_dep",
+                "dummy_link_dep"
+            ]
+        },
+        {
+            "path": "build/bazel/rules/build_flags/tests/cc/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "undefined_symbol_lib"
+            ]
+        },
+        {
+            "path": "build/bazel/rules/build_flags/tests/cc/host_tests.bzl",
+            "bug": "https://fxbug.dev/590197976"
+        },
+        {
+            "path": "build/bazel/rules/build_flags/tests/rust/host_tests.bzl",
+            "bug": "https://fxbug.dev/590197976"
+        },
+        {
+            "path": "build/bazel/rules/host/defs.bzl",
+            "bug": "https://fxbug.dev/590197976"
+        },
+        {
+            "path": "build/bazel/rules/host_tests/tests/cc/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "dynamic_test",
+                "foo",
+                "foo_shared",
+                "static_test",
+                "stdbool_c_test"
+            ]
+        },
+        {
+            "path": "build/bazel/rules/host_tests/tests/host_test_data/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "test_bin"
+            ]
+        },
+        {
+            "path": "build/bazel/toolchains/clang/prebuilt_llvm.BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "llvm_includes"
+            ]
+        },
+        {
+            "path": "build/bazel/toolchains/tests/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "hello_libc",
+                "hello_libcpp"
+            ]
+        },
+        {
+            "path": "build/config/sanitizers/sanitizer_default_options.bzl",
+            "bug": "https://fxbug.dev/590197976"
+        },
+        {
+            "path": "sdk/lib/driver/async-helpers/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cpp"
+            ]
+        },
+        {
+            "path": "sdk/lib/driver/compat/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cpp",
+                "logging"
+            ]
+        },
+        {
+            "path": "sdk/lib/driver/testing/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "scoped_global_logger"
+            ]
+        },
+        {
+            "path": "sdk/lib/fdio/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cleanpath"
+            ]
+        },
+        {
+            "path": "sdk/lib/fidl/cpp/wire/tests/conformance/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "conformance_utils"
+            ]
+        },
+        {
+            "path": "sdk/lib/syslog/structured_backend/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "host_cpp"
+            ]
+        },
+        {
+            "path": "sdk/lib/zircon-assert/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "zircon-assert-fuchsia",
+                "zircon-assert-libc"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-async/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_async"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-buffer/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_buffer"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-collections/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_collections"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-common/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_common"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-emboss/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_emboss"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-gap/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_gap"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-gatt/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_gatt"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-hci/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_hci"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-host/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_host"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-peer-cache/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_peer_cache"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-rpc-macro/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_rpc_macro"
+            ]
+        },
+        {
+            "path": "src/connectivity/bluetooth/sunstone/sapphire-sync/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sapphire_sync"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/fake-bti/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "fake-bti"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/fake-object/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "fake-object"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/log/c/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "dfv2"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/log/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "dfv2"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/wlan/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "wlan"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "core",
+                "headers"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/cfg/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cfg"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/fw/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "api",
+                "fw"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/mvm/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "mvm"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/pcie/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "pcie"
+            ]
+        },
+        {
+            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/queue/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "queue"
+            ]
+        },
+        {
+            "path": "src/developer/build_info/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "lib"
+            ]
+        },
+        {
+            "path": "src/developer/debug/ipc/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "ipc",
+                "tests"
+            ]
+        },
+        {
+            "path": "src/developer/debug/shared/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "shared",
+                "test_support",
+                "tests"
+            ]
+        },
+        {
+            "path": "src/developer/debug/shared/logging/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "logging"
+            ]
+        },
+        {
+            "path": "src/developer/debug/zxdb/common/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "common",
+                "test_support",
+                "tests"
+            ]
+        },
+        {
+            "path": "src/devices/block/lib/sdio/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sdio"
+            ]
+        },
+        {
+            "path": "src/devices/block/lib/sdmmc/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "sdmmc"
+            ]
+        },
+        {
+            "path": "src/devices/clock/lib/clocktree/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "clocktree"
+            ]
+        },
+        {
+            "path": "src/devices/gpio/testing/fake-gpio/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "fake-gpio"
+            ]
+        },
+        {
+            "path": "src/devices/i2c/testing/fake-i2c/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "fake-i2c"
+            ]
+        },
+        {
+            "path": "src/devices/lib/amlogic/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "amlogic"
+            ]
+        },
+        {
+            "path": "src/devices/lib/block/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "block"
+            ]
+        },
+        {
+            "path": "src/devices/lib/broadcom/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "broadcom"
+            ]
+        },
+        {
+            "path": "src/devices/lib/dma-buffer/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "dma-buffer"
+            ]
+        },
+        {
+            "path": "src/devices/lib/thermal/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "thermal"
+            ]
+        },
+        {
+            "path": "src/devices/pci/lib/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cpp"
+            ]
+        },
+        {
+            "path": "src/devices/spmi/testing/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "mock-spmi"
+            ]
+        },
+        {
+            "path": "src/devices/testing/fake-dma-buffer/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "fake-dma-buffer"
+            ]
+        },
+        {
+            "path": "src/devices/usb/lib/usb-endpoint/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "usb-endpoint-server"
+            ]
+        },
+        {
+            "path": "src/devices/usb/lib/usb/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "descriptors",
+                "usb-fidl"
+            ]
+        },
+        {
+            "path": "src/lib/analytics/cpp/google_analytics_4/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "google_analytics_4"
+            ]
+        },
+        {
+            "path": "src/lib/analytics/cpp/metric_properties/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "metric_properties"
+            ]
+        },
+        {
+            "path": "src/lib/backoff/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "backoff"
+            ]
+        },
+        {
+            "path": "src/lib/callback/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "callback"
+            ]
+        },
+        {
+            "path": "src/lib/chunked-compression/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "chunked-compression"
+            ]
+        },
+        {
+            "path": "src/lib/cobalt/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "metric_event_builder",
+                "unittests"
+            ]
+        },
+        {
+            "path": "src/lib/containers/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cpp"
+            ]
+        },
+        {
+            "path": "src/lib/ddk/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "ddk_metadata"
+            ]
+        },
+        {
+            "path": "src/lib/debug/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "backtrace-request",
+                "backtrace-request-utils",
+                "debug"
+            ]
+        },
+        {
+            "path": "src/lib/debug/rust/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "debug_sym_for_rust"
+            ]
+        },
+        {
+            "path": "src/lib/digest/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "digest"
+            ]
+        },
+        {
+            "path": "src/lib/files/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "files"
+            ]
+        },
+        {
+            "path": "src/lib/fsl/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "fsl"
+            ]
+        },
+        {
+            "path": "src/lib/fsl/handles/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "handles"
+            ]
+        },
+        {
+            "path": "src/lib/fsl/io/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "io"
+            ]
+        },
+        {
+            "path": "src/lib/fsl/socket/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "socket"
+            ]
+        },
+        {
+            "path": "src/lib/fsl/tasks/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "tasks"
+            ]
+        },
+        {
+            "path": "src/lib/fsl/types/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "types"
+            ]
+        },
+        {
+            "path": "src/lib/fsl/vmo/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "vmo"
+            ]
+        },
+        {
+            "path": "src/lib/fuchsia-async-macro/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "fuchsia-async-macro"
+            ]
+        },
+        {
+            "path": "src/lib/fuchsia-cprng/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "fuchsia_cprng"
+            ]
+        },
+        {
+            "path": "src/lib/fxl/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cli",
+                "cli_no_logging",
+                "common",
+                "functional",
+                "fxl",
+                "memory",
+                "string_printf",
+                "strings",
+                "third_party"
+            ]
+        },
+        {
+            "path": "src/lib/fxl/test/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "gtest_main",
+                "gtest_main_no_testonly",
+                "test_settings"
+            ]
+        },
+        {
+            "path": "src/lib/line_input/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "line_input"
+            ]
+        },
+        {
+            "path": "src/lib/metrics_buffer/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "metrics_buffer"
+            ]
+        },
+        {
+            "path": "src/lib/symbolizer-markup/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "symbolizer-markup-unittests"
+            ]
+        },
+        {
+            "path": "src/lib/testing/loop_fixture/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "gtest"
+            ]
+        },
+        {
+            "path": "src/lib/testing/predicates/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "predicates"
+            ]
+        },
+        {
+            "path": "src/lib/unwinder/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "headers",
+                "internal_headers",
+                "unwinder"
+            ]
+        },
+        {
+            "path": "src/lib/uuid/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "uuid"
+            ]
+        },
+        {
+            "path": "src/media/audio/drivers/lib/inspect/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "recorder"
+            ]
+        },
+        {
+            "path": "src/media/lib/codec_impl/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "codec_impl",
+                "codec_impl_dfv2",
+                "codec_impl_internal_dynamic",
+                "codec_impl_internal_no_dynamic",
+                "codec_impl_syslog",
+                "fourcc"
+            ]
+        },
+        {
+            "path": "src/starnix/modules/gpu/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "gfxstream_stubs"
+            ]
+        },
+        {
+            "path": "src/storage/lib/block_client/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cpp",
+                "interface"
+            ]
+        },
+        {
+            "path": "src/storage/lib/block_protocol/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "block_fifo"
+            ]
+        },
+        {
+            "path": "src/storage/lib/buffer/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "buffer"
+            ]
+        },
+        {
+            "path": "src/storage/lib/operation/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "operation"
+            ]
+        },
+        {
+            "path": "src/storage/lib/range/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "range"
+            ]
+        },
+        {
+            "path": "src/storage/lib/vfs/cpp/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "connection",
+                "cpp",
+                "vfs_headers"
+            ]
+        },
+        {
+            "path": "src/sys/pkg/bin/far/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "bin"
+            ]
+        },
+        {
+            "path": "src/sys/pkg/tests/system-tests/reboot_test/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "system_tests_reboot"
+            ]
+        },
+        {
+            "path": "src/sys/pkg/tests/system-tests/recovery_test/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "system_tests_recovery"
+            ]
+        },
+        {
+            "path": "src/sys/pkg/tests/system-tests/upgrade_test/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "system_tests_upgrade"
+            ]
+        },
+        {
+            "path": "src/testing/host-target-testing/omaha_tool/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "host-target-testing-omaha_tool-test"
+            ]
+        },
+        {
+            "path": "src/testing/host-target-testing/packages/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "host-target-testing-packages-test"
+            ]
+        },
+        {
+            "path": "src/ui/input/lib/input-report-reader/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "input-report-reader"
+            ]
+        },
+        {
+            "path": "third_party/boringssl/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "_crypto_shared_cc",
+                "_crypto_shared_lib",
+                "_ssl_shared_cc",
+                "_ssl_shared_lib",
+                "boringssl",
+                "boringssl-shared",
+                "boringssl-static",
+                "crypto-headers",
+                "crypto-static",
+                "ssl-headers",
+                "ssl-static"
+            ]
+        },
+        {
+            "path": "third_party/crashpad/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976"
+        },
+        {
+            "path": "third_party/curl/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "libcurl"
+            ]
+        },
+        {
+            "path": "third_party/linux-syscall-support/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "linux-syscall-support"
+            ]
+        },
+        {
+            "path": "third_party/mini_chromium/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "base"
+            ]
+        },
+        {
+            "path_prefix": "third_party/rust_crates/ask2patch/",
+            "bug": "https://fxbug.dev/590197976",
+            "comment": "Update `fx update-rustc-third-party` to use Fuchsia Rust wrappers (also https://fxbug.dev/587131950)."
+        },
+        {
+            "path_prefix": "third_party/rust_crates/empty/",
+            "bug": "https://fxbug.dev/590197976",
+            "comment": "Update `fx update-rustc-third-party` to use Fuchsia Rust wrappers (also https://fxbug.dev/587131950)."
+        },
+        {
+            "path_prefix": "third_party/rust_crates/forks/",
+            "bug": "https://fxbug.dev/590197976",
+            "comment": "Update `fx update-rustc-third-party` to use Fuchsia Rust wrappers (also https://fxbug.dev/587131950)."
+        },
+        {
+            "path_prefix": "third_party/rust_crates/intree/bluetooth/",
+            "bug": "https://fxbug.dev/590197976",
+            "comment": "Update `fx update-rustc-third-party` to use Fuchsia Rust wrappers (also https://fxbug.dev/587131950)."
+        },
+        {
+            "path": "third_party/zstd/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "zstd"
+            ]
+        },
+        {
+            "path": "tools/build/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "build_tests"
+            ]
+        },
+        {
+            "path": "tools/fidl/fidlc/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "json_schema",
+                "lib"
+            ]
+        },
+        {
+            "path": "tools/netprotocol/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "common"
+            ]
+        },
+        {
+            "path": "zircon/system/ulib/affine/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "affine"
+            ]
+        },
+        {
+            "path": "zircon/system/ulib/ddk-platform-defs/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "ddk-platform-defs"
+            ]
+        },
+        {
+            "path": "zircon/system/ulib/trace-engine/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "trace-engine"
+            ]
+        },
+        {
+            "path": "zircon/system/ulib/zircon-internal/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "zircon-internal"
+            ]
+        },
+        {
+            "path": "zircon/third_party/ulib/cksum/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "cksum"
+            ]
+        },
+        {
+            "path": "zircon/third_party/ulib/safemath/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "safemath"
+            ]
+        }
+    ]
+}

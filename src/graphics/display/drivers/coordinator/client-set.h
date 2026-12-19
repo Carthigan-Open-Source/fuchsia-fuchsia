@@ -92,6 +92,12 @@ class ClientSet {
   // Returns null if no client owns the displays.
   Client* GetClientOwningDisplays() const;
 
+  // Returns null if no connected client has the ID `client_id`.
+  //
+  // Client IDs are never reused, so a null result means that the client has
+  // disconnected, or never existed.
+  Client* FindClientById(ClientId client_id) const;
+
  private:
   // Recomputes the client that owns the displays.
   //

@@ -969,8 +969,14 @@
             source_availability: "unknown",
         },
         {
-            protocol: [ "fuchsia.power.battery.BatteryManager" ],
+            protocol: [ "fuchsia.power.battery.PowerSourceWaiter" ],
             from: "#battery_manager",
+            source_availability: "unknown",
+        },
+        {
+            directory: "log-storage",
+            from: "#diagnostics",
+            availability: "optional",
             source_availability: "unknown",
         },
     ],

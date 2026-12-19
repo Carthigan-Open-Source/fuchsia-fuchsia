@@ -416,3 +416,180 @@ func TestClassifier_IncrementsFilesProcessedMetric(t *testing.T) {
 		}
 	}
 }
+
+func TestIsLicenseFilename(t *testing.T) {
+	tests := []struct {
+		path string
+		want bool
+	}{
+		// Dedicated license, notice, and copying files.
+		{path: "LICENSE", want: true},
+		{path: "third_party/foo/LICENSE", want: true},
+		{path: "LICENSE.txt", want: true},
+		{path: "LICENSE.md", want: true},
+		{path: "LICENSE.adoc", want: true},
+		{path: "LICENSE.rst", want: true},
+		{path: "license.html", want: true},
+		{path: "LICENSE-MIT", want: true},
+		{path: "LICENSE_1_0.txt", want: true},
+		{path: "LICENSE.glslang", want: true},
+		{path: "COPYING.bsd", want: true},
+		{path: "NOTICE", want: true},
+		{path: "NOTICES", want: true},
+		{path: "NOTICE.fuchsia", want: true},
+		{path: "LICENSE.spdx.json", want: true},
+		{path: "third_party/foo/LICENSE.spdx.json", want: true},
+		{path: "LicenseRef-KhronosSpecCopyright.adoc", want: true},
+		{path: "app.bundle.js.LICENSE.txt", want: true},
+
+		// Known non-license structured data, config, build, IDL, code, script, and binary files.
+		{path: "build/bazel/shac/bazel_no_missing_default_licenses.json", want: false},
+		{path: "third_party/foo/LICENSE_INFO.JSON", want: false},
+		{path: "build/license_rules.bzl", want: false},
+		{path: "scripts/test-license.py", want: false},
+		{path: "scripts/check_notice.sh", want: false},
+		{path: "src/license_impl.cc", want: false},
+		{path: "src/license_impl.h", want: false},
+		{path: "web/copying_helper.ts", want: false},
+		{path: "web/license_check.js", want: false},
+		{path: "config/license.cfg", want: false},
+		{path: "data/notices.csv", want: false},
+		{path: "proto/license.proto", want: false},
+		{path: "aidl/ILicenseService.aidl", want: false},
+		{path: "docs/license_guide.pdf", want: false},
+
+		// Android marker files and ordinary non-license files.
+		{path: "MODULE_LICENSE_APACHE2", want: false},
+		{path: "third_party/foo/module_license_bsd", want: false},
+		{path: "README.md", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			if got := IsLicenseFilename(tc.path); got != tc.want {
+				t.Errorf("IsLicenseFilename(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifier_Run_TargetExtensionSkipsIsLicenseFilename(t *testing.T) {
+	tempDir := t.TempDir()
+
+	patternDir := filepath.Join(tempDir, "_Header", "FuchsiaCopyright")
+	if err := os.MkdirAll(patternDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	patternContent := []byte(`Copyright 2026 The Fuchsia Authors. All rights reserved.
+Use of this source code is governed by a BSD-style license that can be
+found in the LICENSE file.`)
+	if err := os.WriteFile(filepath.Join(patternDir, "fuchsia.txt"), patternContent, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	pyHeader := []byte(`# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+print("hello")
+`)
+	pyPath := filepath.Join(tempDir, "test-license.py")
+	upperPyPath := filepath.Join(tempDir, "NOTICE_HELPER.PY")
+	// Use a custom extension not in nonLicenseExtensions to verify Classifier.Run
+	// itself skips IsLicenseFilename when the extension is in TargetExtensions.
+	customExtPath := filepath.Join(tempDir, "test-license.customsrc")
+	explicitLicensePath := filepath.Join(tempDir, "declared_license.customsrc")
+	dedicatedLicensePath := filepath.Join(tempDir, "LICENSE")
+	jsonConfigPath := filepath.Join(tempDir, "bazel_no_missing_default_licenses.json")
+
+	for _, f := range []struct {
+		path    string
+		content []byte
+	}{
+		{pyPath, pyHeader},
+		{upperPyPath, pyHeader},
+		{customExtPath, pyHeader},
+		{explicitLicensePath, patternContent},
+		{dedicatedLicensePath, patternContent},
+		{jsonConfigPath, []byte(`{"entries": []}`)},
+	} {
+		if err := os.WriteFile(f.path, f.content, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	classifier, err := NewClassifier(Config{
+		Threshold:   0.8,
+		PatternDirs: []string{tempDir},
+		TargetExtensions: map[string]bool{
+			".py":        true,
+			".customsrc": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClassifier failed: %v", err)
+	}
+
+	in := make(chan pipeline.FilteredProject, 1)
+	in <- pipeline.FilteredProject{
+		Project: pipeline.Project{
+			RootPath: tempDir,
+			Files: []pipeline.FileInfo{
+				{Path: pyPath},
+				{Path: upperPyPath},
+				{Path: customExtPath},
+				{Path: explicitLicensePath, IsLicenseFile: true},
+				{Path: dedicatedLicensePath},
+				{Path: jsonConfigPath},
+			},
+		},
+	}
+	close(in)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	out, err := classifier.Run(ctx, in)
+	if err != nil {
+		t.Fatalf("classifier.Run failed: %v", err)
+	}
+
+	gotByPath := make(map[string]pipeline.ClassifiedFile)
+	for cf := range out {
+		gotByPath[cf.Path] = cf
+	}
+
+	for _, srcPath := range []string{pyPath, upperPyPath, customExtPath} {
+		cf, ok := gotByPath[srcPath]
+		if !ok {
+			t.Fatalf("missing classified result for %s", srcPath)
+		}
+		if cf.IsLicenseFile {
+			t.Errorf("%s: IsLicenseFile = true, want false", srcPath)
+		}
+		if len(cf.Matches) == 0 {
+			t.Errorf("%s: expected copyright header match, got none", srcPath)
+		}
+	}
+
+	for _, licPath := range []string{explicitLicensePath, dedicatedLicensePath} {
+		cf, ok := gotByPath[licPath]
+		if !ok {
+			t.Fatalf("missing classified result for %s", licPath)
+		}
+		if !cf.IsLicenseFile {
+			t.Errorf("%s: IsLicenseFile = false, want true", licPath)
+		}
+	}
+
+	jsonCF, ok := gotByPath[jsonConfigPath]
+	if !ok {
+		t.Fatalf("missing classified result for %s", jsonConfigPath)
+	}
+	if jsonCF.IsLicenseFile {
+		t.Errorf("%s: IsLicenseFile = true, want false", jsonConfigPath)
+	}
+	if len(jsonCF.AnalyzedText) > 0 {
+		t.Errorf("%s: expected skipped non-target json file to have empty AnalyzedText", jsonConfigPath)
+	}
+}

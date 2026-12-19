@@ -1428,6 +1428,14 @@ pub const BPF_BUILD_ID_SIZE: u32 = 20;
 pub const BPF_OBJ_NAME_LEN: u32 = 16;
 pub const XDP_PACKET_HEADROOM: u32 = 256;
 pub const BPF_TAG_SIZE: u32 = 8;
+pub const BTF_MAGIC: u32 = 60319;
+pub const BTF_VERSION: u32 = 1;
+pub const BTF_MAX_TYPE: u32 = 1048575;
+pub const BTF_MAX_NAME_OFFSET: u32 = 16777215;
+pub const BTF_MAX_VLEN: u32 = 65535;
+pub const BTF_INT_SIGNED: u32 = 1;
+pub const BTF_INT_CHAR: u32 = 2;
+pub const BTF_INT_BOOL: u32 = 4;
 pub const _LINUX_CAPABILITY_VERSION_1: u32 = 429392688;
 pub const _LINUX_CAPABILITY_U32S_1: u32 = 1;
 pub const _LINUX_CAPABILITY_VERSION_2: u32 = 537333798;
@@ -11348,6 +11356,130 @@ pub struct bpf_perf_event_data {
 }
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_header {
+    pub magic: __u16,
+    pub version: __u8,
+    pub flags: __u8,
+    pub hdr_len: __u32,
+    pub type_off: __u32,
+    pub type_len: __u32,
+    pub str_off: __u32,
+    pub str_len: __u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct btf_type {
+    pub name_off: __u32,
+    pub info: __u32,
+    pub __bindgen_anon_1: btf_type__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union btf_type__bindgen_ty_1 {
+    pub size: __u32,
+    pub type_: __u32,
+}
+impl Default for btf_type__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for btf_type {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const BTF_KIND_UNKN: _bindgen_ty_46 = 0;
+pub const BTF_KIND_INT: _bindgen_ty_46 = 1;
+pub const BTF_KIND_PTR: _bindgen_ty_46 = 2;
+pub const BTF_KIND_ARRAY: _bindgen_ty_46 = 3;
+pub const BTF_KIND_STRUCT: _bindgen_ty_46 = 4;
+pub const BTF_KIND_UNION: _bindgen_ty_46 = 5;
+pub const BTF_KIND_ENUM: _bindgen_ty_46 = 6;
+pub const BTF_KIND_FWD: _bindgen_ty_46 = 7;
+pub const BTF_KIND_TYPEDEF: _bindgen_ty_46 = 8;
+pub const BTF_KIND_VOLATILE: _bindgen_ty_46 = 9;
+pub const BTF_KIND_CONST: _bindgen_ty_46 = 10;
+pub const BTF_KIND_RESTRICT: _bindgen_ty_46 = 11;
+pub const BTF_KIND_FUNC: _bindgen_ty_46 = 12;
+pub const BTF_KIND_FUNC_PROTO: _bindgen_ty_46 = 13;
+pub const BTF_KIND_VAR: _bindgen_ty_46 = 14;
+pub const BTF_KIND_DATASEC: _bindgen_ty_46 = 15;
+pub const BTF_KIND_FLOAT: _bindgen_ty_46 = 16;
+pub const BTF_KIND_DECL_TAG: _bindgen_ty_46 = 17;
+pub const BTF_KIND_TYPE_TAG: _bindgen_ty_46 = 18;
+pub const BTF_KIND_ENUM64: _bindgen_ty_46 = 19;
+pub const NR_BTF_KINDS: _bindgen_ty_46 = 20;
+pub const BTF_KIND_MAX: _bindgen_ty_46 = 19;
+pub type _bindgen_ty_46 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_enum {
+    pub name_off: __u32,
+    pub val: __s32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_array {
+    pub type_: __u32,
+    pub index_type: __u32,
+    pub nelems: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_member {
+    pub name_off: __u32,
+    pub type_: __u32,
+    pub offset: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_param {
+    pub name_off: __u32,
+    pub type_: __u32,
+}
+pub const BTF_VAR_STATIC: _bindgen_ty_47 = 0;
+pub const BTF_VAR_GLOBAL_ALLOCATED: _bindgen_ty_47 = 1;
+pub const BTF_VAR_GLOBAL_EXTERN: _bindgen_ty_47 = 2;
+pub type _bindgen_ty_47 = crate::types::c_uint;
+pub const btf_func_linkage_BTF_FUNC_STATIC: btf_func_linkage = 0;
+pub const btf_func_linkage_BTF_FUNC_GLOBAL: btf_func_linkage = 1;
+pub const btf_func_linkage_BTF_FUNC_EXTERN: btf_func_linkage = 2;
+pub type btf_func_linkage = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_var {
+    pub linkage: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_var_secinfo {
+    pub type_: __u32,
+    pub offset: __u32,
+    pub size: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_decl_tag {
+    pub component_idx: __s32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_enum64 {
+    pub name_off: __u32,
+    pub val_lo32: __u32,
+    pub val_hi32: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct __user_cap_header_struct {
     pub version: __u32,
     pub pid: crate::types::c_int,
@@ -11448,25 +11580,25 @@ pub struct dm_target_msg {
     pub sector: __u64,
     pub message: __IncompleteArrayField<crate::types::c_char>,
 }
-pub const DM_VERSION_CMD: _bindgen_ty_46 = 0;
-pub const DM_REMOVE_ALL_CMD: _bindgen_ty_46 = 1;
-pub const DM_LIST_DEVICES_CMD: _bindgen_ty_46 = 2;
-pub const DM_DEV_CREATE_CMD: _bindgen_ty_46 = 3;
-pub const DM_DEV_REMOVE_CMD: _bindgen_ty_46 = 4;
-pub const DM_DEV_RENAME_CMD: _bindgen_ty_46 = 5;
-pub const DM_DEV_SUSPEND_CMD: _bindgen_ty_46 = 6;
-pub const DM_DEV_STATUS_CMD: _bindgen_ty_46 = 7;
-pub const DM_DEV_WAIT_CMD: _bindgen_ty_46 = 8;
-pub const DM_TABLE_LOAD_CMD: _bindgen_ty_46 = 9;
-pub const DM_TABLE_CLEAR_CMD: _bindgen_ty_46 = 10;
-pub const DM_TABLE_DEPS_CMD: _bindgen_ty_46 = 11;
-pub const DM_TABLE_STATUS_CMD: _bindgen_ty_46 = 12;
-pub const DM_LIST_VERSIONS_CMD: _bindgen_ty_46 = 13;
-pub const DM_TARGET_MSG_CMD: _bindgen_ty_46 = 14;
-pub const DM_DEV_SET_GEOMETRY_CMD: _bindgen_ty_46 = 15;
-pub const DM_DEV_ARM_POLL_CMD: _bindgen_ty_46 = 16;
-pub const DM_GET_TARGET_VERSION_CMD: _bindgen_ty_46 = 17;
-pub type _bindgen_ty_46 = crate::types::c_uint;
+pub const DM_VERSION_CMD: _bindgen_ty_48 = 0;
+pub const DM_REMOVE_ALL_CMD: _bindgen_ty_48 = 1;
+pub const DM_LIST_DEVICES_CMD: _bindgen_ty_48 = 2;
+pub const DM_DEV_CREATE_CMD: _bindgen_ty_48 = 3;
+pub const DM_DEV_REMOVE_CMD: _bindgen_ty_48 = 4;
+pub const DM_DEV_RENAME_CMD: _bindgen_ty_48 = 5;
+pub const DM_DEV_SUSPEND_CMD: _bindgen_ty_48 = 6;
+pub const DM_DEV_STATUS_CMD: _bindgen_ty_48 = 7;
+pub const DM_DEV_WAIT_CMD: _bindgen_ty_48 = 8;
+pub const DM_TABLE_LOAD_CMD: _bindgen_ty_48 = 9;
+pub const DM_TABLE_CLEAR_CMD: _bindgen_ty_48 = 10;
+pub const DM_TABLE_DEPS_CMD: _bindgen_ty_48 = 11;
+pub const DM_TABLE_STATUS_CMD: _bindgen_ty_48 = 12;
+pub const DM_LIST_VERSIONS_CMD: _bindgen_ty_48 = 13;
+pub const DM_TARGET_MSG_CMD: _bindgen_ty_48 = 14;
+pub const DM_DEV_SET_GEOMETRY_CMD: _bindgen_ty_48 = 15;
+pub const DM_DEV_ARM_POLL_CMD: _bindgen_ty_48 = 16;
+pub const DM_GET_TARGET_VERSION_CMD: _bindgen_ty_48 = 17;
+pub type _bindgen_ty_48 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct dma_buf_sync {
@@ -11936,12 +12068,12 @@ pub struct fb_con2fbmap {
     pub console: __u32,
     pub framebuffer: __u32,
 }
-pub const FB_BLANK_UNBLANK: _bindgen_ty_47 = 0;
-pub const FB_BLANK_NORMAL: _bindgen_ty_47 = 1;
-pub const FB_BLANK_VSYNC_SUSPEND: _bindgen_ty_47 = 2;
-pub const FB_BLANK_HSYNC_SUSPEND: _bindgen_ty_47 = 3;
-pub const FB_BLANK_POWERDOWN: _bindgen_ty_47 = 4;
-pub type _bindgen_ty_47 = crate::types::c_uint;
+pub const FB_BLANK_UNBLANK: _bindgen_ty_49 = 0;
+pub const FB_BLANK_NORMAL: _bindgen_ty_49 = 1;
+pub const FB_BLANK_VSYNC_SUSPEND: _bindgen_ty_49 = 2;
+pub const FB_BLANK_HSYNC_SUSPEND: _bindgen_ty_49 = 3;
+pub const FB_BLANK_POWERDOWN: _bindgen_ty_49 = 4;
+pub type _bindgen_ty_49 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct fb_vblank {
@@ -12083,9 +12215,9 @@ pub const nl_mmap_status_NL_MMAP_STATUS_VALID: nl_mmap_status = 2;
 pub const nl_mmap_status_NL_MMAP_STATUS_COPY: nl_mmap_status = 3;
 pub const nl_mmap_status_NL_MMAP_STATUS_SKIP: nl_mmap_status = 4;
 pub type nl_mmap_status = crate::types::c_uint;
-pub const NETLINK_UNCONNECTED: _bindgen_ty_48 = 0;
-pub const NETLINK_CONNECTED: _bindgen_ty_48 = 1;
-pub type _bindgen_ty_48 = crate::types::c_uint;
+pub const NETLINK_UNCONNECTED: _bindgen_ty_50 = 0;
+pub const NETLINK_CONNECTED: _bindgen_ty_50 = 1;
+pub type _bindgen_ty_50 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct nlattr {
@@ -12215,210 +12347,210 @@ pub struct rtnl_link_ifmap {
     pub port: __u8,
     pub __bindgen_padding_0: [u8; 4usize],
 }
-pub const IFLA_UNSPEC: _bindgen_ty_49 = 0;
-pub const IFLA_ADDRESS: _bindgen_ty_49 = 1;
-pub const IFLA_BROADCAST: _bindgen_ty_49 = 2;
-pub const IFLA_IFNAME: _bindgen_ty_49 = 3;
-pub const IFLA_MTU: _bindgen_ty_49 = 4;
-pub const IFLA_LINK: _bindgen_ty_49 = 5;
-pub const IFLA_QDISC: _bindgen_ty_49 = 6;
-pub const IFLA_STATS: _bindgen_ty_49 = 7;
-pub const IFLA_COST: _bindgen_ty_49 = 8;
-pub const IFLA_PRIORITY: _bindgen_ty_49 = 9;
-pub const IFLA_MASTER: _bindgen_ty_49 = 10;
-pub const IFLA_WIRELESS: _bindgen_ty_49 = 11;
-pub const IFLA_PROTINFO: _bindgen_ty_49 = 12;
-pub const IFLA_TXQLEN: _bindgen_ty_49 = 13;
-pub const IFLA_MAP: _bindgen_ty_49 = 14;
-pub const IFLA_WEIGHT: _bindgen_ty_49 = 15;
-pub const IFLA_OPERSTATE: _bindgen_ty_49 = 16;
-pub const IFLA_LINKMODE: _bindgen_ty_49 = 17;
-pub const IFLA_LINKINFO: _bindgen_ty_49 = 18;
-pub const IFLA_NET_NS_PID: _bindgen_ty_49 = 19;
-pub const IFLA_IFALIAS: _bindgen_ty_49 = 20;
-pub const IFLA_NUM_VF: _bindgen_ty_49 = 21;
-pub const IFLA_VFINFO_LIST: _bindgen_ty_49 = 22;
-pub const IFLA_STATS64: _bindgen_ty_49 = 23;
-pub const IFLA_VF_PORTS: _bindgen_ty_49 = 24;
-pub const IFLA_PORT_SELF: _bindgen_ty_49 = 25;
-pub const IFLA_AF_SPEC: _bindgen_ty_49 = 26;
-pub const IFLA_GROUP: _bindgen_ty_49 = 27;
-pub const IFLA_NET_NS_FD: _bindgen_ty_49 = 28;
-pub const IFLA_EXT_MASK: _bindgen_ty_49 = 29;
-pub const IFLA_PROMISCUITY: _bindgen_ty_49 = 30;
-pub const IFLA_NUM_TX_QUEUES: _bindgen_ty_49 = 31;
-pub const IFLA_NUM_RX_QUEUES: _bindgen_ty_49 = 32;
-pub const IFLA_CARRIER: _bindgen_ty_49 = 33;
-pub const IFLA_PHYS_PORT_ID: _bindgen_ty_49 = 34;
-pub const IFLA_CARRIER_CHANGES: _bindgen_ty_49 = 35;
-pub const IFLA_PHYS_SWITCH_ID: _bindgen_ty_49 = 36;
-pub const IFLA_LINK_NETNSID: _bindgen_ty_49 = 37;
-pub const IFLA_PHYS_PORT_NAME: _bindgen_ty_49 = 38;
-pub const IFLA_PROTO_DOWN: _bindgen_ty_49 = 39;
-pub const IFLA_GSO_MAX_SEGS: _bindgen_ty_49 = 40;
-pub const IFLA_GSO_MAX_SIZE: _bindgen_ty_49 = 41;
-pub const IFLA_PAD: _bindgen_ty_49 = 42;
-pub const IFLA_XDP: _bindgen_ty_49 = 43;
-pub const IFLA_EVENT: _bindgen_ty_49 = 44;
-pub const IFLA_NEW_NETNSID: _bindgen_ty_49 = 45;
-pub const IFLA_IF_NETNSID: _bindgen_ty_49 = 46;
-pub const IFLA_TARGET_NETNSID: _bindgen_ty_49 = 46;
-pub const IFLA_CARRIER_UP_COUNT: _bindgen_ty_49 = 47;
-pub const IFLA_CARRIER_DOWN_COUNT: _bindgen_ty_49 = 48;
-pub const IFLA_NEW_IFINDEX: _bindgen_ty_49 = 49;
-pub const IFLA_MIN_MTU: _bindgen_ty_49 = 50;
-pub const IFLA_MAX_MTU: _bindgen_ty_49 = 51;
-pub const IFLA_PROP_LIST: _bindgen_ty_49 = 52;
-pub const IFLA_ALT_IFNAME: _bindgen_ty_49 = 53;
-pub const IFLA_PERM_ADDRESS: _bindgen_ty_49 = 54;
-pub const IFLA_PROTO_DOWN_REASON: _bindgen_ty_49 = 55;
-pub const IFLA_PARENT_DEV_NAME: _bindgen_ty_49 = 56;
-pub const IFLA_PARENT_DEV_BUS_NAME: _bindgen_ty_49 = 57;
-pub const IFLA_GRO_MAX_SIZE: _bindgen_ty_49 = 58;
-pub const IFLA_TSO_MAX_SIZE: _bindgen_ty_49 = 59;
-pub const IFLA_TSO_MAX_SEGS: _bindgen_ty_49 = 60;
-pub const IFLA_ALLMULTI: _bindgen_ty_49 = 61;
-pub const IFLA_DEVLINK_PORT: _bindgen_ty_49 = 62;
-pub const IFLA_GSO_IPV4_MAX_SIZE: _bindgen_ty_49 = 63;
-pub const IFLA_GRO_IPV4_MAX_SIZE: _bindgen_ty_49 = 64;
-pub const IFLA_DPLL_PIN: _bindgen_ty_49 = 65;
-pub const __IFLA_MAX: _bindgen_ty_49 = 66;
-pub type _bindgen_ty_49 = crate::types::c_uint;
-pub const IFLA_PROTO_DOWN_REASON_UNSPEC: _bindgen_ty_50 = 0;
-pub const IFLA_PROTO_DOWN_REASON_MASK: _bindgen_ty_50 = 1;
-pub const IFLA_PROTO_DOWN_REASON_VALUE: _bindgen_ty_50 = 2;
-pub const __IFLA_PROTO_DOWN_REASON_CNT: _bindgen_ty_50 = 3;
-pub const IFLA_PROTO_DOWN_REASON_MAX: _bindgen_ty_50 = 2;
-pub type _bindgen_ty_50 = crate::types::c_uint;
-pub const IFLA_INET_UNSPEC: _bindgen_ty_51 = 0;
-pub const IFLA_INET_CONF: _bindgen_ty_51 = 1;
-pub const __IFLA_INET_MAX: _bindgen_ty_51 = 2;
+pub const IFLA_UNSPEC: _bindgen_ty_51 = 0;
+pub const IFLA_ADDRESS: _bindgen_ty_51 = 1;
+pub const IFLA_BROADCAST: _bindgen_ty_51 = 2;
+pub const IFLA_IFNAME: _bindgen_ty_51 = 3;
+pub const IFLA_MTU: _bindgen_ty_51 = 4;
+pub const IFLA_LINK: _bindgen_ty_51 = 5;
+pub const IFLA_QDISC: _bindgen_ty_51 = 6;
+pub const IFLA_STATS: _bindgen_ty_51 = 7;
+pub const IFLA_COST: _bindgen_ty_51 = 8;
+pub const IFLA_PRIORITY: _bindgen_ty_51 = 9;
+pub const IFLA_MASTER: _bindgen_ty_51 = 10;
+pub const IFLA_WIRELESS: _bindgen_ty_51 = 11;
+pub const IFLA_PROTINFO: _bindgen_ty_51 = 12;
+pub const IFLA_TXQLEN: _bindgen_ty_51 = 13;
+pub const IFLA_MAP: _bindgen_ty_51 = 14;
+pub const IFLA_WEIGHT: _bindgen_ty_51 = 15;
+pub const IFLA_OPERSTATE: _bindgen_ty_51 = 16;
+pub const IFLA_LINKMODE: _bindgen_ty_51 = 17;
+pub const IFLA_LINKINFO: _bindgen_ty_51 = 18;
+pub const IFLA_NET_NS_PID: _bindgen_ty_51 = 19;
+pub const IFLA_IFALIAS: _bindgen_ty_51 = 20;
+pub const IFLA_NUM_VF: _bindgen_ty_51 = 21;
+pub const IFLA_VFINFO_LIST: _bindgen_ty_51 = 22;
+pub const IFLA_STATS64: _bindgen_ty_51 = 23;
+pub const IFLA_VF_PORTS: _bindgen_ty_51 = 24;
+pub const IFLA_PORT_SELF: _bindgen_ty_51 = 25;
+pub const IFLA_AF_SPEC: _bindgen_ty_51 = 26;
+pub const IFLA_GROUP: _bindgen_ty_51 = 27;
+pub const IFLA_NET_NS_FD: _bindgen_ty_51 = 28;
+pub const IFLA_EXT_MASK: _bindgen_ty_51 = 29;
+pub const IFLA_PROMISCUITY: _bindgen_ty_51 = 30;
+pub const IFLA_NUM_TX_QUEUES: _bindgen_ty_51 = 31;
+pub const IFLA_NUM_RX_QUEUES: _bindgen_ty_51 = 32;
+pub const IFLA_CARRIER: _bindgen_ty_51 = 33;
+pub const IFLA_PHYS_PORT_ID: _bindgen_ty_51 = 34;
+pub const IFLA_CARRIER_CHANGES: _bindgen_ty_51 = 35;
+pub const IFLA_PHYS_SWITCH_ID: _bindgen_ty_51 = 36;
+pub const IFLA_LINK_NETNSID: _bindgen_ty_51 = 37;
+pub const IFLA_PHYS_PORT_NAME: _bindgen_ty_51 = 38;
+pub const IFLA_PROTO_DOWN: _bindgen_ty_51 = 39;
+pub const IFLA_GSO_MAX_SEGS: _bindgen_ty_51 = 40;
+pub const IFLA_GSO_MAX_SIZE: _bindgen_ty_51 = 41;
+pub const IFLA_PAD: _bindgen_ty_51 = 42;
+pub const IFLA_XDP: _bindgen_ty_51 = 43;
+pub const IFLA_EVENT: _bindgen_ty_51 = 44;
+pub const IFLA_NEW_NETNSID: _bindgen_ty_51 = 45;
+pub const IFLA_IF_NETNSID: _bindgen_ty_51 = 46;
+pub const IFLA_TARGET_NETNSID: _bindgen_ty_51 = 46;
+pub const IFLA_CARRIER_UP_COUNT: _bindgen_ty_51 = 47;
+pub const IFLA_CARRIER_DOWN_COUNT: _bindgen_ty_51 = 48;
+pub const IFLA_NEW_IFINDEX: _bindgen_ty_51 = 49;
+pub const IFLA_MIN_MTU: _bindgen_ty_51 = 50;
+pub const IFLA_MAX_MTU: _bindgen_ty_51 = 51;
+pub const IFLA_PROP_LIST: _bindgen_ty_51 = 52;
+pub const IFLA_ALT_IFNAME: _bindgen_ty_51 = 53;
+pub const IFLA_PERM_ADDRESS: _bindgen_ty_51 = 54;
+pub const IFLA_PROTO_DOWN_REASON: _bindgen_ty_51 = 55;
+pub const IFLA_PARENT_DEV_NAME: _bindgen_ty_51 = 56;
+pub const IFLA_PARENT_DEV_BUS_NAME: _bindgen_ty_51 = 57;
+pub const IFLA_GRO_MAX_SIZE: _bindgen_ty_51 = 58;
+pub const IFLA_TSO_MAX_SIZE: _bindgen_ty_51 = 59;
+pub const IFLA_TSO_MAX_SEGS: _bindgen_ty_51 = 60;
+pub const IFLA_ALLMULTI: _bindgen_ty_51 = 61;
+pub const IFLA_DEVLINK_PORT: _bindgen_ty_51 = 62;
+pub const IFLA_GSO_IPV4_MAX_SIZE: _bindgen_ty_51 = 63;
+pub const IFLA_GRO_IPV4_MAX_SIZE: _bindgen_ty_51 = 64;
+pub const IFLA_DPLL_PIN: _bindgen_ty_51 = 65;
+pub const __IFLA_MAX: _bindgen_ty_51 = 66;
 pub type _bindgen_ty_51 = crate::types::c_uint;
-pub const IFLA_INET6_UNSPEC: _bindgen_ty_52 = 0;
-pub const IFLA_INET6_FLAGS: _bindgen_ty_52 = 1;
-pub const IFLA_INET6_CONF: _bindgen_ty_52 = 2;
-pub const IFLA_INET6_STATS: _bindgen_ty_52 = 3;
-pub const IFLA_INET6_MCAST: _bindgen_ty_52 = 4;
-pub const IFLA_INET6_CACHEINFO: _bindgen_ty_52 = 5;
-pub const IFLA_INET6_ICMP6STATS: _bindgen_ty_52 = 6;
-pub const IFLA_INET6_TOKEN: _bindgen_ty_52 = 7;
-pub const IFLA_INET6_ADDR_GEN_MODE: _bindgen_ty_52 = 8;
-pub const IFLA_INET6_RA_MTU: _bindgen_ty_52 = 9;
-pub const __IFLA_INET6_MAX: _bindgen_ty_52 = 10;
+pub const IFLA_PROTO_DOWN_REASON_UNSPEC: _bindgen_ty_52 = 0;
+pub const IFLA_PROTO_DOWN_REASON_MASK: _bindgen_ty_52 = 1;
+pub const IFLA_PROTO_DOWN_REASON_VALUE: _bindgen_ty_52 = 2;
+pub const __IFLA_PROTO_DOWN_REASON_CNT: _bindgen_ty_52 = 3;
+pub const IFLA_PROTO_DOWN_REASON_MAX: _bindgen_ty_52 = 2;
 pub type _bindgen_ty_52 = crate::types::c_uint;
+pub const IFLA_INET_UNSPEC: _bindgen_ty_53 = 0;
+pub const IFLA_INET_CONF: _bindgen_ty_53 = 1;
+pub const __IFLA_INET_MAX: _bindgen_ty_53 = 2;
+pub type _bindgen_ty_53 = crate::types::c_uint;
+pub const IFLA_INET6_UNSPEC: _bindgen_ty_54 = 0;
+pub const IFLA_INET6_FLAGS: _bindgen_ty_54 = 1;
+pub const IFLA_INET6_CONF: _bindgen_ty_54 = 2;
+pub const IFLA_INET6_STATS: _bindgen_ty_54 = 3;
+pub const IFLA_INET6_MCAST: _bindgen_ty_54 = 4;
+pub const IFLA_INET6_CACHEINFO: _bindgen_ty_54 = 5;
+pub const IFLA_INET6_ICMP6STATS: _bindgen_ty_54 = 6;
+pub const IFLA_INET6_TOKEN: _bindgen_ty_54 = 7;
+pub const IFLA_INET6_ADDR_GEN_MODE: _bindgen_ty_54 = 8;
+pub const IFLA_INET6_RA_MTU: _bindgen_ty_54 = 9;
+pub const __IFLA_INET6_MAX: _bindgen_ty_54 = 10;
+pub type _bindgen_ty_54 = crate::types::c_uint;
 pub const in6_addr_gen_mode_IN6_ADDR_GEN_MODE_EUI64: in6_addr_gen_mode = 0;
 pub const in6_addr_gen_mode_IN6_ADDR_GEN_MODE_NONE: in6_addr_gen_mode = 1;
 pub const in6_addr_gen_mode_IN6_ADDR_GEN_MODE_STABLE_PRIVACY: in6_addr_gen_mode = 2;
 pub const in6_addr_gen_mode_IN6_ADDR_GEN_MODE_RANDOM: in6_addr_gen_mode = 3;
 pub type in6_addr_gen_mode = crate::types::c_uint;
-pub const IFLA_BR_UNSPEC: _bindgen_ty_53 = 0;
-pub const IFLA_BR_FORWARD_DELAY: _bindgen_ty_53 = 1;
-pub const IFLA_BR_HELLO_TIME: _bindgen_ty_53 = 2;
-pub const IFLA_BR_MAX_AGE: _bindgen_ty_53 = 3;
-pub const IFLA_BR_AGEING_TIME: _bindgen_ty_53 = 4;
-pub const IFLA_BR_STP_STATE: _bindgen_ty_53 = 5;
-pub const IFLA_BR_PRIORITY: _bindgen_ty_53 = 6;
-pub const IFLA_BR_VLAN_FILTERING: _bindgen_ty_53 = 7;
-pub const IFLA_BR_VLAN_PROTOCOL: _bindgen_ty_53 = 8;
-pub const IFLA_BR_GROUP_FWD_MASK: _bindgen_ty_53 = 9;
-pub const IFLA_BR_ROOT_ID: _bindgen_ty_53 = 10;
-pub const IFLA_BR_BRIDGE_ID: _bindgen_ty_53 = 11;
-pub const IFLA_BR_ROOT_PORT: _bindgen_ty_53 = 12;
-pub const IFLA_BR_ROOT_PATH_COST: _bindgen_ty_53 = 13;
-pub const IFLA_BR_TOPOLOGY_CHANGE: _bindgen_ty_53 = 14;
-pub const IFLA_BR_TOPOLOGY_CHANGE_DETECTED: _bindgen_ty_53 = 15;
-pub const IFLA_BR_HELLO_TIMER: _bindgen_ty_53 = 16;
-pub const IFLA_BR_TCN_TIMER: _bindgen_ty_53 = 17;
-pub const IFLA_BR_TOPOLOGY_CHANGE_TIMER: _bindgen_ty_53 = 18;
-pub const IFLA_BR_GC_TIMER: _bindgen_ty_53 = 19;
-pub const IFLA_BR_GROUP_ADDR: _bindgen_ty_53 = 20;
-pub const IFLA_BR_FDB_FLUSH: _bindgen_ty_53 = 21;
-pub const IFLA_BR_MCAST_ROUTER: _bindgen_ty_53 = 22;
-pub const IFLA_BR_MCAST_SNOOPING: _bindgen_ty_53 = 23;
-pub const IFLA_BR_MCAST_QUERY_USE_IFADDR: _bindgen_ty_53 = 24;
-pub const IFLA_BR_MCAST_QUERIER: _bindgen_ty_53 = 25;
-pub const IFLA_BR_MCAST_HASH_ELASTICITY: _bindgen_ty_53 = 26;
-pub const IFLA_BR_MCAST_HASH_MAX: _bindgen_ty_53 = 27;
-pub const IFLA_BR_MCAST_LAST_MEMBER_CNT: _bindgen_ty_53 = 28;
-pub const IFLA_BR_MCAST_STARTUP_QUERY_CNT: _bindgen_ty_53 = 29;
-pub const IFLA_BR_MCAST_LAST_MEMBER_INTVL: _bindgen_ty_53 = 30;
-pub const IFLA_BR_MCAST_MEMBERSHIP_INTVL: _bindgen_ty_53 = 31;
-pub const IFLA_BR_MCAST_QUERIER_INTVL: _bindgen_ty_53 = 32;
-pub const IFLA_BR_MCAST_QUERY_INTVL: _bindgen_ty_53 = 33;
-pub const IFLA_BR_MCAST_QUERY_RESPONSE_INTVL: _bindgen_ty_53 = 34;
-pub const IFLA_BR_MCAST_STARTUP_QUERY_INTVL: _bindgen_ty_53 = 35;
-pub const IFLA_BR_NF_CALL_IPTABLES: _bindgen_ty_53 = 36;
-pub const IFLA_BR_NF_CALL_IP6TABLES: _bindgen_ty_53 = 37;
-pub const IFLA_BR_NF_CALL_ARPTABLES: _bindgen_ty_53 = 38;
-pub const IFLA_BR_VLAN_DEFAULT_PVID: _bindgen_ty_53 = 39;
-pub const IFLA_BR_PAD: _bindgen_ty_53 = 40;
-pub const IFLA_BR_VLAN_STATS_ENABLED: _bindgen_ty_53 = 41;
-pub const IFLA_BR_MCAST_STATS_ENABLED: _bindgen_ty_53 = 42;
-pub const IFLA_BR_MCAST_IGMP_VERSION: _bindgen_ty_53 = 43;
-pub const IFLA_BR_MCAST_MLD_VERSION: _bindgen_ty_53 = 44;
-pub const IFLA_BR_VLAN_STATS_PER_PORT: _bindgen_ty_53 = 45;
-pub const IFLA_BR_MULTI_BOOLOPT: _bindgen_ty_53 = 46;
-pub const IFLA_BR_MCAST_QUERIER_STATE: _bindgen_ty_53 = 47;
-pub const IFLA_BR_FDB_N_LEARNED: _bindgen_ty_53 = 48;
-pub const IFLA_BR_FDB_MAX_LEARNED: _bindgen_ty_53 = 49;
-pub const __IFLA_BR_MAX: _bindgen_ty_53 = 50;
-pub type _bindgen_ty_53 = crate::types::c_uint;
+pub const IFLA_BR_UNSPEC: _bindgen_ty_55 = 0;
+pub const IFLA_BR_FORWARD_DELAY: _bindgen_ty_55 = 1;
+pub const IFLA_BR_HELLO_TIME: _bindgen_ty_55 = 2;
+pub const IFLA_BR_MAX_AGE: _bindgen_ty_55 = 3;
+pub const IFLA_BR_AGEING_TIME: _bindgen_ty_55 = 4;
+pub const IFLA_BR_STP_STATE: _bindgen_ty_55 = 5;
+pub const IFLA_BR_PRIORITY: _bindgen_ty_55 = 6;
+pub const IFLA_BR_VLAN_FILTERING: _bindgen_ty_55 = 7;
+pub const IFLA_BR_VLAN_PROTOCOL: _bindgen_ty_55 = 8;
+pub const IFLA_BR_GROUP_FWD_MASK: _bindgen_ty_55 = 9;
+pub const IFLA_BR_ROOT_ID: _bindgen_ty_55 = 10;
+pub const IFLA_BR_BRIDGE_ID: _bindgen_ty_55 = 11;
+pub const IFLA_BR_ROOT_PORT: _bindgen_ty_55 = 12;
+pub const IFLA_BR_ROOT_PATH_COST: _bindgen_ty_55 = 13;
+pub const IFLA_BR_TOPOLOGY_CHANGE: _bindgen_ty_55 = 14;
+pub const IFLA_BR_TOPOLOGY_CHANGE_DETECTED: _bindgen_ty_55 = 15;
+pub const IFLA_BR_HELLO_TIMER: _bindgen_ty_55 = 16;
+pub const IFLA_BR_TCN_TIMER: _bindgen_ty_55 = 17;
+pub const IFLA_BR_TOPOLOGY_CHANGE_TIMER: _bindgen_ty_55 = 18;
+pub const IFLA_BR_GC_TIMER: _bindgen_ty_55 = 19;
+pub const IFLA_BR_GROUP_ADDR: _bindgen_ty_55 = 20;
+pub const IFLA_BR_FDB_FLUSH: _bindgen_ty_55 = 21;
+pub const IFLA_BR_MCAST_ROUTER: _bindgen_ty_55 = 22;
+pub const IFLA_BR_MCAST_SNOOPING: _bindgen_ty_55 = 23;
+pub const IFLA_BR_MCAST_QUERY_USE_IFADDR: _bindgen_ty_55 = 24;
+pub const IFLA_BR_MCAST_QUERIER: _bindgen_ty_55 = 25;
+pub const IFLA_BR_MCAST_HASH_ELASTICITY: _bindgen_ty_55 = 26;
+pub const IFLA_BR_MCAST_HASH_MAX: _bindgen_ty_55 = 27;
+pub const IFLA_BR_MCAST_LAST_MEMBER_CNT: _bindgen_ty_55 = 28;
+pub const IFLA_BR_MCAST_STARTUP_QUERY_CNT: _bindgen_ty_55 = 29;
+pub const IFLA_BR_MCAST_LAST_MEMBER_INTVL: _bindgen_ty_55 = 30;
+pub const IFLA_BR_MCAST_MEMBERSHIP_INTVL: _bindgen_ty_55 = 31;
+pub const IFLA_BR_MCAST_QUERIER_INTVL: _bindgen_ty_55 = 32;
+pub const IFLA_BR_MCAST_QUERY_INTVL: _bindgen_ty_55 = 33;
+pub const IFLA_BR_MCAST_QUERY_RESPONSE_INTVL: _bindgen_ty_55 = 34;
+pub const IFLA_BR_MCAST_STARTUP_QUERY_INTVL: _bindgen_ty_55 = 35;
+pub const IFLA_BR_NF_CALL_IPTABLES: _bindgen_ty_55 = 36;
+pub const IFLA_BR_NF_CALL_IP6TABLES: _bindgen_ty_55 = 37;
+pub const IFLA_BR_NF_CALL_ARPTABLES: _bindgen_ty_55 = 38;
+pub const IFLA_BR_VLAN_DEFAULT_PVID: _bindgen_ty_55 = 39;
+pub const IFLA_BR_PAD: _bindgen_ty_55 = 40;
+pub const IFLA_BR_VLAN_STATS_ENABLED: _bindgen_ty_55 = 41;
+pub const IFLA_BR_MCAST_STATS_ENABLED: _bindgen_ty_55 = 42;
+pub const IFLA_BR_MCAST_IGMP_VERSION: _bindgen_ty_55 = 43;
+pub const IFLA_BR_MCAST_MLD_VERSION: _bindgen_ty_55 = 44;
+pub const IFLA_BR_VLAN_STATS_PER_PORT: _bindgen_ty_55 = 45;
+pub const IFLA_BR_MULTI_BOOLOPT: _bindgen_ty_55 = 46;
+pub const IFLA_BR_MCAST_QUERIER_STATE: _bindgen_ty_55 = 47;
+pub const IFLA_BR_FDB_N_LEARNED: _bindgen_ty_55 = 48;
+pub const IFLA_BR_FDB_MAX_LEARNED: _bindgen_ty_55 = 49;
+pub const __IFLA_BR_MAX: _bindgen_ty_55 = 50;
+pub type _bindgen_ty_55 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_bridge_id {
     pub prio: [__u8; 2usize],
     pub addr: [__u8; 6usize],
 }
-pub const BRIDGE_MODE_UNSPEC: _bindgen_ty_54 = 0;
-pub const BRIDGE_MODE_HAIRPIN: _bindgen_ty_54 = 1;
-pub type _bindgen_ty_54 = crate::types::c_uint;
-pub const IFLA_BRPORT_UNSPEC: _bindgen_ty_55 = 0;
-pub const IFLA_BRPORT_STATE: _bindgen_ty_55 = 1;
-pub const IFLA_BRPORT_PRIORITY: _bindgen_ty_55 = 2;
-pub const IFLA_BRPORT_COST: _bindgen_ty_55 = 3;
-pub const IFLA_BRPORT_MODE: _bindgen_ty_55 = 4;
-pub const IFLA_BRPORT_GUARD: _bindgen_ty_55 = 5;
-pub const IFLA_BRPORT_PROTECT: _bindgen_ty_55 = 6;
-pub const IFLA_BRPORT_FAST_LEAVE: _bindgen_ty_55 = 7;
-pub const IFLA_BRPORT_LEARNING: _bindgen_ty_55 = 8;
-pub const IFLA_BRPORT_UNICAST_FLOOD: _bindgen_ty_55 = 9;
-pub const IFLA_BRPORT_PROXYARP: _bindgen_ty_55 = 10;
-pub const IFLA_BRPORT_LEARNING_SYNC: _bindgen_ty_55 = 11;
-pub const IFLA_BRPORT_PROXYARP_WIFI: _bindgen_ty_55 = 12;
-pub const IFLA_BRPORT_ROOT_ID: _bindgen_ty_55 = 13;
-pub const IFLA_BRPORT_BRIDGE_ID: _bindgen_ty_55 = 14;
-pub const IFLA_BRPORT_DESIGNATED_PORT: _bindgen_ty_55 = 15;
-pub const IFLA_BRPORT_DESIGNATED_COST: _bindgen_ty_55 = 16;
-pub const IFLA_BRPORT_ID: _bindgen_ty_55 = 17;
-pub const IFLA_BRPORT_NO: _bindgen_ty_55 = 18;
-pub const IFLA_BRPORT_TOPOLOGY_CHANGE_ACK: _bindgen_ty_55 = 19;
-pub const IFLA_BRPORT_CONFIG_PENDING: _bindgen_ty_55 = 20;
-pub const IFLA_BRPORT_MESSAGE_AGE_TIMER: _bindgen_ty_55 = 21;
-pub const IFLA_BRPORT_FORWARD_DELAY_TIMER: _bindgen_ty_55 = 22;
-pub const IFLA_BRPORT_HOLD_TIMER: _bindgen_ty_55 = 23;
-pub const IFLA_BRPORT_FLUSH: _bindgen_ty_55 = 24;
-pub const IFLA_BRPORT_MULTICAST_ROUTER: _bindgen_ty_55 = 25;
-pub const IFLA_BRPORT_PAD: _bindgen_ty_55 = 26;
-pub const IFLA_BRPORT_MCAST_FLOOD: _bindgen_ty_55 = 27;
-pub const IFLA_BRPORT_MCAST_TO_UCAST: _bindgen_ty_55 = 28;
-pub const IFLA_BRPORT_VLAN_TUNNEL: _bindgen_ty_55 = 29;
-pub const IFLA_BRPORT_BCAST_FLOOD: _bindgen_ty_55 = 30;
-pub const IFLA_BRPORT_GROUP_FWD_MASK: _bindgen_ty_55 = 31;
-pub const IFLA_BRPORT_NEIGH_SUPPRESS: _bindgen_ty_55 = 32;
-pub const IFLA_BRPORT_ISOLATED: _bindgen_ty_55 = 33;
-pub const IFLA_BRPORT_BACKUP_PORT: _bindgen_ty_55 = 34;
-pub const IFLA_BRPORT_MRP_RING_OPEN: _bindgen_ty_55 = 35;
-pub const IFLA_BRPORT_MRP_IN_OPEN: _bindgen_ty_55 = 36;
-pub const IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT: _bindgen_ty_55 = 37;
-pub const IFLA_BRPORT_MCAST_EHT_HOSTS_CNT: _bindgen_ty_55 = 38;
-pub const IFLA_BRPORT_LOCKED: _bindgen_ty_55 = 39;
-pub const IFLA_BRPORT_MAB: _bindgen_ty_55 = 40;
-pub const IFLA_BRPORT_MCAST_N_GROUPS: _bindgen_ty_55 = 41;
-pub const IFLA_BRPORT_MCAST_MAX_GROUPS: _bindgen_ty_55 = 42;
-pub const IFLA_BRPORT_NEIGH_VLAN_SUPPRESS: _bindgen_ty_55 = 43;
-pub const IFLA_BRPORT_BACKUP_NHID: _bindgen_ty_55 = 44;
-pub const __IFLA_BRPORT_MAX: _bindgen_ty_55 = 45;
-pub type _bindgen_ty_55 = crate::types::c_uint;
+pub const BRIDGE_MODE_UNSPEC: _bindgen_ty_56 = 0;
+pub const BRIDGE_MODE_HAIRPIN: _bindgen_ty_56 = 1;
+pub type _bindgen_ty_56 = crate::types::c_uint;
+pub const IFLA_BRPORT_UNSPEC: _bindgen_ty_57 = 0;
+pub const IFLA_BRPORT_STATE: _bindgen_ty_57 = 1;
+pub const IFLA_BRPORT_PRIORITY: _bindgen_ty_57 = 2;
+pub const IFLA_BRPORT_COST: _bindgen_ty_57 = 3;
+pub const IFLA_BRPORT_MODE: _bindgen_ty_57 = 4;
+pub const IFLA_BRPORT_GUARD: _bindgen_ty_57 = 5;
+pub const IFLA_BRPORT_PROTECT: _bindgen_ty_57 = 6;
+pub const IFLA_BRPORT_FAST_LEAVE: _bindgen_ty_57 = 7;
+pub const IFLA_BRPORT_LEARNING: _bindgen_ty_57 = 8;
+pub const IFLA_BRPORT_UNICAST_FLOOD: _bindgen_ty_57 = 9;
+pub const IFLA_BRPORT_PROXYARP: _bindgen_ty_57 = 10;
+pub const IFLA_BRPORT_LEARNING_SYNC: _bindgen_ty_57 = 11;
+pub const IFLA_BRPORT_PROXYARP_WIFI: _bindgen_ty_57 = 12;
+pub const IFLA_BRPORT_ROOT_ID: _bindgen_ty_57 = 13;
+pub const IFLA_BRPORT_BRIDGE_ID: _bindgen_ty_57 = 14;
+pub const IFLA_BRPORT_DESIGNATED_PORT: _bindgen_ty_57 = 15;
+pub const IFLA_BRPORT_DESIGNATED_COST: _bindgen_ty_57 = 16;
+pub const IFLA_BRPORT_ID: _bindgen_ty_57 = 17;
+pub const IFLA_BRPORT_NO: _bindgen_ty_57 = 18;
+pub const IFLA_BRPORT_TOPOLOGY_CHANGE_ACK: _bindgen_ty_57 = 19;
+pub const IFLA_BRPORT_CONFIG_PENDING: _bindgen_ty_57 = 20;
+pub const IFLA_BRPORT_MESSAGE_AGE_TIMER: _bindgen_ty_57 = 21;
+pub const IFLA_BRPORT_FORWARD_DELAY_TIMER: _bindgen_ty_57 = 22;
+pub const IFLA_BRPORT_HOLD_TIMER: _bindgen_ty_57 = 23;
+pub const IFLA_BRPORT_FLUSH: _bindgen_ty_57 = 24;
+pub const IFLA_BRPORT_MULTICAST_ROUTER: _bindgen_ty_57 = 25;
+pub const IFLA_BRPORT_PAD: _bindgen_ty_57 = 26;
+pub const IFLA_BRPORT_MCAST_FLOOD: _bindgen_ty_57 = 27;
+pub const IFLA_BRPORT_MCAST_TO_UCAST: _bindgen_ty_57 = 28;
+pub const IFLA_BRPORT_VLAN_TUNNEL: _bindgen_ty_57 = 29;
+pub const IFLA_BRPORT_BCAST_FLOOD: _bindgen_ty_57 = 30;
+pub const IFLA_BRPORT_GROUP_FWD_MASK: _bindgen_ty_57 = 31;
+pub const IFLA_BRPORT_NEIGH_SUPPRESS: _bindgen_ty_57 = 32;
+pub const IFLA_BRPORT_ISOLATED: _bindgen_ty_57 = 33;
+pub const IFLA_BRPORT_BACKUP_PORT: _bindgen_ty_57 = 34;
+pub const IFLA_BRPORT_MRP_RING_OPEN: _bindgen_ty_57 = 35;
+pub const IFLA_BRPORT_MRP_IN_OPEN: _bindgen_ty_57 = 36;
+pub const IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT: _bindgen_ty_57 = 37;
+pub const IFLA_BRPORT_MCAST_EHT_HOSTS_CNT: _bindgen_ty_57 = 38;
+pub const IFLA_BRPORT_LOCKED: _bindgen_ty_57 = 39;
+pub const IFLA_BRPORT_MAB: _bindgen_ty_57 = 40;
+pub const IFLA_BRPORT_MCAST_N_GROUPS: _bindgen_ty_57 = 41;
+pub const IFLA_BRPORT_MCAST_MAX_GROUPS: _bindgen_ty_57 = 42;
+pub const IFLA_BRPORT_NEIGH_VLAN_SUPPRESS: _bindgen_ty_57 = 43;
+pub const IFLA_BRPORT_BACKUP_NHID: _bindgen_ty_57 = 44;
+pub const __IFLA_BRPORT_MAX: _bindgen_ty_57 = 45;
+pub type _bindgen_ty_57 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_cacheinfo {
@@ -12427,50 +12559,50 @@ pub struct ifla_cacheinfo {
     pub reachable_time: __u32,
     pub retrans_time: __u32,
 }
-pub const IFLA_INFO_UNSPEC: _bindgen_ty_56 = 0;
-pub const IFLA_INFO_KIND: _bindgen_ty_56 = 1;
-pub const IFLA_INFO_DATA: _bindgen_ty_56 = 2;
-pub const IFLA_INFO_XSTATS: _bindgen_ty_56 = 3;
-pub const IFLA_INFO_SLAVE_KIND: _bindgen_ty_56 = 4;
-pub const IFLA_INFO_SLAVE_DATA: _bindgen_ty_56 = 5;
-pub const __IFLA_INFO_MAX: _bindgen_ty_56 = 6;
-pub type _bindgen_ty_56 = crate::types::c_uint;
-pub const IFLA_VLAN_UNSPEC: _bindgen_ty_57 = 0;
-pub const IFLA_VLAN_ID: _bindgen_ty_57 = 1;
-pub const IFLA_VLAN_FLAGS: _bindgen_ty_57 = 2;
-pub const IFLA_VLAN_EGRESS_QOS: _bindgen_ty_57 = 3;
-pub const IFLA_VLAN_INGRESS_QOS: _bindgen_ty_57 = 4;
-pub const IFLA_VLAN_PROTOCOL: _bindgen_ty_57 = 5;
-pub const __IFLA_VLAN_MAX: _bindgen_ty_57 = 6;
-pub type _bindgen_ty_57 = crate::types::c_uint;
+pub const IFLA_INFO_UNSPEC: _bindgen_ty_58 = 0;
+pub const IFLA_INFO_KIND: _bindgen_ty_58 = 1;
+pub const IFLA_INFO_DATA: _bindgen_ty_58 = 2;
+pub const IFLA_INFO_XSTATS: _bindgen_ty_58 = 3;
+pub const IFLA_INFO_SLAVE_KIND: _bindgen_ty_58 = 4;
+pub const IFLA_INFO_SLAVE_DATA: _bindgen_ty_58 = 5;
+pub const __IFLA_INFO_MAX: _bindgen_ty_58 = 6;
+pub type _bindgen_ty_58 = crate::types::c_uint;
+pub const IFLA_VLAN_UNSPEC: _bindgen_ty_59 = 0;
+pub const IFLA_VLAN_ID: _bindgen_ty_59 = 1;
+pub const IFLA_VLAN_FLAGS: _bindgen_ty_59 = 2;
+pub const IFLA_VLAN_EGRESS_QOS: _bindgen_ty_59 = 3;
+pub const IFLA_VLAN_INGRESS_QOS: _bindgen_ty_59 = 4;
+pub const IFLA_VLAN_PROTOCOL: _bindgen_ty_59 = 5;
+pub const __IFLA_VLAN_MAX: _bindgen_ty_59 = 6;
+pub type _bindgen_ty_59 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vlan_flags {
     pub flags: __u32,
     pub mask: __u32,
 }
-pub const IFLA_VLAN_QOS_UNSPEC: _bindgen_ty_58 = 0;
-pub const IFLA_VLAN_QOS_MAPPING: _bindgen_ty_58 = 1;
-pub const __IFLA_VLAN_QOS_MAX: _bindgen_ty_58 = 2;
-pub type _bindgen_ty_58 = crate::types::c_uint;
+pub const IFLA_VLAN_QOS_UNSPEC: _bindgen_ty_60 = 0;
+pub const IFLA_VLAN_QOS_MAPPING: _bindgen_ty_60 = 1;
+pub const __IFLA_VLAN_QOS_MAX: _bindgen_ty_60 = 2;
+pub type _bindgen_ty_60 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vlan_qos_mapping {
     pub from: __u32,
     pub to: __u32,
 }
-pub const IFLA_MACVLAN_UNSPEC: _bindgen_ty_59 = 0;
-pub const IFLA_MACVLAN_MODE: _bindgen_ty_59 = 1;
-pub const IFLA_MACVLAN_FLAGS: _bindgen_ty_59 = 2;
-pub const IFLA_MACVLAN_MACADDR_MODE: _bindgen_ty_59 = 3;
-pub const IFLA_MACVLAN_MACADDR: _bindgen_ty_59 = 4;
-pub const IFLA_MACVLAN_MACADDR_DATA: _bindgen_ty_59 = 5;
-pub const IFLA_MACVLAN_MACADDR_COUNT: _bindgen_ty_59 = 6;
-pub const IFLA_MACVLAN_BC_QUEUE_LEN: _bindgen_ty_59 = 7;
-pub const IFLA_MACVLAN_BC_QUEUE_LEN_USED: _bindgen_ty_59 = 8;
-pub const IFLA_MACVLAN_BC_CUTOFF: _bindgen_ty_59 = 9;
-pub const __IFLA_MACVLAN_MAX: _bindgen_ty_59 = 10;
-pub type _bindgen_ty_59 = crate::types::c_uint;
+pub const IFLA_MACVLAN_UNSPEC: _bindgen_ty_61 = 0;
+pub const IFLA_MACVLAN_MODE: _bindgen_ty_61 = 1;
+pub const IFLA_MACVLAN_FLAGS: _bindgen_ty_61 = 2;
+pub const IFLA_MACVLAN_MACADDR_MODE: _bindgen_ty_61 = 3;
+pub const IFLA_MACVLAN_MACADDR: _bindgen_ty_61 = 4;
+pub const IFLA_MACVLAN_MACADDR_DATA: _bindgen_ty_61 = 5;
+pub const IFLA_MACVLAN_MACADDR_COUNT: _bindgen_ty_61 = 6;
+pub const IFLA_MACVLAN_BC_QUEUE_LEN: _bindgen_ty_61 = 7;
+pub const IFLA_MACVLAN_BC_QUEUE_LEN_USED: _bindgen_ty_61 = 8;
+pub const IFLA_MACVLAN_BC_CUTOFF: _bindgen_ty_61 = 9;
+pub const __IFLA_MACVLAN_MAX: _bindgen_ty_61 = 10;
+pub type _bindgen_ty_61 = crate::types::c_uint;
 pub const macvlan_mode_MACVLAN_MODE_PRIVATE: macvlan_mode = 1;
 pub const macvlan_mode_MACVLAN_MODE_VEPA: macvlan_mode = 2;
 pub const macvlan_mode_MACVLAN_MODE_BRIDGE: macvlan_mode = 4;
@@ -12482,38 +12614,38 @@ pub const macvlan_macaddr_mode_MACVLAN_MACADDR_DEL: macvlan_macaddr_mode = 1;
 pub const macvlan_macaddr_mode_MACVLAN_MACADDR_FLUSH: macvlan_macaddr_mode = 2;
 pub const macvlan_macaddr_mode_MACVLAN_MACADDR_SET: macvlan_macaddr_mode = 3;
 pub type macvlan_macaddr_mode = crate::types::c_uint;
-pub const IFLA_VRF_UNSPEC: _bindgen_ty_60 = 0;
-pub const IFLA_VRF_TABLE: _bindgen_ty_60 = 1;
-pub const __IFLA_VRF_MAX: _bindgen_ty_60 = 2;
-pub type _bindgen_ty_60 = crate::types::c_uint;
-pub const IFLA_VRF_PORT_UNSPEC: _bindgen_ty_61 = 0;
-pub const IFLA_VRF_PORT_TABLE: _bindgen_ty_61 = 1;
-pub const __IFLA_VRF_PORT_MAX: _bindgen_ty_61 = 2;
-pub type _bindgen_ty_61 = crate::types::c_uint;
-pub const IFLA_MACSEC_UNSPEC: _bindgen_ty_62 = 0;
-pub const IFLA_MACSEC_SCI: _bindgen_ty_62 = 1;
-pub const IFLA_MACSEC_PORT: _bindgen_ty_62 = 2;
-pub const IFLA_MACSEC_ICV_LEN: _bindgen_ty_62 = 3;
-pub const IFLA_MACSEC_CIPHER_SUITE: _bindgen_ty_62 = 4;
-pub const IFLA_MACSEC_WINDOW: _bindgen_ty_62 = 5;
-pub const IFLA_MACSEC_ENCODING_SA: _bindgen_ty_62 = 6;
-pub const IFLA_MACSEC_ENCRYPT: _bindgen_ty_62 = 7;
-pub const IFLA_MACSEC_PROTECT: _bindgen_ty_62 = 8;
-pub const IFLA_MACSEC_INC_SCI: _bindgen_ty_62 = 9;
-pub const IFLA_MACSEC_ES: _bindgen_ty_62 = 10;
-pub const IFLA_MACSEC_SCB: _bindgen_ty_62 = 11;
-pub const IFLA_MACSEC_REPLAY_PROTECT: _bindgen_ty_62 = 12;
-pub const IFLA_MACSEC_VALIDATION: _bindgen_ty_62 = 13;
-pub const IFLA_MACSEC_PAD: _bindgen_ty_62 = 14;
-pub const IFLA_MACSEC_OFFLOAD: _bindgen_ty_62 = 15;
-pub const __IFLA_MACSEC_MAX: _bindgen_ty_62 = 16;
+pub const IFLA_VRF_UNSPEC: _bindgen_ty_62 = 0;
+pub const IFLA_VRF_TABLE: _bindgen_ty_62 = 1;
+pub const __IFLA_VRF_MAX: _bindgen_ty_62 = 2;
 pub type _bindgen_ty_62 = crate::types::c_uint;
-pub const IFLA_XFRM_UNSPEC: _bindgen_ty_63 = 0;
-pub const IFLA_XFRM_LINK: _bindgen_ty_63 = 1;
-pub const IFLA_XFRM_IF_ID: _bindgen_ty_63 = 2;
-pub const IFLA_XFRM_COLLECT_METADATA: _bindgen_ty_63 = 3;
-pub const __IFLA_XFRM_MAX: _bindgen_ty_63 = 4;
+pub const IFLA_VRF_PORT_UNSPEC: _bindgen_ty_63 = 0;
+pub const IFLA_VRF_PORT_TABLE: _bindgen_ty_63 = 1;
+pub const __IFLA_VRF_PORT_MAX: _bindgen_ty_63 = 2;
 pub type _bindgen_ty_63 = crate::types::c_uint;
+pub const IFLA_MACSEC_UNSPEC: _bindgen_ty_64 = 0;
+pub const IFLA_MACSEC_SCI: _bindgen_ty_64 = 1;
+pub const IFLA_MACSEC_PORT: _bindgen_ty_64 = 2;
+pub const IFLA_MACSEC_ICV_LEN: _bindgen_ty_64 = 3;
+pub const IFLA_MACSEC_CIPHER_SUITE: _bindgen_ty_64 = 4;
+pub const IFLA_MACSEC_WINDOW: _bindgen_ty_64 = 5;
+pub const IFLA_MACSEC_ENCODING_SA: _bindgen_ty_64 = 6;
+pub const IFLA_MACSEC_ENCRYPT: _bindgen_ty_64 = 7;
+pub const IFLA_MACSEC_PROTECT: _bindgen_ty_64 = 8;
+pub const IFLA_MACSEC_INC_SCI: _bindgen_ty_64 = 9;
+pub const IFLA_MACSEC_ES: _bindgen_ty_64 = 10;
+pub const IFLA_MACSEC_SCB: _bindgen_ty_64 = 11;
+pub const IFLA_MACSEC_REPLAY_PROTECT: _bindgen_ty_64 = 12;
+pub const IFLA_MACSEC_VALIDATION: _bindgen_ty_64 = 13;
+pub const IFLA_MACSEC_PAD: _bindgen_ty_64 = 14;
+pub const IFLA_MACSEC_OFFLOAD: _bindgen_ty_64 = 15;
+pub const __IFLA_MACSEC_MAX: _bindgen_ty_64 = 16;
+pub type _bindgen_ty_64 = crate::types::c_uint;
+pub const IFLA_XFRM_UNSPEC: _bindgen_ty_65 = 0;
+pub const IFLA_XFRM_LINK: _bindgen_ty_65 = 1;
+pub const IFLA_XFRM_IF_ID: _bindgen_ty_65 = 2;
+pub const IFLA_XFRM_COLLECT_METADATA: _bindgen_ty_65 = 3;
+pub const __IFLA_XFRM_MAX: _bindgen_ty_65 = 4;
+pub type _bindgen_ty_65 = crate::types::c_uint;
 pub const macsec_validation_type_MACSEC_VALIDATE_DISABLED: macsec_validation_type = 0;
 pub const macsec_validation_type_MACSEC_VALIDATE_CHECK: macsec_validation_type = 1;
 pub const macsec_validation_type_MACSEC_VALIDATE_STRICT: macsec_validation_type = 2;
@@ -12526,11 +12658,11 @@ pub const macsec_offload_MACSEC_OFFLOAD_MAC: macsec_offload = 2;
 pub const macsec_offload___MACSEC_OFFLOAD_END: macsec_offload = 3;
 pub const macsec_offload_MACSEC_OFFLOAD_MAX: macsec_offload = 2;
 pub type macsec_offload = crate::types::c_uint;
-pub const IFLA_IPVLAN_UNSPEC: _bindgen_ty_64 = 0;
-pub const IFLA_IPVLAN_MODE: _bindgen_ty_64 = 1;
-pub const IFLA_IPVLAN_FLAGS: _bindgen_ty_64 = 2;
-pub const __IFLA_IPVLAN_MAX: _bindgen_ty_64 = 3;
-pub type _bindgen_ty_64 = crate::types::c_uint;
+pub const IFLA_IPVLAN_UNSPEC: _bindgen_ty_66 = 0;
+pub const IFLA_IPVLAN_MODE: _bindgen_ty_66 = 1;
+pub const IFLA_IPVLAN_FLAGS: _bindgen_ty_66 = 2;
+pub const __IFLA_IPVLAN_MAX: _bindgen_ty_66 = 3;
+pub type _bindgen_ty_66 = crate::types::c_uint;
 pub const ipvlan_mode_IPVLAN_MODE_L2: ipvlan_mode = 0;
 pub const ipvlan_mode_IPVLAN_MODE_L3: ipvlan_mode = 1;
 pub const ipvlan_mode_IPVLAN_MODE_L3S: ipvlan_mode = 2;
@@ -12552,73 +12684,73 @@ pub type netkit_action = crate::types::c_int;
 pub const netkit_mode_NETKIT_L2: netkit_mode = 0;
 pub const netkit_mode_NETKIT_L3: netkit_mode = 1;
 pub type netkit_mode = crate::types::c_uint;
-pub const IFLA_NETKIT_UNSPEC: _bindgen_ty_65 = 0;
-pub const IFLA_NETKIT_PEER_INFO: _bindgen_ty_65 = 1;
-pub const IFLA_NETKIT_PRIMARY: _bindgen_ty_65 = 2;
-pub const IFLA_NETKIT_POLICY: _bindgen_ty_65 = 3;
-pub const IFLA_NETKIT_PEER_POLICY: _bindgen_ty_65 = 4;
-pub const IFLA_NETKIT_MODE: _bindgen_ty_65 = 5;
-pub const __IFLA_NETKIT_MAX: _bindgen_ty_65 = 6;
-pub type _bindgen_ty_65 = crate::types::c_uint;
-pub const VNIFILTER_ENTRY_STATS_UNSPEC: _bindgen_ty_66 = 0;
-pub const VNIFILTER_ENTRY_STATS_RX_BYTES: _bindgen_ty_66 = 1;
-pub const VNIFILTER_ENTRY_STATS_RX_PKTS: _bindgen_ty_66 = 2;
-pub const VNIFILTER_ENTRY_STATS_RX_DROPS: _bindgen_ty_66 = 3;
-pub const VNIFILTER_ENTRY_STATS_RX_ERRORS: _bindgen_ty_66 = 4;
-pub const VNIFILTER_ENTRY_STATS_TX_BYTES: _bindgen_ty_66 = 5;
-pub const VNIFILTER_ENTRY_STATS_TX_PKTS: _bindgen_ty_66 = 6;
-pub const VNIFILTER_ENTRY_STATS_TX_DROPS: _bindgen_ty_66 = 7;
-pub const VNIFILTER_ENTRY_STATS_TX_ERRORS: _bindgen_ty_66 = 8;
-pub const VNIFILTER_ENTRY_STATS_PAD: _bindgen_ty_66 = 9;
-pub const __VNIFILTER_ENTRY_STATS_MAX: _bindgen_ty_66 = 10;
-pub type _bindgen_ty_66 = crate::types::c_uint;
-pub const VXLAN_VNIFILTER_ENTRY_UNSPEC: _bindgen_ty_67 = 0;
-pub const VXLAN_VNIFILTER_ENTRY_START: _bindgen_ty_67 = 1;
-pub const VXLAN_VNIFILTER_ENTRY_END: _bindgen_ty_67 = 2;
-pub const VXLAN_VNIFILTER_ENTRY_GROUP: _bindgen_ty_67 = 3;
-pub const VXLAN_VNIFILTER_ENTRY_GROUP6: _bindgen_ty_67 = 4;
-pub const VXLAN_VNIFILTER_ENTRY_STATS: _bindgen_ty_67 = 5;
-pub const __VXLAN_VNIFILTER_ENTRY_MAX: _bindgen_ty_67 = 6;
+pub const IFLA_NETKIT_UNSPEC: _bindgen_ty_67 = 0;
+pub const IFLA_NETKIT_PEER_INFO: _bindgen_ty_67 = 1;
+pub const IFLA_NETKIT_PRIMARY: _bindgen_ty_67 = 2;
+pub const IFLA_NETKIT_POLICY: _bindgen_ty_67 = 3;
+pub const IFLA_NETKIT_PEER_POLICY: _bindgen_ty_67 = 4;
+pub const IFLA_NETKIT_MODE: _bindgen_ty_67 = 5;
+pub const __IFLA_NETKIT_MAX: _bindgen_ty_67 = 6;
 pub type _bindgen_ty_67 = crate::types::c_uint;
-pub const VXLAN_VNIFILTER_UNSPEC: _bindgen_ty_68 = 0;
-pub const VXLAN_VNIFILTER_ENTRY: _bindgen_ty_68 = 1;
-pub const __VXLAN_VNIFILTER_MAX: _bindgen_ty_68 = 2;
+pub const VNIFILTER_ENTRY_STATS_UNSPEC: _bindgen_ty_68 = 0;
+pub const VNIFILTER_ENTRY_STATS_RX_BYTES: _bindgen_ty_68 = 1;
+pub const VNIFILTER_ENTRY_STATS_RX_PKTS: _bindgen_ty_68 = 2;
+pub const VNIFILTER_ENTRY_STATS_RX_DROPS: _bindgen_ty_68 = 3;
+pub const VNIFILTER_ENTRY_STATS_RX_ERRORS: _bindgen_ty_68 = 4;
+pub const VNIFILTER_ENTRY_STATS_TX_BYTES: _bindgen_ty_68 = 5;
+pub const VNIFILTER_ENTRY_STATS_TX_PKTS: _bindgen_ty_68 = 6;
+pub const VNIFILTER_ENTRY_STATS_TX_DROPS: _bindgen_ty_68 = 7;
+pub const VNIFILTER_ENTRY_STATS_TX_ERRORS: _bindgen_ty_68 = 8;
+pub const VNIFILTER_ENTRY_STATS_PAD: _bindgen_ty_68 = 9;
+pub const __VNIFILTER_ENTRY_STATS_MAX: _bindgen_ty_68 = 10;
 pub type _bindgen_ty_68 = crate::types::c_uint;
-pub const IFLA_VXLAN_UNSPEC: _bindgen_ty_69 = 0;
-pub const IFLA_VXLAN_ID: _bindgen_ty_69 = 1;
-pub const IFLA_VXLAN_GROUP: _bindgen_ty_69 = 2;
-pub const IFLA_VXLAN_LINK: _bindgen_ty_69 = 3;
-pub const IFLA_VXLAN_LOCAL: _bindgen_ty_69 = 4;
-pub const IFLA_VXLAN_TTL: _bindgen_ty_69 = 5;
-pub const IFLA_VXLAN_TOS: _bindgen_ty_69 = 6;
-pub const IFLA_VXLAN_LEARNING: _bindgen_ty_69 = 7;
-pub const IFLA_VXLAN_AGEING: _bindgen_ty_69 = 8;
-pub const IFLA_VXLAN_LIMIT: _bindgen_ty_69 = 9;
-pub const IFLA_VXLAN_PORT_RANGE: _bindgen_ty_69 = 10;
-pub const IFLA_VXLAN_PROXY: _bindgen_ty_69 = 11;
-pub const IFLA_VXLAN_RSC: _bindgen_ty_69 = 12;
-pub const IFLA_VXLAN_L2MISS: _bindgen_ty_69 = 13;
-pub const IFLA_VXLAN_L3MISS: _bindgen_ty_69 = 14;
-pub const IFLA_VXLAN_PORT: _bindgen_ty_69 = 15;
-pub const IFLA_VXLAN_GROUP6: _bindgen_ty_69 = 16;
-pub const IFLA_VXLAN_LOCAL6: _bindgen_ty_69 = 17;
-pub const IFLA_VXLAN_UDP_CSUM: _bindgen_ty_69 = 18;
-pub const IFLA_VXLAN_UDP_ZERO_CSUM6_TX: _bindgen_ty_69 = 19;
-pub const IFLA_VXLAN_UDP_ZERO_CSUM6_RX: _bindgen_ty_69 = 20;
-pub const IFLA_VXLAN_REMCSUM_TX: _bindgen_ty_69 = 21;
-pub const IFLA_VXLAN_REMCSUM_RX: _bindgen_ty_69 = 22;
-pub const IFLA_VXLAN_GBP: _bindgen_ty_69 = 23;
-pub const IFLA_VXLAN_REMCSUM_NOPARTIAL: _bindgen_ty_69 = 24;
-pub const IFLA_VXLAN_COLLECT_METADATA: _bindgen_ty_69 = 25;
-pub const IFLA_VXLAN_LABEL: _bindgen_ty_69 = 26;
-pub const IFLA_VXLAN_GPE: _bindgen_ty_69 = 27;
-pub const IFLA_VXLAN_TTL_INHERIT: _bindgen_ty_69 = 28;
-pub const IFLA_VXLAN_DF: _bindgen_ty_69 = 29;
-pub const IFLA_VXLAN_VNIFILTER: _bindgen_ty_69 = 30;
-pub const IFLA_VXLAN_LOCALBYPASS: _bindgen_ty_69 = 31;
-pub const IFLA_VXLAN_LABEL_POLICY: _bindgen_ty_69 = 32;
-pub const __IFLA_VXLAN_MAX: _bindgen_ty_69 = 33;
+pub const VXLAN_VNIFILTER_ENTRY_UNSPEC: _bindgen_ty_69 = 0;
+pub const VXLAN_VNIFILTER_ENTRY_START: _bindgen_ty_69 = 1;
+pub const VXLAN_VNIFILTER_ENTRY_END: _bindgen_ty_69 = 2;
+pub const VXLAN_VNIFILTER_ENTRY_GROUP: _bindgen_ty_69 = 3;
+pub const VXLAN_VNIFILTER_ENTRY_GROUP6: _bindgen_ty_69 = 4;
+pub const VXLAN_VNIFILTER_ENTRY_STATS: _bindgen_ty_69 = 5;
+pub const __VXLAN_VNIFILTER_ENTRY_MAX: _bindgen_ty_69 = 6;
 pub type _bindgen_ty_69 = crate::types::c_uint;
+pub const VXLAN_VNIFILTER_UNSPEC: _bindgen_ty_70 = 0;
+pub const VXLAN_VNIFILTER_ENTRY: _bindgen_ty_70 = 1;
+pub const __VXLAN_VNIFILTER_MAX: _bindgen_ty_70 = 2;
+pub type _bindgen_ty_70 = crate::types::c_uint;
+pub const IFLA_VXLAN_UNSPEC: _bindgen_ty_71 = 0;
+pub const IFLA_VXLAN_ID: _bindgen_ty_71 = 1;
+pub const IFLA_VXLAN_GROUP: _bindgen_ty_71 = 2;
+pub const IFLA_VXLAN_LINK: _bindgen_ty_71 = 3;
+pub const IFLA_VXLAN_LOCAL: _bindgen_ty_71 = 4;
+pub const IFLA_VXLAN_TTL: _bindgen_ty_71 = 5;
+pub const IFLA_VXLAN_TOS: _bindgen_ty_71 = 6;
+pub const IFLA_VXLAN_LEARNING: _bindgen_ty_71 = 7;
+pub const IFLA_VXLAN_AGEING: _bindgen_ty_71 = 8;
+pub const IFLA_VXLAN_LIMIT: _bindgen_ty_71 = 9;
+pub const IFLA_VXLAN_PORT_RANGE: _bindgen_ty_71 = 10;
+pub const IFLA_VXLAN_PROXY: _bindgen_ty_71 = 11;
+pub const IFLA_VXLAN_RSC: _bindgen_ty_71 = 12;
+pub const IFLA_VXLAN_L2MISS: _bindgen_ty_71 = 13;
+pub const IFLA_VXLAN_L3MISS: _bindgen_ty_71 = 14;
+pub const IFLA_VXLAN_PORT: _bindgen_ty_71 = 15;
+pub const IFLA_VXLAN_GROUP6: _bindgen_ty_71 = 16;
+pub const IFLA_VXLAN_LOCAL6: _bindgen_ty_71 = 17;
+pub const IFLA_VXLAN_UDP_CSUM: _bindgen_ty_71 = 18;
+pub const IFLA_VXLAN_UDP_ZERO_CSUM6_TX: _bindgen_ty_71 = 19;
+pub const IFLA_VXLAN_UDP_ZERO_CSUM6_RX: _bindgen_ty_71 = 20;
+pub const IFLA_VXLAN_REMCSUM_TX: _bindgen_ty_71 = 21;
+pub const IFLA_VXLAN_REMCSUM_RX: _bindgen_ty_71 = 22;
+pub const IFLA_VXLAN_GBP: _bindgen_ty_71 = 23;
+pub const IFLA_VXLAN_REMCSUM_NOPARTIAL: _bindgen_ty_71 = 24;
+pub const IFLA_VXLAN_COLLECT_METADATA: _bindgen_ty_71 = 25;
+pub const IFLA_VXLAN_LABEL: _bindgen_ty_71 = 26;
+pub const IFLA_VXLAN_GPE: _bindgen_ty_71 = 27;
+pub const IFLA_VXLAN_TTL_INHERIT: _bindgen_ty_71 = 28;
+pub const IFLA_VXLAN_DF: _bindgen_ty_71 = 29;
+pub const IFLA_VXLAN_VNIFILTER: _bindgen_ty_71 = 30;
+pub const IFLA_VXLAN_LOCALBYPASS: _bindgen_ty_71 = 31;
+pub const IFLA_VXLAN_LABEL_POLICY: _bindgen_ty_71 = 32;
+pub const __IFLA_VXLAN_MAX: _bindgen_ty_71 = 33;
+pub type _bindgen_ty_71 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vxlan_port_range {
@@ -12636,129 +12768,129 @@ pub const ifla_vxlan_label_policy_VXLAN_LABEL_INHERIT: ifla_vxlan_label_policy =
 pub const ifla_vxlan_label_policy___VXLAN_LABEL_END: ifla_vxlan_label_policy = 2;
 pub const ifla_vxlan_label_policy_VXLAN_LABEL_MAX: ifla_vxlan_label_policy = 1;
 pub type ifla_vxlan_label_policy = crate::types::c_uint;
-pub const IFLA_GENEVE_UNSPEC: _bindgen_ty_70 = 0;
-pub const IFLA_GENEVE_ID: _bindgen_ty_70 = 1;
-pub const IFLA_GENEVE_REMOTE: _bindgen_ty_70 = 2;
-pub const IFLA_GENEVE_TTL: _bindgen_ty_70 = 3;
-pub const IFLA_GENEVE_TOS: _bindgen_ty_70 = 4;
-pub const IFLA_GENEVE_PORT: _bindgen_ty_70 = 5;
-pub const IFLA_GENEVE_COLLECT_METADATA: _bindgen_ty_70 = 6;
-pub const IFLA_GENEVE_REMOTE6: _bindgen_ty_70 = 7;
-pub const IFLA_GENEVE_UDP_CSUM: _bindgen_ty_70 = 8;
-pub const IFLA_GENEVE_UDP_ZERO_CSUM6_TX: _bindgen_ty_70 = 9;
-pub const IFLA_GENEVE_UDP_ZERO_CSUM6_RX: _bindgen_ty_70 = 10;
-pub const IFLA_GENEVE_LABEL: _bindgen_ty_70 = 11;
-pub const IFLA_GENEVE_TTL_INHERIT: _bindgen_ty_70 = 12;
-pub const IFLA_GENEVE_DF: _bindgen_ty_70 = 13;
-pub const IFLA_GENEVE_INNER_PROTO_INHERIT: _bindgen_ty_70 = 14;
-pub const __IFLA_GENEVE_MAX: _bindgen_ty_70 = 15;
-pub type _bindgen_ty_70 = crate::types::c_uint;
+pub const IFLA_GENEVE_UNSPEC: _bindgen_ty_72 = 0;
+pub const IFLA_GENEVE_ID: _bindgen_ty_72 = 1;
+pub const IFLA_GENEVE_REMOTE: _bindgen_ty_72 = 2;
+pub const IFLA_GENEVE_TTL: _bindgen_ty_72 = 3;
+pub const IFLA_GENEVE_TOS: _bindgen_ty_72 = 4;
+pub const IFLA_GENEVE_PORT: _bindgen_ty_72 = 5;
+pub const IFLA_GENEVE_COLLECT_METADATA: _bindgen_ty_72 = 6;
+pub const IFLA_GENEVE_REMOTE6: _bindgen_ty_72 = 7;
+pub const IFLA_GENEVE_UDP_CSUM: _bindgen_ty_72 = 8;
+pub const IFLA_GENEVE_UDP_ZERO_CSUM6_TX: _bindgen_ty_72 = 9;
+pub const IFLA_GENEVE_UDP_ZERO_CSUM6_RX: _bindgen_ty_72 = 10;
+pub const IFLA_GENEVE_LABEL: _bindgen_ty_72 = 11;
+pub const IFLA_GENEVE_TTL_INHERIT: _bindgen_ty_72 = 12;
+pub const IFLA_GENEVE_DF: _bindgen_ty_72 = 13;
+pub const IFLA_GENEVE_INNER_PROTO_INHERIT: _bindgen_ty_72 = 14;
+pub const __IFLA_GENEVE_MAX: _bindgen_ty_72 = 15;
+pub type _bindgen_ty_72 = crate::types::c_uint;
 pub const ifla_geneve_df_GENEVE_DF_UNSET: ifla_geneve_df = 0;
 pub const ifla_geneve_df_GENEVE_DF_SET: ifla_geneve_df = 1;
 pub const ifla_geneve_df_GENEVE_DF_INHERIT: ifla_geneve_df = 2;
 pub const ifla_geneve_df___GENEVE_DF_END: ifla_geneve_df = 3;
 pub const ifla_geneve_df_GENEVE_DF_MAX: ifla_geneve_df = 2;
 pub type ifla_geneve_df = crate::types::c_uint;
-pub const IFLA_BAREUDP_UNSPEC: _bindgen_ty_71 = 0;
-pub const IFLA_BAREUDP_PORT: _bindgen_ty_71 = 1;
-pub const IFLA_BAREUDP_ETHERTYPE: _bindgen_ty_71 = 2;
-pub const IFLA_BAREUDP_SRCPORT_MIN: _bindgen_ty_71 = 3;
-pub const IFLA_BAREUDP_MULTIPROTO_MODE: _bindgen_ty_71 = 4;
-pub const __IFLA_BAREUDP_MAX: _bindgen_ty_71 = 5;
-pub type _bindgen_ty_71 = crate::types::c_uint;
-pub const IFLA_PPP_UNSPEC: _bindgen_ty_72 = 0;
-pub const IFLA_PPP_DEV_FD: _bindgen_ty_72 = 1;
-pub const __IFLA_PPP_MAX: _bindgen_ty_72 = 2;
-pub type _bindgen_ty_72 = crate::types::c_uint;
+pub const IFLA_BAREUDP_UNSPEC: _bindgen_ty_73 = 0;
+pub const IFLA_BAREUDP_PORT: _bindgen_ty_73 = 1;
+pub const IFLA_BAREUDP_ETHERTYPE: _bindgen_ty_73 = 2;
+pub const IFLA_BAREUDP_SRCPORT_MIN: _bindgen_ty_73 = 3;
+pub const IFLA_BAREUDP_MULTIPROTO_MODE: _bindgen_ty_73 = 4;
+pub const __IFLA_BAREUDP_MAX: _bindgen_ty_73 = 5;
+pub type _bindgen_ty_73 = crate::types::c_uint;
+pub const IFLA_PPP_UNSPEC: _bindgen_ty_74 = 0;
+pub const IFLA_PPP_DEV_FD: _bindgen_ty_74 = 1;
+pub const __IFLA_PPP_MAX: _bindgen_ty_74 = 2;
+pub type _bindgen_ty_74 = crate::types::c_uint;
 pub const ifla_gtp_role_GTP_ROLE_GGSN: ifla_gtp_role = 0;
 pub const ifla_gtp_role_GTP_ROLE_SGSN: ifla_gtp_role = 1;
 pub type ifla_gtp_role = crate::types::c_uint;
-pub const IFLA_GTP_UNSPEC: _bindgen_ty_73 = 0;
-pub const IFLA_GTP_FD0: _bindgen_ty_73 = 1;
-pub const IFLA_GTP_FD1: _bindgen_ty_73 = 2;
-pub const IFLA_GTP_PDP_HASHSIZE: _bindgen_ty_73 = 3;
-pub const IFLA_GTP_ROLE: _bindgen_ty_73 = 4;
-pub const IFLA_GTP_CREATE_SOCKETS: _bindgen_ty_73 = 5;
-pub const IFLA_GTP_RESTART_COUNT: _bindgen_ty_73 = 6;
-pub const IFLA_GTP_LOCAL: _bindgen_ty_73 = 7;
-pub const IFLA_GTP_LOCAL6: _bindgen_ty_73 = 8;
-pub const __IFLA_GTP_MAX: _bindgen_ty_73 = 9;
-pub type _bindgen_ty_73 = crate::types::c_uint;
-pub const IFLA_BOND_UNSPEC: _bindgen_ty_74 = 0;
-pub const IFLA_BOND_MODE: _bindgen_ty_74 = 1;
-pub const IFLA_BOND_ACTIVE_SLAVE: _bindgen_ty_74 = 2;
-pub const IFLA_BOND_MIIMON: _bindgen_ty_74 = 3;
-pub const IFLA_BOND_UPDELAY: _bindgen_ty_74 = 4;
-pub const IFLA_BOND_DOWNDELAY: _bindgen_ty_74 = 5;
-pub const IFLA_BOND_USE_CARRIER: _bindgen_ty_74 = 6;
-pub const IFLA_BOND_ARP_INTERVAL: _bindgen_ty_74 = 7;
-pub const IFLA_BOND_ARP_IP_TARGET: _bindgen_ty_74 = 8;
-pub const IFLA_BOND_ARP_VALIDATE: _bindgen_ty_74 = 9;
-pub const IFLA_BOND_ARP_ALL_TARGETS: _bindgen_ty_74 = 10;
-pub const IFLA_BOND_PRIMARY: _bindgen_ty_74 = 11;
-pub const IFLA_BOND_PRIMARY_RESELECT: _bindgen_ty_74 = 12;
-pub const IFLA_BOND_FAIL_OVER_MAC: _bindgen_ty_74 = 13;
-pub const IFLA_BOND_XMIT_HASH_POLICY: _bindgen_ty_74 = 14;
-pub const IFLA_BOND_RESEND_IGMP: _bindgen_ty_74 = 15;
-pub const IFLA_BOND_NUM_PEER_NOTIF: _bindgen_ty_74 = 16;
-pub const IFLA_BOND_ALL_SLAVES_ACTIVE: _bindgen_ty_74 = 17;
-pub const IFLA_BOND_MIN_LINKS: _bindgen_ty_74 = 18;
-pub const IFLA_BOND_LP_INTERVAL: _bindgen_ty_74 = 19;
-pub const IFLA_BOND_PACKETS_PER_SLAVE: _bindgen_ty_74 = 20;
-pub const IFLA_BOND_AD_LACP_RATE: _bindgen_ty_74 = 21;
-pub const IFLA_BOND_AD_SELECT: _bindgen_ty_74 = 22;
-pub const IFLA_BOND_AD_INFO: _bindgen_ty_74 = 23;
-pub const IFLA_BOND_AD_ACTOR_SYS_PRIO: _bindgen_ty_74 = 24;
-pub const IFLA_BOND_AD_USER_PORT_KEY: _bindgen_ty_74 = 25;
-pub const IFLA_BOND_AD_ACTOR_SYSTEM: _bindgen_ty_74 = 26;
-pub const IFLA_BOND_TLB_DYNAMIC_LB: _bindgen_ty_74 = 27;
-pub const IFLA_BOND_PEER_NOTIF_DELAY: _bindgen_ty_74 = 28;
-pub const IFLA_BOND_AD_LACP_ACTIVE: _bindgen_ty_74 = 29;
-pub const IFLA_BOND_MISSED_MAX: _bindgen_ty_74 = 30;
-pub const IFLA_BOND_NS_IP6_TARGET: _bindgen_ty_74 = 31;
-pub const IFLA_BOND_COUPLED_CONTROL: _bindgen_ty_74 = 32;
-pub const __IFLA_BOND_MAX: _bindgen_ty_74 = 33;
-pub type _bindgen_ty_74 = crate::types::c_uint;
-pub const IFLA_BOND_AD_INFO_UNSPEC: _bindgen_ty_75 = 0;
-pub const IFLA_BOND_AD_INFO_AGGREGATOR: _bindgen_ty_75 = 1;
-pub const IFLA_BOND_AD_INFO_NUM_PORTS: _bindgen_ty_75 = 2;
-pub const IFLA_BOND_AD_INFO_ACTOR_KEY: _bindgen_ty_75 = 3;
-pub const IFLA_BOND_AD_INFO_PARTNER_KEY: _bindgen_ty_75 = 4;
-pub const IFLA_BOND_AD_INFO_PARTNER_MAC: _bindgen_ty_75 = 5;
-pub const __IFLA_BOND_AD_INFO_MAX: _bindgen_ty_75 = 6;
+pub const IFLA_GTP_UNSPEC: _bindgen_ty_75 = 0;
+pub const IFLA_GTP_FD0: _bindgen_ty_75 = 1;
+pub const IFLA_GTP_FD1: _bindgen_ty_75 = 2;
+pub const IFLA_GTP_PDP_HASHSIZE: _bindgen_ty_75 = 3;
+pub const IFLA_GTP_ROLE: _bindgen_ty_75 = 4;
+pub const IFLA_GTP_CREATE_SOCKETS: _bindgen_ty_75 = 5;
+pub const IFLA_GTP_RESTART_COUNT: _bindgen_ty_75 = 6;
+pub const IFLA_GTP_LOCAL: _bindgen_ty_75 = 7;
+pub const IFLA_GTP_LOCAL6: _bindgen_ty_75 = 8;
+pub const __IFLA_GTP_MAX: _bindgen_ty_75 = 9;
 pub type _bindgen_ty_75 = crate::types::c_uint;
-pub const IFLA_BOND_SLAVE_UNSPEC: _bindgen_ty_76 = 0;
-pub const IFLA_BOND_SLAVE_STATE: _bindgen_ty_76 = 1;
-pub const IFLA_BOND_SLAVE_MII_STATUS: _bindgen_ty_76 = 2;
-pub const IFLA_BOND_SLAVE_LINK_FAILURE_COUNT: _bindgen_ty_76 = 3;
-pub const IFLA_BOND_SLAVE_PERM_HWADDR: _bindgen_ty_76 = 4;
-pub const IFLA_BOND_SLAVE_QUEUE_ID: _bindgen_ty_76 = 5;
-pub const IFLA_BOND_SLAVE_AD_AGGREGATOR_ID: _bindgen_ty_76 = 6;
-pub const IFLA_BOND_SLAVE_AD_ACTOR_OPER_PORT_STATE: _bindgen_ty_76 = 7;
-pub const IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE: _bindgen_ty_76 = 8;
-pub const IFLA_BOND_SLAVE_PRIO: _bindgen_ty_76 = 9;
-pub const __IFLA_BOND_SLAVE_MAX: _bindgen_ty_76 = 10;
+pub const IFLA_BOND_UNSPEC: _bindgen_ty_76 = 0;
+pub const IFLA_BOND_MODE: _bindgen_ty_76 = 1;
+pub const IFLA_BOND_ACTIVE_SLAVE: _bindgen_ty_76 = 2;
+pub const IFLA_BOND_MIIMON: _bindgen_ty_76 = 3;
+pub const IFLA_BOND_UPDELAY: _bindgen_ty_76 = 4;
+pub const IFLA_BOND_DOWNDELAY: _bindgen_ty_76 = 5;
+pub const IFLA_BOND_USE_CARRIER: _bindgen_ty_76 = 6;
+pub const IFLA_BOND_ARP_INTERVAL: _bindgen_ty_76 = 7;
+pub const IFLA_BOND_ARP_IP_TARGET: _bindgen_ty_76 = 8;
+pub const IFLA_BOND_ARP_VALIDATE: _bindgen_ty_76 = 9;
+pub const IFLA_BOND_ARP_ALL_TARGETS: _bindgen_ty_76 = 10;
+pub const IFLA_BOND_PRIMARY: _bindgen_ty_76 = 11;
+pub const IFLA_BOND_PRIMARY_RESELECT: _bindgen_ty_76 = 12;
+pub const IFLA_BOND_FAIL_OVER_MAC: _bindgen_ty_76 = 13;
+pub const IFLA_BOND_XMIT_HASH_POLICY: _bindgen_ty_76 = 14;
+pub const IFLA_BOND_RESEND_IGMP: _bindgen_ty_76 = 15;
+pub const IFLA_BOND_NUM_PEER_NOTIF: _bindgen_ty_76 = 16;
+pub const IFLA_BOND_ALL_SLAVES_ACTIVE: _bindgen_ty_76 = 17;
+pub const IFLA_BOND_MIN_LINKS: _bindgen_ty_76 = 18;
+pub const IFLA_BOND_LP_INTERVAL: _bindgen_ty_76 = 19;
+pub const IFLA_BOND_PACKETS_PER_SLAVE: _bindgen_ty_76 = 20;
+pub const IFLA_BOND_AD_LACP_RATE: _bindgen_ty_76 = 21;
+pub const IFLA_BOND_AD_SELECT: _bindgen_ty_76 = 22;
+pub const IFLA_BOND_AD_INFO: _bindgen_ty_76 = 23;
+pub const IFLA_BOND_AD_ACTOR_SYS_PRIO: _bindgen_ty_76 = 24;
+pub const IFLA_BOND_AD_USER_PORT_KEY: _bindgen_ty_76 = 25;
+pub const IFLA_BOND_AD_ACTOR_SYSTEM: _bindgen_ty_76 = 26;
+pub const IFLA_BOND_TLB_DYNAMIC_LB: _bindgen_ty_76 = 27;
+pub const IFLA_BOND_PEER_NOTIF_DELAY: _bindgen_ty_76 = 28;
+pub const IFLA_BOND_AD_LACP_ACTIVE: _bindgen_ty_76 = 29;
+pub const IFLA_BOND_MISSED_MAX: _bindgen_ty_76 = 30;
+pub const IFLA_BOND_NS_IP6_TARGET: _bindgen_ty_76 = 31;
+pub const IFLA_BOND_COUPLED_CONTROL: _bindgen_ty_76 = 32;
+pub const __IFLA_BOND_MAX: _bindgen_ty_76 = 33;
 pub type _bindgen_ty_76 = crate::types::c_uint;
-pub const IFLA_VF_INFO_UNSPEC: _bindgen_ty_77 = 0;
-pub const IFLA_VF_INFO: _bindgen_ty_77 = 1;
-pub const __IFLA_VF_INFO_MAX: _bindgen_ty_77 = 2;
+pub const IFLA_BOND_AD_INFO_UNSPEC: _bindgen_ty_77 = 0;
+pub const IFLA_BOND_AD_INFO_AGGREGATOR: _bindgen_ty_77 = 1;
+pub const IFLA_BOND_AD_INFO_NUM_PORTS: _bindgen_ty_77 = 2;
+pub const IFLA_BOND_AD_INFO_ACTOR_KEY: _bindgen_ty_77 = 3;
+pub const IFLA_BOND_AD_INFO_PARTNER_KEY: _bindgen_ty_77 = 4;
+pub const IFLA_BOND_AD_INFO_PARTNER_MAC: _bindgen_ty_77 = 5;
+pub const __IFLA_BOND_AD_INFO_MAX: _bindgen_ty_77 = 6;
 pub type _bindgen_ty_77 = crate::types::c_uint;
-pub const IFLA_VF_UNSPEC: _bindgen_ty_78 = 0;
-pub const IFLA_VF_MAC: _bindgen_ty_78 = 1;
-pub const IFLA_VF_VLAN: _bindgen_ty_78 = 2;
-pub const IFLA_VF_TX_RATE: _bindgen_ty_78 = 3;
-pub const IFLA_VF_SPOOFCHK: _bindgen_ty_78 = 4;
-pub const IFLA_VF_LINK_STATE: _bindgen_ty_78 = 5;
-pub const IFLA_VF_RATE: _bindgen_ty_78 = 6;
-pub const IFLA_VF_RSS_QUERY_EN: _bindgen_ty_78 = 7;
-pub const IFLA_VF_STATS: _bindgen_ty_78 = 8;
-pub const IFLA_VF_TRUST: _bindgen_ty_78 = 9;
-pub const IFLA_VF_IB_NODE_GUID: _bindgen_ty_78 = 10;
-pub const IFLA_VF_IB_PORT_GUID: _bindgen_ty_78 = 11;
-pub const IFLA_VF_VLAN_LIST: _bindgen_ty_78 = 12;
-pub const IFLA_VF_BROADCAST: _bindgen_ty_78 = 13;
-pub const __IFLA_VF_MAX: _bindgen_ty_78 = 14;
+pub const IFLA_BOND_SLAVE_UNSPEC: _bindgen_ty_78 = 0;
+pub const IFLA_BOND_SLAVE_STATE: _bindgen_ty_78 = 1;
+pub const IFLA_BOND_SLAVE_MII_STATUS: _bindgen_ty_78 = 2;
+pub const IFLA_BOND_SLAVE_LINK_FAILURE_COUNT: _bindgen_ty_78 = 3;
+pub const IFLA_BOND_SLAVE_PERM_HWADDR: _bindgen_ty_78 = 4;
+pub const IFLA_BOND_SLAVE_QUEUE_ID: _bindgen_ty_78 = 5;
+pub const IFLA_BOND_SLAVE_AD_AGGREGATOR_ID: _bindgen_ty_78 = 6;
+pub const IFLA_BOND_SLAVE_AD_ACTOR_OPER_PORT_STATE: _bindgen_ty_78 = 7;
+pub const IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE: _bindgen_ty_78 = 8;
+pub const IFLA_BOND_SLAVE_PRIO: _bindgen_ty_78 = 9;
+pub const __IFLA_BOND_SLAVE_MAX: _bindgen_ty_78 = 10;
 pub type _bindgen_ty_78 = crate::types::c_uint;
+pub const IFLA_VF_INFO_UNSPEC: _bindgen_ty_79 = 0;
+pub const IFLA_VF_INFO: _bindgen_ty_79 = 1;
+pub const __IFLA_VF_INFO_MAX: _bindgen_ty_79 = 2;
+pub type _bindgen_ty_79 = crate::types::c_uint;
+pub const IFLA_VF_UNSPEC: _bindgen_ty_80 = 0;
+pub const IFLA_VF_MAC: _bindgen_ty_80 = 1;
+pub const IFLA_VF_VLAN: _bindgen_ty_80 = 2;
+pub const IFLA_VF_TX_RATE: _bindgen_ty_80 = 3;
+pub const IFLA_VF_SPOOFCHK: _bindgen_ty_80 = 4;
+pub const IFLA_VF_LINK_STATE: _bindgen_ty_80 = 5;
+pub const IFLA_VF_RATE: _bindgen_ty_80 = 6;
+pub const IFLA_VF_RSS_QUERY_EN: _bindgen_ty_80 = 7;
+pub const IFLA_VF_STATS: _bindgen_ty_80 = 8;
+pub const IFLA_VF_TRUST: _bindgen_ty_80 = 9;
+pub const IFLA_VF_IB_NODE_GUID: _bindgen_ty_80 = 10;
+pub const IFLA_VF_IB_PORT_GUID: _bindgen_ty_80 = 11;
+pub const IFLA_VF_VLAN_LIST: _bindgen_ty_80 = 12;
+pub const IFLA_VF_BROADCAST: _bindgen_ty_80 = 13;
+pub const __IFLA_VF_MAX: _bindgen_ty_80 = 14;
+pub type _bindgen_ty_80 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vf_mac {
@@ -12777,10 +12909,10 @@ pub struct ifla_vf_vlan {
     pub vlan: __u32,
     pub qos: __u32,
 }
-pub const IFLA_VF_VLAN_INFO_UNSPEC: _bindgen_ty_79 = 0;
-pub const IFLA_VF_VLAN_INFO: _bindgen_ty_79 = 1;
-pub const __IFLA_VF_VLAN_INFO_MAX: _bindgen_ty_79 = 2;
-pub type _bindgen_ty_79 = crate::types::c_uint;
+pub const IFLA_VF_VLAN_INFO_UNSPEC: _bindgen_ty_81 = 0;
+pub const IFLA_VF_VLAN_INFO: _bindgen_ty_81 = 1;
+pub const __IFLA_VF_VLAN_INFO_MAX: _bindgen_ty_81 = 2;
+pub type _bindgen_ty_81 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vf_vlan_info {
@@ -12816,11 +12948,11 @@ pub struct ifla_vf_guid {
     pub __bindgen_padding_0: [u8; 4usize],
     pub guid: __u64,
 }
-pub const IFLA_VF_LINK_STATE_AUTO: _bindgen_ty_80 = 0;
-pub const IFLA_VF_LINK_STATE_ENABLE: _bindgen_ty_80 = 1;
-pub const IFLA_VF_LINK_STATE_DISABLE: _bindgen_ty_80 = 2;
-pub const __IFLA_VF_LINK_STATE_MAX: _bindgen_ty_80 = 3;
-pub type _bindgen_ty_80 = crate::types::c_uint;
+pub const IFLA_VF_LINK_STATE_AUTO: _bindgen_ty_82 = 0;
+pub const IFLA_VF_LINK_STATE_ENABLE: _bindgen_ty_82 = 1;
+pub const IFLA_VF_LINK_STATE_DISABLE: _bindgen_ty_82 = 2;
+pub const __IFLA_VF_LINK_STATE_MAX: _bindgen_ty_82 = 3;
+pub type _bindgen_ty_82 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vf_link_state {
@@ -12833,56 +12965,56 @@ pub struct ifla_vf_rss_query_en {
     pub vf: __u32,
     pub setting: __u32,
 }
-pub const IFLA_VF_STATS_RX_PACKETS: _bindgen_ty_81 = 0;
-pub const IFLA_VF_STATS_TX_PACKETS: _bindgen_ty_81 = 1;
-pub const IFLA_VF_STATS_RX_BYTES: _bindgen_ty_81 = 2;
-pub const IFLA_VF_STATS_TX_BYTES: _bindgen_ty_81 = 3;
-pub const IFLA_VF_STATS_BROADCAST: _bindgen_ty_81 = 4;
-pub const IFLA_VF_STATS_MULTICAST: _bindgen_ty_81 = 5;
-pub const IFLA_VF_STATS_PAD: _bindgen_ty_81 = 6;
-pub const IFLA_VF_STATS_RX_DROPPED: _bindgen_ty_81 = 7;
-pub const IFLA_VF_STATS_TX_DROPPED: _bindgen_ty_81 = 8;
-pub const __IFLA_VF_STATS_MAX: _bindgen_ty_81 = 9;
-pub type _bindgen_ty_81 = crate::types::c_uint;
+pub const IFLA_VF_STATS_RX_PACKETS: _bindgen_ty_83 = 0;
+pub const IFLA_VF_STATS_TX_PACKETS: _bindgen_ty_83 = 1;
+pub const IFLA_VF_STATS_RX_BYTES: _bindgen_ty_83 = 2;
+pub const IFLA_VF_STATS_TX_BYTES: _bindgen_ty_83 = 3;
+pub const IFLA_VF_STATS_BROADCAST: _bindgen_ty_83 = 4;
+pub const IFLA_VF_STATS_MULTICAST: _bindgen_ty_83 = 5;
+pub const IFLA_VF_STATS_PAD: _bindgen_ty_83 = 6;
+pub const IFLA_VF_STATS_RX_DROPPED: _bindgen_ty_83 = 7;
+pub const IFLA_VF_STATS_TX_DROPPED: _bindgen_ty_83 = 8;
+pub const __IFLA_VF_STATS_MAX: _bindgen_ty_83 = 9;
+pub type _bindgen_ty_83 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vf_trust {
     pub vf: __u32,
     pub setting: __u32,
 }
-pub const IFLA_VF_PORT_UNSPEC: _bindgen_ty_82 = 0;
-pub const IFLA_VF_PORT: _bindgen_ty_82 = 1;
-pub const __IFLA_VF_PORT_MAX: _bindgen_ty_82 = 2;
-pub type _bindgen_ty_82 = crate::types::c_uint;
-pub const IFLA_PORT_UNSPEC: _bindgen_ty_83 = 0;
-pub const IFLA_PORT_VF: _bindgen_ty_83 = 1;
-pub const IFLA_PORT_PROFILE: _bindgen_ty_83 = 2;
-pub const IFLA_PORT_VSI_TYPE: _bindgen_ty_83 = 3;
-pub const IFLA_PORT_INSTANCE_UUID: _bindgen_ty_83 = 4;
-pub const IFLA_PORT_HOST_UUID: _bindgen_ty_83 = 5;
-pub const IFLA_PORT_REQUEST: _bindgen_ty_83 = 6;
-pub const IFLA_PORT_RESPONSE: _bindgen_ty_83 = 7;
-pub const __IFLA_PORT_MAX: _bindgen_ty_83 = 8;
-pub type _bindgen_ty_83 = crate::types::c_uint;
-pub const PORT_REQUEST_PREASSOCIATE: _bindgen_ty_84 = 0;
-pub const PORT_REQUEST_PREASSOCIATE_RR: _bindgen_ty_84 = 1;
-pub const PORT_REQUEST_ASSOCIATE: _bindgen_ty_84 = 2;
-pub const PORT_REQUEST_DISASSOCIATE: _bindgen_ty_84 = 3;
+pub const IFLA_VF_PORT_UNSPEC: _bindgen_ty_84 = 0;
+pub const IFLA_VF_PORT: _bindgen_ty_84 = 1;
+pub const __IFLA_VF_PORT_MAX: _bindgen_ty_84 = 2;
 pub type _bindgen_ty_84 = crate::types::c_uint;
-pub const PORT_VDP_RESPONSE_SUCCESS: _bindgen_ty_85 = 0;
-pub const PORT_VDP_RESPONSE_INVALID_FORMAT: _bindgen_ty_85 = 1;
-pub const PORT_VDP_RESPONSE_INSUFFICIENT_RESOURCES: _bindgen_ty_85 = 2;
-pub const PORT_VDP_RESPONSE_UNUSED_VTID: _bindgen_ty_85 = 3;
-pub const PORT_VDP_RESPONSE_VTID_VIOLATION: _bindgen_ty_85 = 4;
-pub const PORT_VDP_RESPONSE_VTID_VERSION_VIOALTION: _bindgen_ty_85 = 5;
-pub const PORT_VDP_RESPONSE_OUT_OF_SYNC: _bindgen_ty_85 = 6;
-pub const PORT_PROFILE_RESPONSE_SUCCESS: _bindgen_ty_85 = 256;
-pub const PORT_PROFILE_RESPONSE_INPROGRESS: _bindgen_ty_85 = 257;
-pub const PORT_PROFILE_RESPONSE_INVALID: _bindgen_ty_85 = 258;
-pub const PORT_PROFILE_RESPONSE_BADSTATE: _bindgen_ty_85 = 259;
-pub const PORT_PROFILE_RESPONSE_INSUFFICIENT_RESOURCES: _bindgen_ty_85 = 260;
-pub const PORT_PROFILE_RESPONSE_ERROR: _bindgen_ty_85 = 261;
+pub const IFLA_PORT_UNSPEC: _bindgen_ty_85 = 0;
+pub const IFLA_PORT_VF: _bindgen_ty_85 = 1;
+pub const IFLA_PORT_PROFILE: _bindgen_ty_85 = 2;
+pub const IFLA_PORT_VSI_TYPE: _bindgen_ty_85 = 3;
+pub const IFLA_PORT_INSTANCE_UUID: _bindgen_ty_85 = 4;
+pub const IFLA_PORT_HOST_UUID: _bindgen_ty_85 = 5;
+pub const IFLA_PORT_REQUEST: _bindgen_ty_85 = 6;
+pub const IFLA_PORT_RESPONSE: _bindgen_ty_85 = 7;
+pub const __IFLA_PORT_MAX: _bindgen_ty_85 = 8;
 pub type _bindgen_ty_85 = crate::types::c_uint;
+pub const PORT_REQUEST_PREASSOCIATE: _bindgen_ty_86 = 0;
+pub const PORT_REQUEST_PREASSOCIATE_RR: _bindgen_ty_86 = 1;
+pub const PORT_REQUEST_ASSOCIATE: _bindgen_ty_86 = 2;
+pub const PORT_REQUEST_DISASSOCIATE: _bindgen_ty_86 = 3;
+pub type _bindgen_ty_86 = crate::types::c_uint;
+pub const PORT_VDP_RESPONSE_SUCCESS: _bindgen_ty_87 = 0;
+pub const PORT_VDP_RESPONSE_INVALID_FORMAT: _bindgen_ty_87 = 1;
+pub const PORT_VDP_RESPONSE_INSUFFICIENT_RESOURCES: _bindgen_ty_87 = 2;
+pub const PORT_VDP_RESPONSE_UNUSED_VTID: _bindgen_ty_87 = 3;
+pub const PORT_VDP_RESPONSE_VTID_VIOLATION: _bindgen_ty_87 = 4;
+pub const PORT_VDP_RESPONSE_VTID_VERSION_VIOALTION: _bindgen_ty_87 = 5;
+pub const PORT_VDP_RESPONSE_OUT_OF_SYNC: _bindgen_ty_87 = 6;
+pub const PORT_PROFILE_RESPONSE_SUCCESS: _bindgen_ty_87 = 256;
+pub const PORT_PROFILE_RESPONSE_INPROGRESS: _bindgen_ty_87 = 257;
+pub const PORT_PROFILE_RESPONSE_INVALID: _bindgen_ty_87 = 258;
+pub const PORT_PROFILE_RESPONSE_BADSTATE: _bindgen_ty_87 = 259;
+pub const PORT_PROFILE_RESPONSE_INSUFFICIENT_RESOURCES: _bindgen_ty_87 = 260;
+pub const PORT_PROFILE_RESPONSE_ERROR: _bindgen_ty_87 = 261;
+pub type _bindgen_ty_87 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_port_vsi {
@@ -12891,30 +13023,30 @@ pub struct ifla_port_vsi {
     pub vsi_type_version: __u8,
     pub pad: [__u8; 3usize],
 }
-pub const IFLA_IPOIB_UNSPEC: _bindgen_ty_86 = 0;
-pub const IFLA_IPOIB_PKEY: _bindgen_ty_86 = 1;
-pub const IFLA_IPOIB_MODE: _bindgen_ty_86 = 2;
-pub const IFLA_IPOIB_UMCAST: _bindgen_ty_86 = 3;
-pub const __IFLA_IPOIB_MAX: _bindgen_ty_86 = 4;
-pub type _bindgen_ty_86 = crate::types::c_uint;
-pub const IPOIB_MODE_DATAGRAM: _bindgen_ty_87 = 0;
-pub const IPOIB_MODE_CONNECTED: _bindgen_ty_87 = 1;
-pub type _bindgen_ty_87 = crate::types::c_uint;
-pub const HSR_PROTOCOL_HSR: _bindgen_ty_88 = 0;
-pub const HSR_PROTOCOL_PRP: _bindgen_ty_88 = 1;
-pub const HSR_PROTOCOL_MAX: _bindgen_ty_88 = 2;
+pub const IFLA_IPOIB_UNSPEC: _bindgen_ty_88 = 0;
+pub const IFLA_IPOIB_PKEY: _bindgen_ty_88 = 1;
+pub const IFLA_IPOIB_MODE: _bindgen_ty_88 = 2;
+pub const IFLA_IPOIB_UMCAST: _bindgen_ty_88 = 3;
+pub const __IFLA_IPOIB_MAX: _bindgen_ty_88 = 4;
 pub type _bindgen_ty_88 = crate::types::c_uint;
-pub const IFLA_HSR_UNSPEC: _bindgen_ty_89 = 0;
-pub const IFLA_HSR_SLAVE1: _bindgen_ty_89 = 1;
-pub const IFLA_HSR_SLAVE2: _bindgen_ty_89 = 2;
-pub const IFLA_HSR_MULTICAST_SPEC: _bindgen_ty_89 = 3;
-pub const IFLA_HSR_SUPERVISION_ADDR: _bindgen_ty_89 = 4;
-pub const IFLA_HSR_SEQ_NR: _bindgen_ty_89 = 5;
-pub const IFLA_HSR_VERSION: _bindgen_ty_89 = 6;
-pub const IFLA_HSR_PROTOCOL: _bindgen_ty_89 = 7;
-pub const IFLA_HSR_INTERLINK: _bindgen_ty_89 = 8;
-pub const __IFLA_HSR_MAX: _bindgen_ty_89 = 9;
+pub const IPOIB_MODE_DATAGRAM: _bindgen_ty_89 = 0;
+pub const IPOIB_MODE_CONNECTED: _bindgen_ty_89 = 1;
 pub type _bindgen_ty_89 = crate::types::c_uint;
+pub const HSR_PROTOCOL_HSR: _bindgen_ty_90 = 0;
+pub const HSR_PROTOCOL_PRP: _bindgen_ty_90 = 1;
+pub const HSR_PROTOCOL_MAX: _bindgen_ty_90 = 2;
+pub type _bindgen_ty_90 = crate::types::c_uint;
+pub const IFLA_HSR_UNSPEC: _bindgen_ty_91 = 0;
+pub const IFLA_HSR_SLAVE1: _bindgen_ty_91 = 1;
+pub const IFLA_HSR_SLAVE2: _bindgen_ty_91 = 2;
+pub const IFLA_HSR_MULTICAST_SPEC: _bindgen_ty_91 = 3;
+pub const IFLA_HSR_SUPERVISION_ADDR: _bindgen_ty_91 = 4;
+pub const IFLA_HSR_SEQ_NR: _bindgen_ty_91 = 5;
+pub const IFLA_HSR_VERSION: _bindgen_ty_91 = 6;
+pub const IFLA_HSR_PROTOCOL: _bindgen_ty_91 = 7;
+pub const IFLA_HSR_INTERLINK: _bindgen_ty_91 = 8;
+pub const __IFLA_HSR_MAX: _bindgen_ty_91 = 9;
+pub type _bindgen_ty_91 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct if_stats_msg {
@@ -12924,92 +13056,92 @@ pub struct if_stats_msg {
     pub ifindex: __u32,
     pub filter_mask: __u32,
 }
-pub const IFLA_STATS_UNSPEC: _bindgen_ty_90 = 0;
-pub const IFLA_STATS_LINK_64: _bindgen_ty_90 = 1;
-pub const IFLA_STATS_LINK_XSTATS: _bindgen_ty_90 = 2;
-pub const IFLA_STATS_LINK_XSTATS_SLAVE: _bindgen_ty_90 = 3;
-pub const IFLA_STATS_LINK_OFFLOAD_XSTATS: _bindgen_ty_90 = 4;
-pub const IFLA_STATS_AF_SPEC: _bindgen_ty_90 = 5;
-pub const __IFLA_STATS_MAX: _bindgen_ty_90 = 6;
-pub type _bindgen_ty_90 = crate::types::c_uint;
-pub const IFLA_STATS_GETSET_UNSPEC: _bindgen_ty_91 = 0;
-pub const IFLA_STATS_GET_FILTERS: _bindgen_ty_91 = 1;
-pub const IFLA_STATS_SET_OFFLOAD_XSTATS_L3_STATS: _bindgen_ty_91 = 2;
-pub const __IFLA_STATS_GETSET_MAX: _bindgen_ty_91 = 3;
-pub type _bindgen_ty_91 = crate::types::c_uint;
-pub const LINK_XSTATS_TYPE_UNSPEC: _bindgen_ty_92 = 0;
-pub const LINK_XSTATS_TYPE_BRIDGE: _bindgen_ty_92 = 1;
-pub const LINK_XSTATS_TYPE_BOND: _bindgen_ty_92 = 2;
-pub const __LINK_XSTATS_TYPE_MAX: _bindgen_ty_92 = 3;
+pub const IFLA_STATS_UNSPEC: _bindgen_ty_92 = 0;
+pub const IFLA_STATS_LINK_64: _bindgen_ty_92 = 1;
+pub const IFLA_STATS_LINK_XSTATS: _bindgen_ty_92 = 2;
+pub const IFLA_STATS_LINK_XSTATS_SLAVE: _bindgen_ty_92 = 3;
+pub const IFLA_STATS_LINK_OFFLOAD_XSTATS: _bindgen_ty_92 = 4;
+pub const IFLA_STATS_AF_SPEC: _bindgen_ty_92 = 5;
+pub const __IFLA_STATS_MAX: _bindgen_ty_92 = 6;
 pub type _bindgen_ty_92 = crate::types::c_uint;
-pub const IFLA_OFFLOAD_XSTATS_UNSPEC: _bindgen_ty_93 = 0;
-pub const IFLA_OFFLOAD_XSTATS_CPU_HIT: _bindgen_ty_93 = 1;
-pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO: _bindgen_ty_93 = 2;
-pub const IFLA_OFFLOAD_XSTATS_L3_STATS: _bindgen_ty_93 = 3;
-pub const __IFLA_OFFLOAD_XSTATS_MAX: _bindgen_ty_93 = 4;
+pub const IFLA_STATS_GETSET_UNSPEC: _bindgen_ty_93 = 0;
+pub const IFLA_STATS_GET_FILTERS: _bindgen_ty_93 = 1;
+pub const IFLA_STATS_SET_OFFLOAD_XSTATS_L3_STATS: _bindgen_ty_93 = 2;
+pub const __IFLA_STATS_GETSET_MAX: _bindgen_ty_93 = 3;
 pub type _bindgen_ty_93 = crate::types::c_uint;
-pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_UNSPEC: _bindgen_ty_94 = 0;
-pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_REQUEST: _bindgen_ty_94 = 1;
-pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_USED: _bindgen_ty_94 = 2;
-pub const __IFLA_OFFLOAD_XSTATS_HW_S_INFO_MAX: _bindgen_ty_94 = 3;
+pub const LINK_XSTATS_TYPE_UNSPEC: _bindgen_ty_94 = 0;
+pub const LINK_XSTATS_TYPE_BRIDGE: _bindgen_ty_94 = 1;
+pub const LINK_XSTATS_TYPE_BOND: _bindgen_ty_94 = 2;
+pub const __LINK_XSTATS_TYPE_MAX: _bindgen_ty_94 = 3;
 pub type _bindgen_ty_94 = crate::types::c_uint;
-pub const XDP_ATTACHED_NONE: _bindgen_ty_95 = 0;
-pub const XDP_ATTACHED_DRV: _bindgen_ty_95 = 1;
-pub const XDP_ATTACHED_SKB: _bindgen_ty_95 = 2;
-pub const XDP_ATTACHED_HW: _bindgen_ty_95 = 3;
-pub const XDP_ATTACHED_MULTI: _bindgen_ty_95 = 4;
+pub const IFLA_OFFLOAD_XSTATS_UNSPEC: _bindgen_ty_95 = 0;
+pub const IFLA_OFFLOAD_XSTATS_CPU_HIT: _bindgen_ty_95 = 1;
+pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO: _bindgen_ty_95 = 2;
+pub const IFLA_OFFLOAD_XSTATS_L3_STATS: _bindgen_ty_95 = 3;
+pub const __IFLA_OFFLOAD_XSTATS_MAX: _bindgen_ty_95 = 4;
 pub type _bindgen_ty_95 = crate::types::c_uint;
-pub const IFLA_XDP_UNSPEC: _bindgen_ty_96 = 0;
-pub const IFLA_XDP_FD: _bindgen_ty_96 = 1;
-pub const IFLA_XDP_ATTACHED: _bindgen_ty_96 = 2;
-pub const IFLA_XDP_FLAGS: _bindgen_ty_96 = 3;
-pub const IFLA_XDP_PROG_ID: _bindgen_ty_96 = 4;
-pub const IFLA_XDP_DRV_PROG_ID: _bindgen_ty_96 = 5;
-pub const IFLA_XDP_SKB_PROG_ID: _bindgen_ty_96 = 6;
-pub const IFLA_XDP_HW_PROG_ID: _bindgen_ty_96 = 7;
-pub const IFLA_XDP_EXPECTED_FD: _bindgen_ty_96 = 8;
-pub const __IFLA_XDP_MAX: _bindgen_ty_96 = 9;
+pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_UNSPEC: _bindgen_ty_96 = 0;
+pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_REQUEST: _bindgen_ty_96 = 1;
+pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_USED: _bindgen_ty_96 = 2;
+pub const __IFLA_OFFLOAD_XSTATS_HW_S_INFO_MAX: _bindgen_ty_96 = 3;
 pub type _bindgen_ty_96 = crate::types::c_uint;
-pub const IFLA_EVENT_NONE: _bindgen_ty_97 = 0;
-pub const IFLA_EVENT_REBOOT: _bindgen_ty_97 = 1;
-pub const IFLA_EVENT_FEATURES: _bindgen_ty_97 = 2;
-pub const IFLA_EVENT_BONDING_FAILOVER: _bindgen_ty_97 = 3;
-pub const IFLA_EVENT_NOTIFY_PEERS: _bindgen_ty_97 = 4;
-pub const IFLA_EVENT_IGMP_RESEND: _bindgen_ty_97 = 5;
-pub const IFLA_EVENT_BONDING_OPTIONS: _bindgen_ty_97 = 6;
+pub const XDP_ATTACHED_NONE: _bindgen_ty_97 = 0;
+pub const XDP_ATTACHED_DRV: _bindgen_ty_97 = 1;
+pub const XDP_ATTACHED_SKB: _bindgen_ty_97 = 2;
+pub const XDP_ATTACHED_HW: _bindgen_ty_97 = 3;
+pub const XDP_ATTACHED_MULTI: _bindgen_ty_97 = 4;
 pub type _bindgen_ty_97 = crate::types::c_uint;
-pub const IFLA_TUN_UNSPEC: _bindgen_ty_98 = 0;
-pub const IFLA_TUN_OWNER: _bindgen_ty_98 = 1;
-pub const IFLA_TUN_GROUP: _bindgen_ty_98 = 2;
-pub const IFLA_TUN_TYPE: _bindgen_ty_98 = 3;
-pub const IFLA_TUN_PI: _bindgen_ty_98 = 4;
-pub const IFLA_TUN_VNET_HDR: _bindgen_ty_98 = 5;
-pub const IFLA_TUN_PERSIST: _bindgen_ty_98 = 6;
-pub const IFLA_TUN_MULTI_QUEUE: _bindgen_ty_98 = 7;
-pub const IFLA_TUN_NUM_QUEUES: _bindgen_ty_98 = 8;
-pub const IFLA_TUN_NUM_DISABLED_QUEUES: _bindgen_ty_98 = 9;
-pub const __IFLA_TUN_MAX: _bindgen_ty_98 = 10;
+pub const IFLA_XDP_UNSPEC: _bindgen_ty_98 = 0;
+pub const IFLA_XDP_FD: _bindgen_ty_98 = 1;
+pub const IFLA_XDP_ATTACHED: _bindgen_ty_98 = 2;
+pub const IFLA_XDP_FLAGS: _bindgen_ty_98 = 3;
+pub const IFLA_XDP_PROG_ID: _bindgen_ty_98 = 4;
+pub const IFLA_XDP_DRV_PROG_ID: _bindgen_ty_98 = 5;
+pub const IFLA_XDP_SKB_PROG_ID: _bindgen_ty_98 = 6;
+pub const IFLA_XDP_HW_PROG_ID: _bindgen_ty_98 = 7;
+pub const IFLA_XDP_EXPECTED_FD: _bindgen_ty_98 = 8;
+pub const __IFLA_XDP_MAX: _bindgen_ty_98 = 9;
 pub type _bindgen_ty_98 = crate::types::c_uint;
-pub const IFLA_RMNET_UNSPEC: _bindgen_ty_99 = 0;
-pub const IFLA_RMNET_MUX_ID: _bindgen_ty_99 = 1;
-pub const IFLA_RMNET_FLAGS: _bindgen_ty_99 = 2;
-pub const __IFLA_RMNET_MAX: _bindgen_ty_99 = 3;
+pub const IFLA_EVENT_NONE: _bindgen_ty_99 = 0;
+pub const IFLA_EVENT_REBOOT: _bindgen_ty_99 = 1;
+pub const IFLA_EVENT_FEATURES: _bindgen_ty_99 = 2;
+pub const IFLA_EVENT_BONDING_FAILOVER: _bindgen_ty_99 = 3;
+pub const IFLA_EVENT_NOTIFY_PEERS: _bindgen_ty_99 = 4;
+pub const IFLA_EVENT_IGMP_RESEND: _bindgen_ty_99 = 5;
+pub const IFLA_EVENT_BONDING_OPTIONS: _bindgen_ty_99 = 6;
 pub type _bindgen_ty_99 = crate::types::c_uint;
+pub const IFLA_TUN_UNSPEC: _bindgen_ty_100 = 0;
+pub const IFLA_TUN_OWNER: _bindgen_ty_100 = 1;
+pub const IFLA_TUN_GROUP: _bindgen_ty_100 = 2;
+pub const IFLA_TUN_TYPE: _bindgen_ty_100 = 3;
+pub const IFLA_TUN_PI: _bindgen_ty_100 = 4;
+pub const IFLA_TUN_VNET_HDR: _bindgen_ty_100 = 5;
+pub const IFLA_TUN_PERSIST: _bindgen_ty_100 = 6;
+pub const IFLA_TUN_MULTI_QUEUE: _bindgen_ty_100 = 7;
+pub const IFLA_TUN_NUM_QUEUES: _bindgen_ty_100 = 8;
+pub const IFLA_TUN_NUM_DISABLED_QUEUES: _bindgen_ty_100 = 9;
+pub const __IFLA_TUN_MAX: _bindgen_ty_100 = 10;
+pub type _bindgen_ty_100 = crate::types::c_uint;
+pub const IFLA_RMNET_UNSPEC: _bindgen_ty_101 = 0;
+pub const IFLA_RMNET_MUX_ID: _bindgen_ty_101 = 1;
+pub const IFLA_RMNET_FLAGS: _bindgen_ty_101 = 2;
+pub const __IFLA_RMNET_MAX: _bindgen_ty_101 = 3;
+pub type _bindgen_ty_101 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_rmnet_flags {
     pub flags: __u32,
     pub mask: __u32,
 }
-pub const IFLA_MCTP_UNSPEC: _bindgen_ty_100 = 0;
-pub const IFLA_MCTP_NET: _bindgen_ty_100 = 1;
-pub const __IFLA_MCTP_MAX: _bindgen_ty_100 = 2;
-pub type _bindgen_ty_100 = crate::types::c_uint;
-pub const IFLA_DSA_UNSPEC: _bindgen_ty_101 = 0;
-pub const IFLA_DSA_CONDUIT: _bindgen_ty_101 = 1;
-pub const IFLA_DSA_MASTER: _bindgen_ty_101 = 1;
-pub const __IFLA_DSA_MAX: _bindgen_ty_101 = 2;
-pub type _bindgen_ty_101 = crate::types::c_uint;
+pub const IFLA_MCTP_UNSPEC: _bindgen_ty_102 = 0;
+pub const IFLA_MCTP_NET: _bindgen_ty_102 = 1;
+pub const __IFLA_MCTP_MAX: _bindgen_ty_102 = 2;
+pub type _bindgen_ty_102 = crate::types::c_uint;
+pub const IFLA_DSA_UNSPEC: _bindgen_ty_103 = 0;
+pub const IFLA_DSA_CONDUIT: _bindgen_ty_103 = 1;
+pub const IFLA_DSA_MASTER: _bindgen_ty_103 = 1;
+pub const __IFLA_DSA_MAX: _bindgen_ty_103 = 2;
+pub type _bindgen_ty_103 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifaddrmsg {
@@ -13019,20 +13151,20 @@ pub struct ifaddrmsg {
     pub ifa_scope: __u8,
     pub ifa_index: __u32,
 }
-pub const IFA_UNSPEC: _bindgen_ty_102 = 0;
-pub const IFA_ADDRESS: _bindgen_ty_102 = 1;
-pub const IFA_LOCAL: _bindgen_ty_102 = 2;
-pub const IFA_LABEL: _bindgen_ty_102 = 3;
-pub const IFA_BROADCAST: _bindgen_ty_102 = 4;
-pub const IFA_ANYCAST: _bindgen_ty_102 = 5;
-pub const IFA_CACHEINFO: _bindgen_ty_102 = 6;
-pub const IFA_MULTICAST: _bindgen_ty_102 = 7;
-pub const IFA_FLAGS: _bindgen_ty_102 = 8;
-pub const IFA_RT_PRIORITY: _bindgen_ty_102 = 9;
-pub const IFA_TARGET_NETNSID: _bindgen_ty_102 = 10;
-pub const IFA_PROTO: _bindgen_ty_102 = 11;
-pub const __IFA_MAX: _bindgen_ty_102 = 12;
-pub type _bindgen_ty_102 = crate::types::c_uint;
+pub const IFA_UNSPEC: _bindgen_ty_104 = 0;
+pub const IFA_ADDRESS: _bindgen_ty_104 = 1;
+pub const IFA_LOCAL: _bindgen_ty_104 = 2;
+pub const IFA_LABEL: _bindgen_ty_104 = 3;
+pub const IFA_BROADCAST: _bindgen_ty_104 = 4;
+pub const IFA_ANYCAST: _bindgen_ty_104 = 5;
+pub const IFA_CACHEINFO: _bindgen_ty_104 = 6;
+pub const IFA_MULTICAST: _bindgen_ty_104 = 7;
+pub const IFA_FLAGS: _bindgen_ty_104 = 8;
+pub const IFA_RT_PRIORITY: _bindgen_ty_104 = 9;
+pub const IFA_TARGET_NETNSID: _bindgen_ty_104 = 10;
+pub const IFA_PROTO: _bindgen_ty_104 = 11;
+pub const __IFA_MAX: _bindgen_ty_104 = 12;
+pub type _bindgen_ty_104 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifa_cacheinfo {
@@ -13052,26 +13184,26 @@ pub struct ndmsg {
     pub ndm_flags: __u8,
     pub ndm_type: __u8,
 }
-pub const NDA_UNSPEC: _bindgen_ty_103 = 0;
-pub const NDA_DST: _bindgen_ty_103 = 1;
-pub const NDA_LLADDR: _bindgen_ty_103 = 2;
-pub const NDA_CACHEINFO: _bindgen_ty_103 = 3;
-pub const NDA_PROBES: _bindgen_ty_103 = 4;
-pub const NDA_VLAN: _bindgen_ty_103 = 5;
-pub const NDA_PORT: _bindgen_ty_103 = 6;
-pub const NDA_VNI: _bindgen_ty_103 = 7;
-pub const NDA_IFINDEX: _bindgen_ty_103 = 8;
-pub const NDA_MASTER: _bindgen_ty_103 = 9;
-pub const NDA_LINK_NETNSID: _bindgen_ty_103 = 10;
-pub const NDA_SRC_VNI: _bindgen_ty_103 = 11;
-pub const NDA_PROTOCOL: _bindgen_ty_103 = 12;
-pub const NDA_NH_ID: _bindgen_ty_103 = 13;
-pub const NDA_FDB_EXT_ATTRS: _bindgen_ty_103 = 14;
-pub const NDA_FLAGS_EXT: _bindgen_ty_103 = 15;
-pub const NDA_NDM_STATE_MASK: _bindgen_ty_103 = 16;
-pub const NDA_NDM_FLAGS_MASK: _bindgen_ty_103 = 17;
-pub const __NDA_MAX: _bindgen_ty_103 = 18;
-pub type _bindgen_ty_103 = crate::types::c_uint;
+pub const NDA_UNSPEC: _bindgen_ty_105 = 0;
+pub const NDA_DST: _bindgen_ty_105 = 1;
+pub const NDA_LLADDR: _bindgen_ty_105 = 2;
+pub const NDA_CACHEINFO: _bindgen_ty_105 = 3;
+pub const NDA_PROBES: _bindgen_ty_105 = 4;
+pub const NDA_VLAN: _bindgen_ty_105 = 5;
+pub const NDA_PORT: _bindgen_ty_105 = 6;
+pub const NDA_VNI: _bindgen_ty_105 = 7;
+pub const NDA_IFINDEX: _bindgen_ty_105 = 8;
+pub const NDA_MASTER: _bindgen_ty_105 = 9;
+pub const NDA_LINK_NETNSID: _bindgen_ty_105 = 10;
+pub const NDA_SRC_VNI: _bindgen_ty_105 = 11;
+pub const NDA_PROTOCOL: _bindgen_ty_105 = 12;
+pub const NDA_NH_ID: _bindgen_ty_105 = 13;
+pub const NDA_FDB_EXT_ATTRS: _bindgen_ty_105 = 14;
+pub const NDA_FLAGS_EXT: _bindgen_ty_105 = 15;
+pub const NDA_NDM_STATE_MASK: _bindgen_ty_105 = 16;
+pub const NDA_NDM_FLAGS_MASK: _bindgen_ty_105 = 17;
+pub const __NDA_MAX: _bindgen_ty_105 = 18;
+pub type _bindgen_ty_105 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct nda_cacheinfo {
@@ -13095,28 +13227,28 @@ pub struct ndt_stats {
     pub ndts_forced_gc_runs: __u64,
     pub ndts_table_fulls: __u64,
 }
-pub const NDTPA_UNSPEC: _bindgen_ty_104 = 0;
-pub const NDTPA_IFINDEX: _bindgen_ty_104 = 1;
-pub const NDTPA_REFCNT: _bindgen_ty_104 = 2;
-pub const NDTPA_REACHABLE_TIME: _bindgen_ty_104 = 3;
-pub const NDTPA_BASE_REACHABLE_TIME: _bindgen_ty_104 = 4;
-pub const NDTPA_RETRANS_TIME: _bindgen_ty_104 = 5;
-pub const NDTPA_GC_STALETIME: _bindgen_ty_104 = 6;
-pub const NDTPA_DELAY_PROBE_TIME: _bindgen_ty_104 = 7;
-pub const NDTPA_QUEUE_LEN: _bindgen_ty_104 = 8;
-pub const NDTPA_APP_PROBES: _bindgen_ty_104 = 9;
-pub const NDTPA_UCAST_PROBES: _bindgen_ty_104 = 10;
-pub const NDTPA_MCAST_PROBES: _bindgen_ty_104 = 11;
-pub const NDTPA_ANYCAST_DELAY: _bindgen_ty_104 = 12;
-pub const NDTPA_PROXY_DELAY: _bindgen_ty_104 = 13;
-pub const NDTPA_PROXY_QLEN: _bindgen_ty_104 = 14;
-pub const NDTPA_LOCKTIME: _bindgen_ty_104 = 15;
-pub const NDTPA_QUEUE_LENBYTES: _bindgen_ty_104 = 16;
-pub const NDTPA_MCAST_REPROBES: _bindgen_ty_104 = 17;
-pub const NDTPA_PAD: _bindgen_ty_104 = 18;
-pub const NDTPA_INTERVAL_PROBE_TIME_MS: _bindgen_ty_104 = 19;
-pub const __NDTPA_MAX: _bindgen_ty_104 = 20;
-pub type _bindgen_ty_104 = crate::types::c_uint;
+pub const NDTPA_UNSPEC: _bindgen_ty_106 = 0;
+pub const NDTPA_IFINDEX: _bindgen_ty_106 = 1;
+pub const NDTPA_REFCNT: _bindgen_ty_106 = 2;
+pub const NDTPA_REACHABLE_TIME: _bindgen_ty_106 = 3;
+pub const NDTPA_BASE_REACHABLE_TIME: _bindgen_ty_106 = 4;
+pub const NDTPA_RETRANS_TIME: _bindgen_ty_106 = 5;
+pub const NDTPA_GC_STALETIME: _bindgen_ty_106 = 6;
+pub const NDTPA_DELAY_PROBE_TIME: _bindgen_ty_106 = 7;
+pub const NDTPA_QUEUE_LEN: _bindgen_ty_106 = 8;
+pub const NDTPA_APP_PROBES: _bindgen_ty_106 = 9;
+pub const NDTPA_UCAST_PROBES: _bindgen_ty_106 = 10;
+pub const NDTPA_MCAST_PROBES: _bindgen_ty_106 = 11;
+pub const NDTPA_ANYCAST_DELAY: _bindgen_ty_106 = 12;
+pub const NDTPA_PROXY_DELAY: _bindgen_ty_106 = 13;
+pub const NDTPA_PROXY_QLEN: _bindgen_ty_106 = 14;
+pub const NDTPA_LOCKTIME: _bindgen_ty_106 = 15;
+pub const NDTPA_QUEUE_LENBYTES: _bindgen_ty_106 = 16;
+pub const NDTPA_MCAST_REPROBES: _bindgen_ty_106 = 17;
+pub const NDTPA_PAD: _bindgen_ty_106 = 18;
+pub const NDTPA_INTERVAL_PROBE_TIME_MS: _bindgen_ty_106 = 19;
+pub const __NDTPA_MAX: _bindgen_ty_106 = 20;
+pub type _bindgen_ty_106 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ndtmsg {
@@ -13137,100 +13269,100 @@ pub struct ndt_config {
     pub ndtc_hash_chain_gc: __u32,
     pub ndtc_proxy_qlen: __u32,
 }
-pub const NDTA_UNSPEC: _bindgen_ty_105 = 0;
-pub const NDTA_NAME: _bindgen_ty_105 = 1;
-pub const NDTA_THRESH1: _bindgen_ty_105 = 2;
-pub const NDTA_THRESH2: _bindgen_ty_105 = 3;
-pub const NDTA_THRESH3: _bindgen_ty_105 = 4;
-pub const NDTA_CONFIG: _bindgen_ty_105 = 5;
-pub const NDTA_PARMS: _bindgen_ty_105 = 6;
-pub const NDTA_STATS: _bindgen_ty_105 = 7;
-pub const NDTA_GC_INTERVAL: _bindgen_ty_105 = 8;
-pub const NDTA_PAD: _bindgen_ty_105 = 9;
-pub const __NDTA_MAX: _bindgen_ty_105 = 10;
-pub type _bindgen_ty_105 = crate::types::c_uint;
-pub const FDB_NOTIFY_BIT: _bindgen_ty_106 = 1;
-pub const FDB_NOTIFY_INACTIVE_BIT: _bindgen_ty_106 = 2;
-pub type _bindgen_ty_106 = crate::types::c_uint;
-pub const NFEA_UNSPEC: _bindgen_ty_107 = 0;
-pub const NFEA_ACTIVITY_NOTIFY: _bindgen_ty_107 = 1;
-pub const NFEA_DONT_REFRESH: _bindgen_ty_107 = 2;
-pub const __NFEA_MAX: _bindgen_ty_107 = 3;
+pub const NDTA_UNSPEC: _bindgen_ty_107 = 0;
+pub const NDTA_NAME: _bindgen_ty_107 = 1;
+pub const NDTA_THRESH1: _bindgen_ty_107 = 2;
+pub const NDTA_THRESH2: _bindgen_ty_107 = 3;
+pub const NDTA_THRESH3: _bindgen_ty_107 = 4;
+pub const NDTA_CONFIG: _bindgen_ty_107 = 5;
+pub const NDTA_PARMS: _bindgen_ty_107 = 6;
+pub const NDTA_STATS: _bindgen_ty_107 = 7;
+pub const NDTA_GC_INTERVAL: _bindgen_ty_107 = 8;
+pub const NDTA_PAD: _bindgen_ty_107 = 9;
+pub const __NDTA_MAX: _bindgen_ty_107 = 10;
 pub type _bindgen_ty_107 = crate::types::c_uint;
-pub const RTM_BASE: _bindgen_ty_108 = 16;
-pub const RTM_NEWLINK: _bindgen_ty_108 = 16;
-pub const RTM_DELLINK: _bindgen_ty_108 = 17;
-pub const RTM_GETLINK: _bindgen_ty_108 = 18;
-pub const RTM_SETLINK: _bindgen_ty_108 = 19;
-pub const RTM_NEWADDR: _bindgen_ty_108 = 20;
-pub const RTM_DELADDR: _bindgen_ty_108 = 21;
-pub const RTM_GETADDR: _bindgen_ty_108 = 22;
-pub const RTM_NEWROUTE: _bindgen_ty_108 = 24;
-pub const RTM_DELROUTE: _bindgen_ty_108 = 25;
-pub const RTM_GETROUTE: _bindgen_ty_108 = 26;
-pub const RTM_NEWNEIGH: _bindgen_ty_108 = 28;
-pub const RTM_DELNEIGH: _bindgen_ty_108 = 29;
-pub const RTM_GETNEIGH: _bindgen_ty_108 = 30;
-pub const RTM_NEWRULE: _bindgen_ty_108 = 32;
-pub const RTM_DELRULE: _bindgen_ty_108 = 33;
-pub const RTM_GETRULE: _bindgen_ty_108 = 34;
-pub const RTM_NEWQDISC: _bindgen_ty_108 = 36;
-pub const RTM_DELQDISC: _bindgen_ty_108 = 37;
-pub const RTM_GETQDISC: _bindgen_ty_108 = 38;
-pub const RTM_NEWTCLASS: _bindgen_ty_108 = 40;
-pub const RTM_DELTCLASS: _bindgen_ty_108 = 41;
-pub const RTM_GETTCLASS: _bindgen_ty_108 = 42;
-pub const RTM_NEWTFILTER: _bindgen_ty_108 = 44;
-pub const RTM_DELTFILTER: _bindgen_ty_108 = 45;
-pub const RTM_GETTFILTER: _bindgen_ty_108 = 46;
-pub const RTM_NEWACTION: _bindgen_ty_108 = 48;
-pub const RTM_DELACTION: _bindgen_ty_108 = 49;
-pub const RTM_GETACTION: _bindgen_ty_108 = 50;
-pub const RTM_NEWPREFIX: _bindgen_ty_108 = 52;
-pub const RTM_GETMULTICAST: _bindgen_ty_108 = 58;
-pub const RTM_GETANYCAST: _bindgen_ty_108 = 62;
-pub const RTM_NEWNEIGHTBL: _bindgen_ty_108 = 64;
-pub const RTM_GETNEIGHTBL: _bindgen_ty_108 = 66;
-pub const RTM_SETNEIGHTBL: _bindgen_ty_108 = 67;
-pub const RTM_NEWNDUSEROPT: _bindgen_ty_108 = 68;
-pub const RTM_NEWADDRLABEL: _bindgen_ty_108 = 72;
-pub const RTM_DELADDRLABEL: _bindgen_ty_108 = 73;
-pub const RTM_GETADDRLABEL: _bindgen_ty_108 = 74;
-pub const RTM_GETDCB: _bindgen_ty_108 = 78;
-pub const RTM_SETDCB: _bindgen_ty_108 = 79;
-pub const RTM_NEWNETCONF: _bindgen_ty_108 = 80;
-pub const RTM_DELNETCONF: _bindgen_ty_108 = 81;
-pub const RTM_GETNETCONF: _bindgen_ty_108 = 82;
-pub const RTM_NEWMDB: _bindgen_ty_108 = 84;
-pub const RTM_DELMDB: _bindgen_ty_108 = 85;
-pub const RTM_GETMDB: _bindgen_ty_108 = 86;
-pub const RTM_NEWNSID: _bindgen_ty_108 = 88;
-pub const RTM_DELNSID: _bindgen_ty_108 = 89;
-pub const RTM_GETNSID: _bindgen_ty_108 = 90;
-pub const RTM_NEWSTATS: _bindgen_ty_108 = 92;
-pub const RTM_GETSTATS: _bindgen_ty_108 = 94;
-pub const RTM_SETSTATS: _bindgen_ty_108 = 95;
-pub const RTM_NEWCACHEREPORT: _bindgen_ty_108 = 96;
-pub const RTM_NEWCHAIN: _bindgen_ty_108 = 100;
-pub const RTM_DELCHAIN: _bindgen_ty_108 = 101;
-pub const RTM_GETCHAIN: _bindgen_ty_108 = 102;
-pub const RTM_NEWNEXTHOP: _bindgen_ty_108 = 104;
-pub const RTM_DELNEXTHOP: _bindgen_ty_108 = 105;
-pub const RTM_GETNEXTHOP: _bindgen_ty_108 = 106;
-pub const RTM_NEWLINKPROP: _bindgen_ty_108 = 108;
-pub const RTM_DELLINKPROP: _bindgen_ty_108 = 109;
-pub const RTM_GETLINKPROP: _bindgen_ty_108 = 110;
-pub const RTM_NEWVLAN: _bindgen_ty_108 = 112;
-pub const RTM_DELVLAN: _bindgen_ty_108 = 113;
-pub const RTM_GETVLAN: _bindgen_ty_108 = 114;
-pub const RTM_NEWNEXTHOPBUCKET: _bindgen_ty_108 = 116;
-pub const RTM_DELNEXTHOPBUCKET: _bindgen_ty_108 = 117;
-pub const RTM_GETNEXTHOPBUCKET: _bindgen_ty_108 = 118;
-pub const RTM_NEWTUNNEL: _bindgen_ty_108 = 120;
-pub const RTM_DELTUNNEL: _bindgen_ty_108 = 121;
-pub const RTM_GETTUNNEL: _bindgen_ty_108 = 122;
-pub const __RTM_MAX: _bindgen_ty_108 = 123;
+pub const FDB_NOTIFY_BIT: _bindgen_ty_108 = 1;
+pub const FDB_NOTIFY_INACTIVE_BIT: _bindgen_ty_108 = 2;
 pub type _bindgen_ty_108 = crate::types::c_uint;
+pub const NFEA_UNSPEC: _bindgen_ty_109 = 0;
+pub const NFEA_ACTIVITY_NOTIFY: _bindgen_ty_109 = 1;
+pub const NFEA_DONT_REFRESH: _bindgen_ty_109 = 2;
+pub const __NFEA_MAX: _bindgen_ty_109 = 3;
+pub type _bindgen_ty_109 = crate::types::c_uint;
+pub const RTM_BASE: _bindgen_ty_110 = 16;
+pub const RTM_NEWLINK: _bindgen_ty_110 = 16;
+pub const RTM_DELLINK: _bindgen_ty_110 = 17;
+pub const RTM_GETLINK: _bindgen_ty_110 = 18;
+pub const RTM_SETLINK: _bindgen_ty_110 = 19;
+pub const RTM_NEWADDR: _bindgen_ty_110 = 20;
+pub const RTM_DELADDR: _bindgen_ty_110 = 21;
+pub const RTM_GETADDR: _bindgen_ty_110 = 22;
+pub const RTM_NEWROUTE: _bindgen_ty_110 = 24;
+pub const RTM_DELROUTE: _bindgen_ty_110 = 25;
+pub const RTM_GETROUTE: _bindgen_ty_110 = 26;
+pub const RTM_NEWNEIGH: _bindgen_ty_110 = 28;
+pub const RTM_DELNEIGH: _bindgen_ty_110 = 29;
+pub const RTM_GETNEIGH: _bindgen_ty_110 = 30;
+pub const RTM_NEWRULE: _bindgen_ty_110 = 32;
+pub const RTM_DELRULE: _bindgen_ty_110 = 33;
+pub const RTM_GETRULE: _bindgen_ty_110 = 34;
+pub const RTM_NEWQDISC: _bindgen_ty_110 = 36;
+pub const RTM_DELQDISC: _bindgen_ty_110 = 37;
+pub const RTM_GETQDISC: _bindgen_ty_110 = 38;
+pub const RTM_NEWTCLASS: _bindgen_ty_110 = 40;
+pub const RTM_DELTCLASS: _bindgen_ty_110 = 41;
+pub const RTM_GETTCLASS: _bindgen_ty_110 = 42;
+pub const RTM_NEWTFILTER: _bindgen_ty_110 = 44;
+pub const RTM_DELTFILTER: _bindgen_ty_110 = 45;
+pub const RTM_GETTFILTER: _bindgen_ty_110 = 46;
+pub const RTM_NEWACTION: _bindgen_ty_110 = 48;
+pub const RTM_DELACTION: _bindgen_ty_110 = 49;
+pub const RTM_GETACTION: _bindgen_ty_110 = 50;
+pub const RTM_NEWPREFIX: _bindgen_ty_110 = 52;
+pub const RTM_GETMULTICAST: _bindgen_ty_110 = 58;
+pub const RTM_GETANYCAST: _bindgen_ty_110 = 62;
+pub const RTM_NEWNEIGHTBL: _bindgen_ty_110 = 64;
+pub const RTM_GETNEIGHTBL: _bindgen_ty_110 = 66;
+pub const RTM_SETNEIGHTBL: _bindgen_ty_110 = 67;
+pub const RTM_NEWNDUSEROPT: _bindgen_ty_110 = 68;
+pub const RTM_NEWADDRLABEL: _bindgen_ty_110 = 72;
+pub const RTM_DELADDRLABEL: _bindgen_ty_110 = 73;
+pub const RTM_GETADDRLABEL: _bindgen_ty_110 = 74;
+pub const RTM_GETDCB: _bindgen_ty_110 = 78;
+pub const RTM_SETDCB: _bindgen_ty_110 = 79;
+pub const RTM_NEWNETCONF: _bindgen_ty_110 = 80;
+pub const RTM_DELNETCONF: _bindgen_ty_110 = 81;
+pub const RTM_GETNETCONF: _bindgen_ty_110 = 82;
+pub const RTM_NEWMDB: _bindgen_ty_110 = 84;
+pub const RTM_DELMDB: _bindgen_ty_110 = 85;
+pub const RTM_GETMDB: _bindgen_ty_110 = 86;
+pub const RTM_NEWNSID: _bindgen_ty_110 = 88;
+pub const RTM_DELNSID: _bindgen_ty_110 = 89;
+pub const RTM_GETNSID: _bindgen_ty_110 = 90;
+pub const RTM_NEWSTATS: _bindgen_ty_110 = 92;
+pub const RTM_GETSTATS: _bindgen_ty_110 = 94;
+pub const RTM_SETSTATS: _bindgen_ty_110 = 95;
+pub const RTM_NEWCACHEREPORT: _bindgen_ty_110 = 96;
+pub const RTM_NEWCHAIN: _bindgen_ty_110 = 100;
+pub const RTM_DELCHAIN: _bindgen_ty_110 = 101;
+pub const RTM_GETCHAIN: _bindgen_ty_110 = 102;
+pub const RTM_NEWNEXTHOP: _bindgen_ty_110 = 104;
+pub const RTM_DELNEXTHOP: _bindgen_ty_110 = 105;
+pub const RTM_GETNEXTHOP: _bindgen_ty_110 = 106;
+pub const RTM_NEWLINKPROP: _bindgen_ty_110 = 108;
+pub const RTM_DELLINKPROP: _bindgen_ty_110 = 109;
+pub const RTM_GETLINKPROP: _bindgen_ty_110 = 110;
+pub const RTM_NEWVLAN: _bindgen_ty_110 = 112;
+pub const RTM_DELVLAN: _bindgen_ty_110 = 113;
+pub const RTM_GETVLAN: _bindgen_ty_110 = 114;
+pub const RTM_NEWNEXTHOPBUCKET: _bindgen_ty_110 = 116;
+pub const RTM_DELNEXTHOPBUCKET: _bindgen_ty_110 = 117;
+pub const RTM_GETNEXTHOPBUCKET: _bindgen_ty_110 = 118;
+pub const RTM_NEWTUNNEL: _bindgen_ty_110 = 120;
+pub const RTM_DELTUNNEL: _bindgen_ty_110 = 121;
+pub const RTM_GETTUNNEL: _bindgen_ty_110 = 122;
+pub const __RTM_MAX: _bindgen_ty_110 = 123;
+pub type _bindgen_ty_110 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct rtattr {
@@ -13250,20 +13382,20 @@ pub struct rtmsg {
     pub rtm_type: crate::types::c_uchar,
     pub rtm_flags: crate::types::c_uint,
 }
-pub const RTN_UNSPEC: _bindgen_ty_109 = 0;
-pub const RTN_UNICAST: _bindgen_ty_109 = 1;
-pub const RTN_LOCAL: _bindgen_ty_109 = 2;
-pub const RTN_BROADCAST: _bindgen_ty_109 = 3;
-pub const RTN_ANYCAST: _bindgen_ty_109 = 4;
-pub const RTN_MULTICAST: _bindgen_ty_109 = 5;
-pub const RTN_BLACKHOLE: _bindgen_ty_109 = 6;
-pub const RTN_UNREACHABLE: _bindgen_ty_109 = 7;
-pub const RTN_PROHIBIT: _bindgen_ty_109 = 8;
-pub const RTN_THROW: _bindgen_ty_109 = 9;
-pub const RTN_NAT: _bindgen_ty_109 = 10;
-pub const RTN_XRESOLVE: _bindgen_ty_109 = 11;
-pub const __RTN_MAX: _bindgen_ty_109 = 12;
-pub type _bindgen_ty_109 = crate::types::c_uint;
+pub const RTN_UNSPEC: _bindgen_ty_111 = 0;
+pub const RTN_UNICAST: _bindgen_ty_111 = 1;
+pub const RTN_LOCAL: _bindgen_ty_111 = 2;
+pub const RTN_BROADCAST: _bindgen_ty_111 = 3;
+pub const RTN_ANYCAST: _bindgen_ty_111 = 4;
+pub const RTN_MULTICAST: _bindgen_ty_111 = 5;
+pub const RTN_BLACKHOLE: _bindgen_ty_111 = 6;
+pub const RTN_UNREACHABLE: _bindgen_ty_111 = 7;
+pub const RTN_PROHIBIT: _bindgen_ty_111 = 8;
+pub const RTN_THROW: _bindgen_ty_111 = 9;
+pub const RTN_NAT: _bindgen_ty_111 = 10;
+pub const RTN_XRESOLVE: _bindgen_ty_111 = 11;
+pub const __RTN_MAX: _bindgen_ty_111 = 12;
+pub type _bindgen_ty_111 = crate::types::c_uint;
 pub const rt_scope_t_RT_SCOPE_UNIVERSE: rt_scope_t = 0;
 pub const rt_scope_t_RT_SCOPE_SITE: rt_scope_t = 200;
 pub const rt_scope_t_RT_SCOPE_LINK: rt_scope_t = 253;
@@ -13336,26 +13468,26 @@ pub struct rta_cacheinfo {
     pub rta_ts: __u32,
     pub rta_tsage: __u32,
 }
-pub const RTAX_UNSPEC: _bindgen_ty_110 = 0;
-pub const RTAX_LOCK: _bindgen_ty_110 = 1;
-pub const RTAX_MTU: _bindgen_ty_110 = 2;
-pub const RTAX_WINDOW: _bindgen_ty_110 = 3;
-pub const RTAX_RTT: _bindgen_ty_110 = 4;
-pub const RTAX_RTTVAR: _bindgen_ty_110 = 5;
-pub const RTAX_SSTHRESH: _bindgen_ty_110 = 6;
-pub const RTAX_CWND: _bindgen_ty_110 = 7;
-pub const RTAX_ADVMSS: _bindgen_ty_110 = 8;
-pub const RTAX_REORDERING: _bindgen_ty_110 = 9;
-pub const RTAX_HOPLIMIT: _bindgen_ty_110 = 10;
-pub const RTAX_INITCWND: _bindgen_ty_110 = 11;
-pub const RTAX_FEATURES: _bindgen_ty_110 = 12;
-pub const RTAX_RTO_MIN: _bindgen_ty_110 = 13;
-pub const RTAX_INITRWND: _bindgen_ty_110 = 14;
-pub const RTAX_QUICKACK: _bindgen_ty_110 = 15;
-pub const RTAX_CC_ALGO: _bindgen_ty_110 = 16;
-pub const RTAX_FASTOPEN_NO_COOKIE: _bindgen_ty_110 = 17;
-pub const __RTAX_MAX: _bindgen_ty_110 = 18;
-pub type _bindgen_ty_110 = crate::types::c_uint;
+pub const RTAX_UNSPEC: _bindgen_ty_112 = 0;
+pub const RTAX_LOCK: _bindgen_ty_112 = 1;
+pub const RTAX_MTU: _bindgen_ty_112 = 2;
+pub const RTAX_WINDOW: _bindgen_ty_112 = 3;
+pub const RTAX_RTT: _bindgen_ty_112 = 4;
+pub const RTAX_RTTVAR: _bindgen_ty_112 = 5;
+pub const RTAX_SSTHRESH: _bindgen_ty_112 = 6;
+pub const RTAX_CWND: _bindgen_ty_112 = 7;
+pub const RTAX_ADVMSS: _bindgen_ty_112 = 8;
+pub const RTAX_REORDERING: _bindgen_ty_112 = 9;
+pub const RTAX_HOPLIMIT: _bindgen_ty_112 = 10;
+pub const RTAX_INITCWND: _bindgen_ty_112 = 11;
+pub const RTAX_FEATURES: _bindgen_ty_112 = 12;
+pub const RTAX_RTO_MIN: _bindgen_ty_112 = 13;
+pub const RTAX_INITRWND: _bindgen_ty_112 = 14;
+pub const RTAX_QUICKACK: _bindgen_ty_112 = 15;
+pub const RTAX_CC_ALGO: _bindgen_ty_112 = 16;
+pub const RTAX_FASTOPEN_NO_COOKIE: _bindgen_ty_112 = 17;
+pub const __RTAX_MAX: _bindgen_ty_112 = 18;
+pub type _bindgen_ty_112 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct rta_session {
@@ -13436,11 +13568,11 @@ pub struct prefixmsg {
     pub prefix_flags: crate::types::c_uchar,
     pub prefix_pad3: crate::types::c_uchar,
 }
-pub const PREFIX_UNSPEC: _bindgen_ty_111 = 0;
-pub const PREFIX_ADDRESS: _bindgen_ty_111 = 1;
-pub const PREFIX_CACHEINFO: _bindgen_ty_111 = 2;
-pub const __PREFIX_MAX: _bindgen_ty_111 = 3;
-pub type _bindgen_ty_111 = crate::types::c_uint;
+pub const PREFIX_UNSPEC: _bindgen_ty_113 = 0;
+pub const PREFIX_ADDRESS: _bindgen_ty_113 = 1;
+pub const PREFIX_CACHEINFO: _bindgen_ty_113 = 2;
+pub const __PREFIX_MAX: _bindgen_ty_113 = 3;
+pub type _bindgen_ty_113 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct prefix_cacheinfo {
@@ -13458,25 +13590,25 @@ pub struct tcmsg {
     pub tcm_parent: __u32,
     pub tcm_info: __u32,
 }
-pub const TCA_UNSPEC: _bindgen_ty_112 = 0;
-pub const TCA_KIND: _bindgen_ty_112 = 1;
-pub const TCA_OPTIONS: _bindgen_ty_112 = 2;
-pub const TCA_STATS: _bindgen_ty_112 = 3;
-pub const TCA_XSTATS: _bindgen_ty_112 = 4;
-pub const TCA_RATE: _bindgen_ty_112 = 5;
-pub const TCA_FCNT: _bindgen_ty_112 = 6;
-pub const TCA_STATS2: _bindgen_ty_112 = 7;
-pub const TCA_STAB: _bindgen_ty_112 = 8;
-pub const TCA_PAD: _bindgen_ty_112 = 9;
-pub const TCA_DUMP_INVISIBLE: _bindgen_ty_112 = 10;
-pub const TCA_CHAIN: _bindgen_ty_112 = 11;
-pub const TCA_HW_OFFLOAD: _bindgen_ty_112 = 12;
-pub const TCA_INGRESS_BLOCK: _bindgen_ty_112 = 13;
-pub const TCA_EGRESS_BLOCK: _bindgen_ty_112 = 14;
-pub const TCA_DUMP_FLAGS: _bindgen_ty_112 = 15;
-pub const TCA_EXT_WARN_MSG: _bindgen_ty_112 = 16;
-pub const __TCA_MAX: _bindgen_ty_112 = 17;
-pub type _bindgen_ty_112 = crate::types::c_uint;
+pub const TCA_UNSPEC: _bindgen_ty_114 = 0;
+pub const TCA_KIND: _bindgen_ty_114 = 1;
+pub const TCA_OPTIONS: _bindgen_ty_114 = 2;
+pub const TCA_STATS: _bindgen_ty_114 = 3;
+pub const TCA_XSTATS: _bindgen_ty_114 = 4;
+pub const TCA_RATE: _bindgen_ty_114 = 5;
+pub const TCA_FCNT: _bindgen_ty_114 = 6;
+pub const TCA_STATS2: _bindgen_ty_114 = 7;
+pub const TCA_STAB: _bindgen_ty_114 = 8;
+pub const TCA_PAD: _bindgen_ty_114 = 9;
+pub const TCA_DUMP_INVISIBLE: _bindgen_ty_114 = 10;
+pub const TCA_CHAIN: _bindgen_ty_114 = 11;
+pub const TCA_HW_OFFLOAD: _bindgen_ty_114 = 12;
+pub const TCA_INGRESS_BLOCK: _bindgen_ty_114 = 13;
+pub const TCA_EGRESS_BLOCK: _bindgen_ty_114 = 14;
+pub const TCA_DUMP_FLAGS: _bindgen_ty_114 = 15;
+pub const TCA_EXT_WARN_MSG: _bindgen_ty_114 = 16;
+pub const __TCA_MAX: _bindgen_ty_114 = 17;
+pub type _bindgen_ty_114 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct nduseroptmsg {
@@ -13489,10 +13621,10 @@ pub struct nduseroptmsg {
     pub nduseropt_pad2: crate::types::c_ushort,
     pub nduseropt_pad3: crate::types::c_uint,
 }
-pub const NDUSEROPT_UNSPEC: _bindgen_ty_113 = 0;
-pub const NDUSEROPT_SRCADDR: _bindgen_ty_113 = 1;
-pub const __NDUSEROPT_MAX: _bindgen_ty_113 = 2;
-pub type _bindgen_ty_113 = crate::types::c_uint;
+pub const NDUSEROPT_UNSPEC: _bindgen_ty_115 = 0;
+pub const NDUSEROPT_SRCADDR: _bindgen_ty_115 = 1;
+pub const __NDUSEROPT_MAX: _bindgen_ty_115 = 2;
+pub type _bindgen_ty_115 = crate::types::c_uint;
 pub const rtnetlink_groups_RTNLGRP_NONE: rtnetlink_groups = 0;
 pub const rtnetlink_groups_RTNLGRP_LINK: rtnetlink_groups = 1;
 pub const rtnetlink_groups_RTNLGRP_NOTIFY: rtnetlink_groups = 2;
@@ -13539,14 +13671,14 @@ pub struct tcamsg {
     pub tca__pad1: crate::types::c_uchar,
     pub tca__pad2: crate::types::c_ushort,
 }
-pub const TCA_ROOT_UNSPEC: _bindgen_ty_114 = 0;
-pub const TCA_ROOT_TAB: _bindgen_ty_114 = 1;
-pub const TCA_ROOT_FLAGS: _bindgen_ty_114 = 2;
-pub const TCA_ROOT_COUNT: _bindgen_ty_114 = 3;
-pub const TCA_ROOT_TIME_DELTA: _bindgen_ty_114 = 4;
-pub const TCA_ROOT_EXT_WARN_MSG: _bindgen_ty_114 = 5;
-pub const __TCA_ROOT_MAX: _bindgen_ty_114 = 6;
-pub type _bindgen_ty_114 = crate::types::c_uint;
+pub const TCA_ROOT_UNSPEC: _bindgen_ty_116 = 0;
+pub const TCA_ROOT_TAB: _bindgen_ty_116 = 1;
+pub const TCA_ROOT_FLAGS: _bindgen_ty_116 = 2;
+pub const TCA_ROOT_COUNT: _bindgen_ty_116 = 3;
+pub const TCA_ROOT_TIME_DELTA: _bindgen_ty_116 = 4;
+pub const TCA_ROOT_EXT_WARN_MSG: _bindgen_ty_116 = 5;
+pub const __TCA_ROOT_MAX: _bindgen_ty_116 = 6;
+pub type _bindgen_ty_116 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct fib_rule_hdr {
@@ -13572,45 +13704,45 @@ pub struct fib_rule_port_range {
     pub start: __u16,
     pub end: __u16,
 }
-pub const FRA_UNSPEC: _bindgen_ty_115 = 0;
-pub const FRA_DST: _bindgen_ty_115 = 1;
-pub const FRA_SRC: _bindgen_ty_115 = 2;
-pub const FRA_IIFNAME: _bindgen_ty_115 = 3;
-pub const FRA_GOTO: _bindgen_ty_115 = 4;
-pub const FRA_UNUSED2: _bindgen_ty_115 = 5;
-pub const FRA_PRIORITY: _bindgen_ty_115 = 6;
-pub const FRA_UNUSED3: _bindgen_ty_115 = 7;
-pub const FRA_UNUSED4: _bindgen_ty_115 = 8;
-pub const FRA_UNUSED5: _bindgen_ty_115 = 9;
-pub const FRA_FWMARK: _bindgen_ty_115 = 10;
-pub const FRA_FLOW: _bindgen_ty_115 = 11;
-pub const FRA_TUN_ID: _bindgen_ty_115 = 12;
-pub const FRA_SUPPRESS_IFGROUP: _bindgen_ty_115 = 13;
-pub const FRA_SUPPRESS_PREFIXLEN: _bindgen_ty_115 = 14;
-pub const FRA_TABLE: _bindgen_ty_115 = 15;
-pub const FRA_FWMASK: _bindgen_ty_115 = 16;
-pub const FRA_OIFNAME: _bindgen_ty_115 = 17;
-pub const FRA_PAD: _bindgen_ty_115 = 18;
-pub const FRA_L3MDEV: _bindgen_ty_115 = 19;
-pub const FRA_UID_RANGE: _bindgen_ty_115 = 20;
-pub const FRA_PROTOCOL: _bindgen_ty_115 = 21;
-pub const FRA_IP_PROTO: _bindgen_ty_115 = 22;
-pub const FRA_SPORT_RANGE: _bindgen_ty_115 = 23;
-pub const FRA_DPORT_RANGE: _bindgen_ty_115 = 24;
-pub const FRA_DSCP: _bindgen_ty_115 = 25;
-pub const __FRA_MAX: _bindgen_ty_115 = 26;
-pub type _bindgen_ty_115 = crate::types::c_uint;
-pub const FR_ACT_UNSPEC: _bindgen_ty_116 = 0;
-pub const FR_ACT_TO_TBL: _bindgen_ty_116 = 1;
-pub const FR_ACT_GOTO: _bindgen_ty_116 = 2;
-pub const FR_ACT_NOP: _bindgen_ty_116 = 3;
-pub const FR_ACT_RES3: _bindgen_ty_116 = 4;
-pub const FR_ACT_RES4: _bindgen_ty_116 = 5;
-pub const FR_ACT_BLACKHOLE: _bindgen_ty_116 = 6;
-pub const FR_ACT_UNREACHABLE: _bindgen_ty_116 = 7;
-pub const FR_ACT_PROHIBIT: _bindgen_ty_116 = 8;
-pub const __FR_ACT_MAX: _bindgen_ty_116 = 9;
-pub type _bindgen_ty_116 = crate::types::c_uint;
+pub const FRA_UNSPEC: _bindgen_ty_117 = 0;
+pub const FRA_DST: _bindgen_ty_117 = 1;
+pub const FRA_SRC: _bindgen_ty_117 = 2;
+pub const FRA_IIFNAME: _bindgen_ty_117 = 3;
+pub const FRA_GOTO: _bindgen_ty_117 = 4;
+pub const FRA_UNUSED2: _bindgen_ty_117 = 5;
+pub const FRA_PRIORITY: _bindgen_ty_117 = 6;
+pub const FRA_UNUSED3: _bindgen_ty_117 = 7;
+pub const FRA_UNUSED4: _bindgen_ty_117 = 8;
+pub const FRA_UNUSED5: _bindgen_ty_117 = 9;
+pub const FRA_FWMARK: _bindgen_ty_117 = 10;
+pub const FRA_FLOW: _bindgen_ty_117 = 11;
+pub const FRA_TUN_ID: _bindgen_ty_117 = 12;
+pub const FRA_SUPPRESS_IFGROUP: _bindgen_ty_117 = 13;
+pub const FRA_SUPPRESS_PREFIXLEN: _bindgen_ty_117 = 14;
+pub const FRA_TABLE: _bindgen_ty_117 = 15;
+pub const FRA_FWMASK: _bindgen_ty_117 = 16;
+pub const FRA_OIFNAME: _bindgen_ty_117 = 17;
+pub const FRA_PAD: _bindgen_ty_117 = 18;
+pub const FRA_L3MDEV: _bindgen_ty_117 = 19;
+pub const FRA_UID_RANGE: _bindgen_ty_117 = 20;
+pub const FRA_PROTOCOL: _bindgen_ty_117 = 21;
+pub const FRA_IP_PROTO: _bindgen_ty_117 = 22;
+pub const FRA_SPORT_RANGE: _bindgen_ty_117 = 23;
+pub const FRA_DPORT_RANGE: _bindgen_ty_117 = 24;
+pub const FRA_DSCP: _bindgen_ty_117 = 25;
+pub const __FRA_MAX: _bindgen_ty_117 = 26;
+pub type _bindgen_ty_117 = crate::types::c_uint;
+pub const FR_ACT_UNSPEC: _bindgen_ty_118 = 0;
+pub const FR_ACT_TO_TBL: _bindgen_ty_118 = 1;
+pub const FR_ACT_GOTO: _bindgen_ty_118 = 2;
+pub const FR_ACT_NOP: _bindgen_ty_118 = 3;
+pub const FR_ACT_RES3: _bindgen_ty_118 = 4;
+pub const FR_ACT_RES4: _bindgen_ty_118 = 5;
+pub const FR_ACT_BLACKHOLE: _bindgen_ty_118 = 6;
+pub const FR_ACT_UNREACHABLE: _bindgen_ty_118 = 7;
+pub const FR_ACT_PROHIBIT: _bindgen_ty_118 = 8;
+pub const __FR_ACT_MAX: _bindgen_ty_118 = 9;
+pub type _bindgen_ty_118 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct sock_filter {
@@ -13814,18 +13946,18 @@ pub const net_device_flags_IFF_LOWER_UP: net_device_flags = 65536;
 pub const net_device_flags_IFF_DORMANT: net_device_flags = 131072;
 pub const net_device_flags_IFF_ECHO: net_device_flags = 262144;
 pub type net_device_flags = crate::types::c_uint;
-pub const IF_OPER_UNKNOWN: _bindgen_ty_117 = 0;
-pub const IF_OPER_NOTPRESENT: _bindgen_ty_117 = 1;
-pub const IF_OPER_DOWN: _bindgen_ty_117 = 2;
-pub const IF_OPER_LOWERLAYERDOWN: _bindgen_ty_117 = 3;
-pub const IF_OPER_TESTING: _bindgen_ty_117 = 4;
-pub const IF_OPER_DORMANT: _bindgen_ty_117 = 5;
-pub const IF_OPER_UP: _bindgen_ty_117 = 6;
-pub type _bindgen_ty_117 = crate::types::c_uint;
-pub const IF_LINK_MODE_DEFAULT: _bindgen_ty_118 = 0;
-pub const IF_LINK_MODE_DORMANT: _bindgen_ty_118 = 1;
-pub const IF_LINK_MODE_TESTING: _bindgen_ty_118 = 2;
-pub type _bindgen_ty_118 = crate::types::c_uint;
+pub const IF_OPER_UNKNOWN: _bindgen_ty_119 = 0;
+pub const IF_OPER_NOTPRESENT: _bindgen_ty_119 = 1;
+pub const IF_OPER_DOWN: _bindgen_ty_119 = 2;
+pub const IF_OPER_LOWERLAYERDOWN: _bindgen_ty_119 = 3;
+pub const IF_OPER_TESTING: _bindgen_ty_119 = 4;
+pub const IF_OPER_DORMANT: _bindgen_ty_119 = 5;
+pub const IF_OPER_UP: _bindgen_ty_119 = 6;
+pub type _bindgen_ty_119 = crate::types::c_uint;
+pub const IF_LINK_MODE_DEFAULT: _bindgen_ty_120 = 0;
+pub const IF_LINK_MODE_DORMANT: _bindgen_ty_120 = 1;
+pub const IF_LINK_MODE_TESTING: _bindgen_ty_120 = 2;
+pub type _bindgen_ty_120 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifmap {
@@ -14235,14 +14367,14 @@ pub struct fanout_args {
     pub type_flags: __u16,
     pub max_num_members: __u32,
 }
-pub const IF_PORT_UNKNOWN: _bindgen_ty_119 = 0;
-pub const IF_PORT_10BASE2: _bindgen_ty_119 = 1;
-pub const IF_PORT_10BASET: _bindgen_ty_119 = 2;
-pub const IF_PORT_AUI: _bindgen_ty_119 = 3;
-pub const IF_PORT_100BASET: _bindgen_ty_119 = 4;
-pub const IF_PORT_100BASETX: _bindgen_ty_119 = 5;
-pub const IF_PORT_100BASEFX: _bindgen_ty_119 = 6;
-pub type _bindgen_ty_119 = crate::types::c_uint;
+pub const IF_PORT_UNKNOWN: _bindgen_ty_121 = 0;
+pub const IF_PORT_10BASE2: _bindgen_ty_121 = 1;
+pub const IF_PORT_10BASET: _bindgen_ty_121 = 2;
+pub const IF_PORT_AUI: _bindgen_ty_121 = 3;
+pub const IF_PORT_100BASET: _bindgen_ty_121 = 4;
+pub const IF_PORT_100BASETX: _bindgen_ty_121 = 5;
+pub const IF_PORT_100BASEFX: _bindgen_ty_121 = 6;
+pub type _bindgen_ty_121 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct arpreq {
@@ -14907,8 +15039,8 @@ pub struct io_uring_clock_register {
     pub clockid: __u32,
     pub __resv: [__u32; 3usize],
 }
-pub const IORING_REGISTER_SRC_REGISTERED: _bindgen_ty_120 = 1;
-pub type _bindgen_ty_120 = crate::types::c_uint;
+pub const IORING_REGISTER_SRC_REGISTERED: _bindgen_ty_122 = 1;
+pub type _bindgen_ty_122 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct io_uring_clone_buffers {
@@ -15215,41 +15347,41 @@ pub struct ip_beet_phdr {
     pub padlen: __u8,
     pub reserved: __u8,
 }
-pub const IPV4_DEVCONF_FORWARDING: _bindgen_ty_121 = 1;
-pub const IPV4_DEVCONF_MC_FORWARDING: _bindgen_ty_121 = 2;
-pub const IPV4_DEVCONF_PROXY_ARP: _bindgen_ty_121 = 3;
-pub const IPV4_DEVCONF_ACCEPT_REDIRECTS: _bindgen_ty_121 = 4;
-pub const IPV4_DEVCONF_SECURE_REDIRECTS: _bindgen_ty_121 = 5;
-pub const IPV4_DEVCONF_SEND_REDIRECTS: _bindgen_ty_121 = 6;
-pub const IPV4_DEVCONF_SHARED_MEDIA: _bindgen_ty_121 = 7;
-pub const IPV4_DEVCONF_RP_FILTER: _bindgen_ty_121 = 8;
-pub const IPV4_DEVCONF_ACCEPT_SOURCE_ROUTE: _bindgen_ty_121 = 9;
-pub const IPV4_DEVCONF_BOOTP_RELAY: _bindgen_ty_121 = 10;
-pub const IPV4_DEVCONF_LOG_MARTIANS: _bindgen_ty_121 = 11;
-pub const IPV4_DEVCONF_TAG: _bindgen_ty_121 = 12;
-pub const IPV4_DEVCONF_ARPFILTER: _bindgen_ty_121 = 13;
-pub const IPV4_DEVCONF_MEDIUM_ID: _bindgen_ty_121 = 14;
-pub const IPV4_DEVCONF_NOXFRM: _bindgen_ty_121 = 15;
-pub const IPV4_DEVCONF_NOPOLICY: _bindgen_ty_121 = 16;
-pub const IPV4_DEVCONF_FORCE_IGMP_VERSION: _bindgen_ty_121 = 17;
-pub const IPV4_DEVCONF_ARP_ANNOUNCE: _bindgen_ty_121 = 18;
-pub const IPV4_DEVCONF_ARP_IGNORE: _bindgen_ty_121 = 19;
-pub const IPV4_DEVCONF_PROMOTE_SECONDARIES: _bindgen_ty_121 = 20;
-pub const IPV4_DEVCONF_ARP_ACCEPT: _bindgen_ty_121 = 21;
-pub const IPV4_DEVCONF_ARP_NOTIFY: _bindgen_ty_121 = 22;
-pub const IPV4_DEVCONF_ACCEPT_LOCAL: _bindgen_ty_121 = 23;
-pub const IPV4_DEVCONF_SRC_VMARK: _bindgen_ty_121 = 24;
-pub const IPV4_DEVCONF_PROXY_ARP_PVLAN: _bindgen_ty_121 = 25;
-pub const IPV4_DEVCONF_ROUTE_LOCALNET: _bindgen_ty_121 = 26;
-pub const IPV4_DEVCONF_IGMPV2_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_121 = 27;
-pub const IPV4_DEVCONF_IGMPV3_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_121 = 28;
-pub const IPV4_DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN: _bindgen_ty_121 = 29;
-pub const IPV4_DEVCONF_DROP_UNICAST_IN_L2_MULTICAST: _bindgen_ty_121 = 30;
-pub const IPV4_DEVCONF_DROP_GRATUITOUS_ARP: _bindgen_ty_121 = 31;
-pub const IPV4_DEVCONF_BC_FORWARDING: _bindgen_ty_121 = 32;
-pub const IPV4_DEVCONF_ARP_EVICT_NOCARRIER: _bindgen_ty_121 = 33;
-pub const __IPV4_DEVCONF_MAX: _bindgen_ty_121 = 34;
-pub type _bindgen_ty_121 = crate::types::c_uint;
+pub const IPV4_DEVCONF_FORWARDING: _bindgen_ty_123 = 1;
+pub const IPV4_DEVCONF_MC_FORWARDING: _bindgen_ty_123 = 2;
+pub const IPV4_DEVCONF_PROXY_ARP: _bindgen_ty_123 = 3;
+pub const IPV4_DEVCONF_ACCEPT_REDIRECTS: _bindgen_ty_123 = 4;
+pub const IPV4_DEVCONF_SECURE_REDIRECTS: _bindgen_ty_123 = 5;
+pub const IPV4_DEVCONF_SEND_REDIRECTS: _bindgen_ty_123 = 6;
+pub const IPV4_DEVCONF_SHARED_MEDIA: _bindgen_ty_123 = 7;
+pub const IPV4_DEVCONF_RP_FILTER: _bindgen_ty_123 = 8;
+pub const IPV4_DEVCONF_ACCEPT_SOURCE_ROUTE: _bindgen_ty_123 = 9;
+pub const IPV4_DEVCONF_BOOTP_RELAY: _bindgen_ty_123 = 10;
+pub const IPV4_DEVCONF_LOG_MARTIANS: _bindgen_ty_123 = 11;
+pub const IPV4_DEVCONF_TAG: _bindgen_ty_123 = 12;
+pub const IPV4_DEVCONF_ARPFILTER: _bindgen_ty_123 = 13;
+pub const IPV4_DEVCONF_MEDIUM_ID: _bindgen_ty_123 = 14;
+pub const IPV4_DEVCONF_NOXFRM: _bindgen_ty_123 = 15;
+pub const IPV4_DEVCONF_NOPOLICY: _bindgen_ty_123 = 16;
+pub const IPV4_DEVCONF_FORCE_IGMP_VERSION: _bindgen_ty_123 = 17;
+pub const IPV4_DEVCONF_ARP_ANNOUNCE: _bindgen_ty_123 = 18;
+pub const IPV4_DEVCONF_ARP_IGNORE: _bindgen_ty_123 = 19;
+pub const IPV4_DEVCONF_PROMOTE_SECONDARIES: _bindgen_ty_123 = 20;
+pub const IPV4_DEVCONF_ARP_ACCEPT: _bindgen_ty_123 = 21;
+pub const IPV4_DEVCONF_ARP_NOTIFY: _bindgen_ty_123 = 22;
+pub const IPV4_DEVCONF_ACCEPT_LOCAL: _bindgen_ty_123 = 23;
+pub const IPV4_DEVCONF_SRC_VMARK: _bindgen_ty_123 = 24;
+pub const IPV4_DEVCONF_PROXY_ARP_PVLAN: _bindgen_ty_123 = 25;
+pub const IPV4_DEVCONF_ROUTE_LOCALNET: _bindgen_ty_123 = 26;
+pub const IPV4_DEVCONF_IGMPV2_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_123 = 27;
+pub const IPV4_DEVCONF_IGMPV3_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_123 = 28;
+pub const IPV4_DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN: _bindgen_ty_123 = 29;
+pub const IPV4_DEVCONF_DROP_UNICAST_IN_L2_MULTICAST: _bindgen_ty_123 = 30;
+pub const IPV4_DEVCONF_DROP_GRATUITOUS_ARP: _bindgen_ty_123 = 31;
+pub const IPV4_DEVCONF_BC_FORWARDING: _bindgen_ty_123 = 32;
+pub const IPV4_DEVCONF_ARP_EVICT_NOCARRIER: _bindgen_ty_123 = 33;
+pub const __IPV4_DEVCONF_MAX: _bindgen_ty_123 = 34;
+pub type _bindgen_ty_123 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
 pub struct in6_addr {
@@ -15591,67 +15723,67 @@ impl ipv6hdr {
         __bindgen_bitfield_unit
     }
 }
-pub const DEVCONF_FORWARDING: _bindgen_ty_122 = 0;
-pub const DEVCONF_HOPLIMIT: _bindgen_ty_122 = 1;
-pub const DEVCONF_MTU6: _bindgen_ty_122 = 2;
-pub const DEVCONF_ACCEPT_RA: _bindgen_ty_122 = 3;
-pub const DEVCONF_ACCEPT_REDIRECTS: _bindgen_ty_122 = 4;
-pub const DEVCONF_AUTOCONF: _bindgen_ty_122 = 5;
-pub const DEVCONF_DAD_TRANSMITS: _bindgen_ty_122 = 6;
-pub const DEVCONF_RTR_SOLICITS: _bindgen_ty_122 = 7;
-pub const DEVCONF_RTR_SOLICIT_INTERVAL: _bindgen_ty_122 = 8;
-pub const DEVCONF_RTR_SOLICIT_DELAY: _bindgen_ty_122 = 9;
-pub const DEVCONF_USE_TEMPADDR: _bindgen_ty_122 = 10;
-pub const DEVCONF_TEMP_VALID_LFT: _bindgen_ty_122 = 11;
-pub const DEVCONF_TEMP_PREFERED_LFT: _bindgen_ty_122 = 12;
-pub const DEVCONF_REGEN_MAX_RETRY: _bindgen_ty_122 = 13;
-pub const DEVCONF_MAX_DESYNC_FACTOR: _bindgen_ty_122 = 14;
-pub const DEVCONF_MAX_ADDRESSES: _bindgen_ty_122 = 15;
-pub const DEVCONF_FORCE_MLD_VERSION: _bindgen_ty_122 = 16;
-pub const DEVCONF_ACCEPT_RA_DEFRTR: _bindgen_ty_122 = 17;
-pub const DEVCONF_ACCEPT_RA_PINFO: _bindgen_ty_122 = 18;
-pub const DEVCONF_ACCEPT_RA_RTR_PREF: _bindgen_ty_122 = 19;
-pub const DEVCONF_RTR_PROBE_INTERVAL: _bindgen_ty_122 = 20;
-pub const DEVCONF_ACCEPT_RA_RT_INFO_MAX_PLEN: _bindgen_ty_122 = 21;
-pub const DEVCONF_PROXY_NDP: _bindgen_ty_122 = 22;
-pub const DEVCONF_OPTIMISTIC_DAD: _bindgen_ty_122 = 23;
-pub const DEVCONF_ACCEPT_SOURCE_ROUTE: _bindgen_ty_122 = 24;
-pub const DEVCONF_MC_FORWARDING: _bindgen_ty_122 = 25;
-pub const DEVCONF_DISABLE_IPV6: _bindgen_ty_122 = 26;
-pub const DEVCONF_ACCEPT_DAD: _bindgen_ty_122 = 27;
-pub const DEVCONF_FORCE_TLLAO: _bindgen_ty_122 = 28;
-pub const DEVCONF_NDISC_NOTIFY: _bindgen_ty_122 = 29;
-pub const DEVCONF_MLDV1_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_122 = 30;
-pub const DEVCONF_MLDV2_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_122 = 31;
-pub const DEVCONF_SUPPRESS_FRAG_NDISC: _bindgen_ty_122 = 32;
-pub const DEVCONF_ACCEPT_RA_FROM_LOCAL: _bindgen_ty_122 = 33;
-pub const DEVCONF_USE_OPTIMISTIC: _bindgen_ty_122 = 34;
-pub const DEVCONF_ACCEPT_RA_MTU: _bindgen_ty_122 = 35;
-pub const DEVCONF_STABLE_SECRET: _bindgen_ty_122 = 36;
-pub const DEVCONF_USE_OIF_ADDRS_ONLY: _bindgen_ty_122 = 37;
-pub const DEVCONF_ACCEPT_RA_MIN_HOP_LIMIT: _bindgen_ty_122 = 38;
-pub const DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN: _bindgen_ty_122 = 39;
-pub const DEVCONF_DROP_UNICAST_IN_L2_MULTICAST: _bindgen_ty_122 = 40;
-pub const DEVCONF_DROP_UNSOLICITED_NA: _bindgen_ty_122 = 41;
-pub const DEVCONF_KEEP_ADDR_ON_DOWN: _bindgen_ty_122 = 42;
-pub const DEVCONF_RTR_SOLICIT_MAX_INTERVAL: _bindgen_ty_122 = 43;
-pub const DEVCONF_SEG6_ENABLED: _bindgen_ty_122 = 44;
-pub const DEVCONF_SEG6_REQUIRE_HMAC: _bindgen_ty_122 = 45;
-pub const DEVCONF_ENHANCED_DAD: _bindgen_ty_122 = 46;
-pub const DEVCONF_ADDR_GEN_MODE: _bindgen_ty_122 = 47;
-pub const DEVCONF_DISABLE_POLICY: _bindgen_ty_122 = 48;
-pub const DEVCONF_ACCEPT_RA_RT_INFO_MIN_PLEN: _bindgen_ty_122 = 49;
-pub const DEVCONF_NDISC_TCLASS: _bindgen_ty_122 = 50;
-pub const DEVCONF_RPL_SEG_ENABLED: _bindgen_ty_122 = 51;
-pub const DEVCONF_RA_DEFRTR_METRIC: _bindgen_ty_122 = 52;
-pub const DEVCONF_IOAM6_ENABLED: _bindgen_ty_122 = 53;
-pub const DEVCONF_IOAM6_ID: _bindgen_ty_122 = 54;
-pub const DEVCONF_IOAM6_ID_WIDE: _bindgen_ty_122 = 55;
-pub const DEVCONF_NDISC_EVICT_NOCARRIER: _bindgen_ty_122 = 56;
-pub const DEVCONF_ACCEPT_UNTRACKED_NA: _bindgen_ty_122 = 57;
-pub const DEVCONF_ACCEPT_RA_MIN_LFT: _bindgen_ty_122 = 58;
-pub const DEVCONF_MAX: _bindgen_ty_122 = 59;
-pub type _bindgen_ty_122 = crate::types::c_uint;
+pub const DEVCONF_FORWARDING: _bindgen_ty_124 = 0;
+pub const DEVCONF_HOPLIMIT: _bindgen_ty_124 = 1;
+pub const DEVCONF_MTU6: _bindgen_ty_124 = 2;
+pub const DEVCONF_ACCEPT_RA: _bindgen_ty_124 = 3;
+pub const DEVCONF_ACCEPT_REDIRECTS: _bindgen_ty_124 = 4;
+pub const DEVCONF_AUTOCONF: _bindgen_ty_124 = 5;
+pub const DEVCONF_DAD_TRANSMITS: _bindgen_ty_124 = 6;
+pub const DEVCONF_RTR_SOLICITS: _bindgen_ty_124 = 7;
+pub const DEVCONF_RTR_SOLICIT_INTERVAL: _bindgen_ty_124 = 8;
+pub const DEVCONF_RTR_SOLICIT_DELAY: _bindgen_ty_124 = 9;
+pub const DEVCONF_USE_TEMPADDR: _bindgen_ty_124 = 10;
+pub const DEVCONF_TEMP_VALID_LFT: _bindgen_ty_124 = 11;
+pub const DEVCONF_TEMP_PREFERED_LFT: _bindgen_ty_124 = 12;
+pub const DEVCONF_REGEN_MAX_RETRY: _bindgen_ty_124 = 13;
+pub const DEVCONF_MAX_DESYNC_FACTOR: _bindgen_ty_124 = 14;
+pub const DEVCONF_MAX_ADDRESSES: _bindgen_ty_124 = 15;
+pub const DEVCONF_FORCE_MLD_VERSION: _bindgen_ty_124 = 16;
+pub const DEVCONF_ACCEPT_RA_DEFRTR: _bindgen_ty_124 = 17;
+pub const DEVCONF_ACCEPT_RA_PINFO: _bindgen_ty_124 = 18;
+pub const DEVCONF_ACCEPT_RA_RTR_PREF: _bindgen_ty_124 = 19;
+pub const DEVCONF_RTR_PROBE_INTERVAL: _bindgen_ty_124 = 20;
+pub const DEVCONF_ACCEPT_RA_RT_INFO_MAX_PLEN: _bindgen_ty_124 = 21;
+pub const DEVCONF_PROXY_NDP: _bindgen_ty_124 = 22;
+pub const DEVCONF_OPTIMISTIC_DAD: _bindgen_ty_124 = 23;
+pub const DEVCONF_ACCEPT_SOURCE_ROUTE: _bindgen_ty_124 = 24;
+pub const DEVCONF_MC_FORWARDING: _bindgen_ty_124 = 25;
+pub const DEVCONF_DISABLE_IPV6: _bindgen_ty_124 = 26;
+pub const DEVCONF_ACCEPT_DAD: _bindgen_ty_124 = 27;
+pub const DEVCONF_FORCE_TLLAO: _bindgen_ty_124 = 28;
+pub const DEVCONF_NDISC_NOTIFY: _bindgen_ty_124 = 29;
+pub const DEVCONF_MLDV1_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_124 = 30;
+pub const DEVCONF_MLDV2_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_124 = 31;
+pub const DEVCONF_SUPPRESS_FRAG_NDISC: _bindgen_ty_124 = 32;
+pub const DEVCONF_ACCEPT_RA_FROM_LOCAL: _bindgen_ty_124 = 33;
+pub const DEVCONF_USE_OPTIMISTIC: _bindgen_ty_124 = 34;
+pub const DEVCONF_ACCEPT_RA_MTU: _bindgen_ty_124 = 35;
+pub const DEVCONF_STABLE_SECRET: _bindgen_ty_124 = 36;
+pub const DEVCONF_USE_OIF_ADDRS_ONLY: _bindgen_ty_124 = 37;
+pub const DEVCONF_ACCEPT_RA_MIN_HOP_LIMIT: _bindgen_ty_124 = 38;
+pub const DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN: _bindgen_ty_124 = 39;
+pub const DEVCONF_DROP_UNICAST_IN_L2_MULTICAST: _bindgen_ty_124 = 40;
+pub const DEVCONF_DROP_UNSOLICITED_NA: _bindgen_ty_124 = 41;
+pub const DEVCONF_KEEP_ADDR_ON_DOWN: _bindgen_ty_124 = 42;
+pub const DEVCONF_RTR_SOLICIT_MAX_INTERVAL: _bindgen_ty_124 = 43;
+pub const DEVCONF_SEG6_ENABLED: _bindgen_ty_124 = 44;
+pub const DEVCONF_SEG6_REQUIRE_HMAC: _bindgen_ty_124 = 45;
+pub const DEVCONF_ENHANCED_DAD: _bindgen_ty_124 = 46;
+pub const DEVCONF_ADDR_GEN_MODE: _bindgen_ty_124 = 47;
+pub const DEVCONF_DISABLE_POLICY: _bindgen_ty_124 = 48;
+pub const DEVCONF_ACCEPT_RA_RT_INFO_MIN_PLEN: _bindgen_ty_124 = 49;
+pub const DEVCONF_NDISC_TCLASS: _bindgen_ty_124 = 50;
+pub const DEVCONF_RPL_SEG_ENABLED: _bindgen_ty_124 = 51;
+pub const DEVCONF_RA_DEFRTR_METRIC: _bindgen_ty_124 = 52;
+pub const DEVCONF_IOAM6_ENABLED: _bindgen_ty_124 = 53;
+pub const DEVCONF_IOAM6_ID: _bindgen_ty_124 = 54;
+pub const DEVCONF_IOAM6_ID_WIDE: _bindgen_ty_124 = 55;
+pub const DEVCONF_NDISC_EVICT_NOCARRIER: _bindgen_ty_124 = 56;
+pub const DEVCONF_ACCEPT_UNTRACKED_NA: _bindgen_ty_124 = 57;
+pub const DEVCONF_ACCEPT_RA_MIN_LFT: _bindgen_ty_124 = 58;
+pub const DEVCONF_MAX: _bindgen_ty_124 = 59;
+pub type _bindgen_ty_124 = crate::types::c_uint;
 pub const kcmp_type_KCMP_FILE: kcmp_type = 0;
 pub const kcmp_type_KCMP_VM: kcmp_type = 1;
 pub const kcmp_type_KCMP_FILES: kcmp_type = 2;
@@ -15669,11 +15801,11 @@ pub struct kcmp_epoll_slot {
     pub tfd: __u32,
     pub toff: __u32,
 }
-pub const LO_FLAGS_READ_ONLY: _bindgen_ty_123 = 1;
-pub const LO_FLAGS_AUTOCLEAR: _bindgen_ty_123 = 4;
-pub const LO_FLAGS_PARTSCAN: _bindgen_ty_123 = 8;
-pub const LO_FLAGS_DIRECT_IO: _bindgen_ty_123 = 16;
-pub type _bindgen_ty_123 = crate::types::c_uint;
+pub const LO_FLAGS_READ_ONLY: _bindgen_ty_125 = 1;
+pub const LO_FLAGS_AUTOCLEAR: _bindgen_ty_125 = 4;
+pub const LO_FLAGS_PARTSCAN: _bindgen_ty_125 = 8;
+pub const LO_FLAGS_DIRECT_IO: _bindgen_ty_125 = 16;
+pub type _bindgen_ty_125 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct loop_info {
@@ -15791,37 +15923,37 @@ pub type in_addr_t = u32;
 pub struct in_addr {
     pub s_addr: in_addr_t,
 }
-pub const IPPROTO_IP: _bindgen_ty_124 = 0;
-pub const IPPROTO_ICMP: _bindgen_ty_124 = 1;
-pub const IPPROTO_IGMP: _bindgen_ty_124 = 2;
-pub const IPPROTO_IPIP: _bindgen_ty_124 = 4;
-pub const IPPROTO_TCP: _bindgen_ty_124 = 6;
-pub const IPPROTO_EGP: _bindgen_ty_124 = 8;
-pub const IPPROTO_PUP: _bindgen_ty_124 = 12;
-pub const IPPROTO_UDP: _bindgen_ty_124 = 17;
-pub const IPPROTO_IDP: _bindgen_ty_124 = 22;
-pub const IPPROTO_TP: _bindgen_ty_124 = 29;
-pub const IPPROTO_DCCP: _bindgen_ty_124 = 33;
-pub const IPPROTO_IPV6: _bindgen_ty_124 = 41;
-pub const IPPROTO_RSVP: _bindgen_ty_124 = 46;
-pub const IPPROTO_GRE: _bindgen_ty_124 = 47;
-pub const IPPROTO_ESP: _bindgen_ty_124 = 50;
-pub const IPPROTO_AH: _bindgen_ty_124 = 51;
-pub const IPPROTO_MTP: _bindgen_ty_124 = 92;
-pub const IPPROTO_BEETPH: _bindgen_ty_124 = 94;
-pub const IPPROTO_ENCAP: _bindgen_ty_124 = 98;
-pub const IPPROTO_PIM: _bindgen_ty_124 = 103;
-pub const IPPROTO_COMP: _bindgen_ty_124 = 108;
-pub const IPPROTO_L2TP: _bindgen_ty_124 = 115;
-pub const IPPROTO_SCTP: _bindgen_ty_124 = 132;
-pub const IPPROTO_UDPLITE: _bindgen_ty_124 = 136;
-pub const IPPROTO_MPLS: _bindgen_ty_124 = 137;
-pub const IPPROTO_ETHERNET: _bindgen_ty_124 = 143;
-pub const IPPROTO_RAW: _bindgen_ty_124 = 255;
-pub const IPPROTO_SMC: _bindgen_ty_124 = 256;
-pub const IPPROTO_MPTCP: _bindgen_ty_124 = 262;
-pub const IPPROTO_MAX: _bindgen_ty_124 = 263;
-pub type _bindgen_ty_124 = crate::types::c_uint;
+pub const IPPROTO_IP: _bindgen_ty_126 = 0;
+pub const IPPROTO_ICMP: _bindgen_ty_126 = 1;
+pub const IPPROTO_IGMP: _bindgen_ty_126 = 2;
+pub const IPPROTO_IPIP: _bindgen_ty_126 = 4;
+pub const IPPROTO_TCP: _bindgen_ty_126 = 6;
+pub const IPPROTO_EGP: _bindgen_ty_126 = 8;
+pub const IPPROTO_PUP: _bindgen_ty_126 = 12;
+pub const IPPROTO_UDP: _bindgen_ty_126 = 17;
+pub const IPPROTO_IDP: _bindgen_ty_126 = 22;
+pub const IPPROTO_TP: _bindgen_ty_126 = 29;
+pub const IPPROTO_DCCP: _bindgen_ty_126 = 33;
+pub const IPPROTO_IPV6: _bindgen_ty_126 = 41;
+pub const IPPROTO_RSVP: _bindgen_ty_126 = 46;
+pub const IPPROTO_GRE: _bindgen_ty_126 = 47;
+pub const IPPROTO_ESP: _bindgen_ty_126 = 50;
+pub const IPPROTO_AH: _bindgen_ty_126 = 51;
+pub const IPPROTO_MTP: _bindgen_ty_126 = 92;
+pub const IPPROTO_BEETPH: _bindgen_ty_126 = 94;
+pub const IPPROTO_ENCAP: _bindgen_ty_126 = 98;
+pub const IPPROTO_PIM: _bindgen_ty_126 = 103;
+pub const IPPROTO_COMP: _bindgen_ty_126 = 108;
+pub const IPPROTO_L2TP: _bindgen_ty_126 = 115;
+pub const IPPROTO_SCTP: _bindgen_ty_126 = 132;
+pub const IPPROTO_UDPLITE: _bindgen_ty_126 = 136;
+pub const IPPROTO_MPLS: _bindgen_ty_126 = 137;
+pub const IPPROTO_ETHERNET: _bindgen_ty_126 = 143;
+pub const IPPROTO_RAW: _bindgen_ty_126 = 255;
+pub const IPPROTO_SMC: _bindgen_ty_126 = 256;
+pub const IPPROTO_MPTCP: _bindgen_ty_126 = 262;
+pub const IPPROTO_MAX: _bindgen_ty_126 = 263;
+pub type _bindgen_ty_126 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ip_mreq {
@@ -15928,16 +16060,16 @@ pub const nf_dev_hooks_NF_NETDEV_INGRESS: nf_dev_hooks = 0;
 pub const nf_dev_hooks_NF_NETDEV_EGRESS: nf_dev_hooks = 1;
 pub const nf_dev_hooks_NF_NETDEV_NUMHOOKS: nf_dev_hooks = 2;
 pub type nf_dev_hooks = crate::types::c_uint;
-pub const NFPROTO_UNSPEC: _bindgen_ty_125 = 0;
-pub const NFPROTO_INET: _bindgen_ty_125 = 1;
-pub const NFPROTO_IPV4: _bindgen_ty_125 = 2;
-pub const NFPROTO_ARP: _bindgen_ty_125 = 3;
-pub const NFPROTO_NETDEV: _bindgen_ty_125 = 5;
-pub const NFPROTO_BRIDGE: _bindgen_ty_125 = 7;
-pub const NFPROTO_IPV6: _bindgen_ty_125 = 10;
-pub const NFPROTO_DECNET: _bindgen_ty_125 = 12;
-pub const NFPROTO_NUMPROTO: _bindgen_ty_125 = 13;
-pub type _bindgen_ty_125 = crate::types::c_uint;
+pub const NFPROTO_UNSPEC: _bindgen_ty_127 = 0;
+pub const NFPROTO_INET: _bindgen_ty_127 = 1;
+pub const NFPROTO_IPV4: _bindgen_ty_127 = 2;
+pub const NFPROTO_ARP: _bindgen_ty_127 = 3;
+pub const NFPROTO_NETDEV: _bindgen_ty_127 = 5;
+pub const NFPROTO_BRIDGE: _bindgen_ty_127 = 7;
+pub const NFPROTO_IPV6: _bindgen_ty_127 = 10;
+pub const NFPROTO_DECNET: _bindgen_ty_127 = 12;
+pub const NFPROTO_NUMPROTO: _bindgen_ty_127 = 13;
+pub type _bindgen_ty_127 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
 pub union nf_inet_addr {
@@ -16848,61 +16980,61 @@ pub const perf_branch_sample_type_PERF_SAMPLE_BRANCH_PRIV_SAVE: perf_branch_samp
 pub const perf_branch_sample_type_PERF_SAMPLE_BRANCH_COUNTERS: perf_branch_sample_type = 524288;
 pub const perf_branch_sample_type_PERF_SAMPLE_BRANCH_MAX: perf_branch_sample_type = 1048576;
 pub type perf_branch_sample_type = crate::types::c_uint;
-pub const PERF_BR_UNKNOWN: _bindgen_ty_126 = 0;
-pub const PERF_BR_COND: _bindgen_ty_126 = 1;
-pub const PERF_BR_UNCOND: _bindgen_ty_126 = 2;
-pub const PERF_BR_IND: _bindgen_ty_126 = 3;
-pub const PERF_BR_CALL: _bindgen_ty_126 = 4;
-pub const PERF_BR_IND_CALL: _bindgen_ty_126 = 5;
-pub const PERF_BR_RET: _bindgen_ty_126 = 6;
-pub const PERF_BR_SYSCALL: _bindgen_ty_126 = 7;
-pub const PERF_BR_SYSRET: _bindgen_ty_126 = 8;
-pub const PERF_BR_COND_CALL: _bindgen_ty_126 = 9;
-pub const PERF_BR_COND_RET: _bindgen_ty_126 = 10;
-pub const PERF_BR_ERET: _bindgen_ty_126 = 11;
-pub const PERF_BR_IRQ: _bindgen_ty_126 = 12;
-pub const PERF_BR_SERROR: _bindgen_ty_126 = 13;
-pub const PERF_BR_NO_TX: _bindgen_ty_126 = 14;
-pub const PERF_BR_EXTEND_ABI: _bindgen_ty_126 = 15;
-pub const PERF_BR_MAX: _bindgen_ty_126 = 16;
-pub type _bindgen_ty_126 = crate::types::c_uint;
-pub const PERF_BR_SPEC_NA: _bindgen_ty_127 = 0;
-pub const PERF_BR_SPEC_WRONG_PATH: _bindgen_ty_127 = 1;
-pub const PERF_BR_NON_SPEC_CORRECT_PATH: _bindgen_ty_127 = 2;
-pub const PERF_BR_SPEC_CORRECT_PATH: _bindgen_ty_127 = 3;
-pub const PERF_BR_SPEC_MAX: _bindgen_ty_127 = 4;
-pub type _bindgen_ty_127 = crate::types::c_uint;
-pub const PERF_BR_NEW_FAULT_ALGN: _bindgen_ty_128 = 0;
-pub const PERF_BR_NEW_FAULT_DATA: _bindgen_ty_128 = 1;
-pub const PERF_BR_NEW_FAULT_INST: _bindgen_ty_128 = 2;
-pub const PERF_BR_NEW_ARCH_1: _bindgen_ty_128 = 3;
-pub const PERF_BR_NEW_ARCH_2: _bindgen_ty_128 = 4;
-pub const PERF_BR_NEW_ARCH_3: _bindgen_ty_128 = 5;
-pub const PERF_BR_NEW_ARCH_4: _bindgen_ty_128 = 6;
-pub const PERF_BR_NEW_ARCH_5: _bindgen_ty_128 = 7;
-pub const PERF_BR_NEW_MAX: _bindgen_ty_128 = 8;
+pub const PERF_BR_UNKNOWN: _bindgen_ty_128 = 0;
+pub const PERF_BR_COND: _bindgen_ty_128 = 1;
+pub const PERF_BR_UNCOND: _bindgen_ty_128 = 2;
+pub const PERF_BR_IND: _bindgen_ty_128 = 3;
+pub const PERF_BR_CALL: _bindgen_ty_128 = 4;
+pub const PERF_BR_IND_CALL: _bindgen_ty_128 = 5;
+pub const PERF_BR_RET: _bindgen_ty_128 = 6;
+pub const PERF_BR_SYSCALL: _bindgen_ty_128 = 7;
+pub const PERF_BR_SYSRET: _bindgen_ty_128 = 8;
+pub const PERF_BR_COND_CALL: _bindgen_ty_128 = 9;
+pub const PERF_BR_COND_RET: _bindgen_ty_128 = 10;
+pub const PERF_BR_ERET: _bindgen_ty_128 = 11;
+pub const PERF_BR_IRQ: _bindgen_ty_128 = 12;
+pub const PERF_BR_SERROR: _bindgen_ty_128 = 13;
+pub const PERF_BR_NO_TX: _bindgen_ty_128 = 14;
+pub const PERF_BR_EXTEND_ABI: _bindgen_ty_128 = 15;
+pub const PERF_BR_MAX: _bindgen_ty_128 = 16;
 pub type _bindgen_ty_128 = crate::types::c_uint;
-pub const PERF_BR_PRIV_UNKNOWN: _bindgen_ty_129 = 0;
-pub const PERF_BR_PRIV_USER: _bindgen_ty_129 = 1;
-pub const PERF_BR_PRIV_KERNEL: _bindgen_ty_129 = 2;
-pub const PERF_BR_PRIV_HV: _bindgen_ty_129 = 3;
+pub const PERF_BR_SPEC_NA: _bindgen_ty_129 = 0;
+pub const PERF_BR_SPEC_WRONG_PATH: _bindgen_ty_129 = 1;
+pub const PERF_BR_NON_SPEC_CORRECT_PATH: _bindgen_ty_129 = 2;
+pub const PERF_BR_SPEC_CORRECT_PATH: _bindgen_ty_129 = 3;
+pub const PERF_BR_SPEC_MAX: _bindgen_ty_129 = 4;
 pub type _bindgen_ty_129 = crate::types::c_uint;
+pub const PERF_BR_NEW_FAULT_ALGN: _bindgen_ty_130 = 0;
+pub const PERF_BR_NEW_FAULT_DATA: _bindgen_ty_130 = 1;
+pub const PERF_BR_NEW_FAULT_INST: _bindgen_ty_130 = 2;
+pub const PERF_BR_NEW_ARCH_1: _bindgen_ty_130 = 3;
+pub const PERF_BR_NEW_ARCH_2: _bindgen_ty_130 = 4;
+pub const PERF_BR_NEW_ARCH_3: _bindgen_ty_130 = 5;
+pub const PERF_BR_NEW_ARCH_4: _bindgen_ty_130 = 6;
+pub const PERF_BR_NEW_ARCH_5: _bindgen_ty_130 = 7;
+pub const PERF_BR_NEW_MAX: _bindgen_ty_130 = 8;
+pub type _bindgen_ty_130 = crate::types::c_uint;
+pub const PERF_BR_PRIV_UNKNOWN: _bindgen_ty_131 = 0;
+pub const PERF_BR_PRIV_USER: _bindgen_ty_131 = 1;
+pub const PERF_BR_PRIV_KERNEL: _bindgen_ty_131 = 2;
+pub const PERF_BR_PRIV_HV: _bindgen_ty_131 = 3;
+pub type _bindgen_ty_131 = crate::types::c_uint;
 pub const perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_NONE: perf_sample_regs_abi = 0;
 pub const perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_32: perf_sample_regs_abi = 1;
 pub const perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_64: perf_sample_regs_abi = 2;
 pub type perf_sample_regs_abi = crate::types::c_uint;
-pub const PERF_TXN_ELISION: _bindgen_ty_130 = 1;
-pub const PERF_TXN_TRANSACTION: _bindgen_ty_130 = 2;
-pub const PERF_TXN_SYNC: _bindgen_ty_130 = 4;
-pub const PERF_TXN_ASYNC: _bindgen_ty_130 = 8;
-pub const PERF_TXN_RETRY: _bindgen_ty_130 = 16;
-pub const PERF_TXN_CONFLICT: _bindgen_ty_130 = 32;
-pub const PERF_TXN_CAPACITY_WRITE: _bindgen_ty_130 = 64;
-pub const PERF_TXN_CAPACITY_READ: _bindgen_ty_130 = 128;
-pub const PERF_TXN_MAX: _bindgen_ty_130 = 256;
-pub const PERF_TXN_ABORT_MASK: _bindgen_ty_130 = 18446744069414584320;
-pub const PERF_TXN_ABORT_SHIFT: _bindgen_ty_130 = 32;
-pub type _bindgen_ty_130 = crate::types::c_ulong;
+pub const PERF_TXN_ELISION: _bindgen_ty_132 = 1;
+pub const PERF_TXN_TRANSACTION: _bindgen_ty_132 = 2;
+pub const PERF_TXN_SYNC: _bindgen_ty_132 = 4;
+pub const PERF_TXN_ASYNC: _bindgen_ty_132 = 8;
+pub const PERF_TXN_RETRY: _bindgen_ty_132 = 16;
+pub const PERF_TXN_CONFLICT: _bindgen_ty_132 = 32;
+pub const PERF_TXN_CAPACITY_WRITE: _bindgen_ty_132 = 64;
+pub const PERF_TXN_CAPACITY_READ: _bindgen_ty_132 = 128;
+pub const PERF_TXN_MAX: _bindgen_ty_132 = 256;
+pub const PERF_TXN_ABORT_MASK: _bindgen_ty_132 = 18446744069414584320;
+pub const PERF_TXN_ABORT_SHIFT: _bindgen_ty_132 = 32;
+pub type _bindgen_ty_132 = crate::types::c_ulong;
 pub const perf_event_read_format_PERF_FORMAT_TOTAL_TIME_ENABLED: perf_event_read_format = 1;
 pub const perf_event_read_format_PERF_FORMAT_TOTAL_TIME_RUNNING: perf_event_read_format = 2;
 pub const perf_event_read_format_PERF_FORMAT_ID: perf_event_read_format = 4;
@@ -18912,15 +19044,15 @@ pub struct perf_ns_link_info {
     pub dev: __u64,
     pub ino: __u64,
 }
-pub const NET_NS_INDEX: _bindgen_ty_131 = 0;
-pub const UTS_NS_INDEX: _bindgen_ty_131 = 1;
-pub const IPC_NS_INDEX: _bindgen_ty_131 = 2;
-pub const PID_NS_INDEX: _bindgen_ty_131 = 3;
-pub const USER_NS_INDEX: _bindgen_ty_131 = 4;
-pub const MNT_NS_INDEX: _bindgen_ty_131 = 5;
-pub const CGROUP_NS_INDEX: _bindgen_ty_131 = 6;
-pub const NR_NAMESPACES: _bindgen_ty_131 = 7;
-pub type _bindgen_ty_131 = crate::types::c_uint;
+pub const NET_NS_INDEX: _bindgen_ty_133 = 0;
+pub const UTS_NS_INDEX: _bindgen_ty_133 = 1;
+pub const IPC_NS_INDEX: _bindgen_ty_133 = 2;
+pub const PID_NS_INDEX: _bindgen_ty_133 = 3;
+pub const USER_NS_INDEX: _bindgen_ty_133 = 4;
+pub const MNT_NS_INDEX: _bindgen_ty_133 = 5;
+pub const CGROUP_NS_INDEX: _bindgen_ty_133 = 6;
+pub const NR_NAMESPACES: _bindgen_ty_133 = 7;
+pub type _bindgen_ty_133 = crate::types::c_uint;
 pub const perf_event_type_PERF_RECORD_MMAP: perf_event_type = 1;
 pub const perf_event_type_PERF_RECORD_LOST: perf_event_type = 2;
 pub const perf_event_type_PERF_RECORD_COMM: perf_event_type = 3;
@@ -19870,42 +20002,42 @@ impl Default for perf_sample_weight {
         }
     }
 }
-pub const UNAME26: _bindgen_ty_132 = 131072;
-pub const ADDR_NO_RANDOMIZE: _bindgen_ty_132 = 262144;
-pub const FDPIC_FUNCPTRS: _bindgen_ty_132 = 524288;
-pub const MMAP_PAGE_ZERO: _bindgen_ty_132 = 1048576;
-pub const ADDR_COMPAT_LAYOUT: _bindgen_ty_132 = 2097152;
-pub const READ_IMPLIES_EXEC: _bindgen_ty_132 = 4194304;
-pub const ADDR_LIMIT_32BIT: _bindgen_ty_132 = 8388608;
-pub const SHORT_INODE: _bindgen_ty_132 = 16777216;
-pub const WHOLE_SECONDS: _bindgen_ty_132 = 33554432;
-pub const STICKY_TIMEOUTS: _bindgen_ty_132 = 67108864;
-pub const ADDR_LIMIT_3GB: _bindgen_ty_132 = 134217728;
-pub type _bindgen_ty_132 = crate::types::c_uint;
-pub const PER_LINUX: _bindgen_ty_133 = 0;
-pub const PER_LINUX_32BIT: _bindgen_ty_133 = 8388608;
-pub const PER_LINUX_FDPIC: _bindgen_ty_133 = 524288;
-pub const PER_SVR4: _bindgen_ty_133 = 68157441;
-pub const PER_SVR3: _bindgen_ty_133 = 83886082;
-pub const PER_SCOSVR3: _bindgen_ty_133 = 117440515;
-pub const PER_OSR5: _bindgen_ty_133 = 100663299;
-pub const PER_WYSEV386: _bindgen_ty_133 = 83886084;
-pub const PER_ISCR4: _bindgen_ty_133 = 67108869;
-pub const PER_BSD: _bindgen_ty_133 = 6;
-pub const PER_SUNOS: _bindgen_ty_133 = 67108870;
-pub const PER_XENIX: _bindgen_ty_133 = 83886087;
-pub const PER_LINUX32: _bindgen_ty_133 = 8;
-pub const PER_LINUX32_3GB: _bindgen_ty_133 = 134217736;
-pub const PER_IRIX32: _bindgen_ty_133 = 67108873;
-pub const PER_IRIXN32: _bindgen_ty_133 = 67108874;
-pub const PER_IRIX64: _bindgen_ty_133 = 67108875;
-pub const PER_RISCOS: _bindgen_ty_133 = 12;
-pub const PER_SOLARIS: _bindgen_ty_133 = 67108877;
-pub const PER_UW7: _bindgen_ty_133 = 68157454;
-pub const PER_OSF4: _bindgen_ty_133 = 15;
-pub const PER_HPUX: _bindgen_ty_133 = 16;
-pub const PER_MASK: _bindgen_ty_133 = 255;
-pub type _bindgen_ty_133 = crate::types::c_uint;
+pub const UNAME26: _bindgen_ty_134 = 131072;
+pub const ADDR_NO_RANDOMIZE: _bindgen_ty_134 = 262144;
+pub const FDPIC_FUNCPTRS: _bindgen_ty_134 = 524288;
+pub const MMAP_PAGE_ZERO: _bindgen_ty_134 = 1048576;
+pub const ADDR_COMPAT_LAYOUT: _bindgen_ty_134 = 2097152;
+pub const READ_IMPLIES_EXEC: _bindgen_ty_134 = 4194304;
+pub const ADDR_LIMIT_32BIT: _bindgen_ty_134 = 8388608;
+pub const SHORT_INODE: _bindgen_ty_134 = 16777216;
+pub const WHOLE_SECONDS: _bindgen_ty_134 = 33554432;
+pub const STICKY_TIMEOUTS: _bindgen_ty_134 = 67108864;
+pub const ADDR_LIMIT_3GB: _bindgen_ty_134 = 134217728;
+pub type _bindgen_ty_134 = crate::types::c_uint;
+pub const PER_LINUX: _bindgen_ty_135 = 0;
+pub const PER_LINUX_32BIT: _bindgen_ty_135 = 8388608;
+pub const PER_LINUX_FDPIC: _bindgen_ty_135 = 524288;
+pub const PER_SVR4: _bindgen_ty_135 = 68157441;
+pub const PER_SVR3: _bindgen_ty_135 = 83886082;
+pub const PER_SCOSVR3: _bindgen_ty_135 = 117440515;
+pub const PER_OSR5: _bindgen_ty_135 = 100663299;
+pub const PER_WYSEV386: _bindgen_ty_135 = 83886084;
+pub const PER_ISCR4: _bindgen_ty_135 = 67108869;
+pub const PER_BSD: _bindgen_ty_135 = 6;
+pub const PER_SUNOS: _bindgen_ty_135 = 67108870;
+pub const PER_XENIX: _bindgen_ty_135 = 83886087;
+pub const PER_LINUX32: _bindgen_ty_135 = 8;
+pub const PER_LINUX32_3GB: _bindgen_ty_135 = 134217736;
+pub const PER_IRIX32: _bindgen_ty_135 = 67108873;
+pub const PER_IRIXN32: _bindgen_ty_135 = 67108874;
+pub const PER_IRIX64: _bindgen_ty_135 = 67108875;
+pub const PER_RISCOS: _bindgen_ty_135 = 12;
+pub const PER_SOLARIS: _bindgen_ty_135 = 67108877;
+pub const PER_UW7: _bindgen_ty_135 = 68157454;
+pub const PER_OSF4: _bindgen_ty_135 = 15;
+pub const PER_HPUX: _bindgen_ty_135 = 16;
+pub const PER_MASK: _bindgen_ty_135 = 255;
+pub type _bindgen_ty_135 = crate::types::c_uint;
 #[repr(C, packed)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct sadb_msg {
@@ -20708,17 +20840,17 @@ pub struct sock_diag_req {
     pub sdiag_family: __u8,
     pub sdiag_protocol: __u8,
 }
-pub const SK_MEMINFO_RMEM_ALLOC: _bindgen_ty_134 = 0;
-pub const SK_MEMINFO_RCVBUF: _bindgen_ty_134 = 1;
-pub const SK_MEMINFO_WMEM_ALLOC: _bindgen_ty_134 = 2;
-pub const SK_MEMINFO_SNDBUF: _bindgen_ty_134 = 3;
-pub const SK_MEMINFO_FWD_ALLOC: _bindgen_ty_134 = 4;
-pub const SK_MEMINFO_WMEM_QUEUED: _bindgen_ty_134 = 5;
-pub const SK_MEMINFO_OPTMEM: _bindgen_ty_134 = 6;
-pub const SK_MEMINFO_BACKLOG: _bindgen_ty_134 = 7;
-pub const SK_MEMINFO_DROPS: _bindgen_ty_134 = 8;
-pub const SK_MEMINFO_VARS: _bindgen_ty_134 = 9;
-pub type _bindgen_ty_134 = crate::types::c_uint;
+pub const SK_MEMINFO_RMEM_ALLOC: _bindgen_ty_136 = 0;
+pub const SK_MEMINFO_RCVBUF: _bindgen_ty_136 = 1;
+pub const SK_MEMINFO_WMEM_ALLOC: _bindgen_ty_136 = 2;
+pub const SK_MEMINFO_SNDBUF: _bindgen_ty_136 = 3;
+pub const SK_MEMINFO_FWD_ALLOC: _bindgen_ty_136 = 4;
+pub const SK_MEMINFO_WMEM_QUEUED: _bindgen_ty_136 = 5;
+pub const SK_MEMINFO_OPTMEM: _bindgen_ty_136 = 6;
+pub const SK_MEMINFO_BACKLOG: _bindgen_ty_136 = 7;
+pub const SK_MEMINFO_DROPS: _bindgen_ty_136 = 8;
+pub const SK_MEMINFO_VARS: _bindgen_ty_136 = 9;
+pub type _bindgen_ty_136 = crate::types::c_uint;
 pub const sknetlink_groups_SKNLGRP_NONE: sknetlink_groups = 0;
 pub const sknetlink_groups_SKNLGRP_INET_TCP_DESTROY: sknetlink_groups = 1;
 pub const sknetlink_groups_SKNLGRP_INET_UDP_DESTROY: sknetlink_groups = 2;
@@ -20726,20 +20858,20 @@ pub const sknetlink_groups_SKNLGRP_INET6_TCP_DESTROY: sknetlink_groups = 3;
 pub const sknetlink_groups_SKNLGRP_INET6_UDP_DESTROY: sknetlink_groups = 4;
 pub const sknetlink_groups___SKNLGRP_MAX: sknetlink_groups = 5;
 pub type sknetlink_groups = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_REQ_NONE: _bindgen_ty_135 = 0;
-pub const SK_DIAG_BPF_STORAGE_REQ_MAP_FD: _bindgen_ty_135 = 1;
-pub const __SK_DIAG_BPF_STORAGE_REQ_MAX: _bindgen_ty_135 = 2;
-pub type _bindgen_ty_135 = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_REP_NONE: _bindgen_ty_136 = 0;
-pub const SK_DIAG_BPF_STORAGE: _bindgen_ty_136 = 1;
-pub const __SK_DIAG_BPF_STORAGE_REP_MAX: _bindgen_ty_136 = 2;
-pub type _bindgen_ty_136 = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_NONE: _bindgen_ty_137 = 0;
-pub const SK_DIAG_BPF_STORAGE_PAD: _bindgen_ty_137 = 1;
-pub const SK_DIAG_BPF_STORAGE_MAP_ID: _bindgen_ty_137 = 2;
-pub const SK_DIAG_BPF_STORAGE_MAP_VALUE: _bindgen_ty_137 = 3;
-pub const __SK_DIAG_BPF_STORAGE_MAX: _bindgen_ty_137 = 4;
+pub const SK_DIAG_BPF_STORAGE_REQ_NONE: _bindgen_ty_137 = 0;
+pub const SK_DIAG_BPF_STORAGE_REQ_MAP_FD: _bindgen_ty_137 = 1;
+pub const __SK_DIAG_BPF_STORAGE_REQ_MAX: _bindgen_ty_137 = 2;
 pub type _bindgen_ty_137 = crate::types::c_uint;
+pub const SK_DIAG_BPF_STORAGE_REP_NONE: _bindgen_ty_138 = 0;
+pub const SK_DIAG_BPF_STORAGE: _bindgen_ty_138 = 1;
+pub const __SK_DIAG_BPF_STORAGE_REP_MAX: _bindgen_ty_138 = 2;
+pub type _bindgen_ty_138 = crate::types::c_uint;
+pub const SK_DIAG_BPF_STORAGE_NONE: _bindgen_ty_139 = 0;
+pub const SK_DIAG_BPF_STORAGE_PAD: _bindgen_ty_139 = 1;
+pub const SK_DIAG_BPF_STORAGE_MAP_ID: _bindgen_ty_139 = 2;
+pub const SK_DIAG_BPF_STORAGE_MAP_VALUE: _bindgen_ty_139 = 3;
+pub const __SK_DIAG_BPF_STORAGE_MAX: _bindgen_ty_139 = 4;
+pub type _bindgen_ty_139 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct statx_timestamp {
@@ -20899,27 +21031,27 @@ pub struct taskstats {
     pub irq_count: __u64,
     pub irq_delay_total: __u64,
 }
-pub const TASKSTATS_CMD_UNSPEC: _bindgen_ty_138 = 0;
-pub const TASKSTATS_CMD_GET: _bindgen_ty_138 = 1;
-pub const TASKSTATS_CMD_NEW: _bindgen_ty_138 = 2;
-pub const __TASKSTATS_CMD_MAX: _bindgen_ty_138 = 3;
-pub type _bindgen_ty_138 = crate::types::c_uint;
-pub const TASKSTATS_TYPE_UNSPEC: _bindgen_ty_139 = 0;
-pub const TASKSTATS_TYPE_PID: _bindgen_ty_139 = 1;
-pub const TASKSTATS_TYPE_TGID: _bindgen_ty_139 = 2;
-pub const TASKSTATS_TYPE_STATS: _bindgen_ty_139 = 3;
-pub const TASKSTATS_TYPE_AGGR_PID: _bindgen_ty_139 = 4;
-pub const TASKSTATS_TYPE_AGGR_TGID: _bindgen_ty_139 = 5;
-pub const TASKSTATS_TYPE_NULL: _bindgen_ty_139 = 6;
-pub const __TASKSTATS_TYPE_MAX: _bindgen_ty_139 = 7;
-pub type _bindgen_ty_139 = crate::types::c_uint;
-pub const TASKSTATS_CMD_ATTR_UNSPEC: _bindgen_ty_140 = 0;
-pub const TASKSTATS_CMD_ATTR_PID: _bindgen_ty_140 = 1;
-pub const TASKSTATS_CMD_ATTR_TGID: _bindgen_ty_140 = 2;
-pub const TASKSTATS_CMD_ATTR_REGISTER_CPUMASK: _bindgen_ty_140 = 3;
-pub const TASKSTATS_CMD_ATTR_DEREGISTER_CPUMASK: _bindgen_ty_140 = 4;
-pub const __TASKSTATS_CMD_ATTR_MAX: _bindgen_ty_140 = 5;
+pub const TASKSTATS_CMD_UNSPEC: _bindgen_ty_140 = 0;
+pub const TASKSTATS_CMD_GET: _bindgen_ty_140 = 1;
+pub const TASKSTATS_CMD_NEW: _bindgen_ty_140 = 2;
+pub const __TASKSTATS_CMD_MAX: _bindgen_ty_140 = 3;
 pub type _bindgen_ty_140 = crate::types::c_uint;
+pub const TASKSTATS_TYPE_UNSPEC: _bindgen_ty_141 = 0;
+pub const TASKSTATS_TYPE_PID: _bindgen_ty_141 = 1;
+pub const TASKSTATS_TYPE_TGID: _bindgen_ty_141 = 2;
+pub const TASKSTATS_TYPE_STATS: _bindgen_ty_141 = 3;
+pub const TASKSTATS_TYPE_AGGR_PID: _bindgen_ty_141 = 4;
+pub const TASKSTATS_TYPE_AGGR_TGID: _bindgen_ty_141 = 5;
+pub const TASKSTATS_TYPE_NULL: _bindgen_ty_141 = 6;
+pub const __TASKSTATS_TYPE_MAX: _bindgen_ty_141 = 7;
+pub type _bindgen_ty_141 = crate::types::c_uint;
+pub const TASKSTATS_CMD_ATTR_UNSPEC: _bindgen_ty_142 = 0;
+pub const TASKSTATS_CMD_ATTR_PID: _bindgen_ty_142 = 1;
+pub const TASKSTATS_CMD_ATTR_TGID: _bindgen_ty_142 = 2;
+pub const TASKSTATS_CMD_ATTR_REGISTER_CPUMASK: _bindgen_ty_142 = 3;
+pub const TASKSTATS_CMD_ATTR_DEREGISTER_CPUMASK: _bindgen_ty_142 = 4;
+pub const __TASKSTATS_CMD_ATTR_MAX: _bindgen_ty_142 = 5;
+pub type _bindgen_ty_142 = crate::types::c_uint;
 pub type cc_t = crate::types::c_uchar;
 pub type speed_t = crate::types::c_uint;
 pub type tcflag_t = crate::types::c_uint;
@@ -21622,10 +21754,10 @@ pub struct usb_set_sel_req {
     pub u2_sel: __le16,
     pub u2_pel: __le16,
 }
-pub const FUNCTIONFS_DESCRIPTORS_MAGIC: _bindgen_ty_141 = 1;
-pub const FUNCTIONFS_STRINGS_MAGIC: _bindgen_ty_141 = 2;
-pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: _bindgen_ty_141 = 3;
-pub type _bindgen_ty_141 = crate::types::c_uint;
+pub const FUNCTIONFS_DESCRIPTORS_MAGIC: _bindgen_ty_143 = 1;
+pub const FUNCTIONFS_STRINGS_MAGIC: _bindgen_ty_143 = 2;
+pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: _bindgen_ty_143 = 3;
+pub type _bindgen_ty_143 = crate::types::c_uint;
 pub const functionfs_flags_FUNCTIONFS_HAS_FS_DESC: functionfs_flags = 1;
 pub const functionfs_flags_FUNCTIONFS_HAS_HS_DESC: functionfs_flags = 2;
 pub const functionfs_flags_FUNCTIONFS_HAS_SS_DESC: functionfs_flags = 4;
@@ -22523,53 +22655,53 @@ pub struct xfrm_stats {
     pub replay: __u32,
     pub integrity_failed: __u32,
 }
-pub const XFRM_POLICY_TYPE_MAIN: _bindgen_ty_142 = 0;
-pub const XFRM_POLICY_TYPE_SUB: _bindgen_ty_142 = 1;
-pub const XFRM_POLICY_TYPE_MAX: _bindgen_ty_142 = 2;
-pub const XFRM_POLICY_TYPE_ANY: _bindgen_ty_142 = 255;
-pub type _bindgen_ty_142 = crate::types::c_uint;
-pub const XFRM_POLICY_IN: _bindgen_ty_143 = 0;
-pub const XFRM_POLICY_OUT: _bindgen_ty_143 = 1;
-pub const XFRM_POLICY_FWD: _bindgen_ty_143 = 2;
-pub const XFRM_POLICY_MASK: _bindgen_ty_143 = 3;
-pub const XFRM_POLICY_MAX: _bindgen_ty_143 = 3;
-pub type _bindgen_ty_143 = crate::types::c_uint;
+pub const XFRM_POLICY_TYPE_MAIN: _bindgen_ty_144 = 0;
+pub const XFRM_POLICY_TYPE_SUB: _bindgen_ty_144 = 1;
+pub const XFRM_POLICY_TYPE_MAX: _bindgen_ty_144 = 2;
+pub const XFRM_POLICY_TYPE_ANY: _bindgen_ty_144 = 255;
+pub type _bindgen_ty_144 = crate::types::c_uint;
+pub const XFRM_POLICY_IN: _bindgen_ty_145 = 0;
+pub const XFRM_POLICY_OUT: _bindgen_ty_145 = 1;
+pub const XFRM_POLICY_FWD: _bindgen_ty_145 = 2;
+pub const XFRM_POLICY_MASK: _bindgen_ty_145 = 3;
+pub const XFRM_POLICY_MAX: _bindgen_ty_145 = 3;
+pub type _bindgen_ty_145 = crate::types::c_uint;
 pub const xfrm_sa_dir_XFRM_SA_DIR_IN: xfrm_sa_dir = 1;
 pub const xfrm_sa_dir_XFRM_SA_DIR_OUT: xfrm_sa_dir = 2;
 pub type xfrm_sa_dir = crate::types::c_uint;
-pub const XFRM_SHARE_ANY: _bindgen_ty_144 = 0;
-pub const XFRM_SHARE_SESSION: _bindgen_ty_144 = 1;
-pub const XFRM_SHARE_USER: _bindgen_ty_144 = 2;
-pub const XFRM_SHARE_UNIQUE: _bindgen_ty_144 = 3;
-pub type _bindgen_ty_144 = crate::types::c_uint;
-pub const XFRM_MSG_BASE: _bindgen_ty_145 = 16;
-pub const XFRM_MSG_NEWSA: _bindgen_ty_145 = 16;
-pub const XFRM_MSG_DELSA: _bindgen_ty_145 = 17;
-pub const XFRM_MSG_GETSA: _bindgen_ty_145 = 18;
-pub const XFRM_MSG_NEWPOLICY: _bindgen_ty_145 = 19;
-pub const XFRM_MSG_DELPOLICY: _bindgen_ty_145 = 20;
-pub const XFRM_MSG_GETPOLICY: _bindgen_ty_145 = 21;
-pub const XFRM_MSG_ALLOCSPI: _bindgen_ty_145 = 22;
-pub const XFRM_MSG_ACQUIRE: _bindgen_ty_145 = 23;
-pub const XFRM_MSG_EXPIRE: _bindgen_ty_145 = 24;
-pub const XFRM_MSG_UPDPOLICY: _bindgen_ty_145 = 25;
-pub const XFRM_MSG_UPDSA: _bindgen_ty_145 = 26;
-pub const XFRM_MSG_POLEXPIRE: _bindgen_ty_145 = 27;
-pub const XFRM_MSG_FLUSHSA: _bindgen_ty_145 = 28;
-pub const XFRM_MSG_FLUSHPOLICY: _bindgen_ty_145 = 29;
-pub const XFRM_MSG_NEWAE: _bindgen_ty_145 = 30;
-pub const XFRM_MSG_GETAE: _bindgen_ty_145 = 31;
-pub const XFRM_MSG_REPORT: _bindgen_ty_145 = 32;
-pub const XFRM_MSG_MIGRATE: _bindgen_ty_145 = 33;
-pub const XFRM_MSG_NEWSADINFO: _bindgen_ty_145 = 34;
-pub const XFRM_MSG_GETSADINFO: _bindgen_ty_145 = 35;
-pub const XFRM_MSG_NEWSPDINFO: _bindgen_ty_145 = 36;
-pub const XFRM_MSG_GETSPDINFO: _bindgen_ty_145 = 37;
-pub const XFRM_MSG_MAPPING: _bindgen_ty_145 = 38;
-pub const XFRM_MSG_SETDEFAULT: _bindgen_ty_145 = 39;
-pub const XFRM_MSG_GETDEFAULT: _bindgen_ty_145 = 40;
-pub const __XFRM_MSG_MAX: _bindgen_ty_145 = 41;
-pub type _bindgen_ty_145 = crate::types::c_uint;
+pub const XFRM_SHARE_ANY: _bindgen_ty_146 = 0;
+pub const XFRM_SHARE_SESSION: _bindgen_ty_146 = 1;
+pub const XFRM_SHARE_USER: _bindgen_ty_146 = 2;
+pub const XFRM_SHARE_UNIQUE: _bindgen_ty_146 = 3;
+pub type _bindgen_ty_146 = crate::types::c_uint;
+pub const XFRM_MSG_BASE: _bindgen_ty_147 = 16;
+pub const XFRM_MSG_NEWSA: _bindgen_ty_147 = 16;
+pub const XFRM_MSG_DELSA: _bindgen_ty_147 = 17;
+pub const XFRM_MSG_GETSA: _bindgen_ty_147 = 18;
+pub const XFRM_MSG_NEWPOLICY: _bindgen_ty_147 = 19;
+pub const XFRM_MSG_DELPOLICY: _bindgen_ty_147 = 20;
+pub const XFRM_MSG_GETPOLICY: _bindgen_ty_147 = 21;
+pub const XFRM_MSG_ALLOCSPI: _bindgen_ty_147 = 22;
+pub const XFRM_MSG_ACQUIRE: _bindgen_ty_147 = 23;
+pub const XFRM_MSG_EXPIRE: _bindgen_ty_147 = 24;
+pub const XFRM_MSG_UPDPOLICY: _bindgen_ty_147 = 25;
+pub const XFRM_MSG_UPDSA: _bindgen_ty_147 = 26;
+pub const XFRM_MSG_POLEXPIRE: _bindgen_ty_147 = 27;
+pub const XFRM_MSG_FLUSHSA: _bindgen_ty_147 = 28;
+pub const XFRM_MSG_FLUSHPOLICY: _bindgen_ty_147 = 29;
+pub const XFRM_MSG_NEWAE: _bindgen_ty_147 = 30;
+pub const XFRM_MSG_GETAE: _bindgen_ty_147 = 31;
+pub const XFRM_MSG_REPORT: _bindgen_ty_147 = 32;
+pub const XFRM_MSG_MIGRATE: _bindgen_ty_147 = 33;
+pub const XFRM_MSG_NEWSADINFO: _bindgen_ty_147 = 34;
+pub const XFRM_MSG_GETSADINFO: _bindgen_ty_147 = 35;
+pub const XFRM_MSG_NEWSPDINFO: _bindgen_ty_147 = 36;
+pub const XFRM_MSG_GETSPDINFO: _bindgen_ty_147 = 37;
+pub const XFRM_MSG_MAPPING: _bindgen_ty_147 = 38;
+pub const XFRM_MSG_SETDEFAULT: _bindgen_ty_147 = 39;
+pub const XFRM_MSG_GETDEFAULT: _bindgen_ty_147 = 40;
+pub const __XFRM_MSG_MAX: _bindgen_ty_147 = 41;
+pub type _bindgen_ty_147 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct xfrm_user_sec_ctx {
@@ -25287,6 +25419,7 @@ pub struct xt_target {
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/bpf.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/bpf_common.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/bpf_perf_event.h |
+//    //third_party/android/platform/bionic/libc/kernel/uapi/linux/btf.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/byteorder/little_endian.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/capability.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/close_range.h |

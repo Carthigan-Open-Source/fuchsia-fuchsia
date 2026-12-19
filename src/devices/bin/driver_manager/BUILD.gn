@@ -204,6 +204,7 @@ if (is_fuchsia) {
       "shutdown/node_remover.h",
       "shutdown/node_shutdown_coordinator.h",
       "shutdown/shutdown_manager.h",
+      "testing/fake_driver_index.h",
     ]
     deps = [
       "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",

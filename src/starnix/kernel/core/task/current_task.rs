@@ -17,8 +17,9 @@ use crate::task::loader::{
 use crate::task::{
     EventHandler, ExitStatus, PageFaultExceptionReport, PidTableGuard, RobustList, RobustListHead,
     RobustListHeadPtr, RunState, SeccompFilter, SeccompFilterContainer, SeccompState,
-    SeccompStateValue, SignalHandler, SignalHandlerInner, Task, TaskFlags, TaskRunningState,
-    ThreadState, Waiter, confirm_fs_syscall_trace_if, register_delayed_call,
+    SeccompStateValue, SignalHandler, SignalHandlerInner, Task, TaskExecReadScope,
+    TaskExecSnapshot, TaskFlags, TaskRunningState, ThreadState, Waiter,
+    confirm_fs_syscall_trace_if, register_delayed_call,
 };
 use crate::vfs::rw_queue::RwQueueWriteGuard;
 use crate::vfs::{
@@ -27,12 +28,14 @@ use crate::vfs::{
     MAX_SYMLINK_FOLLOWS, NamespaceNode, OpenAccessCheck, ResolveBase, ResolvedSymlink, SymlinkMode,
     new_pidfd,
 };
-use fuchsia_rcu::RcuReadScope;
 use futures::FutureExt;
 use linux_uapi::CLONE_PIDFD;
 use starnix_logging::{CATEGORY_STARNIX, log_error, log_warn, track_file_not_found, track_stub};
 use starnix_registers::{HeapRegs, RegisterStorageEnum};
-use starnix_sync::{EventWaitGuard, UninterruptibleLock, Unlocked, WakeReason, assert_lock_level};
+use starnix_sync::{
+    EventWaitGuard, InterruptibleEvent, UninterruptibleLock, Unlocked, WakeReason,
+    assert_lock_level,
+};
 use starnix_syscalls::SyscallResult;
 use starnix_syscalls::decls::Syscall;
 use starnix_task_command::TaskCommand;
@@ -860,6 +863,33 @@ impl CurrentTask {
         }
     }
 
+    pub fn notify_and_block_with_optional_owner_until(
+        &self,
+        guard: EventWaitGuard<'_>,
+        wake_event: &InterruptibleEvent,
+        new_owner: Option<&zx::Thread>,
+        deadline: zx::MonotonicInstant,
+    ) -> Result<(), Errno> {
+        let mut notified = false;
+        // SAFETY: `guard.event()` outlives this `run_in_state_internal` call, which resets
+        // `run_state` back to `RunState::Running` under `self.write()` (via `scopeguard::guard`)
+        // before returning.
+        let result = unsafe {
+            let run_state = RunState::Event(crate::task::EventRef::new(guard.event()));
+            self.run_in_state_internal(run_state, || {
+                notified = true;
+                guard.notify_and_block_until(wake_event, new_owner, deadline).map_err(|e| match e {
+                    WakeReason::Interrupted => errno!(EINTR),
+                    WakeReason::DeadlineExpired => errno!(ETIMEDOUT),
+                })
+            })
+        };
+        if !notified {
+            wake_event.notify();
+        }
+        result
+    }
+
     /// Determine namespace node indicated by the dir_fd.
     ///
     /// Returns the namespace node and the path to use relative to that node.
@@ -1432,7 +1462,9 @@ impl CurrentTask {
         // Declared before `writable_creds` so old address space mappings drop at `Unlocked` even
         // if `finish_exec` returns an error before committing credentials.
         let mut old_mappings = None;
-        // Serialize against ptrace_attach by holding the credentials write lock.
+        // Serialize against `ptrace_attach` (which holds `Task::lock_creds()` across
+        // `check_ptrace_access_mode`, `do_attach`, and initial `SIGSTOP` delivery) by holding
+        // the credentials write lock across the entire `exec` and `TRACEEXEC` ptrace event setup.
         let task = Arc::clone(&self.task);
         let writable_creds =
             task.write_current_task_creds(self).map_eintr(|| errno!(ERESTARTNOINTR))?;
@@ -1454,16 +1486,36 @@ impl CurrentTask {
         }
 
         // Commit the exec. Failures after this point are unrecoverable.
-        if let Err(err) = self.finish_exec(resolved_program, writable_creds, &mut old_mappings) {
-            drop(old_mappings);
-            log_warn!("unrecoverable error in exec: {err:?}");
+        let exec_result = self.finish_exec(resolved_program, &mut old_mappings);
 
-            send_standard_signal(self, SignalInfo::forced(SIGSEGV));
-            return Err(err);
+        // Prepare the `TRACEEXEC` ptrace event while still holding `writable_creds` to serialize
+        // `exec` and `ptrace` attach operations, then drop the lock and clean up the old address
+        // space at `Unlocked` before delivering `SIGSEGV` or blocking.
+        let block_for_ptrace = exec_result.map(|()| {
+            let tid = self.get_tid() as u64;
+            self.ptrace().prepare_event(PtraceOptions::TRACEEXEC, tid)
+        });
+        drop(writable_creds);
+
+        // Flush any closed `O_CLOEXEC` or inaccessible descriptors before dropping the previous
+        // address space's mappings (and joining any AIO workers) at `Unlocked`. Dropping
+        // `old_mappings` outside `TaskExecUpdateLock` and `TaskCredsLock` ensures that releasing
+        // the old `MemoryManager` (or its executable `DirEntry`) cannot invert lock ordering.
+        self.trigger_delayed_releaser();
+        drop(old_mappings);
+
+        let block_for_ptrace = match block_for_ptrace {
+            Ok(block_for_ptrace) => block_for_ptrace,
+            Err(err) => {
+                log_warn!("unrecoverable error in exec: {err:?}");
+                send_standard_signal(self, SignalInfo::forced(SIGSEGV));
+                return Err(err);
+            }
+        };
+
+        if block_for_ptrace {
+            self.block_if_stopped();
         }
-
-        let tid = self.get_tid() as u64;
-        self.ptrace().on_event(PtraceOptions::TRACEEXEC, tid);
         self.signal_vfork();
         self.task.thread_group.sync_syscall_log_level();
 
@@ -1476,7 +1528,6 @@ impl CurrentTask {
     fn finish_exec(
         &mut self,
         resolved_program: ResolvedProgram,
-        writable_creds: RwQueueWriteGuard<'_>,
         old_mappings: &mut Option<ExecOldMappings>,
     ) -> Result<(), Errno> {
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
@@ -1560,24 +1611,27 @@ impl CurrentTask {
         let new_creds = Arc::new(resolved_program.creds.clone());
         {
             // Publish the new `MemoryManager` (with its updated `dumpable` policy) and new
-            // credentials atomically with respect to `CurrentTask::mm_access()`. Retaining an
-            // `Arc` in `old_mappings` until dropped after all exec locks are released avoids
-            // running `Drop` for `MemoryManager` under `exec_update_lock`, and `mm.update()` also
-            // skips `old_mm.exit_aio()` (which acquires `mm.state` locks) because
-            // `MemoryManager::exec()` has already cleared `old_mm.has_aio_contexts`, so updating
-            // `mm` here acquires no inner locks.
+            // credentials atomically with respect to `Task::exec_snapshot()` and
+            // `CurrentTask::mm_access()`, so ptrace access checks never pair the old credentials
+            // with the new address space (or vice versa).
+            //
+            // Signal-action and file-descriptor table changes above
+            // (`reset_signal_actions_for_exec`, `unshare_files`, close-on-exec, and LSM
+            // revocation) happen before this window; they replace shared `SignalActions` /
+            // `FdTable` `Arc`s and only reset caught handlers or close / remap-to-null
+            // descriptors from the old image rather than exposing state from the new program.
+            //
+            // Retaining an `Arc` in `old_mappings` until dropped after all exec locks are released
+            // avoids running `Drop` for `MemoryManager` under `exec_update_lock`, and
+            // `mm.update()` also skips `old_mm.exit_aio()` (which acquires `mm.state` locks)
+            // because `MemoryManager::exec()` has already cleared `old_mm.has_aio_contexts`, so
+            // updating `mm` here acquires no inner locks.
             let _exec_update_guard = self.thread_group().exec_update_lock.write();
             self.running_state().mm.update(new_mm.clone());
             self.publish_creds(new_creds);
         }
         self.mm = Some(new_mm);
         self.update_proc_pid_directory_ownership();
-        drop(writable_creds);
-
-        // Flush any closed `O_CLOEXEC` or inaccessible descriptors before dropping the previous
-        // address space's mappings (and joining any AIO workers) at `Unlocked`.
-        self.trigger_delayed_releaser();
-        old_mappings.take();
 
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
         //
@@ -2498,34 +2552,71 @@ impl CurrentTask {
         self.clone_task_builder_for_test(flags, exit_signal).into()
     }
 
-    /// Checks whether the current task is permitted to inspect or attach to `target` with `mode`.
+    /// Checks whether `self` is permitted to access `target` under `mode`, returning the
+    /// [`TaskExecSnapshot`] that the check was evaluated against.
     ///
-    /// Callers that need to prevent concurrent credential transitions (such as `ptrace_attach`)
-    /// must hold [`Task::lock_creds`] across the check.
+    /// Callers that go on to access `target`'s `mm` or other exec-replaced state must read it from
+    /// the returned snapshot (or capture it via [`Self::check_ptrace_access_with`]) rather than
+    /// re-reading from `target`. If `target` calls `execve(2)` after the snapshot is taken, the
+    /// snapshot still refers to the pre-exec address space (which `execve(2)` tears down) rather
+    /// than the new program, so an authorization checked against the pre-exec credentials cannot
+    /// grant access to the post-exec image.
     ///
-    /// See "Ptrace access mode checking" in <https://man7.org/linux/man-pages/man2/ptrace.2.html>.
-    pub fn check_ptrace_access_mode(
+    /// Taking the snapshot only waits for `execve(2)` to publish the new memory manager and
+    /// credentials, whereas [`Task::lock_creds`] is held for the entire `execve(2)` including
+    /// filesystem I/O. Callers that must block concurrent credential changes across the guarded
+    /// operation should hold [`Task::lock_creds`] across both this call and the operation.
+    ///
+    /// See [`TaskExecSnapshot`] and "Ptrace access mode checking" in
+    /// <https://man7.org/linux/man-pages/man2/ptrace.2.html>.
+    pub fn check_ptrace_access_mode<'a>(
+        &self,
+        mode: PtraceAccessMode,
+        target: &'a Task,
+    ) -> Result<TaskExecSnapshot<'a>, Errno> {
+        let snapshot = target.exec_snapshot();
+        self.check_ptrace_access_snapshot(mode, &snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Like [`Self::check_ptrace_access_mode`], but runs `capture` in a [`TaskExecReadScope`] and
+    /// returns the captured value only if access is permitted.
+    ///
+    /// - When `self.pid == target.pid` (same thread group / TGID), access is always permitted and
+    ///   `capture` runs without acquiring `exec_update_lock` or cloning credentials (still reading
+    ///   from `target` in case it is a sibling thread, and lazily loading any requested resources).
+    /// - Otherwise, runs `capture` while holding `target`'s exec update lock for reading (via
+    ///   [`Task::exec_snapshot_with`]) and checks ptrace access against the captured snapshot after
+    ///   releasing the lock.
+    ///
+    /// Use this when the guarded operation reads state that the new program can mutate after
+    /// `execve(2)` commits new credentials (such as open file descriptors, `FsContext` namespaces,
+    /// or `robust_list_head`). See [`Task::exec_snapshot_with`] for lock-ordering and drop-order
+    /// constraints on `capture`.
+    pub fn check_ptrace_access_with<R>(
         &self,
         mode: PtraceAccessMode,
         target: &Task,
-    ) -> Result<(), Errno> {
+        capture: impl FnOnce(&mut TaskExecReadScope<'_>) -> R,
+    ) -> Result<R, Errno> {
         if self.pid == target.pid {
-            return Ok(());
+            return Ok(target.with_exec_read_scope_unlocked(capture));
         }
-        let target_mm = target.mm().ok();
-        self.check_ptrace_access_mode_internal(mode, target, target_mm.as_deref())
+        let (snapshot, captured) = target.exec_snapshot_with(capture);
+        self.check_ptrace_access_snapshot(mode, &snapshot)?;
+        Ok(captured)
     }
 
-    /// Resolves `target`'s [`MemoryManager`] while serializing against concurrent `execve()`
-    /// address-space and credential publication via `ThreadGroup::exec_update_lock`, and enforces
-    /// ptrace access checks against the same snapshot.
+    /// Resolves `target`'s [`MemoryManager`] while serializing against concurrent `execve(2)`
+    /// address-space and credential publication via [`Task::exec_snapshot`], and enforces ptrace
+    /// access checks against the same snapshot.
     ///
     /// - The `self.pid == target.pid` (same thread group / TGID) fast path skips
-    ///   `exec_update_lock` and ptrace checks because `execve()` requires a single-threaded
+    ///   `exec_update_lock` and ptrace checks because `execve(2)` requires a single-threaded
     ///   thread group (or terminates sibling threads before `finish_exec()` swaps `mm` and
     ///   credentials).
     /// - Running kernel threads (which have no `MemoryManager`) skip the ptrace check and return
-    ///   `Ok(None)`, matching procfs `open()` semantics for mm-backed entries.
+    ///   `Ok(None)`, matching procfs `open(2)` semantics for mm-backed entries.
     /// - Permitted exiting or zombie user tasks (and tasks whose `MemoryManager` has already been
     ///   torn down by `MemoryManager::exec()`) also return `Ok(None)`, while still enforcing
     ///   ptrace access checks.
@@ -2545,24 +2636,14 @@ impl CurrentTask {
         if self.pid == target.pid {
             return Ok(target.mm().ok().and_then(MemoryManager::into_live));
         }
-        let (target_mm, access_result) = {
-            let _exec_update_guard = target.thread_group.exec_update_lock.read();
-            let (target_mm, is_kthread) = {
-                let _scope = RcuReadScope::new();
-                match target.running_state() {
-                    Ok(rs) => (rs.mm.upgrade(), rs.kernel_thread.is_some()),
-                    Err(_) => (None, false),
-                }
-            };
-            // proc-pid nodes for running kthreads do not require ptrace access checks.
-            let access_result = if target_mm.is_some() || !is_kthread {
-                self.check_ptrace_access_mode_internal(mode, target, target_mm.as_deref())
-                    .map_err(|_| errno!(EACCES))
-            } else {
-                Ok(())
-            };
-            (target_mm, access_result)
+        let snapshot = target.exec_snapshot();
+        // proc-pid nodes for running kthreads do not require ptrace access checks.
+        let access_result = if snapshot.mm().is_ok() || !snapshot.is_kthread() {
+            self.check_ptrace_access_snapshot(mode, &snapshot).map_err(|_| errno!(EACCES))
+        } else {
+            Ok(())
         };
+        let target_mm = snapshot.into_mm().ok();
         if let Err(err) = access_result {
             if let Some(mm) = target_mm {
                 register_delayed_call(move |_| drop(mm));
@@ -2573,80 +2654,56 @@ impl CurrentTask {
     }
 
     /// Resolves `targetfd` from `target`'s file descriptor table while serializing against
-    /// concurrent `execve()` address-space and credential publication via
-    /// `ThreadGroup::exec_update_lock`, and enforces ptrace access checks against the same
+    /// concurrent `execve(2)` address-space and credential publication via
+    /// [`Self::check_ptrace_access_with`], and enforces ptrace access checks against the same
     /// snapshot.
     ///
     /// - The `self.pid == target.pid` (same thread group / TGID) fast path skips
-    ///   `exec_update_lock` and ptrace checks because `execve()` requires a single-threaded
+    ///   `exec_update_lock` and ptrace checks because `execve(2)` requires a single-threaded
     ///   thread group (or terminates sibling threads before `finish_exec()` swaps `mm` and
     ///   credentials).
     /// - Samples `running_state.mm` before `running_state.files` (paired with
     ///   `release_running_state()`, which clears `files` under `TaskFilesLock` before detaching
-    ///   `mm` with an `AcqRel` swap). Observing `target_mm == None` via the `Acquire` RCU load
-    ///   synchronizes with that detach, so a concurrent exit of a task sharing its `FdTable`
-    ///   cannot yield `Ok(files)` alongside `target_mm == None` and bypass the `dumpable` check.
-    /// - Looks up `targetfd` before running the ptrace access check so a concurrent
-    ///   `prctl(PR_SET_DUMPABLE, 0)` or `set_creds()` followed by opening a file cannot be paired
-    ///   with a stale dumpable or credential observation (release-acquire on `FdTable` entry
-    ///   publication orders the earlier `dumpable` and credential stores before the check).
+    ///   `mm` with an `AcqRel` swap) and looks up `targetfd` before sampling credentials and
+    ///   running the ptrace access check (via [`Task::exec_snapshot_with`]).
     /// - Returns the ptrace access error (`EPERM`/`EACCES`) before `EBADF`/`ESRCH` from the file
     ///   lookup, matching Linux `pidfd_getfd(2)` error precedence without revealing whether a
     ///   descriptor is open in an inaccessible task.
     /// - Allows `O_PATH` descriptors (matching Linux `pidfd_getfd(2)`) and drops `Arc<FdTable>`,
-    ///   `FileHandle`, and (via [`register_delayed_call`]) `Arc<MemoryManager>` after releasing
-    ///   `exec_update_lock`, so no resource teardown runs while holding `TaskExecUpdateLock`.
+    ///   `FileHandle`, and (via [`TaskExecSnapshot`]'s destructor) the final `Arc<MemoryManager>`
+    ///   after releasing `exec_update_lock`, so no resource teardown runs while holding
+    ///   `TaskExecUpdateLock`.
     pub fn file_access(
         &self,
         mode: PtraceAccessMode,
         target: &Task,
         targetfd: FdNumber,
     ) -> Result<FileHandle, Errno> {
-        if self.pid == target.pid {
-            return target.files()?.get_allowing_opath(targetfd);
-        }
-        let (target_files, target_file, target_mm, access_result) = {
-            let _exec_update_guard = target.thread_group.exec_update_lock.read();
-            let (target_mm, target_files) = {
-                let _scope = RcuReadScope::new();
-                match target.running_state() {
-                    Ok(rs) => {
-                        // Load `mm` (`Acquire`) before reading `files` to pair with
-                        // `release_running_state()`, which clears `files` before swapping `mm` to
-                        // `None` (`AcqRel`).
-                        let target_mm = rs.mm.upgrade();
-                        let target_files = rs.files();
-                        (target_mm, target_files)
-                    }
-                    Err(err) => (None, Err(err)),
-                }
-            };
-            let target_file = match &target_files {
-                Ok(files) => files.get_allowing_opath(targetfd),
-                Err(err) => Err(err.clone()),
-            };
-            let access_result =
-                self.check_ptrace_access_mode_internal(mode, target, target_mm.as_deref());
-            (target_files, target_file, target_mm, access_result)
-        };
-        std::mem::drop(target_files);
-        if let Some(mm) = target_mm {
-            register_delayed_call(move |_| std::mem::drop(mm));
-        }
-        access_result?;
-        target_file
+        self.check_ptrace_access_with(mode, target, |scope| {
+            scope.files()?.get_allowing_opath(targetfd)
+        })?
     }
 
-    fn check_ptrace_access_mode_internal(
+    /// Checks whether `self` has ptrace access to `target` with the given `mode` using the
+    /// credentials and memory manager already captured in `target`.
+    ///
+    /// Useful when the caller needs the [`TaskExecSnapshot`] regardless of whether ptrace access is
+    /// granted (for example, `/proc/<pid>/stat` reading public memory stats while gating restricted
+    /// address fields on ptrace access).
+    pub fn check_ptrace_access_snapshot(
         &self,
         mode: PtraceAccessMode,
-        target: &Task,
-        target_mm: Option<&MemoryManager>,
+        target: &TaskExecSnapshot<'_>,
     ) -> Result<(), Errno> {
+        let target_task = target.task();
+        let target_creds = target.creds();
+        let target_mm = target.mm();
+
         // (1)  If the calling thread and the target thread are in the same
-        //      thread group, access is always allowed. Callers short-circuit
-        //      this case before invoking `check_ptrace_access_mode_internal`.
-        debug_assert_ne!(self.pid, target.pid);
+        //      thread group, access is always allowed.
+        if self.pid == target_task.pid {
+            return Ok(());
+        }
 
         // (2)  If the access mode specifies PTRACE_MODE_FSCREDS, then, for
         //      the check in the next step, employ the caller's filesystem
@@ -2678,16 +2735,13 @@ impl CurrentTask {
         //
         //      -  The caller has the CAP_SYS_PTRACE capability in the user
         //         namespace of the target.
-        let creds_match = {
-            let target_creds = target.real_creds();
-            target_creds.uid == uid
-                && target_creds.euid == uid
-                && target_creds.saved_uid == uid
-                && target_creds.gid == gid
-                && target_creds.egid == gid
-                && target_creds.saved_gid == gid
-        };
-        if !creds_match {
+        if !(target_creds.uid == uid
+            && target_creds.euid == uid
+            && target_creds.saved_uid == uid
+            && target_creds.gid == gid
+            && target_creds.egid == gid
+            && target_creds.saved_gid == gid)
+        {
             security::check_task_ptrace_capable(self, mode)?;
         }
 
@@ -2697,8 +2751,15 @@ impl CurrentTask {
         //      the CAP_SYS_PTRACE capability in the user namespace of the
         //      target process.
         //      Kernel threads and zombies do not have an `mm`, and are treated
-        //      as dumpable like in Linux's `__ptrace_may_access`.
-        if let Some(mm) = target_mm {
+        //      as dumpable.
+        //
+        // `dumpable` is read from `target_mm` after `target_creds` was captured. `execve(2)` sets
+        // `dumpable` on the new `mm` before publishing it with the new credentials, and
+        // `CurrentTask::set_creds` resets `dumpable` before updating credentials on effective/fs
+        // UID/GID changes, so exec and UID/GID updates never pair the new credentials with a stale
+        // `DumpPolicy::User`. `PR_SET_DUMPABLE` (and currently non-exec capability/SELinux
+        // updates) may still change concurrently.
+        if let Ok(mm) = target_mm {
             let dumpable = mm.dumpable.load();
             match dumpable {
                 DumpPolicy::User => (),
@@ -2710,7 +2771,10 @@ impl CurrentTask {
 
         // (5)  The kernel LSM security_ptrace_access_check() interface is
         //      invoked to see if ptrace access is permitted.
-        security::ptrace_access_check(self, target, mode)?;
+        //
+        // Pass the same `target_creds` snapshot evaluated in step (3) so that LSM hooks
+        // (`common_cap` and `selinux`) check the exact same credentials.
+        security::ptrace_access_check(self, target_task, target_creds, mode)?;
 
         // (6)  If access has not been denied by any of the preceding steps,
         //      then access is allowed.
@@ -2977,12 +3041,12 @@ mod tests {
             );
 
             // Root has CAP_SYS_PTRACE and passes check_ptrace_access_mode on a kernel thread.
-            assert_eq!(current_task.check_ptrace_access_mode(mode, &system_task), Ok(()));
+            assert!(current_task.check_ptrace_access_mode(mode, &system_task).is_ok());
 
             // Unprivileged caller cannot access a root-owned kernel thread.
             let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
             let res = current_task.override_creds(unpriv_creds.clone(), || {
-                current_task.check_ptrace_access_mode(mode, &system_task)
+                current_task.check_ptrace_access_mode(mode, &system_task).map(|_| ())
             });
             assert_eq!(res, error!(EPERM));
 
@@ -2994,11 +3058,11 @@ mod tests {
             assert_eq!(target_task.mm().unwrap().dumpable.load(), DumpPolicy::Disable);
 
             let res = current_task.override_creds(unpriv_creds.clone(), || {
-                current_task.check_ptrace_access_mode(mode, &target_task)
+                current_task.check_ptrace_access_mode(mode, &target_task).map(|_| ())
             });
             assert_eq!(res, error!(EPERM));
 
-            assert_eq!(current_task.check_ptrace_access_mode(mode, &target_task), Ok(()));
+            assert!(current_task.check_ptrace_access_mode(mode, &target_task).is_ok());
 
             // Non-running (exited/zombie) task has no `mm` and is treated as dumpable.
             let exited_task_ref = Arc::clone(&target_task.task);
@@ -3006,17 +3070,58 @@ mod tests {
             assert!(exited_task_ref.mm().is_err());
 
             let res = current_task.override_creds(unpriv_creds, || {
-                current_task.check_ptrace_access_mode(mode, &exited_task_ref)
+                current_task.check_ptrace_access_mode(mode, &exited_task_ref).map(|_| ())
             });
             assert_eq!(res, Ok(()));
 
             let other_creds = Arc::new(Credentials::with_ids(2000, 2000));
             let res = current_task.override_creds(other_creds, || {
-                current_task.check_ptrace_access_mode(mode, &exited_task_ref)
+                current_task.check_ptrace_access_mode(mode, &exited_task_ref).map(|_| ())
             });
             assert_eq!(res, error!(EPERM));
 
-            assert_eq!(current_task.check_ptrace_access_mode(mode, &exited_task_ref), Ok(()));
+            assert!(current_task.check_ptrace_access_mode(mode, &exited_task_ref).is_ok());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_check_ptrace_access_mode_under_creds_lock() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let tracee = create_task(&kernel, "tracee");
+            let tracer = create_task(&kernel, "tracer");
+
+            let unpriv_creds = Credentials::with_ids(1000, 1000);
+            tracee.set_creds(unpriv_creds.clone());
+            tracee.mm().unwrap().dumpable.store(DumpPolicy::User);
+            tracer.set_creds(unpriv_creds.clone());
+
+            // `exec_snapshot()` takes the exec update lock rather than `TaskCredsLock`, so
+            // `check_ptrace_access_mode` can run while `tracee.write_creds()` is held on the same
+            // thread without deadlocking or triggering LockDep
+            // (`TaskCredsLock` => `TaskExecUpdateLock`).
+            {
+                let _writable_creds = tracee.write_creds().expect("write_creds");
+                assert!(tracer.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee).is_ok());
+
+                tracee.publish_creds(Arc::new(Credentials::with_ids(2000, 2000)));
+                assert_eq!(
+                    tracer.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee).map(|_| ()),
+                    error!(EPERM)
+                );
+            }
+
+            tracee.set_creds(unpriv_creds);
+            tracee.mm().unwrap().dumpable.store(DumpPolicy::User);
+
+            // `check_ptrace_access_mode` also respects LockDep under the credentials read lock.
+            {
+                let _creds_guard = tracee.lock_creds(&tracer).expect("lock_creds");
+                assert!(
+                    tracer.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee).is_ok()
+                );
+            }
         })
         .await;
     }
@@ -4172,6 +4277,118 @@ mod tests {
             );
 
             std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_notify_and_block_with_optional_owner_until() {
+        fn wait_until_futex_blocked(thread: &zx::Thread) {
+            while thread.info().unwrap().state
+                != zx::ThreadState::Blocked(zx::ThreadBlockType::Futex)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        spawn_kernel_and_run(async move |current_task| {
+            // 1. Round-trip wake-and-block swaps into a futex-blocked peer and wakes cleanly.
+            let caller_event = InterruptibleEvent::new();
+            let server_event = InterruptibleEvent::new();
+            let server_guard = server_event.begin_wait();
+            let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+
+            std::thread::scope(|s| {
+                let server_thread = s.spawn(|| {
+                    let server_handle = fuchsia_runtime::with_thread_self(|thread| {
+                        thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+                    });
+                    handle_tx.send(server_handle).unwrap();
+                    server_guard.block_until(None, zx::MonotonicInstant::INFINITE).unwrap();
+                    let repark_guard = server_event.begin_wait();
+                    server_event.notify_and_wait(
+                        &caller_event,
+                        repark_guard,
+                        None,
+                        zx::MonotonicInstant::INFINITE,
+                    )
+                });
+
+                let server_handle = handle_rx.recv().unwrap();
+                wait_until_futex_blocked(&server_handle);
+
+                let caller_guard = caller_event.begin_wait();
+                assert_eq!(
+                    current_task.notify_and_block_with_optional_owner_until(
+                        caller_guard,
+                        &server_event,
+                        Some(&server_handle),
+                        zx::MonotonicInstant::INFINITE,
+                    ),
+                    Ok(())
+                );
+                server_event.notify();
+                assert_eq!(server_thread.join().unwrap(), Ok(()));
+            });
+
+            // 2. Deadline expiry still wakes `wake_event`.
+            let wake_event = InterruptibleEvent::new();
+            let waiter_event = Arc::clone(&wake_event);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let waiter_handle = fuchsia_runtime::with_thread_self(|thread| {
+                    thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+                });
+                let guard = waiter_event.begin_wait();
+                ready_tx.send(waiter_handle).unwrap();
+                guard.block_until(None, zx::MonotonicInstant::INFINITE)
+            });
+            let waiter_handle = ready_rx.recv().unwrap();
+            wait_until_futex_blocked(&waiter_handle);
+
+            let guard = caller_event.begin_wait();
+            assert_eq!(
+                current_task.notify_and_block_with_optional_owner_until(
+                    guard,
+                    &wake_event,
+                    None,
+                    zx::MonotonicInstant::ZERO,
+                ),
+                error!(ETIMEDOUT)
+            );
+            assert_eq!(waiter.join().unwrap(), Ok(()));
+
+            // 3. Pending signal aborts `run_in_state_internal` with EINTR before invoking the
+            // callback, yet `wake_event` is still notified.
+            let waiter_event = Arc::clone(&wake_event);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let waiter_handle = fuchsia_runtime::with_thread_self(|thread| {
+                    thread.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+                });
+                let guard = waiter_event.begin_wait();
+                ready_tx.send(waiter_handle).unwrap();
+                guard.block_until(None, zx::MonotonicInstant::INFINITE)
+            });
+            let waiter_handle = ready_rx.recv().unwrap();
+            wait_until_futex_blocked(&waiter_handle);
+
+            {
+                let mut task_state = current_task.write();
+                task_state.enqueue_signal(SignalInfo::kernel(starnix_uapi::signals::SIGUSR1));
+                task_state.set_flags(TaskFlags::SIGNALS_AVAILABLE, true);
+            }
+            let guard = caller_event.begin_wait();
+            assert_eq!(
+                current_task.notify_and_block_with_optional_owner_until(
+                    guard,
+                    &wake_event,
+                    None,
+                    zx::MonotonicInstant::INFINITE,
+                ),
+                error!(EINTR)
+            );
+            assert_eq!(waiter.join().unwrap(), Ok(()));
         })
         .await;
     }

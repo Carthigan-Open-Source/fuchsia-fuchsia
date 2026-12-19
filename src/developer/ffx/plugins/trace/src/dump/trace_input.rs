@@ -4,7 +4,8 @@
 
 //! Reads a whole trace from a file or stdin, decompressing zstd and gzip.
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
 
 /// The path that selects stdin.
 const STDIN_PATH: &str = "-";
@@ -20,32 +21,82 @@ const ZSTD_SKIPPABLE_MAGIC_HIGH: [u8; 3] = [0x2A, 0x4D, 0x18];
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Compression {
+pub(crate) enum Compression {
     None,
     Zstd,
     Gzip,
 }
 
 impl Compression {
-    /// Picks the decoder for a trace. A `.zst` or `.gz` path always selects
-    /// that decoder, so a corrupt compressed file is reported as such instead
-    /// of being checked as raw FXT. Other paths and stdin are sniffed by
-    /// their magic bytes; an FXT trace starts with 0x10, which matches
-    /// none of them.
-    fn detect(path: &str, data: &[u8]) -> Self {
-        if path != STDIN_PATH {
-            match python_suffix(path) {
-                ".zst" => return Compression::Zstd,
-                ".gz" => return Compression::Gzip,
-                _ => {}
-            }
-        }
+    /// Detects compression strictly from the leading magic bytes.
+    /// An FXT trace starts with 0x10, which matches neither zstd nor gzip.
+    fn sniff(data: &[u8]) -> Self {
         if starts_zstd_stream(data) {
             Compression::Zstd
         } else if data.starts_with(&GZIP_MAGIC) {
             Compression::Gzip
         } else {
             Compression::None
+        }
+    }
+
+    /// Picks the decoder for `ffx trace dump`. A `.zst` or `.gz` path always
+    /// selects that decoder, so a corrupt compressed file is reported as such
+    /// instead of being checked as raw FXT. Other paths are sniffed by their
+    /// magic bytes.
+    fn detect_for_dump(path: &Path, data: &[u8]) -> Self {
+        match python_suffix(path) {
+            ".zst" => Compression::Zstd,
+            ".gz" => Compression::Gzip,
+            _ => Self::sniff(data),
+        }
+    }
+
+    fn decode(
+        self,
+        mut reader: impl BufRead,
+        initial_cap: usize,
+    ) -> Result<Vec<u8>, (Option<&'static str>, io::Error)> {
+        match self {
+            Compression::None => {
+                let mut data = Vec::with_capacity(initial_cap);
+                reader.read_to_end(&mut data).map(|_| data).map_err(|e| (None, e))
+            }
+            Compression::Zstd => {
+                let mut decoded = Vec::with_capacity(initial_cap);
+                zstd::Decoder::with_buffer(reader)
+                    .and_then(|mut decoder| decoder.read_to_end(&mut decoded).map(|_| decoded))
+                    .map_err(|e| (Some("zstd"), e))
+            }
+            Compression::Gzip => decode_gzip(reader, initial_cap).map_err(|e| (Some("gzip"), e)),
+        }
+    }
+
+    /// Encodes `data` into `writer` using this compression format and flushes
+    /// `writer`.
+    pub(crate) fn encode_to(self, mut writer: impl Write, data: &[u8]) -> io::Result<()> {
+        match self {
+            Compression::None => {
+                writer.write_all(data)?;
+                writer.flush()
+            }
+            Compression::Zstd => {
+                let size = u64::try_from(data.len())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                zstd::compress_sized_into(
+                    data,
+                    &mut writer,
+                    zstd::DEFAULT_COMPRESSION_LEVEL,
+                    size,
+                )?;
+                writer.flush()
+            }
+            Compression::Gzip => {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(writer, flate2::Compression::default());
+                encoder.write_all(data)?;
+                encoder.finish()?.flush()
+            }
         }
     }
 }
@@ -66,8 +117,8 @@ fn starts_zstd_stream(data: &[u8]) -> bool {
 ///
 /// Leading dots don't start a suffix, so `.gz` and `..gz` have none, unlike
 /// with `Path::extension`, which gives "gz" for `..gz`.
-fn python_suffix(path: &str) -> &str {
-    let name = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or("");
+fn python_suffix(path: &Path) -> &str {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
     let name = name.trim_start_matches('.');
     name.rfind('.').map_or("", |dot| &name[dot..])
 }
@@ -123,37 +174,54 @@ impl<R: Read> Read for CaptureIoError<'_, R> {
     }
 }
 
+/// Reads the trace at `path` (always treating `path` as a filesystem path,
+/// never stdin), detecting compression strictly by magic bytes, and returns
+/// its decompressed bytes along with the detected compression.
+pub(crate) fn read_trace_file_sniffed(
+    path: &Path,
+) -> Result<(Vec<u8>, Compression), TraceReadError> {
+    read_file_with(path, Compression::sniff)
+}
+
 /// Reads the trace at `path`, or from `stdin` if `path` is [`STDIN_PATH`],
 /// and returns its decompressed bytes.
 pub fn read_trace(path: &str, stdin: impl Read) -> Result<Vec<u8>, TraceReadError> {
     if path == STDIN_PATH {
-        read_from_reader(path, stdin, None)
+        read_from_reader(None, stdin, None, Compression::sniff).map(|(bytes, _)| bytes)
     } else {
-        let file = std::fs::File::open(path).map_err(|source| TraceReadError {
-            path: path.to_owned(),
-            decoding: None,
-            source,
-        })?;
-        let size_hint = file
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| usize::try_from(m.len()).ok());
-        read_from_reader(path, file, size_hint)
+        let path = Path::new(path);
+        read_file_with(path, |prefix| Compression::detect_for_dump(path, prefix))
+            .map(|(bytes, _)| bytes)
     }
 }
 
+fn read_file_with(
+    path: &Path,
+    detect: impl FnOnce(&[u8]) -> Compression,
+) -> Result<(Vec<u8>, Compression), TraceReadError> {
+    let file = std::fs::File::open(path).map_err(|source| TraceReadError {
+        path: path.display().to_string(),
+        decoding: None,
+        source,
+    })?;
+    let size_hint =
+        file.metadata().ok().filter(|m| m.is_file()).and_then(|m| usize::try_from(m.len()).ok());
+    read_from_reader(Some(path), file, size_hint, detect)
+}
+
 fn read_from_reader(
-    path: &str,
+    path: Option<&Path>,
     mut reader: impl Read,
     size_hint: Option<usize>,
-) -> Result<Vec<u8>, TraceReadError> {
-    let read_error = |source| TraceReadError { path: path.to_owned(), decoding: None, source };
-    let decode_error = |decoding, source| TraceReadError {
-        path: path.to_owned(),
-        decoding: Some(decoding),
-        source,
+    detect: impl FnOnce(&[u8]) -> Compression,
+) -> Result<(Vec<u8>, Compression), TraceReadError> {
+    let format_path = || match path {
+        Some(path) => path.display().to_string(),
+        None => STDIN_PATH.to_owned(),
     };
+    let read_error = |source| TraceReadError { path: format_path(), decoding: None, source };
+    let decode_error =
+        |decoding, source| TraceReadError { path: format_path(), decoding: Some(decoding), source };
 
     // Read up to 4 bytes upfront to sniff zstd/gzip magic without buffering
     // the whole compressed stream in memory.
@@ -168,7 +236,7 @@ fn read_from_reader(
         }
     }
 
-    let compression = Compression::detect(path, &prefix[..prefix_len]);
+    let compression = detect(&prefix[..prefix_len]);
     // Add 1 byte of headroom (matching `std::fs::read`) so `read_to_end` does
     // not reallocate before observing EOF on uncompressed regular files.
     let initial_cap = size_hint.map_or(0, |n| n.saturating_add(1));
@@ -176,24 +244,9 @@ fn read_from_reader(
     let result = {
         let chained = io::Cursor::new(&prefix[..prefix_len])
             .chain(CaptureIoError { inner: reader, io_error: &mut io_error });
-        let mut buf_reader = BufReader::new(chained);
-        match compression {
-            Compression::None => {
-                let mut data = Vec::with_capacity(initial_cap);
-                buf_reader.read_to_end(&mut data).map(|_| data).map_err(|e| (None, e))
-            }
-            Compression::Zstd => {
-                let mut decoded = Vec::with_capacity(initial_cap);
-                zstd::Decoder::with_buffer(buf_reader)
-                    .and_then(|mut decoder| decoder.read_to_end(&mut decoded).map(|_| decoded))
-                    .map_err(|e| (Some("zstd"), e))
-            }
-            Compression::Gzip => {
-                decode_gzip(buf_reader, initial_cap).map_err(|e| (Some("gzip"), e))
-            }
-        }
+        compression.decode(BufReader::new(chained), initial_cap)
     };
-    result.map_err(|(decoding, err)| {
+    result.map(|data| (data, compression)).map_err(|(decoding, err)| {
         if let Some(source) = io_error {
             read_error(source)
         } else if let Some(decoding) = decoding {
@@ -557,7 +610,7 @@ mod tests {
             ("..", ""),
             ("", ""),
         ] {
-            assert_eq!(python_suffix(path), suffix, "{path:?}");
+            assert_eq!(python_suffix(Path::new(path)), suffix, "{path:?}");
         }
     }
 
@@ -572,5 +625,37 @@ mod tests {
         }
         let path = write_temp(&dir, "trace.tar.gz", FXT_BYTES);
         assert!(read_file(&path).unwrap_err().to_string().contains("bad gzip data"));
+    }
+
+    #[test]
+    fn read_trace_file_sniffed_uses_magic_bytes_and_not_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = write_temp(&dir, "trace.fxt", FXT_BYTES);
+        assert_eq!(read_trace_file_sniffed(&raw).unwrap(), (FXT_BYTES.to_vec(), Compression::None));
+
+        // Raw FXT named .zst is read as uncompressed when sniffing strictly by magic bytes.
+        let raw_named_zst = write_temp(&dir, "raw.fxt.zst", FXT_BYTES);
+        assert_eq!(
+            read_trace_file_sniffed(&raw_named_zst).unwrap(),
+            (FXT_BYTES.to_vec(), Compression::None)
+        );
+
+        let compressed = write_temp(&dir, "trace.fxt.zst", &zstd(FXT_BYTES));
+        assert_eq!(
+            read_trace_file_sniffed(&compressed).unwrap(),
+            (FXT_BYTES.to_vec(), Compression::Zstd)
+        );
+
+        let sniffed = write_temp(&dir, "sniffed.fxt", &zstd(FXT_BYTES));
+        assert_eq!(
+            read_trace_file_sniffed(&sniffed).unwrap(),
+            (FXT_BYTES.to_vec(), Compression::Zstd)
+        );
+
+        let gz = write_temp(&dir, "trace.fxt.gz", &gzip(FXT_BYTES));
+        assert_eq!(read_trace_file_sniffed(&gz).unwrap(), (FXT_BYTES.to_vec(), Compression::Gzip));
+
+        // `read_trace_file_sniffed` treats "-" as a normal filesystem path, not stdin.
+        assert!(read_trace_file_sniffed(Path::new("-")).is_err());
     }
 }

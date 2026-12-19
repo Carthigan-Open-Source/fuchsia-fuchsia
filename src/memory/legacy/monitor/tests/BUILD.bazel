@@ -1,0 +1,237 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mock_os",
+    testonly = True,
+    srcs = ["mock_os.cc"],
+    hdrs = ["mock_os.h"],
+    deps = ["//src/memory/legacy/metrics/tests:utils"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "mock_pressure_provider",
+    testonly = True,
+    hdrs = ["mock_pressure_provider.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fit",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "memory_monitor_unittests",
+    srcs = [
+        "high_water_unittest.cc",
+        "logger_unittest.cc",
+        "metrics_unittest.cc",
+        "monitor_fidl_unittest.cc",
+        "monitor_pressure_unittest.cc",
+    ],
+    deps = [
+        ":mock_pressure_provider",
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/cobalt/bin/testing:stub_metric_event_logger_lib",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/memory/legacy/metrics/tests:utils",
+        "//src/memory/legacy/monitor:lib",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "memory_monitor_unittests_packaged_bin",
+    testonly = True,
+    binary = ":memory_monitor_unittests",
+    binary_name = "memory_monitor_unittests",
+)
+
+fx_component_manifest(
+    name = "memory_monitor_unittests_manifest",
+    testonly = True,
+    component_name = "memory_monitor_tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/memory_monitor_unittests.cml",
+)
+
+fx_test_component(
+    name = "memory_monitor_tests_component",
+    compiled_manifest = ":memory_monitor_unittests_manifest",
+    test_type = "system",
+    deps = [":memory_monitor_unittests_packaged_bin"],
+)
+
+fx_package(
+    name = "memory_monitor_tests",
+    test_components = [":memory_monitor_tests_component"],
+)
+
+fx_test(
+    name = "memory_monitor_tests_test",
+    package = ":memory_monitor_tests",
+)
+
+fx_cc_binary(
+    name = "bin-monitor",
+    testonly = True,
+    srcs = ["monitor_test_app.cc"],
+    gn_output_name = "memory_monitor_test_app",
+    deps = [
+        ":mock_os",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/memory/legacy/monitor:lib",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin-monitor_packaged",
+    testonly = True,
+    binary = ":bin-monitor",
+    binary_name = "memory_monitor_test_app",
+)
+
+fx_cc_test_binary(
+    name = "test-inspect",
+    srcs = ["monitor_inspect_test.cc"],
+    gn_output_name = "memory_monitor_inspect_integration_tests",
+    deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/inspect",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "test-inspect_packaged",
+    testonly = True,
+    binary = ":test-inspect",
+    binary_name = "memory_monitor_inspect_integration_tests",
+)
+
+fx_component_manifest(
+    name = "memory_monitor_test_app_manifest",
+    testonly = True,
+    component_name = "memory_monitor_test_app",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/memory_monitor_test_app.cml",
+)
+
+fx_component(
+    name = "memory_monitor_test_app_component",
+    testonly = True,
+    compiled_manifest = ":memory_monitor_test_app_manifest",
+    deps = [":bin-monitor_packaged"],
+)
+
+fx_component_manifest(
+    name = "memory_monitor_inspect_integration_tests_manifest",
+    testonly = True,
+    component_name = "memory_monitor_inspect_integration_tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/memory_monitor_inspect_integration_tests.cml",
+)
+
+fx_test_component(
+    name = "memory_monitor_inspect_integration_tests_component",
+    compiled_manifest = ":memory_monitor_inspect_integration_tests_manifest",
+    test_type = "system",
+    deps = [":test-inspect_packaged"],
+)
+
+fx_package(
+    name = "memory_monitor_inspect_integration_tests",
+    components = [
+        ":memory_monitor_test_app_component",
+        "//src/storage/memfs:memfs_component",
+    ],
+    test_components = [":memory_monitor_inspect_integration_tests_component"],
+)
+
+fx_test(
+    name = "memory_monitor_inspect_integration_tests_test",
+    package = ":memory_monitor_inspect_integration_tests",
+)
+
+fx_cc_binary(
+    name = "bin-monitor-log-puppet",
+    testonly = True,
+    srcs = ["monitor_log_puppet.cc"],
+    gn_output_name = "memory_monitor_log_puppet",
+    deps = [
+        ":mock_os",
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/memory/legacy/monitor:lib",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "test-log-integration",
+    srcs = ["monitor_log_integration_test.cc"],
+    gn_output_name = "memory_monitor_log_integration_tests",
+    deps = [
+        ":mock_pressure_provider",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+        "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_cpp",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:logs",
+        "//src/lib/diagnostics/fidl_log_message_parser",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//third_party/re2",
+        "@com_google_googletest//:gtest",
+    ],
+)

@@ -301,6 +301,11 @@ impl GattService {
         Ok(service_stream)
     }
 
+    /// Discards all pending GATT notifications queued while waiting for `ValueChangedCredit`.
+    pub fn clear_pending_notifications(&mut self) {
+        self.pending_notifications.clear();
+    }
+
     /// Notifies `id` with `value` on the Key-based Pairing characteristic.
     ///
     /// Sends immediately if credits are available; otherwise queues the notification in FIFO order
@@ -899,7 +904,7 @@ pub(crate) mod tests {
         assert_eq!(value, Some(expected_value));
     }
 
-    fn exhaust_initial_credits(
+    pub(crate) fn exhaust_initial_credits(
         exec: &mut fasync::TestExecutor,
         gatt_service: &mut GattService,
         event_stream: &mut LocalServiceEventStream,
@@ -1176,5 +1181,50 @@ pub(crate) mod tests {
         assert_matches!(result, Err(Error::Fidl(_)));
         assert_eq!(gatt_service.notification_credits, gatt::INITIAL_VALUE_CHANGED_CREDITS);
         assert!(gatt_service.pending_notifications.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn clear_pending_notifications_discards_queued_notifications() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
+        let mut local_service_event_stream = upstream_service_client.take_event_stream();
+
+        exhaust_initial_credits(
+            &mut exec,
+            &mut gatt_service,
+            &mut local_service_event_stream,
+            PeerId(1),
+        );
+
+        // Queue notifications while credits are exhausted.
+        gatt_service.notify_key_based_pairing(PeerId(1), vec![1]).expect("queued");
+        gatt_service.notify_passkey(PeerId(1), vec![2]).expect("queued");
+        gatt_service.notify_additional_data(PeerId(1), vec![3]).expect("queued");
+        assert_eq!(gatt_service.pending_notifications.len(), 3);
+
+        gatt_service.clear_pending_notifications();
+        assert!(gatt_service.pending_notifications.is_empty());
+
+        // Subsequent credits should not emit any of the discarded notifications.
+        upstream_service_client.value_changed_credit(5).expect("fidl send");
+        let _ = exec
+            .run_until_stalled(&mut gatt_service.next())
+            .expect_pending("credit request does not yield GattRequest");
+        let _ = exec
+            .run_until_stalled(&mut local_service_event_stream.next())
+            .expect_pending("no discarded notifications sent");
+        assert_eq!(gatt_service.notification_credits, 5);
+
+        // Fresh notifications still work using the available credits.
+        gatt_service.notify_key_based_pairing(PeerId(2), vec![4]).expect("can notify");
+        expect_notify_event(
+            &mut exec,
+            &mut local_service_event_stream,
+            PeerId(2),
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            vec![4],
+        );
+        assert_eq!(gatt_service.notification_credits, 4);
     }
 }

@@ -10,8 +10,4 @@ group("tests") {
   if (target_cpu == "x64") {
     deps += [ "intel-i2c:tests" ]
   }
-
-  if (target_cpu == "arm64") {
-    deps += [ "aml-i2c:tests" ]
-  }
 }

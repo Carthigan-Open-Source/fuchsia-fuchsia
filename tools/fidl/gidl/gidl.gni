@@ -138,15 +138,6 @@ template("gidl_cpp_conformance") {
   }
 }
 
-template("gidl_hlcpp_conformance") {
-  _gidl_cc_source_set(target_name) {
-    type = "conformance"
-    language = "hlcpp"
-    bindings_suffix = "_hlcpp"
-    forward_variables_from(invoker, "*")
-  }
-}
-
 template("gidl_cpp_wire_conformance") {
   _gidl_cc_source_set(target_name) {
     type = "conformance"

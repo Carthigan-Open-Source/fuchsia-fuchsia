@@ -14,7 +14,9 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <array>
+#include <limits>
 
 #include "src/lib/fidl/contrib/fpromise/client.h"
 #include "src/ui/lib/escher/escher.h"
@@ -224,6 +226,184 @@ bool IsValidImage(const allocation::ImageMetadata& metadata) {
 }
 
 }  // anonymous namespace
+
+std::pmr::vector<vk::Rect2D> ComputeAlignedDamageRenderAreas(
+    std::span<const types::Rectangle> damage_rects, vk::Extent2D fb_extent,
+    vk::Extent2D granularity, std::pmr::memory_resource* resource) {
+  FX_DCHECK(resource != nullptr);
+  if (damage_rects.empty() || fb_extent.width == 0 || fb_extent.height == 0) {
+    return std::pmr::vector<vk::Rect2D>(resource);
+  }
+
+  // Heuristics trading off per-pass setup overhead against tile-bandwidth savings: cap partial
+  // rendering at 3 passes, fall back to a full-frame render above 70% framebuffer coverage, and
+  // collapse very large input sets into a single bounding box to bound coalescing work.
+  constexpr size_t kMaxPartialRenderAreas = 3;
+  constexpr uint64_t kMaxPartialAreaNumerator = 7;
+  constexpr uint64_t kMaxPartialAreaDenominator = 10;
+  constexpr size_t kMaxCoalesceInputRects = 64;
+  const uint32_t gw = std::max(1u, granularity.width);
+  const uint32_t gh = std::max(1u, granularity.height);
+
+  struct Bounds {
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+
+    uint64_t Area() const {
+      return static_cast<uint64_t>(x1 - x0) * static_cast<uint64_t>(y1 - y0);
+    }
+    bool Overlaps(const Bounds& o) const {
+      return x0 < o.x1 && o.x0 < x1 && y0 < o.y1 && o.y0 < y1;
+    }
+    bool OverlapsOrTouches(const Bounds& o) const {
+      return x0 <= o.x1 && o.x0 <= x1 && y0 <= o.y1 && o.y0 <= y1;
+    }
+    Bounds Union(const Bounds& o) const {
+      return {
+          .x0 = std::min(x0, o.x0),
+          .y0 = std::min(y0, o.y0),
+          .x1 = std::max(x1, o.x1),
+          .y1 = std::max(y1, o.y1),
+      };
+    }
+  };
+
+  std::pmr::vector<Bounds> rects(resource);
+  rects.reserve(std::min(damage_rects.size(), kMaxCoalesceInputRects + 1));
+
+  // Merge strictly overlapping pairs or touching pairs that share an exact full edge (zero waste),
+  // leaving corner-touching and L-shaped pairs separate.
+  auto should_merge_unconditionally = [](const Bounds& a, const Bounds& b) {
+    return a.Overlaps(b) || (a.OverlapsOrTouches(b) && a.Union(b).Area() == a.Area() + b.Area());
+  };
+
+  auto absorb_into = [&rects, &should_merge_unconditionally](size_t idx) {
+    bool merged = true;
+    while (merged) {
+      merged = false;
+      for (size_t k = 0; k < rects.size(); ++k) {
+        if (k == idx) {
+          continue;
+        }
+        if (should_merge_unconditionally(rects[idx], rects[k])) {
+          rects[idx] = rects[idx].Union(rects[k]);
+          const size_t last = rects.size() - 1;
+          if (k != last) {
+            rects[k] = rects[last];
+            if (idx == last) {
+              idx = k;
+            }
+          }
+          rects.pop_back();
+          merged = true;
+          break;
+        }
+      }
+    }
+  };
+
+  bool overflowed = false;
+  Bounds bounding_box{};
+  for (const types::Rectangle& r : damage_rects) {
+    if (r.width() <= 0 || r.height() <= 0) {
+      continue;
+    }
+    const int64_t clamped_x0 = std::clamp<int64_t>(r.x(), 0, static_cast<int64_t>(fb_extent.width));
+    const int64_t clamped_y0 =
+        std::clamp<int64_t>(r.y(), 0, static_cast<int64_t>(fb_extent.height));
+    const int64_t clamped_x1 = std::clamp<int64_t>(static_cast<int64_t>(r.x()) + r.width(), 0,
+                                                   static_cast<int64_t>(fb_extent.width));
+    const int64_t clamped_y1 = std::clamp<int64_t>(static_cast<int64_t>(r.y()) + r.height(), 0,
+                                                   static_cast<int64_t>(fb_extent.height));
+    if (clamped_x1 <= clamped_x0 || clamped_y1 <= clamped_y0) {
+      continue;
+    }
+
+    const uint32_t aligned_x0 = (static_cast<uint32_t>(clamped_x0) / gw) * gw;
+    const uint32_t aligned_y0 = (static_cast<uint32_t>(clamped_y0) / gh) * gh;
+    const uint64_t ceil_x1 = ((static_cast<uint64_t>(clamped_x1) + gw - 1) / gw) * gw;
+    const uint64_t ceil_y1 = ((static_cast<uint64_t>(clamped_y1) + gh - 1) / gh) * gh;
+    const uint32_t aligned_x1 = static_cast<uint32_t>(std::min<uint64_t>(ceil_x1, fb_extent.width));
+    const uint32_t aligned_y1 =
+        static_cast<uint32_t>(std::min<uint64_t>(ceil_y1, fb_extent.height));
+    const Bounds aligned{.x0 = aligned_x0, .y0 = aligned_y0, .x1 = aligned_x1, .y1 = aligned_y1};
+
+    if (overflowed) {
+      bounding_box = bounding_box.Union(aligned);
+      continue;
+    }
+
+    rects.push_back(aligned);
+    absorb_into(rects.size() - 1);
+    if (rects.size() > kMaxCoalesceInputRects) {
+      bounding_box = rects[0];
+      for (size_t i = 1; i < rects.size(); ++i) {
+        bounding_box = bounding_box.Union(rects[i]);
+      }
+      rects.clear();
+      overflowed = true;
+    }
+  }
+
+  if (overflowed) {
+    rects.assign(1, bounding_box);
+  }
+
+  // Returning empty when all rectangles clamp to empty intentionally signals a full-frame
+  // fallback; callers intending a no-op frame filter upstream or skip `Render()`.
+  if (rects.empty()) {
+    return std::pmr::vector<vk::Rect2D>(resource);
+  }
+
+  const uint64_t fb_area =
+      static_cast<uint64_t>(fb_extent.width) * static_cast<uint64_t>(fb_extent.height);
+  auto exceeds_area_limit = [&rects, fb_area] {
+    uint64_t total_area = 0;
+    for (const Bounds& b : rects) {
+      total_area += b.Area();
+    }
+    return total_area * kMaxPartialAreaDenominator > fb_area * kMaxPartialAreaNumerator;
+  };
+
+  if (exceeds_area_limit()) {
+    return std::pmr::vector<vk::Rect2D>(resource);
+  }
+
+  while (rects.size() > kMaxPartialRenderAreas) {
+    size_t best_i = 0;
+    size_t best_j = 1;
+    uint64_t best_waste = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < rects.size(); ++i) {
+      for (size_t j = i + 1; j < rects.size(); ++j) {
+        const uint64_t merged_area = rects[i].Union(rects[j]).Area();
+        const uint64_t separate_area = rects[i].Area() + rects[j].Area();
+        const uint64_t waste = merged_area > separate_area ? merged_area - separate_area : 0;
+        if (waste < best_waste) {
+          best_waste = waste;
+          best_i = i;
+          best_j = j;
+        }
+      }
+    }
+    rects[best_i] = rects[best_i].Union(rects[best_j]);
+    rects[best_j] = rects.back();
+    rects.pop_back();
+    absorb_into(best_i);
+    if (exceeds_area_limit()) {
+      return std::pmr::vector<vk::Rect2D>(resource);
+    }
+  }
+
+  std::pmr::vector<vk::Rect2D> result(resource);
+  result.reserve(rects.size());
+  for (const Bounds& b : rects) {
+    result.emplace_back(vk::Offset2D(static_cast<int32_t>(b.x0), static_cast<int32_t>(b.y0)),
+                        vk::Extent2D(b.x1 - b.x0, b.y1 - b.y0));
+  }
+  return result;
+}
 
 // `VkRenderer`-private slot record whose fields `VkRenderer` manages directly.
 struct VkRenderer::VkGpuCollection final : public Renderer::GpuCollection {
@@ -1243,7 +1423,7 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
   TRACE_DURATION_END("gfx", "VkRenderer::Render[transform_display_list]");
 
   // Grab the output image and framebuffer.
-  const auto& target = render_target_map_.at(render_target.identifier);
+  auto& target = render_target_map_.at(render_target.identifier);
   const auto& output_image = target.image;
   const auto& framebuffer =
       render_args.apply_color_conversion ? target.color_conversion_framebuffer : target.framebuffer;
@@ -1264,15 +1444,50 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
     }
   }
 
+  // Compute tile-aligned partial render areas if this render target already holds valid pixels
+  // rendered with the same color-conversion mode. Partial rendering is disabled when
+  // `display_frame_number` is set because the debug frame-counter overlay blits directly onto
+  // `output_image` outside `damage_rects` and would otherwise leave stale digits from prior frames.
+  std::pmr::vector<vk::Rect2D> aligned_render_areas(arena.resource());
+  if (target.initialized &&
+      render_args.apply_color_conversion == target.last_apply_color_conversion &&
+      !render_args.damage_rects.empty() && !render_args.display_frame_number.has_value()) {
+    const vk::Extent2D granularity = framebuffer->render_pass()->render_area_granularity();
+    aligned_render_areas = ComputeAlignedDamageRenderAreas(
+        render_args.damage_rects, vk::Extent2D{output_image->width(), output_image->height()},
+        granularity, arena.resource());
+  }
+  const bool use_partial_render = !aligned_render_areas.empty();
+
   // Transition to eColorAttachmentOptimal for rendering.  Note the src queue family is FOREIGN,
   // since we assume that this image was previously presented to the display controller.
+  // When doing a partial update on an already-initialized render target, transition from `eGeneral`
+  // so undamaged pixels outside `aligned_render_areas` are preserved. Use `ImageBarrier()` with
+  // `eTopOfPipe` and an empty `src_access` mask rather than `TransitionImageLayout(eGeneral, ...)`
+  // so this acquire barrier does not stall `eColorAttachmentOutput` behind earlier compute work.
   auto render_image_layout = vk::ImageLayout::eColorAttachmentOptimal;
-  command_buffer->impl()->TransitionImageLayout(output_image, vk::ImageLayout::eUndefined,
-                                                render_image_layout, VK_QUEUE_FAMILY_FOREIGN_EXT,
-                                                escher_->device()->vk_main_queue_family());
+  const vk::ImageLayout old_layout =
+      use_partial_render ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined;
+  last_acquire_old_layout_for_testing_ = old_layout;
+  if (use_partial_render) {
+    command_buffer->ImageBarrier(
+        output_image, old_layout, render_image_layout, vk::PipelineStageFlagBits::eTopOfPipe,
+        vk::AccessFlags(), vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite,
+        VK_QUEUE_FAMILY_FOREIGN_EXT, escher_->device()->vk_main_queue_family());
+  } else {
+    command_buffer->impl()->TransitionImageLayout(output_image, old_layout, render_image_layout,
+                                                  VK_QUEUE_FAMILY_FOREIGN_EXT,
+                                                  escher_->device()->vk_main_queue_family());
+  }
 
   // Now the compositor can finally draw.
-  compositor_.DrawBatch(command_buffer, normalized_rects, textures, color_data, framebuffer);
+  compositor_.DrawBatch(command_buffer, normalized_rects, textures, color_data, framebuffer,
+                        aligned_render_areas);
+  // If `display_frame_number` is set, the debug overlay below blits outside `damage_rects`, so
+  // force a full-frame render if a subsequent frame disables the overlay.
+  target.initialized = !render_args.display_frame_number.has_value();
+  target.last_apply_color_conversion = render_args.apply_color_conversion;
 
   if (render_args.display_frame_number.has_value()) {
     // Prepare string and positioning for frame counter overlay.
@@ -1372,6 +1587,9 @@ void VkRenderer::SetColorConversionValues(const fidl::Array<float, 9>& coefficie
   const glm::vec4 glm_preoffsets(preoffsets[0], preoffsets[1], preoffsets[2], 0.0);
   const glm::vec4 glm_postoffsets(postoffsets[0], postoffsets[1], postoffsets[2], 0.0);
   compositor_.SetColorConversionParams({glm_matrix, glm_preoffsets, glm_postoffsets});
+  for (auto& [id, target] : render_target_map_) {
+    target.initialized = false;
+  }
 }
 
 fuchsia_images2::PixelFormat VkRenderer::ChoosePreferredRenderTargetFormat(

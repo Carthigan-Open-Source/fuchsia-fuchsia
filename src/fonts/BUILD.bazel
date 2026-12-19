@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -207,13 +206,11 @@ fx_component(
 )
 
 # A hermetic fonts provider which includes the fonts resources useful for
-# testing. `fuchsia_prebuilt_package` wraps the GN-built package for Bazel
-# product assembly while `fuchsia_package("fonts_hermetic_for_test")` remains in
-# `BUILD.gn`.
-# @bazel2gn:skip
-fuchsia_prebuilt_package(
+# testing.
+fx_package(
     name = "fonts_hermetic_for_test",
-    archive = "@gn_targets//src/fonts:fonts_hermetic_for_test",
+    components = [":font_provider_hermetic_for_test"],
+    package_repository_name = "fuchsia.com",
     visibility = ["//products/terminal:__pkg__"],
 )
 
@@ -236,12 +233,12 @@ fx_component(
 
 # A font server without any bundled fonts, intended for testing only.
 # The user must route the fonts in via `config-data`.
-# `fuchsia_prebuilt_package` wraps the GN-built package for Bazel product
-# assembly while `fuchsia_package("fonts_configurable_for_test")` remains in
-# `BUILD.gn`.
-# @bazel2gn:skip
-fuchsia_prebuilt_package(
+fx_package(
     name = "fonts_configurable_for_test",
-    archive = "@gn_targets//src/fonts:fonts_configurable_for_test",
+    components = [
+        ":font_provider_cm",
+        ":fonts_configurable_for_test_component",
+    ],
+    package_repository_name = "fuchsia.com",
     visibility = ["//products/terminal:__pkg__"],
 )

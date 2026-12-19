@@ -71,10 +71,7 @@ ffx_apply_version(
     name = "ffx",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     unversioned_binary = ":ffx_bin_unversioned",
-    visibility = [
-        "//build/bazel/rules/tests:__pkg__",
-        "//src/developer/ffx:__pkg__",
-    ],
+    visibility = ["//src/developer/ffx:__pkg__"],
 )
 
 host_rustc_test(

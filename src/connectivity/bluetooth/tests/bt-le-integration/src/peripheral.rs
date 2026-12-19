@@ -439,7 +439,7 @@ async fn test_receive_connection(harness: PeripheralHarness) {
         .await
         .unwrap();
 
-    peer.emulate_le_connection_complete(ConnectionRole::Follower).unwrap();
+    peer.emulate_le_connection_complete(ConnectionRole::Peripheral).unwrap();
     let (_conn, responder) = expect_connection(&mut adv).await;
 
     // Advertising is paused until the connection is acknowledged. Verify that the emulator no
@@ -472,7 +472,7 @@ async fn test_connection_dropped_when_not_connectable(harness: PeripheralHarness
         .await
         .unwrap();
 
-    peer.emulate_le_connection_complete(ConnectionRole::Follower).unwrap();
+    peer.emulate_le_connection_complete(ConnectionRole::Peripheral).unwrap();
 
     // Wait for the connection to get dropped by the stack as it should be rejected when we are not
     // connectable. We assign our own PeerId here for tracking purposes (this is distinct from the
@@ -514,7 +514,7 @@ async fn test_drop_connection(harness: PeripheralHarness) {
         .await
         .unwrap();
 
-    peer.emulate_le_connection_complete(ConnectionRole::Follower).unwrap();
+    peer.emulate_le_connection_complete(ConnectionRole::Peripheral).unwrap();
     fasync::Task::spawn(
         emulator::watch_peer_connection_states(harness.deref().clone(), address, peer.clone())
             .unwrap_or_else(|_| ()),
@@ -554,7 +554,7 @@ async fn test_connection_handle_closes_on_disconnect(harness: PeripheralHarness)
         .await
         .unwrap();
 
-    peer.emulate_le_connection_complete(ConnectionRole::Follower).unwrap();
+    peer.emulate_le_connection_complete(ConnectionRole::Peripheral).unwrap();
     fasync::Task::spawn(
         emulator::watch_peer_connection_states(harness.deref().clone(), address, peer.clone())
             .unwrap_or_else(|_| ()),

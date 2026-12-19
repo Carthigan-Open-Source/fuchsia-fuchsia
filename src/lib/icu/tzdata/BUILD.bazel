@@ -16,6 +16,8 @@ static_icu_data(
     visibility = [
         "//build/bazel/rules/icu:__subpackages__",
         "//bundles/assembly:__pkg__",
+        "//src/intl/tzdata_provider:__pkg__",
+        "//src/lib/icu_data/rust/icu_data:__pkg__",
     ],
 )
 # LINT.ThenChange(BUILD.gn)

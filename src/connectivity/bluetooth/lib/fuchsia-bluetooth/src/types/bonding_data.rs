@@ -134,8 +134,8 @@ impl BredrInspect {
                 inspect.create_string(
                     "role_preference",
                     match role {
-                        bt::ConnectionRole::Leader => "Leader",
-                        bt::ConnectionRole::Follower => "Follower",
+                        bt::ConnectionRole::Central => "Central",
+                        bt::ConnectionRole::Peripheral => "Peripheral",
                     },
                 )
             }),
@@ -219,14 +219,14 @@ pub struct LeBondData {
     /// Known GATT service UUIDs.
     pub services: Vec<Uuid>,
     /// LE long-term key generated and distributed by the peer device. This key is used when the
-    /// peer is the follower (i.e. the peer is in the LE peripheral role).
+    /// peer is in the LE peripheral role.
     ///
     /// Note: In LE legacy pairing, both sides are allowed to generate and distribute a link key.
     /// In Secure Connections pairing, both sides generate the same LTK and hence the `peer_ltk` and
     /// `local_ltk` values are identical.
     pub peer_ltk: Option<sys::Ltk>,
     /// LE long-term key generated and distributed by the local bt-host. This key is used when the
-    /// peer is the leader (i.e. the peer in the LE central role).
+    /// peer is in the LE central role.
     ///
     /// Note: In LE legacy pairing, both sides are allowed to generate and distribute a link key.
     /// In Secure Connections pairing, both sides generate the same LTK and hence the `peer_ltk` and
@@ -254,8 +254,9 @@ impl fmt::Debug for LeBondData {
 /// Bluetooth BR/EDR (Classic) specific bonding data
 #[derive(Clone, PartialEq)]
 pub struct BredrBondData {
-    /// True if the peer prefers to lead the piconet. This is determined by role switch procedures.
-    /// Paging and connecting from a peer does not automatically set this flag.
+    /// The peer's preferred piconet role. This is determined by role switch procedures. Paging and
+    /// connecting from a peer does not automatically set this flag. If absent, the peer has not
+    /// expressed a preference.
     pub role_preference: Option<bt::ConnectionRole>,
     /// Known service UUIDs obtained from EIR data or SDP.
     pub services: Vec<Uuid>,
@@ -562,7 +563,7 @@ pub mod proptest_util {
     }
 
     fn any_connection_role() -> impl Strategy<Value = bt::ConnectionRole> {
-        prop_oneof![Just(bt::ConnectionRole::Leader), Just(bt::ConnectionRole::Follower)]
+        prop_oneof![Just(bt::ConnectionRole::Central), Just(bt::ConnectionRole::Peripheral)]
     }
 }
 
@@ -603,7 +604,7 @@ pub mod example {
                     csrk: Some(remote_key.clone()),
                 },
                 BredrBondData {
-                    role_preference: Some(bt::ConnectionRole::Leader),
+                    role_preference: Some(bt::ConnectionRole::Central),
                     services: vec![],
                     link_key: Some(remote_key.clone()),
                 },
@@ -776,6 +777,39 @@ mod tests {
             let expected_field = format!("value: SENSITIVE{{{:?}}}", key.value);
             assert!(format!("{key:?}").contains(&expected_field));
             assert!(format!("{key:#?}").contains(&expected_field));
+        }
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    mod inspect_tests {
+        use super::*;
+        use diagnostics_assertions::assert_data_tree;
+
+        #[fuchsia::test]
+        async fn bredr_role_preference_inspect_uses_central_and_peripheral() {
+            let inspector = inspect::Inspector::default();
+            let mut central_bond = example::bond(Address::Public([1; 6]), Address::Public([2; 6]));
+            let _central_inspect =
+                BondingDataInspect::new(&central_bond, inspector.root().create_child("central"));
+
+            if let OneOrBoth::Both(_, bredr) = &mut central_bond.data {
+                bredr.role_preference = Some(bt::ConnectionRole::Peripheral);
+            }
+            let _peripheral_inspect =
+                BondingDataInspect::new(&central_bond, inspector.root().create_child("peripheral"));
+
+            assert_data_tree!(inspector, root: {
+                central: contains {
+                    bredr: contains {
+                        role_preference: "Central",
+                    },
+                },
+                peripheral: contains {
+                    bredr: contains {
+                        role_preference: "Peripheral",
+                    },
+                },
+            });
         }
     }
 

@@ -373,13 +373,17 @@ impl TcpIpSockOptions {
     }
 }
 
-impl<I: Ip> RouteResolutionOptions<I> for TcpIpSockOptions {
+impl<I: IpExt> RouteResolutionOptions<I> for TcpIpSockOptions {
     fn marks(&self) -> &Marks {
         &self.marks
     }
 
     fn transparent(&self) -> bool {
         false
+    }
+
+    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
+        None
     }
 }
 
@@ -390,10 +394,6 @@ impl<I: IpExt> SendOptions<I> for TcpIpSockOptions {
 
     fn multicast_loop(&self) -> bool {
         false
-    }
-
-    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
-        None
     }
 
     fn dscp_and_ecn(&self) -> DscpAndEcn {

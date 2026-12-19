@@ -43,7 +43,6 @@ rustc_library(
     }),
     crate_name = "fidl_next_bind",
     edition = "2024",
-    visibility = ["//src/lib/fidl/rust_next:__pkg__"],  # @bazel2gn:skip
     with_unit_tests = True,
     deps = [
         "//src/lib/fidl/rust_next/fidl_next_codec",

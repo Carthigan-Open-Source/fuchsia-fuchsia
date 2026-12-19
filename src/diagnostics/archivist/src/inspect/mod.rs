@@ -6,6 +6,7 @@
 mod blob_tests;
 pub mod collector;
 pub mod container;
+pub mod offload;
 pub mod reader;
 pub mod repository;
 pub mod servers;

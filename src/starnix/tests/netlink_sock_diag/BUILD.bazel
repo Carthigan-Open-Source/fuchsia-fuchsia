@@ -62,7 +62,7 @@ fuzzer_component(
     deps = [":fuzz_bytecode_serialize_varied_buffer"],
 )
 
-# Stays private per bazel_test_visibility while GN dual-builds netlink_packet_sock_diag_fuzzers-gn via bazel2gn (see build/bazel/rules/fuzzing/README.md).
+# Stays private per bazel_no_test_visibility while GN dual-builds netlink_packet_sock_diag_fuzzers-gn via bazel2gn (see build/bazel/rules/fuzzing/README.md).
 fuzzer_package(
     name = "netlink_packet_sock_diag_fuzzers",
     rust_fuzzer_components = [

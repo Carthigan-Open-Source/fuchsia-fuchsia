@@ -67,11 +67,10 @@ class MountTest : public ::testing::Test {
     // same test binaries on Linux and on Starnix so we can be sure the semantics
     // match. As a side effect, this means that the mounted directories will not
     // be viewable in traditional ways, e.g. ffx component explore.
-    // TODO(https://fxbug.dev/317285180) don't skip on baseline
     int rv = unshare(CLONE_NEWNS);
     if (rv == -1 && errno == EPERM) {
       // GTest does not support GTEST_SKIP() from a suite setup, so record that we want to skip
-      // every test here and skip in SetUp().
+      // every test here and skip/fail in SetUp().
       skip_mount_tests = true;
       return;
     }
@@ -82,9 +81,7 @@ class MountTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    if (skip_mount_tests) {
-      GTEST_SKIP() << "Permission denied for unshare(CLONE_NEWNS), skipping suite.";
-    }
+    SKIP_UNLESS_PRIVILEGED(!skip_mount_tests) << "Permission denied for unshare(CLONE_NEWNS)";
 
     ASSERT_FALSE(temp_dir_.path().empty());
     ASSERT_THAT(mount(nullptr, temp_dir_.path().c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
@@ -931,13 +928,7 @@ TEST_F(MountTest, UnlinkMountpointErrnoPrecedence) {
   constexpr uid_t kNonOwnerUid = 1000;
   constexpr gid_t kNonOwnerGid = 1000;
 
-  ASSERT_THAT(MakeFile("bind_src_file").get(), SyscallSucceeds());
-  ASSERT_THAT(chown(TestPath("bind_src_file").c_str(), kNonOwnerUid, kNonOwnerGid),
-              SyscallSucceeds());
   ASSERT_THAT(MakeFile("bind_src_root_file").get(), SyscallSucceeds());
-  ASSERT_THAT(MakeDir("bind_src_dir"), SyscallSucceeds());
-  ASSERT_THAT(chown(TestPath("bind_src_dir").c_str(), kNonOwnerUid, kNonOwnerGid),
-              SyscallSucceeds());
   ASSERT_THAT(MakeDir("bind_src_root_dir"), SyscallSucceeds());
 
   // Read-only parent superblock: EROFS takes precedence over EBUSY, entry-type mismatches,
@@ -1003,10 +994,15 @@ TEST_F(MountTest, UnlinkMountpointErrnoPrecedence) {
   EXPECT_THAT(rmdir(TestPath("ro_child_dir").c_str()), SyscallFailsWithErrno(EBUSY));
   EXPECT_THAT(unlink(TestPath("ro_child_file").c_str()), SyscallFailsWithErrno(EBUSY));
 
-  if (!test_helper::CanSwitchUids(kNonOwnerUid)) {
-    ASSERT_FALSE(test_helper::IsStarnix());
-    GTEST_SKIP() << "Cannot switch UIDs in this environment.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids(kNonOwnerUid))
+      << "Cannot switch UIDs in this environment.";
+
+  ASSERT_THAT(MakeFile("bind_src_file").get(), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("bind_src_file").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeDir("bind_src_dir"), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("bind_src_dir").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
 
   // Non-writable, non-writable-sticky, and sticky directories on a writable mount.
   ASSERT_THAT(MakeDir("nowrite"), SyscallSucceeds());
@@ -1756,9 +1752,6 @@ TEST_F(MountTest, NoDev) {
 }
 
 TEST_F(MountTest, CannotExecFromNoexecMount) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
   ASSERT_SUCCESS(MakeDir("a"));
   auto dir = TestPath("a");
   ASSERT_THAT(mount(nullptr, dir.c_str(), "tmpfs", MS_NOEXEC, nullptr), SyscallSucceeds());
@@ -1784,9 +1777,6 @@ TEST_F(MountTest, CannotExecFromNoexecMount) {
 }
 
 TEST_F(MountTest, CannotExecScriptFromNoexecMount) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
   ASSERT_SUCCESS(MakeDir("noexec_mount"));
   auto noexec_dir = TestPath("noexec_mount");
   ASSERT_THAT(mount(nullptr, noexec_dir.c_str(), "tmpfs", MS_NOEXEC, nullptr), SyscallSucceeds());
@@ -1819,9 +1809,6 @@ TEST_F(MountTest, CannotExecScriptFromNoexecMount) {
 }
 
 TEST_F(MountTest, CannotExecScriptWithInterpFromNoexecMount) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
   ASSERT_SUCCESS(MakeDir("noexec_mount"));
   auto noexec_dir = TestPath("noexec_mount");
   ASSERT_THAT(mount(nullptr, noexec_dir.c_str(), "tmpfs", MS_NOEXEC, nullptr), SyscallSucceeds());
@@ -1854,9 +1841,6 @@ TEST_F(MountTest, CannotExecScriptWithInterpFromNoexecMount) {
 }
 
 TEST_F(MountTest, CannotExecElfWithPtInterpFromNoexecMount) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
   ASSERT_SUCCESS(MakeDir("noexec_mount"));
   auto noexec_dir = TestPath("noexec_mount");
   ASSERT_THAT(mount(nullptr, noexec_dir.c_str(), "tmpfs", MS_NOEXEC, nullptr), SyscallSucceeds());
@@ -2345,10 +2329,7 @@ TEST_F(ProcMountsTest, Basic) {
 }
 
 TEST_F(ProcMountsTest, MountAdded) {
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   auto before_mounts = read_mounts();
 
@@ -2370,9 +2351,7 @@ TEST_F(ProcMountsTest, MountAdded) {
 }
 
 TEST_F(ProcMountsTest, FilesystemMountOptions) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   std::optional<test_helper::ScopedTempDir> temp_dir;
   temp_dir.emplace();
@@ -2401,10 +2380,7 @@ TEST_F(ProcMountsTest, FilesystemMountOptions) {
 }
 
 TEST_F(ProcMountsTest, RemountBindReadOnlyFlagInheritance) {
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   test_helper::ScopedTempDir base;
   ASSERT_THAT(mount(nullptr, base.path().c_str(), "tmpfs", MS_RDONLY, nullptr), SyscallSucceeds());
@@ -2436,9 +2412,7 @@ TEST_F(ProcMountsTest, RemoteBundleRemountReadOnlyToReadWrite) {
   if (!test_helper::IsStarnix()) {
     GTEST_SKIP() << "RemoteBundle only exists on Starnix, skipping.";
   }
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   // Identify a remote_bundle mount. In the Starnix test environment, "/" is typically a
   // remote_bundle mount.
@@ -2479,9 +2453,7 @@ TEST_F(ProcMountsTest, RemoteBundleAtRootIsReadOnly) {
   if (!test_helper::IsStarnix()) {
     GTEST_SKIP() << "RemoteBundle only exists on Starnix, skipping.";
   }
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   auto mount_info = test_helper::ReadMountInfoLine("/");
   if (mount_info->fs_type != "remote_bundle") {
@@ -2562,10 +2534,7 @@ class ProcMountinfoPerMountFlagsTest
       public ::testing::WithParamInterface<ProcMountinfoTestParams> {};
 
 TEST_P(ProcMountinfoPerMountFlagsTest, FlagReporting) {
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   test_helper::ScopedTempDir temp_dir;
   ASSERT_THAT(mount("none", temp_dir.path().c_str(), "tmpfs", GetParam().flag, nullptr),
@@ -2598,10 +2567,7 @@ class ProcMountinfoSuperblockFlagsTest
       public ::testing::WithParamInterface<ProcMountinfoTestParams> {};
 
 TEST_P(ProcMountinfoSuperblockFlagsTest, FlagReporting) {
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   test_helper::ScopedTempDir temp_dir;
   ASSERT_THAT(mount("none", temp_dir.path().c_str(), "tmpfs", GetParam().flag, nullptr),
@@ -2704,9 +2670,7 @@ inline int sys_pivot_root(const char *new_root, const char *put_old) {
 }
 
 TEST_F(MountTest, PivotRootSuccess) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2758,9 +2722,7 @@ TEST_F(MountTest, PivotRootSuccess) {
 }
 
 TEST_F(MountTest, PivotRootDotDot) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2795,9 +2757,7 @@ TEST_F(MountTest, PivotRootDotDot) {
 }
 
 TEST_F(MountTest, PivotRootErrors) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2885,9 +2845,7 @@ TEST_F(MountTest, PivotRootErrors) {
 }
 
 TEST_F(MountTest, PivotRootUpdatesOtherTasksInNamespace) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2953,9 +2911,7 @@ TEST_F(MountTest, PivotRootUpdatesOtherTasksInNamespace) {
 }
 
 TEST_F(MountTest, PivotRootWithoutCapability) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2987,7 +2943,7 @@ class DetachedMountTest : public MountTest {
  public:
   void SetUp() override {
     MountTest::SetUp();
-    if (IsSkipped()) {
+    if (IsSkipped() || HasFatalFailure()) {
       return;
     }
 
@@ -3081,9 +3037,7 @@ TEST_F(DetachedMountTest, UnmountFails) {
 }
 
 TEST_F(DetachedMountTest, PivotRootFails) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   EXPECT_THAT(sys_pivot_root(parent_path_.c_str(), (parent_path_ + "/sub").c_str()),
               SyscallFailsWithErrno(EINVAL));
@@ -3109,9 +3063,7 @@ TEST_F(DetachedMountTest, PivotRootFails) {
 }
 
 TEST_F(DetachedMountTest, UnsharePreservesDetachedState) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
@@ -3513,11 +3465,6 @@ TEST_F(MountTest, RemotefsMntDetachKeepsLeaseUntilFdClosed) {
 // Covers recursive bind, unshare(CLONE_NEWNS), unmount + replacement submount propagation, and
 // non-propagation back upstream (beyond gVisor's mountinfo-only BindSlaveToSlave test).
 TEST_F(MountTest, ClonedDownstreamPreservesUpstreamPropagation) {
-  if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
-    GTEST_SKIP()
-        << "MountTest.ClonedDownstreamPreservesUpstreamPropagation requires CAP_SYS_ADMIN.";
-  }
-
   ASSERT_SUCCESS(MakeDir("shared"));
   ASSERT_SUCCESS(MakeDir("downstream"));
   ASSERT_SUCCESS(MakeDir("downstream_bind"));
@@ -3641,8 +3588,20 @@ TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
   EXPECT_THAT(rename(mounted_link.c_str(), mounted.c_str()), SyscallSucceeds());
   EXPECT_THAT(rename(mounted.c_str(), mounted_link.c_str()), SyscallSucceeds());
 
+  // Verify the file bind mount is still intact.
+  std::string content;
+  ASSERT_TRUE(files::ReadFileToString(mounted, &content));
+  EXPECT_EQ(content, kBindContent);
+
+  ASSERT_SUCCESS(Unmount("mounted", 0));
+  ASSERT_SUCCESS(Unmount("mounted_dir", 0));
+  EXPECT_THAT(unlink(mounted.c_str()), SyscallSucceeds());
+
   // In a sticky directory, an unprivileged overwrite of a root-owned bind-mounted file fails with
   // EPERM rather than EBUSY.
+  constexpr uid_t kNonOwnerUid = 1000;
+  SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids(kNonOwnerUid))
+      << "Cannot switch UIDs in this environment.";
   ASSERT_SUCCESS(MakeDir("sticky"));
   ASSERT_THAT(chmod(TestPath("sticky").c_str(), S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO),
               SyscallSucceeds());
@@ -3654,7 +3613,6 @@ TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    constexpr uid_t kNonOwnerUid = 1000;
     ASSERT_THAT(setresgid(kNonOwnerUid, kNonOwnerUid, kNonOwnerUid), SyscallSucceeds());
     ASSERT_THAT(setresuid(kNonOwnerUid, kNonOwnerUid, kNonOwnerUid), SyscallSucceeds());
     fbl::unique_fd owned_fd(openat(sticky_fd.get(), "owned", O_CREAT | O_RDWR, 0644));
@@ -3663,15 +3621,6 @@ TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
                 SyscallFailsWithErrno(EPERM));
   });
   ASSERT_TRUE(helper.WaitForChildren());
-
-  // Verify the file bind mount is still intact.
-  std::string content;
-  ASSERT_TRUE(files::ReadFileToString(mounted, &content));
-  EXPECT_EQ(content, kBindContent);
-
-  ASSERT_SUCCESS(Unmount("mounted", 0));
-  ASSERT_SUCCESS(Unmount("mounted_dir", 0));
-  EXPECT_THAT(unlink(mounted.c_str()), SyscallSucceeds());
 }
 
 TEST_F(MountTest, FailedMountPreservesSiblingMount) {
@@ -3703,10 +3652,7 @@ TEST_F(MountTest, FailedMountPreservesSiblingMount) {
 }
 
 TEST_F(MountTest, ProcMountsSnapshotOnOpen) {
-  if (!test_helper::IsStarnix() &&
-      (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT))) {
-    GTEST_SKIP() << "Requires CAP_SYS_ADMIN and CAP_SYS_CHROOT";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   ASSERT_SUCCESS(MakeDir("proc_chroot"));
   std::string chroot_dir = TestPath("proc_chroot");

@@ -72,14 +72,15 @@ Do not edit files or run builds, tests, or network commands during review.
   `tools/fidl/fidlc/src/linter.cc`), or FIDL SHAC checks
   (`scripts/shac/fidl.star`), such as indentation, whitespace, identifier
   casing, standard copyright headers, or `//` vs. `///` doc-comment markers on
-  declarations. SHAC intentionally skips `fidl-lint` and comment checks on
-  `*.test.fidl` files; do not backstop them. Only raise the experimental
-  protocol openness and method/event strictness modifiers when clearly missed on
-  newly added declarations.
+  declarations. Both SHAC (`fidl-lint` and comment checks) and automatic CRACS
+  routing exclude `*.test.fidl` files; do not review or backstop them. Only
+  raise the experimental protocol openness and method/event strictness modifiers
+  when clearly missed on newly added declarations.
 - **Stay within the style guide:** Do not expand into general API design,
-  evolution policy, or behavioral contracts covered by
-  `docs/development/api/fidl.md` unless a naming or comment issue directly
-  conflicts with `style.md`.
+  evolution policy, or documentation and behavioral-contract guidance covered by
+  `docs/development/api/fidl.md`, `docs/development/api/evolution.md`, and
+  `docs/development/api/documentation.md` unless a naming or comment issue
+  directly conflicts with `style.md`.
 
 ## Severity calibration
 
@@ -94,7 +95,8 @@ Separate mandatory style-guide violations from non-blocking suggestions:
       repeating names from the enclosing library or type without a
       disambiguation need.
     - Protocols, structs, unions, tables, enums, or bitfields that are not noun
-      phrases, or protocol methods that are not verb phrases.
+      phrases, or protocol methods that are not verb phrases (except `On*`
+      listener/observer callbacks).
 - **Suggestion (non-blocking):**
   - Advisory ("avoid", "prefer", "should", or general terminology) guidance in
     `style.md`, including target-language reserved-word conflicts, top-level
@@ -106,6 +108,5 @@ Separate mandatory style-guide violations from non-blocking suggestions:
   - Doc-comment phrasing polish, cross-reference formatting, `## Error`
     subsection structure, file-layout preferences, or subjective naming
     alternatives where the chosen name is already valid and clear.
-  - Style recommendations on internal test-only (`*.test.fidl`) files.
 
 [style-guide]: ../../../../docs/development/languages/fidl/guides/style.md

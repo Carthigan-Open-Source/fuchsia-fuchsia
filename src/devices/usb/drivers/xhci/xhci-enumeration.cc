@@ -6,11 +6,13 @@
 
 #include <endian.h>
 #include <fuchsia/hardware/usb/descriptor/c/banjo.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
 #include <zircon/types.h>
 
 #include <optional>
+#include <utility>
 
 #include <fbl/ref_ptr.h>
 #include <usb/descriptors.h>
@@ -26,8 +28,17 @@ namespace usb_xhci {
 fpromise::promise<usb_device_descriptor_t, zx_status_t> GetDeviceDescriptor(UsbXhci* hci,
                                                                             uint8_t slot_id,
                                                                             uint16_t length) {
+  ZX_DEBUG_ASSERT(slot_id != 0 && length <= sizeof(usb_device_descriptor_t));
   std::optional<OwnedRequest> request_wrapper;
-  OwnedRequest::Alloc(&request_wrapper, length, 0, hci->UsbHciGetRequestSize());
+  zx_status_t alloc_status =
+      OwnedRequest::Alloc(&request_wrapper, length, 0, hci->UsbHciGetRequestSize());
+  if (alloc_status != ZX_OK) {
+    fdf::error("GetDeviceDescriptor request allocation failed: {}",
+               zx_status_get_string(alloc_status));
+    return fpromise::make_result_promise<usb_device_descriptor_t, zx_status_t>(
+        fpromise::error(alloc_status));
+  }
+  ZX_DEBUG_ASSERT(request_wrapper.has_value());
   usb_request_t* request = request_wrapper->request();
   request->header.device_id = slot_id - 1;
   request->header.ep_address = 0;
@@ -50,10 +61,15 @@ fpromise::promise<usb_device_descriptor_t, zx_status_t> GetDeviceDescriptor(UsbX
           }
           return fpromise::error(status);
         }
-        usb_device_descriptor_t descriptor;
+        if (request.request()->response.actual != length) {
+          fdf::error("GetDeviceDescriptor request expected {} bytes, got {}", length,
+                     request.request()->response.actual);
+          return fpromise::error(ZX_ERR_IO);
+        }
+        usb_device_descriptor_t descriptor{};
         ssize_t actual = request.CopyFrom(&descriptor, length, 0);
-        if (actual != length) {
-          fdf::error("GetDeviceDescriptor request expected {} bytes, got {}", length, actual);
+        if (std::cmp_not_equal(actual, length)) {
+          fdf::error("GetDeviceDescriptor CopyFrom expected {} bytes, got {}", length, actual);
           return fpromise::error(ZX_ERR_IO);
         }
         if (descriptor.b_descriptor_type != fdescriptor::DescriptorType::kDevice) {
@@ -87,6 +103,13 @@ fpromise::promise<void, zx_status_t> UpdateMaxPacketSize(UsbXhci* hci, uint8_t s
         std::optional<usb_speed_t> speed = hci->GetDeviceSpeed(slot_id);
         if (!speed.has_value()) {
           return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+        }
+        // Per USB 2.0 §5.5.3 and §9.6.1 Table 9-8, Low-Speed Default Control
+        // Pipe bMaxPacketSize0 is fixed at 8 bytes.
+        if (speed.value() == fdescriptor::UsbSpeed::kLow && packet_size != 8) {
+          fdf::error("Slot {} reported invalid Low-Speed bMaxPacketSize0: {}", slot_id,
+                     packet_size);
+          return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO);
         }
         if (speed.value() != fdescriptor::UsbSpeed::kFull) {
           return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());

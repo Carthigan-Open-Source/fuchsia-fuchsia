@@ -73,7 +73,10 @@ cc_driver(
 driver_component(
     name = "bt-transport-usb",
     dml = ":bt_transport_usb-dml",
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
+    visibility = [
+        "//src/connectivity/bluetooth:__pkg__",
+        "//src/connectivity/bluetooth/hci/transport/usb/tests:__pkg__",
+    ],
     deps = [
         ":bt-transport-usb-driver",
         ":bt_transport_usb_bind",

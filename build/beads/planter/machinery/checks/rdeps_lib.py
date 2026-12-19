@@ -145,6 +145,35 @@ BAZEL_GN_SYNCED_TEST_RULES = {
     "host_go_test",
 }
 
+# Discoverable Bazel test rules/macros that shac's `bazel_no_test_visibility`
+# requires to stay private (`fx gen` selects them via `bazel_test_suite()`
+# patterns; setting non-private `visibility` fails `fx lint`). `fx_bootfs_test`
+# is excluded because it may grant `//src/bringup/tests:__pkg__`.
+PRIVATE_ONLY_TEST_RULES = frozenset(
+    {
+        "driver_bind_bytecode_test",
+        "fuzzer_package",
+        "fx_test",
+        "fx_test_package",
+        "fx_unittest_package",
+        "golden_test",
+        "host_cc_test",
+        "host_go_test",
+        "host_py_test",
+        "host_rustc_test",
+        "host_shac_test",
+        "host_test",
+        "wrap_host_rust_test",
+    }
+)
+
+
+def is_private_only_test_rule(func_name):
+    """Returns True for discoverable test rules forbidden from setting non-private visibility."""
+    fn = func_name or ""
+    return fn in PRIVATE_ONLY_TEST_RULES or fn.startswith("wrap_host_")
+
+
 BAZEL_NON_GN_SYNCED_RULES = {
     "cc_test",
     "cml_shard",
@@ -174,6 +203,11 @@ BAZEL_NON_GN_SYNCED_RULES = {
     "idk_cc_binary_host_tool",
     "idk_go_binary_host_tool",
     "idk_rustc_binary_host_tool",
+    # `ffx_tool` and `idk_ffx_tool` are Bazel-only (noGNEquivalent in bazel2gn) and
+    # reach GN via handwritten `bazel_ffx_tool()` wrappers; their `_idk` atoms get
+    # SDK visibility automatically via `get_atom_visibility()`.
+    "ffx_tool",
+    "idk_ffx_tool",
     "wrap_host_rust_test",
     "go_test",
     "golden_test",
@@ -212,12 +246,11 @@ GN_TARGET_PARAM_VARS = {
 # Keep origin/main fetch cache short so end-of-turn run_checks sees recent upstream commits.
 FETCH_TTL_SECS = 15
 
-# Match visibility and FIDL binding allowlist assignments (e.g. `visibility`,
-# `*_visibility`, `visibility_*`, `fidl_rust_next_allowlist`, `*_fidl*_allowlist`).
+# Match visibility and allowlist assignments (e.g. `visibility`, `*_visibility`,
+# `visibility_*`, `*_VISIBILITY`, `*_allowlist(s)`, `*_ALLOWLIST(S)`).
 _VIS_OR_ALLOWLIST_VAR_PAT = (
-    r"(?:[A-Za-z0-9_]*_)?visibility(?:_[A-Za-z0-9_]+)?"
-    r"|fidl_rust_next_allowlist"
-    r"|[A-Za-z0-9_]*_fidls?_[A-Za-z0-9_]*allowlist"
+    r"(?:[A-Za-z0-9_]*_)?(?:visibility|VISIBILITY)(?:_[A-Za-z0-9_]+)?"
+    r"|(?:[A-Za-z0-9_]*_)?(?:allowlists?|ALLOWLISTS?)"
 )
 _NON_DEP_LIST_RE = re.compile(
     r"\b(?:"
@@ -230,13 +263,30 @@ _GN_NON_DEP_VAR_RE = re.compile(
     + _VIS_OR_ALLOWLIST_VAR_PAT
     + r"|packages|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
 )
+# Starlark `.bzl` load-visibility calls (`visibility([...])`), which list
+# packages allowed to load the `.bzl` file rather than dependency edges.
+_BZL_VISIBILITY_CALL_OPEN_RE = re.compile(r"(?m)^[ \t]*visibility\s*\(")
 
 
-# Return True when `rel_path` is a dedicated visibility allowlist `.gni`/`.bzl` file.
+# Return True when `rel_path` is a dedicated visibility or allowlist `.gni`/`.bzl` file.
 def is_visibility_allowlist_file(rel_path):
     base = os.path.basename(rel_path or "")
-    return base in ("visibility.gni", "visibility.bzl") or base.endswith(
-        ("_visibility.gni", "_visibility.bzl")
+    return base in (
+        "visibility.gni",
+        "visibility.bzl",
+        "allowlist.gni",
+        "allowlist.bzl",
+        "allowlists.gni",
+        "allowlists.bzl",
+    ) or base.endswith(
+        (
+            "_visibility.gni",
+            "_visibility.bzl",
+            "_allowlist.gni",
+            "_allowlist.bzl",
+            "_allowlists.gni",
+            "_allowlists.bzl",
+        )
     )
 
 
@@ -552,11 +602,541 @@ def has_only_test_or_bench_rdeps(rdep_pkgs, pkg_path=""):
     return bool(pkgs) and all(is_test_or_bench_caller_pkg(p) for p in pkgs)
 
 
-def get_orig_gn_visibility_scopes(workdir, pkg_path, change_base=None):
-    """Returns {target_name: [(scope_pkg, 'pkg'|'subpackages'), ...]} for targets in pre-migration
-    BUILD.gn (above BAZEL2GN SENTINEL) that had an explicit non-wildcard visibility = [...] restriction.
-    """
+def is_non_library_target_rule(func_name):
+    """Returns True for executable, component, and package rules that are not libraries."""
+    if not func_name:
+        return False
+    return func_name.endswith(
+        (
+            "_binary",
+            "_binary_zx",
+            "_component",
+            "_component_manifest",
+            "_package",
+            "_host_tool",
+        )
+    ) or func_name in ("binary", "executable")
+
+
+def read_bazel_target_rules(workdir, pkg_path):
+    """Returns {target_name: rule_func_name} for rule calls in pkg_path/BUILD.bazel."""
     pkg_norm = (pkg_path or "").strip("/")
+    bazel_path = (
+        os.path.join(workdir, pkg_norm, "BUILD.bazel")
+        if pkg_norm
+        else os.path.join(workdir, "BUILD.bazel")
+    )
+    if not workdir or not os.path.isfile(bazel_path):
+        return {}
+    try:
+        with open(bazel_path, encoding="utf-8", errors="replace") as f:
+            tree = ast.parse(f.read(), filename=bazel_path)
+    except (OSError, SyntaxError):
+        return {}
+    rules = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func_name = ""
+        if isinstance(node.func, ast.Name):
+            func_name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            func_name = node.func.attr
+        if not func_name:
+            continue
+        for kw in node.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                rules[kw.value.value] = func_name
+                break
+    return rules
+
+
+def _blank_gn_strings(src):
+    """Replaces double-quoted GN string literals with equal-length spaces."""
+    return re.sub(r'"(?:\\.|[^"\\])*"', lambda m: " " * len(m.group(0)), src)
+
+
+def _is_gn_branch_brace(src_nostr, brace_pos):
+    """Returns True when `{` at `brace_pos` opens an `if`, `else`, or `foreach` block."""
+    i = brace_pos - 1
+    while i >= 0 and src_nostr[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    if src_nostr[max(0, i - 3) : i + 1] == "else" and (
+        i - 4 < 0 or not (src_nostr[i - 4].isalnum() or src_nostr[i - 4] == "_")
+    ):
+        return True
+    if src_nostr[i] != ")":
+        return False
+    depth = 0
+    while i >= 0:
+        if src_nostr[i] == ")":
+            depth += 1
+        elif src_nostr[i] == "(":
+            depth -= 1
+            if depth == 0:
+                break
+        i -= 1
+    if i <= 0 or depth != 0:
+        return False
+    j = i - 1
+    while j >= 0 and src_nostr[j].isspace():
+        j -= 1
+    end_kw = j + 1
+    while j >= 0 and (src_nostr[j].isalnum() or src_nostr[j] == "_"):
+        j -= 1
+    return src_nostr[j + 1 : end_kw] in ("if", "foreach")
+
+
+def _mask_span_preserve_newlines(chars, start, end):
+    for k in range(start, min(end, len(chars))):
+        if chars[k] != "\n":
+            chars[k] = " "
+
+
+def _mask_gn_scope_literals(src, src_nostr):
+    """Blanks `<ident> = { ... }` scope literals so their fields aren't parsed as vars."""
+    src_chars = list(src)
+    nostr_chars = list(src_nostr)
+    skip_until = 0
+    for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*=\s*\{", src_nostr):
+        if m.start() < skip_until:
+            continue
+        open_idx = m.end() - 1
+        close_idx = pcl.find_closing_delim(src, open_idx, "{", "}")
+        end_idx = min(close_idx + 1, len(src))
+        _mask_span_preserve_newlines(src_chars, open_idx, end_idx)
+        _mask_span_preserve_newlines(nostr_chars, open_idx, end_idx)
+        skip_until = end_idx
+    return "".join(src_chars), "".join(nostr_chars)
+
+
+def _specialize_absent_invoker_visibility(src, src_nostr):
+    """Partially evaluates `if (defined(invoker.visibility))` as false for template defaults."""
+    src_chars = list(src)
+    nostr_chars = list(src_nostr)
+    guard_re = re.compile(
+        r"\bif\s*\(\s*defined\s*\(\s*invoker\.visibility\s*\)\s*\)\s*\{"
+    )
+    skip_until = 0
+    for m in guard_re.finditer(src_nostr):
+        if m.start() < skip_until:
+            continue
+        open_idx = m.end() - 1
+        close_idx = pcl.find_closing_delim(src, open_idx, "{", "}")
+        end_idx = min(close_idx + 1, len(src))
+        _mask_span_preserve_newlines(src_chars, m.start(), end_idx)
+        _mask_span_preserve_newlines(nostr_chars, m.start(), end_idx)
+        skip_until = end_idx
+        em = re.match(r"\s*else\s*\{", src_nostr[end_idx:])
+        if em:
+            else_open = end_idx + em.end() - 1
+            else_close = pcl.find_closing_delim(src, else_open, "{", "}")
+            _mask_span_preserve_newlines(src_chars, end_idx, else_open + 1)
+            _mask_span_preserve_newlines(nostr_chars, end_idx, else_open + 1)
+            if else_close < len(src):
+                _mask_span_preserve_newlines(
+                    src_chars, else_close, else_close + 1
+                )
+                _mask_span_preserve_newlines(
+                    nostr_chars, else_close, else_close + 1
+                )
+    return "".join(src_chars), "".join(nostr_chars)
+
+
+def _parse_gn_string_list_rhs(src, pos, known_vars):
+    """Evaluates a GN list RHS (`[...]`, local vars, `+`, `-`).
+
+    Returns `(vals, resolved_ok, has_wildcard)` where `has_wildcard` is True if
+    any resolved added term contains `"*"` or `"//*"`.
+    """
+    vals = []
+    n = len(src)
+    saw_term = False
+    resolved_ok = True
+    saw_added_wildcard = False
+    term_op = "+"
+    while True:
+        while pos < n and src[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        term_vals = None
+        if src[pos] == "[":
+            end_b = pcl.find_closing_delim(src, pos, "[", "]")
+            if end_b <= pos or end_b >= n or src[end_b] != "]":
+                resolved_ok = False
+                break
+            inner = src[pos + 1 : end_b]
+            pos = end_b + 1
+            saw_term = True
+            if re.sub(r'"(?:[^"\\]|\\.)*"|[\s,]', "", inner):
+                resolved_ok = False
+            else:
+                strs = re.findall(r'"((?:[^"\\]|\\.)*)"', inner)
+                if any("$" in s for s in strs):
+                    resolved_ok = False
+                else:
+                    term_vals = strs
+        else:
+            idm = re.match(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)", src[pos:])
+            if not idm:
+                resolved_ok = False
+                break
+            ident = idm.group(1)
+            pos += idm.end()
+            saw_term = True
+            if pos < n and src[pos] == "(":
+                resolved_ok = False
+                break
+            if known_vars.get(ident) is not None:
+                term_vals = list(known_vars[ident])
+            else:
+                resolved_ok = False
+        if term_vals is not None:
+            if term_op == "+":
+                if any(v in ("*", "//*") for v in term_vals):
+                    saw_added_wildcard = True
+                vals.extend(term_vals)
+            else:
+                vals = [v for v in vals if v not in term_vals]
+        ws = pos
+        while ws < n and src[ws].isspace():
+            ws += 1
+        if (
+            ws < n
+            and src[ws] in ("+", "-")
+            and (ws + 1 >= n or src[ws + 1] != "=")
+        ):
+            term_op = src[ws]
+            pos = ws + 1
+            continue
+        break
+    if not saw_term:
+        return [], False, False
+    if resolved_ok:
+        has_wildcard = any(v in ("*", "//*") for v in vals)
+        return vals, True, has_wildcard
+    return [], False, saw_added_wildcard
+
+
+def _parse_gn_vis_patterns(pats, pkg_norm):
+    """Converts concrete GN visibility strings to `[(scope_pkg, 'pkg'|'subpackages'), ...]`."""
+    if not pats:
+        return None
+    scopes = []
+    for pat in pats:
+        if "$" in pat or pat in ("*", "//*"):
+            return None
+        if pat.startswith(":"):
+            scopes.append((pkg_norm, "pkg"))
+            continue
+        if not pat.startswith("//"):
+            rel_p = pat
+            while rel_p.startswith("./"):
+                rel_p = rel_p[2:]
+            pat = f"//{pkg_norm}/{rel_p}" if pkg_norm else f"//{rel_p}"
+        m_gn = re.match(r"^//([^:*]*?)/?(\*|:.*)?$", pat)
+        if not m_gn:
+            return None
+        sp = os.path.normpath(m_gn.group(1).strip("/"))
+        if sp == ".":
+            sp = ""
+        if sp == ".." or sp.startswith("../"):
+            return None
+        suffix = m_gn.group(2) or ""
+        scopes.append((sp, "subpackages" if suffix == "*" else "pkg"))
+    return scopes
+
+
+_GN_ASSIGN_RE = re.compile(
+    r"(?m)(?:^|[;{}])\s*([A-Za-z_]\w*)\s*(\+?=|-=)(?!=)\s*"
+)
+
+
+def _apply_gn_visibility_stmt(
+    cur_kind,
+    cur_vals,
+    vis_unconditional,
+    op,
+    rhs_vals,
+    rhs_ok,
+    rhs_wildcard,
+    in_branch,
+):
+    """Updates `(cur_kind, cur_vals, vis_unconditional)` for one `visibility` statement."""
+    if op == "=":
+        if rhs_wildcard:
+            return "unrestricted", None, vis_unconditional or (not in_branch)
+        if not in_branch:
+            if rhs_ok:
+                return "restricted", list(rhs_vals), True
+            return "explicit_unknown", None, True
+        if cur_kind == "unrestricted":
+            return "unrestricted", None, vis_unconditional
+        if vis_unconditional and cur_kind == "restricted" and rhs_ok:
+            return "restricted", cur_vals + list(rhs_vals), True
+        return "explicit_unknown", None, vis_unconditional
+    if op == "+=":
+        if rhs_wildcard or cur_kind == "unrestricted":
+            return "unrestricted", None, vis_unconditional
+        if cur_kind == "restricted" and rhs_ok:
+            return "restricted", cur_vals + list(rhs_vals), vis_unconditional
+        return "explicit_unknown", None, vis_unconditional
+    # op == "-="
+    if cur_kind == "restricted" and rhs_ok:
+        if not in_branch:
+            return (
+                "restricted",
+                [x for x in cur_vals if x not in rhs_vals],
+                vis_unconditional,
+            )
+        return "restricted", cur_vals, vis_unconditional
+    if cur_kind == "unrestricted":
+        return "unrestricted", None, vis_unconditional
+    return "explicit_unknown", None, vis_unconditional
+
+
+def _eval_gn_visibility_in_body(
+    body, base_vars, inherited_vis=("omitted", None), is_template=False
+):
+    """Evaluates effective GN visibility state in a target or template body.
+
+    Returns `(kind, patterns)` where `kind` is one of `"omitted"`, `"unrestricted"`,
+    `"restricted"`, or `"explicit_unknown"`.
+    """
+    src_nostr = _blank_gn_strings(body)
+    body, src_nostr = _mask_gn_scope_literals(body, src_nostr)
+    if is_template:
+        body, src_nostr = _specialize_absent_invoker_visibility(body, src_nostr)
+
+    known_vars = {
+        k: (list(v) if v is not None else None)
+        for k, v in (base_vars or {}).items()
+    }
+    cur_kind, cur_vals = inherited_vis[0], (
+        list(inherited_vis[1]) if inherited_vis[1] is not None else None
+    )
+    vis_unconditional = cur_kind == "restricted"
+    if cur_kind == "restricted":
+        known_vars["visibility"] = list(cur_vals)
+    elif cur_kind == "unrestricted":
+        known_vars["visibility"] = ["*"]
+    else:
+        known_vars.pop("visibility", None)
+
+    brace_stack = []
+    scan_pos = 0
+    for m in _GN_ASSIGN_RE.finditer(src_nostr):
+        name_start = m.start(1)
+        for idx in range(scan_pos, name_start):
+            ch = src_nostr[idx]
+            if ch == "{":
+                brace_stack.append(_is_gn_branch_brace(src_nostr, idx))
+            elif ch == "}" and brace_stack:
+                brace_stack.pop()
+        scan_pos = name_start
+        in_branch = any(brace_stack)
+        vname, op = m.group(1), m.group(2)
+        rhs_vals, rhs_ok, rhs_wildcard = _parse_gn_string_list_rhs(
+            body, m.end(), known_vars
+        )
+        if vname != "visibility":
+            if not rhs_ok:
+                known_vars[vname] = None
+            elif op == "=":
+                if not in_branch or vname not in known_vars:
+                    known_vars[vname] = list(rhs_vals)
+                elif known_vars[vname] is not None:
+                    known_vars[vname].extend(rhs_vals)
+            elif op == "+=":
+                if known_vars.get(vname) is not None:
+                    known_vars[vname].extend(rhs_vals)
+                else:
+                    known_vars[vname] = None
+            elif op == "-=":
+                if known_vars.get(vname) is not None:
+                    if not in_branch:
+                        known_vars[vname] = [
+                            x for x in known_vars[vname] if x not in rhs_vals
+                        ]
+                else:
+                    known_vars[vname] = None
+            continue
+
+        cur_kind, cur_vals, vis_unconditional = _apply_gn_visibility_stmt(
+            cur_kind,
+            cur_vals,
+            vis_unconditional,
+            op,
+            rhs_vals,
+            rhs_ok,
+            rhs_wildcard,
+            in_branch,
+        )
+        if cur_kind == "restricted":
+            known_vars["visibility"] = list(cur_vals)
+        elif cur_kind == "unrestricted":
+            known_vars["visibility"] = ["*"]
+        else:
+            known_vars["visibility"] = None
+
+    if cur_kind == "restricted" and cur_vals is not None:
+        cur_vals = list(dict.fromkeys(cur_vals))
+    return cur_kind, cur_vals
+
+
+def _parse_gn_file_visibility(gn_src):
+    """Analyzes target visibility in a single BUILD.gn (above BAZEL2GN SENTINEL).
+
+    Resolves file-level and target-local GN list variables (including `+`, `-`,
+    `+=`, and file-level `visibility`) and local `template(...)` defaults.
+    Returns `(target_entries, unrestricted_groups)` where each entry is
+    `(tmpl_kind, tname, tbody, vis_kind, vis_patterns)`.
+    """
+    raw_above, _ = pcl.split_sentinel(gn_src)
+    above_sentinel = pcl.blank_comments(raw_above)
+    above_nostr = _blank_gn_strings(above_sentinel)
+    target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
+
+    # Collect top-level templates and target blocks while masking their bodies
+    # out of the top-level text so file-level list vars and `visibility` can be
+    # evaluated in source order without bleeding across target scopes.
+    masked_chars = list(above_sentinel)
+    masked_nostr_chars = list(above_nostr)
+    raw_blocks = []
+    skip_until = 0
+    for m in target_re.finditer(above_sentinel):
+        if m.start() < skip_until:
+            continue
+        tmpl_kind, tname = m.group(1), m.group(2)
+        if tmpl_kind in pcl.GN_NON_TARGET_KEYWORDS and tmpl_kind != "template":
+            continue
+        open_idx = m.end() - 1
+        close_idx = pcl.find_closing_delim(above_sentinel, open_idx, "{", "}")
+        end_idx = min(close_idx + 1, len(above_sentinel))
+        tbody = above_sentinel[m.end() : close_idx]
+        raw_blocks.append((m.start(), tmpl_kind, tname, tbody))
+        _mask_span_preserve_newlines(masked_chars, m.start(), end_idx)
+        _mask_span_preserve_newlines(masked_nostr_chars, m.start(), end_idx)
+        skip_until = end_idx
+
+    masked_top, masked_top_nostr = _mask_gn_scope_literals(
+        "".join(masked_chars), "".join(masked_nostr_chars)
+    )
+    top_assigns = list(_GN_ASSIGN_RE.finditer(masked_top_nostr))
+    top_idx = 0
+    top_scan_pos = 0
+    top_brace_stack = []
+    file_vars = {}
+    file_vis_kind, file_vis_vals = "omitted", None
+    file_vis_uncond = False
+
+    def advance_top_vars(limit_pos):
+        nonlocal top_idx, top_scan_pos, file_vis_kind, file_vis_vals, file_vis_uncond
+        while (
+            top_idx < len(top_assigns)
+            and top_assigns[top_idx].start(1) < limit_pos
+        ):
+            tm = top_assigns[top_idx]
+            top_idx += 1
+            name_start = tm.start(1)
+            for idx in range(top_scan_pos, name_start):
+                ch = masked_top_nostr[idx]
+                if ch == "{":
+                    top_brace_stack.append(
+                        _is_gn_branch_brace(masked_top_nostr, idx)
+                    )
+                elif ch == "}" and top_brace_stack:
+                    top_brace_stack.pop()
+            top_scan_pos = name_start
+            in_branch = any(top_brace_stack)
+            vname, op = tm.group(1), tm.group(2)
+            rhs_vals, rhs_ok, rhs_wildcard = _parse_gn_string_list_rhs(
+                masked_top, tm.end(), file_vars
+            )
+            if vname != "visibility":
+                if not rhs_ok:
+                    file_vars[vname] = None
+                elif op == "=":
+                    if not in_branch or vname not in file_vars:
+                        file_vars[vname] = list(rhs_vals)
+                    elif file_vars[vname] is not None:
+                        file_vars[vname].extend(rhs_vals)
+                elif op == "+=":
+                    if file_vars.get(vname) is not None:
+                        file_vars[vname].extend(rhs_vals)
+                    else:
+                        file_vars[vname] = None
+                elif op == "-=":
+                    if file_vars.get(vname) is not None:
+                        if not in_branch:
+                            file_vars[vname] = [
+                                x for x in file_vars[vname] if x not in rhs_vals
+                            ]
+                    else:
+                        file_vars[vname] = None
+                continue
+            (
+                file_vis_kind,
+                file_vis_vals,
+                file_vis_uncond,
+            ) = _apply_gn_visibility_stmt(
+                file_vis_kind,
+                file_vis_vals,
+                file_vis_uncond,
+                op,
+                rhs_vals,
+                rhs_ok,
+                rhs_wildcard,
+                in_branch,
+            )
+            if file_vis_kind == "restricted":
+                file_vars["visibility"] = list(file_vis_vals)
+            elif file_vis_kind == "unrestricted":
+                file_vars["visibility"] = ["*"]
+            else:
+                file_vars["visibility"] = None
+
+    tmpl_vis_states = {}
+    target_entries = []
+    unrestricted_group_bodies = []
+    for block_start, tmpl_kind, tname, tbody in raw_blocks:
+        advance_top_vars(block_start)
+        if tmpl_kind == "template":
+            tmpl_vis_states[tname] = _eval_gn_visibility_in_body(
+                tbody,
+                file_vars,
+                inherited_vis=("omitted", None),
+                is_template=True,
+            )
+            continue
+        tmpl_vis = tmpl_vis_states.get(tmpl_kind, ("omitted", None))
+        inherited = (
+            tmpl_vis
+            if tmpl_vis[0] != "omitted"
+            else (file_vis_kind, file_vis_vals)
+        )
+        vis_kind, vis_pats = _eval_gn_visibility_in_body(
+            tbody, file_vars, inherited_vis=inherited, is_template=False
+        )
+        target_entries.append((tmpl_kind, tname, tbody, vis_kind, vis_pats))
+        if (
+            tmpl_kind == "group"
+            and vis_kind in ("omitted", "unrestricted")
+            and not re.search(r"\btestonly\s*=\s*true\b", tbody)
+        ):
+            unrestricted_group_bodies.append(tbody)
+    return target_entries, unrestricted_group_bodies
+
+
+def _iter_orig_gn_sources(workdir, pkg_norm, change_base=None):
+    """Yields pre-migration `BUILD.gn` sources for `pkg_norm` across candidate git refs."""
     gn_rel = f"{pkg_norm}/BUILD.gn" if pkg_norm else "BUILD.gn"
     eff_base = (
         change_base
@@ -564,45 +1144,12 @@ def get_orig_gn_visibility_scopes(workdir, pkg_path, change_base=None):
         or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
         or "HEAD"
     )
-
-    def parse_gn_vis_list(vis_body):
-        if "$" in vis_body:
-            return None
-        pats = re.findall(r'"([^"]+)"', vis_body)
-        if not pats:
-            return None
-        scopes = []
-        for pat in pats:
-            if pat in ("*", "//*"):
-                return None
-            if pat.startswith(":"):
-                scopes.append((pkg_norm, "pkg"))
-                continue
-            if not pat.startswith("//"):
-                rel_p = pat
-                while rel_p.startswith("./"):
-                    rel_p = rel_p[2:]
-                pat = f"//{pkg_norm}/{rel_p}" if pkg_norm else f"//{rel_p}"
-            m_gn = re.match(r"^//([^:*]*?)/?(\*|:.*)?$", pat)
-            if not m_gn:
-                return None
-            sp = os.path.normpath(m_gn.group(1).strip("/"))
-            if sp == ".":
-                sp = ""
-            if sp == ".." or sp.startswith("../"):
-                return None
-            suffix = m_gn.group(2) or ""
-            scopes.append((sp, "subpackages" if suffix == "*" else "pkg"))
-        return scopes
-
-    out = {}
     git_root, repo_prefix = pcl.resolve_git_context(
         workdir, target_dirs=[pkg_norm] if pkg_norm else None
     )
     gn_repo_rel = pcl.to_repo_path(gn_rel, repo_prefix)
     if not gn_repo_rel:
-        return out
-    target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
+        return
     for ref in dict.fromkeys(["origin/main", "HEAD~1", eff_base, "HEAD"]):
         if not ref:
             continue
@@ -614,52 +1161,29 @@ def get_orig_gn_visibility_scopes(workdir, pkg_path, change_base=None):
             )
         except Exception:
             continue
-        raw_above, _ = pcl.split_sentinel(gn_src)
-        above_sentinel = re.sub(r"#[^\n]*", "", raw_above)
-        tmpl_vis_map = {}
-        target_blocks = []
-        for m in target_re.finditer(above_sentinel):
-            tmpl_kind, tname = m.group(1), m.group(2)
-            close_idx = pcl.find_closing_delim(
-                above_sentinel, m.end() - 1, "{", "}"
-            )
-            tbody = above_sentinel[m.end() : close_idx]
-            if tmpl_kind == "template":
-                if not re.search(r"\bvisibility\s*\+=", tbody):
-                    vm = re.search(r"\bvisibility\s*=\s*\[([^\]]*)\]", tbody)
-                    if vm:
-                        scopes = parse_gn_vis_list(vm.group(1))
-                        if scopes:
-                            tmpl_vis_map[tname] = scopes
+        yield gn_src
+
+
+def get_orig_gn_visibility_scopes(workdir, pkg_path, change_base=None):
+    """Returns {target_name: [(scope_pkg, 'pkg'|'subpackages'), ...]} for targets in pre-migration
+    BUILD.gn (above BAZEL2GN SENTINEL) that had an explicit non-wildcard visibility restriction.
+    """
+    pkg_norm = (pkg_path or "").strip("/")
+    out = {}
+    for gn_src in _iter_orig_gn_sources(workdir, pkg_norm, change_base):
+        target_entries, unrestricted_group_bodies = _parse_gn_file_visibility(
+            gn_src
+        )
+        for _tmpl_kind, tname, _tbody, vis_kind, vis_pats in target_entries:
+            if tname in out or vis_kind != "restricted":
                 continue
-            target_blocks.append((tmpl_kind, tname, tbody))
-        for tmpl_kind, tname, tbody in target_blocks:
-            if tname in out or re.search(r"\bvisibility\s*\+=", tbody):
+            scopes = _parse_gn_vis_patterns(vis_pats, pkg_norm)
+            if not scopes:
                 continue
-            vm = re.search(r"\bvisibility\s*=\s*\[([^\]]*)\]", tbody)
-            scopes = (
-                parse_gn_vis_list(vm.group(1))
-                if vm
-                else tmpl_vis_map.get(tmpl_kind)
-            )
-            if scopes:
-                unrestricted_fwd = False
-                for gm in re.finditer(
-                    r'\bgroup\(\s*"([^"$]+)"\s*\)\s*\{([^{}]*)\}',
-                    above_sentinel,
-                ):
-                    gbody = gm.group(2)
-                    if (
-                        not re.search(r"\btestonly\s*=\s*true\b", gbody)
-                        and not re.search(r"\bvisibility\s*=", gbody)
-                        and re.search(
-                            r'":' + re.escape(tname) + r'(?:\([^)]*\))?"', gbody
-                        )
-                    ):
-                        unrestricted_fwd = True
-                        break
-                if not unrestricted_fwd:
-                    out[tname] = list(scopes)
+            fwd_re = re.compile(r'":' + re.escape(tname) + r'(?:\([^)]*\))?"')
+            if any(fwd_re.search(gbody) for gbody in unrestricted_group_bodies):
+                continue
+            out[tname] = list(scopes)
     return out
 
 
@@ -676,6 +1200,8 @@ _GN_NON_LIBRARY_VIS_RULES = frozenset(
         "python_binary",
         "host_test",
         "host_test_data",
+        "fuchsia_fuzzer_component",
+        "fuchsia_fuzzer_package",
         "fuchsia_unittest_package",
         "fuchsia_test_package",
         "fuchsia_unittest_component",
@@ -727,60 +1253,11 @@ def get_orig_gn_unrestricted_targets(workdir, pkg_path, change_base=None):
     by an unrestricted group), excluding test/package/component leaf rules.
     """
     pkg_norm = (pkg_path or "").strip("/")
-    gn_rel = f"{pkg_norm}/BUILD.gn" if pkg_norm else "BUILD.gn"
-    eff_base = (
-        change_base
-        or os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-        or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
-        or "HEAD"
-    )
-    restricted_map = get_orig_gn_visibility_scopes(
-        workdir, pkg_norm, change_base=change_base
-    )
     unrestricted = set()
-    git_root, repo_prefix = pcl.resolve_git_context(
-        workdir, target_dirs=[pkg_norm] if pkg_norm else None
-    )
-    gn_repo_rel = pcl.to_repo_path(gn_rel, repo_prefix)
-    if not gn_repo_rel:
-        return unrestricted
-    target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
-    for ref in dict.fromkeys(["origin/main", "HEAD~1", eff_base, "HEAD"]):
-        if not ref:
-            continue
-        try:
-            gn_src = subprocess.check_output(
-                ["git", "-C", git_root, "show", f"{ref}:{gn_repo_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            continue
-        raw_above, _ = pcl.split_sentinel(gn_src)
-        above_sentinel = re.sub(r"#[^\n]*", "", raw_above)
-        tmpl_restricted = set()
-        target_blocks = []
-        for m in target_re.finditer(above_sentinel):
-            tmpl_kind, tname = m.group(1), m.group(2)
-            close_idx = pcl.find_closing_delim(
-                above_sentinel, m.end() - 1, "{", "}"
-            )
-            tbody = above_sentinel[m.end() : close_idx]
-            if tmpl_kind == "template":
-                if not re.search(r"\bvisibility\s*\+=", tbody):
-                    vm = re.search(r"\bvisibility\s*=\s*\[([^\]]*)\]", tbody)
-                    if vm:
-                        pats = re.findall(r'"([^"]+)"', vm.group(1))
-                        if (
-                            pats
-                            and "*" not in pats
-                            and "//*" not in pats
-                            and "$" not in vm.group(1)
-                        ):
-                            tmpl_restricted.add(tname)
-                continue
-            target_blocks.append((tmpl_kind, tname, tbody))
-        for tmpl_kind, tname, tbody in target_blocks:
+    non_unrestricted = set()
+    for gn_src in _iter_orig_gn_sources(workdir, pkg_norm, change_base):
+        target_entries, _unrestricted_groups = _parse_gn_file_visibility(gn_src)
+        for tmpl_kind, tname, tbody, vis_kind, _vis_pats in target_entries:
             if tmpl_kind in _GN_NON_LIBRARY_VIS_RULES:
                 continue
             if tmpl_kind == "group" and tname in (
@@ -789,26 +1266,32 @@ def get_orig_gn_unrestricted_targets(workdir, pkg_path, change_base=None):
                 "hermetic_tests",
             ):
                 continue
-            if tname in restricted_map:
+            # Non-SDK fidl() targets (for example test/example protocols under
+            # //sdk/lib or //zircon/system/ulib) are not public SDK library APIs.
+            if tmpl_kind == "fidl":
+                m_cat = re.search(
+                    r'\bsdk_category\s*=\s*(?:"([^"]*)"|([A-Za-z_]\w*))',
+                    tbody,
+                )
+                if not m_cat or (
+                    m_cat.group(1) is not None
+                    and m_cat.group(1) in ("", "excluded")
+                ):
+                    continue
+            # Non-SDK testonly targets are never tree-wide public SDK APIs.
+            if not tmpl_kind.startswith("sdk_") and re.search(
+                r"\btestonly\s*=\s*true\b", tbody
+            ):
                 continue
-            has_plus_eq = bool(re.search(r"\bvisibility\s*\+=", tbody))
-            vm = re.search(r"\bvisibility\s*=\s*\[([^\]]*)\]", tbody)
-            is_unrestricted = False
-            if has_plus_eq:
-                is_unrestricted = True
-            elif vm:
-                pats = re.findall(r'"([^"]+)"', vm.group(1))
-                if "*" in pats or "//*" in pats:
-                    is_unrestricted = True
-            elif tmpl_kind not in tmpl_restricted:
-                is_unrestricted = True
-            if is_unrestricted:
-                unrestricted.add(tname)
+            if vis_kind in ("restricted", "explicit_unknown"):
+                non_unrestricted.add(tname)
                 if tmpl_kind == "zx_library" and tname == "lib" and pkg_norm:
-                    pkg_leaf = os.path.basename(pkg_norm)
-                    if pkg_leaf not in restricted_map:
-                        unrestricted.add(pkg_leaf)
-    return unrestricted - set(restricted_map.keys())
+                    non_unrestricted.add(os.path.basename(pkg_norm))
+                continue
+            unrestricted.add(tname)
+            if tmpl_kind == "zx_library" and tname == "lib" and pkg_norm:
+                unrestricted.add(os.path.basename(pkg_norm))
+    return unrestricted - non_unrestricted
 
 
 def get_preserved_gn_visibility(
@@ -955,6 +1438,7 @@ def recommend_visibility(
     orig_gn_unrestricted_targets=None,
     idk_targets=(),
     package_targets=(),
+    allow_test_bench_rdep_inference=True,
 ):
     pkg_norm = (pkg_path or "").strip("/")
     pkgs = sorted(
@@ -1003,7 +1487,8 @@ def recommend_visibility(
     is_shared_test_bench = not is_pkg_target and (
         is_test_support
         or (
-            target_name is not None
+            allow_test_bench_rdep_inference
+            and target_name is not None
             and target_name not in non_gn_synced_targets
             and has_only_test_or_bench_rdeps(pkgs, pkg_norm)
         )
@@ -1157,6 +1642,84 @@ def _discover_nested_git_dirs(workdir, rel_roots, max_depth=3):
     return repos
 
 
+# Search tracked and untracked non-ignored files matching fixed-string patterns.
+# Queries tracked files separately from untracked files because `git grep
+# --untracked` prunes `.gitignore`-matched directories and silently omits
+# force-tracked (`git add -f`) files inside them.
+def _git_grep_fixed_files(repo, pattern_args, file_globs):
+    matches = set()
+    pargs = list(pattern_args)
+    if not pargs:
+        return False, matches
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "grep", "-l", "--fixed-strings"]
+            + pargs
+            + ["--"]
+            + list(file_globs),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError:
+        return False, matches
+    if proc.returncode not in (0, 1):
+        return False, matches
+    for line in proc.stdout.splitlines():
+        rel = line.strip()
+        if rel:
+            matches.add(rel)
+
+    try:
+        ls_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                repo,
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+            ]
+            + list(file_globs),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        untracked = [
+            line.strip() for line in ls_proc.stdout.splitlines() if line.strip()
+        ]
+    except OSError:
+        untracked = []
+
+    if untracked:
+        terms = []
+        i = 0
+        while i < len(pargs):
+            if pargs[i] == "-e" and i + 1 < len(pargs):
+                terms.append(pargs[i + 1])
+                i += 2
+            else:
+                terms.append(pargs[i])
+                i += 1
+        if terms:
+            for rel in untracked:
+                abs_p = os.path.join(repo, rel)
+                if not os.path.isfile(abs_p):
+                    continue
+                try:
+                    with open(abs_p, encoding="utf-8", errors="ignore") as f:
+                        content = f.read()
+                except OSError:
+                    continue
+                if any(t in content for t in terms):
+                    matches.add(rel)
+
+    return True, matches
+
+
 # Search nested Jiri git sub-repositories (e.g. under third_party/) skipped by root git grep.
 def grep_subrepo_files(workdir, pattern_args, file_globs):
     rel_roots = _subrepo_search_rel_roots(workdir)
@@ -1215,32 +1778,13 @@ def grep_subrepo_files(workdir, pattern_args, file_globs):
             pass
     if not used_rg:
         for sub_repo in _discover_nested_git_dirs(workdir, rel_roots):
-            try:
-                proc = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        sub_repo,
-                        "grep",
-                        "--untracked",
-                        "-l",
-                        "--fixed-strings",
-                    ]
-                    + list(pattern_args)
-                    + ["--"]
-                    + list(file_globs),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-                for line in proc.stdout.splitlines():
-                    if line.strip():
-                        abs_p = os.path.join(sub_repo, line.strip())
-                        if not _is_nested_bazel_workspace_file(workdir, abs_p):
-                            hits.add(abs_p)
-            except OSError:
-                pass
+            _, matched = _git_grep_fixed_files(
+                sub_repo, pattern_args, file_globs
+            )
+            for rel in matched:
+                abs_p = os.path.join(sub_repo, rel)
+                if not _is_nested_bazel_workspace_file(workdir, abs_p):
+                    hits.add(abs_p)
     return hits
 
 
@@ -1252,32 +1796,11 @@ def grep_checkout_files(workdir, pattern_args, file_globs):
     for repo in discover_git_repos(workdir):
         if not os.path.exists(os.path.join(repo, ".git")):
             continue
-        try:
-            proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    repo,
-                    "grep",
-                    "--untracked",
-                    "-l",
-                    "--fixed-strings",
-                ]
-                + list(pattern_args)
-                + ["--"]
-                + list(file_globs),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            for line in proc.stdout.splitlines():
-                if line.strip():
-                    abs_p = os.path.join(repo, line.strip())
-                    if not _is_nested_bazel_workspace_file(workdir, abs_p):
-                        hits.add(abs_p)
-        except OSError:
-            pass
+        _, matched = _git_grep_fixed_files(repo, pattern_args, file_globs)
+        for rel in matched:
+            abs_p = os.path.join(repo, rel)
+            if not _is_nested_bazel_workspace_file(workdir, abs_p):
+                hits.add(abs_p)
     hits.update(grep_subrepo_files(workdir, pattern_args, file_globs))
     return hits
 
@@ -1347,13 +1870,28 @@ def _is_repo_git_dir_writable(repo):
 
 
 def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
-    """Refreshes origin/main at most once per TTL unless PLANTER_SKIP_FETCH is set."""
-    if os.environ.get("PLANTER_SKIP_FETCH", "").strip() not in ("", "0"):
-        return
-    if os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in ("", "0"):
-        return
+    """Refreshes origin/main at most once per TTL unless PLANTER_SKIP_FETCH is set.
+
+    Returns True when origin/main is fresh or was refreshed successfully, else False.
+    """
+    if os.environ.get("PLANTER_SKIP_FETCH", "").strip() not in (
+        "",
+        "0",
+        "false",
+    ):
+        return False
+    if os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in (
+        "",
+        "0",
+        "false",
+    ):
+        return False
     if os.environ.get("PLANTER_AGENT_ROLE", "").strip() == "evolver":
-        return
+        return False
+    force_fetch = os.environ.get("PLANTER_FORCE_FETCH", "").strip() in (
+        "1",
+        "true",
+    )
     stamp_key = hashlib.sha256(
         os.path.abspath(repo).encode("utf-8")
     ).hexdigest()[:16]
@@ -1361,18 +1899,19 @@ def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
         tempfile.gettempdir(), f"planter-origin-main-fetch-{stamp_key}.stamp"
     )
     now = int(time.time())
-    try:
-        if os.path.isfile(stamp_path):
-            if time.time() - os.path.getmtime(stamp_path) < ttl_secs:
-                return
-            with open(stamp_path, encoding="utf-8") as sf:
-                parts = sf.read().strip().split()
-            if parts and (now - int(parts[0])) < ttl_secs:
-                return
-    except (OSError, ValueError):
-        pass
+    if not force_fetch:
+        try:
+            if os.path.isfile(stamp_path):
+                if time.time() - os.path.getmtime(stamp_path) < ttl_secs:
+                    return True
+                with open(stamp_path, encoding="utf-8") as sf:
+                    parts = sf.read().strip().split()
+                if parts and (now - int(parts[0])) < ttl_secs:
+                    return True
+        except (OSError, ValueError):
+            pass
     if not _is_repo_git_dir_writable(repo):
-        return
+        return False
 
     fetch_ok = False
     try:
@@ -1393,7 +1932,7 @@ def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=fetch_env,
-            timeout=30,
+            timeout=90,
             check=False,
         )
         fetch_ok = proc.returncode == 0
@@ -1421,6 +1960,7 @@ def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
                 sf.write(f"{now} {sha}".strip() + "\n")
         except OSError:
             pass
+    return fetch_ok
 
 
 def is_subrepo_origin_main_stale(workdir, sub_rel):
@@ -1612,25 +2152,15 @@ def discover_referencing_build_files(
             continue
         if refresh_origin_main:
             maybe_refresh_repo_origin_main(repo)
-        grep_cmd = (
-            ["git", "-C", repo, "grep", "--untracked", "-l", "--fixed-strings"]
-            + pattern_args
-            + ["--", "*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"]
+        ran, matched = _git_grep_fixed_files(
+            repo,
+            pattern_args,
+            ("*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"),
         )
-        try:
-            proc = subprocess.run(
-                grep_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            if proc.returncode in (0, 1):
-                used_git_grep = True
-            for line in proc.stdout.splitlines():
-                if line.strip():
-                    found.add(os.path.join(repo, line.strip()))
-        except OSError:
-            pass
+        if ran:
+            used_git_grep = True
+        for rel in matched:
+            found.add(os.path.join(repo, rel))
 
         if origin_main_sources is not None:
             # Also search origin/main so callers added upstream in a
@@ -1918,11 +2448,39 @@ def _blank_inner_group(m):
     return m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3)
 
 
+# Blank Starlark `.bzl` top-level `visibility(...)` load-visibility calls while
+# preserving character offsets and line breaks.
+def _strip_bzl_visibility_calls(text):
+    if "visibility" not in text:
+        return text
+    out = []
+    pos = 0
+    n = len(text)
+    for m in _BZL_VISIBILITY_CALL_OPEN_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        open_paren = m.end() - 1
+        close_paren = pcl.find_closing_delim(text, open_paren, "(", ")")
+        if (
+            close_paren <= open_paren
+            or close_paren >= n
+            or text[close_paren] != ")"
+        ):
+            continue
+        out.append(text[pos : m.start()])
+        out.append(re.sub(r"[^\n]", " ", text[m.start() : close_paren + 1]))
+        pos = close_paren + 1
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def strip_non_dep_lists(no_comments, is_gn):
     """Replaces non-dependency attributes/constructs with spaces while preserving offsets."""
     stripped = _NON_DEP_LIST_RE.sub(_blank_match, no_comments)
     if not is_gn:
-        return stripped
+        return _strip_bzl_visibility_calls(stripped)
     stripped = _GN_TARGET_DECL_HEADER_RE.sub(_blank_inner_group, stripped)
     stripped = _GN_SCALAR_NAME_ATTR_RE.sub(_blank_inner_group, stripped)
     stripped = _GN_NON_DEP_VAR_RE.sub(_blank_match, stripped)
@@ -2830,6 +3388,7 @@ def parse_package_bazel_targets(tree, src_lines):
     package_targets = set()
     non_gn_synced_targets = set()
     test_rule_targets = set()
+    private_test_targets = set()
     testonly_targets = set()
     shard_targets = set()
     idk_targets = set()
@@ -2895,6 +3454,9 @@ def parse_package_bazel_targets(tree, src_lines):
                 package_targets.add(tname)
             if func in BAZEL_GN_SYNCED_TEST_RULES:
                 test_rule_targets.add(tname)
+            if is_private_only_test_rule(func):
+                private_test_targets.add(tname)
+                test_rule_targets.add(tname)
             if func in BAZEL_NON_GN_SYNCED_RULES:
                 non_gn_synced_targets.add(tname)
                 test_rule_targets.add(tname)
@@ -2919,6 +3481,7 @@ def parse_package_bazel_targets(tree, src_lines):
         "package_targets": package_targets,
         "non_gn_synced_targets": non_gn_synced_targets,
         "test_rule_targets": test_rule_targets,
+        "private_test_targets": private_test_targets,
         "testonly_targets": testonly_targets,
         "shard_targets": shard_targets,
         "idk_targets": idk_targets,
@@ -2948,6 +3511,283 @@ def get_gn_shard_targets(workdir, pkg_path):
     }
 
 
+# Collect Bazel targets whose absolute GN labels are hard-coded inside exported (non-`_`)
+# `template(...)` blocks of non-vendor, non-verification `.gni` files. GN evaluates visibility
+# against the invoking `BUILD.gn`'s package, so callers anywhere in the repository that import
+# the `.gni` template need visibility to these targets.
+def _collect_gni_template_injected_targets(
+    gni_template_map,
+    bazel_targets,
+    default_target,
+    non_gn_synced_targets,
+    test_rule_targets,
+    shard_targets,
+    idk_targets,
+    gn_only_targets,
+    gn_nonconvertible_targets,
+    gn_forwarding_groups,
+):
+    injected = set()
+    for gni_lbl, (
+        _t_names,
+        _v_names,
+        scoped_matches,
+    ) in gni_template_map.items():
+        g_rel = (
+            gni_lbl[2:].strip("/")
+            if gni_lbl.startswith("//")
+            else gni_lbl.strip("/")
+        )
+        if is_any_vendor_pkg(g_rel) or "verification" in os.path.basename(
+            g_rel
+        ):
+            continue
+        for enc_tmpls, _enc_vars, m_obj in scoped_matches:
+            # In GN, `_`-prefixed template names are private to the defining `.gni` file.
+            if not any(not t.startswith("_") for t in enc_tmpls):
+                continue
+            # Ignore label removals such as `deps -= [ "//pkg:target" ]`.
+            prefix_ctx = m_obj.string[
+                max(0, m_obj.start() - 1000) : m_obj.start()
+            ]
+            if re.search(r"-=\s*(?:\[[^\]]*)?$", prefix_ctx):
+                continue
+            sub = m_obj.group(1) or default_target
+            if (
+                sub in ("__pkg__", "__subpackages__")
+                or sub in gn_forwarding_groups
+            ):
+                continue
+            owner = owning_bazel_target(
+                sub,
+                bazel_targets,
+                default_target,
+                non_gn_synced_targets,
+                test_rule_targets,
+                shard_targets=shard_targets,
+            )
+            if (
+                owner is None
+                and sub == default_target
+                and len(bazel_targets) == 1
+            ):
+                owner = bazel_targets[0]
+            if owner is None or is_idk_generated_ref(sub, owner, idk_targets):
+                continue
+            if sub in gn_only_targets and sub not in bazel_targets:
+                continue
+            if (
+                sub in non_gn_synced_targets
+                or sub in gn_nonconvertible_targets
+                or owner in non_gn_synced_targets
+                or owner in gn_nonconvertible_targets
+            ):
+                continue
+            injected.add(owner)
+    return injected
+
+
+# Replace GN string literal contents with spaces of equal length so bracket,
+# brace, and identifier scans preserve exact offsets without matching inside
+# quoted strings.
+def _blank_gn_string_contents(text):
+    return re.sub(
+        r'"(?:\\.|[^"\\])*"',
+        lambda m: '"' + (" " * (len(m.group(0)) - 2)) + '"',
+        text,
+    )
+
+
+# Parse GN `foreach(iter_var, list_expr) { body }` blocks once per build file so
+# bare package labels in list variables can be mapped accurately to subtargets.
+def _parse_gn_foreach_context(text):
+    blanked = _blank_gn_string_contents(text)
+    foreach_blocks = []
+    for fm in re.finditer(r"\bforeach\s*(\()\s*([A-Za-z_]\w*)\s*,", blanked):
+        open_paren = fm.start(1)
+        iter_var = fm.group(2)
+        close_paren = pcl.find_closing_delim(blanked, open_paren, "(", ")")
+        if close_paren >= len(blanked):
+            continue
+        m_brace = re.match(r"\s*\{", blanked[close_paren + 1 :])
+        if not m_brace:
+            continue
+        open_brace = close_paren + 1 + m_brace.end() - 1
+        close_brace = pcl.find_closing_delim(blanked, open_brace, "{", "}")
+        if close_brace >= len(blanked):
+            continue
+        list_expr_start = fm.end()
+        list_expr_blanked = blanked[list_expr_start:close_paren]
+        body_raw = text[open_brace + 1 : close_brace]
+        body_blanked = blanked[open_brace + 1 : close_brace]
+        iv = re.escape(iter_var)
+        subs = list(
+            dict.fromkeys(
+                re.findall(
+                    r'"(?:\$'
+                    + iv
+                    + r"|\$\{"
+                    + iv
+                    + r'\}):([A-Za-z0-9_.+/-]+)(?:\([^)]*\))?"',
+                    body_raw,
+                )
+            )
+        )
+        has_bare_use = bool(
+            re.search(
+                r'"(?:\$' + iv + r"|\$\{" + iv + r'\})(?:\([^)]*\))?"',
+                body_raw,
+            )
+            or re.search(
+                r"(?:[\[,]\s*|(?:\+?=)\s*)\b" + iv + r"\b\s*(?:[\],]|$)",
+                body_blanked,
+                re.M,
+            )
+        )
+        foreach_blocks.append(
+            (
+                iter_var,
+                list_expr_start,
+                close_paren,
+                list_expr_blanked,
+                subs,
+                has_bare_use,
+            )
+        )
+    return blanked, foreach_blocks
+
+
+# Return True when GN list variable `var_name` is referenced directly outside
+# its own assignments, `foreach` list headers, field accesses, `defined(...)`,
+# and equality comparisons.
+def _gn_var_has_direct_use(blanked, foreach_blocks, var_name):
+    header_spans = [(fe[1], fe[2]) for fe in foreach_blocks]
+    for occ in re.finditer(r"\b" + re.escape(var_name) + r"\b", blanked):
+        start, end = occ.start(), occ.end()
+        if any(hs <= start < he for hs, he in header_spans):
+            continue
+        if start > 0 and blanked[start - 1] == ".":
+            continue
+        if re.search(r"\bdefined\s*\(\s*$", blanked[:start]):
+            continue
+        if re.match(r"\s*(?:\+|-)?=(?!=)", blanked[end:]):
+            continue
+        if re.match(r"\s*[!=]=", blanked[end:]):
+            continue
+        if re.search(r"[!=]=\s*$", blanked[:start]):
+            continue
+        return True
+    return False
+
+
+# Resolve subtarget names for a GN list variable `var_name` using `foreach`
+# interpolations and direct uses in `ctx`.
+def _resolve_gn_var_subs(ctx, var_name, default_target):
+    blanked, foreach_blocks = ctx
+    matched_subs = []
+    has_bare = False
+    found_foreach = False
+    var_re = re.compile(r"\b" + re.escape(var_name) + r"\b")
+    for _, _, _, list_expr_blanked, subs, has_bare_use in foreach_blocks:
+        if not var_re.search(list_expr_blanked):
+            continue
+        found_foreach = True
+        for s in subs:
+            if s not in matched_subs:
+                matched_subs.append(s)
+        if has_bare_use:
+            has_bare = True
+    if not found_foreach:
+        return [default_target]
+    if (
+        has_bare
+        or not matched_subs
+        or _gn_var_has_direct_use(blanked, foreach_blocks, var_name)
+    ):
+        if default_target not in matched_subs:
+            matched_subs.append(default_target)
+    return matched_subs
+
+
+# Find the index of the `[` opening the list literal immediately enclosing `pos`.
+def _find_enclosing_gn_list_open(blanked, pos):
+    bracket_depth = 0
+    brace_depth = 0
+    for idx in range(pos - 1, -1, -1):
+        ch = blanked[idx]
+        if ch == "}":
+            brace_depth += 1
+        elif ch == "{":
+            if brace_depth == 0:
+                return -1
+            brace_depth -= 1
+        elif ch == "]":
+            bracket_depth += 1
+        elif ch == "[":
+            if bracket_depth == 0 and brace_depth == 0:
+                return idx
+            if bracket_depth > 0:
+                bracket_depth -= 1
+    return -1
+
+
+# Expand a bare GN package label match (no explicit `:target` suffix) into the
+# target name(s) it actually references, preserving `default_target` whenever
+# the label (or its enclosing list variable) is used directly in addition to
+# any `foreach` `:subtarget` interpolation.
+def _expand_gn_bare_label_subs(text, ctx, pos, default_target):
+    blanked, foreach_blocks = ctx
+    for _, list_start, list_end, _, subs, has_bare_use in foreach_blocks:
+        if list_start <= pos < list_end:
+            out = list(subs)
+            if (has_bare_use or not out) and default_target not in out:
+                out.append(default_target)
+            return out
+    open_bracket = _find_enclosing_gn_list_open(blanked, pos)
+    if open_bracket >= 0:
+        m_lhs = re.search(
+            r"([A-Za-z_]\w*)\s*(?:\+|-)?=\s*(?:[^;{}\n]*\+\s*)?$",
+            blanked[:open_bracket],
+        )
+        if m_lhs:
+            lhs_var = m_lhs.group(1)
+            if lhs_var in GN_TARGET_PARAM_VARS:
+                return [default_target]
+            return _resolve_gn_var_subs(ctx, lhs_var, default_target)
+        return [default_target]
+    m_scalar = re.search(r"([A-Za-z_]\w*)\s*=\s*$", blanked[:pos])
+    if m_scalar:
+        scalar_var = m_scalar.group(1)
+        if scalar_var not in GN_TARGET_PARAM_VARS:
+            sv = re.escape(scalar_var)
+            scalar_subs = list(
+                dict.fromkeys(
+                    re.findall(
+                        r'"(?:\$'
+                        + sv
+                        + r"|\$\{"
+                        + sv
+                        + r'\}):([A-Za-z0-9_.+/-]+)(?:\([^)]*\))?"',
+                        text,
+                    )
+                )
+            )
+            if scalar_subs:
+                has_bare_scalar = bool(
+                    re.search(
+                        r'"(?:\$' + sv + r"|\$\{" + sv + r'\})(?:\([^)]*\))?"',
+                        text,
+                    )
+                    or _gn_var_has_direct_use(
+                        blanked, foreach_blocks, scalar_var
+                    )
+                )
+                if has_bare_scalar and default_target not in scalar_subs:
+                    scalar_subs.append(default_target)
+                return scalar_subs
+    return [default_target]
+
+
 def compute_package_rdeps(
     workdir,
     pkg_path,
@@ -2965,6 +3805,8 @@ def compute_package_rdeps(
     importer_cache=None,
     grep_cache=None,
     shard_targets=(),
+    private_test_targets=(),
+    gni_template_injected_targets_out=None,
 ):
     """Computes package-level and per-target reverse dependencies across the checkout."""
     pkg_norm = (pkg_path or "").strip("/")
@@ -3125,9 +3967,11 @@ def compute_package_rdeps(
         for fp, (_, strp) in list(file_cache.items()):
             if pkg_prefix not in strp:
                 continue
-            g_rel = os.path.relpath(fp, workdir).strip("/")
-            if not g_rel.endswith(".gni") or is_visibility_allowlist_file(
-                g_rel
+            g_rel = os.path.relpath(fp, workdir).replace("\\", "/").strip("/")
+            if (
+                not g_rel.endswith(".gni")
+                or is_visibility_allowlist_file(g_rel)
+                or g_rel == "build/fuzzing/fuzzer_packages.gni"
             ):
                 continue
             m_list = list(label_re.finditer(strp))
@@ -3153,36 +3997,29 @@ def compute_package_rdeps(
                 if not os.path.exists(os.path.join(repo, ".git")):
                     continue
                 is_upstream_only = get_upstream_only_file_filter(repo)
-                for g_cmd, is_om in (
-                    (
-                        [
-                            "git",
-                            "-C",
-                            repo,
-                            "grep",
-                            "--untracked",
-                            "-l",
-                            "--fixed-strings",
-                        ]
-                        + gni_pat_args
-                        + ["--", "*BUILD.gn", "*.gni"],
-                        False,
-                    ),
-                    (
+                _, wt_matched = _git_grep_fixed_files(
+                    repo, gni_pat_args, ("*BUILD.gn", "*.gni")
+                )
+                om_lines = []
+                try:
+                    proc = subprocess.run(
                         ["git", "-C", repo, "grep", "-l", "--fixed-strings"]
                         + gni_pat_args
                         + ["origin/main", "--", "*BUILD.gn", "*.gni"],
-                        True,
-                    ),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    om_lines = proc.stdout.splitlines()
+                except Exception:
+                    pass
+                for lines, is_om in (
+                    (sorted(wt_matched), False),
+                    (om_lines, True),
                 ):
                     try:
-                        proc = subprocess.run(
-                            g_cmd,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                            text=True,
-                        )
-                        for line in proc.stdout.splitlines():
+                        for line in lines:
                             s = line.strip()
                             if not s:
                                 continue
@@ -3250,6 +4087,21 @@ def compute_package_rdeps(
         return out
 
     gni_template_map = collect_gni_template_matches(abs_label_re)
+    if gni_template_injected_targets_out is not None:
+        gni_template_injected_targets_out.update(
+            _collect_gni_template_injected_targets(
+                gni_template_map,
+                bazel_targets,
+                default_target,
+                non_gn_synced_targets,
+                test_rule_targets,
+                shard_targets,
+                idk_targets,
+                gn_only_targets,
+                gn_nonconvertible_targets,
+                gn_forwarding_groups,
+            )
+        )
 
     # Iterate through all build files (BUILD.gn, BUILD.bazel, *.gni, *.bzl) across the
     # repository that were pre-matched in `file_cache` as referencing `//{pkg_norm}`.
@@ -3385,20 +4237,42 @@ def compute_package_rdeps(
             visibility_only_packages.add(caller_pkg)
             continue
 
-        interp_gn_subs = (
-            re.findall(
-                r'"\$\{?[A-Za-z_]\w*\}?:([A-Za-z0-9_.+/-]+)(?:\([^)]*\))?"',
-                stripped,
-            )
-            if rel.endswith((".gn", ".gni"))
-            else []
+        is_gn_file = rel.endswith((".gn", ".gni"))
+        gn_foreach_ctx = (
+            _parse_gn_foreach_context(stripped) if is_gn_file else None
         )
+        gni_foreach_ctx_cache = {}
         expanded_subs = []
         for m in dep_matches:
             if m.group(1):
                 expanded_subs.append((m.group(1), m))
-            elif interp_gn_subs:
-                for isub in interp_gn_subs:
+            elif is_gn_file:
+                trig = gni_call_trigger.get(id(m))
+                if trig and trig[2]:
+                    subs_for_m = []
+                    for v_name in sorted(trig[2]):
+                        for s in _resolve_gn_var_subs(
+                            gn_foreach_ctx, v_name, default_target
+                        ):
+                            if s not in subs_for_m:
+                                subs_for_m.append(s)
+                elif m.string is stripped:
+                    subs_for_m = _expand_gn_bare_label_subs(
+                        stripped, gn_foreach_ctx, m.start(), default_target
+                    )
+                else:
+                    src_key = id(m.string)
+                    if src_key not in gni_foreach_ctx_cache:
+                        gni_foreach_ctx_cache[
+                            src_key
+                        ] = _parse_gn_foreach_context(m.string)
+                    subs_for_m = _expand_gn_bare_label_subs(
+                        m.string,
+                        gni_foreach_ctx_cache[src_key],
+                        m.start(),
+                        default_target,
+                    )
+                for isub in subs_for_m:
                     expanded_subs.append((isub, m))
             else:
                 expanded_subs.append((default_target, m))
@@ -3463,18 +4337,38 @@ def compute_package_rdeps(
                     excluded_gn_only_out.add(f"//{caller_pkg} (:{sub})")
                 gn_only_ref_packages.add(caller_pkg)
                 continue
+            # Discoverable Bazel test rules/macros (such as `fuzzer_package()`,
+            # `fx_test()`, `fx_unittest_package()`, and `host_*_test()`) must stay
+            # private per shac's `bazel_no_test_visibility`. When synced to GN via
+            # `bazel2gn`, omitting `visibility` leaves the generated GN target
+            # unrestricted, so GN-only callers never require Bazel visibility.
+            if rel.endswith((".gn", ".gni")) and (
+                sub in private_test_targets or owner in private_test_targets
+            ):
+                if excluded_gn_only_out is not None:
+                    excluded_gn_only_out.add(f"//{caller_pkg} (:{sub})")
+                gn_only_ref_packages.add(caller_pkg)
+                continue
             # `caller_pkg` is the package directory of the referencing build file.
             # If the referencing file lives directly in a top-level SDK allowlist package
             # ("build/sdk" or "sdk/fidl"), it references this target as part of an IDK
             # collection allowlist or group (e.g. partner_idk_versioned_shared_libraries).
             # Bazel IDK atom rules and GN templates automatically inject visibility to these
             # top-level collection targets, so the migrated target does not need to explicitly
-            # grant them visibility in BUILD.bazel. Classifying them as `gn_only_ref_packages`
+            # grant them visibility in BUILD.bazel. Similarly,
+            # `build/fuzzing/fuzzer_packages.gni` lists GN `fuchsia_fuzzer_package`
+            # `<name>_package` targets for ClusterFuzz assembly overrides evaluated in
+            # `//build/assembly/overrides:*`, to which `fuchsia_fuzzer_package.gni` already
+            # grants visibility automatically. Classifying them as `gn_only_ref_packages`
             # prevents the audit and rdep discovery from expecting redundant visibility entries.
             # Note: This only checks exact top-level package roots; legitimate library consumers
             # in subdirectories (such as "sdk/lib/..." or "sdk/fidl/...") are NOT excluded and
             # are tracked as true reverse dependencies.
-            if caller_pkg in ("build/sdk", "sdk/fidl"):
+            if (
+                caller_pkg in ("build/sdk", "sdk/fidl")
+                or rel.replace("\\", "/").strip("/")
+                == "build/fuzzing/fuzzer_packages.gni"
+            ):
                 if excluded_gn_only_out is not None:
                     excluded_gn_only_out.add(f"//{caller_pkg} (:{sub})")
                 gn_only_ref_packages.add(caller_pkg)

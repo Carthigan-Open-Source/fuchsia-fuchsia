@@ -27,8 +27,9 @@ set -euo pipefail
 #    forwarded targets also do not count as newly added substitutes for other
 #    removed dependencies), GN groups replacing a migrated GN test target with
 #    `bazel_test_suite` and/or `<package_name>-gn`, `test_deps`-only entries on
-#    targets that no longer set `with_unit_tests`, and incompatible
-#    `host_test_data` vs. compiled target pairs are exempt.
+#    targets that no longer set `with_unit_tests`, `driver_bind_rules` targets
+#    moved from compiled targets to companion component targets, and incompatible
+#    `host_test_data` / `driver_bind_rules` vs. compiled target pairs are exempt.
 # 2. dep_link_settings_dropped (error): a removed dependency carries
 #    dependent-affecting link settings (public_configs, all_dependent_configs,
 #    libs on non-shared targets, complete_static_lib; target-local ldflags and
@@ -50,7 +51,9 @@ set -euo pipefail
 #    package depends on anymore (e.g. an unused test_deps entry).
 # 5. unexpected_rust_dep_added (error): a migrated Rust target adds an external
 #    crate dependency absent from the base BUILD.gn and unreferenced in the
-#    target's .rs source files, which fails under `-D unused-crate-dependencies`.
+#    target's .rs source files, which fails under `-D unused-crate-dependencies`
+#    (non-crate component manifest shard targets such as `expect_includes`,
+#    `cml_shard`, and `fx_runner_shard` carried via `aspect_hints` are exempt).
 # 6. dangling_local_gn_dep (error): a target in the modified BUILD.gn (such as
 #    `group("tests")`) still depends on a package-local label `:<name>` that no
 #    longer exists in BUILD.gn (for example an implicit `<bind>_test` /
@@ -139,11 +142,16 @@ NO_PUBLIC_FORWARDING_TEMPLATES = GN_TEST_TEMPLATES | {
     "vulkan_executable",
     "vulkan_test",
     "icu_executable",
+    "loadable_module",
+    "cc_fuzzer",
     "cpp_fuzzer",
+    "fuchsia_cc_fuzzer",
     "fuchsia_library_fuzzer",
     "host_library_fuzzer",
     "fuchsia_cc_driver",
+    "fuchsia_rust_driver",
     "fuchsia_cc_dso",
+    "fuchsia_rust_dso",
     "rustc_binary",
     "icu_rustc_binary",
     "rustc_fuzzer",
@@ -1315,6 +1323,7 @@ _FILE_STAGING_TEMPLATES = (
     "resource_group",
     "resource_tree",
 )
+_DRIVER_BIND_TEMPLATES = ("driver_bind_rules",)
 
 
 # Filter added dependencies to compatible non-test GN targets in the same package
@@ -1333,10 +1342,14 @@ def non_test_substitutes(added_labels, dep_pkg, removed_info=None):
         ):
             continue
         # File-staging targets (`host_test_data`, `resource`, `resource_group`,
-        # `resource_tree`) never substitute for compiled library/binary targets
-        # (or vice versa).
+        # `resource_tree`) and driver bind bytecode targets (`driver_bind_rules`)
+        # never substitute for compiled library/binary targets or each other.
         if (removed_tmpl in _FILE_STAGING_TEMPLATES) != (
             cand_tmpl in _FILE_STAGING_TEMPLATES
+        ):
+            continue
+        if (removed_tmpl in _DRIVER_BIND_TEMPLATES) != (
+            cand_tmpl in _DRIVER_BIND_TEMPLATES
         ):
             continue
         out.append(cand)
@@ -2041,6 +2054,85 @@ def target_uses_rust_dep(pkg, new_t, label):
     )
 
 
+MANIFEST_SHARD_RULES = frozenset(
+    {
+        "expect_includes",
+        "cml_shard",
+        "fx_runner_shard",
+    }
+)
+_MANIFEST_METADATA_KEYS_RE = re.compile(
+    r"\b(?:cmc_expected_includes_cml|test_component_manifest_cml)\s*\+?="
+)
+_manifest_shard_cache = {}
+
+
+# Return True when `label` resolves to a component manifest-shard / metadata target
+# (`expect_includes`, `cml_shard`, `fx_runner_shard`, a pure forwarding group/alias
+# over them, or a metadata-only manifest shard GN group). Such targets are carried
+# via Bazel `aspect_hints` (mapped to GN `deps` by bazel2gn) and never produce a
+# Rust crate for `-D unused-crate-dependencies`.
+def is_manifest_shard_dep(label, seen=()):
+    if label in _manifest_shard_cache:
+        return _manifest_shard_cache[label]
+    if not label or label in seen or len(seen) >= 6:
+        return False
+    dep_pkg, t_name = split(label)
+    next_seen = seen + (label,)
+    result = False
+
+    info, _ = resolve(label, now=True)
+    if info:
+        if info["tmpl"] in MANIFEST_SHARD_RULES:
+            result = True
+        elif info["forwarding_group"]:
+            direct = info["public_deps"] | info["deps"]
+            if direct and all(
+                is_manifest_shard_dep(d, next_seen) for d in sorted(direct)
+            ):
+                result = True
+        elif info["tmpl"] == "group" and not info["link"]:
+            gn_rel_dep = f"{dep_pkg}/BUILD.gn"
+            text_dep, targets_dep = parsed(gn_rel_dep, "new")
+            if text_dep is None:
+                text_dep, targets_dep = parsed(gn_rel_dep, "old")
+            t_dep = targets_dep.get(t_name)
+            if t_dep:
+                t_body = "\n".join(t_dep["bodies"])
+                all_direct = (
+                    set().union(*gn_deps(t_dep, dep_pkg).values()) if t_dep else set()
+                )
+                if _MANIFEST_METADATA_KEYS_RE.search(t_body) and all(
+                    is_manifest_shard_dep(d, next_seen) for d in sorted(all_direct)
+                ):
+                    result = True
+
+    if not result:
+        bzl_text = new_text(f"{dep_pkg}/BUILD.bazel")
+        if bzl_text:
+            code = gn_code(bzl_text)
+            for m in re.finditer(r"(?m)^\s*([A-Za-z_]\w*)\s*\(", code):
+                rule_kind = m.group(1)
+                p_open = m.end() - 1
+                body = code[p_open + 1 : closing(code, p_open)]
+                nm = re.search(r'(?<![\w.])name\s*=\s*"([^"]+)"', body)
+                if not nm or nm.group(1) != t_name:
+                    continue
+                if rule_kind in MANIFEST_SHARD_RULES:
+                    result = True
+                elif rule_kind == "alias":
+                    am = re.search(r'(?<![\w.])actual\s*=\s*"([^"]+)"', body)
+                    if am:
+                        act = normalize(am.group(1), dep_pkg)
+                        if act:
+                            result = is_manifest_shard_dep(act, next_seen)
+                break
+
+    if not seen:
+        _manifest_shard_cache[label] = result
+    return result
+
+
 # Collect active labels reached from `label` through pure GN forwarding groups.
 def forwarded_active_labels(label, active_set, seen=()):
     if label in seen or len(seen) >= 6:
@@ -2543,12 +2635,17 @@ for pkg in sorted(candidate_dirs):
                     re.S,
                 ):
                     continue
-            # A file-staging `resource` / `resource_group` / `host_test_data` dependency moved
-            # from a compiled binary/test target to its companion component/package target in
-            # the same package (because Bazel binary rules reject resource groups) is preserved.
+            # A file-staging (`resource` / `resource_group` / `resource_tree` /
+            # `host_test_data`) or `driver_bind_rules` dependency moved from a compiled
+            # library/driver/binary/test target to its companion component/package target
+            # in the same package (because Bazel compiled rules reject non-code resource
+            # and bind-bytecode targets) is preserved.
             if (
                 info
-                and info["tmpl"] in _FILE_STAGING_TEMPLATES
+                and (
+                    info["tmpl"] in _FILE_STAGING_TEMPLATES
+                    or info["tmpl"] in _DRIVER_BIND_TEMPLATES
+                )
                 and label in package_now
             ):
                 continue
@@ -2746,6 +2843,7 @@ for pkg in sorted(candidate_dirs):
                 or label in implicit_rust_deps
                 or dep_pkg.startswith("sdk/categories")
                 or label in reported_extra
+                or is_manifest_shard_dep(label)
                 or target_uses_rust_dep(pkg, new_t, label)
             ):
                 continue

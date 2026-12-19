@@ -2,15 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package("element_launcher") {
-  package_name = "element_launcher"
-
-  deps = [
-    ":element_launcher_component",
-    ":element_launcher_component_manifest",
-  ]
+# Kept in GN because //src/session/bin still depends on this package.
+bazel_fuchsia_package("element_launcher") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {

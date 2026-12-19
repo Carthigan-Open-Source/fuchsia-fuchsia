@@ -19,15 +19,11 @@ class _FakeMetricsProcessor(trace_metrics.MetricsProcessor):
 
     def __init__(
         self,
-        event_patterns: set[str] | None = None,
-        category_names: set[str] | None = None,
+        event_filter: trace_importing.EventFilter = trace_importing.ALL_EVENTS,
         name: str = "fake",
         freeform_filename: str | None = None,
     ) -> None:
-        self._event_patterns = (
-            {r".*"} if event_patterns is None else event_patterns
-        )
-        self._category_names = category_names or set()
+        self._event_filter = event_filter
         self._name = name
         self._freeform_filename = freeform_filename or name
         self.models: list[trace_model.Model] = []
@@ -38,12 +34,8 @@ class _FakeMetricsProcessor(trace_metrics.MetricsProcessor):
         return self._name
 
     @property
-    def event_patterns(self) -> set[str]:
-        return self._event_patterns
-
-    @property
-    def category_names(self) -> set[str]:
-        return self._category_names
+    def event_filter(self) -> trace_importing.EventFilter:
+        return self._event_filter
 
     def process_metrics_with_fxt(
         self, fxt_path: str
@@ -147,36 +139,42 @@ class ProcessTraceTest(unittest.TestCase):
 
         self.assertEqual(processor.events, [f"fxt:{self.trace_path}", "import"])
 
-    def test_category_names(self) -> None:
-        """Tests the trace is loaded with the processors' categories."""
+    def test_event_filter_union(self) -> None:
+        """Tests the trace is loaded with the OR-union of processor filters."""
         trace_metrics_processing.process_trace(
             self.trace_path,
             [
-                _FakeMetricsProcessor({"Suspend.*"}, {"kernel:sched"}, "a"),
-                _FakeMetricsProcessor(set(), {"gfx", "kernel:sched"}, "b"),
+                _FakeMetricsProcessor(
+                    trace_importing.EventFilter(
+                        name_patterns=frozenset({"Suspend.*"}),
+                        categories=frozenset({"kernel:sched"}),
+                    ),
+                    name="a",
+                ),
+                _FakeMetricsProcessor(
+                    trace_importing.EventFilter.from_categories(
+                        {"gfx", "kernel:sched"}
+                    ),
+                    name="b",
+                ),
             ],
         )
 
         self.mock_import.assert_called_once_with(
             self.trace_path,
-            patterns={"Suspend.*"},
-            categories={"gfx", "kernel:sched"},
+            event_filter=trace_importing.EventFilter(
+                name_patterns=frozenset({"Suspend.*"}),
+                categories=frozenset({"gfx", "kernel:sched"}),
+            ),
         )
 
-    def test_all_events_pattern_ignores_category_names(self) -> None:
-        """Tests no categories are passed when r".*" selects every event."""
-        trace_metrics_processing.process_trace(
-            self.trace_path,
-            [
-                _FakeMetricsProcessor({r".*"}, name="a"),
-                _FakeMetricsProcessor(set(), {"gfx"}, "b"),
-            ],
-        )
+    def test_empty_processors_uses_no_events_filter(self) -> None:
+        """Tests an empty processor list loads with NO_EVENTS."""
+        trace_metrics_processing.process_trace(self.trace_path, [])
 
         self.mock_import.assert_called_once_with(
             self.trace_path,
-            patterns={r".*"},
-            categories=set(),
+            event_filter=trace_importing.NO_EVENTS,
         )
 
     def test_duplicate_processor_names(self) -> None:

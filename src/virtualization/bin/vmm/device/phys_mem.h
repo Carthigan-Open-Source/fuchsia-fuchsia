@@ -40,11 +40,9 @@ struct GuestMemoryRegion {
 class PhysMem {
  public:
   // Initializes this PhysMem object with all of guest memory mapped into a child VMAR.
-  // |vmo| must be a valid handle.
   zx_status_t Init(zx::vmo vmo);
 
   // Initializes this PhysMem object with only valid guest memory regions mapped into a child VMAR.
-  // |vmo| must be a valid handle.
   zx_status_t Init(const std::vector<GuestMemoryRegion>& guest_mem, zx::vmo vmo);
 
   ~PhysMem();

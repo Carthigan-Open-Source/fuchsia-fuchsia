@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <optional>
+
 #include <fbl/auto_lock.h>
 #include <usb/request-fidl.h>
 #include <usb/usb-request.h>
@@ -17,6 +19,19 @@
 #include "src/devices/usb/drivers/usb-virtual-bus/usb-virtual-bus.h"
 
 namespace usb_virtual_bus {
+
+UsbVirtualHost::~UsbVirtualHost() { CancelPendingControls(ZX_ERR_IO_NOT_PRESENT); }
+
+void UsbVirtualHost::CancelPendingControls(zx_status_t status) {
+  std::map<uint64_t, ControlCompleter::Async> pending;
+  {
+    fbl::AutoLock lock(&pending_controls_->lock);
+    pending.swap(pending_controls_->pending);
+  }
+  for (auto& [id, completer] : pending) {
+    completer.Reply(zx::error(status));
+  }
+}
 
 void UsbVirtualHost::on_fidl_error(fidl::UnbindInfo error) { bus_->FinishRemove<UsbVirtualHost>(); }
 fuchsia_hardware_usb_hci::UsbHciService::InstanceHandler UsbVirtualHost::GetInstanceHandler() {
@@ -146,7 +161,71 @@ void UsbVirtualHost::GetMaxTransferSize(GetMaxTransferSizeRequest& request,
 }
 
 void UsbVirtualHost::Control(ControlRequest& request, ControlCompleter::Sync& completer) {
-  completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+  if (bus_->GetConnectedState() != UsbVirtualBus::ConnectedState::kConnected &&
+      bus_->GetConnectedState() != UsbVirtualBus::ConnectedState::kConnecting) {
+    completer.Reply(zx::error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+  if (request.device_id() >= UsbHciGetMaxDeviceCount()) {
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  const auto& setup = request.setup();
+  const bool is_in = usb_request_is_in(setup.bm_request_type());
+  const uint16_t length = setup.w_length();
+  if (is_in) {
+    if (!request.write().empty() || length > fuchsia_hardware_usb_hci::kMaxControlRequestLen) {
+      completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+  } else if (request.write().size() != length) {
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  if (!bus_->dci_intf().is_valid()) {
+    fdf::error("Dci Interface not ready");
+    completer.Reply(zx::error(ZX_ERR_UNAVAILABLE));
+    return;
+  }
+
+  uint64_t control_id = 0;
+  {
+    fbl::AutoLock lock(&pending_controls_->lock);
+    control_id = pending_controls_->next_id++;
+    pending_controls_->pending.emplace(control_id, completer.ToAsync());
+  }
+
+  bus_->dci_intf()
+      ->Control({setup, std::move(request.write())})
+      .ThenExactlyOnce(
+          [state = pending_controls_, control_id, is_in, length](
+              fidl::Result<fuchsia_hardware_usb_dci::UsbDciInterface::Control>& result) mutable {
+            std::optional<ControlCompleter::Async> async_completer;
+            {
+              fbl::AutoLock lock(&state->lock);
+              auto it = state->pending.find(control_id);
+              if (it == state->pending.end()) {
+                return;
+              }
+              async_completer.emplace(std::move(it->second));
+              state->pending.erase(it);
+            }
+            if (result.is_error()) {
+              async_completer->Reply(zx::error(result.error_value().is_framework_error()
+                                                   ? ZX_ERR_IO_NOT_PRESENT
+                                                   : result.error_value().domain_error()));
+              return;
+            }
+            if (result->read().size() > length) {
+              fdf::error("Buffer overflow!");
+              async_completer->Reply(zx::error(ZX_ERR_NO_MEMORY));
+              return;
+            }
+            async_completer->Reply(fit::ok(fuchsia_hardware_usb_hci::UsbHciControlResponse{
+                {.read = is_in ? std::move(result->read()) : std::vector<uint8_t>{}}}));
+          });
 }
 
 void UsbVirtualHost::handle_unknown_method(
@@ -161,6 +240,9 @@ zx_status_t UsbVirtualHost::UsbHciCancelAll(uint32_t device_id, uint8_t ep_addre
     return ZX_ERR_INVALID_ARGS;
   }
 
+  if (index == 0 && device_id < UsbHciGetMaxDeviceCount()) {
+    CancelPendingControls(ZX_ERR_CANCELED);
+  }
   bus_->ep(index).host().CommonCancelAll(ZX_ERR_CANCELED);
   return ZX_OK;
 }

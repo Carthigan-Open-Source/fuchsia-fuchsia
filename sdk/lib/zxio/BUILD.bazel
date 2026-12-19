@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -77,7 +78,6 @@ fx_cc_library(
         "socket_address.cc",
         "transferable.cc",
         "transitional.cc",
-        "vector.h",
         "vmo.cc",
         "zxio.cc",
     ],
@@ -118,4 +118,37 @@ fx_cc_library(
         ":headers",
     ],
     alwayslink = True,
+)
+
+# This is a header-only library that provides type safe C++ wrappers around the
+# zxio_create_with_type() entry point.
+fx_cc_library_headers(
+    name = "create_with_type",
+    hdrs = [
+        "include/lib/zxio/cpp/create_with_type.h",
+    ],
+    include_dir = "include",
+    visibility = [
+        "//sdk/lib/zxio:__subpackages__",
+    ],
+    deps = [
+        ":headers",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_shared_library(
+    name = "zxio_standalone",
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    version_script = "zxio_standalone.ld",
+    visibility = ["//sdk/lib/zxio/tests:__pkg__"],
+    deps = [":zxio"],
+)
+
+fx_cc_library(
+    name = "zxio_static",
+    public_configs = ["//build/config/fuchsia:dynamic_cpp_standard_library"],  # For bazel2gn conversion only.
+    visibility = ["//:__subpackages__"],
+    deps = [":zxio"],
 )

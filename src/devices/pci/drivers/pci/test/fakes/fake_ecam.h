@@ -229,13 +229,18 @@ static_assert(sizeof(FakePciType1Config) == 64, "Bad size for PciType1Config");
 class FakeEcam {
  public:
   FakeEcam(uint8_t bus_start, uint8_t bus_cnt, bool is_extended)
+      : FakeEcam(bus_start, bus_cnt, is_extended,
+                 static_cast<size_t>(bus_cnt) * pci::kMaxDevicesPerBus *
+                     pci::kMaxFunctionsPerDevice *
+                     (is_extended ? pci::kExtendedConfigSize : pci::kBaseConfigSize)) {}
+
+  FakeEcam(uint8_t bus_start, uint8_t bus_cnt, bool is_extended, size_t size)
       : bus_start_(bus_start),
         bus_cnt_(bus_cnt),
+        bus_end_(static_cast<uint8_t>(bus_start + bus_cnt - 1)),
         is_extended_(is_extended),
         config_size_((is_extended) ? pci::kExtendedConfigSize : pci::kBaseConfigSize),
-        mmio_(fdf_testing::CreateMmioBuffer(static_cast<size_t>(bus_cnt) *
-                                            (pci::kMaxDevicesPerBus * pci::kMaxFunctionsPerDevice) *
-                                            config_size_)) {
+        mmio_(fdf_testing::CreateMmioBuffer(size)) {
     reset();
   }
 
@@ -267,12 +272,13 @@ class FakeEcam {
 
   uint8_t bus_start() const { return bus_start_; }
   uint8_t bus_cnt() const { return bus_cnt_; }
+  uint8_t bus_end() const { return bus_end_; }
+  void set_bus_end(uint8_t bus_end) { bus_end_ = bus_end; }
   uint8_t is_extended() const { return is_extended_; }
   size_t config_size() const { return config_size_; }
   std::unique_ptr<pci::Config> CreateMmioConfig(fuchsia_hardware_pci::wire::Bdf bdf) {
     return std::move(
-        pci::MmioConfig::Create(bdf, mmio_, bus_start_, bus_start_ + bus_cnt_, is_extended_)
-            .value());
+        pci::MmioConfig::Create(bdf, mmio_, bus_start_, bus_end(), is_extended_).value());
   }
 
   zx_off_t GetConfigOffset(fuchsia_hardware_pci::wire::Bdf bdf) const {
@@ -282,6 +288,7 @@ class FakeEcam {
  private:
   const uint8_t bus_start_;
   const uint8_t bus_cnt_;
+  uint8_t bus_end_;
   const bool is_extended_;
   const size_t config_size_;
   fdf::MmioBuffer mmio_;

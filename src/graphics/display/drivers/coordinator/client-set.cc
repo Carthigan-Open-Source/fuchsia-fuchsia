@@ -211,4 +211,13 @@ void ClientSet::Clear() {
 
 Client* ClientSet::GetClientOwningDisplays() const { return client_owning_displays_; }
 
+Client* ClientSet::FindClientById(ClientId client_id) const {
+  auto clients_it = std::ranges::find_if(
+      clients_, [&](const std::unique_ptr<Client>& client) { return client->id() == client_id; });
+  if (clients_it == clients_.end()) {
+    return nullptr;
+  }
+  return clients_it->get();
+}
+
 }  // namespace display_coordinator

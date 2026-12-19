@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use bt_channel::Channel;
 use futures::SinkExt;
 use log::trace;
 use packet_encoding::Encodable;
@@ -42,9 +43,9 @@ enum Status {
 /// ```
 #[must_use]
 #[derive(Debug)]
-pub struct PutOperation<'a> {
+pub struct PutOperation<'a, C> {
     /// The L2CAP or RFCOMM connection to the remote peer.
-    transport: &'a mut ObexTransport,
+    transport: &'a mut ObexTransport<C>,
     /// Status of the operation.
     status: Status,
     /// Maximum outbound OBEX packet size in bytes.
@@ -57,10 +58,10 @@ pub struct PutOperation<'a> {
     peer_srmp: SrmpState,
 }
 
-impl<'a> PutOperation<'a> {
+impl<'a, C: Channel> PutOperation<'a, C> {
     pub(crate) fn new(
         headers: HeaderSet,
-        transport: &'a mut ObexTransport,
+        transport: &'a mut ObexTransport<C>,
         max_tx_packet_size: u16,
     ) -> Self {
         let srm = transport.srm_supported().into();
@@ -310,7 +311,7 @@ impl<'a> PutOperation<'a> {
     }
 }
 
-impl SrmOperation for PutOperation<'_> {
+impl<C> SrmOperation for PutOperation<'_, C> {
     const OPERATION_TYPE: OpCode = OpCode::Put;
 
     fn get_srm(&self) -> SingleResponseMode {
@@ -332,7 +333,7 @@ mod tests {
     use async_test_helpers::expect_stream_pending;
     use async_utils::PollExt;
     use fuchsia_async as fasync;
-    use fuchsia_bluetooth::types::Channel;
+    use fuchsia_bluetooth::types::Channel as FuchsiaChannel;
     use futures::StreamExt;
     use packet_encoding::Decodable;
     use std::pin::{Pin, pin};
@@ -346,7 +347,7 @@ mod tests {
 
     fn next_request(
         exec: &mut fasync::TestExecutor,
-        remote: &mut Channel,
+        remote: &mut FuchsiaChannel,
     ) -> Option<RequestPacket> {
         match exec.run_until_stalled(&mut remote.next()) {
             Poll::Ready(Some(Ok(bytes))) => {
@@ -360,7 +361,7 @@ mod tests {
     #[track_caller]
     fn drain_chunked_put_final(
         exec: &mut fasync::TestExecutor,
-        remote: &mut Channel,
+        remote: &mut FuchsiaChannel,
         put_fut: &mut Pin<&mut impl futures::Future<Output = Result<HeaderSet, Error>>>,
         max_packet_size: u16,
         srm_active: bool,
@@ -418,22 +419,22 @@ mod tests {
         }
     }
 
-    fn setup_put_operation(
-        transport: &mut ObexTransport,
+    fn setup_put_operation<C: Channel>(
+        transport: &mut ObexTransport<C>,
         initial_headers: Vec<Header>,
-    ) -> PutOperation<'_> {
+    ) -> PutOperation<'_, C> {
         setup_put_operation_with_max_size(
             transport,
             initial_headers,
-            Channel::DEFAULT_MAX_TX as u16,
+            FuchsiaChannel::DEFAULT_MAX_TX as u16,
         )
     }
 
-    fn setup_put_operation_with_max_size(
-        transport: &mut ObexTransport,
+    fn setup_put_operation_with_max_size<C: Channel>(
+        transport: &mut ObexTransport<C>,
         initial_headers: Vec<Header>,
         max_packet_size: u16,
-    ) -> PutOperation<'_> {
+    ) -> PutOperation<'_, C> {
         PutOperation::new(
             HeaderSet::from_headers(initial_headers).unwrap(),
             transport,

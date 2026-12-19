@@ -386,6 +386,12 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
 
   NodeState GetNodeState() { return GetNodeShutdownCoordinator().node_state(); }
 
+  bool IsShuttingDown() const {
+    return node_shutdown_coordinator_ && node_shutdown_coordinator_->IsShuttingDown();
+  }
+
+  bool IsUnbindingChildren() const { return !unbinding_children_completers_.empty(); }
+
   const std::string& name() const { return name_; }
 
   NodeType type() const {
@@ -595,7 +601,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
   }
 
   bool is_running() const {
-    if (node_shutdown_coordinator_ && node_shutdown_coordinator_->IsShuttingDown()) {
+    if (IsShuttingDown()) {
       return false;
     }
     auto* driver_component = std::get_if<DriverComponent>(&state_);

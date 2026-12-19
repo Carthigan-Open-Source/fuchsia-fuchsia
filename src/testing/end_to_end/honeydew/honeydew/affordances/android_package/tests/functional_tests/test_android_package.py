@@ -5,6 +5,7 @@
 
 import pathlib
 import tempfile
+import typing
 
 import fuchsia_base_test
 from honeydew.affordances.android_package import android_package
@@ -28,14 +29,15 @@ _FORCE_STOP_TIMEOUT_SEC: float = 10
 class AndroidPackageAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
     """AndroidPackage affordance tests."""
 
-    dut: android_device.AndroidDevice
-
     async def setup_class(self) -> None:
         """setup_class is called once before running tests."""
         await super().setup_class()
         asserts.assert_is_instance(self.dut, android_device.AndroidDevice)
+        self._android_dut: android_device.AndroidDevice = typing.cast(
+            android_device.AndroidDevice, self.dut
+        )
         self.android_package: android_package.AndroidPackage = (
-            self.dut.android_package
+            self._android_dut.android_package
         )
         asserts.assert_is_instance(
             self.android_package, android_package.AndroidPackage
@@ -45,10 +47,10 @@ class AndroidPackageAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
         )
 
     def _pid_of(self, package: str) -> int | None:
-        return android_session.get_process_id_of(self.dut.adb, package)
+        return android_session.get_process_id_of(self._android_dut.adb, package)
 
     def _is_installed(self, package: str) -> bool:
-        output: str = self.dut.adb.run(
+        output: str = self._android_dut.adb.run(
             ["shell", "pm", "list", "packages", package]
         )
         return f"package:{package}" in output.split()
@@ -56,7 +58,7 @@ class AndroidPackageAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
     def test_force_stop(self) -> None:
         """Test case for AndroidPackage.force_stop()."""
         if self.test_package == _DEFAULT_TEST_PACKAGE:
-            self.dut.adb.run(
+            self._android_dut.adb.run(
                 [
                     "shell",
                     "am",
@@ -67,7 +69,7 @@ class AndroidPackageAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
                 ]
             )
         else:
-            self.dut.adb.run(
+            self._android_dut.adb.run(
                 [
                     "shell",
                     "monkey",
@@ -113,7 +115,7 @@ class AndroidPackageAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
 
         third_party: list[str] = [
             line.removeprefix("package:")
-            for line in self.dut.adb.run(
+            for line in self._android_dut.adb.run(
                 ["shell", "pm", "list", "packages", "-3"]
             ).split()
             if line.startswith("package:")
@@ -123,7 +125,7 @@ class AndroidPackageAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
         for candidate in third_party:
             apk_paths: list[str] = [
                 line.removeprefix("package:")
-                for line in self.dut.adb.run(
+                for line in self._android_dut.adb.run(
                     ["shell", "pm", "path", candidate]
                 ).split()
                 if line.startswith("package:")
@@ -135,7 +137,7 @@ class AndroidPackageAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
             raise signals.TestSkip("No single-APK third-party package found")
         with tempfile.TemporaryDirectory() as tmpdir:
             local_apk = pathlib.Path(tmpdir) / f"{package}.apk"
-            self.dut.adb.run(["pull", remote_apk, str(local_apk)])
+            self._android_dut.adb.run(["pull", remote_apk, str(local_apk)])
             try:
                 self.android_package.uninstall_package(package)
                 asserts.assert_false(self._is_installed(package), package)

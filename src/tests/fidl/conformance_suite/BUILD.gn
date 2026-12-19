@@ -29,8 +29,8 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 _CONFORMANCE_SUITE_VISIBILITY = [
   ":*",
-  "//sdk/ctf/tests/pkg/fidl/cpp:*",
   "//sdk/lib/fidl/cpp/tests/conformance:*",
+  "//sdk/lib/fidl/hlcpp/tests/conformance:*",
   "//src/developer/fuchsia-controller:*",
   "//src/lib/dynfidl/rust:*",
   "//sdk/lib/fidl/cpp/wire/tests/conformance:*",

@@ -39,9 +39,20 @@ set -euo pipefail
 #     `clippy::redundant_clone` or `#[allow(clippy::<lint>)]`) surfaced when
 #     `//build/config/rust/lints:clippy_warn_all` is applied to a Bazel Rust test target.
 #   - test-only code (`#[cfg(test)]` blocks in `.rs`, `<pkg>/tests/**`, or `*_test.*` /
-#     `test_*.*` files) in a migrated package with `host_test_data_files` / `host_test_data_map`
-#     when modified solely to adapt GN working-directory (`../../<pkg>/...`) or
-#     executable-relative (`current_exe()`) test data paths to Bazel's `<test>.runtime_dir`.
+#     `*_unittest.*` / `test_*.*` files) in a migrated package with
+#     `host_test_data_files` / `host_test_data_map` when modified solely to adapt GN
+#     working-directory (`../../<pkg>/...`) or executable-relative (`current_exe()`,
+#     `/proc/self/exe`, `_NSGetExecutablePath`) test data paths to Bazel's
+#     `<test>.runtime_dir`.
+#   - an existing C/C++ source or header in a migrated package when modified solely to
+#     remove unused `#include <fidl/.../cpp/*test_base.h>` directives, normalize
+#     checkout-root-relative `#include "zircon/system/public/zircon/..."` or
+#     repo-root-relative `#include "<repo_path>/..."` directives for external repositories
+#     registered in `build/bazel/toplevel.MODULE.bazel` to their canonical headers, or
+#     resolve an unguarded `#define _ALL_SOURCE` `-Wmacro-redefined` conflict with Bazel's
+#     transitive `-D_ALL_SOURCE` from `*_zx` libraries (by removing `#define _ALL_SOURCE`,
+#     defining it as `1`, or guarding it with `#ifndef _ALL_SOURCE`), plus clang-format
+#     include sorting.
 #   - bazel2gn conversion tool sources/tests (`build/tools/bazel2gn/`, `build/bazel2gn/`).
 #   - when the change adds or modifies a `.bzl`/`.gni` rule: shared Bazel scripts and
 #     Starlark cqueries (`build/bazel/scripts/`, `build/bazel/starlark/`), rule verification
@@ -58,6 +69,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 python3 - "$WORKDIR" "$TARGET_DIRS" "$SCRIPT_DIR" <<'PYEOF'
 import ast
+from collections import Counter
 import json
 import os
 import re
@@ -616,6 +628,7 @@ RUST_TEST_ATTR_RE = re.compile(
 HUNK_HDR_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 GN_TEST_DATA_PATH_RE = re.compile(
     r"\.\./|current_exe|os\.Executable|executable_path|__file__"
+    r"|/proc/self/exe|_NSGetExecutablePath|GetSelfPath|GetExecutablePath"
 )
 
 
@@ -721,7 +734,11 @@ def check_allowed_host_test_data_path_edit(path: str):
     rel_in_pkg = os.path.relpath(path, pkg).replace("\\", "/")
     is_dedicated_test_file = bool(
         rel_in_pkg.startswith(("tests/", "test/"))
-        or re.search(r"(?:^|/)test_[^/]+$|_test\.[A-Za-z0-9]+$", rel_in_pkg)
+        or re.search(
+            r"(?:^|/)(?:test[_-][^/]+|(?:unit)?tests?\.[A-Za-z0-9]+)$"
+            r"|[_-](?:unit)?tests?\.[A-Za-z0-9]+$",
+            rel_in_pkg,
+        )
     )
     if path.endswith(".rs") and not is_dedicated_test_file:
         try:
@@ -751,9 +768,11 @@ def check_allowed_host_test_data_path_edit(path: str):
         f"Allowed test-only runtime test-data path adaptation in '{path}' for '//{pkg}': "
         "Bazel host tests execute in '<test>.runtime_dir' where 'host_test_data_files' / "
         "'host_test_data_map' stages files under 'dest_dir' rather than GN's 'out/<dir>' "
-        "CWD ('../../<pkg>/...') or executable parent directory. Use a single consistent "
-        "'<dest_dir>/...' path (never runtime '.exists()' fallback probing), mark the "
-        "Bazel host test '# @bazel2gn:skip', and explain the adaptation in the commit body."
+        "CWD ('../../<pkg>/...') or executable parent directory. Use a consistent "
+        "'<dest_dir>/...' path (or an env var passed by GN host_test; never runtime "
+        "'.exists()' fallback probing), mark convertible Bazel host tests "
+        "'# @bazel2gn:skip' (omitting it on rules bazel2gn already skips like "
+        "'host_test'), and explain the adaptation in the commit body."
     )
 
 
@@ -1130,8 +1149,372 @@ def is_fidl_test_base_include_fix(path: str) -> bool:
     return norm_removed == norm_added
 
 
-# Verify that any modified C/C++ file with normalized `#include` directives is
-# properly formatted with clang-format so Format/ClangFormat does not fail in CQ.
+# Parse build/bazel/toplevel.MODULE.bazel for workspace directories registered
+# as external Bazel repositories (bazel_dep + local_path_override,
+# local_repository, new_local_repository), sorted longest repo_path first.
+INCLUDE_PATH_RE = re.compile(
+    r'^#\s*include\s+[<"]([^>"]+)[>"]\s*(?://.*|/\*.*\*/)?$'
+)
+_REGISTERED_REPOS_CACHE = None
+
+
+def _load_registered_repos():
+    global _REGISTERED_REPOS_CACHE
+    if _REGISTERED_REPOS_CACHE is not None:
+        return _REGISTERED_REPOS_CACHE
+    mod_path = os.path.join(workdir, "build", "bazel", "toplevel.MODULE.bazel")
+    if not os.path.isfile(mod_path):
+        _REGISTERED_REPOS_CACHE = ()
+        return ()
+    try:
+        with open(mod_path, encoding="utf-8") as mf:
+            tree = ast.parse(mf.read(), filename=mod_path)
+    except Exception:
+        _REGISTERED_REPOS_CACHE = ()
+        return ()
+
+    def _str_val(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    def _arg_str(call, kw_name, pos_idx=None):
+        for kw in call.keywords:
+            if kw.arg == kw_name:
+                return _str_val(kw.value)
+        if pos_idx is not None and pos_idx < len(call.args):
+            return _str_val(call.args[pos_idx])
+        return None
+
+    def _norm_repo_path(raw):
+        p = raw.strip()
+        while p.startswith("./"):
+            p = p[2:]
+        p = p.rstrip("/")
+        if not p or p.startswith(("/", "@")) or ".." in p.split("/"):
+            return None
+        return p
+
+    local_rule_names = {"local_repository", "new_local_repository"}
+    dep_repo_names = {}
+    local_repo_funcs = set(local_rule_names)
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "bazel_dep"
+        ):
+            mod_name = _arg_str(stmt.value, "name", 0)
+            repo_name = _arg_str(stmt.value, "repo_name")
+            if mod_name:
+                dep_repo_names[mod_name] = repo_name or mod_name
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "use_repo_rule"
+        ):
+            rname = _arg_str(stmt.value, "rule_name", 1)
+            if rname in local_rule_names:
+                local_repo_funcs.add(stmt.targets[0].id)
+
+    path_to_repo = {}
+    for stmt in tree.body:
+        if not (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+        ):
+            continue
+        call = stmt.value
+        fn = call.func.id
+        if fn == "local_path_override":
+            mod_name = _arg_str(call, "module_name", 0)
+            raw_path = _arg_str(call, "path", 1)
+            if mod_name and raw_path:
+                npath = _norm_repo_path(raw_path)
+                if npath:
+                    path_to_repo[npath] = dep_repo_names.get(mod_name, mod_name)
+        elif fn in local_repo_funcs:
+            repo_name = _arg_str(call, "name")
+            raw_path = _arg_str(call, "path")
+            if repo_name and raw_path:
+                npath = _norm_repo_path(raw_path)
+                if npath:
+                    path_to_repo[npath] = repo_name
+
+    _REGISTERED_REPOS_CACHE = tuple(
+        sorted(path_to_repo.items(), key=lambda item: (-len(item[0]), item[0]))
+    )
+    return _REGISTERED_REPOS_CACHE
+
+
+# Return True when `new_inc` is a canonical repo-relative include path for `rel_in_repo`
+# (either identical to `rel_in_repo` or stripping an intermediate include root directory).
+def _matches_canonical_repo_include(new_inc: str, rel_in_repo: str) -> bool:
+    if not new_inc or new_inc.startswith("/") or ".." in new_inc.split("/"):
+        return False
+    return new_inc == rel_in_repo or rel_in_repo.endswith("/" + new_inc)
+
+
+# Check whether a modified C/C++ file only rewrites repo-root-relative
+# `#include "<repo_path>/..."` directives for external repositories registered in
+# `build/bazel/toplevel.MODULE.bazel` to their canonical repo-relative headers
+# (plus clang-format include sorting).
+def is_registered_repo_include_fix(path: str) -> bool:
+    if path in added or not path.endswith(CPP_SOURCE_SUFFIXES):
+        return False
+    full_path = os.path.join(workdir, path)
+    if not os.path.isfile(full_path):
+        return False
+    pkg, _ = find_nearest_bazel_package(path)
+    if not pkg or (f"{pkg}/BUILD.bazel" not in changed and f"{pkg}/BUILD.gn" not in changed):
+        return False
+    repos = _load_registered_repos()
+    if not repos:
+        return False
+    diff_out = git_diff_path_text(path, "-U0", change_base)
+    if not diff_out:
+        return False
+    removed = []
+    added_lines = []
+    for raw in diff_out.splitlines():
+        if raw.startswith(("diff ", "index ", "--- ", "+++ ", "@@ ")):
+            continue
+        if raw.startswith("-"):
+            removed.append(raw[1:])
+        elif raw.startswith("+"):
+            added_lines.append(raw[1:])
+    if not removed and not added_lines:
+        return False
+    for line in removed + added_lines:
+        stripped = line.strip()
+        if stripped and not INCLUDE_PATH_RE.match(stripped):
+            return False
+    rem_counts = Counter(l.strip() for l in removed if l.strip())
+    add_counts = Counter(l.strip() for l in added_lines if l.strip())
+    net_removed = list((rem_counts - add_counts).elements())
+    net_added = list((add_counts - rem_counts).elements())
+    if not net_removed:
+        return False
+
+    rem_entries = []
+    for line in net_removed:
+        m = INCLUDE_PATH_RE.match(line)
+        if not m:
+            return False
+        old_inc = m.group(1)
+        matched_rel = None
+        matched_repo_path = None
+        for repo_path, _repo_name in repos:
+            if old_inc.startswith(repo_path + "/"):
+                matched_repo_path = repo_path
+                matched_rel = old_inc[len(repo_path) + 1 :]
+                break
+        if not matched_rel or not os.path.isfile(os.path.join(workdir, old_inc)):
+            return False
+        rem_entries.append((matched_repo_path, matched_rel))
+
+    unmatched_rem = list(rem_entries)
+    for line in net_added:
+        m = INCLUDE_PATH_RE.match(line)
+        if not m:
+            return False
+        new_inc = m.group(1)
+        pair_idx = None
+        for idx, (repo_path, rel_in_repo) in enumerate(unmatched_rem):
+            if new_inc.startswith(repo_path + "/"):
+                continue
+            if _matches_canonical_repo_include(new_inc, rel_in_repo):
+                pair_idx = idx
+                break
+        if pair_idx is None:
+            return False
+        unmatched_rem.pop(pair_idx)
+
+    # Allow dropping a redundant repo-root-relative include only when the file
+    # already retains a matching canonical include on disk.
+    if unmatched_rem:
+        try:
+            with open(full_path, encoding="utf-8", errors="replace") as sf:
+                cur_incs = [
+                    m.group(1)
+                    for raw_l in sf
+                    if (m := INCLUDE_PATH_RE.match(raw_l.strip()))
+                ]
+        except OSError:
+            return False
+        for repo_path, rel_in_repo in unmatched_rem:
+            if not any(
+                not inc.startswith(repo_path + "/")
+                and _matches_canonical_repo_include(inc, rel_in_repo)
+                for inc in cur_incs
+            ):
+                return False
+    return True
+
+
+# Check whether a modified C/C++ file in a migrated package only resolves an
+# unguarded `#define _ALL_SOURCE` `-Wmacro-redefined` conflict with Bazel's
+# transitive `-D_ALL_SOURCE` from `*_zx` libraries (by removing `#define _ALL_SOURCE`,
+# changing it to `#define _ALL_SOURCE 1`, or guarding it with `#ifndef _ALL_SOURCE`),
+# plus clang-format include sorting.
+ALL_SOURCE_DEFINE_EMPTY_RE = re.compile(
+    r"^#\s*define\s+_ALL_SOURCE\s*(?://.*|/\*.*\*/)?$"
+)
+ALL_SOURCE_DEFINE_ONE_RE = re.compile(
+    r"^#\s*define\s+_ALL_SOURCE\s+1\s*(?://.*|/\*.*\*/)?$"
+)
+ALL_SOURCE_IFNDEF_RE = re.compile(
+    r"^#\s*(?:ifndef\s+_ALL_SOURCE"
+    r"|if\s+!\s*defined\s*\(\s*_ALL_SOURCE\s*\)"
+    r"|if\s+!\s*defined\s+_ALL_SOURCE)\s*(?://.*|/\*.*\*/)?$"
+)
+ALL_SOURCE_ENDIF_RE = re.compile(r"^#\s*endif\s*(?://.*|/\*.*\*/)?$")
+
+
+def _has_only_guarded_all_source_defines(cur_lines, added_with_lineno) -> bool:
+    ifndef_linenos = [
+        ln for ln, line in added_with_lineno if ALL_SOURCE_IFNDEF_RE.match(line)
+    ]
+    endif_linenos = {
+        ln for ln, line in added_with_lineno if ALL_SOURCE_ENDIF_RE.match(line)
+    }
+    if not ifndef_linenos or len(ifndef_linenos) != len(endif_linenos):
+        return False
+    matched_endifs = set()
+    for start_ln in ifndef_linenos:
+        if not (1 <= start_ln <= len(cur_lines)):
+            return False
+        if not ALL_SOURCE_IFNDEF_RE.match(cur_lines[start_ln - 1].strip()):
+            return False
+        inner = []
+        closed = False
+        for idx in range(start_ln, len(cur_lines)):
+            stripped = cur_lines[idx].strip()
+            if not stripped:
+                continue
+            if ALL_SOURCE_ENDIF_RE.match(stripped):
+                end_ln = idx + 1
+                if (
+                    len(inner) != 1
+                    or not (
+                        ALL_SOURCE_DEFINE_EMPTY_RE.match(inner[0])
+                        or ALL_SOURCE_DEFINE_ONE_RE.match(inner[0])
+                    )
+                    or end_ln not in endif_linenos
+                    or end_ln in matched_endifs
+                ):
+                    return False
+                matched_endifs.add(end_ln)
+                closed = True
+                break
+            inner.append(stripped)
+            if len(inner) > 1:
+                return False
+        if not closed:
+            return False
+    return matched_endifs == endif_linenos
+
+
+def _format_all_source_allowance_note(path: str, pkg: str) -> str:
+    return (
+        f"Allowed `_ALL_SOURCE` macro-redefinition fix in '{path}' for '//{pkg}': "
+        "Bazel `*_zx` library targets propagate `-D_ALL_SOURCE` (`1`) to transitive "
+        "dependents, which collides with unguarded `#define _ALL_SOURCE` under "
+        "`-Werror,-Wmacro-redefined`. Explain this edit in the commit body."
+    )
+
+
+def check_allowed_all_source_macro_fix(path: str):
+    if path in added or path in deleted or not path.endswith(CPP_SOURCE_SUFFIXES):
+        return None
+    full_path = os.path.join(workdir, path)
+    if not os.path.isfile(full_path):
+        return None
+    pkg, _ = find_nearest_bazel_package(path)
+    if not pkg or (
+        f"{pkg}/BUILD.bazel" not in changed and f"{pkg}/BUILD.gn" not in changed
+    ):
+        return None
+    diff_out = git_diff_path_text(path, "-U0", change_base)
+    if not diff_out:
+        return None
+    removed = []
+    added_lines = []
+    added_with_lineno = []
+    cur_new_ln = 0
+    for raw in diff_out.splitlines():
+        hm = HUNK_HDR_RE.match(raw)
+        if hm:
+            cur_new_ln = int(hm.group(1))
+            continue
+        if raw.startswith(("diff ", "index ", "--- ", "+++ ")):
+            continue
+        if raw.startswith("-"):
+            stripped = raw[1:].strip()
+            if stripped:
+                removed.append(stripped)
+        elif raw.startswith("+"):
+            stripped = raw[1:].strip()
+            if stripped:
+                added_lines.append(stripped)
+                added_with_lineno.append((cur_new_ln, stripped))
+            cur_new_ln += 1
+        elif raw.startswith(" "):
+            cur_new_ln += 1
+    if not removed and not added_lines:
+        return None
+    rem_includes = sorted(l for l in removed if INCLUDE_LINE_RE.match(l))
+    add_includes = sorted(l for l in added_lines if INCLUDE_LINE_RE.match(l))
+    if rem_includes != add_includes:
+        return None
+    rem_macro = [l for l in removed if not INCLUDE_LINE_RE.match(l)]
+    add_macro = [l for l in added_lines if not INCLUDE_LINE_RE.match(l)]
+    if not rem_macro and not add_macro:
+        return None
+    if not all(ALL_SOURCE_DEFINE_EMPTY_RE.match(l) for l in rem_macro):
+        return None
+    # Pattern 1: remove unguarded `#define _ALL_SOURCE`.
+    if rem_macro and not add_macro:
+        return _format_all_source_allowance_note(path, pkg)
+    # Pattern 2: normalize `#define _ALL_SOURCE` -> `#define _ALL_SOURCE 1`.
+    if (
+        rem_macro
+        and len(add_macro) == len(rem_macro)
+        and all(ALL_SOURCE_DEFINE_ONE_RE.match(l) for l in add_macro)
+    ):
+        return _format_all_source_allowance_note(path, pkg)
+    # Pattern 3: guard existing `#define _ALL_SOURCE` with `#ifndef _ALL_SOURCE` ... `#endif`.
+    add_defines = [
+        l
+        for l in add_macro
+        if ALL_SOURCE_DEFINE_EMPTY_RE.match(l) or ALL_SOURCE_DEFINE_ONE_RE.match(l)
+    ]
+    add_guards = [
+        l
+        for l in add_macro
+        if ALL_SOURCE_IFNDEF_RE.match(l) or ALL_SOURCE_ENDIF_RE.match(l)
+    ]
+    if len(add_defines) + len(add_guards) != len(add_macro):
+        return None
+    if len(add_defines) != len(rem_macro):
+        return None
+    try:
+        cur_lines = open(full_path, encoding="utf-8").read().splitlines()
+    except OSError:
+        return None
+    if not _has_only_guarded_all_source_defines(cur_lines, added_with_lineno):
+        return None
+    return _format_all_source_allowance_note(path, pkg)
+
+
+# Verify that any modified C/C++ file with normalized `#include` directives or
+# `_ALL_SOURCE` macro adjustments is properly formatted with clang-format so
+# Format/ClangFormat does not fail in CQ.
 def find_clang_format() -> str:
     for plat in ("linux-x64", "mac-x64", "mac-arm64"):
         cand = os.path.join(
@@ -1142,7 +1525,9 @@ def find_clang_format() -> str:
     return shutil.which("clang-format") or ""
 
 
-def check_cpp_include_formatting(path: str):
+def check_cpp_include_formatting(
+    path: str, reason: str = "normalizing its '#include' directives for Bazel"
+):
     clang_format_bin = find_clang_format()
     if not clang_format_bin:
         return None
@@ -1166,10 +1551,7 @@ def check_cpp_include_formatting(path: str):
         if cur_l != fmt_l:
             diff_line = idx
             break
-    msg = (
-        f"File '{path}' is not formatted properly (Format/ClangFormat) after "
-        "normalizing its '#include' directives for Bazel."
-    )
+    msg = f"File '{path}' is not formatted properly (Format/ClangFormat) after {reason}."
     remediation = (
         f"Run 'fx format-code --changed-lines --files={path}' "
         f"(or '{clang_format_bin} -i --style=file {path}') so all #include "
@@ -1623,8 +2005,24 @@ for path in sorted(changed):
             ),
         })
         continue
-    if is_fidl_test_base_include_fix(path):
+    if is_fidl_test_base_include_fix(path) or is_registered_repo_include_fix(path):
         fmt_finding = check_cpp_include_formatting(path)
+        if fmt_finding is not None:
+            findings.append(fmt_finding)
+        continue
+    all_source_note = check_allowed_all_source_macro_fix(path)
+    if all_source_note is not None:
+        findings.append({
+            "source": "build_only_scope",
+            "category": "allowed_all_source_macro_fix",
+            "severity": "INFO",
+            "file": path,
+            "line": 0,
+            "message": all_source_note,
+        })
+        fmt_finding = check_cpp_include_formatting(
+            path, reason="adjusting '#define _ALL_SOURCE'"
+        )
         if fmt_finding is not None:
             findings.append(fmt_finding)
         continue
@@ -1653,14 +2051,24 @@ for path in sorted(changed):
             "(lint_config, rustc_flags, configs, features, deps) instead of editing sources "
             "(for an unused C/C++ '#include <fidl/.../cpp/*test_base.h>' on a "
             "non-testonly target, remove only that include, optionally adding a "
-            "standard header for the same FIDL library, or for "
+            "standard header for the same FIDL library; for "
             "'#include \"zircon/system/public/zircon/...\"', rewrite only that include "
-            "to '<zircon/...>', and run 'fx format-code --changed-lines --files=<file>'; for a host test using "
+            "to '<zircon/...>'; for a repo-root-relative "
+            "'#include \"<repo_path>/...\"' into a repository registered in "
+            "'build/bazel/toplevel.MODULE.bazel', rewrite only that include to its "
+            "canonical repo-relative header; run "
+            "'fx format-code --changed-lines --files=<file>'; for an unguarded C/C++ "
+            "'#define _ALL_SOURCE' colliding with transitive '-D_ALL_SOURCE' "
+            "'-Wmacro-redefined' from '*_zx' deps, only remove '#define _ALL_SOURCE', guard it "
+            "with '#ifndef _ALL_SOURCE', or define it as '1', run "
+            "'fx format-code --changed-lines --files=<file>', and explain it in the commit "
+            "body; for a host test using "
             "host_test_data_files/host_test_data_map whose #[cfg(test)]/test code hardcodes "
-            "'../../<pkg>/...' or current_exe(), keep the edit strictly inside "
-            "#[cfg(test)]/test files to use a single consistent '<dest_dir>/...' path (never "
-            "runtime '.exists()' fallback probing) and mark the Bazel host test "
-            "'# @bazel2gn:skip'). "
+            "'../../<pkg>/...', current_exe(), /proc/self/exe, or _NSGetExecutablePath, keep "
+            "the edit strictly inside #[cfg(test)] or test files (*_test.*, *_unittest.*, "
+            "test_*.*) to use a consistent '<dest_dir>/...' path (or env var from GN "
+            "host_test; never runtime '.exists()' fallback probing) and mark convertible "
+            "Bazel host tests '# @bazel2gn:skip'). "
             "If a target was not being built in GN and has pre-existing source bitrot (or may "
             "be dead code), do not fix source files in the migration CL: either omit an "
             "unreferenced unit test target with a `# TODO` comment in BUILD.bazel and note it "

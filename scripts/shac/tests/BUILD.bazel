@@ -141,6 +141,12 @@ host_shac_test(
 )
 
 host_shac_test(
+    name = "rust_test",
+    src = "rust_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
     name = "skills_test",
     src = "skills_test.star",
     data = ["//scripts/shac:starlark_files"],

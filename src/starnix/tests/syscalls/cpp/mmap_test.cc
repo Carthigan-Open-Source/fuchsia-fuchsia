@@ -14,6 +14,8 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -4706,6 +4708,150 @@ TEST_F(MMapProcTest, DevZeroPrivateMremapDontUnmapAndForkIsolation) {
   });
   EXPECT_TRUE(helper.WaitForChildren());
   EXPECT_EQ(dst[0], 'A');
+}
+
+// Finds the exclusive upper bound of the process's mappable user address space using
+// `MAP_FIXED_NOREPLACE` probes (treating both a successful probe and `EEXIST` as in-range).
+std::optional<uintptr_t> FindUserAspaceCeiling(size_t page_size) {
+  auto anchor = test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE);
+  if (anchor.is_error()) {
+    return std::nullopt;
+  }
+
+  auto is_in_aspace = [page_size](size_t page_idx) -> bool {
+    void* addr = reinterpret_cast<void*>(page_idx * page_size);
+    auto mapping = test_helper::ScopedMMap::MMap(
+        addr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    return mapping.is_ok() || mapping.error_value() == EEXIST;
+  };
+
+  const size_t max_page = std::numeric_limits<uintptr_t>::max() / page_size;
+  size_t low_page = reinterpret_cast<uintptr_t>(anchor->mapping()) / page_size;
+  size_t high_page = low_page;
+  while (high_page < max_page && is_in_aspace(high_page)) {
+    low_page = high_page;
+    high_page = (high_page <= max_page / 2) ? (high_page * 2) : max_page;
+  }
+  if (is_in_aspace(high_page)) {
+    return std::nullopt;
+  }
+
+  while (low_page + 1 < high_page) {
+    const size_t mid_page = low_page + ((high_page - low_page) / 2);
+    if (is_in_aspace(mid_page)) {
+      low_page = mid_page;
+    } else {
+      high_page = mid_page;
+    }
+  }
+  return high_page * page_size;
+}
+
+class UsercopyAspaceBoundaryTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    page_size_ = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    std::optional<uintptr_t> ceiling = FindUserAspaceCeiling(page_size_);
+    ASSERT_TRUE(ceiling.has_value()) << "Failed to locate user address-space ceiling";
+    ASSERT_GT(*ceiling, page_size_);
+
+    auto mapping = test_helper::ScopedMMap::MMap(
+        reinterpret_cast<void*>(*ceiling - page_size_), page_size_, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mapping.is_error() && mapping.error_value() == EEXIST) {
+      GTEST_SKIP() << "Top user page is already mapped";
+    }
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    top_page_ = std::move(mapping.value());
+  }
+
+  uint8_t* PtrBelowCeiling(size_t offset) const {
+    return static_cast<uint8_t*>(top_page_.mapping()) + (page_size_ - offset);
+  }
+
+ private:
+  size_t page_size_ = 0;
+  test_helper::ScopedMMap top_page_;
+};
+
+TEST_F(UsercopyAspaceBoundaryTest, ControlValidAccessInsideTopPageSucceeds) {
+  auto* ts = reinterpret_cast<struct timespec*>(PtrBelowCeiling(sizeof(struct timespec)));
+  ASSERT_THAT(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, ts), SyscallSucceeds());
+
+  *ts = {.tv_sec = 0, .tv_nsec = 0};
+  ASSERT_THAT(HANDLE_EINTR(syscall(SYS_nanosleep, ts, nullptr)), SyscallSucceeds());
+
+  constexpr char kDevNull[] = "/dev/null";
+  char* path = reinterpret_cast<char*>(PtrBelowCeiling(sizeof(kDevNull)));
+  memcpy(path, kDevNull, sizeof(kDevNull));
+  fbl::unique_fd fd(openat(AT_FDCWD, path, O_RDONLY));
+  EXPECT_THAT(fd.get(), SyscallSucceeds());
+}
+
+// Byte preservation after EFAULT is intentionally not asserted in the straddling-ceiling
+// write/zero tests below: Linux's copy_to_user/put_user can partially write
+// [ceiling - offset, ceiling) before faulting at the unmapped boundary. Starnix Usercopy's
+// non-partial-mutation invariant is covered by usercopy unit tests.
+TEST_F(UsercopyAspaceBoundaryTest, CopyoutStraddlingCeilingReturnsEfault) {
+  static_assert(sizeof(struct timespec) == 16);
+  constexpr size_t kOffset = 8;
+  uint8_t* buf = PtrBelowCeiling(kOffset);
+
+  EXPECT_THAT(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, buf), SyscallFailsWithErrno(EFAULT));
+}
+
+TEST_F(UsercopyAspaceBoundaryTest, CopyinStraddlingCeilingReturnsEfault) {
+  static_assert(sizeof(struct timespec) == 16);
+  constexpr size_t kOffset = 8;
+  uint8_t* buf = PtrBelowCeiling(kOffset);
+  memset(buf, 0, kOffset);
+
+  EXPECT_THAT(syscall(SYS_nanosleep, buf, nullptr), SyscallFailsWithErrno(EFAULT));
+}
+
+TEST_F(UsercopyAspaceBoundaryTest, CopyinUntilNullByteStraddlingCeilingReturnsEfault) {
+  constexpr size_t kOffset = 16;
+  char* path = reinterpret_cast<char*>(PtrBelowCeiling(kOffset));
+  memset(path, 'a', kOffset);
+
+  EXPECT_THAT(openat(AT_FDCWD, path, O_RDONLY), SyscallFailsWithErrno(EFAULT));
+}
+
+TEST_F(UsercopyAspaceBoundaryTest, UnameCopyoutStraddlingCeilingReturnsEfault) {
+  static_assert(sizeof(struct utsname) > 16);
+  constexpr size_t kOffset = 16;
+  uint8_t* buf = PtrBelowCeiling(kOffset);
+
+  // See CopyoutStraddlingCeilingReturnsEfault regarding byte preservation after EFAULT.
+  EXPECT_THAT(syscall(SYS_uname, buf), SyscallFailsWithErrno(EFAULT));
+}
+
+TEST_F(UsercopyAspaceBoundaryTest, ZeroStraddlingCeilingViaWaitidReturnsEfault) {
+  static_assert(sizeof(siginfo_t) > 8);
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  pid_t child = helper.RunInForkedProcess([] { pause(); });
+  helper.ExpectSignal(SIGKILL);
+
+  auto* valid_siginfo = reinterpret_cast<siginfo_t*>(PtrBelowCeiling(sizeof(siginfo_t)));
+  memset(valid_siginfo, 0x3c, sizeof(siginfo_t));
+  ASSERT_THAT(
+      HANDLE_EINTR(syscall(SYS_waitid, P_PID, child, valid_siginfo, WEXITED | WNOHANG, nullptr)),
+      SyscallSucceeds());
+  EXPECT_EQ(valid_siginfo->si_signo, 0);
+  EXPECT_EQ(valid_siginfo->si_code, 0);
+  EXPECT_EQ(valid_siginfo->si_pid, 0);
+
+  constexpr size_t kOffset = 8;
+  uint8_t* straddling_siginfo = PtrBelowCeiling(kOffset);
+
+  // See CopyoutStraddlingCeilingReturnsEfault regarding byte preservation after EFAULT.
+  EXPECT_THAT(HANDLE_EINTR(syscall(SYS_waitid, P_PID, child, straddling_siginfo, WEXITED | WNOHANG,
+                                   nullptr)),
+              SyscallFailsWithErrno(EFAULT));
+
+  ASSERT_THAT(kill(child, SIGKILL), SyscallSucceeds());
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

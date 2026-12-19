@@ -524,6 +524,173 @@ def check_unindexed_working_tree_test_packages(has_committed_head=False):
             })
 
 
+# Return (build_dir, mtime, toolchains) for `<build_dir>/ninja_outputs.json`, where
+# toolchains maps canonical base GN label `//pkg:target` to the set of configured keys
+# (unqualified default-toolchain key plus any toolchain-qualified keys). Returns
+# `(build_dir, 0.0, None)` when unavailable or empty.
+def load_ninja_outputs_index():
+    bdir = ""
+    try:
+        with open(os.path.join(workdir, ".fx-build-dir"), encoding="utf-8") as fh:
+            bdir = fh.read().strip()
+        if bdir:
+            no_path = os.path.join(workdir, bdir, "ninja_outputs.json")
+            no_mtime = os.path.getmtime(no_path)
+            with open(no_path, encoding="utf-8") as fh:
+                no_data = json.load(fh)
+            if isinstance(no_data, dict) and no_data:
+                tc_map = {}
+                for raw_key in no_data:
+                    if not isinstance(raw_key, str) or not raw_key.startswith("//"):
+                        continue
+                    base_lbl = raw_key.split("(", 1)[0]
+                    tc_map.setdefault(base_lbl, set()).add(raw_key)
+                return bdir, no_mtime, tc_map
+    except (OSError, ValueError):
+        pass
+    return bdir, 0.0, None
+
+
+# Extract GN target declarations `{name: (rule_name, line_no)}` from BUILD.gn text,
+# ignoring comments, interpolated target names, and non-target statements.
+def extract_gn_declared_targets(gn_text):
+    clean = re.sub(
+        r'("(?:\\.|[^"\\])*")|#[^\n]*',
+        lambda m: m.group(1) or " " * len(m.group(0)),
+        gn_text or "",
+    )
+    non_targets = {
+        "template",
+        "declare_args",
+        "foreach",
+        "forward_variables_from",
+        "config",
+        "assert",
+        "print",
+        "import",
+        "set_defaults",
+        "set_default_toolchain",
+        "toolchain",
+        "pool",
+    }
+    found = {}
+    for m in re.finditer(r'^\s*([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{', clean, re.M):
+        rule_name, tgt_name = m.group(1), m.group(2)
+        if rule_name in non_targets or tgt_name in found:
+            continue
+        ln_no = clean[: m.start()].count("\n") + 1
+        found[tgt_name] = (rule_name, ln_no)
+    return found
+
+
+# Warn during uncommitted working-tree rounds when GN targets in modified target
+# packages were removed from BUILD.gn or left the configured default-toolchain GN graph
+# (`<build_dir>/ninja_outputs.json`), e.g. after a package cutover removes their GN
+# consumer, so the coder does not emit `fx build` footers that fail `test_verifier`.
+def check_unconfigured_working_tree_gn_targets(has_committed_head=False):
+    if not dirs or has_committed_head:
+        return
+    bdir, no_mtime, no_tc = load_ninja_outputs_index()
+    if no_tc is None:
+        return
+    wt_raw = (
+        git_ws_lines("diff", "--name-only", "HEAD")
+        + git_ws_lines("diff", "--cached", "--name-only")
+        + git_ws_lines("ls-files", "--others", "--exclude-standard")
+    )
+    wt_changed_dirs = [
+        d for d in dirs if any(p == d or p.startswith(d + "/") for p in wt_raw)
+    ]
+    scan_dirs = wt_changed_dirs or dirs
+    base_gn_ref = (base_rev or "HEAD") if is_jj else (head or base_rev or "HEAD")
+    for d in scan_dirs:
+        gn_p = os.path.join(workdir, d, "BUILD.gn")
+        bz_p = os.path.join(workdir, d, "BUILD.bazel")
+        if not os.path.isfile(bz_p):
+            continue
+        gn_exists = os.path.isfile(gn_p)
+        try:
+            gn_txt = (
+                open(gn_p, encoding="utf-8", errors="replace").read() if gn_exists else ""
+            )
+            bz_txt = open(bz_p, encoding="utf-8", errors="replace").read()
+            gn_mtime = os.path.getmtime(gn_p) if gn_exists else 0.0
+        except OSError:
+            continue
+        cur_targets = extract_gn_declared_targets(gn_txt) if gn_exists else {}
+        base_gn_txt = git_show(base_gn_ref, f"{d}/BUILD.gn")
+        base_targets = extract_gn_declared_targets(base_gn_txt) if base_gn_txt else {}
+        removed_lbls = sorted(
+            f"//{d}:{name}" for name in base_targets if name not in cur_targets
+        )
+        unconfigured_lbls = []
+        first_ln = 1
+        for name, (_, ln_no) in sorted(cur_targets.items()):
+            lbl = f"//{d}:{name}"
+            keys = no_tc.get(lbl, set())
+            if lbl in keys:
+                continue
+            # Avoid flagging newly-added GN targets before `fx gen` refreshes ninja_outputs.json.
+            if no_mtime < gn_mtime and name not in base_targets:
+                continue
+            if not unconfigured_lbls:
+                first_ln = ln_no
+            unconfigured_lbls.append(lbl)
+        if not removed_lbls and not unconfigured_lbls:
+            continue
+        bz_names = [
+            n
+            for n in re.findall(r'^\s*name\s*=\s*"([^"]+)"', bz_txt, re.M)
+            if n not in ("tests", "target_tests", "host_tests")
+        ]
+        if bz_names:
+            bz_t0 = bz_names[0]
+            bz_lbl = f"@//{d}" if bz_t0 == d.rsplit("/", 1)[-1] else f"@//{d}:{bz_t0}"
+        else:
+            bz_lbl = f"@//{d}"
+        detail_parts = []
+        if removed_lbls:
+            detail_parts.append(
+                "removed from BUILD.gn: " + ", ".join(f"`{x}`" for x in removed_lbls[:6])
+            )
+        if unconfigured_lbls:
+            detail_parts.append(
+                f"absent from default-toolchain `{bdir}/ninja_outputs.json`: "
+                + ", ".join(f"`{x}`" for x in unconfigured_lbls[:8])
+            )
+        f_rel = f"{d}/BUILD.gn" if gn_exists else f"{d}/BUILD.bazel"
+        leaf_lbl = f"//{d}:{d.rsplit('/', 1)[-1]}"
+        shorthand_note = (
+            f" (or shorthand `//{d}`)"
+            if (leaf_lbl in removed_lbls or leaf_lbl in unconfigured_lbls)
+            else ""
+        )
+        msg_text = (
+            f"GN target(s) in `//{d}` are not buildable via unqualified `fx build` "
+            f"({'; '.join(detail_parts)}). Even when a target remains below "
+            "`## BAZEL2GN SENTINEL` in `BUILD.gn`, removing its GN package/consumer "
+            "(such as in phase 2 of a package cutover) drops it from the configured GN "
+            "graph, causing `Test: fx build ...` to fail `test_verifier` with "
+            "`test_footer_command_failed` (`ERROR: Unknown GN label`)."
+        )
+        rem_text = (
+            f"Do NOT include any of these targets{shorthand_note} in `fx build` entries "
+            "of `CoderReport.test_footers` or commit `Test:` footers (remove any "
+            "phase-1 or earlier-round `fx build` footer for them); verify migrated "
+            f"Bazel targets with `fx bazel build --config=fuchsia_platform {bz_lbl}` "
+            "(or `--config=host` for host targets) and keep `fx lint` last."
+        )
+        findings.append({
+            "source": "commit_message_format",
+            "category": "unconfigured_gn_target_in_build_graph",
+            "severity": "info",
+            "file": f_rel,
+            "line": first_ln,
+            "message": msg_text,
+            "remediation": rem_text,
+        })
+
+
 # Reject premature local Git commits created before upload when PLANTER_CHANGE_BASE is HEAD
 # and HEAD lacks `TAG: planter`. Planter's host upload gate does not resolve
 # PLANTER_RESOLVED_CHANGE_BASE to HEAD~1 without `TAG: planter`; it diffs the working tree
@@ -605,6 +772,7 @@ has_head_commit_to_validate = (
     and not has_uncommitted_git_task_on_foreign_head()
 )
 check_unindexed_working_tree_test_packages(has_head_commit_to_validate)
+check_unconfigured_working_tree_gn_targets(has_head_commit_to_validate)
 is_premature_git_commit = (
     check_premature_pre_upload_git_commit(git("log", "-1", "--format=%B", head))
     if has_head_commit_to_validate
@@ -1494,6 +1662,252 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                         add("test_footer_non_test_target", ln_no, msg_t, rem_t, severity="error")
 
     check_fx_test_footer_targets(test_lines, changed)
+
+    # Extract `(is_host_flag, flag_toolchain, label_tokens)` for each `fx build`
+    # command segment (excluding `fx bazel build`) in a `Test:` footer.
+    def extract_fx_build_invocations(cmd_str):
+        invocations = []
+        value_flags = {
+            "-C",
+            "-j",
+            "-l",
+            "--dir",
+            "--fint-params-path",
+            "--log",
+            "--fuchsia-dir",
+        }
+        for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd_str or ""):
+            seg = seg.strip()
+            if not seg or re.search(r"\bfx\s+bazel\b", seg):
+                continue
+            m_fx = re.match(
+                r"^(?:\S+=\S+\s+)*fx\s+(?:(?:--dir|-t)\s+\S+\s+)*build\b(.*)$", seg
+            )
+            if not m_fx:
+                continue
+            rest = m_fx.group(1).strip()
+            if not rest:
+                continue
+            is_host = False
+            flag_tc = ""
+            expect_flag = ""
+            labels = []
+            for raw_tok in rest.split():
+                tok = raw_tok.strip().strip("'\"")
+                if expect_flag:
+                    if expect_flag == "--toolchain":
+                        flag_tc = tok
+                    expect_flag = ""
+                    continue
+                if tok == "--":
+                    continue
+                if tok == "--host":
+                    is_host = True
+                    continue
+                if tok == "--toolchain":
+                    expect_flag = "--toolchain"
+                    continue
+                if tok.startswith("--toolchain="):
+                    flag_tc = tok.split("=", 1)[1].strip("'\"")
+                    continue
+                if tok in value_flags:
+                    expect_flag = tok
+                    continue
+                if tok.startswith("-"):
+                    continue
+                clean_tok = tok.rstrip(".,;")
+                if (
+                    clean_tok.startswith("//")
+                    and "*" not in clean_tok
+                    and "..." not in clean_tok
+                ):
+                    labels.append(clean_tok)
+            if labels:
+                invocations.append((is_host, flag_tc, labels))
+        return invocations
+
+    # Reject committed `Test: fx build ...` footers whose GN target was deleted from
+    # BUILD.gn or is absent from the configured GN graph (`<build_dir>/ninja_outputs.json`).
+    def check_fx_build_footer_targets(test_footer_lines):
+        build_cmds = []
+        for ln_no, raw_l in test_footer_lines:
+            cmd_str = raw_l[len("Test:") :].strip()
+            invs = extract_fx_build_invocations(cmd_str)
+            if invs:
+                build_cmds.append((ln_no, cmd_str, invs))
+        if not build_cmds:
+            return
+        bdir, no_mtime, no_tc = load_ninja_outputs_index()
+        pkg_cache = {}
+
+        def load_pkg_gn_info(pkg_p):
+            if pkg_p in pkg_cache:
+                return pkg_cache[pkg_p]
+            pkg_dir = os.path.join(workdir, pkg_p)
+            gn_rel = f"{pkg_p}/BUILD.gn"
+            gn_p = os.path.join(workdir, gn_rel)
+            if not os.path.isfile(gn_p):
+                sec_rel = f"build/secondary/{pkg_p}/BUILD.gn"
+                sec_p = os.path.join(workdir, sec_rel)
+                if os.path.isfile(sec_p):
+                    gn_rel, gn_p = sec_rel, sec_p
+            dir_exists = os.path.isdir(pkg_dir)
+            gn_exists = os.path.isfile(gn_p)
+            gn_mtime = 0.0
+            cur_tgts = {}
+            if gn_exists:
+                try:
+                    gn_mtime = os.path.getmtime(gn_p)
+                    with open(gn_p, encoding="utf-8", errors="replace") as fh:
+                        cur_tgts = extract_gn_declared_targets(fh.read())
+                except OSError:
+                    pass
+            base_gn_txt = ""
+            if base_rev:
+                base_gn_txt = git_show(base_rev, gn_rel) or git_show(
+                    base_rev, f"build/secondary/{pkg_p}/BUILD.gn"
+                )
+            base_tgts = extract_gn_declared_targets(base_gn_txt) if base_gn_txt else {}
+            info = (dir_exists, gn_exists, gn_mtime, cur_tgts, base_tgts)
+            pkg_cache[pkg_p] = info
+            return info
+
+        for ln_no, cmd_str, invs in build_cmds:
+            for is_host, flag_tc, lbls in invs:
+                for raw_lbl in lbls:
+                    m_tc = re.match(r"^(//[^()]+?)(?:\(([^)]+)\))?$", raw_lbl)
+                    if not m_tc:
+                        continue
+                    base_part = m_tc.group(1)
+                    explicit_tc = (m_tc.group(2) or "").strip()
+                    eff_is_host = is_host or flag_tc == "host"
+                    eff_tc = explicit_tc or (flag_tc if flag_tc.startswith("//") else "")
+                    if eff_tc.startswith("$"):
+                        continue
+                    if ":" in base_part:
+                        pkg_p, t_name = base_part[2:].split(":", 1)
+                        pkg_p = pkg_p.strip("/")
+                    else:
+                        pkg_p = base_part[2:].strip("/")
+                        t_name = pkg_p.rsplit("/", 1)[-1] if pkg_p else ""
+                    if not pkg_p or not t_name:
+                        continue
+                    canon_lbl = f"//{pkg_p}:{t_name}"
+                    bz_lbl = (
+                        f"@//{pkg_p}"
+                        if t_name == pkg_p.rsplit("/", 1)[-1]
+                        else f"@//{pkg_p}:{t_name}"
+                    )
+                    dir_exists, gn_exists, gn_mtime, cur_tgts, base_tgts = (
+                        load_pkg_gn_info(pkg_p)
+                    )
+
+                    if dir_exists and not gn_exists:
+                        msg_t = (
+                            f"`Test:` footer `{cmd_str}` runs `fx build` on `{raw_lbl}`, "
+                            f"but `{pkg_p}/BUILD.gn` does not exist (removed in migration), "
+                            "so `test_verifier` will fail with "
+                            "`test_footer_command_failed` (`Unknown GN label`)."
+                        )
+                        rem_t = (
+                            f"Replace `fx build {raw_lbl}` in commit `Test:` footers and "
+                            "`CoderReport.test_footers` with a Bazel command such as "
+                            f"`fx bazel build --config=fuchsia_platform {bz_lbl}` (or "
+                            "`--config=host` / `fx bazel test --config=host` for host targets)."
+                        )
+                        add(
+                            "test_footer_unknown_gn_build_target",
+                            ln_no,
+                            msg_t,
+                            rem_t,
+                            severity="error",
+                        )
+                        continue
+
+                    if (
+                        gn_exists
+                        and t_name in base_tgts
+                        and t_name not in cur_tgts
+                        and (no_tc is None or canon_lbl not in no_tc)
+                    ):
+                        msg_t = (
+                            f"`Test:` footer `{cmd_str}` runs `fx build` on `{raw_lbl}`, "
+                            f"but target `{t_name}` was removed from `{pkg_p}/BUILD.gn`, "
+                            "so `test_verifier` will fail with "
+                            "`test_footer_command_failed` (`Unknown GN label`)."
+                        )
+                        rem_t = (
+                            f"Remove `fx build {raw_lbl}` from commit `Test:` footers and "
+                            "`CoderReport.test_footers` and verify the migrated Bazel "
+                            f"target with `fx bazel build --config=fuchsia_platform {bz_lbl}` "
+                            "(or `--config=host` for host targets)."
+                        )
+                        add(
+                            "test_footer_unknown_gn_build_target",
+                            ln_no,
+                            msg_t,
+                            rem_t,
+                            severity="error",
+                        )
+                        continue
+
+                    if no_tc is None:
+                        continue
+                    if gn_exists and no_mtime < gn_mtime and t_name not in base_tgts:
+                        continue
+                    keys = no_tc.get(canon_lbl, set())
+                    if eff_tc:
+                        configured = f"{canon_lbl}({eff_tc})" in keys or (
+                            canon_lbl in keys and "host" not in eff_tc
+                        )
+                    elif eff_is_host:
+                        configured = any(
+                            "host" in k.split("(", 1)[1] for k in keys if "(" in k
+                        )
+                    else:
+                        configured = canon_lbl in keys
+                    if configured:
+                        continue
+                    has_host_key = any(
+                        "host" in k.split("(", 1)[1] for k in keys if "(" in k
+                    )
+                    if not eff_is_host and not eff_tc and has_host_key:
+                        msg_t = (
+                            f"`Test:` footer `{cmd_str}` runs unqualified `fx build` on "
+                            f"`{raw_lbl}`, which is only configured in a host toolchain "
+                            f"in `{bdir}/ninja_outputs.json`, so `test_verifier` will "
+                            "fail with `test_footer_command_failed` (`Unknown GN label`)."
+                        )
+                        rem_t = (
+                            f"Use `fx build --host {raw_lbl}` or replace it with "
+                            f"`fx bazel build --config=host {bz_lbl}` (or "
+                            f"`fx bazel test --config=host {bz_lbl}` for host tests) in "
+                            "commit `Test:` footers and `CoderReport.test_footers`."
+                        )
+                    else:
+                        msg_t = (
+                            f"`Test:` footer `{cmd_str}` runs `fx build` on `{raw_lbl}`, "
+                            f"which is not in the configured GN graph "
+                            f"(`{bdir}/ninja_outputs.json`; e.g. a package cutover "
+                            "removed its GN consumer or the target is unwired), so "
+                            "`test_verifier` will fail with `test_footer_command_failed` "
+                            "(`Unknown GN label`)."
+                        )
+                        rem_t = (
+                            f"Remove `fx build {raw_lbl}` from commit `Test:` footers and "
+                            "`CoderReport.test_footers`, and verify the migrated Bazel "
+                            f"target with `fx bazel build --config=fuchsia_platform {bz_lbl}` "
+                            "(or `--config=host` for host targets)."
+                        )
+                    add(
+                        "test_footer_unconfigured_gn_build_target",
+                        ln_no,
+                        msg_t,
+                        rem_t,
+                        severity="error",
+                    )
+
+    check_fx_build_footer_targets(test_lines)
     has_tests = False
     for d in dirs:
         try:
@@ -2244,7 +2658,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     source_edit_reason_re = re.compile(
         r"\b(bitrot|unbuilt|not\s+built|disconnected|pre-existing|compile|build\s+error"
         r"|type\s+error|syntax|E0\d{3}|runtime_dir|host_test_data|test_data|testdata"
-        r"|working\s+directory|cwd|clippy|include)\b",
+        r"|working\s+directory|cwd|clippy|include|_ALL_SOURCE|macro[- ]redefined)\b",
         re.I,
     )
 

@@ -79,22 +79,22 @@ class SuspensionInfo:
         )
 
         filters = (
-            trace_utils.EventFilter(
+            trace_utils.EventMatcher(
                 category=_EVENT_CATEGORY,
                 name=_SAG_EVENT_NAME,
                 type=trace_model.DurationEvent,
             ),
-            trace_utils.EventFilter(
+            trace_utils.EventMatcher(
                 category=_EVENT_CATEGORY,
                 name=_SUSPEND_EVENT_NAME,
                 type=trace_model.DurationEvent,
             ),
-            trace_utils.EventFilter(
+            trace_utils.EventMatcher(
                 category=_EVENT_CATEGORY,
                 name=_STARNIX_RUNNER_SUSPEND_EVENT_NAME,
                 type=trace_model.InstantEvent,
             ),
-            trace_utils.EventFilter(
+            trace_utils.EventMatcher(
                 category=_EVENT_CATEGORY,
                 name=_STARNIX_RUNNER_RESUME_EVENT_NAME,
                 type=trace_model.DurationEvent,
@@ -234,12 +234,12 @@ class SuspendMetricsProcessor(trace_metrics.MetricsProcessor):
             Set of metrics results for this test case.
         """
         filters = (
-            trace_utils.EventFilter(
+            trace_utils.EventMatcher(
                 category=_EVENT_CATEGORY,
                 name=_SYSFS_EVENT_NAME,
                 type=trace_model.DurationEvent,
             ),
-            trace_utils.EventFilter(
+            trace_utils.EventMatcher(
                 category=_EVENT_CATEGORY,
                 name=_SAG_EVENT_NAME,
                 type=trace_model.DurationEvent,

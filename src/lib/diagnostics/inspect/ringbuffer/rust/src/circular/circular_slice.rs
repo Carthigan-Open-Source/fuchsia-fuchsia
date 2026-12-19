@@ -10,7 +10,7 @@ use std::borrow::Cow;
 /// All offsets are relative to the start of the usable ring data payload (`0..capacity`), keeping
 /// framing headers and any trailing page-alignment padding unreachable.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CircularSlice<'a> {
+pub struct CircularSlice<'a> {
     bytes: &'a [u8],
     capacity: u32,
 }
@@ -20,7 +20,7 @@ impl<'a> CircularSlice<'a> {
     ///
     /// Returns `None` if `bytes` is empty or longer than `u32::MAX`.
     #[inline]
-    pub(crate) fn new(bytes: &'a [u8]) -> Option<Self> {
+    pub fn new(bytes: &'a [u8]) -> Option<Self> {
         let capacity = u32::try_from(bytes.len()).ok()?;
         if capacity == 0 {
             return None;

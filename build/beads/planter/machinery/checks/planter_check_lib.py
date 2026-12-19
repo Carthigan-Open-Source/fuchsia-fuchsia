@@ -72,16 +72,20 @@ HOST_TEST_RULES = {
 }
 # The subset that passes `tags` on to the discovered target, so that tagging them
 # "manual" keeps recursive patterns from selecting them. The other macros (e.g.
-# host_rustc_test, host_go_test, host_cc_test) need an `exclude_tests` entry instead.
+# host_cc_test) need an `exclude_tests` entry instead.
 MANUAL_TAG_FORWARDING_TEST_RULES = {
+    "define_and_wrap_host_rust_test",
     "driver_bind_bytecode_test",
     "fuzzer_package",
     "fx_bootfs_test",
     "fx_test",
     "fx_unittest_package",
+    "host_go_test",
     "host_py_test",
+    "host_rustc_test",
     "host_test",
     "python_mobly_test",
+    "wrap_host_rust_test",
 }
 
 GN_NON_TARGET_KEYWORDS = {
@@ -5386,3 +5390,850 @@ def read_bazel2gn_go_sources(workdir, git_rev=None):
             except OSError:
                 pass
     return "\n".join(chunks)
+
+
+_GN_NON_DEP_ATTRS = frozenset(
+    {
+        "visibility",
+        "assert_no_deps",
+        "friend",
+        "output_name",
+        "package_name",
+        "component_name",
+        "crate_name",
+        "binary_name",
+        "library_name",
+        "test_component_name",
+        "sdk_name",
+        "manifest",
+        "expectations",
+        "source_root",
+        "sources",
+        "public",
+        "inputs",
+        "outputs",
+        "args",
+        "cflags",
+        "cflags_cc",
+        "defines",
+        "include_dirs",
+        "configs",
+        "public_configs",
+        "all_dependent_configs",
+        "metadata",
+    }
+)
+_GN_TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_GN_IDENT_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+_GN_INTERP_TOKEN_RE = re.compile(
+    r"\$\{([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\}|\$([A-Za-z_]\w*)(?![A-Za-z0-9_])"
+)
+_GN_EXCLUDED_ATTR_RE = re.compile(r"^_?excluded_")
+
+
+def _gn_lookup_var(env, dotted_name):
+    """Looks up `ident` or `ident.field...` inside `env`, returning `(found, val)`."""
+    parts = dotted_name.split(".")
+    if parts[0] not in env:
+        return False, None
+    cur = env[parts[0]]
+    for part in parts[1:]:
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def _gn_interp_string(raw_str, env):
+    """Expands `${var}`, `${scope.field}`, and `$var` tokens known in `env`."""
+    if "$" not in raw_str or not env:
+        return raw_str
+    out = raw_str
+    for _ in range(4):
+
+        def _repl(match):
+            key = match.group(1) or match.group(2)
+            found, val = _gn_lookup_var(env, key)
+            return val if found and isinstance(val, str) else match.group(0)
+
+        nxt = _GN_INTERP_TOKEN_RE.sub(_repl, out)
+        if nxt == out or "$" not in nxt:
+            return nxt
+        out = nxt
+    return out
+
+
+def _gn_extract_local_target_name(label_str, clean_pkg):
+    """Returns the local GN target name if `label_str` resolves to `clean_pkg`."""
+    if not isinstance(label_str, str):
+        return None
+    stripped = re.sub(r"\([^()]*\)$", "", label_str.strip())
+    if not stripped or "$" in stripped:
+        return None
+    name = None
+    if stripped.startswith(":"):
+        name = stripped[1:]
+    elif clean_pkg and stripped.startswith(f"//{clean_pkg}:"):
+        name = stripped[len(clean_pkg) + 3 :]
+    elif clean_pkg and stripped == f"//{clean_pkg}":
+        name = os.path.basename(clean_pkg)
+    if name and _GN_TARGET_NAME_RE.match(name):
+        return name
+    return None
+
+
+def _gn_is_dep_attr(attr_name):
+    """True if `attr_name` may hold GN dependency/component/test labels."""
+    root = attr_name.split(".", 1)[0]
+    return (
+        bool(root)
+        and not root.startswith("_")
+        and root not in _GN_NON_DEP_ATTRS
+        and not _GN_EXCLUDED_ATTR_RE.match(root)
+    )
+
+
+def _gn_record_refs(value, clean_pkg, refs):
+    """Records resolved local target names from a string or list attribute value."""
+    if isinstance(value, str):
+        tname = _gn_extract_local_target_name(value, clean_pkg)
+        if tname:
+            refs.add(tname)
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                tname = _gn_extract_local_target_name(item, clean_pkg)
+                if tname:
+                    refs.add(tname)
+
+
+def _gn_skip_ws(src, pos):
+    n = len(src)
+    while pos < n and src[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _gn_read_string(src, pos):
+    """Reads a double-quoted GN string starting at `pos`, returning `(raw, next_pos)`."""
+    n = len(src)
+    i = pos + 1
+    chars = []
+    while i < n:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            chars.append(src[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            return "".join(chars), i + 1
+        chars.append(ch)
+        i += 1
+    return "".join(chars), n
+
+
+def _gn_clone_env(env):
+    cloned = {}
+    for k, v in env.items():
+        if isinstance(v, list):
+            cloned[k] = list(v)
+        elif isinstance(v, dict):
+            cloned[k] = dict(v)
+        else:
+            cloned[k] = v
+    return cloned
+
+
+def _gn_merge_branch_envs(base_env, branch_envs):
+    """Merges state from uncertain `if`/`else` branches back into `base_env`."""
+    all_keys = set(base_env.keys())
+    for benv in branch_envs:
+        all_keys.update(benv.keys())
+    for key in all_keys:
+        base_val = base_env.get(key)
+        bvals = [benv[key] for benv in branch_envs if key in benv]
+        if not bvals:
+            continue
+        if isinstance(base_val, list) and all(
+            isinstance(v, list) for v in bvals
+        ):
+            merged = list(base_val)
+            for blist in bvals:
+                tail = (
+                    blist[len(base_val) :]
+                    if blist[: len(base_val)] == base_val
+                    else blist
+                )
+                for item in tail:
+                    if item not in merged:
+                        merged.append(item)
+            base_env[key] = merged
+        elif key not in base_env:
+            if all(isinstance(v, list) for v in bvals):
+                merged = []
+                for blist in bvals:
+                    for item in blist:
+                        if item not in merged:
+                            merged.append(item)
+                base_env[key] = merged
+            else:
+                base_env[key] = bvals[0]
+        elif len(bvals) == 1:
+            base_env[key] = bvals[0]
+
+
+def _gn_split_top_level_op(expr, op):
+    """Splits `expr` on `op` (`||` or `&&`) outside quotes and parentheses."""
+    parts = []
+    depth = 0
+    in_str = False
+    start = 0
+    i = 0
+    n = len(expr)
+    oplen = len(op)
+    while i < n:
+        ch = expr[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            in_str = ch != '"'
+        elif ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and expr[i : i + oplen] == op:
+            parts.append(expr[start:i])
+            i += oplen
+            start = i
+            continue
+        i += 1
+    if not parts:
+        return None
+    parts.append(expr[start:])
+    return parts
+
+
+def _gn_eval_cond(cond_str, env):
+    """Three-valued evaluator (`True`, `False`, or `None` when unknown) for GN conditions."""
+    s = cond_str.strip()
+    if not s:
+        return None
+    while (
+        s.startswith("(") and find_closing_delim(s, 0, "(", ")") == len(s) - 1
+    ):
+        s = s[1:-1].strip()
+    or_parts = _gn_split_top_level_op(s, "||")
+    if or_parts is not None:
+        saw_unknown = False
+        for part in or_parts:
+            res = _gn_eval_cond(part, env)
+            if res is True:
+                return True
+            if res is None:
+                saw_unknown = True
+        return None if saw_unknown else False
+    and_parts = _gn_split_top_level_op(s, "&&")
+    if and_parts is not None:
+        saw_unknown = False
+        for part in and_parts:
+            res = _gn_eval_cond(part, env)
+            if res is False:
+                return False
+            if res is None:
+                saw_unknown = True
+        return None if saw_unknown else True
+    if s.startswith("!"):
+        inner = _gn_eval_cond(s[1:], env)
+        return None if inner is None else (not inner)
+    m_def = re.match(r"^defined\(\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)$", s)
+    if m_def:
+        dotted = m_def.group(1)
+        parts = dotted.split(".")
+        if len(parts) == 1:
+            return True if parts[0] in env else None
+        if parts[0] not in env:
+            return None
+        cur = env[parts[0]]
+        for part in parts[1:]:
+            if not isinstance(cur, dict):
+                return None
+            if part not in cur:
+                return False
+            cur = cur[part]
+        return True
+    m_cmp = re.match(
+        r'^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(==|!=)\s*"((?:[^"\\]|\\.)*)"$',
+        s,
+    )
+    if m_cmp:
+        found, val = _gn_lookup_var(env, m_cmp.group(1))
+        if not found or not isinstance(val, str):
+            return None
+        rhs = _gn_interp_string(m_cmp.group(3), env)
+        return (val == rhs) if m_cmp.group(2) == "==" else (val != rhs)
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    if _GN_IDENT_RE.fullmatch(s):
+        found, val = _gn_lookup_var(env, s)
+        return val if found and isinstance(val, bool) else None
+    return None
+
+
+def _gn_eval_primary(
+    src, pos, env, top_env, templates, clean_pkg, refs, depth, budget
+):
+    """Evaluates one primary GN expression starting at `pos`."""
+    pos = _gn_skip_ws(src, pos)
+    n = len(src)
+    if pos >= n:
+        return None, pos
+    ch = src[pos]
+    if ch == '"':
+        raw, nxt = _gn_read_string(src, pos)
+        return _gn_interp_string(raw, env), nxt
+    if ch == "{":
+        close_i = find_closing_delim(src, pos, "{", "}")
+        scope_dict = {}
+        _gn_exec_block(
+            src[pos + 1 : close_i],
+            _gn_clone_env(env),
+            top_env,
+            templates,
+            clean_pkg,
+            refs,
+            in_target=False,
+            depth=depth + 1,
+            budget=budget,
+            capture_scope=scope_dict,
+        )
+        return scope_dict, min(close_i + 1, n)
+    if ch == "[":
+        close_i = find_closing_delim(src, pos, "[", "]")
+        items = []
+        cur = pos + 1
+        while cur < close_i and budget[0] > 0:
+            cur = _gn_skip_ws(src, cur)
+            if cur >= close_i:
+                break
+            if src[cur] == ",":
+                cur += 1
+                continue
+            prev_cur = cur
+            item_val, cur = _gn_eval_expr(
+                src,
+                cur,
+                env,
+                top_env,
+                templates,
+                clean_pkg,
+                refs,
+                depth,
+                budget,
+            )
+            if item_val is not None:
+                items.append(item_val)
+            cur = _gn_skip_ws(src, cur)
+            if cur < close_i and src[cur] == ",":
+                cur += 1
+            elif cur == prev_cur:
+                cur += 1
+        return items, min(close_i + 1, n)
+    m_num = re.match(r"-?\d+", src[pos:])
+    if m_num:
+        return None, pos + m_num.end()
+    m_id = _GN_IDENT_RE.match(src, pos)
+    if m_id:
+        ident = m_id.group(0)
+        nxt = _gn_skip_ws(src, m_id.end())
+        if nxt < n and src[nxt] == "(":
+            close_p = find_closing_delim(src, nxt, "(", ")")
+            if ident == "get_label_info":
+                arg0, _ = _gn_eval_expr(
+                    src,
+                    nxt + 1,
+                    env,
+                    top_env,
+                    templates,
+                    clean_pkg,
+                    refs,
+                    depth,
+                    budget,
+                )
+                if isinstance(arg0, str):
+                    return arg0, min(close_p + 1, n)
+            return None, min(close_p + 1, n)
+        if ident == "true":
+            return True, m_id.end()
+        if ident == "false":
+            return False, m_id.end()
+        found, val = _gn_lookup_var(env, ident)
+        if found:
+            if isinstance(val, list):
+                return list(val), m_id.end()
+            if isinstance(val, dict):
+                return dict(val), m_id.end()
+            return val, m_id.end()
+        return None, m_id.end()
+    return None, pos
+
+
+def _gn_eval_expr(
+    src, pos, env, top_env, templates, clean_pkg, refs, depth, budget
+):
+    """Evaluates a GN expression including `+` list concatenation."""
+    val, pos = _gn_eval_primary(
+        src, pos, env, top_env, templates, clean_pkg, refs, depth, budget
+    )
+    n = len(src)
+    while budget[0] > 0:
+        ws = _gn_skip_ws(src, pos)
+        if ws >= n or src[ws] != "+" or (ws + 1 < n and src[ws + 1] == "="):
+            break
+        rhs, nxt = _gn_eval_primary(
+            src, ws + 1, env, top_env, templates, clean_pkg, refs, depth, budget
+        )
+        if nxt <= ws + 1:
+            break
+        pos = nxt
+        if isinstance(val, list) and isinstance(rhs, list):
+            val = val + rhs
+        elif isinstance(rhs, list) and val is None:
+            val = list(rhs)
+    return val, pos
+
+
+def _gn_apply_forward_vars(args_src, env, capture_scope):
+    """Applies `forward_variables_from(invoker, ...)` inside a template or target body."""
+    m_src = _GN_IDENT_RE.match(args_src.strip())
+    if not m_src:
+        return
+    found, src_scope = _gn_lookup_var(env, m_src.group(0))
+    if not found or not isinstance(src_scope, dict):
+        return
+    rest = args_src[args_src.find(m_src.group(0)) + len(m_src.group(0)) :]
+    comma = rest.find(",")
+    if comma < 0:
+        return
+    rest = rest[comma + 1 :].strip()
+    keys = []
+    excluded = set()
+    if rest.startswith('"*"'):
+        keys = list(src_scope.keys())
+        after = rest[3:].lstrip()
+        if after.startswith(","):
+            excluded.update(re.findall(r'"((?:[^"\\]|\\.)*)"', after[1:]))
+    elif rest.startswith("["):
+        end_b = find_closing_delim(rest, 0, "[", "]")
+        keys = re.findall(r'"((?:[^"\\]|\\.)*)"', rest[1:end_b])
+    for key in keys:
+        if key in excluded or key not in src_scope:
+            continue
+        val = src_scope[key]
+        copied = (
+            list(val)
+            if isinstance(val, list)
+            else (dict(val) if isinstance(val, dict) else val)
+        )
+        env[key] = copied
+        if capture_scope is not None:
+            capture_scope[key] = copied
+
+
+def _gn_apply_assign(target_dict, lhs, op, val):
+    """Applies `=`, `+=`, or `-=` to `target_dict` (ignoring dotted LHS updates)."""
+    if "." in lhs:
+        return
+    if op == "=":
+        if val is not None:
+            target_dict[lhs] = val
+    elif op == "+=":
+        if isinstance(val, list):
+            cur = target_dict.get(lhs)
+            if isinstance(cur, list):
+                cur.extend(val)
+            else:
+                target_dict[lhs] = list(val)
+    elif op == "-=":
+        if isinstance(val, list) and isinstance(target_dict.get(lhs), list):
+            target_dict[lhs] = [x for x in target_dict[lhs] if x not in val]
+
+
+def _gn_exec_block(
+    src,
+    env,
+    top_env,
+    templates,
+    clean_pkg,
+    refs,
+    in_target=False,
+    depth=0,
+    budget=None,
+    capture_scope=None,
+    max_depth=8,
+    max_foreach=256,
+):
+    """Conservatively executes a comment-blanked GN block to expand local label refs."""
+    if budget is None:
+        budget = [10000]
+    if depth > max_depth or budget[0] <= 0:
+        return
+    pos = 0
+    n = len(src)
+    while pos < n and budget[0] > 0:
+        pos = _gn_skip_ws(src, pos)
+        if pos >= n:
+            break
+        budget[0] -= 1
+        prev_pos = pos
+        m_id = _GN_IDENT_RE.match(src, pos)
+        if not m_id:
+            pos += 1
+            continue
+        ident = m_id.group(0)
+        after_id = _gn_skip_ws(src, m_id.end())
+        if after_id < n and src[after_id] == "(":
+            close_p = find_closing_delim(src, after_id, "(", ")")
+            args_str = src[after_id + 1 : close_p]
+            after_p = _gn_skip_ws(src, close_p + 1)
+            if ident == "if" and after_p < n and src[after_p] == "{":
+                branches = []
+                cur_cond = args_str
+                cur_open = after_p
+                while True:
+                    cur_close = find_closing_delim(src, cur_open, "{", "}")
+                    branches.append((cur_cond, src[cur_open + 1 : cur_close]))
+                    nxt = _gn_skip_ws(src, cur_close + 1)
+                    m_else = re.match(r"else\b", src[nxt:])
+                    if not m_else:
+                        pos = min(cur_close + 1, n)
+                        break
+                    after_else = _gn_skip_ws(src, nxt + m_else.end())
+                    m_elif = re.match(r"if\s*\(", src[after_else:])
+                    if m_elif:
+                        ep_open = after_else + m_elif.end() - 1
+                        ep_close = find_closing_delim(src, ep_open, "(", ")")
+                        eb_open = _gn_skip_ws(src, ep_close + 1)
+                        if eb_open < n and src[eb_open] == "{":
+                            cur_cond = src[ep_open + 1 : ep_close]
+                            cur_open = eb_open
+                            continue
+                    if after_else < n and src[after_else] == "{":
+                        ec_close = find_closing_delim(src, after_else, "{", "}")
+                        branches.append((None, src[after_else + 1 : ec_close]))
+                        pos = min(ec_close + 1, n)
+                        break
+                    pos = min(cur_close + 1, n)
+                    break
+                uncertain_envs = []
+                uncertain_caps = []
+                for idx, (b_cond, b_body) in enumerate(branches):
+                    cval = (
+                        True if b_cond is None else _gn_eval_cond(b_cond, env)
+                    )
+                    if cval is False:
+                        continue
+                    if cval is True and not uncertain_envs:
+                        _gn_exec_block(
+                            b_body,
+                            env,
+                            top_env,
+                            templates,
+                            clean_pkg,
+                            refs,
+                            in_target=in_target,
+                            depth=depth + 1,
+                            budget=budget,
+                            capture_scope=capture_scope,
+                            max_depth=max_depth,
+                            max_foreach=max_foreach,
+                        )
+                        break
+                    for _, rem_body in branches[idx:]:
+                        b_env = _gn_clone_env(env)
+                        b_cap = (
+                            _gn_clone_env(capture_scope)
+                            if capture_scope is not None
+                            else None
+                        )
+                        _gn_exec_block(
+                            rem_body,
+                            b_env,
+                            top_env,
+                            templates,
+                            clean_pkg,
+                            refs,
+                            in_target=in_target,
+                            depth=depth + 1,
+                            budget=budget,
+                            capture_scope=b_cap,
+                            max_depth=max_depth,
+                            max_foreach=max_foreach,
+                        )
+                        uncertain_envs.append(b_env)
+                        if b_cap is not None:
+                            uncertain_caps.append(b_cap)
+                    break
+                if uncertain_envs:
+                    _gn_merge_branch_envs(env, uncertain_envs)
+                    if capture_scope is not None and uncertain_caps:
+                        if in_target:
+                            for b_cap in (capture_scope, *uncertain_caps):
+                                for bk, bv in b_cap.items():
+                                    if _gn_is_dep_attr(bk) and not isinstance(
+                                        bv, list
+                                    ):
+                                        _gn_record_refs(bv, clean_pkg, refs)
+                        _gn_merge_branch_envs(capture_scope, uncertain_caps)
+                continue
+            if ident == "foreach" and after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                body = src[after_p + 1 : close_b]
+                m_fe = re.match(r"\s*([A-Za-z_]\w*)\s*,", args_str)
+                if m_fe:
+                    loop_var = m_fe.group(1)
+                    iter_val, _ = _gn_eval_expr(
+                        args_str,
+                        m_fe.end(),
+                        env,
+                        top_env,
+                        templates,
+                        clean_pkg,
+                        refs,
+                        depth,
+                        budget,
+                    )
+                    if isinstance(iter_val, list):
+                        had_prev = loop_var in env
+                        prev_val = env.get(loop_var)
+                        for item in iter_val[:max_foreach]:
+                            if budget[0] <= 0:
+                                break
+                            env[loop_var] = item
+                            _gn_exec_block(
+                                body,
+                                env,
+                                top_env,
+                                templates,
+                                clean_pkg,
+                                refs,
+                                in_target=in_target,
+                                depth=depth + 1,
+                                budget=budget,
+                                capture_scope=capture_scope,
+                                max_depth=max_depth,
+                                max_foreach=max_foreach,
+                            )
+                        if had_prev:
+                            env[loop_var] = prev_val
+                        else:
+                            env.pop(loop_var, None)
+                pos = min(close_b + 1, n)
+                continue
+            if ident == "template" and after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                t_name, _ = _gn_eval_expr(
+                    args_str,
+                    0,
+                    env,
+                    top_env,
+                    templates,
+                    clean_pkg,
+                    refs,
+                    depth,
+                    budget,
+                )
+                if isinstance(t_name, str) and t_name and "$" not in t_name:
+                    templates[t_name] = (
+                        src[after_p + 1 : close_b],
+                        _gn_clone_env(env),
+                    )
+                pos = min(close_b + 1, n)
+                continue
+            if ident == "set_defaults" and after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                pos = min(close_b + 1, n)
+                continue
+            if ident == "declare_args" and after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                _gn_exec_block(
+                    src[after_p + 1 : close_b],
+                    env,
+                    top_env,
+                    templates,
+                    clean_pkg,
+                    refs,
+                    in_target=False,
+                    depth=depth + 1,
+                    budget=budget,
+                    capture_scope=capture_scope,
+                    max_depth=max_depth,
+                    max_foreach=max_foreach,
+                )
+                pos = min(close_b + 1, n)
+                continue
+            if after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                body = src[after_p + 1 : close_b]
+                resolved_name, _ = _gn_eval_expr(
+                    args_str,
+                    0,
+                    env,
+                    top_env,
+                    templates,
+                    clean_pkg,
+                    refs,
+                    depth,
+                    budget,
+                )
+                if ident in templates:
+                    invoker_scope = {}
+                    _gn_exec_block(
+                        body,
+                        _gn_clone_env(env),
+                        top_env,
+                        templates,
+                        clean_pkg,
+                        refs,
+                        in_target=False,
+                        depth=depth + 1,
+                        budget=budget,
+                        capture_scope=invoker_scope,
+                        max_depth=max_depth,
+                        max_foreach=max_foreach,
+                    )
+                    tmpl_body, def_env = templates[ident]
+                    tmpl_env = _gn_clone_env(top_env)
+                    tmpl_env.update(_gn_clone_env(def_env))
+                    if isinstance(resolved_name, str):
+                        tmpl_env["target_name"] = resolved_name
+                    tmpl_env["invoker"] = invoker_scope
+                    _gn_exec_block(
+                        tmpl_body,
+                        tmpl_env,
+                        top_env,
+                        templates,
+                        clean_pkg,
+                        refs,
+                        in_target=False,
+                        depth=depth + 1,
+                        budget=budget,
+                        max_depth=max_depth,
+                        max_foreach=max_foreach,
+                    )
+                else:
+                    target_env = _gn_clone_env(env)
+                    target_scope = {}
+                    if isinstance(resolved_name, str):
+                        target_env["target_name"] = resolved_name
+                    _gn_exec_block(
+                        body,
+                        target_env,
+                        top_env,
+                        templates,
+                        clean_pkg,
+                        refs,
+                        in_target=True,
+                        depth=depth + 1,
+                        budget=budget,
+                        capture_scope=target_scope,
+                        max_depth=max_depth,
+                        max_foreach=max_foreach,
+                    )
+                    for attr, attr_val in target_scope.items():
+                        if _gn_is_dep_attr(attr):
+                            _gn_record_refs(attr_val, clean_pkg, refs)
+                pos = min(close_b + 1, n)
+                continue
+            if ident == "forward_variables_from":
+                _gn_apply_forward_vars(args_str, env, capture_scope)
+            pos = min(close_p + 1, n)
+            continue
+        m_op = re.match(r"(\+=|-=|=(?!=))", src[after_id:])
+        if m_op:
+            op = m_op.group(1)
+            val, nxt = _gn_eval_expr(
+                src,
+                after_id + len(op),
+                env,
+                top_env,
+                templates,
+                clean_pkg,
+                refs,
+                depth,
+                budget,
+            )
+            _gn_apply_assign(env, ident, op, val)
+            if depth == 0 and capture_scope is None and not in_target:
+                _gn_apply_assign(top_env, ident, op, val)
+            if capture_scope is not None:
+                _gn_apply_assign(capture_scope, ident, op, val)
+            pos = max(nxt, after_id + len(op))
+            continue
+        pos = max(m_id.end(), prev_pos + 1)
+
+
+def expand_gn_local_label_refs(gn_text, pkg_dir="", workdir="", base_rev=""):
+    """Returns local target names referenced in `gn_text` after expanding GN vars, loops, and templates.
+
+    Evaluates scalar strings, lists, lists of scopes (`[{ field = ... }]`), `foreach(...)`,
+    and invocations of same-file (or same-package imported `.gni`) `template(...)` definitions.
+    Uninvoked template bodies, unused variables, subtracted deps (`-=`), and non-dep attributes
+    (`visibility`, `assert_no_deps`, etc.) are excluded.
+    """
+    if not gn_text:
+        return set()
+    clean_pkg = (pkg_dir or "").strip("/")
+    clean = blank_comments(gn_text)
+    env = {}
+    top_env = {}
+    templates = {}
+    refs = set()
+    budget = [10000]
+    if workdir and clean_pkg:
+        loaded = 0
+        for raw_imp in re.findall(r'\bimport\(\s*"([^"$]+)"\s*\)', clean):
+            if loaded >= 16:
+                break
+            is_same_pkg = not raw_imp.startswith("//") or raw_imp.startswith(
+                f"//{clean_pkg}/"
+            )
+            if not is_same_pkg:
+                continue
+            gni_txt, _ = read_imported_gni_text(
+                workdir,
+                clean_pkg,
+                raw_imp,
+                base_rev,
+                prefer_base=bool(base_rev),
+            )
+            if not gni_txt:
+                continue
+            loaded += 1
+            _gn_exec_block(
+                blank_comments(gni_txt),
+                env,
+                top_env,
+                templates,
+                clean_pkg,
+                set(),
+                in_target=False,
+                depth=0,
+                budget=budget,
+            )
+    _gn_exec_block(
+        clean,
+        env,
+        top_env,
+        templates,
+        clean_pkg,
+        refs,
+        in_target=False,
+        depth=0,
+        budget=budget,
+    )
+    return refs

@@ -9,6 +9,14 @@ Each check is implemented as a small module in this directory that subclasses
    subclassing `BazelCheck` from `framework` (see
    [`BazelCheck` Attributes](#bazelcheck-attributes) below) and decorating it
    with `@register_check`.
+   * **Check naming**: When a check forbids a pattern, name it
+     `bazel_no_<what_is_forbidden>` (`checks/no_<what_is_forbidden>.py`,
+     `name = "bazel_no_<what_is_forbidden>"`, allowlist
+     `build/bazel/shac/allowlists/bazel_no_<what_is_forbidden>.json`) so
+     allowlist entries are self-explanatory in code review (or
+     `bazel_migration_no_<what_is_forbidden>` for migration-only checks). When
+     enforcing presence rather than absence, prefer clear positive phrasing
+     (for example, `bazel_bzl_files_have_load_visibility`).
    * **High-level overview**: When a check enforces multiple lint conditions,
      performs multi-pass analysis (such as in `check_module()`), or exceeds
      ~100 lines, include a high-level overview in the module docstring at the
@@ -145,9 +153,13 @@ Each check is implemented as a small module in this directory that subclasses
 ## `BazelCheck` Attributes {:#bazelcheck-attributes}
 
 * `name: str` - Must match the `shac` check name in `bazel.star` (e.g.
-  `"bazel_target_visibility"`). Also determines the optional allowlist filename
+  `"bazel_no_public_target_visibility"`). Prefer `bazel_no_<what_is_forbidden>`
+  when forbidding a pattern (or `bazel_migration_no_<what_is_forbidden>` for
+  migration-only checks), and clear positive phrasing (for example,
+  `"bazel_bzl_files_have_load_visibility"`) when enforcing presence rather than
+  absence, so the optional allowlist filename
   (`build/bazel/shac/allowlists/<name>.json`, relative to the linted repository
-  root).
+  root) is self-explanatory in code review.
 * `file_kinds: frozenset[FileKind]` - The file kinds this check applies to
   (`FileKind.BUILD`, `FileKind.BZL`, `FileKind.MODULE`, `FileKind.WORKSPACE`,
   `FileKind.REPO`, `FileKind.PYTHON`). **Important**: Files matching each declared `FileKind`
@@ -180,7 +192,7 @@ Each check is implemented as a small module in this directory that subclasses
     `build/bazel/shac/allowlists/<name>.json` is optional (if no file exists on
     disk in the linted repository, the allowlist is empty).
   * Leave as `False` when a check is **non-negotiable** and violations must
-    never be committed or allowlisted (for example, `bazel_vendor_paths`, where
+    never be committed or allowlisted (for example, `bazel_no_disallowed_vendor_paths`, where
     vendor subpaths must never be referenced in public Fuchsia code). When
     `False`, no allowlist is loaded and the linter fails if the repo-relative
     `build/bazel/shac/allowlists/<name>.json` exists on disk.

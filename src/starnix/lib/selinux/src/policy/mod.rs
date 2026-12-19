@@ -284,45 +284,18 @@ mod parse_tests {
     const TEST_POLICIES: &[(&str, &[u8])] = &[
         ("selinux_testsuite", include_bytes!("../../testdata/policies/selinux_testsuite")),
         ("emulator", include_bytes!("../../testdata/policies/emulator")),
-        (
-            "conditional_policy",
-            include_bytes!("../../testdata/policies/prebuilt/conditional_policy"),
-        ),
-        ("minimal_policy", include_bytes!("../../testdata/policies/prebuilt/minimal_policy")),
-        ("allow_fork_policy", include_bytes!("../../testdata/policies/prebuilt/allow_fork_policy")),
-        (
-            "class_defaults_policy",
-            include_bytes!("../../testdata/policies/prebuilt/class_defaults_policy"),
-        ),
-        ("genfscon_policy", include_bytes!("../../testdata/policies/prebuilt/genfscon_policy")),
-        (
-            "genfscon_wildcard_policy",
-            include_bytes!("../../testdata/policies/prebuilt/genfscon_wildcard_policy"),
-        ),
-        (
-            "handle_unknown_policy-allow",
-            include_bytes!("../../testdata/policies/prebuilt/handle_unknown_policy-allow"),
-        ),
-        (
-            "handle_unknown_policy-deny",
-            include_bytes!("../../testdata/policies/prebuilt/handle_unknown_policy-deny"),
-        ),
-        (
-            "handle_unknown_policy-reject",
-            include_bytes!("../../testdata/policies/prebuilt/handle_unknown_policy-reject"),
-        ),
-        (
-            "range_transition_policy",
-            include_bytes!("../../testdata/policies/prebuilt/range_transition_policy"),
-        ),
-        (
-            "role_transition_policy",
-            include_bytes!("../../testdata/policies/prebuilt/role_transition_policy"),
-        ),
-        (
-            "type_transition_policy",
-            include_bytes!("../../testdata/policies/prebuilt/type_transition_policy"),
-        ),
+        ("conditional_policy", selinux_test_policies::CONDITIONAL_POLICY),
+        ("minimal_policy", selinux_test_policies::MINIMAL_POLICY),
+        ("allow_fork_policy", selinux_test_policies::ALLOW_FORK_POLICY),
+        ("class_defaults_policy", selinux_test_policies::CLASS_DEFAULTS_POLICY),
+        ("genfscon_policy", selinux_test_policies::GENFSCON_POLICY),
+        ("genfscon_wildcard_policy", selinux_test_policies::GENFSCON_WILDCARD_POLICY),
+        ("handle_unknown_policy-allow", selinux_test_policies::HANDLE_UNKNOWN_POLICY_ALLOW),
+        ("handle_unknown_policy-deny", selinux_test_policies::HANDLE_UNKNOWN_POLICY_DENY),
+        ("handle_unknown_policy-reject", selinux_test_policies::HANDLE_UNKNOWN_POLICY_REJECT),
+        ("range_transition_policy", selinux_test_policies::RANGE_TRANSITION_POLICY),
+        ("role_transition_policy", selinux_test_policies::ROLE_TRANSITION_POLICY),
+        ("type_transition_policy", selinux_test_policies::TYPE_TRANSITION_POLICY),
     ];
 
     #[test]
@@ -344,7 +317,7 @@ mod parse_tests {
 
     #[test]
     fn test_initial_sids_policy_elements() {
-        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
+        let policy_bytes = selinux_test_policies::MINIMAL_POLICY;
         let policy = Policy::parse(policy_bytes).expect("parse minimal policy");
         policy.validate().expect("validate minimal policy");
 
@@ -363,7 +336,7 @@ mod parse_tests {
 
     #[test]
     fn test_object_r_role_id_validation() {
-        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
+        let policy_bytes = selinux_test_policies::MINIMAL_POLICY;
         let mut policy = Policy::parse_and_validate(policy_bytes);
 
         // Swap the role ID of "object_r" (ID 1) with another role so that role ID 1 still exists

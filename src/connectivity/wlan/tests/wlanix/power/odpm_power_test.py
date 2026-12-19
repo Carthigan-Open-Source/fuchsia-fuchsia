@@ -48,17 +48,112 @@ _BUDGET_ACTIVE_IDLE_W = 50.0
 _BUDGET_SUSPEND_W = 50.0
 _BUDGET_WLAN_TX_W = 50.0
 
-# Durations for test scenarios and power sampling (in seconds)
-_DURATION_ACTIVE_IDLE_SEC = 30
+# Durations for test scenarios and power sampling (in seconds).
+_DURATION_IDLE_CONNECTION_SEC = 10
+_DURATION_FW_POWER_MODE_OFF_SEC = 10
+_DURATION_FW_SUSPEND_MODE_SEC = 10
+_DURATION_WLAN_TX_SEC = 20
+# Kept at 30s until async STA interface bringup settles deterministically.
+_DURATION_IDLE_NOT_CONNECTED_SEC = 30
+# Kept at 30s until async PHY power-down settles before tracing.
+_DURATION_WIFI_OFF_SEC = 30
+# Kept at 30s so PNO scanning averages across a full measurement window.
+_DURATION_PNO_SCAN_SEC = 30
+# Kept at 45s so fixed S3 suspend/resume transition overhead does not skew the mean.
 _DURATION_SUSPEND_SEC = 45
-_DURATION_WLAN_TX_SEC = 30
 _NUM_CONTINUOUS_SCANS = 5
 
 # TODO(https://fxbug.dev/574511209): Remove once bcmdhd's interim 10s
 # post-connect connectivity wake lease is removed.
 _POST_CONNECT_WAKE_LEASE_SETTLE_SEC = 12.0
 
+# Band configured on the AP for connected tests
+_AP_BAND = access_point_config.Band.BAND_5G
+
+# Maximum combined AP-side RX + TX traffic allowed during low-traffic connected
+# power measurements. Leaves margin for occasional link-local ARP/NDP/mDNS
+# frames while catching unintended background uploads (e.g., Cobalt/Timekeeper).
+_LOW_TRAFFIC_MAX_BYTES = 8 * 1024
+_LOW_TRAFFIC_MAX_PACKETS = 50
+
 # ==============================================================================
+
+
+def _require_traffic_counters(
+    status: openwrt_access_point.StationStatus, label: str
+) -> openwrt_access_point.StationTrafficCounters:
+    if status.traffic_counters is None:
+        raise signals.TestFailure(
+            f"OpenWRT station status ({label}) is missing traffic counters."
+        )
+    return status.traffic_counters
+
+
+def _assert_low_ap_traffic(
+    before: openwrt_access_point.StationStatus,
+    after: openwrt_access_point.StationStatus,
+) -> None:
+    before_counters = _require_traffic_counters(before, "before")
+    after_counters = _require_traffic_counters(after, "after")
+
+    if (
+        before.connected_time_sec is not None
+        and after.connected_time_sec is not None
+        and after.connected_time_sec < before.connected_time_sec
+    ):
+        raise signals.TestFailure(
+            "AP station connected_time_sec decreased during low-traffic "
+            "measurement (station reassociated): "
+            f"before={before.connected_time_sec}s, "
+            f"after={after.connected_time_sec}s"
+        )
+
+    rx_bytes_delta = after_counters.rx_bytes - before_counters.rx_bytes
+    rx_packets_delta = after_counters.rx_packets - before_counters.rx_packets
+    tx_bytes_delta = after_counters.tx_bytes - before_counters.tx_bytes
+    tx_packets_delta = after_counters.tx_packets - before_counters.tx_packets
+
+    if (
+        min(
+            rx_bytes_delta,
+            rx_packets_delta,
+            tx_bytes_delta,
+            tx_packets_delta,
+        )
+        < 0
+    ):
+        raise signals.TestFailure(
+            "AP station traffic counters decreased during low-traffic "
+            "measurement (station likely reassociated): "
+            f"before={before_counters}, after={after_counters}"
+        )
+
+    total_bytes = rx_bytes_delta + tx_bytes_delta
+    total_packets = rx_packets_delta + tx_packets_delta
+    _LOGGER.info(
+        "AP-side traffic during ODPM trace: "
+        "rx=%d B (%d pkts), tx=%d B (%d pkts), total=%d B (%d pkts)",
+        rx_bytes_delta,
+        rx_packets_delta,
+        tx_bytes_delta,
+        tx_packets_delta,
+        total_bytes,
+        total_packets,
+    )
+    asserts.assert_less_equal(
+        total_bytes,
+        _LOW_TRAFFIC_MAX_BYTES,
+        f"Unexpected WLAN traffic during low-traffic test: "
+        f"{total_bytes} B (AP rx={rx_bytes_delta} B, tx={tx_bytes_delta} B) "
+        f"exceeded {_LOW_TRAFFIC_MAX_BYTES} B",
+    )
+    asserts.assert_less_equal(
+        total_packets,
+        _LOW_TRAFFIC_MAX_PACKETS,
+        f"Unexpected WLAN packet count during low-traffic test: "
+        f"{total_packets} pkts (AP rx={rx_packets_delta}, tx={tx_packets_delta}) "
+        f"exceeded {_LOW_TRAFFIC_MAX_PACKETS} pkts",
+    )
 
 
 class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
@@ -66,6 +161,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
     wlanix: wlanix_testing.Wlanix
     iface: wlanix_testing.StaIface | None = None
+    _dut_mac: custom_types.MacAddress | None = None
 
     def _require_iface(self) -> wlanix_testing.StaIface:
         assert (
@@ -101,6 +197,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         # iface state. Clear stale handles before stopping Wi-Fi so teardown
         # skips removed interfaces if setup fails mid-way.
         self.iface = None
+        self._dut_mac = None
         wifi_proxy = self.wlanix.get_wifi()
         (await wifi_proxy.stop()).unwrap()
         chip = await self.wlanix.ensure_single_chip()
@@ -208,6 +305,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         wlan_iface = await self.dut.netstack.wait_for_interface(
             netstack_types.PortClass.WLAN_CLIENT
         )
+        self._dut_mac = wlan_iface.mac
         ipv4_addr = await self.dut.netstack.wait_for_ipv4_addr(wlan_iface.id_)
         _LOGGER.info(
             "Assigned IPv4 address %s on interface %s (id=%d).",
@@ -239,7 +337,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 radios=[
                     access_point_config.RadioConfig(
                         channel=access_point_config.BssChannel(
-                            access_point_config.Band.BAND_5G,
+                            _AP_BAND,
                             36,
                             access_point_config.HtMode(bw=20),
                         ),
@@ -252,6 +350,25 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                         ],
                     )
                 ]
+            )
+        )
+        self.openwrt_ap.dhcp.start_dhcp(
+            config=openwrt_access_point.DhcpConfig(
+                lan=openwrt_access_point.Lan(
+                    custom_uci_options={
+                        # Omit DHCP option 3 (default router) and option 6
+                        # (DNS), and disable IPv6 RA/DHCPv6/NDP so netcfg
+                        # does not install a default IPv4 or IPv6 route
+                        # over WLAN (wlan_metric 90 < eth_metric 100),
+                        # keeping Cobalt, Timekeeper, and reachability
+                        # probes on Ethernet while preserving 192.168.1.x
+                        # subnet access for iperf3.
+                        "dhcp_option": ["3", "6"],
+                        "ra": "disabled",
+                        "dhcpv6": "disabled",
+                        "ndp": "disabled",
+                    }
+                )
             )
         )
         return ssid, password
@@ -274,13 +391,66 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             ssid, password, wait_for_wake_lease=wait_for_wake_lease
         )
 
-    async def _measure_and_assert_idle_power(self, budget_w: float) -> None:
-        """Captures an ODPM trace for _DURATION_ACTIVE_IDLE_SEC and asserts against budget_w."""
+    async def _get_ap_sta_status(self) -> openwrt_access_point.StationStatus:
+        """Fetches AP-side station status for the connected DUT on OpenWrt."""
+        if not isinstance(self.openwrt_ap, openwrt_access_point.OpenWrtAP):
+            raise signals.TestError(
+                "OpenWrt AP is required to verify low AP-side traffic counters."
+            )
+        if self._dut_mac is None:
+            raise signals.TestFailure(
+                "DUT WLAN MAC address was not recorded during connection; "
+                "cannot verify AP-side traffic counters."
+            )
+        return await asyncio.to_thread(
+            self.openwrt_ap.get_sta_status,
+            self._dut_mac,
+            _AP_BAND,
+        )
+
+    async def _begin_low_ap_traffic_check(
+        self,
+    ) -> openwrt_access_point.StationStatus:
+        """Samples AP station status before tracing and checks counters exist."""
+        before_sta = await self._get_ap_sta_status()
+        _require_traffic_counters(before_sta, "before")
+        return before_sta
+
+    async def _end_low_ap_traffic_check(
+        self, before_sta: openwrt_access_point.StationStatus
+    ) -> None:
+        """Stops active tracing, reads ending AP counters, and asserts low traffic.
+
+        Called before `odpm_utils.stop_trace_and_save_metrics()` so AP SSH query
+        latency is excluded from the ODPM trace window and contaminated metrics
+        are not published on failure.
+        """
+        if self.dut.tracing.is_active():
+            await self.dut.tracing.stop()
+        after_sta = await self._get_ap_sta_status()
+        _assert_low_ap_traffic(before_sta, after_sta)
+
+    async def _measure_and_assert_idle_power(
+        self,
+        budget_w: float,
+        duration_sec: int,
+        *,
+        verify_low_traffic: bool,
+    ) -> None:
+        """Captures an ODPM trace for duration_sec and asserts against budget_w."""
+        before_sta = (
+            await self._begin_low_ap_traffic_check()
+            if verify_low_traffic
+            else None
+        )
         await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
-            "ODPM trace started, waiting for steady state power measurement..."
+            "ODPM trace started, waiting %ds for steady state power measurement...",
+            duration_sec,
         )
-        await asyncio.sleep(_DURATION_ACTIVE_IDLE_SEC)
+        await asyncio.sleep(duration_sec)
+        if before_sta is not None:
+            await self._end_low_ap_traffic_check(before_sta)
 
         results = await odpm_utils.stop_trace_and_save_metrics(
             tracing=self.dut.tracing,
@@ -290,7 +460,9 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         )
         self._assert_power_budget(results, budget_w)
 
-    async def _suspend_and_measure_power(self) -> None:
+    async def _suspend_and_measure_power(
+        self, *, verify_low_traffic: bool
+    ) -> None:
         """Enables suspend mode, suspends/resumes while tracing ODPM, and asserts against _BUDGET_SUSPEND_W."""
         iface = self._require_iface()
         # Inform the WLAN driver/firmware that the host is entering suspend so it
@@ -305,6 +477,11 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         try:
             await self._set_display_power(power_on=False)
 
+            before_sta = (
+                await self._begin_low_ap_traffic_check()
+                if verify_low_traffic
+                else None
+            )
             # Start tracing before suspending. We cannot start the ODPM trace
             # while the system is suspended because the testbed drops USB power to trigger S3.
             await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
@@ -325,6 +502,8 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     seconds=_DURATION_SUSPEND_SEC
                 ),
             )
+            if before_sta is not None:
+                await self._end_low_ap_traffic_check(before_sta)
             results = await odpm_utils.stop_trace_and_save_metrics(
                 tracing=self.dut.tracing,
                 test_case_path=self.current_test_info.output_path,
@@ -356,7 +535,11 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_idle_not_connected_power(self) -> None:
         """Measure power impact when Wi-Fi is on but not connected."""
         await self._set_display_power(power_on=False)
-        await self._measure_and_assert_idle_power(_BUDGET_ACTIVE_IDLE_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_ACTIVE_IDLE_W,
+            _DURATION_IDLE_NOT_CONNECTED_SEC,
+            verify_low_traffic=False,
+        )
 
     async def test_wifi_off_power(self) -> None:
         """Measure power impact when Wi-Fi is completely powered down.
@@ -374,13 +557,21 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         wifi_proxy = self.wlanix.get_wifi()
         (await wifi_proxy.stop()).unwrap()
 
-        await self._measure_and_assert_idle_power(_BUDGET_ACTIVE_IDLE_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_ACTIVE_IDLE_W,
+            _DURATION_WIFI_OFF_SEC,
+            verify_low_traffic=False,
+        )
 
     async def test_connected_no_traffic_power(self) -> None:
         """Measure power impact when Wi-Fi is connected but idle (no traffic moving across the
         connection)."""
         await self._setup_ap_and_connect()
-        await self._measure_and_assert_idle_power(_BUDGET_ACTIVE_IDLE_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_ACTIVE_IDLE_W,
+            _DURATION_IDLE_CONNECTION_SEC,
+            verify_low_traffic=True,
+        )
 
     async def test_fw_power_mode_off(self) -> None:
         """Measure power impact when firmware power saving is explicitly
@@ -399,7 +590,11 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 enable=False
             )
         ).unwrap()
-        await self._measure_and_assert_idle_power(_BUDGET_ACTIVE_IDLE_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_ACTIVE_IDLE_W,
+            _DURATION_FW_POWER_MODE_OFF_SEC,
+            verify_low_traffic=True,
+        )
 
     async def test_fw_power_mode_suspend(self) -> None:
         """Measure power impact when Android explicitly sets suspend mode
@@ -412,7 +607,11 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 enable=True
             )
         ).unwrap()
-        await self._measure_and_assert_idle_power(_BUDGET_SUSPEND_W)
+        await self._measure_and_assert_idle_power(
+            _BUDGET_SUSPEND_W,
+            _DURATION_FW_SUSPEND_MODE_SEC,
+            verify_low_traffic=True,
+        )
 
     async def test_active_wlan_tx_traffic_power(self) -> None:
         """Measure power impact of heavy WLAN Tx traffic via wlanix."""
@@ -424,7 +623,8 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
             _LOGGER.info(
-                "ODPM trace started, waiting for steady state power measurement..."
+                "ODPM trace started, running %ds of WLAN TX traffic...",
+                _DURATION_WLAN_TX_SEC,
             )
 
             await asyncio.to_thread(
@@ -446,7 +646,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_connected_suspend_no_traffic_power(self) -> None:
         """Measure power impact of connected (associated) suspend with no traffic."""
         await self._setup_ap_and_connect(wait_for_wake_lease=True)
-        await self._suspend_and_measure_power()
+        await self._suspend_and_measure_power(verify_low_traffic=True)
 
     async def test_connected_suspend_traffic_power(self) -> None:
         """Measure power impact of connected (associated) suspend with active background traffic."""
@@ -501,7 +701,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     f"{output.strip()}"
                 )
 
-            await self._suspend_and_measure_power()
+            await self._suspend_and_measure_power(verify_low_traffic=False)
         finally:
             _LOGGER.info("Cleaning up background traffic...")
             try:
@@ -663,9 +863,10 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         try:
             await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
             _LOGGER.info(
-                "ODPM trace started, waiting for steady state power measurement..."
+                "ODPM trace started, waiting %ds for PNO scan power measurement...",
+                _DURATION_PNO_SCAN_SEC,
             )
-            await asyncio.sleep(_DURATION_ACTIVE_IDLE_SEC)
+            await asyncio.sleep(_DURATION_PNO_SCAN_SEC)
 
             results = await odpm_utils.stop_trace_and_save_metrics(
                 tracing=self.dut.tracing,

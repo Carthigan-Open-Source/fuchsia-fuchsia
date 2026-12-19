@@ -78,11 +78,59 @@ def _analyze_restless_sleepers(
     )
 
 
+_CPU_MASK_RATE_PREFIX = "CpuMask:Rate:"
+
+
+def _parse_cpu_mask_rate_track(track_name: str) -> int | None:
+    """Parses the unsigned 64-bit CPU bitmask from a `CpuMask:Rate:<mask>` track name."""
+    if not track_name.startswith(_CPU_MASK_RATE_PREFIX):
+        return None
+    suffix = track_name.removeprefix(_CPU_MASK_RATE_PREFIX)
+    if not suffix.isascii() or not suffix.isdigit():
+        return None
+    mask = int(suffix)
+    if mask <= 0 or mask >= (1 << 64):
+        return None
+    return mask
+
+
+def _get_cpu_mask_rate_tracks(
+    tp: PerfettoTraceProcessor,
+    db_objects: Set[str],
+) -> list[tuple[int, int]]:
+    """Returns `(cpu, track_id)` mappings expanded from `CpuMask:Rate:<mask>` tracks."""
+    if {"counter", "process_counter_track", "process"} - db_objects:
+        return []
+    try:
+        rows = tp.run_query(
+            "SELECT pct.id AS track_id, pct.name AS name "
+            "FROM process_counter_track pct "
+            "JOIN process p USING (upid) "
+            "WHERE p.name = 'kernel' AND pct.name LIKE 'CpuMask:Rate:%' "
+            "ORDER BY pct.id ASC;"
+        )
+    except Exception:
+        return []
+
+    tracks: set[tuple[int, int]] = set()
+    for row in rows:
+        track_id = row["track_id"]
+        mask = _parse_cpu_mask_rate_track(row["name"])
+        if mask is None:
+            continue
+        while mask:
+            lsb = mask & -mask
+            cpu_idx = lsb.bit_length() - 1
+            mask ^= lsb
+            tracks.add((cpu_idx, track_id))
+    return sorted(tracks)
+
+
 def _has_power_counters(
     tp: PerfettoTraceProcessor,
     db_objects: Set[str],
 ) -> bool:
-    """Checks whether the trace database contains kernel:power DVFS counter tracks."""
+    """Checks whether the trace database contains legacy per-CPU kernel:power counters."""
     if {"counter", "process_counter_track", "process"} - db_objects:
         return False
     try:
@@ -100,6 +148,7 @@ def _has_power_counters(
 def _analyze_core_utilization_from_counters(
     tp: PerfettoTraceProcessor,
     db_objects: Set[str],
+    cpu_mask_tracks: Sequence[tuple[int, int]] | None = None,
 ) -> SectionResult:
     """Analyzes per-core CPU utilization percentage weighted by DVFS processing rates.
 
@@ -107,8 +156,10 @@ def _analyze_core_utilization_from_counters(
     Docs: //docs/development/tracing/advanced/recording-cpu-frequency.md
 
     In Fuchsia traces with the 'kernel:power' category, CPU frequency changes appear
-    as 'Rate:CPU:N' counter tracks under the 'kernel' process. The values
-    are on a normalized scale (1000 = 100% max frequency).
+    as per-domain 'CpuMask:Rate:M' counters (keyed by 64-bit CPU bitmask M) or
+    legacy per-CPU 'Rate:CPU:N' counters under the 'kernel' process. The values
+    are on a normalized scale (1000 = 100% max frequency). Legacy 'Rate:CPU:N'
+    tracks are only used for CPUs not covered by any 'CpuMask:Rate:M' track.
     """
     required_tables = {
         "trace_bounds",
@@ -118,7 +169,19 @@ def _analyze_core_utilization_from_counters(
         "counter",
         "process_counter_track",
     }
-    query = """
+    if cpu_mask_tracks:
+        values_sql = ", ".join(
+            f"({int(cpu)}, {int(track_id)})"
+            for cpu, track_id in cpu_mask_tracks
+        )
+        cpu_mask_cte = (
+            f"cpu_mask_tracks(cpu, track_id) AS (VALUES {values_sql})"
+        )
+    else:
+        cpu_mask_cte = (
+            "cpu_mask_tracks(cpu, track_id) AS (SELECT NULL, NULL WHERE 0)"
+        )
+    query = f"""
     WITH trace_window AS (
       SELECT (end_ts - start_ts) AS total_dur, end_ts FROM trace_bounds
     ),
@@ -136,17 +199,32 @@ def _analyze_core_utilization_from_counters(
         AND (t.name IS NULL OR t.name != 'idle')
       GROUP BY ts.cpu
     ),
-    kernel_rate_raw AS (
+    {cpu_mask_cte},
+    rate_tracks AS (
+      SELECT cpu, track_id FROM cpu_mask_tracks
+      UNION ALL
       SELECT
         CAST(SUBSTR(pct.name, 10) AS INT) AS cpu,
+        pct.id AS track_id
+      FROM process_counter_track pct
+      JOIN process p USING (upid)
+      WHERE p.name = 'kernel'
+        AND pct.name LIKE 'Rate:CPU:%'
+        AND NOT EXISTS (
+          SELECT 1 FROM cpu_mask_tracks cmt
+          WHERE cmt.cpu = CAST(SUBSTR(pct.name, 10) AS INT)
+        )
+    ),
+    kernel_rate_raw AS (
+      SELECT
+        rt.cpu,
         c.value AS rate_val,
         (LEAD(c.ts, 1, (SELECT end_ts FROM trace_window)) OVER (
-          PARTITION BY pct.id ORDER BY c.ts
+          PARTITION BY rt.cpu ORDER BY c.ts, c.id ASC
         ) - c.ts) AS step_dur
-      FROM counter c
-      JOIN process_counter_track pct ON c.track_id = pct.id
-      JOIN process p USING (upid)
-      WHERE p.name = 'kernel' AND pct.name LIKE 'Rate:CPU:%'
+      FROM rate_tracks rt
+      JOIN counter c ON c.track_id = rt.track_id
+      WHERE rt.cpu IS NOT NULL
     ),
     core_rate AS (
       SELECT
@@ -155,7 +233,7 @@ def _analyze_core_utilization_from_counters(
         ROUND(MIN(rate_val) / 10.0, 1) AS min_rate_pct,
         ROUND(MAX(rate_val) / 10.0, 1) AS max_rate_pct
       FROM kernel_rate_raw
-      WHERE cpu IS NOT NULL AND step_dur > 0
+      WHERE step_dur > 0
       GROUP BY cpu
     )
     SELECT
@@ -226,9 +304,14 @@ def _analyze_core_utilization_and_rate(
     Docs: //docs/development/tracing/advanced/recording-cpu-frequency.md
 
     In Fuchsia traces with the 'kernel:power' category, CPU frequency changes appear
-    as 'Rate:CPU:N' counter tracks under the 'kernel' process. The values
+    as per-domain 'CpuMask:Rate:M' counters (keyed by 64-bit CPU bitmask M) or
+    legacy per-CPU 'Rate:CPU:N' counters under the 'kernel' process. The values
     are on a normalized scale (1000 = 100% max frequency).
     """
+    if cpu_mask_tracks := _get_cpu_mask_rate_tracks(tp, db_objects):
+        return _analyze_core_utilization_from_counters(
+            tp, db_objects, cpu_mask_tracks=cpu_mask_tracks
+        )
     if _has_power_counters(tp, db_objects):
         return _analyze_core_utilization_from_counters(tp, db_objects)
     return _analyze_core_utilization_from_average(tp, db_objects)

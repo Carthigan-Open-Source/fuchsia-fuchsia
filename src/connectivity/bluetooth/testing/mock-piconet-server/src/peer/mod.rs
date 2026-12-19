@@ -342,7 +342,9 @@ mod tests {
     use futures::task::Poll;
     use std::pin::pin;
 
-    use crate::profile::tests::{a2dp_service_definition, rfcomm_service_definition};
+    use crate::profile::tests::{
+        a2dp_service_definition, obex_rfcomm_service_definition, rfcomm_service_definition,
+    };
     use crate::types::RegisteredServiceId;
 
     fn create_mock_peer(
@@ -713,6 +715,62 @@ mod tests {
             }
             x => panic!("Expected PeerConnected but got: {:?}", x),
         }
+    }
+
+    #[test]
+    fn goep_l2cap_psm_connection_relayed_to_peer() {
+        let mut exec = fasync::TestExecutor::new();
+
+        let id = PeerId(80);
+        let (mut mock_peer, mut observer_stream) = create_mock_peer(id).expect("valid mock peer");
+
+        let goep_psm = Psm::new(0x1041);
+        let obex_def = obex_rfcomm_service_definition(
+            ServerChannel::try_from(4).expect("valid channel"),
+            goep_psm,
+        );
+        let (receiver, mut stream) = create_proxy_and_stream::<bredr::ConnectionReceiver2Marker>();
+        let (_registered, _svc_ids, closed_fut) = mock_peer
+            .new_advertisement(vec![obex_def], ConnectionReceiverClient::V2(receiver))
+            .expect("valid advertisement");
+        let mut closed_fut = pin!(closed_fut);
+        assert!(exec.run_until_stalled(&mut closed_fut).is_pending());
+
+        // Connecting over the GOEP L2CAP PSM succeeds and relays the L2CAP descriptor.
+        let other_peer = PeerId(81);
+        let _other_channel =
+            mock_peer.new_connection(other_peer, goep_psm).expect("connection should work");
+
+        match exec.run_until_stalled(&mut stream.next()) {
+            Poll::Ready(Some(Ok(bredr::ConnectionReceiver2Request::Connected {
+                payload,
+                responder,
+                ..
+            }))) => {
+                let _ = responder.send();
+                assert_eq!(other_peer, payload.peer_id.unwrap().into());
+                assert_eq!(payload.protocol, Some(build_l2cap_descriptor(goep_psm)));
+            }
+            x => panic!("Expected Connected but got: {:?}", x),
+        }
+
+        match exec.run_until_stalled(&mut observer_stream.next()) {
+            Poll::Ready(Some(Ok(bredr_test::PeerObserverRequest::PeerConnected {
+                peer_id,
+                responder,
+                ..
+            }))) => {
+                assert_eq!(other_peer, peer_id.into());
+                let _ = responder.send();
+            }
+            x => panic!("Expected PeerConnected but got: {:?}", x),
+        }
+
+        // Revoking the advertisement unregisters the GOEP L2CAP PSM.
+        stream.control_handle().send_on_revoke().expect("valid fidl event");
+        drop(stream);
+        assert!(exec.run_until_stalled(&mut closed_fut).is_ready());
+        assert_matches!(mock_peer.new_connection(other_peer, goep_psm), Err(_));
     }
 
     #[test]

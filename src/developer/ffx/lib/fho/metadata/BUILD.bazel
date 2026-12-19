@@ -21,6 +21,7 @@ rustc_library(
     version = "0.1.0",
     visibility = [
         "//src/developer/ffx/command:__pkg__",
+        "//src/developer/ffx/config:__pkg__",
         "//src/developer/ffx/lib/fho:__pkg__",
     ],
     with_host_unit_tests = True,

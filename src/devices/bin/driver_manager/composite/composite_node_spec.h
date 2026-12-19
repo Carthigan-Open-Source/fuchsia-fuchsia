@@ -89,6 +89,12 @@ class CompositeNodeSpec {
   std::optional<NodeWkPtr> completed_composite_node() const {
     return parent_set_collector_.completed_composite_node();
   }
+  std::shared_ptr<Node> TryAssemblePending() {
+    if (!parent_set_collector_.pending_assembly()) {
+      return nullptr;
+    }
+    return parent_set_collector_.TryToAssemble(name_, node_manager_, dispatcher_).value_or(nullptr);
+  }
 
   void SetMatchedDriver(
       std::optional<fuchsia_driver_framework::CompositeDriverMatch> matched_driver);

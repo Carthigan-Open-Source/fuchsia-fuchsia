@@ -116,8 +116,8 @@ lean_library = rule(
             doc = "Optional normalized package-relative directory prefix stripped when computing the Lean module root in `//third_party/` packages (e.g., `src`).",
         ),
         "is_module": attr.bool(
-            default = False,
-            doc = "Set to `True` for Lean 4 `module` files that also emit `.olean.server`, `.olean.private`, `.ir`, and `.ir.sig`.",
+            default = True,
+            doc = "Whether `src` is a Lean 4 `module` file that also emits `.olean.server`, `.olean.private`, `.ir`, and `.ir.sig`. Set to `False` for legacy non-`module` files.",
         ),
         "warnings_as_errors": attr.bool(
             default = True,

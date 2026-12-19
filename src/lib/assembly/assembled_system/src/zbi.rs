@@ -13,12 +13,36 @@ use assembly_package_list::{PackageList, WritablePackageList};
 use assembly_tool::Tool;
 use assembly_util::{InsertUniqueExt, MapEntry};
 use camino::{Utf8Path, Utf8PathBuf};
-use fuchsia_pkg::PackageManifest;
+use fuchsia_pkg::{BlobInfo, PackageManifest};
 use image_assembly_config::ImageAssemblyConfig;
 use std::collections::BTreeMap;
 use std::fs::copy;
 use utf8_path::path_relative_from_current_dir;
 use zbi::ZbiBuilder;
+
+/// Load all bootfs package manifests (ensuring unique package names in deterministic order) and
+/// collect every blob (including subpackage blobs) that will be placed into bootfs.
+pub(crate) fn collect_bootfs_packages_and_blobs(
+    bootfs_package_paths: &[Utf8PathBuf],
+) -> Result<(BTreeMap<String, PackageManifest>, Vec<BlobInfo>)> {
+    // Add the packages to a map first, to ensure uniqueness, and ensure a deterministic order.
+    let mut bootfs_packages: BTreeMap<String, PackageManifest> = BTreeMap::new();
+    for manifest_path in bootfs_package_paths {
+        let manifest = PackageManifest::try_load_from(manifest_path)
+            .with_context(|| format!("parsing {manifest_path} as a package manifest"))?;
+
+        bootfs_packages
+            .try_insert_unique(MapEntry(manifest.name().to_string(), manifest))
+            .map_err(|e| anyhow!("Duplicate bootfs package found: {}", e.existing_entry.key()))?;
+    }
+
+    let mut blobs = Vec::new();
+    for manifest in bootfs_packages.values() {
+        let (meta_far, remainder) = manifest.clone().package_and_subpackage_blobs()?;
+        blobs.extend(remainder.into_values().chain(Some(meta_far)));
+    }
+    Ok((bootfs_packages, blobs))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn construct_zbi(
@@ -79,22 +103,13 @@ pub fn construct_zbi(
     // meta.far.
     let mut bootfs_package_list = PackageList::default();
 
-    // Add the packages to a map first, to ensure uniqueness, and ensure a deterministic order.
-    let mut bootfs_packages: BTreeMap<String, PackageManifest> = BTreeMap::new();
-    for manifest_path in &product.bootfs_packages {
-        let manifest = PackageManifest::try_load_from(manifest_path)
-            .with_context(|| format!("parsing {manifest_path} as a package manifest"))?;
-
-        bootfs_packages
-            .try_insert_unique(MapEntry(manifest.name().to_string(), manifest))
-            .map_err(|e| anyhow!("Duplicate bootfs package found: {}", e.existing_entry.key()))?;
+    // Returns unique packages in deterministic order by name, along with their blobs.
+    let (bootfs_packages, bootfs_blobs) =
+        collect_bootfs_packages_and_blobs(&product.bootfs_packages)?;
+    for blob_info in bootfs_blobs {
+        zbi_builder.add_bootfs_blob(&blob_info.source_path, blob_info.merkle);
     }
-
     for (_, manifest) in bootfs_packages {
-        let (meta_far, remainder) = manifest.clone().package_and_subpackage_blobs()?;
-        for blob_info in remainder.into_values().chain(Some(meta_far)) {
-            zbi_builder.add_bootfs_blob(&blob_info.source_path, blob_info.merkle);
-        }
         bootfs_package_list.add_package(manifest)?;
     }
 

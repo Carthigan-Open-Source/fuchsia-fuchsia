@@ -1062,7 +1062,6 @@
                 // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
                 "AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
                 "AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
-                "AllUDPSockets/NonStreamSocketPairTest.RecvmsgMsghdrFlagMsgTrunc/*",
                 "AllUDPSockets/UDPSocketPairTest.PayloadTooBig/0",
                 "AllUDPSockets/UDPSocketPairTest.PayloadTooBig/2",
                 "AllUDPSockets/UDPSocketPairTest.PayloadTooBig/3",

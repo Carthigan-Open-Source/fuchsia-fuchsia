@@ -91,6 +91,9 @@ struct DumpState {
   bool synchronized = false;
   bool allow_sync_calls = false;
   DispatcherState state = DispatcherState::kRunning;
+  bool suspended = false;
+  size_t num_sleeping_requests = 0;
+  size_t num_wake_requests = 0;
   std::vector<TaskDebugInfo> queued_tasks;
   DebugStats debug_stats;
   // If a call to |Destroy| has been made, this will store the name of the dispatcher that made

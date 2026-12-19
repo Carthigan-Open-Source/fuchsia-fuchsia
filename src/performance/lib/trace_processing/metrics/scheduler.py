@@ -16,6 +16,7 @@ from trace_processing import trace_metrics, trace_model, trace_time, trace_utils
 
 _LOGGER: logging.Logger = logging.getLogger("SchedulerMetricsProcessor")
 
+_CPU_MASK_EVENT_NAME = "CpuMask"
 _RATE_EVENT_NAME = "Rate"
 _DEMAND_CONSTANT_EVENT_NAME = "Demand:Constant"
 
@@ -117,7 +118,11 @@ class SchedulerMetricsProcessor(trace_metrics.MetricsProcessor):
     @typing.override
     def event_patterns(self) -> set[str]:
         """Patterns describing the counter events needed to compute schedule metrics."""
-        return {f"{_RATE_EVENT_NAME}.*", f"{_DEMAND_CONSTANT_EVENT_NAME}.*"}
+        return {
+            f"{_CPU_MASK_EVENT_NAME}(?::.*)?",
+            f"{_RATE_EVENT_NAME}.*",
+            f"{_DEMAND_CONSTANT_EVENT_NAME}.*",
+        }
 
     @typing.override
     def process_metrics(
@@ -295,32 +300,49 @@ class SchedulerMetricsProcessor(trace_metrics.MetricsProcessor):
     def _collect_feasibility_changes(
         self, model: trace_model.Model
     ) -> Mapping[int, Sequence[_CounterChange]]:
-        """Extracts per-CPU Demand:Constant and Rate samples from `model`."""
+        """Extracts per-CPU Demand:Constant and processing-rate samples from `model`."""
         changes_by_cpu: collections.defaultdict[
             int, list[_CounterChange]
         ] = collections.defaultdict(list)
+        rate_events: list[trace_model.CounterEvent] = []
 
         for event in model.all_events():
-            # Only per-CPU counter events carry a "CPU" argument; power-domain
-            # ("Domain") Demand:Constant events are ignored.
-            if (
-                not isinstance(event, trace_model.CounterEvent)
-                or "CPU" not in event.args
+            if not isinstance(event, trace_model.CounterEvent):
+                continue
+            # Only per-CPU Demand:Constant counter events carry a "CPU" argument;
+            # power-domain ("Domain") Demand:Constant events are ignored.
+            if "CPU" in event.args and event.name.startswith(
+                _DEMAND_CONSTANT_EVENT_NAME
             ):
-                continue
-            if event.name.startswith(_DEMAND_CONSTANT_EVENT_NAME):
-                kind = _CounterKind.DEMAND
-            elif event.name.startswith(_RATE_EVENT_NAME):
-                kind = _CounterKind.RATE
-            else:
-                continue
-            changes_by_cpu[trace_utils.cpu_counter_index(event)].append(
-                _CounterChange(
-                    timestamp_ns=event.start.to_epoch_nanoseconds(),
-                    kind=kind,
-                    value=float(event.args["CPU"]),
+                changes_by_cpu[trace_utils.cpu_counter_index(event)].append(
+                    _CounterChange(
+                        timestamp_ns=event.start.to_epoch_nanoseconds(),
+                        kind=_CounterKind.DEMAND,
+                        value=float(event.args["CPU"]),
+                    )
                 )
-            )
+            elif (
+                event.name == _CPU_MASK_EVENT_NAME
+                or event.name.startswith(f"{_CPU_MASK_EVENT_NAME}:")
+                or event.name == _RATE_EVENT_NAME
+                or event.name.startswith(f"{_RATE_EVENT_NAME}:")
+            ):
+                rate_events.append(event)
+
+        for (
+            cpu_idx,
+            samples,
+        ) in trace_utils.extract_cpu_processing_rates_from_events(
+            rate_events
+        ).items():
+            for ts, rate in samples:
+                changes_by_cpu[cpu_idx].append(
+                    _CounterChange(
+                        timestamp_ns=ts.to_epoch_nanoseconds(),
+                        kind=_CounterKind.RATE,
+                        value=rate,
+                    )
+                )
 
         return changes_by_cpu
 

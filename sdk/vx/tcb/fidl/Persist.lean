@@ -20,10 +20,14 @@ References (relative to Fuchsia tree root):
 - `src/lib/fidl/rust/fidl/src/encoding.rs`
 - `docs/reference/fidl/language/wire-format/README.md`
 -/
-import sdk.vx.tcb.fidl.Wire
-import sdk.vx.tcb.fidl.Schema
+module
+
+public import sdk.vx.tcb.fidl.Wire
+public import sdk.vx.tcb.fidl.Schema
 
 namespace Sdk.Vx.Tcb.Fidl.Persist
+
+@[expose] public section
 
 open Sdk.Vx.Tcb.Fidl.Wire
 open Sdk.Vx.Tcb.Fidl.Schema
@@ -145,5 +149,7 @@ def decodePersistedValue (env : FidlTypeEnv) (ty : FidlType) (isResource : Bool)
 def decodePersisted (env : FidlTypeEnv) (ty : FidlType) (bytes : List Byte) :
     Except EvalError FidlValue :=
   decodePersistedValue env ty false bytes
+
+end
 
 end Sdk.Vx.Tcb.Fidl.Persist

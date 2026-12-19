@@ -51,6 +51,7 @@ rustc_library(
         "//src/starnix/modules/devpts",
         "//src/starnix/modules/erofs",
         "//src/starnix/modules/ext4",
+        "//src/starnix/modules/f2fs",
         "//src/starnix/modules/fastrpc",
         "//src/starnix/modules/framebuffer",
         "//src/starnix/modules/functionfs",

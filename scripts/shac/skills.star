@@ -2,9 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""SHAC checks for SKILL.md skills, dynamic workflows, and .agents configs."""
+"""SHAC checks for AGENTS.md, SKILL.md skills, dynamic workflows, and .agents configs."""
 
 load("./common.star", "cipd_platform_name", "get_fuchsia_dir", "os_exec")
+
+_AGENTS_MD_MAX_BYTES = 24000
+_AGENTS_MD_WARN_BYTES = 20000
 
 def _run_skill_linter(ctx, extra_args, rel_files):
     exe_interp = "%s/prebuilt/third_party/python3/%s/bin/python3" % (
@@ -177,6 +180,44 @@ def _agent_customizations_lint(ctx):
                     message = "[%s] %s" % (loc, message),
                 )
 
+def _agents_md_size(ctx):
+    """Enforces the 24,000-byte size limit on AGENTS.md files.
+
+    Args:
+      ctx: A ctx instance.
+    """
+    agents_files = ctx.scm.affected_files(glob = [
+        "**/AGENTS.md",
+        "!**/third_party/**",
+        "/third_party/AGENTS.md",
+    ])
+    if not agents_files:
+        return
+
+    for path, meta in agents_files.items():
+        size = len(ctx.io.read_file(path))
+        if size > _AGENTS_MD_MAX_BYTES:
+            ctx.emit.finding(
+                level = "error",
+                filepath = path,
+                message = (
+                    "%s is %d bytes, exceeding the %d-byte limit. " +
+                    "Keep AGENTS.md files under %d bytes so agent harnesses do not " +
+                    "truncate them; move area-specific guidance into narrower " +
+                    "AGENTS.md files, docs, or skills."
+                ) % (path, size, _AGENTS_MD_MAX_BYTES, _AGENTS_MD_MAX_BYTES),
+            )
+        elif size > _AGENTS_MD_WARN_BYTES and meta.action:
+            ctx.emit.finding(
+                level = "warning",
+                filepath = path,
+                message = (
+                    "%s is %d bytes, approaching the %d-byte limit (%d bytes remaining). " +
+                    "Keep AGENTS.md files concise so agent harnesses do not truncate them."
+                ) % (path, size, _AGENTS_MD_MAX_BYTES, _AGENTS_MD_MAX_BYTES - size),
+            )
+
 def register_skills_checks():
     shac.register_check(shac.check(_skill_format, formatter = True))
     shac.register_check(_agent_customizations_lint)
+    shac.register_check(shac.check(_agents_md_size, name = "agents_md_size"))

@@ -78,6 +78,7 @@ fx_package(
     package_name = "fake-hrtimer",
     testonly = True,
     components = [":default"],
+    visibility = ["//src/starnix/tests:starnix_test_subpackages_users"],
 )
 
 rustc_test(

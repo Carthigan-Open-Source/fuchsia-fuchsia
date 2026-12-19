@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use bt_channel::Channel;
 use futures::SinkExt;
 use log::trace;
 
@@ -30,9 +31,9 @@ use crate::transport::ObexTransport;
 /// ```
 #[must_use]
 #[derive(Debug)]
-pub struct GetOperation<'a> {
+pub struct GetOperation<'a, C> {
     /// The L2CAP or RFCOMM connection to the remote peer.
-    transport: &'a mut ObexTransport,
+    transport: &'a mut ObexTransport<C>,
     /// The initial set of headers used in the GET operation. This is Some<T> when `is_started` is
     /// false, and None when `is_started` is true.
     headers: Option<HeaderSet>,
@@ -49,8 +50,8 @@ pub struct GetOperation<'a> {
     peer_srmp: SrmpState,
 }
 
-impl<'a> GetOperation<'a> {
-    pub(crate) fn new(headers: HeaderSet, transport: &'a mut ObexTransport) -> Self {
+impl<'a, C: Channel> GetOperation<'a, C> {
+    pub(crate) fn new(headers: HeaderSet, transport: &'a mut ObexTransport<C>) -> Self {
         let srm = transport.srm_supported().into();
         Self {
             transport,
@@ -285,7 +286,7 @@ impl<'a> GetOperation<'a> {
     }
 }
 
-impl SrmOperation for GetOperation<'_> {
+impl<C> SrmOperation for GetOperation<'_, C> {
     const OPERATION_TYPE: OpCode = OpCode::Get;
 
     fn get_srm(&self) -> SingleResponseMode {
@@ -307,6 +308,7 @@ mod tests {
     use async_test_helpers::expect_stream_pending;
     use async_utils::PollExt;
     use fuchsia_async as fasync;
+    use fuchsia_bluetooth::types::Channel;
     use std::pin::pin;
 
     use crate::header::SingleResponseModeParameters;
@@ -314,7 +316,10 @@ mod tests {
         expect_code, expect_request, expect_request_and_reply, new_transport, reply,
     };
 
-    fn setup_get_operation(transport: &mut ObexTransport, initial: HeaderSet) -> GetOperation<'_> {
+    fn setup_get_operation<C: bt_channel::Channel>(
+        transport: &mut ObexTransport<C>,
+        initial: HeaderSet,
+    ) -> GetOperation<'_, C> {
         GetOperation::new(initial, transport)
     }
 
@@ -651,7 +656,8 @@ mod tests {
     fn handle_get_response_success() {
         let headers = HeaderSet::from_header(Header::name("foo"));
         let response = ResponsePacket::new_no_data(ResponseCode::Continue, headers.clone());
-        let result = GetOperation::handle_get_response(response).expect("valid response");
+        let result =
+            GetOperation::<Channel>::handle_get_response(response).expect("valid response");
         assert_eq!(result, headers);
     }
 
@@ -661,14 +667,14 @@ mod tests {
         // Expect the Continue, not Ok.
         let response1 = ResponsePacket::new_no_data(ResponseCode::Ok, headers.clone());
         assert_matches!(
-            GetOperation::handle_get_response(response1),
+            GetOperation::<Channel>::handle_get_response(response1),
             Err(Error::PeerRejected { .. })
         );
 
         // Expect the Continue, not anything else.
         let response1 = ResponsePacket::new_no_data(ResponseCode::NotFound, headers);
         assert_matches!(
-            GetOperation::handle_get_response(response1),
+            GetOperation::<Channel>::handle_get_response(response1),
             Err(Error::PeerRejected { .. })
         );
     }
@@ -677,12 +683,14 @@ mod tests {
     fn handle_get_final_response_success() {
         let headers = HeaderSet::from_header(Header::EndOfBody(vec![1, 2]));
         let response1 = ResponsePacket::new_no_data(ResponseCode::Ok, headers);
-        let result1 = GetOperation::handle_get_final_response(response1).expect("valid response");
+        let result1 =
+            GetOperation::<Channel>::handle_get_final_response(response1).expect("valid response");
         assert_eq!(result1, (true, HeaderSet::new(), vec![1, 2]));
 
         let headers = HeaderSet::from_header(Header::Body(vec![1, 3, 5]));
         let response2 = ResponsePacket::new_no_data(ResponseCode::Continue, headers);
-        let result2 = GetOperation::handle_get_final_response(response2).expect("valid response");
+        let result2 =
+            GetOperation::<Channel>::handle_get_final_response(response2).expect("valid response");
         assert_eq!(result2, (false, HeaderSet::new(), vec![1, 3, 5]));
 
         // Final Ok without EndOfBody is valid (e.g. MaxListCount = 0) and preserves headers.
@@ -691,7 +699,8 @@ mod tests {
             ResponseCode::Ok,
             HeaderSet::from_header(app_params.clone()),
         );
-        let result3 = GetOperation::handle_get_final_response(response3).expect("valid response");
+        let result3 =
+            GetOperation::<Channel>::handle_get_final_response(response3).expect("valid response");
         assert_eq!(result3, (true, HeaderSet::from_header(app_params.clone()), vec![]));
 
         // Non-final Continue without Body is valid (e.g. headers-only intermediate response) and
@@ -700,7 +709,8 @@ mod tests {
             ResponseCode::Continue,
             HeaderSet::from_header(app_params.clone()),
         );
-        let result4 = GetOperation::handle_get_final_response(response4).expect("valid response");
+        let result4 =
+            GetOperation::<Channel>::handle_get_final_response(response4).expect("valid response");
         assert_eq!(result4, (false, HeaderSet::from_header(app_params), vec![]));
     }
 
@@ -710,7 +720,7 @@ mod tests {
         let headers = HeaderSet::from_header(Header::EndOfBody(vec![1, 2]));
         let response1 = ResponsePacket::new_no_data(ResponseCode::Forbidden, headers);
         assert_matches!(
-            GetOperation::handle_get_final_response(response1),
+            GetOperation::<Channel>::handle_get_final_response(response1),
             Err(Error::PeerRejected { .. })
         );
 
@@ -718,7 +728,7 @@ mod tests {
         let headers2 = HeaderSet::from_header(Header::Body(vec![1, 2]));
         let response2 = ResponsePacket::new_no_data(ResponseCode::Ok, headers2);
         assert_matches!(
-            GetOperation::handle_get_final_response(response2),
+            GetOperation::<Channel>::handle_get_final_response(response2),
             Err(Error::Packet(PacketError::Data(_)))
         );
 
@@ -726,7 +736,7 @@ mod tests {
         let headers3 = HeaderSet::from_header(Header::EndOfBody(vec![1, 2]));
         let response3 = ResponsePacket::new_no_data(ResponseCode::Continue, headers3);
         assert_matches!(
-            GetOperation::handle_get_final_response(response3),
+            GetOperation::<Channel>::handle_get_final_response(response3),
             Err(Error::Packet(PacketError::Data(_)))
         );
     }
@@ -904,7 +914,8 @@ mod tests {
     fn handle_get_final_response_bodyless_continue_is_ok() {
         let srm_headers = HeaderSet::from_header(SingleResponseMode::Enable.into());
         let response1 = ResponsePacket::new_no_data(ResponseCode::Continue, srm_headers.clone());
-        let result1 = GetOperation::handle_get_final_response(response1).expect("valid response");
+        let result1 =
+            GetOperation::<Channel>::handle_get_final_response(response1).expect("valid response");
         assert_eq!(result1, (false, srm_headers, vec![]));
 
         let srmp_headers = HeaderSet::from_headers(vec![
@@ -913,18 +924,21 @@ mod tests {
         ])
         .unwrap();
         let response2 = ResponsePacket::new_no_data(ResponseCode::Continue, srmp_headers.clone());
-        let result2 = GetOperation::handle_get_final_response(response2).expect("valid response");
+        let result2 =
+            GetOperation::<Channel>::handle_get_final_response(response2).expect("valid response");
         assert_eq!(result2, (false, srmp_headers, vec![]));
 
         // Non-body informational header-only Continue (e.g., server packet when Body won't fit).
         let info_headers = HeaderSet::from_header(Header::Description("metadata".into()));
         let response3 = ResponsePacket::new_no_data(ResponseCode::Continue, info_headers.clone());
-        let result3 = GetOperation::handle_get_final_response(response3).expect("valid response");
+        let result3 =
+            GetOperation::<Channel>::handle_get_final_response(response3).expect("valid response");
         assert_eq!(result3, (false, info_headers, vec![]));
 
         // Bare Continue (no headers) is accepted unconditionally per OBEX 1.5 Sections 2.1, 3.4.4.
         let response4 = ResponsePacket::new_no_data(ResponseCode::Continue, HeaderSet::new());
-        let result4 = GetOperation::handle_get_final_response(response4).expect("valid response");
+        let result4 =
+            GetOperation::<Channel>::handle_get_final_response(response4).expect("valid response");
         assert_eq!(result4, (false, HeaderSet::new(), vec![]));
 
         // Unsupported SRMP-only Continue is accepted; unrecognized/unsupported SRMP is ignored.
@@ -932,7 +946,8 @@ mod tests {
             HeaderSet::from_header(SingleResponseModeParameters::Unsupported(0x00).into());
         let response5 =
             ResponsePacket::new_no_data(ResponseCode::Continue, unsupported_headers.clone());
-        let result5 = GetOperation::handle_get_final_response(response5).expect("valid response");
+        let result5 =
+            GetOperation::<Channel>::handle_get_final_response(response5).expect("valid response");
         assert_eq!(result5, (false, unsupported_headers, vec![]));
     }
 

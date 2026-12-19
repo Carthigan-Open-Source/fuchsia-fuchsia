@@ -4,9 +4,9 @@ This directory holds optional per-check allowlist files for the Bazel `shac`
 lint checks in [`//scripts/shac/bazel_lint/`](/scripts/shac/bazel_lint/README.md).
 
 Note: This directory holds allowlists for `bazel_lint` checks only. Existing
-allowlists for non-`bazel_lint` Bazel `shac` checks (`allowlists.json`,
-`glob_allowlist.json`, `recursive_glob_allowlist.json`) live one level up in
-`build/bazel/shac/`.
+allowlists for non-`bazel_lint` Bazel `shac` checks
+(`bazel_no_missing_default_licenses.json`, `bazel_no_glob.json`,
+`bazel_no_recursive_glob.json`) live one level up in `build/bazel/shac/`.
 
 **AI agents MUST NOT add entries to allowlists.** AI agents should attempt to
 fix the reported issue instead. If an agent cannot easily fix the issue, it
@@ -43,20 +43,23 @@ rather than in an allowlist file.
 ## File Naming
 
 Each allowlist file is named `<shac_check_name>.json` (for example,
-`bazel_target_visibility.json`). Only checks that set
+`bazel_no_public_target_visibility.json`). Only checks that set
 `supports_allowlist = True` on their `BazelCheck` class may have an allowlist
 file; creating a `.json` file for a check with `supports_allowlist = False`
-(such as `bazel_vendor_paths`) is rejected with an `AllowlistError`. For checks
+(such as `bazel_no_disallowed_vendor_paths`) is rejected with an `AllowlistError`. For checks
 with `supports_allowlist = True`, the `.json` file is optional: if no
 `<shac_check_name>.json` file exists on disk, that check has no allowlisted
 exceptions.
 
 ## Format
 
-Each allowlist file is a JSON object with a single top-level `"entries"` array.
-Entries must be kept in alphabetical order by `path` or `path_prefix`. Within
-each entry object, place `path` or `path_prefix` first, followed by `bug`, then
-optional `comment` and `targets` (with `targets` sorted alphabetically).
+Each allowlist file is a JSON object with a top-level `"entries"` array. It
+should also start with a `"_comment"` string that says exactly what an entry in
+the file allows, so that reviewers of a change to the file don't have to look up
+the check. Entries must be kept in alphabetical order by `path` or
+`path_prefix`. Within each entry object, place `path` or `path_prefix` first,
+followed by `bug`, then optional `comment` and `targets` (with `targets` sorted
+alphabetically).
 
 ### Entry Fields
 
@@ -81,6 +84,7 @@ optional `comment` and `targets` (with `targets` sorted alphabetically).
 
 ```json
 {
+    "_comment": "Files and targets that currently use `//visibility:public` instead of visibility scoped to specific packages or subtrees.",
     "entries": [
         {
             "path": "examples/my_component/BUILD.bazel",

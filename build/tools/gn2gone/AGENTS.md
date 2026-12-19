@@ -84,7 +84,10 @@ the tool.
     "Under test" covers a hand-written library above the sentinel in the same
     directory, plus synced or hand-written targets (including behind an
     above-sentinel forwarding `group` or file-scope dependency variable) in an
-    ancestor, sibling, or `zircon/system/ulib/<name>` directory, skipped for
+    ancestor, sibling, or `zircon/system/ulib/<name>` directory, plus non-test
+    synced targets reached across descendant directories' synced sections from
+    the referenced target (matched per target, not per directory, because
+    descendants often hold test helpers), skipped for
     directories with their own synced (non-private) library; widen it only with
     data.
 -   **Suffix strings** (`Literal.Suffix`): a string appended to an existing

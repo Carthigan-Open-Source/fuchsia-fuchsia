@@ -153,9 +153,13 @@ impl AvrcpService {
                 }
                 Some(ATTR_BLUETOOTH_PROFILE_DESCRIPTOR_LIST) => {
                     if let Some(DataElement::Sequence(profiles)) = attr.element {
-                        for elem in profiles {
-                            let elem = elem.expect("DataElement sequence elements should exist");
-                            profile = elem_to_profile_descriptor(&*elem);
+                        if let Some(descriptor) = profiles
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|elem| elem_to_profile_descriptor(&*elem))
+                            .next_back()
+                        {
+                            profile = Some(descriptor);
                         }
                     }
                 }
@@ -296,6 +300,68 @@ mod tests {
     fn service_with_missing_protocol_returns_none() {
         let attributes = build_attributes(true, true, true);
         let protocol = vec![];
+        let service = AvrcpService::from_search_result(protocol, attributes);
+        assert_matches!(service, Err(_));
+    }
+
+    #[fuchsia::test]
+    fn service_with_null_profile_descriptor_element_returns_error() {
+        let mut attributes = build_attributes(true, false, true);
+        attributes.push(Attribute {
+            id: Some(ATTR_BLUETOOTH_PROFILE_DESCRIPTOR_LIST),
+            element: Some(DataElement::Sequence(vec![None])),
+            ..Default::default()
+        });
+        let protocol = vec![ProtocolDescriptor {
+            protocol: Some(ProtocolIdentifier::L2Cap),
+            params: Some(vec![DataElement::Uint16(20)]), // Random PSM is still OK.
+            ..Default::default()
+        }];
+        let service = AvrcpService::from_search_result(protocol, attributes);
+        assert_matches!(service, Err(_));
+    }
+
+    #[fuchsia::test]
+    fn service_with_null_and_valid_profile_descriptor_elements_succeeds() {
+        let mut attributes = build_attributes(true, false, true);
+        let valid_descriptor = Some(Box::new(DataElement::Sequence(vec![
+            Some(Box::new(DataElement::Uuid(Uuid::new16(4366).into()))),
+            Some(Box::new(DataElement::Uint16(0x0106))),
+        ])));
+        attributes.push(Attribute {
+            id: Some(ATTR_BLUETOOTH_PROFILE_DESCRIPTOR_LIST),
+            element: Some(DataElement::Sequence(vec![None, valid_descriptor, None])),
+            ..Default::default()
+        });
+        let protocol = vec![ProtocolDescriptor {
+            protocol: Some(ProtocolIdentifier::L2Cap),
+            params: Some(vec![DataElement::Uint16(20)]), // Random PSM is still OK.
+            ..Default::default()
+        }];
+        let service = AvrcpService::from_search_result(protocol, attributes);
+        assert_matches!(
+            service,
+            Ok(AvrcpService::Target { protocol_version: AvrcpProtocolVersion(1, 6), .. })
+        );
+    }
+
+    #[fuchsia::test]
+    fn service_with_null_in_inner_profile_descriptor_returns_error() {
+        let mut attributes = build_attributes(true, false, true);
+        let malformed_descriptor = Some(Box::new(DataElement::Sequence(vec![
+            None,
+            Some(Box::new(DataElement::Uint16(0x0106))),
+        ])));
+        attributes.push(Attribute {
+            id: Some(ATTR_BLUETOOTH_PROFILE_DESCRIPTOR_LIST),
+            element: Some(DataElement::Sequence(vec![malformed_descriptor])),
+            ..Default::default()
+        });
+        let protocol = vec![ProtocolDescriptor {
+            protocol: Some(ProtocolIdentifier::L2Cap),
+            params: Some(vec![DataElement::Uint16(20)]), // Random PSM is still OK.
+            ..Default::default()
+        }];
         let service = AvrcpService::from_search_result(protocol, attributes);
         assert_matches!(service, Err(_));
     }

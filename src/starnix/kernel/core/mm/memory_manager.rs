@@ -115,6 +115,17 @@ fn usercopy() -> &'static usercopy::Usercopy {
     LazyLock::force(&USERCOPY)
 }
 
+fn shared_aspace_range() -> Range<usize> {
+    static SHARED_ASPACE_RANGE: LazyLock<Range<usize>> = LazyLock::new(|| {
+        let info =
+            fuchsia_runtime::vmar_root_self().info().expect("failed to query root VMAR info");
+        let start = info.base.max(RESTRICTED_ASPACE_HIGHEST_ADDRESS + (*PAGE_SIZE as usize));
+        let end = info.base.checked_add(info.len).expect("root VMAR range overflows usize");
+        start..end
+    });
+    SHARED_ASPACE_RANGE.clone()
+}
+
 /// Provides an implementation for zxio's `zxio_maybe_faultable_copy` that supports
 /// catching faults.
 ///
@@ -122,10 +133,14 @@ fn usercopy() -> &'static usercopy::Usercopy {
 ///
 /// # Safety
 ///
-/// Only one of `src`/`dest` may be an address to a buffer owned by user/restricted-mode
-/// (`ret_dest` indicates whether the user-owned buffer is `dest` when `true`).
-/// The other must be a valid Starnix/normal-mode buffer that will never cause a fault
-/// when the first `count` bytes are read/written.
+/// `ret_dest` identifies the potentially faultable buffer (`dest` when `true`, `src` when
+/// `false`). When `count > 0`:
+/// - The non-faultable buffer (`src` when `ret_dest` is `true`, or `dest` when `ret_dest` is
+///   `false`) must be valid for `count` bytes and never fault when accessed.
+/// - The potentially faultable buffer (`dest` when `ret_dest` is `true`, or `src` when `ret_dest`
+///   is `false`) must be a valid, non-faulting buffer for `count` bytes if its range falls within
+///   `shared_aspace_range()`. Otherwise, out-of-range or invalid addresses outside
+///   `shared_aspace_range()` (and faults in restricted-mode memory) are safely caught or rejected.
 #[unsafe(no_mangle)]
 pub unsafe fn zxio_maybe_faultable_copy_impl(
     dest: *mut u8,
@@ -137,11 +152,21 @@ pub unsafe fn zxio_maybe_faultable_copy_impl(
         return true;
     }
     let faultable_addr = if ret_dest { dest as usize } else { src as usize };
-    if faultable_addr < RESTRICTED_ASPACE_BASE {
+    let Some(faultable_end) = faultable_addr.checked_add(count) else {
         return false;
+    };
+    let shared_range = shared_aspace_range();
+    if faultable_addr >= shared_range.start && faultable_end <= shared_range.end {
+        // SAFETY: `faultable_addr..faultable_end` lies in Starnix's shared/normal VMAR, so both
+        // `src` and `dest` are valid, non-faulting Starnix/zxio buffers for `count` bytes per
+        // `zxio_maybe_faultable_copy`'s contract.
+        unsafe { std::ptr::copy(src, dest, count) };
+        return true;
     }
-    // SAFETY: Only one of `src`/`dest` may be an address in user/restricted-mode by to our own
-    // SAFETY guarantee.
+    // SAFETY: The non-user buffer is valid for `count` bytes per our own SAFETY guarantee.
+    // `raw_hermetic_copy` rejects addresses outside `RESTRICTED_ASPACE_RANGE` (including below
+    // `RESTRICTED_ASPACE_BASE`, straddling `RESTRICTED_ASPACE_HIGHEST_ADDRESS`, Zircon's guard
+    // page, and addresses above `shared_range.end`) by returning `0`.
     let ret = unsafe { usercopy().raw_hermetic_copy(dest, src, count, ret_dest) };
     ret == count
 }
@@ -5406,6 +5431,20 @@ impl MemoryManager {
         unsafe { Self::finalize_partial_read(bytes, copied) }
     }
 
+    /// Returns `error!(EFAULT)` if `addr..addr + len` is non-empty and overflows `usize` or falls
+    /// outside `self.base_addr..self.maximum_valid_user_address`.
+    #[inline]
+    fn check_user_range(&self, addr: UserAddress, len: usize) -> Result<(), Errno> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or_else(|| errno!(EFAULT))?;
+        if addr < self.base_addr || end > self.maximum_valid_user_address {
+            return error!(EFAULT);
+        }
+        Ok(())
+    }
+
     pub fn unified_read_memory_partial<'a>(
         &self,
         current_task: &CurrentTask,
@@ -5413,6 +5452,7 @@ impl MemoryManager {
         bytes: &'a mut [MaybeUninit<u8>],
     ) -> Result<&'a mut [u8], Errno> {
         debug_assert!(self.has_same_address_space(&current_task.mm().unwrap()));
+        self.check_user_range(addr, bytes.len())?;
 
         let copied = self.unified_transfer_loop(
             addr,
@@ -5501,6 +5541,7 @@ impl MemoryManager {
         bytes: &[u8],
     ) -> Result<usize, Errno> {
         debug_assert!(self.has_same_address_space(&current_task.mm().unwrap()));
+        self.check_user_range(addr, bytes.len())?;
 
         let len = bytes.len();
         let copied =
@@ -5538,6 +5579,7 @@ impl MemoryManager {
         length: usize,
     ) -> Result<usize, Errno> {
         debug_assert!(self.has_same_address_space(&current_task.mm().unwrap()));
+        self.check_user_range(addr, length)?;
 
         {
             let page_size = *PAGE_SIZE as usize;
@@ -15641,6 +15683,197 @@ mod tests {
             );
 
             mm.unmap(base, 3 * page_size).expect("cleanup");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_zxio_maybe_faultable_copy_out_of_range() {
+        let initial = [0x5au8; 32];
+        let mut kernel_buf = initial;
+        let page_size = *PAGE_SIZE as usize;
+        let shared_range = shared_aspace_range();
+
+        let cases = [
+            (0usize, 1usize),
+            (RESTRICTED_ASPACE_BASE - 1, 1),
+            (RESTRICTED_ASPACE_BASE - 4, 8),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS - 8, 16),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS - 1, 2),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS, 1),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS, page_size),
+            (shared_range.start - 1, 2),
+            (shared_range.end - 8, 16),
+            (shared_range.end, 1),
+            (shared_range.end + page_size, 1),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS - 8, usize::MAX),
+            (usize::MAX - 4, 8),
+            (usize::MAX, 1),
+        ];
+
+        for (faultable_addr, count) in cases {
+            // SAFETY: Each `faultable_addr..faultable_addr + count` falls outside
+            // `RESTRICTED_ASPACE_RANGE`, inside Zircon's 1-page guard gap, past
+            // `shared_range.end`, or overflows `usize`, so `zxio_maybe_faultable_copy_impl`
+            // returns `false` before accessing either pointer.
+            let copy_in_ok = unsafe {
+                zxio_maybe_faultable_copy_impl(
+                    kernel_buf.as_mut_ptr(),
+                    faultable_addr as *const u8,
+                    count,
+                    /*ret_dest=*/ false,
+                )
+            };
+            assert!(
+                !copy_in_ok,
+                "expected copy-in rejection for addr={faultable_addr:#x} count={count}"
+            );
+            assert_eq!(kernel_buf, initial);
+
+            // SAFETY: Same as above, with the out-of-range pointer as `dest`.
+            let copy_out_ok = unsafe {
+                zxio_maybe_faultable_copy_impl(
+                    faultable_addr as *mut u8,
+                    kernel_buf.as_ptr(),
+                    count,
+                    /*ret_dest=*/ true,
+                )
+            };
+            assert!(
+                !copy_out_ok,
+                "expected copy-out rejection for addr={faultable_addr:#x} count={count}"
+            );
+        }
+
+        // Zero-length copies always succeed without accessing either pointer.
+        // SAFETY: `count == 0` returns `true` immediately without dereferencing either pointer.
+        assert!(unsafe {
+            zxio_maybe_faultable_copy_impl(
+                kernel_buf.as_mut_ptr(),
+                RESTRICTED_ASPACE_HIGHEST_ADDRESS as *const u8,
+                0,
+                /*ret_dest=*/ false,
+            )
+        });
+        // SAFETY: Same as above, with `ret_dest = true`.
+        assert!(unsafe {
+            zxio_maybe_faultable_copy_impl(
+                RESTRICTED_ASPACE_HIGHEST_ADDRESS as *mut u8,
+                kernel_buf.as_ptr(),
+                0,
+                /*ret_dest=*/ true,
+            )
+        });
+    }
+
+    #[::fuchsia::test]
+    fn test_zxio_maybe_faultable_copy_normal_aspace() {
+        let shared_range = shared_aspace_range();
+        let assert_in_shared = |buf: &[u8]| {
+            let start = buf.as_ptr() as usize;
+            let end = start + buf.len();
+            assert!(start >= shared_range.start, "{start:#x} < {:#x}", shared_range.start);
+            assert!(end <= shared_range.end, "{end:#x} > {:#x}", shared_range.end);
+        };
+
+        let payload = b"normal-aspace-payload";
+        let mut buf_a = payload.to_vec();
+        let mut buf_b = vec![0u8; payload.len()];
+        assert_in_shared(&buf_a);
+        assert_in_shared(&buf_b);
+
+        // SAFETY: `buf_a` and `buf_b` are valid, non-faulting, disjoint buffers inside
+        // `shared_aspace_range()` of equal length.
+        assert!(unsafe {
+            zxio_maybe_faultable_copy_impl(
+                buf_b.as_mut_ptr(),
+                buf_a.as_ptr(),
+                buf_a.len(),
+                /*ret_dest=*/ true,
+            )
+        });
+        assert_eq!(buf_b, payload);
+
+        let reverse_payload = b"reverse-normal-string";
+        assert_eq!(reverse_payload.len(), buf_b.len());
+        buf_b.copy_from_slice(reverse_payload);
+        // SAFETY: `buf_a` and `buf_b` are valid, non-faulting, disjoint buffers inside
+        // `shared_aspace_range()` of equal length.
+        assert!(unsafe {
+            zxio_maybe_faultable_copy_impl(
+                buf_a.as_mut_ptr(),
+                buf_b.as_ptr(),
+                buf_b.len(),
+                /*ret_dest=*/ false,
+            )
+        });
+        assert_eq!(buf_a, reverse_payload);
+    }
+
+    #[::fuchsia::test]
+    async fn test_unified_transfer_straddling_ceiling_does_not_materialize_or_promote() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let file = new_memfd(
+                current_task,
+                b"top_page_memfd".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+            file.node().truncate(current_task, &file.name.mount, *PAGE_SIZE).unwrap();
+            let fd = current_task.add_file(file, FdFlags::empty()).unwrap();
+
+            let mm = current_task.mm().unwrap();
+            let top_page = (mm.maximum_valid_user_address - *PAGE_SIZE).unwrap();
+            let mapped = do_mmap(
+                current_task,
+                top_page,
+                page_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_FIXED,
+                fd,
+                0,
+            )
+            .expect("mmap top page");
+            assert_eq!(mapped, top_page);
+
+            // Fork so the child's mapping is both `MappingMode::Lazy` and `LAZY_PRIVATE_FILE`.
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            {
+                let state = child_mm.state.read();
+                let (_, mapping) = state.mappings.get(top_page).expect("top page mapped");
+                assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+                assert!(mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+            }
+
+            let straddle = (top_page + (page_size - 8)).unwrap();
+            let mut read_buf = [MaybeUninit::<u8>::uninit(); 16];
+            assert_eq!(
+                child_mm.unified_read_memory_partial(&child, straddle, &mut read_buf).unwrap_err(),
+                errno!(EFAULT)
+            );
+            assert_eq!(
+                child_mm.unified_write_memory_partial(&child, straddle, &[0xaa; 16]),
+                error!(EFAULT)
+            );
+            assert_eq!(child_mm.unified_zero(&child, straddle, 16), error!(EFAULT));
+
+            // Below `base_addr` and overflowing ranges also return `EFAULT` upfront.
+            let below_base = (child_mm.base_addr - 8usize).unwrap();
+            let overflow = UserAddress::from_ptr(usize::MAX - 4);
+            assert_eq!(
+                child_mm.unified_write_memory_partial(&child, below_base, &[1; 16]),
+                error!(EFAULT)
+            );
+            assert_eq!(child_mm.unified_zero(&child, overflow, 16), error!(EFAULT));
+
+            // The failing transfers must not materialize the lazy mapping or CoW-promote it.
+            let state = child_mm.state.read();
+            let (_, mapping) = state.mappings.get(top_page).expect("top page still mapped");
+            assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+            assert!(mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
         })
         .await;
     }

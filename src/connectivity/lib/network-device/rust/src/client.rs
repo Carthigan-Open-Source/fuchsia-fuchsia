@@ -24,23 +24,66 @@ pub struct Client {
 /// A sensible default port stream buffer size.
 const DEFAULT_PORT_STREAM_BUFFER_SIZE: u32 = 64;
 
-/// Creates a [`Stream`] of [`PortStatus`] from a [`netdev::PortProxy`].
+/// An RAII status wake lease possibly keeping the system from suspension.
+///
+/// Yielded alongside [`PortStatus`] from [`new_port_status_stream`].
+///
+/// Dropping a `StatusLease` relinquishes it.
+#[derive(Debug)]
+pub struct StatusLease {
+    handle: zx::EventPair,
+}
+
+impl StatusLease {
+    /// Creates a status lease from a raw eventpair handle.
+    pub fn new(handle: zx::EventPair) -> Self {
+        Self { handle }
+    }
+
+    /// Peeks the internal lease handle.
+    pub fn inner(&self) -> &zx::EventPair {
+        &self.handle
+    }
+}
+
+impl From<zx::EventPair> for StatusLease {
+    fn from(handle: zx::EventPair) -> Self {
+        Self::new(handle)
+    }
+}
+
+/// Dynamic port status paired with an optional wake lease baton.
+#[derive(Debug)]
+pub struct PortStatusWithLease {
+    /// Port status snapshot.
+    pub status: PortStatus,
+    /// Optional wake lease baton accompanying the status change.
+    pub wake_lease: Option<StatusLease>,
+}
+
+/// Creates a [`Stream`] of [`PortStatusWithLease`] from a [`netdev::PortProxy`].
 ///
 /// If `buffer` is `None`, a sensible nonzero default buffer size will be used.
 pub fn new_port_status_stream(
     port_proxy: &netdev::PortProxy,
     buffer: Option<u32>,
-) -> Result<impl Stream<Item = Result<PortStatus>> + Unpin + use<>> {
+) -> Result<impl Stream<Item = Result<PortStatusWithLease>> + Unpin + use<>> {
     let (watcher_proxy, watcher_server) =
         fidl::endpoints::create_proxy::<netdev::StatusWatcherMarker>();
     let () = port_proxy
         .get_status_watcher(watcher_server, buffer.unwrap_or(DEFAULT_PORT_STREAM_BUFFER_SIZE))?;
     Ok(HangingGetStream::new(watcher_proxy, netdev::StatusWatcherProxy::watch_status)
         .err_into()
-        // TODO(https://fxbug.dev/570666759): Expose the wake lease from the status stream so
-        // callers (e.g. Netstack3) can hold it while processing port status updates.
-        .and_then(|(status, _wake_lease)| {
-            futures::future::ready(status.try_into().map_err(Error::PortStatus))
+        .and_then(|(status, wake_lease)| {
+            futures::future::ready(
+                status
+                    .try_into()
+                    .map(|status| PortStatusWithLease {
+                        status,
+                        wake_lease: wake_lease.map(StatusLease::new),
+                    })
+                    .map_err(Error::PortStatus),
+            )
         }))
 }
 
@@ -88,7 +131,8 @@ impl Client {
         buffer: u32,
     ) -> Result<impl Stream<Item = Result<PortStatus>> + Unpin> {
         let port_proxy = self.connect_port(port)?;
-        new_port_status_stream(&port_proxy, Some(buffer))
+        Ok(new_port_status_stream(&port_proxy, Some(buffer))?
+            .map_ok(|PortStatusWithLease { status, wake_lease: _ }| status))
     }
 
     /// Waits for `port` to become online and report the [`PortStatus`].

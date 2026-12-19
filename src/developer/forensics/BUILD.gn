@@ -4,7 +4,6 @@
 
 import("//build/components.gni")
 import("//build/config/compilation_modes.gni")
-import("//build/dist/renamed_binary.gni")
 
 ###############################################################################
 # GROUPS
@@ -26,14 +25,13 @@ group("tests") {
     "crash_reports/tests",
     "exceptions/tests",
     "feedback:tests",
-    "snapshot/tests",
   ]
 }
 
 ###############################################################################
 # PACKAGES
 ###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/exceptions/handler:main, //src/developer/forensics/exceptions:main, //src/developer/forensics/feedback:main, //src/developer/forensics/feedback_data/system_log_recorder:main migrate
+# TODO(https://fxbug.dev/592360908): kept in GN because assembled fx_package(":pkg") is blocked on unlicensed 3p deps in verify_licenses_collection.
 fuchsia_package("pkg") {
   package_name = "forensics"
 
@@ -45,84 +43,8 @@ fuchsia_package("pkg") {
 }
 
 ###############################################################################
-# COMPONENTS
-###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept above sentinel until //src/developer/forensics:exceptions migrates (GN get_target_outputs requires cm_label to be defined earlier in the file)
-fuchsia_component_manifest("exceptions_manifest") {
-  component_name = "exceptions"
-  manifest = "exceptions/meta/exceptions.cml"
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/exceptions/handler:main, //src/developer/forensics/exceptions:main, //src/developer/forensics/feedback:main, //src/developer/forensics/feedback_data/system_log_recorder:main migrate
-fuchsia_component("exceptions") {
-  cm_label = ":exceptions_manifest"
-
-  deps = [
-    ":exception_handler_exe",
-    ":exceptions_exe",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/exceptions/handler:main, //src/developer/forensics/exceptions:main, //src/developer/forensics/feedback:main, //src/developer/forensics/feedback_data/system_log_recorder:main migrate
-fuchsia_component("feedback") {
-  manifest = "feedback/meta/feedback.cml"
-
-  deps = [
-    ":feedback_default_snapshot_config",
-    ":feedback_exe",
-    ":system_log_recorder_exe",
-  ]
-}
-
-###############################################################################
-# EXECUTABLES
-###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/exceptions/handler:main, //src/developer/forensics/exceptions:main, //src/developer/forensics/feedback:main, //src/developer/forensics/feedback_data/system_log_recorder:main migrate
-executable("unified_binary") {
-  sources = [ "unified_binary.cc" ]
-  deps = [
-    ":exceptions_config",
-    "exceptions:main",
-    "exceptions/handler:main",
-    "feedback:main",
-    "feedback_data/system_log_recorder:main",
-    "//sdk/lib/syslog/cpp",
-  ]
-}
-
-renamed_binary("exceptions_exe") {
-  dest = "bin/exceptions"
-  source = "$root_out_dir/unified_binary"
-  source_deps = [ ":unified_binary" ]
-}
-
-renamed_binary("exception_handler_exe") {
-  dest = "bin/exception_handler"
-  source = "$root_out_dir/unified_binary"
-  source_deps = [ ":unified_binary" ]
-}
-
-renamed_binary("feedback_exe") {
-  dest = "bin/feedback"
-  source = "$root_out_dir/unified_binary"
-  source_deps = [ ":unified_binary" ]
-}
-
-renamed_binary("system_log_recorder_exe") {
-  dest = "bin/system_log_recorder"
-  source = "$root_out_dir/unified_binary"
-  source_deps = [ ":unified_binary" ]
-}
-
-###############################################################################
 # CONFIGS
 ###############################################################################
-resource("feedback_default_snapshot_config") {
-  sources = [ "feedback/configs/snapshot/default.json" ]
-
-  outputs = [ "data/snapshot/default_config.json" ]
-}
-
 generated_file("compilation_mode") {
   outputs = [ "${target_out_dir}/build_compilation_mode.txt" ]
   contents = compilation_mode
@@ -161,10 +83,83 @@ resource("compilation_mode_resource") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+fuchsia_component_manifest("exceptions_manifest") {
+  component_name = "exceptions"
+  manifest = "//src/developer/forensics/exceptions/meta/exceptions.cml"
+}
+
+fuchsia_component("exceptions") {
+  cm_label = ":exceptions_manifest"
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  deps = [
+    ":exception_handler_exe",
+    ":exceptions_exe",
+  ]
+}
+
+fuchsia_component_manifest("feedback_manifest") {
+  component_name = "feedback"
+  manifest = "//src/developer/forensics/feedback/meta/feedback.cml"
+}
+
+fuchsia_component("feedback") {
+  cm_label = ":feedback_manifest"
+  deps = [
+    ":feedback_default_snapshot_config",
+    ":feedback_exe",
+    ":system_log_recorder_exe",
+  ]
+}
+
+executable("unified_binary") {
+  sources = [ "unified_binary.cc" ]
+  deps = [
+    ":exceptions_config",
+    "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/exceptions:main",
+    "//src/developer/forensics/exceptions/handler:main",
+    "//src/developer/forensics/feedback:main",
+    "//src/developer/forensics/feedback_data/system_log_recorder:main",
+  ]
+}
+
+renamed_binary("exceptions_exe") {
+  source = "$root_out_dir/unified_binary"
+  source_deps = [ ":unified_binary" ]
+  dest = "bin/exceptions"
+}
+
+renamed_binary("exception_handler_exe") {
+  source = "$root_out_dir/unified_binary"
+  source_deps = [ ":unified_binary" ]
+  dest = "bin/exception_handler"
+}
+
+renamed_binary("feedback_exe") {
+  source = "$root_out_dir/unified_binary"
+  source_deps = [ ":unified_binary" ]
+  dest = "bin/feedback"
+}
+
+renamed_binary("system_log_recorder_exe") {
+  source = "$root_out_dir/unified_binary"
+  source_deps = [ ":unified_binary" ]
+  dest = "bin/system_log_recorder"
+}
+
 fuchsia_structured_config_cpp_elf_lib("exceptions_config") {
   cm_label = ":exceptions_manifest"
   visibility = [
     ":*",
     "//src/developer/forensics/exceptions:*",
   ]
+}
+
+resource("feedback_default_snapshot_config") {
+  sources =
+      [ "//src/developer/forensics/feedback/configs/snapshot/default.json" ]
+  outputs = [ "data/snapshot/default_config.json" ]
 }

@@ -1361,8 +1361,7 @@ async fn transaction_security_context_fallback_single_nul() {
 
 #[fuchsia::test]
 async fn transaction_security_context_with_selinux_single_nul() {
-    const HOOKS_TESTS_BINARY_POLICY: &[u8] =
-        include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy");
+    const HOOKS_TESTS_BINARY_POLICY: &[u8] = selinux_test_policies::HOOKS_TESTS_POLICY;
 
     spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
         security::selinuxfs_load_policy(current_task, HOOKS_TESTS_BINARY_POLICY.to_vec())

@@ -3684,6 +3684,117 @@ TEST_P(FsCasefoldTest, UnicodeCanonicalEquivalenceWithMultiByteExpansion) {
   EXPECT_THAT(access(dotted_i_lower_path.c_str(), F_OK), SyscallSucceeds());
 }
 
+// An empty directory on a casefold-enabled mount can toggle FS_CASEFOLD_FL on and off, and
+// performs case-insensitive lookups only while enabled.
+TEST_P(FsCasefoldTest, EmptyDirCanToggleCasefold) {
+  const std::string dir = base_dir() + "/empty";
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+
+  ASSERT_THAT(test_helper::SetCasefold(dir, true), SyscallResultIsOk());
+  {
+    const std::string file = dir + "/Foo";
+    fbl::unique_fd fd(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(access((dir + "/foo").c_str(), F_OK), SyscallSucceeds());
+    ASSERT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  }
+
+  ASSERT_THAT(test_helper::SetCasefold(dir, false), SyscallResultIsOk());
+  {
+    const std::string file = dir + "/Bar";
+    fbl::unique_fd fd(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(access(file.c_str(), F_OK), SyscallSucceeds());
+    EXPECT_THAT(access((dir + "/bar").c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  }
+
+  EXPECT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+}
+
+// Enabling FS_CASEFOLD_FL on a non-empty directory fails with ENOTEMPTY without flipping the flag,
+// losing existing entries, or blocking subsequent unlink and rmdir.
+TEST_P(FsCasefoldTest, EnableCasefoldOnNonEmptyDirFailsWithEnotempty) {
+  const std::string dir = base_dir() + "/nonempty";
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+
+  const std::string file = dir + "/child";
+  fbl::unique_fd fd(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+
+  EXPECT_THAT(test_helper::SetCasefold(dir, true), SyscallResultIsErrno(ENOTEMPTY));
+  {
+    fbl::unique_fd dir_fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+    uint32_t flags = 0;
+    ASSERT_THAT(ioctl(dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+    EXPECT_EQ(flags & FS_CASEFOLD_FL, 0u);
+  }
+
+  std::vector<std::string> entries;
+  ASSERT_TRUE(files::ReadDirContents(dir, &entries));
+  EXPECT_THAT(entries, ::testing::Contains("child"));
+  EXPECT_THAT(access(file.c_str(), F_OK), SyscallSucceeds());
+  EXPECT_THAT(access((dir + "/CHILD").c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+
+  EXPECT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+}
+
+// Disabling FS_CASEFOLD_FL on a non-empty casefolded directory fails with ENOTEMPTY while keeping
+// the entry accessible case-insensitively and removable afterward.
+TEST_P(FsCasefoldTest, DisableCasefoldOnNonEmptyDirFailsWithEnotempty) {
+  const std::string dir = base_dir() + "/casefold_nonempty";
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetCasefold(dir, true), SyscallResultIsOk());
+
+  const std::string file = dir + "/Child";
+  fbl::unique_fd fd(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+
+  EXPECT_THAT(test_helper::SetCasefold(dir, false), SyscallResultIsErrno(ENOTEMPTY));
+  {
+    fbl::unique_fd dir_fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+    uint32_t flags = 0;
+    ASSERT_THAT(ioctl(dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+    EXPECT_NE(flags & FS_CASEFOLD_FL, 0u);
+  }
+
+  std::vector<std::string> entries;
+  ASSERT_TRUE(files::ReadDirContents(dir, &entries));
+  EXPECT_THAT(entries, ::testing::Contains("Child"));
+  EXPECT_THAT(access((dir + "/child").c_str(), F_OK), SyscallSucceeds());
+
+  EXPECT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+}
+
+// Enabling FS_CASEFOLD_FL on a directory containing an open subdirectory fails with ENOTEMPTY,
+// preserves the subdirectory entry, rejects duplicate mkdir with EEXIST, and allows cleanup.
+TEST_P(FsCasefoldTest, EnableCasefoldWithSubdirPreservesSubdirAndAllowsRmdir) {
+  const std::string dir = base_dir() + "/with_subdir";
+  const std::string sub = dir + "/sub";
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+
+  fbl::unique_fd sub_fd(open(sub.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  ASSERT_THAT(sub_fd.get(), SyscallSucceeds());
+
+  EXPECT_THAT(test_helper::SetCasefold(dir, true), SyscallResultIsErrno(ENOTEMPTY));
+
+  std::vector<std::string> entries;
+  ASSERT_TRUE(files::ReadDirContents(dir, &entries));
+  EXPECT_THAT(entries, ::testing::Contains("sub"));
+  EXPECT_THAT(mkdir(sub.c_str(), 0755), SyscallFailsWithErrno(EEXIST));
+
+  sub_fd.reset();
+  EXPECT_THAT(rmdir(sub.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+}
+
 TEST(FsTest, GetdentsLazyAndUnmappedBuffer) {
   struct linux_dirent64 {
     uint64_t d_ino;

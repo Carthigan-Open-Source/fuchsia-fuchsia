@@ -1280,7 +1280,7 @@ where
         },
     ) {
         Ok(ip_sock) => ip_sock,
-        err @ Err(IpSockCreationError::Route(_)) => {
+        err @ Err(IpSockCreationError::Route(_) | IpSockCreationError::BroadcastNotAllowed) => {
             core_ctx.increment_both(listener_id, |counters| &counters.passive_open_no_route_errors);
             core_ctx.increment_both(listener_id, |counters| &counters.failed_connection_attempts);
             debug!("cannot construct an ip socket to the SYN originator: {:?}, ignoring", err);

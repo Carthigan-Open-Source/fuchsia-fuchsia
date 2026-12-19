@@ -10,9 +10,8 @@ group("examples") {
   public_deps = [
     ":bazel_emulator_tests",
     ":bazel_exoneration_failing_test",
+    ":bazel_power_cycle_test",
     ":bazel_tests",
-    "multi_device_test($host_toolchain)",
-    "power_cycle_test($host_toolchain)",
     "test_case_revive_example:run_wo_test_case_revive($host_toolchain)",
     "test_case_revive_example:test_case_revive_with_hard_reboot($host_toolchain)",
     "test_case_revive_example:test_case_revive_with_soft_reboot($host_toolchain)",
@@ -30,9 +29,7 @@ group("emulator_tests") {
   public_deps = [ ":bazel_emulator_tests" ]
 }
 
-# Mobly E2E tests that run against a Fuchsia emulator. They're excluded from
-# //src/testing:bazel_tests, so that they're only included where GN Mobly E2E
-# tests are, through //src/testing:e2e_tests.
+# Mobly E2E tests that run against a Fuchsia emulator.
 bazel_test_suite("bazel_emulator_tests") {
   tests = [
     "//src/testing/end_to_end/examples/data_resource_access_test:data_resource_access_test",
@@ -40,15 +37,24 @@ bazel_test_suite("bazel_emulator_tests") {
     "//src/testing/end_to_end/examples/hello_world_test:hello_world_test",
     "//src/testing/end_to_end/examples/test_cases_example:test_cases_example",
   ]
+  test_kinds = [ "e2e" ]
 }
 
 # Intentionally failing Mobly E2E test used to verify test exoneration.
 bazel_test_suite("bazel_exoneration_failing_test") {
   tests = [ "//src/testing/end_to_end/examples/exoneration_failing_test:exoneration_failing_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("bazel_power_cycle_test") {
+  tests =
+      [ "//src/testing/end_to_end/examples/power_cycle_test:power_cycle_test" ]
+  test_kinds = [ "e2e" ]
 }
 
 # Hardware-specific Mobly E2E tests in this directory (excluding tests covered
-# by :bazel_emulator_tests and :bazel_exoneration_failing_test).
+# by :bazel_emulator_tests, :bazel_exoneration_failing_test, and
+# :bazel_power_cycle_test).
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/testing/end_to_end/examples/..." ]
   exclude_tests = [
@@ -56,6 +62,8 @@ bazel_test_suite("bazel_tests") {
     "//src/testing/end_to_end/examples/exoneration_failing_test:exoneration_failing_test",
     "//src/testing/end_to_end/examples/fidl_hello_world_test:fidl_hello_world_test",
     "//src/testing/end_to_end/examples/hello_world_test:hello_world_test",
+    "//src/testing/end_to_end/examples/power_cycle_test:power_cycle_test",
     "//src/testing/end_to_end/examples/test_cases_example:test_cases_example",
   ]
+  test_kinds = [ "e2e" ]
 }

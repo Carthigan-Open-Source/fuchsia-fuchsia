@@ -3833,6 +3833,595 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             )
             self.assertNotIn("jiri worktree sync", errs_after[0]["remediation"])
 
+    def test_28_visibility_only_dual_build_and_foreach_kept_gn_tests(
+        self,
+    ) -> None:
+        # 1. Pre-existing dual-build package whose BUILD.bazel only widens
+        #    visibility on a helper library (synced into BUILD.gn below the
+        #    sentinel) must not flag pre-existing GN-only foreach-generated
+        #    tests, while still catching dropped `-gn` copies or dropped tests.
+        foreach_gn_before = (
+            "foreach(case, cases) {\n"
+            '  pkg_name = "demo_${case}_no_err_logs"\n'
+            "  fuchsia_test_with_expectations_package(pkg_name) {}\n"
+            "}\n"
+            'group("tests") { deps = [ ":demo_a_no_err_logs", ":dual_tests" ] }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'source_set("util") {\n'
+            '  visibility = [ ":*", "//src/other:*" ]\n'
+            "}\n"
+            'fuchsia_unittest_package("dual_tests") {\n'
+            '  package_name = "dual_tests-gn"\n'
+            "}\n"
+        )
+        foreach_gn_after = foreach_gn_before.replace(
+            'visibility = [ ":*", "//src/other:*" ]',
+            'visibility = [ ":*", "//src/other:*", "//src/downstream:*" ]',
+        )
+        bazel_before = (
+            'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+            "fx_cc_library(\n"
+            '    name = "util",\n'
+            '    srcs = ["util.cc"],\n'
+            '    visibility = ["//src/other:__pkg__"],\n'
+            ")\n"
+            'fx_unittest_package(name = "dual_tests")\n'
+        )
+        bazel_vis_after = (
+            'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+            "fx_cc_library(\n"
+            '    name = "util",\n'
+            '    srcs = ["util.cc"],\n'
+            "    visibility = [\n"
+            '        "//src/downstream:__pkg__",\n'
+            '        "//src/other:__pkg__",\n'
+            "    ],\n"
+            ")\n"
+            'fx_unittest_package(name = "dual_tests")\n'
+        )
+        foreach_entry = _device_entry(
+            "demo_a_no_err_logs",
+            comp="demo_a_test",
+            label="//src/demo:demo_a_no_err_logs(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo:demo_a_no_err_logs",
+        )
+        dual_bz = _device_entry(
+            "dual_tests",
+            comp="dual_test",
+            label="@@//src/demo:dual_tests",
+            source_label="//src/demo:dual_tests",
+        )
+        dual_gn = _device_entry(
+            "dual_tests-gn",
+            comp="dual_test",
+            label="//src/demo:dual_tests(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo:dual_tests",
+        )
+        vis_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=foreach_gn_before,
+                after_gn=foreach_gn_after,
+                before_bazel=bazel_before,
+                after_bazel=bazel_vis_after,
+            )
+        }
+        self.assertTrue(
+            vtp._bazel_unchanged_ignoring_visibility(
+                bazel_before, bazel_vis_after
+            )
+        )
+        self.assertEqual(
+            vtp.verify_parity(
+                [foreach_entry, dual_bz, dual_gn],
+                [foreach_entry, dual_bz, dual_gn],
+                vis_states,
+            ),
+            [],
+        )
+        # Dropping `-gn` of an already dual-built test still fails even on a
+        # visibility-only BUILD.bazel edit.
+        dropped_dual = vtp.verify_parity(
+            [foreach_entry, dual_bz, dual_gn],
+            [foreach_entry, dual_bz],
+            vis_states,
+        )
+        self.assertEqual(len(dropped_dual), 1, dropped_dual)
+        self.assertEqual(
+            dropped_dual[0]["category"], "dual_build_gn_variant_dropped"
+        )
+        # Dropping a foreach test completely still fails.
+        dropped_foreach = vtp.verify_parity(
+            [foreach_entry, dual_bz, dual_gn],
+            [dual_bz, dual_gn],
+            vis_states,
+        )
+        self.assertEqual(
+            [f["category"] for f in dropped_foreach],
+            ["test_dropped_from_tests_json"],
+        )
+        # Editing `# @bazel2gn:skip` is semantic, not visibility-only.
+        self.assertFalse(
+            vtp._bazel_unchanged_ignoring_visibility(
+                bazel_before,
+                "# @bazel2gn:skip\n" + bazel_before,
+            )
+        )
+        # Sentinel-less GN package with visibility-only BUILD.bazel edit stays gn_only.
+        self.assertEqual(
+            vtp.detect_package_mode(
+                'group("tests") {}\n',
+                'group("tests") {}\n',
+                bazel_vis_after,
+                before_bazel=bazel_before,
+            ),
+            "gn_only",
+        )
+
+        # 2. Even on a brand-new or semantically-changed Case 2 dual-build
+        #    migration, unmigrated foreach-generated GN tests kept above the
+        #    sentinel pass when absent from post-sentinel GN and BUILD.bazel.
+        new_partial_gn = (
+            "foreach(case, cases) {\n"
+            '  pkg_name = "demo_${case}_no_err_logs"\n'
+            "  fuchsia_test_with_expectations_package(pkg_name) {}\n"
+            "}\n"
+            'group("tests") { deps = [ ":demo_a_no_err_logs" ] }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'source_set("util") { sources = [ "util.cc" ] }\n'
+            'cc_test_executable("demo_a") { sources = [ "a_test.cc" ] }\n'
+        )
+        new_partial_bazel = (
+            'fx_cc_library(name = "util", srcs = ["util.cc"])\n'
+            'fx_cc_test_binary(name = "demo_a", srcs = ["a_test.cc"])\n'
+            'host_test(name = "demo_a_host_test", binary = ":demo_a")\n'
+        )
+        partial_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=new_partial_gn.split("## BAZEL2GN SENTINEL")[0],
+                after_gn=new_partial_gn,
+                before_bazel=None,
+                after_bazel=new_partial_bazel,
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity([foreach_entry], [foreach_entry], partial_states),
+            [],
+        )
+        # A migrated host_test in BUILD.bazel that lacks its Bazel variant in
+        # tests.json MUST still fail even when foreach GN tests exist above.
+        host_gn = _host_entry(
+            "host_x64/demo_a_host_test",
+            "//src/demo:demo_a_host_test(//build/toolchain:host_x64)",
+            "//src/demo:demo_a_host_test",
+        )
+        missing_host_bz = vtp.verify_parity(
+            [foreach_entry, host_gn],
+            [foreach_entry, host_gn],
+            partial_states,
+        )
+        self.assertEqual(
+            [f["category"] for f in missing_host_bz],
+            ["dual_build_bazel_variant_missing"],
+        )
+        # A device test migrated into BUILD.bazel via `package_name = "..."`
+        # with `@bazel2gn:skip` (not exported in tests.json) MUST still fail.
+        migrated_pkg_bazel = (
+            new_partial_bazel
+            + 'fx_package(name = "a_pkg", package_name = "demo_a_no_err_logs")\n'
+            + 'fx_test(name = "a_test", package = ":a_pkg")\n'
+        )
+        migrated_pkg_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=new_partial_gn.split("## BAZEL2GN SENTINEL")[0],
+                after_gn=new_partial_gn,
+                before_bazel=None,
+                after_bazel=migrated_pkg_bazel,
+            )
+        }
+        migrated_pkg_findings = vtp.verify_parity(
+            [foreach_entry], [foreach_entry], migrated_pkg_states
+        )
+        self.assertEqual(
+            {f["category"] for f in migrated_pkg_findings},
+            {
+                "dual_build_bazel_variant_missing",
+                "dual_build_gn_variant_dropped",
+            },
+        )
+        # Dynamic Starlark `for`-loop test generation in BUILD.bazel fails
+        # closed (does not exempt unverified GN-only tests).
+        dyn_bazel_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=new_partial_gn.split("## BAZEL2GN SENTINEL")[0],
+                after_gn=new_partial_gn,
+                before_bazel=None,
+                after_bazel=(
+                    'for c in ["a"]:\n'
+                    '    fx_unittest_package(name = "demo_" + c + "_no_err_logs")\n'
+                ),
+            )
+        }
+        dyn_findings = vtp.verify_parity(
+            [foreach_entry], [foreach_entry], dyn_bazel_states
+        )
+        self.assertEqual(
+            {f["category"] for f in dyn_findings},
+            {
+                "dual_build_bazel_variant_missing",
+                "dual_build_gn_variant_dropped",
+            },
+        )
+
+    def test_29_case2_bootfs_test_parity(self) -> None:
+        # BootFS tests use `/boot/test/<name>` (never `fuchsia-pkg://...` with
+        # `-gn`), and `fx_bootfs_test` is `noGNEquivalent` in bazel2gn.
+        def _bootfs_entry(
+            test_name: str,
+            label: str,
+            source_label: str,
+        ) -> dict[str, Any]:
+            path = f"/boot/test/{test_name}"
+            return {
+                "test": {
+                    "build_rule": "bootfs_test",
+                    "name": path,
+                    "path": path,
+                    "label": label,
+                    "source_label": source_label,
+                    "os": "fuchsia",
+                    "cpu": "x64",
+                    "log_settings": {"max_severity": "WARN"},
+                },
+                "environments": [{"dimensions": {"device_type": "QEMU"}}],
+            }
+
+        gn_entry = _bootfs_entry(
+            "sample-bootfs-test",
+            label="//src/demo/bootfs_pkg:sample-bootfs-test(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo/bootfs_pkg:sample-bootfs-test",
+        )
+        bz_entry = _bootfs_entry(
+            "sample-bootfs-test",
+            label="@@//src/demo/bootfs_pkg:sample-bootfs-test",
+            source_label="//src/demo/bootfs_pkg:sample-bootfs-test",
+        )
+
+        # 1. Dual-build package keeping GN `bootfs_test()` above the sentinel
+        #    while adding same-named `fx_bootfs_test()` in BUILD.bazel
+        #    (excluded from core/minimal area `bazel_test_suite`) -> 0 findings.
+        kept_above_states = {
+            "//src/demo/bootfs_pkg": vtp.PackageState(
+                pkg_dir="src/demo/bootfs_pkg",
+                before_gn=(
+                    'bootfs_test("sample-bootfs-test") {\n'
+                    '  name = "sample-bootfs-test"\n'
+                    '  deps = [ ":sample_bin" ]\n'
+                    "}\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("sample_bin") {}\n'
+                ),
+                after_gn=(
+                    'bootfs_test("sample-bootfs-test") {\n'
+                    '  name = "sample-bootfs-test"\n'
+                    '  deps = [ ":sample_bin" ]\n'
+                    "}\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("sample_bin") {}\n'
+                ),
+                before_bazel='fx_cc_test_binary(name = "sample_bin")\n',
+                after_bazel=(
+                    'fx_cc_test_binary(name = "sample_bin")\n'
+                    "fx_bootfs_test(\n"
+                    '    name = "sample-bootfs-test",\n'
+                    '    binary = ":sample_bin",\n'
+                    ")\n"
+                ),
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity([gn_entry], [gn_entry], kept_above_states),
+            [],
+        )
+
+        # 2. Both GN `bootfs_test` (variant `gn`, not `gn_dual`) and Bazel
+        #    `fx_bootfs_test` present in `tests.json` -> 0 findings.
+        self.assertEqual(
+            vtp.verify_parity(
+                [gn_entry], [gn_entry, bz_entry], kept_above_states
+            ),
+            [],
+        )
+
+        # 3. Cut-over `fx_bootfs_test` (GN `bootfs_test` removed while sentinel
+        #    remains for other targets, Bazel variant exported) -> 0 findings.
+        cutover_states = {
+            "//src/demo/bootfs_pkg": vtp.PackageState(
+                pkg_dir="src/demo/bootfs_pkg",
+                before_gn=kept_above_states["//src/demo/bootfs_pkg"].before_gn,
+                after_gn=(
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("sample_bin") {}\n'
+                ),
+                before_bazel='fx_cc_test_binary(name = "sample_bin")\n',
+                after_bazel=kept_above_states[
+                    "//src/demo/bootfs_pkg"
+                ].after_bazel,
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity([gn_entry], [bz_entry], cutover_states),
+            [],
+        )
+
+        # 4. Dropping the BootFS test completely still fails closed.
+        dropped = vtp.verify_parity([gn_entry], [], cutover_states)
+        self.assertEqual(len(dropped), 1, dropped)
+        self.assertEqual(dropped[0]["category"], "test_dropped_from_tests_json")
+
+    def test_30_case2_attention_skip_pre_upload_and_committed_footer(
+        self,
+    ) -> None:
+        # 1. Pre-upload uncommitted working tree (`commit_msg=""`): an explicit
+        #    `# Needs reviewer attention (bazel2gn skip):` + `# @bazel2gn:skip`
+        #    on `fx_package`/`fx_test` with the Bazel variant passing parity
+        #    emits INFO instead of blocking with `dual_build_gn_variant_dropped`.
+        before = [
+            _device_entry(
+                "foo_test_pkg",
+                comp="foo_test",
+                label="//src/foo:foo-test(//build/toolchain/fuchsia:x64)",
+                source_label="//src/foo:foo-test",
+            )
+        ]
+        bazel_after = [
+            _device_entry(
+                "foo_test_pkg",
+                comp="foo_test",
+                label="@@//src/foo:foo-test",
+                source_label="//src/foo:foo-test",
+            )
+        ]
+        attn_bazel = (
+            "# Needs reviewer attention (bazel2gn skip): test hardcodes\n"
+            "# fuchsia-pkg://fuchsia.com/foo_test_pkg#meta/foo.cm so\n"
+            "# foo_test_pkg-gn fails at runtime.\n"
+            "# @bazel2gn:skip\n"
+            "fx_package(\n"
+            '    name = "foo-test-pkg",\n'
+            '    package_name = "foo_test_pkg",\n'
+            '    test_components = [":foo-test-comp"],\n'
+            ")\n\n"
+            "# Needs reviewer attention (bazel2gn skip): test hardcodes\n"
+            "# fuchsia-pkg://fuchsia.com/foo_test_pkg#meta/foo.cm.\n"
+            "# @bazel2gn:skip\n"
+            "fx_test(\n"
+            '    name = "foo-test",\n'
+            '    package = ":foo-test-pkg",\n'
+            ")\n"
+        )
+        after_gn = (
+            'group("tests") { testonly = true }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'executable("bin") {}\n'
+        )
+        attn_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn='fuchsia_test_package("foo-test") {}\n',
+                after_gn=after_gn,
+                after_bazel=attn_bazel,
+            )
+        }
+        pre_upload_findings = vtp.verify_parity(
+            before, bazel_after, attn_states, commit_msg=""
+        )
+        self.assertEqual(len(pre_upload_findings), 1, pre_upload_findings)
+        self.assertEqual(pre_upload_findings[0]["severity"], "INFO")
+        self.assertEqual(
+            pre_upload_findings[0]["category"],
+            "dual_build_gn_variant_skipped_pre_upload",
+        )
+
+        # 2. Bare `# @bazel2gn:skip` without `# Needs reviewer attention` still
+        #    blocks pre-upload with `dual_build_gn_variant_dropped`.
+        bare_skip_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn='fuchsia_test_package("foo-test") {}\n',
+                after_gn=after_gn,
+                after_bazel=(
+                    "# @bazel2gn:skip\n"
+                    'fx_test(name = "foo-test", package = ":foo-test-pkg")\n'
+                ),
+            )
+        }
+        bare_findings = vtp.verify_parity(
+            before, bazel_after, bare_skip_states, commit_msg=""
+        )
+        self.assertEqual(len(bare_findings), 1, bare_findings)
+        self.assertEqual(bare_findings[0]["severity"], "ERROR")
+        self.assertEqual(
+            bare_findings[0]["category"], "dual_build_gn_variant_dropped"
+        )
+
+        # 3. Once committed (`commit_msg` non-empty), `Skipped-Dual-Tests:` is
+        #    still required in the commit footers, with amend remediation.
+        committed_missing = vtp.verify_parity(
+            before,
+            bazel_after,
+            attn_states,
+            commit_msg="[bazel_migration] //src/foo\n\nMigrated.\n",
+        )
+        self.assertEqual(len(committed_missing), 1, committed_missing)
+        self.assertEqual(committed_missing[0]["severity"], "ERROR")
+        self.assertEqual(
+            committed_missing[0]["category"], "dual_build_gn_variant_dropped"
+        )
+        self.assertIn("git commit --amend", committed_missing[0]["remediation"])
+        self.assertIn(
+            "Skipped-Dual-Tests: //src/foo:foo-test",
+            committed_missing[0]["remediation"],
+        )
+
+        # 4. Committed CL with `Skipped-Dual-Tests:` passes cleanly.
+        committed_ok = vtp.verify_parity(
+            before,
+            bazel_after,
+            attn_states,
+            commit_msg=(
+                "[bazel_migration] //src/foo\n\n"
+                "Skipped-Dual-Tests: //src/foo:foo-test\n"
+                "Bug: 12345\n"
+            ),
+        )
+        self.assertEqual(committed_ok, [])
+
+        # 5. Host unit test (`with_unit_tests = True`) skipped with attention
+        #    marker pre-upload emits INFO while keeping Bazel parity enforced.
+        before_host = [
+            _host_entry(
+                "host_x64/bar_lib_test",
+                "//src/foo:bar_test(//build/toolchain:host_x64)",
+                "//src/foo:bar_test",
+            )
+        ]
+        after_host = [
+            _host_entry(
+                "@@//src/foo:bar_test",
+                "@@//src/foo:bar_test",
+                "//src/foo:bar_test",
+            )
+        ]
+        host_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn='rustc_library("bar") { with_unit_tests = true }\n',
+                after_gn=(
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'rustc_library("bar") {}\n'
+                ),
+                after_bazel=(
+                    "rustc_library(\n"
+                    '    name = "bar",\n'
+                    "    # Needs reviewer attention (bazel2gn skip): expensive.\n"
+                    "    # @bazel2gn:skip\n"
+                    "    with_unit_tests = True,\n"
+                    ")\n"
+                ),
+            )
+        }
+        host_pre_upload = vtp.verify_parity(
+            before_host, after_host, host_states, commit_msg=""
+        )
+        self.assertEqual(len(host_pre_upload), 1, host_pre_upload)
+        self.assertEqual(host_pre_upload[0]["severity"], "INFO")
+        self.assertEqual(
+            host_pre_upload[0]["category"],
+            "dual_build_gn_variant_skipped_pre_upload",
+        )
+
+    def test_31_kept_gn_variable_and_dynamic_target_names(self) -> None:
+        # Partial migration with a package-only BUILD.bazel (no sentinel) that
+        # keeps GN tests instantiated via local variables, interpolation, and
+        # foreach loops must not falsely report test_dropped_from_tests_json.
+        after_gn = (
+            'bazel_fuchsia_package("example-pkg") {\n'
+            '  bazel_config = "fuchsia_platform"\n'
+            "}\n"
+            'package_name = "var-conformance-test"\n'
+            "custom_conformance_test(package_name) {\n"
+            "}\n"
+            'prefix = "interp"\n'
+            'custom_conformance_test("${prefix}-test") {\n'
+            "}\n"
+            'template("wrapper") {\n'
+            "  custom_conformance_test(target_name) {}\n"
+            "}\n"
+        )
+        after_bazel = 'fx_package(name = "example-pkg")\n'
+        kept, has_dyn, _, _ = vtp._analyze_kept_gn_targets_above_sentinel(
+            after_gn, after_bazel
+        )
+        self.assertIn("var-conformance-test", kept)
+        self.assertIn("interp-test", kept)
+        self.assertNotIn("example-pkg", kept)
+        # Calls inside `template(...)` definitions must not set `has_dynamic`.
+        self.assertFalse(has_dyn)
+
+        before = [
+            _device_entry(
+                "var-conformance-test",
+                source_label="//src/foo:var-conformance-test",
+            ),
+            _device_entry(
+                "interp-test",
+                source_label="//src/foo:interp-test",
+            ),
+        ]
+        states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn=after_gn,
+                after_gn=after_gn,
+                after_bazel=after_bazel,
+            )
+        }
+        self.assertEqual(vtp.verify_parity(before, before, states), [])
+
+        # Dynamic foreach target invocation also preserves unmigrated GN tests,
+        # while a target already declared in BUILD.bazel still fails if its
+        # Bazel variant is missing from tests.json.
+        foreach_gn = (
+            "foreach(case, cases) {\n"
+            '  name = "dyn-" + case\n'
+            "  custom_conformance_test(name) {}\n"
+            "}\n"
+        )
+        foreach_bazel = 'fx_unittest_package(name = "migrated-test")\n'
+        foreach_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn=foreach_gn,
+                after_gn=foreach_gn,
+                after_bazel=foreach_bazel,
+            )
+        }
+        dyn_entry = [
+            _device_entry("dyn-a", source_label="//src/foo:dyn-a"),
+        ]
+        self.assertEqual(
+            vtp.verify_parity(dyn_entry, dyn_entry, foreach_states), []
+        )
+        migrated_only_gn = [
+            _device_entry(
+                "migrated-test", source_label="//src/foo:migrated-test"
+            ),
+        ]
+        mig_findings = vtp.verify_parity(
+            migrated_only_gn, migrated_only_gn, foreach_states
+        )
+        self.assertEqual(len(mig_findings), 1, mig_findings)
+        self.assertEqual(
+            mig_findings[0]["category"], "test_dropped_from_tests_json"
+        )
+
+    def test_32_wrapped_partial_migration_todo_recognized(self) -> None:
+        wrapped_gn = (
+            "# TODO(https://fxbug.dev/123456): partial migration: kept in GN\n"
+            "# until //src/very/long/blocker:target migrates.\n"
+            'fuchsia_test_package("kept-pkg") {\n'
+            '  package_name = "kept-custom"\n'
+            '  test_components = [ ":c" ]\n'
+            "}\n"
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+        )
+        kept = vtp._partial_migration_kept_test_packages(wrapped_gn)
+        self.assertEqual(kept, {"kept-pkg", "kept-custom"})
+
 
 def main() -> None:
     global _CHECKS_DIR

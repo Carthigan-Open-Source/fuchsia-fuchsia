@@ -216,8 +216,7 @@ mod tests {
 
     #[test]
     fn test_role_policy_elements() {
-        let policy_bytes =
-            include_bytes!("../../testdata/policies/prebuilt/role_transition_policy");
+        let policy_bytes = selinux_test_policies::ROLE_TRANSITION_POLICY;
         let policy = Policy::parse(policy_bytes).expect("parse role_transition policy");
         policy.validate().expect("validate role_transition policy");
 
