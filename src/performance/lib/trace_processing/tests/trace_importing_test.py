@@ -9,7 +9,6 @@ import contextlib
 import gc
 import json
 import pathlib
-import subprocess
 import sys
 import tempfile
 import types
@@ -1344,7 +1343,7 @@ class ParseCounterTrackTest(unittest.TestCase):
 
 
 class TraceImportingTest(unittest.TestCase):
-    """End-to-end trace_importing file and decompression tests."""
+    """End-to-end trace_importing file tests."""
 
     def test_create_model_from_trace_file_path(self) -> None:
         """Tests loading a model directly from an FXT file."""
@@ -1353,41 +1352,6 @@ class TraceImportingTest(unittest.TestCase):
             test_utils.runtime_dep_path("model.fxt")
         )
         test_utils.assertModelsEqual(self, expected, actual)
-
-    def test_decompress_trace_file(self) -> None:
-        """Tests decompressing a zstd-compressed trace."""
-        trace_file = pathlib.Path(test_utils.runtime_dep_path("model.fxt"))
-        temp_dir = pathlib.Path(
-            self.enterContext(tempfile.TemporaryDirectory())
-        )
-        zst_path = temp_dir / "trace.fxt.zst"
-        subprocess.run(
-            (
-                test_utils.runtime_dep_path("zstd"),
-                "-q",
-                "-o",
-                zst_path,
-                trace_file,
-            ),
-            check=True,
-        )
-        fxt_path = temp_dir / "trace.fxt"
-
-        trace_importing.decompress_trace_file(zst_path, fxt_path)
-
-        self.assertEqual(fxt_path.read_bytes(), trace_file.read_bytes())
-
-    def test_decompress_uncompressed_trace_file(self) -> None:
-        """Tests decompressing a trace that isn't zstd-compressed raises."""
-        trace_file = pathlib.Path(test_utils.runtime_dep_path("model.fxt"))
-        temp_dir = pathlib.Path(
-            self.enterContext(tempfile.TemporaryDirectory())
-        )
-
-        with self.assertRaises(subprocess.CalledProcessError):
-            trace_importing.decompress_trace_file(
-                trace_file, temp_dir / "trace.fxt"
-            )
 
 
 class CpuMaskPowerCounterFxtTest(unittest.TestCase):

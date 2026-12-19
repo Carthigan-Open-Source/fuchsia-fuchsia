@@ -5,7 +5,6 @@
 import("//build/host.gni")
 import("//build/python/python_binary.gni")
 import("//build/python/python_library.gni")
-import("//build/testing/host_test_data.gni")
 
 assert(is_host)
 
@@ -45,15 +44,6 @@ python_library("trace_processing") {
   library_deps = [
     "//src/performance/lib/reporting",
     "//src/performance/lib/tp_shell",
-
-    # TODO(https://fxbug.dev/587470364): Remove with decompress_trace_file().
-    "//third_party/zstd:zstdcli",
-  ]
-
-  data_package_name = "data"
-  data_sources = [
-    # TODO(https://fxbug.dev/587470364): Remove with decompress_trace_file().
-    "${root_out_dir}/zstd",
   ]
 }
 

@@ -8,44 +8,18 @@ import dataclasses
 import functools
 import gc
 import os
-import stat
-import subprocess
 import sys
 import types
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Set
-from importlib.resources import as_file, files
 from typing import Any, NamedTuple, Self, TypeVar
 
 from tp_shell import PerfettoTraceProcessor
-from trace_processing import data  # type: ignore[attr-defined]
 from trace_processing import trace_model, trace_time
 
 _T = TypeVar("_T", bound=tuple[Any, ...])
 _SCALAR_ARG_TYPES = frozenset((int, float, str, bool, type(None)))
 _MAX_SINGLE_ARG_CACHE_SIZE = 4096
-
-
-# TODO(https://fxbug.dev/587470364): Remove once remaining callers (such as
-# `ffx trace symbolize`) can read zstd-compressed traces directly.
-def decompress_trace_file(
-    trace_path: str | os.PathLike[str],
-    output_path: str | os.PathLike[str],
-) -> None:
-    """Decompresses a zstd-compressed trace file, e.g. a `.fxt.zst`.
-
-    Args:
-      trace_path: Path of the compressed trace file.
-      output_path: Path to write the decompressed trace to.
-
-    Raises:
-      subprocess.CalledProcessError: The zstd process returned an error.
-    """
-    with as_file(files(data).joinpath("zstd")) as zstd:
-        zstd.chmod(zstd.stat().st_mode | stat.S_IEXEC)
-        subprocess.check_call(
-            (zstd, "-d", "-q", "-f", trace_path, "-o", output_path)
-        )
 
 
 def _construct_model(
