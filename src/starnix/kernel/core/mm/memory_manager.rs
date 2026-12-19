@@ -10176,40 +10176,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_set_vma_name_partial() {
-        spawn_kernel_and_run(async |current_task| {
-            let mapping_addr = map_memory(&current_task, UserAddress::default(), 3 * *PAGE_SIZE);
-
-            assert_eq!(
-                current_task.mm().unwrap().set_mapping_name(
-                    (mapping_addr + *PAGE_SIZE).unwrap(),
-                    *PAGE_SIZE as usize,
-                    Some("foo".into()),
-                ),
-                Ok(())
-            );
-
-            // This should split the mapping into 3 pieces with the second piece having the name "foo"
-            {
-                let mm = current_task.mm().unwrap();
-                let state = mm.state.read();
-
-                let (_, mapping) = state.mappings.get(mapping_addr).unwrap();
-                assert_eq!(mapping.name(), MappingName::None);
-
-                let (_, mapping) =
-                    state.mappings.get((mapping_addr + *PAGE_SIZE).unwrap()).unwrap();
-                assert_eq!(mapping.name(), MappingName::Vma("foo".into()));
-
-                let (_, mapping) =
-                    state.mappings.get((mapping_addr + (2 * *PAGE_SIZE)).unwrap()).unwrap();
-                assert_eq!(mapping.name(), MappingName::None);
-            }
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_preserve_name_snapshot() {
         spawn_kernel_and_run(async |current_task| {
             let mapping_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);

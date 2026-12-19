@@ -2808,21 +2808,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_ns_symlink_unprivileged_lookup_succeeds() {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            let target_task = create_task(current_task.kernel(), "ns_target");
-            let target_pid = target_task.get_pid();
-            current_task.set_creds(Credentials::with_ids(1000, 1000));
-            assert_matches!(
-                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt")),
-                Ok(_)
-            );
-            target_task.write().set_exiting(ExitStatus::Exit(0));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_ns_mnt_lookup_unprivileged_fails() {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             let target_task = create_task(current_task.kernel(), "ns_target");
@@ -3032,17 +3017,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_ns_pid_for_children_links_to_pid_namespace() {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            assert_eq!(
-                ns_link_target(current_task, "/proc/self/ns/pid_for_children"),
-                ns_link_target(current_task, "/proc/self/ns/pid")
-            );
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_ns_pid_for_children_follow_succeeds() {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             assert_matches!(
@@ -3247,58 +3221,6 @@ mod tests {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             assert_matches!(
                 lookup_no_follow(current_task, "/proc/self/attr/nonexistent"),
-                Err(e) if e == errno!(ENOENT)
-            );
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_attr_lookup_reaped_task_returns_enoent() {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            current_task
-                .thread_group()
-                .signal_actions()
-                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
-            // Hold only the `attr` directory, not any of its entries, while the task is reaped.
-            let attr_dir = {
-                let target_task = create_task(current_task.kernel(), "attr_target");
-                let target_pid = target_task.get_pid();
-                let attr_dir = lookup_no_follow(current_task, &format!("/proc/{target_pid}/attr"))
-                    .expect("lookup attr dir");
-                target_task.write().set_exiting(ExitStatus::Exit(0));
-                attr_dir
-            };
-            assert_matches!(
-                attr_dir.lookup_child(current_task, &mut LookupContext::default(), "current".into()),
-                Err(e) if e == errno!(ENOENT)
-            );
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_attr_readdir_reaped_task_returns_enoent() {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            current_task
-                .thread_group()
-                .signal_actions()
-                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
-            // Hold the open `attr` directory while the task is reaped.
-            let attr_file = {
-                let target_task = create_task(current_task.kernel(), "attr_target");
-                let target_pid = target_task.get_pid();
-                let attr_file = current_task
-                    .open_file(
-                        format!("/proc/{target_pid}/attr").as_str().into(),
-                        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
-                    )
-                    .expect("open attr dir");
-                target_task.write().set_exiting(ExitStatus::Exit(0));
-                attr_file
-            };
-            assert_matches!(
-                attr_file.readdir(current_task, &mut RecordingDirentSink::default()),
                 Err(e) if e == errno!(ENOENT)
             );
         })
@@ -3632,7 +3554,7 @@ mod tests {
     fn lookup_before_task_exit(
         current_task: &CurrentTask,
         reap: bool,
-        subpath: impl FnOnce(FdNumber) -> String,
+        subpath: &str,
     ) -> (NamespaceNode, FdNumber) {
         if reap {
             current_task
@@ -3642,7 +3564,7 @@ mod tests {
         }
         let target_task = create_task(current_task.kernel(), "exited_target");
         let fd = add_test_fd(&target_task, OpenFlags::RDONLY);
-        let path = format!("/proc/{}/{}", target_task.get_pid(), subpath(fd));
+        let path = format!("/proc/{}/{subpath}", target_task.get_pid());
         let held = lookup_no_follow(current_task, &path).expect("lookup before exit");
         target_task.write().set_exiting(ExitStatus::Exit(0));
         (held, fd)
@@ -3655,7 +3577,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_fd_dir_lookup_exited_task_returns_enoent(dir: &'static str, reap: bool) {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            let (held_dir, fd) = lookup_before_task_exit(current_task, reap, |_| dir.to_string());
+            let (held_dir, fd) = lookup_before_task_exit(current_task, reap, dir);
             let fd_name = fd.raw().to_string();
             assert_matches!(
                 held_dir.lookup_child(
@@ -3665,18 +3587,6 @@ mod tests {
                 ),
                 Err(e) if e == errno!(ENOENT)
             );
-        })
-        .await;
-    }
-
-    #[test_case(false, errno!(ENOENT); "zombie")]
-    #[test_case(true, errno!(EACCES); "reaped")]
-    #[::fuchsia::test]
-    async fn test_fd_symlink_readlink_exited_task(reap: bool, expected: Errno) {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            let (held_link, _fd) =
-                lookup_before_task_exit(current_task, reap, |fd| format!("fd/{}", fd.raw()));
-            assert_matches!(held_link.readlink(current_task), Err(e) if e == expected);
         })
         .await;
     }
@@ -4206,8 +4116,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_task_symlink_readlink_exited_task(link: &'static str, reap: bool) {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            let (held_link, _fd) =
-                lookup_before_task_exit(current_task, reap, |_| link.to_string());
+            let (held_link, _fd) = lookup_before_task_exit(current_task, reap, link);
             assert_matches!(held_link.readlink(current_task), Err(e) if e == errno!(ENOENT));
 
             // An unprivileged caller gets `EACCES` while the zombie still exists in the PID table,

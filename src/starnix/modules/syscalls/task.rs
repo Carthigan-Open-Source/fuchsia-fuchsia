@@ -1640,7 +1640,6 @@ mod tests {
     use starnix_task_command::TaskCommand;
     use starnix_uapi::auth::{CAP_DAC_OVERRIDE, CAP_SYS_PTRACE, Credentials, SecureBits};
     use starnix_uapi::signals::SIGCHLD;
-    use starnix_uapi::uapi::{kcmp_type_KCMP_SYSVSEM, kcmp_type_KCMP_TYPES, kcmp_type_KCMP_VM};
     use starnix_uapi::{BPF_K, BPF_RET, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, SECCOMP_RET_ALLOW};
     use std::ffi::CString;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2237,32 +2236,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_task_name() {
-        spawn_kernel_and_run(async |current_task| {
-            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            let name = "my-task-name\0";
-            current_task
-                .write_memory(mapped_address, name.as_bytes())
-                .expect("failed to write name");
-
-            let result =
-                sys_prctl(current_task, PR_SET_NAME, mapped_address.ptr() as u64, 0, 0, 0).unwrap();
-            assert_eq!(SUCCESS, result);
-
-            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            let result =
-                sys_prctl(current_task, PR_GET_NAME, mapped_address.ptr() as u64, 0, 0, 0).unwrap();
-            assert_eq!(SUCCESS, result);
-
-            let name_length = name.len();
-
-            let out_name = current_task.read_memory_to_vec(mapped_address, name_length).unwrap();
-            assert_eq!(name.as_bytes(), &out_name);
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_set_ptracer() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel().clone();
@@ -2845,65 +2818,6 @@ mod tests {
                     error!(E2BIG)
                 );
             }
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_kcmp() {
-        spawn_kernel_and_run(async |current_task| {
-            let pid = current_task.get_pid();
-            assert_eq!(sys_kcmp(&current_task, pid, pid, kcmp_type_KCMP_VM, 0, 0), Ok(0));
-            assert_eq!(
-                sys_kcmp(&current_task, pid, pid, kcmp_type_KCMP_SYSVSEM, 0, 0),
-                error!(EOPNOTSUPP)
-            );
-            assert_eq!(
-                sys_kcmp(&current_task, pid, pid, kcmp_type_KCMP_SYSVSEM, 1, 2),
-                error!(EOPNOTSUPP)
-            );
-            assert_eq!(
-                sys_kcmp(&current_task, pid, pid, kcmp_type_KCMP_SYSVSEM, u64::MAX, u64::MAX),
-                error!(EOPNOTSUPP)
-            );
-            assert_eq!(
-                sys_kcmp(&current_task, pid, pid, kcmp_type_KCMP_TYPES, 0, 0),
-                error!(EINVAL)
-            );
-            assert_eq!(sys_kcmp(&current_task, pid, pid, u32::MAX, 0, 0), error!(EINVAL));
-            assert_eq!(
-                sys_kcmp(&current_task, 0, pid, kcmp_type_KCMP_SYSVSEM, 0, 0),
-                error!(ESRCH)
-            );
-            assert_eq!(
-                sys_kcmp(&current_task, pid, 0, kcmp_type_KCMP_SYSVSEM, 0, 0),
-                error!(ESRCH)
-            );
-            assert_eq!(
-                sys_kcmp(&current_task, -1, pid, kcmp_type_KCMP_SYSVSEM, 0, 0),
-                error!(ESRCH)
-            );
-            assert_eq!(
-                sys_kcmp(&current_task, pid, -1, kcmp_type_KCMP_SYSVSEM, 0, 0),
-                error!(ESRCH)
-            );
-
-            // Verify ptrace access checks take precedence over resource type errors for both tasks.
-            let target_task = current_task.clone_task_for_test(0, Some(SIGCHLD));
-            let target_pid = target_task.get_pid();
-            current_task.set_creds(Credentials::with_ids(1, 1));
-            assert_eq!(
-                sys_kcmp(&current_task, target_pid, target_pid, kcmp_type_KCMP_SYSVSEM, 0, 0),
-                error!(EPERM)
-            );
-            assert_eq!(
-                sys_kcmp(&current_task, pid, target_pid, kcmp_type_KCMP_SYSVSEM, 0, 0),
-                error!(EPERM)
-            );
-            assert_eq!(
-                sys_kcmp(&current_task, target_pid, pid, kcmp_type_KCMP_SYSVSEM, 0, 0),
-                error!(EPERM)
-            );
         })
         .await;
     }

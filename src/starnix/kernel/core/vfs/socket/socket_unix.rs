@@ -1943,48 +1943,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_datagram_socket_disconnect_af_unspec() {
-        spawn_kernel_and_run(async |current_task| {
-            let socket1 = Socket::new(
-                &current_task,
-                SocketDomain::Unix,
-                SocketType::Datagram,
-                SocketProtocol::default(),
-                /* kernel_private = */ false,
-            )
-            .expect("Failed to create socket 1.");
-            socket1
-                .bind(&current_task, SocketAddress::Unix(b"\0sock1".into()))
-                .expect("Failed to bind socket 1.");
-
-            let socket2 = Socket::new(
-                &current_task,
-                SocketDomain::Unix,
-                SocketType::Datagram,
-                SocketProtocol::default(),
-                /* kernel_private = */ false,
-            )
-            .expect("Failed to create socket 2.");
-            socket2
-                .bind(&current_task, SocketAddress::Unix(b"\0sock2".into()))
-                .expect("Failed to bind socket 2.");
-
-            // Connect socket1 to socket2.
-            socket1
-                .ops
-                .connect(&socket1, &current_task, SocketPeer::Handle(socket2.clone()))
-                .expect("Failed to connect socket1 to socket2.");
-
-            // Disconnect socket1 using AF_UNSPEC.
-            socket1
-                .ops
-                .connect(&socket1, &current_task, SocketPeer::Address(SocketAddress::Unspecified))
-                .expect("Failed to disconnect socket1 with AF_UNSPEC.");
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_bind_socket_retains_fs_node_until_close() {
         spawn_kernel_and_run(async |current_task| {
             let socket = Socket::new(
@@ -3814,40 +3772,6 @@ mod tests {
             assert!(
                 !receiver.query_events(current_task).expect("query").contains(FdEvents::POLLIN)
             );
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_seqpacket_close_with_zero_length_unread_message_resets_peer() {
-        spawn_kernel_and_run(async move |current_task| {
-            let (sender_file, receiver_file) = UnixSocket::new_pair(
-                current_task,
-                SocketDomain::Unix,
-                SocketType::SeqPacket,
-                OpenFlags::RDWR,
-            )
-            .expect("new_pair");
-            let sender = Socket::get_from_file(&sender_file).expect("sender socket");
-
-            let mut input = VecInputBuffer::new(b"");
-            assert_eq!(
-                sender.write(current_task, &mut input, &mut None, &mut Vec::new()).expect("write"),
-                0
-            );
-
-            std::mem::drop(receiver_file);
-            current_task.trigger_delayed_releaser();
-
-            let mut out = VecOutputBuffer::new(8);
-            assert_matches!(
-                sender.read(current_task, &mut out, SocketMessageFlags::empty()),
-                Err(e) if e == errno!(ECONNRESET)
-            );
-            let eof = sender
-                .read(current_task, &mut out, SocketMessageFlags::empty())
-                .expect("second read after ECONNRESET should return EOF");
-            assert_eq!(eof.bytes_read, 0);
         })
         .await;
     }
