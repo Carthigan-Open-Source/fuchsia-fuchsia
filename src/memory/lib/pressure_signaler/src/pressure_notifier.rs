@@ -13,8 +13,13 @@ use log::{debug, error, info, warn};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+/// Configuration file path enabling crash reports on critical memory pressure and imminent OOM.
+pub const SEND_CRITICAL_PRESSURE_CRASH_REPORTS_PATH: &str =
+    "/config/data/send_critical_pressure_crash_reports";
+
 const DEFAULT_CRITICAL_CRASH_REPORT_INTERVAL_MINUTES: i64 = 30;
 
+/// Delivery target for a registered `fuchsia.memorypressure.Watcher` FIDL client.
 #[derive(Debug)]
 struct WatcherState {
     proxy: fmp::WatcherProxy,
@@ -39,20 +44,36 @@ struct PressureNotifierInner {
 }
 
 /// Dispatches memory pressure level changes to registered `fuchsia.memorypressure.Watcher` clients
-/// and files crash reports on critical pressure / imminent OOM transitions.
-#[derive(Debug)]
+/// and files crash reports on critical pressure / imminent OOM transitions when a
+/// `fuchsia.feedback.CrashReporter` proxy is supplied.
 pub struct PressureNotifier {
     inner: RefCell<PressureNotifierInner>,
-    send_critical_pressure_crash_reports: bool,
-    crash_reporter: ffeedback::CrashReporterProxy,
+    crash_reporter: Option<ffeedback::CrashReporterProxy>,
+    on_level_change: Option<Box<dyn Fn(Level)>>,
     scope: fasync::Scope,
+}
+
+impl std::fmt::Debug for PressureNotifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PressureNotifier")
+            .field("inner", &self.inner)
+            .field("crash_reporter", &self.crash_reporter)
+            .field("has_level_change_callback", &self.on_level_change.is_some())
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 impl PressureNotifier {
     /// Creates a new [`PressureNotifier`].
-    pub fn new(
-        send_critical_pressure_crash_reports: bool,
-        crash_reporter: ffeedback::CrashReporterProxy,
+    ///
+    /// Critical-pressure and imminent-OOM crash reports are filed if and only if
+    /// `crash_reporter` is `Some`. When provided, `on_level_change` receives every internal
+    /// [`Level`] transition (including [`Level::ImminentOom`]) and simulated debug signal.
+    pub(crate) fn new(
+        crash_reporter: Option<ffeedback::CrashReporterProxy>,
+        on_level_change: Option<impl Fn(Level) + 'static>,
     ) -> Rc<Self> {
         Rc::new(Self {
             inner: RefCell::new(PressureNotifierInner {
@@ -64,8 +85,9 @@ impl PressureNotifier {
                     DEFAULT_CRITICAL_CRASH_REPORT_INTERVAL_MINUTES,
                 ),
             }),
-            send_critical_pressure_crash_reports,
             crash_reporter,
+            on_level_change: on_level_change
+                .map(|callback| Box::new(callback) as Box<dyn Fn(Level)>),
             scope: fasync::Scope::new(),
         })
     }
@@ -132,24 +154,22 @@ impl PressureNotifier {
 
     /// Processes a kernel memory pressure `level_to_send` transition, filing crash reports if
     /// configured and notifying registered watchers.
-    pub fn post_level_change(self: &Rc<Self>, level_to_send: Level) {
+    pub(crate) fn post_level_change(self: &Rc<Self>, level_to_send: Level) {
         self.inner.borrow_mut().current_level = level_to_send;
 
         let fidl_level = match level_to_send {
             Level::ImminentOom => {
-                // We condition sending a crash report for imminent OOM the same way as for
-                // critical memory pressure.
-                if self.send_critical_pressure_crash_reports {
+                // Condition sending a crash report for imminent OOM the same way as for critical
+                // memory pressure: file whenever a CrashReporter proxy was provided.
+                if self.crash_reporter.is_some() {
                     self.file_crash_report("fuchsia-imminent-oom");
                 }
-                // Nothing else to do. This is a diagnostic-only level that is not signaled to
-                // watchers.
-                return;
+                // Diagnostic-only level: out-of-process FIDL watchers do not receive it, but
+                // in-process callback watchers still observe every transition.
+                None
             }
             Level::Critical => {
-                if self.send_critical_pressure_crash_reports
-                    && self.can_generate_new_critical_crash_reports()
-                {
+                if self.crash_reporter.is_some() && self.can_generate_new_critical_crash_reports() {
                     let mut inner = self.inner.borrow_mut();
                     inner.previous_critical_crash_report_time = Some(zx::MonotonicInstant::get());
                     inner.observed_normal_level = false;
@@ -159,32 +179,41 @@ impl PressureNotifier {
                     // state that caused the memory pressure in the first place.
                     self.file_crash_report("fuchsia-critical-memory-pressure");
                 }
-                fmp::Level::Critical
+                Some(fmp::Level::Critical)
             }
-            Level::Warning => fmp::Level::Warning,
+            Level::Warning => Some(fmp::Level::Warning),
             Level::Normal => {
                 self.inner.borrow_mut().observed_normal_level = true;
-                fmp::Level::Normal
+                Some(fmp::Level::Normal)
             }
         };
 
         // TODO(rashaeqbal): Throttle notifications to prevent thrashing.
         let watchers = self.inner.borrow().watchers.clone();
-        for watcher in watchers {
-            // Notify the watcher only if we received a response for the previous level change, i.e.
-            // there is no pending callback.
-            if !watcher.pending_callback.replace(true) {
-                self.notify_watcher(watcher, fidl_level);
+        if let Some(callback) = &self.on_level_change {
+            callback(level_to_send);
+        }
+        if let Some(proxy_level) = fidl_level {
+            for watcher in watchers {
+                // Notify the watcher only if we received a response for the previous level
+                // change, i.e. there is no pending callback.
+                if !watcher.pending_callback.replace(true) {
+                    self.notify_watcher(watcher, proxy_level);
+                }
             }
         }
     }
 
     /// Notifies watchers with a simulated memory pressure `level`. For diagnostic use by
     /// `fuchsia.memory.debug.MemoryPressure`.
-    pub fn debug_notify(&self, level: fmp::Level) {
-        info!("Simulating memory pressure level {}", Level::from(level));
+    fn debug_notify(&self, level: fmp::Level) {
+        let internal_level = Level::from(level);
+        info!("Simulating memory pressure level {internal_level}");
 
         let watchers = self.inner.borrow().watchers.clone();
+        if let Some(callback) = &self.on_level_change {
+            callback(internal_level);
+        }
         for watcher in watchers {
             let proxy = watcher.proxy.clone();
             self.scope.spawn_local(async move {
@@ -260,6 +289,10 @@ impl PressureNotifier {
     }
 
     fn file_crash_report(&self, signature: &str) {
+        let Some(crash_reporter) = self.crash_reporter.clone() else {
+            return;
+        };
+
         let report = ffeedback::CrashReport {
             program_name: Some("system".to_string()),
             program_uptime: Some(zx::MonotonicInstant::get().into_nanos()),
@@ -268,15 +301,18 @@ impl PressureNotifier {
             ..Default::default()
         };
 
-        let crash_reporter = self.crash_reporter.clone();
         self.scope.spawn_local(async move {
             match crash_reporter.file_report(report).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(filing_error)) => {
-                    error!("Failed to file a report: {:?}", filing_error);
+                    warn!("Failed to file a report: {filing_error:?}");
                 }
                 Err(fidl_error) => {
-                    error!("Failed to file a report: {fidl_error}");
+                    if fidl_error.is_closed() {
+                        warn!("Failed to file a report (channel closed): {fidl_error}");
+                    } else {
+                        error!("Failed to file a report: {fidl_error}");
+                    }
                 }
             }
         });
@@ -373,7 +409,7 @@ mod tests {
 
     struct TestFixture {
         notifier: Rc<PressureNotifier>,
-        crash_reporter: CrashReporterForTest,
+        crash_reporter: Option<CrashReporterForTest>,
         provider_proxy: fmp::ProviderProxy,
         memory_debug_proxy: Option<fdebug::MemoryPressureProxy>,
         executor: fasync::TestExecutor,
@@ -381,14 +417,29 @@ mod tests {
 
     impl TestFixture {
         fn new() -> Self {
-            Self::with_crash_reports(true)
+            Self::build(true, None::<fn(Level)>)
         }
 
-        fn with_crash_reports(send_critical_pressure_crash_reports: bool) -> Self {
+        fn without_crash_reports() -> Self {
+            Self::build(false, None::<fn(Level)>)
+        }
+
+        fn with_level_change_callback(on_level_change: impl Fn(Level) + 'static) -> Self {
+            Self::build(false, Some(on_level_change))
+        }
+
+        fn build(
+            with_crash_reporter: bool,
+            on_level_change: Option<impl Fn(Level) + 'static>,
+        ) -> Self {
             let mut executor = fasync::TestExecutor::new();
-            let (crash_reporter, crash_reporter_proxy) = CrashReporterForTest::new();
-            let notifier =
-                PressureNotifier::new(send_critical_pressure_crash_reports, crash_reporter_proxy);
+            let (crash_reporter, crash_reporter_proxy) = if with_crash_reporter {
+                let (reporter, proxy) = CrashReporterForTest::new();
+                (Some(reporter), Some(proxy))
+            } else {
+                (None, None)
+            };
+            let notifier = PressureNotifier::new(crash_reporter_proxy, on_level_change);
             let (provider_proxy, stream) = create_proxy_and_stream::<fmp::ProviderMarker>();
             notifier.handle_provider_stream(stream);
             let _ = executor.run_until_stalled(&mut std::future::pending::<()>());
@@ -436,7 +487,7 @@ mod tests {
         }
 
         fn num_crash_reports(&self) -> usize {
-            self.crash_reporter.num_crash_reports()
+            self.crash_reporter.as_ref().map_or(0, CrashReporterForTest::num_crash_reports)
         }
     }
 
@@ -586,15 +637,17 @@ mod tests {
 
     #[fuchsia::test]
     fn do_not_send_critical_pressure_crash_report() {
-        let mut fixture = TestFixture::with_crash_reports(false);
+        let mut fixture = TestFixture::without_crash_reports();
         assert_eq!(fixture.num_crash_reports(), 0);
         assert!(fixture.can_generate_new_critical_crash_reports());
 
         fixture.trigger_level_change(Level::Critical);
         assert_eq!(fixture.num_crash_reports(), 0);
+        assert!(fixture.can_generate_new_critical_crash_reports());
 
         fixture.trigger_level_change(Level::ImminentOom);
         assert_eq!(fixture.num_crash_reports(), 0);
+        assert!(fixture.can_generate_new_critical_crash_reports());
     }
 
     #[fuchsia::test]
@@ -664,5 +717,53 @@ mod tests {
 
         fixture.run_loop_until_idle();
         assert_eq!(fixture.watcher_count(), 0);
+    }
+
+    #[fuchsia::test]
+    fn level_change_callback_and_watcher_proxy_coexist_across_kernel_and_debug_signals() {
+        let observed_levels = Rc::new(RefCell::new(Vec::new()));
+        let observed_levels_for_callback = Rc::clone(&observed_levels);
+        let mut fixture = TestFixture::with_level_change_callback(move |level| {
+            observed_levels_for_callback.borrow_mut().push(level);
+        });
+
+        let watcher = fixture.register_watcher(true);
+        fixture.run_loop_until_idle();
+        assert_eq!(watcher.num_changes(), 1);
+        assert_eq!(watcher.last_level(), fmp::Level::Normal);
+
+        // Warning fires both the in-process callback and the out-of-process FIDL watcher.
+        fixture.trigger_level_change(Level::Warning);
+        assert_eq!(watcher.num_changes(), 2);
+        assert_eq!(watcher.last_level(), fmp::Level::Warning);
+
+        // ImminentOom fires the in-process callback without notifying the FIDL watcher.
+        fixture.trigger_level_change(Level::ImminentOom);
+        assert_eq!(watcher.num_changes(), 2);
+        assert_eq!(watcher.last_level(), fmp::Level::Warning);
+
+        // Simulated debug pressure fires both watchers while preserving the real kernel level.
+        fixture.setup_memory_debug_service();
+        fixture.test_simulated_pressure(fmp::Level::Critical);
+        fixture.run_loop_until_idle();
+        assert_eq!(watcher.num_changes(), 3);
+        assert_eq!(watcher.last_level(), fmp::Level::Critical);
+
+        fixture.test_simulated_pressure(fmp::Level::Normal);
+        fixture.run_loop_until_idle();
+        assert_eq!(watcher.num_changes(), 4);
+        assert_eq!(watcher.last_level(), fmp::Level::Normal);
+
+        assert_eq!(
+            *observed_levels.borrow(),
+            vec![Level::Warning, Level::ImminentOom, Level::Critical, Level::Normal]
+        );
+
+        // A watcher registering after simulated debug signals still receives the preserved
+        // kernel level (`ImminentOom` maps to `Critical` for FIDL watchers).
+        let late_watcher = fixture.register_watcher(true);
+        fixture.run_loop_until_idle();
+        assert_eq!(late_watcher.num_changes(), 1);
+        assert_eq!(late_watcher.last_level(), fmp::Level::Critical);
     }
 }

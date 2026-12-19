@@ -6,11 +6,11 @@ use fidl_fuchsia_memorypressure as fmp;
 use fuchsia_async as fasync;
 use futures::FutureExt as _;
 use futures::future::select_all;
-use log::{error, info};
+use log::{info, warn};
 
 const NUM_LEVELS: usize = 4;
 
-/// Kernel memory pressure levels observed by [`PressureObserver`].
+/// Kernel memory pressure levels reported by the pressure signaler.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[repr(usize)]
 pub enum Level {
@@ -22,7 +22,7 @@ pub enum Level {
 
 impl Level {
     /// All levels in discriminant order. `PressureObserver::events` is indexed by `level as usize`.
-    pub const ALL: [Self; NUM_LEVELS] =
+    pub(crate) const ALL: [Self; NUM_LEVELS] =
         [Self::ImminentOom, Self::Critical, Self::Warning, Self::Normal];
 
     const fn event_kind(self) -> zx::SystemEventKind {
@@ -34,7 +34,8 @@ impl Level {
         }
     }
 
-    const fn as_str(self) -> &'static str {
+    /// Returns the canonical diagnostic string representation of this level.
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ImminentOom => "IMMINENT-OOM",
             Self::Critical => "CRITICAL",
@@ -46,7 +47,7 @@ impl Level {
     /// Maps this internal level to the FIDL level exposed to `fuchsia.memorypressure` watchers.
     ///
     /// Watchers do not recognize `ImminentOom`; the highest level they can receive is `Critical`.
-    pub const fn for_watcher(self) -> fmp::Level {
+    pub(crate) const fn for_watcher(self) -> fmp::Level {
         match self {
             Self::ImminentOom | Self::Critical => fmp::Level::Critical,
             Self::Warning => fmp::Level::Warning,
@@ -72,7 +73,7 @@ impl From<fmp::Level> for Level {
 }
 
 /// Provider of kernel system events for memory pressure levels.
-pub trait GetSystemEvent {
+pub(crate) trait GetSystemEvent {
     fn get_system_event(&self, kind: zx::SystemEventKind) -> Result<zx::Event, zx::Status>;
 }
 
@@ -84,7 +85,7 @@ impl GetSystemEvent for zx::Job {
 
 /// Observes kernel memory pressure events and reports level transitions.
 #[derive(Debug)]
-pub struct PressureObserver {
+pub(crate) struct PressureObserver {
     events: [zx::Event; NUM_LEVELS],
     /// `None` until the first kernel signal is observed.
     level: Option<Level>,
@@ -93,12 +94,16 @@ pub struct PressureObserver {
 impl PressureObserver {
     /// Initializes a new [`PressureObserver`] by retrieving kernel memory pressure events from
     /// `provider`.
-    pub fn new(provider: &impl GetSystemEvent) -> Result<Self, zx::Status> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`zx::Status`] if retrieving any kernel pressure event fails.
+    pub(crate) fn new(provider: &impl GetSystemEvent) -> Result<Self, zx::Status> {
         const { assert!(Level::ALL.len() == NUM_LEVELS, "Level::ALL length must match NUM_LEVELS") };
         let mut events = Vec::with_capacity(NUM_LEVELS);
         for level in Level::ALL {
             let event = provider.get_system_event(level.event_kind()).inspect_err(|status| {
-                error!("get_system_event [{level}] returned {status}");
+                warn!("get_system_event [{level}] returned {status}");
             })?;
             events.push(event);
         }
@@ -108,13 +113,38 @@ impl PressureObserver {
         Ok(Self { events, level: None })
     }
 
+    /// Returns the most recently observed kernel pressure level, or `None` if not yet observed.
     #[cfg(test)]
-    pub fn current_level(&self) -> Option<Level> {
+    fn current_level(&self) -> Option<Level> {
         self.level
     }
 
+    /// Synchronously polls the kernel pressure events for an already-asserted transition.
+    ///
+    /// Calling this at component startup latches the boot-time kernel pressure level before
+    /// asynchronous request streams begin serving simulated pressure signals.
+    pub(crate) fn poll_current_level(&mut self) -> Option<Level> {
+        for level in Level::ALL {
+            if self.level != Some(level)
+                && matches!(
+                    self.events[level as usize]
+                        .wait_one(zx::Signals::EVENT_SIGNALED, zx::MonotonicInstant::INFINITE_PAST),
+                    zx::WaitResult::Ok(_)
+                )
+            {
+                self.on_level_changed(level);
+                return Some(level);
+            }
+        }
+        None
+    }
+
     /// Waits for the kernel to signal a transition to a new memory pressure level.
-    pub async fn wait_on_level_change(&mut self) -> Result<Level, zx::Status> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`zx::Status`] if waiting on any kernel event handle fails.
+    pub(crate) async fn wait_on_level_change(&mut self) -> Result<Level, zx::Status> {
         let futures = Level::ALL
             .into_iter()
             // Wait on all events the first time around.
@@ -220,6 +250,23 @@ mod tests {
             observer.wait_on_level_change().await.expect("Failed to wait on initial level change");
         assert_eq!(level, Level::Normal);
         assert_eq!(observer.current_level(), Some(Level::Normal));
+    }
+
+    #[fuchsia::test]
+    async fn poll_current_level_latches_without_retriggering_same_level() {
+        let fake = FakeSystemEventProvider::new();
+        fake.set_level(zx::SystemEventKind::MemoryPressureNormal);
+
+        let mut observer = PressureObserver::new(&fake).expect("Failed to initialize observer");
+        assert_eq!(observer.poll_current_level(), Some(Level::Normal));
+        assert_eq!(observer.current_level(), Some(Level::Normal));
+        assert_eq!(observer.poll_current_level(), None);
+
+        let mut wait_fut = std::pin::pin!(observer.wait_on_level_change());
+        assert_eq!(futures::poll!(&mut wait_fut), std::task::Poll::Pending);
+
+        fake.set_level(zx::SystemEventKind::MemoryPressureCritical);
+        assert_eq!(futures::poll!(&mut wait_fut), std::task::Poll::Ready(Ok(Level::Critical)));
     }
 
     #[fuchsia::test]
