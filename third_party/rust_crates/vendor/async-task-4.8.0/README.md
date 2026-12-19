@@ -1,6 +1,6 @@
 # async-task
 
-[![Build](https://github.com/smol-rs/async-task/workflows/Build%20and%20test/badge.svg)](
+[![Build](https://github.com/smol-rs/async-task/actions/workflows/ci.yml/badge.svg)](
 https://github.com/smol-rs/async-task/actions)
 [![License](https://img.shields.io/badge/license-Apache--2.0_OR_MIT-blue.svg)](
 https://github.com/smol-rs/async-task)
@@ -22,7 +22,7 @@ let (sender, receiver) = flume::unbounded();
 ```
 
 A task is created using either `spawn()`, `spawn_local()`, or `spawn_unchecked()` which
-return a `Runnable` and a `Task`:
+returns a `Runnable` and a `Task`:
 
 ```rust
 // A future that will be spawned.
