@@ -90,7 +90,11 @@ host_rustc_test(
     srcs = ["tests/vx_fidl_codec_test.rs"],
     crate_root = "tests/vx_fidl_codec_test.rs",
     edition = "2024",
-    deps = [":vx_fidl_codec"],
+    deps = [
+        ":vx_fidl_codec",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
 )
 
 host_rustc_test(

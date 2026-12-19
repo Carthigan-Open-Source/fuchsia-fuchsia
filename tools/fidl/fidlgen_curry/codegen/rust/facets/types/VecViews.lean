@@ -396,8 +396,8 @@ private def emitCompoundVecWireNext (spec : CompoundVecSpec) : List RustStmt :=
         letVar "sub_cur" (.try_ (callPath (codecViewPath "DecodeCursor" ["new"])
           [.var "msg", .var "rem_h", .unary .deref (.var "cur_ool")])) true ]
     else
-      [ letVar "sub_cur" (.try_ (callPath (codecViewPath "DecodeCursor" ["new"])
-          [.var "msg", emptyMutSlice, .unary .deref (.var "cur_ool")])) true ]
+      [ letVar "sub_cur" (.try_ (callPath (codecViewPath "DecodeCursor" ["new_decoded_value"])
+          [.var "msg", .unary .deref (.var "cur_ool")])) true ]
   let saveCur : List RustStmt :=
     [ .assign .assign (.unary .deref (.var "cur_ool")) (.method (.var "sub_cur") "ool") ] ++
     (if spec.elemHasHandles then
@@ -425,8 +425,8 @@ private def emitCompoundVecGetMethod (spec : CompoundVecSpec) (iname : String) (
           retNoneIf (.binary .ge (.var "i") (.var "count")),
           letVar "elem_off" (.try_ (.method (.var "elems_off") "checked_add"
             [.try_ (.method (.var "i") "checked_mul" [intLit slotSz])])),
-          letVar "sub_cur" (.try_ (callPath (codecViewPath "DecodeCursor" ["new"])
-            [.var "msg", emptyMutSlice, .var "start_ool"])) true,
+          letVar "sub_cur" (.try_ (callPath (codecViewPath "DecodeCursor" ["new_decoded_value"])
+            [.var "msg", .var "start_ool"])) true,
           letVar "__sc_ref" (.unary .refMut (.var "sub_cur"))
         ] ++ emitCompoundVecElemDecode spec "__sc_ref" "elem_off" "val")
         (some (RustExpr.some_ (.var "val")))
@@ -519,7 +519,11 @@ private def emitCompoundVecCodecMethods (spec : CompoundVecSpec) (iname : String
       retNoneIfNot (.method (.var "cur") "advance_env_ool" [.var "off", .var "env_off"])
     ] ++ (if spec.elemHasHandles then
       [letVar "__ct_hs" (.try_ (.method (.var "cur") "take_env_handles" [.var "env_off"]))]
-    else []))
+    else if spec.elemHasOol then
+      [retNoneIfNot (.method (.var "cur") "close_env_handles" [.var "env_off"])]
+    else
+      [retNoneIf (.binary .ne (.field (.try_ (.method (.var "cur") "table_envelope" [.var "env_off"])) "num_handles")
+        (intLit 0))]))
     (some (RustExpr.some_ (callPath (RustPath.plainAssoc "Self" ["from_wire"])
       ([.method (.var "cur") "msg", .var "__ct_eoff", .var "__ct_sub"] ++
        (if spec.elemHasHandles then [.var "__ct_hs"] else []) ++ [.var "__ct_cnt"]))))
@@ -537,8 +541,8 @@ private def emitCompoundVecCodecMethods (spec : CompoundVecSpec) (iname : String
     if directNoHandleEncode then
       let wireArmBody : List RustStmt :=
         [ letVar "sub_cur" (okOrStatus
-            (callPath (codecViewPath "DecodeCursor" ["new"])
-              [.var "msg", emptyMutSlice, .unary .deref (.var "start_ool")]) "INVALID_ARGS") true,
+            (callPath (codecViewPath "DecodeCursor" ["new_decoded_value"])
+              [.var "msg", .unary .deref (.var "start_ool")]) "INVALID_ARGS") true,
           letVar "i" (intLit 0) true (some RustTy.usize),
           .while_ (.binary .lt (.var "i") (.var "len")) (.mk ([
             letVar "src_off" (checkedStrideExpr "elems_off"),

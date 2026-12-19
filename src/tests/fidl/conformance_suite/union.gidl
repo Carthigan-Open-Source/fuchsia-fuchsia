@@ -3098,10 +3098,7 @@ decode_success("VectorOfFlexibleValueUnionsUnknownHandlesThenResourceUnionStored
 
 decode_success("VectorOfFlexibleValueUnionsUnknownHandlesThenResourceUnion") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
-    // Omit rust_curry: its generated SampleUnionVec::next (VecViews.lean)
-    // re-decodes elements with an empty handle slice after decode_at already
-    // consumed and closed unknown handles.
-    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry],
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(),
         #1 = event(),

@@ -57,17 +57,13 @@ private def emitPrimReadExpr (curVar subtype : String) (offExpr : RustExpr) : Ru
   else .try_ (callPath (codecViewPath fnName) [.method (.var curVar) "msg", offExpr])
 
 /-- Safely run `stepStmts` with `(cur.msg(), mut cur.ool())` on `cur : &mut DecodeCursor<'_>`,
-    taking the remaining handle slice in place via `take_handle_slice` and repacking `*cur`
-    afterwards (zero `unsafe`, zero placeholder `DecodeCursor` / `core::mem::replace` stack temporaries). -/
+    advancing `cur.ool()` monotonically in place afterwards (zero `unsafe`, preserving remaining
+    handles, consumed handle count, and decoded-value unknown-handle mode). -/
 def emitCurOolStep (curVar : String) (stepStmts : List RustStmt) : List RustStmt :=
   [ letVar "__ct_ool" (.method (.var curVar) "ool") true,
     letVar "__ct_msg" (.method (.var curVar) "msg") ] ++
   stepStmts ++
-  [ letVar "__ct_rem" (.method (.var curVar) "handles_remaining"),
-    letVar "__ct_handles" (.try_ (.method (.var curVar) "take_handle_slice" [.var "__ct_rem"])),
-    .assign .assign (.unary .deref (.var curVar))
-      (.try_ (callPath (codecViewPath "DecodeCursor" ["new"])
-        [.var "__ct_msg", .var "__ct_handles", .var "__ct_ool"])) ]
+  [ retNoneIfNot (.method (.var curVar) "advance_ool_to" [.var "__ct_ool"]) ]
 
 /-- Advance `__ct_ool` by `alSz` bytes inside `emitCurOolStep`, binding `offVar`. -/
 def emitBoxClaimStep (offVar : String) (alSz : Nat) : List RustStmt :=
@@ -127,6 +123,7 @@ private def emitOpaqueEncodedView (curVar : String) (offExpr : RustExpr) (hasHan
     match envOff? with
     | some eOff =>
       [ retNoneIfNot (.method (.var curVar) "advance_env_ool" [offExpr, eOff]),
+        retNoneIfNot (.method (.var curVar) "close_env_handles" [eOff]),
         mkView ]
     | none => [mkView]
 
