@@ -83,7 +83,7 @@ async fn serve_file_over_socket(
                         match e {
                             CompressionError::Send(_) => { /* means client is gone, ignore */ }
                             e => {
-                                warn!("Error compressing file '{}':, {:?}", &filename, e);
+                                warn!("Error compressing file '{}':, {:?}", filename, e);
                             }
                         }
                         break;
@@ -104,7 +104,7 @@ async fn serve_file_over_socket(
                         match e {
                             CompressionError::Send(_) => { /* means client is gone, ignore */ }
                             e => {
-                                warn!("Error compressing file '{}':, {:?}", &filename, e);
+                                warn!("Error compressing file '{}':, {:?}", filename, e);
                             }
                         }
                     }
@@ -116,7 +116,7 @@ async fn serve_file_over_socket(
 
     while let Some(bytes) = recv.next().await {
         if let Err(e) = socket.write_all(bytes.as_slice()).await {
-            warn!("cannot serve file '{}': {:?}", &file_name, e);
+            warn!("cannot serve file '{}': {:?}", file_name, e);
             return;
         }
     }

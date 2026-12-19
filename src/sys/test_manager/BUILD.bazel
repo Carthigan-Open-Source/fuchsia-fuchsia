@@ -55,7 +55,6 @@ rustc_library(
 
 rustc_library(
     name = "lib",
-    testonly = True,
     srcs = [
         "src/above_root_capabilities.rs",
         "src/constants.rs",
@@ -104,7 +103,7 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
-        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
         "//src/lib/fuchsia-fs",
         "//src/lib/fuchsia-sync",
         "//src/lib/fuchsia-url",
@@ -182,7 +181,6 @@ fx_test(
 
 rustc_binary(
     name = "bin",
-    testonly = True,
     srcs = ["src/main.rs"],
     binary_name = "test_manager",
     build_flags = ["//build/config/rust:bootfs"],
@@ -209,7 +207,6 @@ rustc_binary(
 
 fx_packaged_binary(
     name = "bin_packaged",
-    testonly = True,
     binary = ":bin",
     binary_name = "test_manager",
 )
@@ -250,7 +247,6 @@ cml_shard(
 
 fx_component_manifest(
     name = "test_manager_manifest",
-    testonly = True,
     component_name = "test_manager",
     includes = [":meta/common.shard"],
     manifest = "meta/test_manager.cml",
@@ -258,7 +254,6 @@ fx_component_manifest(
 
 fx_component(
     name = "test_manager_cmp",
-    testonly = True,
     compiled_manifest = ":test_manager_manifest",
     visibility = ["//visibility:private"],
     deps = [":bin_packaged"],
@@ -266,7 +261,6 @@ fx_component(
 
 fx_component_manifest(
     name = "test_manager_for_bootstrap_manifest",
-    testonly = True,
     component_name = "test_manager_for_bootstrap",
     includes = [
         "//sdk/lib/inspect:client.shard",
@@ -281,7 +275,6 @@ fx_component_manifest(
 
 fx_component(
     name = "test_manager_for_bootstrap_cmp",
-    testonly = True,
     compiled_manifest = ":test_manager_for_bootstrap_manifest",
     visibility = ["//visibility:private"],
     deps = [":bin_packaged"],
@@ -289,7 +282,6 @@ fx_component(
 
 rustc_binary(
     name = "fxfs_backed_data_for_tests_bin",
-    testonly = True,
     srcs = ["src/fxfs_backed_data.rs"],
     binary_name = "fxfs_backed_data_for_tests",
     crate_root = "src/fxfs_backed_data.rs",
@@ -307,14 +299,12 @@ rustc_binary(
 
 fx_packaged_binary(
     name = "fxfs_backed_data_for_tests_packaged_bin",
-    testonly = True,
     binary = ":fxfs_backed_data_for_tests_bin",
     binary_name = "fxfs_backed_data_for_tests",
 )
 
 fx_component_manifest(
     name = "fxfs_backed_data_for_tests_manifest",
-    testonly = True,
     component_name = "fxfs_backed_data_for_tests",
     includes = ["//sdk/lib/syslog:client.shard"],
     manifest = "meta/fxfs_backed_data_for_tests.cml",
@@ -322,7 +312,6 @@ fx_component_manifest(
 
 fx_component(
     name = "fxfs_backed_data_for_tests_cmp",
-    testonly = True,
     compiled_manifest = ":fxfs_backed_data_for_tests_manifest",
     deps = [":fxfs_backed_data_for_tests_packaged_bin"],
 )

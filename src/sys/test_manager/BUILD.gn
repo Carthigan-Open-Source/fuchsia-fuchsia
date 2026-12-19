@@ -11,7 +11,6 @@ import("//build/components.gni")
 # (such as `debug_data_processor`, `//src/sys/early_boot_instrumentation`, and
 # unmigrated test runner packages).
 fuchsia_package("pkg") {
-  testonly = true
   package_name = "test_manager"
   visibility = [
     "//bundles/assembly/*",
@@ -26,6 +25,7 @@ fuchsia_package("pkg") {
     ":test_manager_cmp",
     "debug_data_processor",
     "//src/diagnostics/archivist:archivist-for-embedding-bundle",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
     "//src/storage/memfs:memfs_component",
     "//src/sys/early_boot_instrumentation:early-boot-instrumentation",
   ]
@@ -57,7 +57,6 @@ fuchsia_package("pkg") {
 # `//src/sys/test_runners/elf:elf-test-runner-component`, and
 # `//src/sys/testing:bootstrap_test_realm`).
 fuchsia_package("pkg_for_bootstrap") {
-  testonly = true
   package_name = "test_manager"
   visibility = [
     ":*",
@@ -136,7 +135,6 @@ rustc_library("test_lib") {
 }
 
 rustc_library("lib") {
-  testonly = true
   sources = [
     "src/above_root_capabilities.rs",
     "src/constants.rs",
@@ -187,7 +185,7 @@ rustc_library("lib") {
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
-    "//src/lib/fuchsia-component-test",
+    "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
     "//src/lib/fuchsia-fs",
     "//src/lib/fuchsia-sync",
     "//src/lib/fuchsia-url",
@@ -253,7 +251,7 @@ if (is_fuchsia) {
              "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia-async",
              "//src/lib/fuchsia-component",
-             "//src/lib/fuchsia-component-test",
+             "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
              "//src/lib/fuchsia-fs",
              "//src/lib/fuchsia-sync",
              "//src/lib/fuchsia-url",
@@ -300,7 +298,6 @@ fuchsia_test_package("test-manager-unittests_package") {
 }
 
 rustc_binary("bin") {
-  testonly = true
   sources = [ "src/main.rs" ]
   output_name = "test_manager"
   configs += [ "//build/config/rust:bootfs" ]
@@ -325,33 +322,28 @@ rustc_binary("bin") {
 }
 
 fuchsia_component_manifest("test_manager_manifest") {
-  testonly = true
   component_name = "test_manager"
   manifest = "meta/test_manager.cml"
 }
 
 fuchsia_component("test_manager_cmp") {
-  testonly = true
   cm_label = ":test_manager_manifest"
   visibility = [ ":*" ]
   deps = [ ":bin" ]
 }
 
 fuchsia_component_manifest("test_manager_for_bootstrap_manifest") {
-  testonly = true
   component_name = "test_manager_for_bootstrap"
   manifest = "meta/test_manager_for_bootstrap.cml"
 }
 
 fuchsia_component("test_manager_for_bootstrap_cmp") {
-  testonly = true
   cm_label = ":test_manager_for_bootstrap_manifest"
   visibility = [ ":*" ]
   deps = [ ":bin" ]
 }
 
 rustc_binary("fxfs_backed_data_for_tests_bin") {
-  testonly = true
   sources = [ "src/fxfs_backed_data.rs" ]
   output_name = "fxfs_backed_data_for_tests"
   source_root = "src/fxfs_backed_data.rs"
@@ -367,13 +359,11 @@ rustc_binary("fxfs_backed_data_for_tests_bin") {
 }
 
 fuchsia_component_manifest("fxfs_backed_data_for_tests_manifest") {
-  testonly = true
   component_name = "fxfs_backed_data_for_tests"
   manifest = "meta/fxfs_backed_data_for_tests.cml"
 }
 
 fuchsia_component("fxfs_backed_data_for_tests_cmp") {
-  testonly = true
   cm_label = ":fxfs_backed_data_for_tests_manifest"
   deps = [ ":fxfs_backed_data_for_tests_bin" ]
 }

@@ -198,7 +198,6 @@ fx_package(
 
 fx_component_manifest(
     name = "bootstrap_test_realm_manifest",
-    testonly = True,
     component_name = "bootstrap_test_realm",
     includes = [
         ":meta/bootstrap-test-memfs.shard",
@@ -215,7 +214,6 @@ fx_component_manifest(
 # This is brought directly into the test_manager's 'pkg_for_bootstrap' target.
 fx_component(
     name = "bootstrap_test_realm",
-    testonly = True,
     compiled_manifest = ":bootstrap_test_realm_manifest",
     visibility = ["//src/sys/test_manager:__pkg__"],
 )
