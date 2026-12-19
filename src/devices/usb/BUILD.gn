@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
+
 group("drivers") {
   testonly = true
   deps = [
@@ -31,4 +33,21 @@ group("tests") {
     "lib:tests",
     "testing:tests",
   ]
+}
+
+group("e2e_tests") {
+  testonly = true
+  deps = []
+
+  # Restricted to Linux x64 while non-x64 //boards:default_for_emulator targets
+  # lack fuchsia::xhci and infra only schedules Bazel host tests on x64
+  # (https://fxbug.dev/542710387).
+  if (host_os == "linux" && target_cpu == "x64") {
+    deps += [ ":bazel_e2e_tests" ]
+  }
+}
+
+bazel_test_suite("bazel_e2e_tests") {
+  tests = [ "//src/devices/usb/drivers/xhci/tests/e2e/..." ]
+  test_kinds = [ "e2e" ]
 }

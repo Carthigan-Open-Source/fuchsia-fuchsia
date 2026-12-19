@@ -106,5 +106,6 @@ group("e2e_tests") {
   deps = [
     "block:e2e_tests",
     "pci:e2e_tests",
+    "usb:e2e_tests",
   ]
 }
