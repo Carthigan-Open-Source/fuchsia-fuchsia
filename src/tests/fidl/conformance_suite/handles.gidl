@@ -268,7 +268,7 @@ success("StructOfOptionalUnionOfHandleAbsent") {
 // do not exit early upon failure.
 encode_failure("HandlesBeforeAndAfterFailureAreClosed") {
     // TODO(96626): Should close handles in some constraint violation cases.
-    bindings_denylist = [hlcpp, dart, rust_next],
+    bindings_denylist = [hlcpp, dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -339,7 +339,7 @@ encode_failure("TooManyHandlesInVector") {
 // has a constraint error.
 encode_failure("UnrelatedConstraintErrorBeforeHandle") {
     // TODO(96626): Should close handles in some constraint violation cases.
-    bindings_denylist = [hlcpp, dart, rust_next],
+    bindings_denylist = [hlcpp, dart],
     handle_defs = {
         #0 = event(),
     },
@@ -674,7 +674,7 @@ encode_success("EncodeHandleTypeAndRightsComeFromFIDL") {
 }
 
 decode_success("DecodeHandleHasExactTypeAndRights") {
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart, lean_curry, rust_curry],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_next, rust_codec, dart, lean_curry, rust_curry],
     handle_defs = {
         #0 = event(rights: event_default),
     },

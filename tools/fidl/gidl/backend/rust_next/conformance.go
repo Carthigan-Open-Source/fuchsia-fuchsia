@@ -33,8 +33,8 @@ type conformanceTmplInput struct {
 }
 
 type encodeSuccessCase struct {
-	Name, HandleDefs, ValueType, WireValueType, Value, Bytes, RawHandles, HandleDispositions string
-	IsResource                                                                               bool
+	Name, HandleDefs, ValueType, WireValueType, Value, Bytes, RawHandles string
+	IsResource                                                           bool
 }
 
 type decodeSuccessCase struct {
@@ -107,10 +107,12 @@ func encodeSuccessCases(gidlEncodeSuccesses []ir.EncodeSuccess, schema mixer.Sch
 			}
 			if len(newCase.HandleDefs) != 0 {
 				if encodeSuccess.CheckHandleRights {
-					newCase.HandleDispositions = buildRawHandleDispositions(encoding.HandleDispositions)
-				} else {
-					newCase.RawHandles = buildRawHandles(encoding.HandleDispositions)
+					// fidl_next::fuchsia::channel::Buffer currently stores bare
+					// NullableHandles and uses zx_channel_write rather than
+					// zx_channel_write_etc, so it does not emit handle dispositions.
+					return nil, fmt.Errorf("encode success %s: rust_next does not yet support handle dispositions", encodeSuccess.Name)
 				}
+				newCase.RawHandles = buildRawHandles(encoding.HandleDispositions)
 			}
 			encodeSuccessCases = append(encodeSuccessCases, newCase)
 		}

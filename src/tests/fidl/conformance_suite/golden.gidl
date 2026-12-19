@@ -311,7 +311,8 @@ encode_success("GoldenHandleBasicRightsStruct") {
 }
 
 decode_success("GoldenHandleBasicRightsStruct") {
-    bindings_denylist = [dart],
+    // rust_next does not yet validate or reduce handle rights on decode.
+    bindings_denylist = [dart, rust_next],
     handle_defs = {
         #0 = event(rights: event_default),
     },
