@@ -142,7 +142,8 @@ std::optional<std::pair<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>,
                         fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>>>
 CreatePrunableChildrenAsync(fidl::UnownedClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
                             fidl::AnyArena& arena,
-                            allocation::GlobalBufferCollectionId collection_id) {
+                            allocation::GlobalBufferCollectionId collection_id,
+                            OplockParticipant& oplock_participant) {
   TRACE_DURATION("gfx", "ImageImporterImpl::CreatePrunableChildrenAsync", "collection_id",
                  collection_id);
   auto [group_client_end, group_server_end] =
@@ -160,6 +161,7 @@ CreatePrunableChildrenAsync(fidl::UnownedClientEnd<fuchsia_sysmem2::BufferCollec
       return std::nullopt;
     }
   }
+  oplock_participant.OptIn(group_client_end.borrow(), collection_id);
 
   auto [child0_client, child0_server] =
       fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
@@ -621,6 +623,7 @@ void ImageImporterImpl::InitInspect(std::string_view raw_policy) {
     root.RecordUint("in_flight_gpu_jobs", running_gpu);
     root.RecordUint("in_flight_display_imports",
                     display_imports_in_flight_.load(std::memory_order_relaxed));
+    root.RecordBool("oplock_revocation_active", oplock_participant_.is_active());
 
     root.RecordUint("frames_direct", frame_metrics_.frames_direct);
     root.RecordUint("frames_gpu_forced", frame_metrics_.frames_gpu_forced);
@@ -715,6 +718,10 @@ void ImageImporterImpl::StopOnMain() {
     display_import_done_.wait(
         lock, [this] { return display_imports_outstanding_.load(std::memory_order_acquire) == 0; });
   }
+
+  // Revoke all opted-in sysmem constraints oplocks before abandoning pending registrations and
+  // tearing down images and collections (DESIGN.md#cleanup-on-main).
+  oplock_participant_.Reset();
 
   // Cancel all pending registrations: both collections awaiting async sysmem `Sync()` (canceling
   // callbacks and releasing pending tokens) and collections awaiting coordinator constraint setup
@@ -975,6 +982,10 @@ fpromise::promise<> ImageImporterImpl::ImportBufferCollection(
   }
 
   fidl::Arena<256> arena;
+  // TODO(https://fxbug.dev/597767836): Post-allocation late weak tokens (e.g., from gralloc oplock
+  // cache hits) still send one-way OptInToConstraintsOplock calls that sysmem immediately drops;
+  // skip opt-in on those tokens if RegisterBufferCollection gains a hint.
+  oplock_participant_.OptIn(token.borrow(), collection_id);
   auto gpu_token = DuplicateTokenAsync(token, arena, collection_id);
   if (!gpu_token.has_value()) {
     ReleaseToken(token, collection_id);
@@ -989,13 +1000,18 @@ fpromise::promise<> ImageImporterImpl::ImportBufferCollection(
 
   fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_to_sync;
   if (config_.enable_direct_to_display) {
-    auto children = CreatePrunableChildrenAsync(token, arena, collection_id);
+    auto children = CreatePrunableChildrenAsync(token, arena, collection_id, oplock_participant_);
     if (!children.has_value()) {
       ReleaseToken(pending->gpu_token, collection_id);
       ReleaseToken(token, collection_id);
       return fpromise::make_error_promise();
     }
     auto [child0, empty_child] = std::move(*children);
+    // Opt the unconstrained fallback child in before `Release()` so Scenic's side of the
+    // `TokenGroup` subtree (`group_client_end`, `empty_child`, `display_check_token`) is opted in.
+    // TODO(https://fxbug.dev/598479169): Caching the full direct-to-display `TokenGroup` subtree
+    // also requires the display coordinator/driver to opt `child0` in.
+    oplock_participant_.OptIn(empty_child.borrow(), collection_id);
     // Releasing the unconstrained second group child gives sysmem a GPU-only fallback branch if
     // the display constraints on child0 are rejected (DESIGN.md#gpu-readable).
     ReleaseToken(empty_child, collection_id);
@@ -1007,6 +1023,7 @@ fpromise::promise<> ImageImporterImpl::ImportBufferCollection(
       ReleaseToken(token, collection_id);
       return fpromise::make_error_promise();
     }
+    oplock_participant_.OptIn(display_check_token->borrow(), collection_id);
     pending->parent_token = std::move(token);
     pending->display_check_token = std::move(*display_check_token);
     token_to_sync = std::move(child0);

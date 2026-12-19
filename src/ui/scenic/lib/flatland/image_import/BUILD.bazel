@@ -40,6 +40,21 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "oplock_participant",
+    srcs = ["oplock_participant.cc"],
+    hdrs = ["oplock_participant.h"],
+    implementation_deps = ["//zircon/system/ulib/trace"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/scenic/lib/flatland/renderer:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//src/ui/scenic/lib/allocation",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "testing",
     testonly = True,
     hdrs = ["testing/image_import_test_peer.h"],

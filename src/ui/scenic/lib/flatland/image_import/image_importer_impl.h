@@ -8,6 +8,7 @@
 #ifndef SRC_UI_SCENIC_LIB_FLATLAND_IMAGE_IMPORT_IMAGE_IMPORTER_IMPL_H_
 #define SRC_UI_SCENIC_LIB_FLATLAND_IMAGE_IMPORT_IMAGE_IMPORTER_IMPL_H_
 
+#include <fidl/fuchsia.sysmem2/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
 #include <lib/async/cpp/wait.h>
@@ -44,6 +45,7 @@
 #include "src/ui/scenic/lib/flatland/image_import/image_importer.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_collection.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
+#include "src/ui/scenic/lib/flatland/image_import/oplock_participant.h"
 #include "src/ui/scenic/lib/flatland/image_import/undisplayed_frame_deferral.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 #include "src/ui/scenic/lib/scheduling/median_duration_predictor.h"
@@ -510,6 +512,13 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   bool frame_blocked_counter_nonzero_ = false;
   std::unordered_map<allocation::GlobalBufferCollectionId, std::unique_ptr<PendingRegistration>>
       pending_registrations_;
+  // Main-thread-only revocation token for sysmem constraints oplocks, reset in `StopOnMain()`.
+  // `ImageImporterImpl` opts in the nodes it binds or releases (`token`, `group_client_end`,
+  // `empty_child`, `display_check_token`), while downstream owners opt in `gpu_token`
+  // (`VkRenderer`) and `child0` (display coordinator/driver). Callers that attach a speculative
+  // oplock to a Flatland token must still register allocated collections with Flatland (e.g., via
+  // post-allocation `BufferCollection.AttachToken`).
+  OplockParticipant oplock_participant_;
   std::vector<WaitItem> waiters_scratch_;
   async::TaskClosure wakeup_retry_task_;
   FrameMetrics frame_metrics_;
