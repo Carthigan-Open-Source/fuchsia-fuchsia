@@ -70,6 +70,7 @@ exports_files(
         "//src/sys/pkg/lib/far/cpp:__pkg__",
         "//src/sys/pkg/lib/forced-fdr:__pkg__",
         "//src/sys/pkg/lib/fuchsia-pkg:__pkg__",
+        "//src/sys/pkg/lib/fuchsia-pkg-testing:__pkg__",
         "//src/sys/pkg/lib/omaha-client-fuchsia:__pkg__",
         "//src/sys/pkg/lib/package-directory:__pkg__",
         "//src/sys/pkg/lib/tuf:__pkg__",
