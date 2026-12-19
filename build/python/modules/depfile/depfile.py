@@ -38,22 +38,7 @@ path/to/output: \
 
 >>>
 
-By default, paths are made relative to the current working directory, but the
-paths can all be rebased (made relative from) a different absolute path:
-
-Assuming that the current working dir is ``/foo/bar``, and the paths to the
-output and inputs are relative
-
->>> dep_file = DepFile("baz/melon/output", rebase="/foo/bar/baz")
->>> dep_file.add_input("baz/input_a")
->>> dep_file.add_input("/foo/bar/baz/input_b")
->>> dep_file.add_input("/foo/bar/monkey/panda/input_c")
->>> print(dep_file)
-melon/output: \
-    input_a input_b \
-    ../monkey/panda/input/_c \
-
->>>
+All output and input paths are made relative to the current working directory.
 """
 import os
 import shlex
@@ -76,18 +61,9 @@ class DepFile:
     output file.
     """
 
-    def __init__(
-        self, output: FilePath, rebase: None | FilePath = None
-    ) -> None:
-        if rebase is not None:
-            self.rebase_from = rebase
-        else:
-            self.rebase_from = os.getcwd()
-        self.outputs = [self._rebase(output)]
+    def __init__(self, output: FilePath) -> None:
+        self.outputs: list[FilePath] = [os.path.relpath(output)]
         self.deps: set[FilePath] = set()
-
-    def _rebase(self, path: FilePath) -> FilePath:
-        return os.path.relpath(path, start=self.rebase_from)
 
     def add_output(self, output: str | FilePath) -> None:
         if output not in self.outputs:
@@ -95,17 +71,16 @@ class DepFile:
 
     def add_input(self, input: FilePath) -> None:
         """Add an input to the depfile"""
-        self.deps.add(self._rebase(input))
+        if input not in self.deps:
+            self.deps.add(os.path.relpath(input))
 
     def update(self, other: Self | Iterable[FilePath]) -> None:
         """Add each input to this depfile"""
-        # If other is another DepFile, just snag the values from its internal
-        # set. Otherwise deduplicate before calling os.path.relpath() so
-        # callers with repeated inputs don't pay a relpath() call per duplicate.
-        inputs: set[FilePath]
+        # If other is another DepFile, its deps are already relative to CWD.
         if isinstance(other, self.__class__):
-            inputs = other.deps
-        elif isinstance(other, set):
+            self.deps.update(other.deps)
+            return
+        if isinstance(other, set):
             inputs = other
         elif isinstance(other, Iterable):
             inputs = set(other)
@@ -114,16 +89,15 @@ class DepFile:
                 "update() can only accept a DepFile or an iterable of paths"
             )
 
-        self.deps.update(self._rebase(input) for input in inputs)
+        self.deps.update(os.path.relpath(input) for input in inputs - self.deps)
 
     @classmethod
     def from_deps(
         cls,
         output: FilePath,
         inputs: Iterable[FilePath],
-        rebase: None | FilePath = None,
     ) -> "DepFile":
-        dep_file = cls(output, rebase)
+        dep_file = cls(output)
         dep_file.update(inputs)
         return dep_file
 

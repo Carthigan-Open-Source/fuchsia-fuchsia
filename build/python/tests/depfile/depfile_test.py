@@ -13,40 +13,12 @@ from depfile import DepFile
 
 
 class DepFileTests(unittest.TestCase):
-    """Validate the depfile generation
-
-    This validates the rebasing behavior using the following imaginary set of
-    files::
-
-        /foo/
-             bar/
-                 baz/
-                     output
-                 things/
-                        input_a
-                        input_b
-             input_c
-
-    Assume a CWD of /foo/bar
-    """
+    """Validate the depfile generation relative to the current working dir."""
 
     expected = "baz/output: \\\n  ../input_c \\\n  things/input_a \\\n  things/input_b\n"
 
-    def test_specified_cwd(self) -> None:
-        output = "/foo/bar/baz/output"
-        input_a = "/foo/bar/things/input_a"
-        input_b = "/foo/bar/things/input_b"
-        input_c = "/foo/input_c"
-
-        rebased_depfile = DepFile(output, rebase="/foo/bar")
-        rebased_depfile.add_input(input_a)
-        rebased_depfile.add_input(input_b)
-        rebased_depfile.update([input_b, input_c])
-
-        self.assertEqual(str(rebased_depfile), DepFileTests.expected)
-
     def test_inferred_cwd(self) -> None:
-        """Validate the standard behavior, with a mix of absolute and real paths."""
+        """Validate the standard behavior, with a mix of absolute and relative paths."""
 
         # make the output absolute (from a path relative to the cwd)
         output = os.path.abspath("baz/output")
@@ -55,17 +27,45 @@ class DepFileTests(unittest.TestCase):
         input_c = os.path.abspath("../input_c")
 
         depfile = DepFile(output)
-        depfile.update([input_a, input_b, input_c])
+        depfile.add_input(input_a)
+        depfile.add_input(input_b)
+        depfile.update([input_b, input_c])
 
         self.assertEqual(str(depfile), DepFileTests.expected)
 
+    def test_from_deps(self) -> None:
+        depfile = DepFile.from_deps(
+            os.path.abspath("baz/output"),
+            [
+                os.path.abspath("things/input_a"),
+                "things/input_b",
+                os.path.abspath("../input_c"),
+            ],
+        )
+
+        self.assertEqual(str(depfile), DepFileTests.expected)
+
+    def test_update_from_depfile_and_deduplicates_across_calls(self) -> None:
+        other = DepFile.from_deps("other/output", ["things/input_a"])
+        depfile = DepFile("baz/output")
+        depfile.add_input("things/input_b")
+
+        with mock.patch("os.path.relpath", wraps=os.path.relpath) as relpath:
+            depfile.update(other)
+            depfile.add_input("things/input_a")
+            depfile.update(["things/input_a", "things/input_b", "../input_c"])
+
+        # Only the new input ("../input_c") should invoke os.path.relpath().
+        relpath.assert_called_once_with("../input_c")
+        self.assertEqual(str(depfile), DepFileTests.expected)
+
     def test_depfile_writing(self) -> None:
-        depfile = DepFile("/foo/bar/baz/output", rebase="/foo/bar")
+        depfile = DepFile(os.path.abspath("baz/output"))
         depfile.update(
             [
-                "/foo/bar/things/input_a",
-                "/foo/bar/things/input_b",
-                "/foo/input_c",
+                os.path.abspath("things/input_a"),
+                os.path.abspath("things/input_b"),
+                os.path.abspath("../input_c"),
             ]
         )
 
