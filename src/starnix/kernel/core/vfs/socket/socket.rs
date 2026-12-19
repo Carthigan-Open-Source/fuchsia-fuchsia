@@ -105,9 +105,8 @@ pub trait SocketOps: Send + Sync + AsAny {
         flags: SocketMessageFlags,
     ) -> Result<bool, Errno> {
         let mut info = self.read(socket, current_task, data, flags)?;
-        let bytes_read = info.bytes_read;
         read_info.append(&mut info);
-        Ok(socket.socket_type == SocketType::Stream && bytes_read > 0)
+        Ok(true)
     }
 
     /// Writes the data in the provided user buffers to this socket.
