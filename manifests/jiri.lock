@@ -846,8 +846,8 @@
     },
     {
         "package": "fuchsia/tools/rsclient/linux-amd64",
-        "version": "git_revision:8f8d94abee4b067c10c0179e7baa347574dc79fd",
-        "instance_id": "DPl9d8_CYDCELw7aNoN_hRo4GlPjzu-Mo2il0rscYgYC"
+        "version": "git_revision:106c0507a6c4ce1f758b1b699b2f4b8e7fcaa61c",
+        "instance_id": "mJdQ5aD3-8fpptonrQwSSdSE6WZBetbSD7rhneYHeTkC"
     },
     {
         "package": "fuchsia_internal/firmware/bluetooth/broadcom",
