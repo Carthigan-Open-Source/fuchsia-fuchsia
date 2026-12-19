@@ -740,6 +740,10 @@ def package_group_allows(specs, caller_pkg):
     for raw in specs:
         neg = raw.startswith("-")
         spec = raw[1:] if neg else raw
+        if spec.startswith("@@//"):
+            spec = spec[2:]
+        elif spec.startswith("@//"):
+            spec = spec[1:]
         if spec == "public":
             matched = True
         elif spec == "private" or not spec.startswith("//"):
@@ -766,7 +770,12 @@ def package_group_allows(specs, caller_pkg):
 def visibility_allows_caller(vis_list, dep_pkg, caller_pkg, cache):
     if dep_pkg == caller_pkg:
         return True
-    for entry in vis_list:
+    for raw_entry in vis_list:
+        entry = raw_entry
+        if entry.startswith("@@//"):
+            entry = entry[2:]
+        elif entry.startswith("@//"):
+            entry = entry[1:]
         if entry in ("//visibility:public", "//:__subpackages__"):
             return True
         if entry == "//visibility:private":
@@ -804,12 +813,136 @@ def visibility_allows_caller(vis_list, dep_pkg, caller_pkg, cache):
     return False
 
 
+# Parse build/bazel/toplevel.MODULE.bazel for workspace directories registered
+# as external Bazel repositories (bazel_dep + local_path_override,
+# local_repository, new_local_repository), sorted longest path first.
+def load_registered_repos(cache):
+    key = "__registered_repos__"
+    if key in cache:
+        return cache[key]
+    mod_path = os.path.join(workdir, "build", "bazel", "toplevel.MODULE.bazel")
+    if not os.path.isfile(mod_path):
+        cache[key] = ()
+        return ()
+    try:
+        with open(mod_path, encoding="utf-8") as mf:
+            tree = ast.parse(mf.read(), filename=mod_path)
+    except Exception:
+        cache[key] = ()
+        return ()
+
+    def _str_val(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    def _arg_str(call, kw_name, pos_idx=None):
+        for kw in call.keywords:
+            if kw.arg == kw_name:
+                return _str_val(kw.value)
+        if pos_idx is not None and pos_idx < len(call.args):
+            return _str_val(call.args[pos_idx])
+        return None
+
+    def _norm_repo_path(raw):
+        p = raw.strip()
+        while p.startswith("./"):
+            p = p[2:]
+        p = p.rstrip("/")
+        if not p or p.startswith(("/", "@")) or ".." in p.split("/"):
+            return None
+        return p
+
+    local_rule_names = {"local_repository", "new_local_repository"}
+    dep_repo_names = {}
+    local_repo_funcs = set(local_rule_names)
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "bazel_dep"
+        ):
+            mod_name = _arg_str(stmt.value, "name", 0)
+            repo_name = _arg_str(stmt.value, "repo_name")
+            if mod_name:
+                dep_repo_names[mod_name] = repo_name or mod_name
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "use_repo_rule"
+        ):
+            rname = _arg_str(stmt.value, "rule_name", 1)
+            if rname in local_rule_names:
+                local_repo_funcs.add(stmt.targets[0].id)
+
+    path_to_repo = {}
+    for stmt in tree.body:
+        if not (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+        ):
+            continue
+        call = stmt.value
+        fn = call.func.id
+        if fn == "local_path_override":
+            mod_name = _arg_str(call, "module_name", 0)
+            raw_path = _arg_str(call, "path", 1)
+            if mod_name and raw_path:
+                npath = _norm_repo_path(raw_path)
+                if npath:
+                    path_to_repo[npath] = dep_repo_names.get(mod_name, mod_name)
+        elif fn in local_repo_funcs:
+            repo_name = _arg_str(call, "name")
+            raw_path = _arg_str(call, "path")
+            if repo_name and raw_path:
+                npath = _norm_repo_path(raw_path)
+                if npath:
+                    path_to_repo[npath] = repo_name
+
+    repos = tuple(
+        sorted(path_to_repo.items(), key=lambda item: (-len(item[0]), item[0]))
+    )
+    cache[key] = repos
+    return repos
+
+
+# Format a Bazel target or file label, rewriting packages under a directory
+# registered as an external repository in toplevel.MODULE.bazel to `@<repo>`.
+def format_bazel_label(pkg, target_name, cache, is_file=False):
+    pkg = (pkg or "").strip("/")
+    for repo_path, repo_name in load_registered_repos(cache):
+        if pkg == repo_path:
+            if not is_file and target_name == repo_name:
+                return f"@{repo_name}", repo_name
+            return f"@{repo_name}//:{target_name}", repo_name
+        if pkg.startswith(repo_path + "/"):
+            sub_pkg = pkg[len(repo_path) + 1 :]
+            if not is_file and target_name == os.path.basename(sub_pkg):
+                return f"@{repo_name}//{sub_pkg}", repo_name
+            return f"@{repo_name}//{sub_pkg}:{target_name}", repo_name
+    if not pkg:
+        return f"//:{target_name}", None
+    if not is_file and target_name == os.path.basename(pkg):
+        return f"//{pkg}", None
+    return f"//{pkg}:{target_name}", None
+
+
 # Build a visibility_edits_needed entry, routing package_group-gated targets (such as restricted
 # third_party/rust_crates/vendor aliases) to the owning package_group's `packages` list rather than
 # a generated alias file.
 def build_visibility_edit_entry(canon, dep_pkg, target_name, target_meta, caller_pkg, cache):
     vis_list = target_meta["visibility"]
-    for entry in vis_list:
+    for raw_entry in vis_list:
+        entry = raw_entry
+        if entry.startswith("@@//"):
+            entry = entry[2:]
+        elif entry.startswith("@//"):
+            entry = entry[1:]
         gpkg, gtgt = None, None
         if entry.startswith(":") and entry not in (":__pkg__", ":__subpackages__"):
             gpkg, gtgt = dep_pkg, entry[1:]
@@ -821,6 +954,8 @@ def build_visibility_edit_entry(canon, dep_pkg, target_name, target_meta, caller
             ginfo = load_bazel_package_info(gpkg, cache)
             gspecs = (ginfo or {}).get("pkg_groups", {}).get(gtgt)
             if gspecs is not None:
+                _, g_reg_repo = format_bazel_label(gpkg, gtgt, cache)
+                g_prefix = "@//" if g_reg_repo else "//"
                 return {
                     "gn_label": canon,
                     "bazel_build": (ginfo or {}).get("build_file")
@@ -828,9 +963,11 @@ def build_visibility_edit_entry(canon, dep_pkg, target_name, target_meta, caller
                     "target": gtgt,
                     "rule": "package_group",
                     "current_visibility": gspecs,
-                    "add_visibility": f"//{caller_pkg}",
+                    "add_visibility": f"{g_prefix}{caller_pkg}",
                 }
     dep_info = load_bazel_package_info(dep_pkg, cache)
+    _, dep_reg_repo = format_bazel_label(dep_pkg, target_name, cache)
+    vis_prefix = "@//" if dep_reg_repo else "//"
     return {
         "gn_label": canon,
         "bazel_build": (dep_info or {}).get("build_file")
@@ -838,7 +975,7 @@ def build_visibility_edit_entry(canon, dep_pkg, target_name, target_meta, caller
         "target": target_name,
         "rule": target_meta["rule"],
         "current_visibility": vis_list,
-        "add_visibility": f"//{caller_pkg}:__pkg__",
+        "add_visibility": f"{vis_prefix}{caller_pkg}:__pkg__",
     }
 
 
@@ -978,6 +1115,10 @@ def inspect_gn_input_file(gn_input, caller_pkg, cache):
     owner_build = info.get("build_file") or (
         f"{owner_pkg}/BUILD.bazel" if owner_pkg else "BUILD.bazel"
     )
+    export_lbl, owner_reg_repo = format_bazel_label(
+        owner_pkg, export_rel, cache, is_file=True
+    )
+    owner_vis_prefix = "@//" if owner_reg_repo else "//"
     vis = info["exports"].get(export_rel)
     if vis is None:
         return {
@@ -985,7 +1126,7 @@ def inspect_gn_input_file(gn_input, caller_pkg, cache):
             "status": "export_needed",
             "owner_bazel_build": owner_build,
             "export_path": export_rel,
-            "add_visibility": f"//{caller_pkg}:__pkg__",
+            "add_visibility": f"{owner_vis_prefix}{caller_pkg}:__pkg__",
         }
     if not visibility_allows_caller(vis, owner_pkg, caller_pkg, cache):
         return {
@@ -994,12 +1135,12 @@ def inspect_gn_input_file(gn_input, caller_pkg, cache):
             "owner_bazel_build": owner_build,
             "export_path": export_rel,
             "current_visibility": vis,
-            "add_visibility": f"//{caller_pkg}:__pkg__",
+            "add_visibility": f"{owner_vis_prefix}{caller_pkg}:__pkg__",
         }
     return {
         "gn_input": gn_input,
         "status": "ready",
-        "bazel_label": f"//{owner_pkg}:{export_rel}",
+        "bazel_label": export_lbl,
     }
 
 
@@ -1206,6 +1347,16 @@ def inspect_target_package(pkg_dir, in_scope_set, cache):
 
         matched_name, matched_meta = match_bazel_target(tname, info)
         if not matched_meta:
+            if dep_pkg.startswith("third_party/"):
+                tp_kind, tp_val = resolve_unmigrated_third_party_dep(
+                    canon, dep_pkg, tname, bazel_pkg_dir, cache
+                )
+                if tp_kind in ("mapped", "ready"):
+                    ready_deps.append(tp_val)
+                    continue
+                if tp_kind == "visibility_blocked":
+                    visibility_edits_needed.append(tp_val)
+                    continue
             target_name_mismatches.append(
                 {
                     "gn_label": canon,
@@ -1215,11 +1366,7 @@ def inspect_target_package(pkg_dir, in_scope_set, cache):
             )
             continue
 
-        bz_lbl = (
-            f"//{dep_pkg}"
-            if matched_name == os.path.basename(dep_pkg)
-            else f"//{dep_pkg}:{matched_name}"
-        )
+        bz_lbl, reg_repo = format_bazel_label(dep_pkg, matched_name, cache)
         if matched_meta["host_only"] and bz_lbl not in host_constrained_deps:
             host_constrained_deps.append(bz_lbl)
 
@@ -1236,9 +1383,18 @@ def inspect_target_package(pkg_dir, in_scope_set, cache):
                 )
 
         if pkg_vis_ok and rust_next_ok:
+            gn_short = (
+                f"//{dep_pkg}" if tname == os.path.basename(dep_pkg) else canon
+            )
+            needs_path_overwrite = bool(matched_meta.get("path_overwrite"))
+            if reg_repo and not needs_path_overwrite:
+                fwd_tp_map = pcl.load_third_party_target_map(workdir)
+                if fwd_tp_map.get(bz_lbl) not in (canon, gn_short):
+                    needs_path_overwrite = True
+            overwrite_gn = gn_short if reg_repo else canon
             overwrite_note = (
-                f" (# @bazel2gn:path_overwrite:{canon})"
-                if matched_meta.get("path_overwrite")
+                f" (# @bazel2gn:path_overwrite:{overwrite_gn})"
+                if needs_path_overwrite
                 else ""
             )
             ready_deps.append(

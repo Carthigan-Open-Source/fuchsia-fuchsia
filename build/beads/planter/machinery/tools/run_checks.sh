@@ -17,6 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${PLANTER_PROJECT_DIR:-$(dirname "$SCRIPT_DIR")}"
 
 python3 - "$PROJECT_DIR" "$@" <<'PYEOF'
+import ast
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -145,19 +146,116 @@ else:
     if not target_dirs and os.environ.get("PLANTER_TARGET_DIR", "").strip():
         target_dirs = pcl.parse_target_dirs(os.environ["PLANTER_TARGET_DIR"], workdir)
 
-# Fetch origin/main at most once up front, then export PLANTER_SKIP_FETCH=1 to all checks.
-allow_origin_fetch = os.environ.get("PLANTER_SKIP_FETCH", "").strip() in ("", "0")
+# Fetch origin/main at most once up front, then export PLANTER_SKIP_FETCH=1 to checks only
+# when fetching is disabled or the root checkout refresh succeeded; if the root refresh fails
+# or times out, allow checks such as cq_reachability to retry instead of using a stale ref.
+allow_origin_fetch = (
+    os.environ.get("PLANTER_SKIP_FETCH", "").strip() in ("", "0", "false")
+    and os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() in ("", "0", "false")
+)
+root_refreshed = False
 if allow_origin_fetch:
+    real_workdir = os.path.realpath(workdir)
     for repo in rl.discover_git_repos(workdir):
-        rl.maybe_refresh_repo_origin_main(repo)
-os.environ["PLANTER_SKIP_FETCH"] = "1"
+        refreshed = rl.maybe_refresh_repo_origin_main(repo)
+        if os.path.realpath(repo) == real_workdir and refreshed:
+            root_refreshed = True
+if not allow_origin_fetch or root_refreshed:
+    os.environ["PLANTER_SKIP_FETCH"] = "1"
+
+
+# Read the CIPD version pinned for `cipd_pkg` from `manifests/jiri.lock`, falling back
+# to `manifests/prebuilts` for `manifest_pkg_prefix/${platform}`.
+def _read_pinned_cipd_version(wdir, cipd_pkg, manifest_pkg_prefix):
+    try:
+        with open(
+            os.path.join(wdir, "manifests", "jiri.lock"),
+            encoding="utf-8",
+            errors="replace",
+        ) as f:
+            for entry in json.load(f):
+                if isinstance(entry, dict) and entry.get("package") == cipd_pkg:
+                    ver = str(entry.get("version", "")).strip()
+                    if ver:
+                        return ver
+    except Exception:
+        pass
+    try:
+        with open(
+            os.path.join(wdir, "manifests", "prebuilts"),
+            encoding="utf-8",
+            errors="replace",
+        ) as f:
+            m_pb = re.search(
+                r'name="'
+                + re.escape(manifest_pkg_prefix)
+                + r'/\$\{platform\}"[\s\S]{0,300}?version="([^"]+)"',
+                f.read(),
+            )
+            if m_pb:
+                return m_pb.group(1).strip()
+    except OSError:
+        pass
+    return ""
+
+
+# Export a single manifest-pinned CIPD binary atomically into `dest_dir/dest_name`.
+def _export_cipd_binary(
+    wdir, cipd_pkg, pinned_ver, exported_name, dest_dir, dest_name, create_dir=False
+):
+    if not pinned_ver:
+        return
+    cipd_bin = os.path.join(wdir, ".jiri_root", "bin", "cipd")
+    if not os.path.isfile(cipd_bin):
+        cipd_bin = shutil.which("cipd") or ""
+    if not cipd_bin:
+        return
+    if create_dir:
+        if not os.path.isdir(os.path.dirname(dest_dir)):
+            return
+    elif not os.path.isdir(dest_dir):
+        return
+    tmp_dir = None
+    tmp_bin = None
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix=f"planter-cipd-{dest_name}-")
+        subprocess.run(
+            [cipd_bin, "export", "-root", tmp_dir, "-ensure-file", "-"],
+            input=f"{cipd_pkg} {pinned_ver}\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        exported_bin = os.path.join(tmp_dir, exported_name)
+        if not os.path.isfile(exported_bin):
+            return
+        if create_dir:
+            os.makedirs(dest_dir, exist_ok=True)
+        fd, tmp_bin = tempfile.mkstemp(dir=dest_dir, prefix=f".{dest_name}-prebuilt.")
+        os.close(fd)
+        shutil.copyfile(exported_bin, tmp_bin)
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, os.path.join(dest_dir, dest_name))
+        tmp_bin = None
+    except Exception:
+        pass
+    finally:
+        if tmp_bin and os.path.lexists(tmp_bin):
+            try:
+                os.unlink(tmp_bin)
+            except OSError:
+                pass
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # Refresh `prebuilt/tools/shac/shac` from the CIPD version pinned in `manifests/jiri.lock`
 # or `manifests/prebuilts` when `shac.textproto` requires a newer `min_shac_version` (including
 # during `--skip-build` or `--only migration_sanity` preflight runs).
 def _refresh_stale_shac_prebuilt(wdir):
-    if not wdir or not os.path.isdir(wdir):
+    if not wdir or not os.path.isdir(wdir) or not sys.platform.startswith("linux"):
         return
     try:
         with open(os.path.join(wdir, "shac.textproto"), encoding="utf-8", errors="replace") as f:
@@ -186,67 +284,37 @@ def _refresh_stale_shac_prebuilt(wdir):
             pass
     arch = "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
     cipd_pkg = f"fuchsia/shac/linux-{arch}"
-    pinned_ver = ""
-    try:
-        with open(os.path.join(wdir, "manifests", "jiri.lock"), encoding="utf-8", errors="replace") as f:
-            for entry in json.load(f):
-                if isinstance(entry, dict) and entry.get("package") == cipd_pkg:
-                    pinned_ver = str(entry.get("version", "")).strip()
-                    if pinned_ver:
-                        break
-    except Exception:
-        pass
-    if not pinned_ver:
-        try:
-            with open(os.path.join(wdir, "manifests", "prebuilts"), encoding="utf-8", errors="replace") as f:
-                m_pb = re.search(
-                    r'name="fuchsia/shac/\$\{platform\}"[\s\S]{0,300}?version="([^"]+)"',
-                    f.read(),
-                )
-                if m_pb:
-                    pinned_ver = m_pb.group(1).strip()
-        except OSError:
-            pass
-    cipd_bin = os.path.join(wdir, ".jiri_root", "bin", "cipd")
-    if not os.path.isfile(cipd_bin):
-        cipd_bin = shutil.which("cipd") or ""
-    if not pinned_ver or not cipd_bin or not os.path.isdir(shac_dir):
+    pinned_ver = _read_pinned_cipd_version(wdir, cipd_pkg, "fuchsia/shac")
+    _export_cipd_binary(wdir, cipd_pkg, pinned_ver, "shac", shac_dir, "shac")
+
+
+# Restore `prebuilt/tools/jiri/jiri` from the CIPD version pinned in `manifests/jiri.lock`
+# or `manifests/prebuilts` when missing (e.g. after git-rebasing a checkout/worktree across
+# a manifest update without running `jiri update`), since Bazel `cipd_prebuilt_*` rules
+# depend on `//:prebuilt/tools/jiri/jiri`.
+def _refresh_missing_jiri_prebuilt(wdir):
+    if not wdir or not os.path.isdir(wdir) or not sys.platform.startswith("linux"):
         return
-    tmp_dir = None
-    tmp_bin = None
-    try:
-        tmp_dir = tempfile.mkdtemp(prefix="planter-cipd-shac-")
-        subprocess.run(
-            [cipd_bin, "export", "-root", tmp_dir, "-ensure-file", "-"],
-            input=f"{cipd_pkg} {pinned_ver}\n",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        exported_shac = os.path.join(tmp_dir, "shac")
-        if not os.path.isfile(exported_shac):
-            return
-        fd, tmp_bin = tempfile.mkstemp(dir=shac_dir, prefix=".shac-prebuilt.")
-        os.close(fd)
-        shutil.copyfile(exported_shac, tmp_bin)
-        os.chmod(tmp_bin, 0o755)
-        os.replace(tmp_bin, shac_bin)
-        tmp_bin = None
-    except Exception:
-        pass
-    finally:
-        if tmp_bin and os.path.lexists(tmp_bin):
-            try:
-                os.unlink(tmp_bin)
-            except OSError:
-                pass
-        if tmp_dir and os.path.isdir(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+    jiri_dir = os.path.join(wdir, "prebuilt", "tools", "jiri")
+    jiri_bin = os.path.join(jiri_dir, "jiri")
+    if (
+        os.path.isfile(jiri_bin)
+        and os.access(jiri_bin, os.X_OK)
+        and os.path.getsize(jiri_bin) > 0
+    ):
+        return
+    if not os.path.isdir(os.path.join(wdir, "prebuilt", "tools")):
+        return
+    arch = "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
+    cipd_pkg = f"fuchsia/tools/jiri/linux-{arch}"
+    pinned_ver = _read_pinned_cipd_version(wdir, cipd_pkg, "fuchsia/tools/jiri")
+    _export_cipd_binary(
+        wdir, cipd_pkg, pinned_ver, "jiri", jiri_dir, "jiri", create_dir=True
+    )
 
 
 _refresh_stale_shac_prebuilt(workdir)
+_refresh_missing_jiri_prebuilt(workdir)
 
 # Preserve the caller's raw PLANTER_CHANGE_BASE before resolving PLANTER_RESOLVED_CHANGE_BASE
 # so child checks can detect premature pre-upload Git commits when PLANTER_CHANGE_BASE=HEAD.
@@ -470,6 +538,122 @@ def annotate_corrupted_worktree_review_diff(findings_list):
 
 
 annotate_corrupted_worktree_review_diff(all_findings)
+
+
+# Load the shac default_applicable_licenses allowlist (same file used by
+# scripts/shac/bazel.star) to identify packages exempt from requiring "//:license".
+def _load_license_shac_allowlist(wdir):
+    allowlist_path = os.path.join(wdir, "build", "bazel", "shac", "allowlists.json")
+    try:
+        with open(allowlist_path, encoding="utf-8", errors="replace") as fp:
+            data = json.load(fp)
+    except (OSError, ValueError):
+        return set(), []
+    if not isinstance(data, dict):
+        return set(), []
+    raw_files = data.get("ignored_files")
+    ignored_files = {
+        os.path.normpath(p.strip()).lstrip("/")
+        for p in (raw_files if isinstance(raw_files, list) else [])
+        if isinstance(p, str) and p.strip()
+    }
+    raw_prefixes = data.get("ignored_prefixes")
+    ignored_prefixes = []
+    for p in (raw_prefixes if isinstance(raw_prefixes, list) else []):
+        if isinstance(p, str) and p.strip():
+            norm = os.path.normpath(p.strip()).lstrip("/")
+            ignored_prefixes.append(norm if norm.endswith("/") else norm + "/")
+    return ignored_files, ignored_prefixes
+
+
+# Check whether a BUILD.bazel file declares a non-empty default_applicable_licenses
+# attribute inside a top-level package(...) call.
+def _build_file_has_default_applicable_licenses(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fp:
+            content = fp.read()
+    except OSError:
+        return False
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return bool(
+            re.search(
+                r"\bpackage\s*\([^)]*\bdefault_applicable_licenses\s*=\s*\[\s*[\"']",
+                content,
+            )
+        )
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "package"
+        ):
+            for kw in node.value.keywords:
+                if kw.arg == "default_applicable_licenses":
+                    if isinstance(kw.value, (ast.List, ast.Tuple)):
+                        return len(kw.value.elts) > 0
+                    if isinstance(kw.value, ast.Constant):
+                        return bool(kw.value.value)
+                    return True
+    return False
+
+
+# Identify review_diff/package_hygiene ERROR false positives on allowlisted packages
+# that already declare their own package(default_applicable_licenses = ...) target.
+def _is_allowlisted_package_license_false_positive(f, wdir):
+    if (
+        not wdir
+        or f.get("source") != "review_diff"
+        or f.get("category") != "package_hygiene"
+        or f.get("severity") != "ERROR"
+    ):
+        return False
+    msg = f.get("message") or ""
+    if "default_applicable_licenses" not in msg or '"//:license"' not in msg:
+        return False
+    raw_file = (f.get("file") or "").strip()
+    if not raw_file:
+        return False
+    rel = os.path.normpath(raw_file).lstrip("/")
+    if os.path.basename(rel) != "BUILD.bazel":
+        return False
+    ignored_files, ignored_prefixes = _load_license_shac_allowlist(wdir)
+    if rel not in ignored_files and not any(rel.startswith(p) for p in ignored_prefixes):
+        return False
+    return _build_file_has_default_applicable_licenses(os.path.join(wdir, rel))
+
+
+def _is_disputable_review_diff_finding(f, wdir):
+    if f.get("source") != "review_diff":
+        return False
+    if f.get("severity") == "WARNING":
+        return True
+    return _is_allowlisted_package_license_false_positive(f, wdir)
+
+
+# Replace the misleading `"//:license"` remediation when review_diff/package_hygiene
+# flags an allowlisted BUILD.bazel that already declares its own license target.
+# Keep ERROR severity and exit status unchanged (no shadow waiver).
+def annotate_allowlisted_package_license_review_diff(findings_list, wdir):
+    for f in findings_list:
+        if not _is_allowlisted_package_license_false_positive(f, wdir):
+            continue
+        rel = os.path.normpath((f.get("file") or "").strip()).lstrip("/")
+        f["remediation"] = (
+            f"`{rel}` is exempt from requiring `\"//:license\"` under "
+            "`build/bazel/shac/allowlists.json` and already declares its own "
+            "`package(default_applicable_licenses = ...)` target. Do NOT replace "
+            "its package-specific license with `\"//:license\"`. Once all fixable "
+            "deterministic checks pass, dispute `review_diff/package_hygiene` in "
+            "`CoderReport.disputed_findings` (`source: \"review_diff\"`, "
+            f"`category: \"package_hygiene\"`, `file: \"{rel}\"`) explaining that "
+            "the package uses its own license target per `allowlists.json`."
+        )
+
+
+annotate_allowlisted_package_license_review_diff(all_findings, workdir)
 
 # Downgrade unamendable commit-message and corrupted working-tree findings when a
 # workspace write error occurred.
@@ -747,6 +931,7 @@ def _format_disputable_guidance_note(
     diff_warnings,
     is_partial_run,
     visibility_audit_ran=False,
+    has_allowlisted_license_error=False,
 ):
     has_vis_wildcard = visibility_audit_ran and any(
         cat == "visibility_wildcard" for cat, _ in diff_warnings
@@ -760,12 +945,21 @@ def _format_disputable_guidance_note(
                 "`review_diff/visibility_wildcard` in `CoderReport.disputed_findings` "
                 "after a full `run_checks.sh` run)."
             )
+        lic_hint = ""
+        if has_allowlisted_license_error:
+            lic_hint = (
+                " Keep each `allowlists.json`-exempt package's own "
+                "`default_applicable_licenses` (do not replace it with `\"//:license\"`; "
+                "dispute `review_diff/package_hygiene` in `CoderReport.disputed_findings` "
+                "after a full `run_checks.sh` run)."
+            )
         return (
             "NOTE: partial check preview only (`--skip-build` / `--only`): only "
             + " and ".join(dispute_parts)
             + " remain in the checks run so far, but build verification and "
             "commit-message checks were skipped."
             + vis_hint
+            + lic_hint
             + " Do NOT submit `CoderReport` or populate `disputed_findings` after a "
             "`--skip-build` or `--only` run: finish targeted build/test verification, "
             "amend `HEAD` with `Test:` and `Bazel-Migration-Target:` footers when "
@@ -782,6 +976,15 @@ def _format_disputable_guidance_note(
             "should hold a `bazel_test_suite()` whose `tests` pattern covers the "
             "package, suggesting asking a member of //build/bazel/BAZEL_OWNERS if "
             "they don't know."
+        )
+    if has_allowlisted_license_error:
+        extra_notes.append(
+            "For `review_diff/package_hygiene` on packages exempt under "
+            "`build/bazel/shac/allowlists.json` that already declare their own "
+            "`package(default_applicable_licenses = ...)`, keep the package's "
+            "license unchanged (do not switch to `\"//:license\"`) and dispute "
+            "it in `CoderReport.disputed_findings` (`source: \"review_diff\"`, "
+            "`category: \"package_hygiene\"`, `file: \"<dir>/BUILD.bazel\"`)."
         )
     if has_vis_wildcard:
         extra_notes.append(
@@ -805,7 +1008,11 @@ def _format_disputable_guidance_note(
         "stale `disputed_findings` entries for checks that now pass. Each "
         "`reason` in `disputed_findings` "
         "is posted directly to the human reviewer as a Gerrit review thread, so "
-        "write a short, factual message addressed to a human."
+        "write a short, factual message addressed to a human. In a per-leaf "
+        "pass of a multi-directory migration, always keep `disputed_findings` "
+        "set to `[]` (even if this leaf has no `outside_changes`) and note any "
+        "remaining item in `summary` so the post-merge integration coder runs "
+        "to apply sibling leaves' `outside_changes`."
     )
 
 
@@ -823,16 +1030,15 @@ if blocking_findings:
     ]
     # Guide CoderReport.disputed_findings when all fixable check scripts passed
     # and only disputable check findings (tests that no area bazel_test_suite()
-    # pattern covers) and/or review_diff WARNINGs remain.
+    # pattern covers), review_diff WARNINGs, and/or allowlisted package-license
+    # review_diff/package_hygiene false positives remain.
     if (
         not script_action_note
         and not has_workspace_write_error
-        and (
-            missing_agg_findings
-            or all(
-                f["source"] == "review_diff" and f["severity"] == "WARNING"
-                for f in blocking_findings
-            )
+        and all(
+            _is_missing_agg_disputable_finding(f, blocking_findings)
+            or _is_disputable_review_diff_finding(f, workdir)
+            for f in blocking_findings
         )
     ):
         dispute_parts = []
@@ -852,12 +1058,24 @@ if blocking_findings:
             )
         diff_warnings = []
         seen_diff_warnings = set()
+        allowlisted_license_errors = []
         for f in blocking_findings:
             if f["source"] == "review_diff":
                 k = (f.get("category", ""), f.get("file", ""))
-                if k not in seen_diff_warnings:
+                if _is_allowlisted_package_license_false_positive(f, workdir):
+                    if k not in allowlisted_license_errors:
+                        allowlisted_license_errors.append(k)
+                elif k not in seen_diff_warnings:
                     seen_diff_warnings.add(k)
                     diff_warnings.append(k)
+        if allowlisted_license_errors:
+            lic_str = ", ".join(
+                f"`review_diff/{cat}` (`{p}`)" if p else f"`review_diff/{cat}`"
+                for cat, p in allowlisted_license_errors
+            )
+            dispute_parts.append(
+                f"allowlisted package-license `review_diff` false positive(s) ({lic_str})"
+            )
         if diff_warnings:
             warn_str = ", ".join(
                 f"`review_diff/{cat}` (`{p}`)" if p else f"`review_diff/{cat}`"
@@ -875,6 +1093,7 @@ if blocking_findings:
                 diff_warnings,
                 bool(builds_skipped or only),
                 visibility_audit_ran=visibility_audit_ran,
+                has_allowlisted_license_error=bool(allowlisted_license_errors),
             )
         )
         if not (builds_skipped or only) and resolved_changed_files and (
@@ -891,6 +1110,22 @@ if blocking_findings:
                     resolved_changed_files
                 )
             )
+    elif (
+        not script_action_note
+        and not has_workspace_write_error
+        and not builds_skipped
+        and not only
+        and all(f["source"] == "review_diff" for f in blocking_findings)
+    ):
+        print(
+            "NOTE: all deterministic check scripts passed; only `review_diff` "
+            "finding(s) remain. Fix genuine GN/Bazel parity issues; if a remaining "
+            "`review_diff` finding is a verified false positive, keep "
+            "`disputed_findings: []` during any per-leaf pass (even when this leaf "
+            "has no `outside_changes`, noting it in `summary` so sibling leaves' "
+            "`outside_changes` are not blocked) and dispute it in the single-directory "
+            "or post-merge integration pass."
+        )
 else:
     print(
         _format_clean_pass_summary(

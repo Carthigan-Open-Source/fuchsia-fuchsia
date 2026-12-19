@@ -1711,6 +1711,241 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
             )
             self.assertEqual(len(unmigrated), 1, findings)
 
+    def test_relative_unmigrated_dep_blocks_testonly_target_above_sentinel(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/area/sibling/BUILD.gn": HEADER
+                    + 'source_set("sibling-lib") {\n  sources = [ "s.cc" ]\n}\n',
+                    "src/area/helpers/BUILD.gn": HEADER
+                    + 'source_set("helpers") {\n  sources = [ "h.cc" ]\n}\n',
+                    "src/area/pkg/BUILD.gn": HEADER
+                    + 'source_set("pkg") {\n  sources = [ "pkg.cc" ]\n}\n'
+                    + 'source_set("unittests") {\n'
+                    + "  testonly = true\n"
+                    + '  sources = [ "pkg_test.cc" ]\n'
+                    + '  deps = [ ":pkg", "../sibling:sibling-lib", "../helpers" ]\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/area/pkg/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                + 'fx_cc_library(name = "pkg", srcs = ["pkg.cc"], alwayslink = True)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/area/pkg/BUILD.gn",
+                HEADER
+                + 'source_set("unittests") {\n'
+                + "  testonly = true\n"
+                + '  sources = [ "pkg_test.cc" ]\n'
+                + '  deps = [ ":pkg", "../sibling:sibling-lib", "../helpers" ]\n'
+                + "}\n"
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'source_set("pkg") {\n  sources = [ "pkg.cc" ]\n}\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/area/pkg",
+                ["src/area/pkg/BUILD.bazel", "src/area/pkg/BUILD.gn"],
+            )
+            dups = [
+                f
+                for f in findings
+                if f["category"] == "duplicate_target_above_sentinel"
+            ]
+            self.assertEqual(dups, [], findings)
+
+    def test_relative_unmigrated_dep_still_flags_non_testonly_target_with_details(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/area/sibling/BUILD.gn": HEADER
+                    + 'source_set("sibling-lib") {\n  sources = [ "s.cc" ]\n}\n',
+                    "src/area/pkg/BUILD.gn": HEADER
+                    + 'source_set("pkg") {\n  sources = [ "pkg.cc" ]\n}\n'
+                    + 'source_set("extra") {\n'
+                    + '  sources = [ "extra.cc" ]\n'
+                    + '  deps = [ ":pkg", "../sibling:sibling-lib" ]\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/area/pkg/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                + 'fx_cc_library(name = "pkg", srcs = ["pkg.cc"], alwayslink = True)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/area/pkg/BUILD.gn",
+                HEADER
+                + 'source_set("extra") {\n'
+                + '  sources = [ "extra.cc" ]\n'
+                + '  deps = [ ":pkg", "../sibling:sibling-lib" ]\n'
+                + "}\n"
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'source_set("pkg") {\n  sources = [ "pkg.cc" ]\n}\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/area/pkg",
+                ["src/area/pkg/BUILD.bazel", "src/area/pkg/BUILD.gn"],
+            )
+            dups = [
+                f
+                for f in findings
+                if f["category"] == "duplicate_target_above_sentinel"
+                and "extra" in f.get("message", "")
+            ]
+            self.assertEqual(len(dups), 1, findings)
+            self.assertIn("//src/area/sibling", dups[0]["message"], dups)
+
+    def test_build_only_scope_allows_cpp_unittest_host_test_data_path_edit(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sentinel = "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            base_gn = (
+                HEADER
+                + "if (is_host) {\n"
+                + '  host_test_data("data_so") {\n'
+                + '    sources = [ "fixture.so" ]\n'
+                + '    outputs = [ "$root_out_dir/test_data/pkg/fixture.so" ]\n'
+                + "  }\n"
+                + '  host_test("pkg_host_test") {\n'
+                + '    binary_path = "$root_out_dir/pkg_tests"\n'
+                + '    deps = [ ":pkg_tests_bin" ]\n'
+                + '    data_deps = [ ":data_so" ]\n'
+                + "  }\n"
+                + "}\n"
+                + 'group("tests") {\n'
+                + "  testonly = true\n"
+                + '  deps = [ ":pkg_host_test($host_toolchain)" ]\n'
+                + "}\n\n"
+                + sentinel
+                + "if (is_fuchsia) {\n"
+                + '  resource("data_so") {\n'
+                + '    sources = [ "fixture.so" ]\n'
+                + '    outputs = [ "testdata/fixture.so" ]\n'
+                + "  }\n"
+                + "}\n"
+            )
+            base_bz = (
+                HEADER
+                + 'package(default_applicable_licenses = ["//:license"])\n'
+                + "resource(\n"
+                + '    name = "data_so",\n'
+                + '    src = "fixture.so",\n'
+                + '    dest = "testdata/fixture.so",\n'
+                + '    target_compatible_with = ["@platforms//os:fuchsia"],\n'
+                + ")\n"
+            )
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/pkg/BUILD.gn": base_gn,
+                    "src/pkg/BUILD.bazel": base_bz,
+                    "src/pkg/fixture.so": "bin",
+                    "src/pkg/foo_unittest.cc": (
+                        "#include <climits>\n"
+                        "std::string GetPath() {\n"
+                        "  char buf[PATH_MAX];\n"
+                        '  realpath("/proc/self/exe", buf);\n'
+                        '  return std::string(buf) + "/test_data/pkg/fixture.so";\n'
+                        "}\n"
+                    ),
+                    "src/pkg/foo.cc": (
+                        "void Helper() {\n"
+                        "  char buf[256];\n"
+                        '  realpath("/proc/self/exe", buf);\n'
+                        "}\n"
+                    ),
+                },
+            )
+            updated_gn = base_gn.replace(
+                '    deps = [ ":pkg_tests_bin" ]\n',
+                '    args = [ "env PKG_DATA_DIR=test_data/pkg" ]\n'
+                '    deps = [ ":pkg_tests_bin" ]\n',
+            )
+            updated_bz = (
+                base_bz
+                + "host_test_data_files(\n"
+                + '    name = "host_test_data",\n'
+                + "    testonly = True,\n"
+                + '    srcs = ["fixture.so"],\n'
+                + '    dest_dir = "test_data/pkg",\n'
+                + ")\n"
+                + "host_test(\n"
+                + '    name = "pkg_host_test",\n'
+                + '    binary = ":pkg_tests_bin",\n'
+                + '    data = [":host_test_data"],\n'
+                + ")\n"
+            )
+            _write_file(tmpdir, "src/pkg/BUILD.gn", updated_gn)
+            _write_file(tmpdir, "src/pkg/BUILD.bazel", updated_bz)
+            _write_file(
+                tmpdir,
+                "src/pkg/foo_unittest.cc",
+                "#include <cstdlib>\n"
+                "std::string GetPath() {\n"
+                '  const char* dir = std::getenv("PKG_DATA_DIR");\n'
+                '  return std::string(dir ? dir : "test_data/pkg") + "/fixture.so";\n'
+                "}\n",
+            )
+            scope_res = _run_check_script(
+                "build_only_scope.sh",
+                tmpdir,
+                base,
+                "src/pkg",
+                [
+                    "src/pkg/BUILD.gn",
+                    "src/pkg/BUILD.bazel",
+                    "src/pkg/foo_unittest.cc",
+                ],
+            )
+            scope_errors = [
+                f for f in scope_res if f.get("severity", "").lower() == "error"
+            ]
+            self.assertEqual(scope_errors, [], scope_res)
+            self.assertIn(
+                "allowed_host_test_data_path_edit",
+                [f["category"] for f in scope_res],
+                scope_res,
+            )
+
+            _write_file(
+                tmpdir,
+                "src/pkg/foo.cc",
+                'void Helper() {\n  const char* d = "test_data/pkg";\n}\n',
+            )
+            prod_scope_res = _run_check_script(
+                "build_only_scope.sh",
+                tmpdir,
+                base,
+                "src/pkg",
+                ["src/pkg/BUILD.bazel", "src/pkg/foo.cc"],
+            )
+            prod_errors = [
+                f
+                for f in prod_scope_res
+                if f["category"] == "non_build_file_modified"
+                and f["file"] == "src/pkg/foo.cc"
+            ]
+            self.assertEqual(len(prod_errors), 1, prod_scope_res)
+
     def test_dead_gn_target_parity_ignores_prefix_sibling_and_non_dep_attrs(
         self,
     ):
@@ -2536,6 +2771,1224 @@ class MigrationSanityDisconnectedPkgTest(unittest.TestCase):
                 ],
                 findings,
             )
+
+
+_SENTINEL = "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+_PM_BLOCKERS = {
+    "src/blocker/BUILD.gn": HEADER
+    + 'source_set("blocker") {\n  sources = [ "blocker.cc" ]\n}\n',
+    "src/other/BUILD.gn": HEADER
+    + 'source_set("other") {\n  sources = [ "other.cc" ]\n}\n',
+    "src/migrated/BUILD.gn": HEADER
+    + _SENTINEL
+    + 'source_set("migrated") {\n  sources = [ "migrated.cc" ]\n}\n',
+    "src/migrated/BUILD.bazel": HEADER
+    + 'fx_cc_library(name = "migrated", srcs = ["migrated.cc"])\n',
+}
+
+
+def _pm_todo(labels: list[str]) -> str:
+    return (
+        "# TODO(https://fxbug.dev/42): partial migration: kept in GN until "
+        + ", ".join(labels)
+        + " migrate\n"
+    )
+
+
+def _pm_gn_target(tmpl: str, name: str, deps: list[str], testonly=False) -> str:
+    return (
+        f'{tmpl}("{name}") {{\n'
+        + ("  testonly = true\n" if testonly else "")
+        + f'  sources = [ "{name}.cc" ]\n'
+        + "  deps = [ "
+        + ", ".join(f'"{d}"' for d in deps)
+        + " ]\n}\n"
+    )
+
+
+def _pm_lib(name: str) -> str:
+    return f'source_set("{name}") {{\n  sources = [ "{name}.cc" ]\n}}\n'
+
+
+def _pm_bazel(names: list[str]) -> str:
+    return HEADER + "".join(
+        f'fx_cc_library(name = "{n}", srcs = ["{n}.cc"])\n' for n in names
+    )
+
+
+class PartialMigrationKeptTargetTest(unittest.TestCase):
+    """Declared partial-migration exemption for kept targets above the sentinel."""
+
+    def _run_split(
+        self,
+        base_had_sentinel: bool,
+        is_test: bool,
+        annotation: str,
+        kept_deps: list[str],
+    ) -> list[dict]:
+        """Keeps `src/foo:kept[_test]` above the sentinel while migrating its siblings.
+
+        Without a sentinel at base, `:lib` is migrated in this change. With one, `:lib`
+        was already migrated and `:lib2` is migrated in this change.
+        """
+        name = "kept_test" if is_test else "kept"
+        kept = _pm_gn_target(
+            "test" if is_test else "source_set",
+            name,
+            kept_deps,
+            testonly=is_test,
+        )
+        if base_had_sentinel:
+            base_gn = HEADER + _pm_lib("lib2") + _SENTINEL + _pm_lib("lib")
+            base_files = {"src/foo/BUILD.bazel": _pm_bazel(["lib"])}
+            migrated = ["lib", "lib2"]
+        else:
+            base_gn = HEADER + _pm_lib("lib") + kept
+            base_files = {}
+            migrated = ["lib"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {**_PM_BLOCKERS, **base_files, "src/foo/BUILD.gn": base_gn},
+            )
+            _write_file(tmpdir, "src/foo/BUILD.bazel", _pm_bazel(migrated))
+            _write_file(
+                tmpdir,
+                "src/foo/BUILD.gn",
+                HEADER
+                + annotation
+                + kept
+                + _SENTINEL
+                + "".join(_pm_lib(n) for n in migrated),
+            )
+            return _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/foo",
+                ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"],
+            )
+
+    def _named(self, findings, category, name):
+        return [
+            f
+            for f in findings
+            if f["category"] == category and f'"{name}"' in f.get("message", "")
+        ]
+
+    def test_matrix(self):
+        for base_had_sentinel in (True, False):
+            for is_test in (True, False):
+                name = "kept_test" if is_test else "kept"
+                orig = (
+                    "gn_test_not_migrated"
+                    if is_test
+                    else "duplicate_target_above_sentinel"
+                )
+                cases = {
+                    "valid": (_pm_todo(["//src/blocker"]), ["//src/blocker"]),
+                    "missing": ("", ["//src/blocker"]),
+                    "stale": (
+                        _pm_todo(["//src/blocker", "//src/migrated:migrated"]),
+                        ["//src/blocker", "//src/migrated"],
+                    ),
+                    "unrelated": (_pm_todo(["//src/other"]), ["//src/blocker"]),
+                }
+                for case, (annotation, deps) in cases.items():
+                    with self.subTest(
+                        base_had_sentinel=base_had_sentinel,
+                        is_test=is_test,
+                        case=case,
+                    ):
+                        findings = self._run_split(
+                            base_had_sentinel, is_test, annotation, deps
+                        )
+                        info = self._named(
+                            findings,
+                            "partial_migration_target_kept_above_sentinel",
+                            name,
+                        )
+                        errs = self._named(findings, orig, name)
+                        stale = self._named(
+                            findings, "stale_partial_migration_annotation", name
+                        )
+                        if case == "valid":
+                            self.assertEqual(len(info), 1, findings)
+                            self.assertEqual(info[0]["severity"], "INFO")
+                            self.assertIn("`//src/blocker`", info[0]["message"])
+                            self.assertEqual(errs, [], findings)
+                            self.assertEqual(stale, [], findings)
+                        elif case in ("stale", "unrelated"):
+                            self.assertEqual(info, [], findings)
+                            self.assertEqual(len(errs), 1, findings)
+                            self.assertEqual(len(stale), 1, findings)
+                            self.assertEqual(stale[0]["severity"], "error")
+                            bad = (
+                                "`//src/migrated:migrated`"
+                                if case == "stale"
+                                else "`//src/other` (`kept"
+                            )
+                            self.assertIn(bad, stale[0]["message"])
+                            self.assertNotIn(
+                                "`//src/blocker`", stale[0]["message"]
+                            )
+                        else:
+                            self.assertEqual(info, [], findings)
+                            self.assertEqual(stale, [], findings)
+                            self.assertEqual(len(errs), 1, findings)
+                            self.assertEqual(errs[0]["severity"], "error")
+
+    def test_annotation_placement_and_same_package_walk(self):
+        todo = _pm_todo(["//src/blocker:blocker"])
+        cases = {
+            # The TODO may sit anywhere in the comment block directly above the target.
+            "comment_block": (todo + "# Needs the blocker's API.\n", True),
+            # A blank line detaches the comment from the target.
+            "blank_line": (todo + "\n", False),
+        }
+        for case, (annotation, exempt) in cases.items():
+            with self.subTest(case=case):
+                findings = self._run_split(
+                    False, False, annotation, ["//src/blocker"]
+                )
+                info = self._named(
+                    findings,
+                    "partial_migration_target_kept_above_sentinel",
+                    "kept",
+                )
+                errs = self._named(
+                    findings, "duplicate_target_above_sentinel", "kept"
+                )
+                self.assertEqual(len(info), 1 if exempt else 0, findings)
+                self.assertEqual(len(errs), 0 if exempt else 1, findings)
+        # A kept target reaching the blocker only through a same-package kept helper.
+        findings = self._run_same_pkg(todo, todo, ["//src/blocker"])
+        for name in ("helper", "kept"):
+            self.assertEqual(
+                len(
+                    self._named(
+                        findings,
+                        "partial_migration_target_kept_above_sentinel",
+                        name,
+                    )
+                ),
+                1,
+                findings,
+            )
+            self.assertEqual(
+                self._named(findings, "duplicate_target_above_sentinel", name),
+                [],
+                findings,
+            )
+
+    def _run_same_pkg(
+        self,
+        helper_todo: str,
+        kept_todo: str,
+        helper_deps: list[str],
+        commit_msg: str | None = None,
+    ) -> list[dict]:
+        """Keeps `src/foo:helper` and `src/foo:kept` (deps `:helper`), migrates `:lib`.
+
+        With `commit_msg`, the change is committed on top of the base with that message.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            helper = _pm_gn_target("source_set", "helper", helper_deps)
+            kept = _pm_gn_target("source_set", "kept", [":helper"])
+            base = _init_repo(
+                tmpdir,
+                {
+                    **_PM_BLOCKERS,
+                    "src/foo/BUILD.gn": HEADER + _pm_lib("lib") + helper + kept,
+                },
+            )
+            _write_file(tmpdir, "src/foo/BUILD.bazel", _pm_bazel(["lib"]))
+            _write_file(
+                tmpdir,
+                "src/foo/BUILD.gn",
+                HEADER
+                + helper_todo
+                + helper
+                + kept_todo
+                + kept
+                + _SENTINEL
+                + _pm_lib("lib"),
+            )
+            if commit_msg is not None:
+                _git(tmpdir, "add", ".")
+                _git(tmpdir, "commit", "-q", "-m", commit_msg)
+            return _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/foo",
+                ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"],
+            )
+
+    def test_same_package_labels_and_separators(self):
+        helper_todo = _pm_todo(["//src/blocker"])
+        cases = {
+            # Same-package blocker that is itself blocked by an unmigrated dependency.
+            "same_pkg_blocked": (
+                helper_todo,
+                _pm_todo(["//src/foo:helper"]),
+                ["//src/blocker"],
+                "exempt",
+            ),
+            # Same-package label that is migrated to BUILD.bazel.
+            "same_pkg_migrated": (
+                helper_todo,
+                _pm_todo(["//src/foo:lib"]),
+                ["//src/blocker"],
+                "stale",
+            ),
+            # Kept targets cannot vouch for each other without a real blocker.
+            "same_pkg_cycle": (
+                _pm_todo(["//src/foo:kept"]),
+                _pm_todo(["//src/foo:helper"]),
+                [],
+                "stale",
+            ),
+            # Comma without space, and whitespace-only separators.
+            "comma_no_space": (
+                helper_todo,
+                "# TODO(https://fxbug.dev/42): partial migration: kept in GN until "
+                "//src/foo:helper,//src/blocker migrate\n",
+                ["//src/blocker"],
+                "exempt",
+            ),
+            "whitespace": (
+                helper_todo,
+                "# TODO(https://fxbug.dev/42): partial migration: kept in GN until "
+                "//src/foo:helper  //src/blocker:blocker migrate\n",
+                ["//src/blocker"],
+                "exempt",
+            ),
+            # Every listed label must be a dependency, even next to a real blocker.
+            "extra_unrelated_label": (
+                helper_todo,
+                _pm_todo(["//src/blocker", "//src/other"]),
+                ["//src/blocker"],
+                "stale",
+            ),
+            # Toolchain/config labels are never migration blockers.
+            "build_label": (
+                _pm_todo(["//build/config:extra"]),
+                _pm_todo(["//src/foo:helper"]),
+                ["//build/config:extra"],
+                "stale",
+            ),
+        }
+        for case, (h_todo, k_todo, h_deps, expect) in cases.items():
+            with self.subTest(case=case):
+                findings = self._run_same_pkg(h_todo, k_todo, h_deps)
+                info = self._named(
+                    findings,
+                    "partial_migration_target_kept_above_sentinel",
+                    "kept",
+                )
+                stale = self._named(
+                    findings, "stale_partial_migration_annotation", "kept"
+                )
+                errs = self._named(
+                    findings, "duplicate_target_above_sentinel", "kept"
+                )
+                if expect == "exempt":
+                    self.assertEqual(len(info), 1, findings)
+                    self.assertEqual(stale, [], findings)
+                    self.assertEqual(errs, [], findings)
+                else:
+                    self.assertEqual(info, [], findings)
+                    self.assertEqual(len(stale), 1, findings)
+                    self.assertEqual(len(errs), 1, findings)
+
+    def test_committed_change_requires_reviewer_attention_line(self):
+        todo = _pm_todo(["//src/blocker"])
+        cases = {
+            "declared": (
+                "[foo] Migrate lib\n\nNeeds reviewer attention: //src/foo:helper and "
+                "//src/foo:kept kept in GN until //src/blocker migrate.\n",
+                True,
+            ),
+            "undeclared": (
+                "[foo] Migrate lib\n\nNeeds reviewer attention: //src/foo:helper\n",
+                False,
+            ),
+            # A longer label sharing the prefix does not count.
+            "prefix_only": (
+                "[foo] Migrate lib\n\nNeeds reviewer attention: //src/foo:helper, //src/foo:kept2\n",
+                False,
+            ),
+        }
+        for case, (msg, exempt) in cases.items():
+            with self.subTest(case=case):
+                findings = self._run_same_pkg(
+                    todo, todo, ["//src/blocker"], commit_msg=msg
+                )
+                info = self._named(
+                    findings,
+                    "partial_migration_target_kept_above_sentinel",
+                    "kept",
+                )
+                stale = self._named(
+                    findings, "stale_partial_migration_annotation", "kept"
+                )
+                errs = self._named(
+                    findings, "duplicate_target_above_sentinel", "kept"
+                )
+                self.assertEqual(
+                    len(
+                        self._named(
+                            findings,
+                            "partial_migration_target_kept_above_sentinel",
+                            "helper",
+                        )
+                    ),
+                    1,
+                    findings,
+                )
+                self.assertEqual(len(info), 1 if exempt else 0, findings)
+                self.assertEqual(len(errs), 0 if exempt else 1, findings)
+                self.assertEqual(len(stale), 0 if exempt else 1, findings)
+                if not exempt:
+                    self.assertIn(
+                        "Needs reviewer attention:", stale[0]["message"]
+                    )
+
+    def test_relative_subpackage_dep_blockers(self):
+        """A kept target can name a relative subpackage dep (`"sub"`) as its blocker."""
+        todo_sub = _pm_todo(["//src/foo/sub:sub"])
+        cases = {
+            # Direct relative dep on an unmigrated subpackage.
+            "direct": (todo_sub, 'public_deps = [ "sub" ]', False, "exempt"),
+            # Same-package helper blocked only by the relative subpackage dep.
+            "via_helper": (
+                _pm_todo(["//src/foo:helper"]),
+                'deps = [ ":helper" ]',
+                False,
+                "exempt",
+            ),
+            # The subpackage is already migrated.
+            "migrated": (todo_sub, 'public_deps = [ "sub" ]', True, "stale"),
+        }
+        for case, (kept_todo, kept_deps, sub_migrated, expect) in cases.items():
+            with self.subTest(case=case):
+                helper = 'source_set("helper") {\n  sources = [ "helper.cc" ]\n  deps = [ "sub" ]\n}\n'
+                kept = (
+                    'source_set("kept") {\n  sources = [ "kept.cc" ]\n  '
+                    + kept_deps
+                    + "\n}\n"
+                )
+                sub_files = {"src/foo/sub/BUILD.gn": HEADER + _pm_lib("sub")}
+                if sub_migrated:
+                    sub_files["src/foo/sub/BUILD.gn"] = (
+                        HEADER + _SENTINEL + _pm_lib("sub")
+                    )
+                    sub_files["src/foo/sub/BUILD.bazel"] = _pm_bazel(["sub"])
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    base = _init_repo(
+                        tmpdir,
+                        {
+                            **_PM_BLOCKERS,
+                            **sub_files,
+                            "src/foo/BUILD.gn": HEADER
+                            + _pm_lib("lib")
+                            + helper
+                            + kept,
+                        },
+                    )
+                    _write_file(
+                        tmpdir, "src/foo/BUILD.bazel", _pm_bazel(["lib"])
+                    )
+                    _write_file(
+                        tmpdir,
+                        "src/foo/BUILD.gn",
+                        HEADER
+                        + todo_sub
+                        + helper
+                        + kept_todo
+                        + kept
+                        + _SENTINEL
+                        + _pm_lib("lib"),
+                    )
+                    findings = _run_migration_sanity(
+                        tmpdir,
+                        base,
+                        "src/foo",
+                        ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"],
+                    )
+                info = self._named(
+                    findings,
+                    "partial_migration_target_kept_above_sentinel",
+                    "kept",
+                )
+                stale = self._named(
+                    findings, "stale_partial_migration_annotation", "kept"
+                )
+                errs = self._named(
+                    findings, "duplicate_target_above_sentinel", "kept"
+                )
+                if expect == "exempt":
+                    self.assertEqual(len(info), 1, findings)
+                    self.assertEqual(stale, [], findings)
+                    self.assertEqual(errs, [], findings)
+                else:
+                    self.assertEqual(info, [], findings)
+                    self.assertEqual(len(stale), 1, findings)
+                    self.assertIn("`//src/foo/sub:sub`", stale[0]["message"])
+                    self.assertEqual(len(errs), 1, findings)
+
+    def test_partial_migration_todos_not_redundant_gn_comments(self):
+        """Per-target partial-migration TODOs sharing blockers are not redundant comments."""
+        todo = _pm_todo(["//src/blocker", "//src/other:other"])
+        prose = (
+            "# Kept hand-written because the platform bus driver framework still\n"
+            "# publishes its devicetree visitor helpers only through GN templates.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {**_PM_BLOCKERS, "src/foo/BUILD.gn": HEADER + _pm_lib("lib")},
+            )
+            gn = (
+                HEADER
+                + todo
+                + _pm_gn_target(
+                    "source_set", "a", ["//src/blocker", "//src/other"]
+                )
+                + "\n"
+                + todo
+                + _pm_gn_target(
+                    "source_set", "b", ["//src/blocker", "//src/other"]
+                )
+                + "\n"
+                + prose
+                + _pm_lib("c")
+                + "\n"
+                + prose
+                + _pm_lib("d")
+                + _SENTINEL
+                + _pm_lib("lib")
+            )
+            _write_file(tmpdir, "src/foo/BUILD.gn", gn)
+            _write_file(tmpdir, "src/foo/BUILD.bazel", _pm_bazel(["lib"]))
+            findings = _run_check_script(
+                "cc_header_deps_and_annotations.sh",
+                tmpdir,
+                base,
+                "src/foo",
+                ["src/foo/BUILD.gn", "src/foo/BUILD.bazel"],
+            )
+        redundant = [
+            f for f in findings if f["category"] == "redundant_gn_comment_block"
+        ]
+        d_line = (
+            gn.splitlines().index(
+                prose.splitlines()[0],
+                gn.splitlines().index('source_set("c") {'),
+            )
+            + 1
+        )
+        self.assertEqual([f["line"] for f in redundant], [d_line], findings)
+
+    def test_test_package_kept(self):
+        for annotated in (True, False):
+            with self.subTest(annotated=annotated):
+                todo = _pm_todo(["//src/blocker"]) if annotated else ""
+                test_bin = _pm_gn_target(
+                    "test", "kept_test", ["//src/blocker"], testonly=True
+                )
+                pkg = (
+                    'fuchsia_unittest_package("kept-tests") {\n'
+                    + '  deps = [ ":kept_test" ]\n}\n'
+                )
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    base = _init_repo(
+                        tmpdir,
+                        {
+                            **_PM_BLOCKERS,
+                            "build/bazel/rules/testing/fx_test.bzl": "fx_test = None\n",
+                            "src/foo/BUILD.gn": HEADER
+                            + _pm_lib("lib")
+                            + test_bin
+                            + pkg,
+                        },
+                    )
+                    _write_file(
+                        tmpdir, "src/foo/BUILD.bazel", _pm_bazel(["lib"])
+                    )
+                    _write_file(
+                        tmpdir,
+                        "src/foo/BUILD.gn",
+                        HEADER
+                        + todo
+                        + test_bin
+                        + todo
+                        + pkg
+                        + _SENTINEL
+                        + _pm_lib("lib"),
+                    )
+                    findings = _run_migration_sanity(
+                        tmpdir,
+                        base,
+                        "src/foo",
+                        ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"],
+                    )
+                pkg_info = self._named(
+                    findings,
+                    "partial_migration_target_kept_above_sentinel",
+                    "kept-tests",
+                )
+                pkg_errs = self._named(
+                    findings, "gn_test_package_not_migrated", "kept-tests"
+                )
+                test_errs = self._named(
+                    findings, "gn_test_not_migrated", "kept_test"
+                )
+                self.assertEqual(len(pkg_info), 1 if annotated else 0, findings)
+                self.assertEqual(len(pkg_errs), 0 if annotated else 1, findings)
+                if annotated:
+                    self.assertEqual(test_errs, [], findings)
+
+    def test_wrapped_attention_line_and_secondary_blocker_accepted(self):
+        todo = (
+            "# TODO(https://fxbug.dev/400000001): partial migration: kept in GN\n"
+            "# until //third_party/sec_lib:sec_lib migrates.\n"
+        )
+        kept = _pm_gn_target("source_set", "kept", ["//third_party/sec_lib"])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/secondary/third_party/sec_lib/BUILD.gn": HEADER
+                    + 'source_set("sec_lib") {}\n',
+                    "src/foo/BUILD.gn": HEADER + _pm_lib("lib") + kept,
+                },
+            )
+            _write_file(tmpdir, "src/foo/BUILD.bazel", _pm_bazel(["lib"]))
+            _write_file(
+                tmpdir,
+                "src/foo/BUILD.gn",
+                HEADER + todo + kept + _SENTINEL + _pm_lib("lib"),
+            )
+            _git(tmpdir, "add", "src/foo/BUILD.bazel", "src/foo/BUILD.gn")
+            _git(
+                tmpdir,
+                "commit",
+                "-q",
+                "-m",
+                "[bazel_migration] //src/foo\n\n"
+                "Needs reviewer attention: partial migration keeps\n"
+                "  //src/foo:kept in GN until secondary dep migrates.\n\n"
+                "Test: fx lint\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/foo",
+                ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"],
+            )
+        stale = self._named(
+            findings, "stale_partial_migration_annotation", "kept"
+        )
+        info = self._named(
+            findings, "partial_migration_target_kept_above_sentinel", "kept"
+        )
+        self.assertEqual(stale, [], findings)
+        self.assertEqual(len(info), 1, findings)
+
+    def test_preexisting_blocked_target_recognizes_secondary_third_party_gn(
+        self,
+    ):
+        kept = _pm_gn_target("source_set", "kept", ["//third_party/sec_tp"])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/secondary/third_party/sec_tp/BUILD.gn": HEADER
+                    + 'source_set("sec_tp") {}\n',
+                    "third_party/sec_tp/lib.cc": "// upstream\n",
+                    "src/foo/BUILD.bazel": _pm_bazel(["lib"]),
+                    "src/foo/BUILD.gn": HEADER
+                    + kept
+                    + _pm_lib("lib2")
+                    + _SENTINEL
+                    + _pm_lib("lib"),
+                },
+            )
+            _write_file(
+                tmpdir, "src/foo/BUILD.bazel", _pm_bazel(["lib", "lib2"])
+            )
+            _write_file(
+                tmpdir,
+                "src/foo/BUILD.gn",
+                HEADER + kept + _SENTINEL + _pm_lib("lib") + _pm_lib("lib2"),
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/foo",
+                ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"],
+            )
+        errs = self._named(findings, "duplicate_target_above_sentinel", "kept")
+        info = self._named(
+            findings, "preexisting_blocked_target_kept_above_sentinel", "kept"
+        )
+        self.assertEqual(errs, [], findings)
+        self.assertEqual(len(info), 1, findings)
+
+
+class CrossPackageFfxTestDataBridgeTest(unittest.TestCase):
+    BASE_UMBRELLA = (
+        HEADER
+        + "gn_ffx_test_data(\n"
+        + '    name = "sample_tool_test_data",\n'
+        + '    expected_files = ["ffx-sample"],\n'
+        + '    gn_target = "@gn_targets//toolchain_host_x64/src/tools/sample:sample_tool_test_data",\n'
+        + ")\n\n"
+        + "filegroup(\n"
+        + '    name = "suite_test_data",\n'
+        + '    srcs = [":sample_tool_test_data"],\n'
+        + ")\n"
+    )
+
+    def _run_case(self, umbrella_cur: str, tool_cur: str) -> list[dict]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir, {"src/tools/BUILD.bazel": self.BASE_UMBRELLA}
+            )
+            _write_file(tmpdir, "src/tools/BUILD.bazel", umbrella_cur)
+            _write_file(tmpdir, "src/tools/sample/BUILD.bazel", tool_cur)
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/tools/sample",
+                ["src/tools/BUILD.bazel", "src/tools/sample/BUILD.bazel"],
+            )
+            return [
+                f
+                for f in findings
+                if f["category"] == "dropped_preexisting_bazel_target"
+            ]
+
+    def test_cross_pkg_bridge_cutover_allowed(self):
+        umbrella_cur = (
+            HEADER
+            + "filegroup(\n"
+            + '    name = "suite_test_data",\n'
+            + '    srcs = ["//src/tools/sample:sample_tool_test_data"],\n'
+            + ")\n"
+        )
+        tool_cur = (
+            HEADER
+            + "idk_ffx_tool(\n"
+            + '    name = "sample_tool",\n'
+            + '    visibility = ["//src/tools:__pkg__"],\n'
+            + ")\n"
+        )
+        self.assertEqual(self._run_case(umbrella_cur, tool_cur), [])
+
+    def test_cross_pkg_bridge_cutover_missing_visibility_flagged(self):
+        umbrella_cur = (
+            HEADER
+            + "filegroup(\n"
+            + '    name = "suite_test_data",\n'
+            + '    srcs = ["//src/tools/sample:sample_tool_test_data"],\n'
+            + ")\n"
+        )
+        tool_cur = HEADER + 'idk_ffx_tool(name = "sample_tool")\n'
+        findings = self._run_case(umbrella_cur, tool_cur)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertEqual(findings[0]["file"], "src/tools/sample/BUILD.bazel")
+        self.assertIn("//src/tools:__pkg__", findings[0]["message"])
+
+    def test_cross_pkg_bridge_dropped_without_repointing_flagged(self):
+        umbrella_cur = (
+            HEADER + 'filegroup(name = "suite_test_data", srcs = [])\n'
+        )
+        tool_cur = (
+            HEADER
+            + "idk_ffx_tool(\n"
+            + '    name = "sample_tool",\n'
+            + '    visibility = ["//src/tools:__pkg__"],\n'
+            + ")\n"
+        )
+        findings = self._run_case(umbrella_cur, tool_cur)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertEqual(findings[0]["file"], "src/tools/BUILD.bazel")
+
+
+class MigrationSanityDroppedSubpackagesTest(unittest.TestCase):
+    def test_preexisting_owner_skip_ancillary_not_flagged_for_subpackages(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/subpkg/BUILD.bazel": HEADER
+                    + 'load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")\n\n'
+                    + 'fx_package(\n    name = "pkg",\n)\n',
+                    "src/dep/BUILD.gn": HEADER
+                    + 'fuchsia_unittest_package("dep-test") {\n'
+                    + '  package_name = "dep-test-gn"\n'
+                    + '  deps = [":dep_bin_test"]\n'
+                    + '  subpackages = ["//src/subpkg:pkg"]\n'
+                    + "}\n\n"
+                    + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n",
+                    "src/dep/BUILD.bazel": HEADER
+                    + 'load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")\n'
+                    + 'load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")\n\n'
+                    + "# @bazel2gn:skip\n"
+                    + "fx_unittest_package(\n"
+                    + '    name = "dep-test",\n'
+                    + "    build_only = True,\n"
+                    + '    unit_tests = [":dep_bin_test"],\n'
+                    + ")\n\n"
+                    + "fx_package(\n"
+                    + '    name = "package",\n'
+                    + '    visibility = ["//src/other:__pkg__"],\n'
+                    + ")\n",
+                    "src/consumer/BUILD.gn": HEADER
+                    + 'source_set("consumer") {\n  sources = ["a.cc"]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/dep/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")\n'
+                + 'load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")\n\n'
+                + "# @bazel2gn:skip\n"
+                + "fx_unittest_package(\n"
+                + '    name = "dep-test",\n'
+                + "    build_only = True,\n"
+                + '    unit_tests = [":dep_bin_test"],\n'
+                + ")\n\n"
+                + "fx_package(\n"
+                + '    name = "package",\n'
+                + '    visibility = ["//src/consumer:__pkg__", "//src/other:__pkg__"],\n'
+                + ")\n",
+            )
+            _write_file(
+                tmpdir,
+                "src/consumer/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "consumer",\n    srcs = ["a.cc"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/consumer/BUILD.gn",
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/consumer",
+                [
+                    "src/consumer/BUILD.gn",
+                    "src/consumer/BUILD.bazel",
+                    "src/dep/BUILD.bazel",
+                ],
+            )
+            dropped = [
+                f
+                for f in findings
+                if f.get("category") == "test_package_subpackages_dropped"
+            ]
+            kept = [
+                f
+                for f in findings
+                if f.get("category") == "preexisting_owner_skip_kept"
+            ]
+            self.assertEqual(dropped, [], findings)
+            self.assertEqual(len(kept), 1, findings)
+
+    def test_new_fx_unittest_package_dropping_subpackages_gets_valid_remediation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/subpkg/BUILD.bazel": HEADER
+                    + 'load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")\n\n'
+                    + 'fx_package(\n    name = "pkg",\n)\n',
+                    "src/app/BUILD.gn": HEADER
+                    + 'fuchsia_unittest_package("app-test") {\n'
+                    + '  deps = [":app_bin_test"]\n'
+                    + '  subpackages = ["//src/subpkg:pkg"]\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/app/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")\n\n'
+                + "fx_unittest_package(\n"
+                + '    name = "app-test",\n'
+                + '    unit_tests = [":app_bin_test"],\n'
+                + ")\n",
+            )
+            _write_file(
+                tmpdir,
+                "src/app/BUILD.gn",
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/app",
+                ["src/app/BUILD.gn", "src/app/BUILD.bazel"],
+            )
+            dropped = [
+                f
+                for f in findings
+                if f.get("category") == "test_package_subpackages_dropped"
+            ]
+            self.assertEqual(len(dropped), 1, findings)
+            rem = str(dropped[0].get("remediation", ""))
+            self.assertIn("does not accept `subpackages`", rem)
+            self.assertIn("fx_package(subpackages =", rem)
+
+    def test_preexisting_blocked_target_above_sentinel_allowed_on_followup(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/unmigrated/BUILD.gn": HEADER
+                    + 'source_set("unmigrated") {\n  sources = [ "u.cc" ]\n}\n',
+                    "third_party/unmig_tp/BUILD.gn": HEADER
+                    + 'source_set("unmig_tp") {\n  sources = [ "tp.cc" ]\n}\n',
+                    "src/demo/BUILD.bazel": HEADER
+                    + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n\n'
+                    + 'fx_cc_library(\n    name = "first",\n    srcs = ["first.cc"],\n)\n',
+                    "src/demo/BUILD.gn": HEADER
+                    + 'source_set("still_blocked") {\n'
+                    + '  sources = [ "b.cc" ]\n'
+                    + '  deps = [ "//src/unmigrated" ]\n'
+                    + "}\n\n"
+                    + 'source_set("tp_blocked") {\n'
+                    + '  sources = [ "tpb.cc" ]\n'
+                    + '  deps = [ "//third_party/unmig_tp" ]\n'
+                    + "}\n\n"
+                    + 'source_set("second") {\n'
+                    + '  sources = [ "second.cc" ]\n'
+                    + "}\n\n"
+                    + 'source_set("also_unblocked") {\n'
+                    + '  sources = [ "third.cc" ]\n'
+                    + "}\n\n"
+                    + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    + 'import("//build/tools/bazel2gn/bazel_migration.gni")\n\n'
+                    + 'source_set("first") {\n  sources = [ "first.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/demo/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "first",\n    srcs = ["first.cc"],\n)\n\n'
+                + 'fx_cc_library(\n    name = "second",\n    srcs = ["second.cc"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/demo/BUILD.gn",
+                HEADER
+                + 'source_set("still_blocked") {\n'
+                + '  sources = [ "b.cc" ]\n'
+                + '  deps = [ "//src/unmigrated" ]\n'
+                + "}\n\n"
+                + 'source_set("tp_blocked") {\n'
+                + '  sources = [ "tpb.cc" ]\n'
+                + '  deps = [ "//third_party/unmig_tp" ]\n'
+                + "}\n\n"
+                + 'source_set("also_unblocked") {\n'
+                + '  sources = [ "third.cc" ]\n'
+                + "}\n\n"
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'import("//build/tools/bazel2gn/bazel_migration.gni")\n\n'
+                + 'source_set("first") {\n  sources = [ "first.cc" ]\n}\n\n'
+                + 'source_set("second") {\n  sources = [ "second.cc" ]\n}\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/demo",
+                ["src/demo/BUILD.gn", "src/demo/BUILD.bazel"],
+            )
+            dup_msgs = [
+                f["message"]
+                for f in findings
+                if f.get("category") == "duplicate_target_above_sentinel"
+            ]
+            kept_info = [
+                f
+                for f in findings
+                if f.get("category")
+                == "preexisting_blocked_target_kept_above_sentinel"
+            ]
+            self.assertEqual(len(dup_msgs), 1, findings)
+            self.assertIn("also_unblocked", dup_msgs[0], findings)
+            self.assertEqual(len(kept_info), 2, findings)
+            self.assertTrue(
+                all(f.get("severity") == "INFO" for f in kept_info), kept_info
+            )
+
+    def test_new_partial_migration_with_blocked_target_still_rejected(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/unmigrated/BUILD.gn": HEADER
+                    + 'source_set("unmigrated") {\n  sources = [ "u.cc" ]\n}\n',
+                    "src/fresh/BUILD.gn": HEADER
+                    + 'source_set("blocked") {\n'
+                    + '  sources = [ "b.cc" ]\n'
+                    + '  deps = [ "//src/unmigrated" ]\n'
+                    + "}\n\n"
+                    + 'source_set("ready") {\n'
+                    + '  sources = [ "r.cc" ]\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/fresh/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "ready",\n    srcs = ["r.cc"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/fresh/BUILD.gn",
+                HEADER
+                + 'source_set("blocked") {\n'
+                + '  sources = [ "b.cc" ]\n'
+                + '  deps = [ "//src/unmigrated" ]\n'
+                + "}\n\n"
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'import("//build/tools/bazel2gn/bazel_migration.gni")\n\n'
+                + 'source_set("ready") {\n  sources = [ "r.cc" ]\n}\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/fresh",
+                ["src/fresh/BUILD.gn", "src/fresh/BUILD.bazel"],
+            )
+            dup_hits = [
+                f
+                for f in findings
+                if f.get("category") == "duplicate_target_above_sentinel"
+            ]
+            self.assertEqual(len(dup_hits), 1, findings)
+            self.assertIn("blocked", dup_hits[0]["message"], findings)
+
+
+class MigrationSanityManualIftttAndKernelSentinelTest(unittest.TestCase):
+    def test_ancillary_preexisting_manual_ifttt_pkg_not_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/app/BUILD.gn": HEADER
+                    + 'executable("app") {\n  sources = [ "main.cc" ]\n}\n',
+                    "src/lib/core/BUILD.gn": HEADER
+                    + "# LINT.IfChange\n"
+                    + 'zx_library("core") {\n'
+                    + '  sdk_headers = [ "lib/core/a.h" ]\n'
+                    + "  if (is_fuchsia && !is_kernel) {\n"
+                    + '    sdk_headers += [ "lib/core/b.h" ]\n'
+                    + "  }\n"
+                    + "}\n"
+                    + "# LINT.ThenChange(BUILD.bazel)\n",
+                    "src/lib/core/BUILD.bazel": HEADER
+                    + 'load("//build/bazel/rules/idk:idk_cc_source_library.bzl", '
+                    + '"idk_cc_source_library_zx")\n'
+                    + "# LINT.IfChange\n"
+                    + "idk_cc_source_library_zx(\n"
+                    + '    name = "core",\n'
+                    + '    hdrs = ["include/lib/core/a.h"] + select({\n'
+                    + '        "@platforms//os:fuchsia": ["include/lib/core/b.h"],\n'
+                    + '        "//conditions:default": [],\n'
+                    + "    }),\n"
+                    + ")\n"
+                    + "# LINT.ThenChange(BUILD.gn)\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/lib/core/BUILD.gn",
+                HEADER
+                + "# LINT.IfChange\n"
+                + 'zx_library("core") {\n'
+                + "  sdk_headers = [\n"
+                + '    "lib/core/a.h",\n'
+                + '    "lib/core/b.h",\n'
+                + "  ]\n"
+                + "  if (is_fuchsia && !is_kernel) {\n"
+                + '    sources = [ "b.cc" ]\n'
+                + "  }\n"
+                + "}\n"
+                + "# LINT.ThenChange(BUILD.bazel)\n",
+            )
+            _write_file(
+                tmpdir,
+                "src/lib/core/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/idk:idk_cc_source_library.bzl", '
+                + '"idk_cc_source_library_zx")\n'
+                + "# LINT.IfChange\n"
+                + "idk_cc_source_library_zx(\n"
+                + '    name = "core",\n'
+                + '    hdrs = ["include/lib/core/a.h", "include/lib/core/b.h"],\n'
+                + ")\n"
+                + "# LINT.ThenChange(BUILD.gn)\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/app",
+                ["src/lib/core/BUILD.gn", "src/lib/core/BUILD.bazel"],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn("missing_bazel2gn_sentinel", cats, findings)
+            self.assertNotIn(
+                "missing_ifttt_on_skipped_kernel_target", cats, findings
+            )
+
+    def test_ancillary_non_kernel_preexisting_ifttt_pkg_not_flagged(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/app/BUILD.gn": HEADER
+                    + 'executable("app") {\n  sources = [ "main.cc" ]\n}\n',
+                    "src/lib/manual/BUILD.gn": HEADER
+                    + "# LINT.IfChange\n"
+                    + 'static_library("manual") {\n'
+                    + '  sources = [ "a.cc" ]\n'
+                    + "}\n"
+                    + "# LINT.ThenChange(BUILD.bazel)\n",
+                    "src/lib/manual/BUILD.bazel": HEADER
+                    + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", '
+                    + '"fx_cc_library")\n'
+                    + "# LINT.IfChange\n"
+                    + "fx_cc_library(\n"
+                    + '    name = "manual",\n'
+                    + '    srcs = ["a.cc"],\n'
+                    + ")\n"
+                    + "# LINT.ThenChange(BUILD.gn)\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/lib/manual/BUILD.gn",
+                HEADER
+                + "# LINT.IfChange\n"
+                + 'static_library("manual") {\n'
+                + '  sources = [ "a.cc", "b.cc" ]\n'
+                + "}\n"
+                + "# LINT.ThenChange(BUILD.bazel)\n",
+            )
+            _write_file(
+                tmpdir,
+                "src/lib/manual/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", '
+                + '"fx_cc_library")\n'
+                + "# LINT.IfChange\n"
+                + "fx_cc_library(\n"
+                + '    name = "manual",\n'
+                + '    srcs = ["a.cc", "b.cc"],\n'
+                + ")\n"
+                + "# LINT.ThenChange(BUILD.gn)\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/app",
+                ["src/lib/manual/BUILD.gn", "src/lib/manual/BUILD.bazel"],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn("missing_bazel2gn_sentinel", cats, findings)
+
+    def test_target_pkg_is_kernel_without_ifttt_requires_ifttt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/lib/klib/BUILD.gn": HEADER
+                    + 'zx_library("klib") {\n'
+                    + "  if (is_fuchsia && !is_kernel) {\n"
+                    + '    sources = [ "a.cc" ]\n'
+                    + "  }\n"
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/lib/klib/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/idk:idk_cc_source_library.bzl", '
+                + '"idk_cc_source_library_zx")\n'
+                + 'idk_cc_source_library_zx(name = "klib", srcs = ["a.cc"])\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir, base, "src/lib/klib", ["src/lib/klib/BUILD.bazel"]
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn("missing_bazel2gn_sentinel", cats, findings)
+            self.assertIn(
+                "missing_ifttt_on_skipped_kernel_target", cats, findings
+            )
+
+    def test_target_pkg_normal_target_still_flags_missing_sentinel(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/lib/normal/BUILD.gn": HEADER
+                    + 'source_set("normal") {\n  sources = [ "a.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/lib/normal/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", '
+                + '"fx_cc_library")\n'
+                + "# LINT.IfChange\n"
+                + 'fx_cc_library(name = "normal", srcs = ["a.cc"])\n'
+                + "# LINT.ThenChange(BUILD.gn)\n",
+            )
+            _write_file(
+                tmpdir,
+                "src/lib/normal/BUILD.gn",
+                HEADER
+                + "# LINT.IfChange\n"
+                + 'source_set("normal") {\n  sources = [ "a.cc" ]\n}\n'
+                + "# LINT.ThenChange(BUILD.bazel)\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/lib/normal",
+                ["src/lib/normal/BUILD.gn", "src/lib/normal/BUILD.bazel"],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertIn("missing_bazel2gn_sentinel", cats, findings)
 
 
 if __name__ == "__main__":

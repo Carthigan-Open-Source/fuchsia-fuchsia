@@ -554,6 +554,134 @@ class BuildVerificationTest(unittest.TestCase):
         self.assertIn("build_failure_gn_build", cats, out)
         self.assertNotIn("preexisting_failure_gn_build", cats, out)
 
+    def _run_gn_action_failure_with_fx_ninja(
+        self, ninja_inputs: list[str]
+    ) -> list[dict[str, str]]:
+        """Runs build_verification.sh when fx build fails on a general GN ACTION and
+        ninja is absent from PATH, requiring `fx --dir ... ninja -C <abs_build_dir>`.
+        """
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "builder"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            build_dir = repo / "out" / "default"
+            build_dir.mkdir(parents=True)
+            (build_dir / "build.ninja").write_text("# stub\n", encoding="utf-8")
+            (repo / ".fx-build-dir").write_text(
+                "out/default\n", encoding="utf-8"
+            )
+            inputs_txt = "\\n".join(ninja_inputs)
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n"
+                'if [[ "$1" == build ]]; then\n'
+                "  echo '[7/10] ACTION //pkg/other:gen_cfg(//build/toolchain/fuchsia:x64)'\n"
+                "  echo 'FAILED: [code=1] gen/pkg/other/out.json5'\n"
+                "  echo 'python3 ../../pkg/other/gen.py --output gen/pkg/other/out.json5'\n"
+                "  echo 'Error: validation failed in ../../pkg/other/input.json5'\n"
+                "  exit 1\n"
+                "fi\n"
+                'if [[ "$1" == --dir && "$3" == ninja ]]; then\n'
+                f'  if [[ "$4" != -C || "$5" != "{build_dir}" ]]; then\n'
+                "    echo \"ninja: error: loading 'build.ninja': No such file or directory\" >&2\n"
+                "    exit 1\n"
+                "  fi\n"
+                '  if [[ "$6" == -t && "$7" == inputs && "$8" == gen/pkg/other/out.json5 ]]; then\n'
+                f'    printf "{inputs_txt}\\n"\n'
+                "    exit 0\n"
+                "  fi\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "BUILD.gn").write_text(
+                'source_set("foo") {}\n', encoding="utf-8"
+            )
+            (repo / "pkg" / "other").mkdir(parents=True)
+            (repo / "pkg" / "other" / "BUILD.gn").write_text(
+                'action("gen_cfg") {}\n', encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+
+            (repo / "src" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "foo", srcs = ["foo.cc"])\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "foo.cc").write_text(
+                "int main() { return 0; }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src\n\n"
+                    "Bazel-Migration-Target: //src:foo\n"
+                    "Test: fx bazel build --config=fuchsia_platform @//src:foo\n"
+                    "Change-Id: I1234567890abcdef1234567890abcdef12345682\n",
+                ],
+                cwd=repo,
+                check=True,
+            )
+            path_no_ninja = os.pathsep.join(
+                d
+                for d in os.environ.get("PATH", "").split(os.pathsep)
+                if d and not os.path.isfile(os.path.join(d, "ninja"))
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PATH": path_no_ninja,
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "src",
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_BUILD_NO_REUSE": "1",
+            }
+            return json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+
+    def test_unrelated_gn_action_failure_uses_fx_ninja_dash_c(self) -> None:
+        out = self._run_gn_action_failure_with_fx_ninja(
+            ["../../pkg/other/input.json5", "../../third_party/other/reg.pb"]
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("preexisting_failure_gn_build", cats, out)
+        self.assertNotIn("build_failure_gn_build", cats, out)
+
+    def test_related_gn_action_failure_stays_error(self) -> None:
+        out = self._run_gn_action_failure_with_fx_ninja(
+            ["../../pkg/other/input.json5", "../../src/foo.cc"]
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("build_failure_gn_build", cats, out)
+        self.assertNotIn("preexisting_failure_gn_build", cats, out)
+
     def test_nested_repo_shac_check_runs_fx_lint_from_git_root(self) -> None:
         script = _CHECKS_DIR / "build_verification.sh"
         with tempfile.TemporaryDirectory() as tmp:
@@ -1422,6 +1550,188 @@ class BuildVerificationTest(unittest.TestCase):
             self.assertIn("//src:manual_cc_test", logged)
             self.assertNotIn("//src:custom_env_test", logged)
             self.assertNotIn("//src:manual_test", logged)
+
+    def _run_credhelper_case(
+        self,
+        fx_script: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        """Runs build_verification.sh with a custom fake `fx` recording invocations."""
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "builder"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            call_log = repo / "fx_calls.log"
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n" f'echo "$*" >> "{call_log}"\n' f"{fx_script}\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "BUILD.gn").write_text(
+                'source_set("foo") {}\n', encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+
+            (repo / "src" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "foo", srcs = ["foo.cc"])\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "foo.cc").write_text(
+                "int main() { return 0; }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src\n\n"
+                    "Bazel-Migration-Target: //src:foo\n"
+                    "Test: fx bazel build --config=fuchsia_platform @//src:foo\n"
+                    "Change-Id: I1234567890abcdef1234567890abcdef12345683\n",
+                ],
+                cwd=repo,
+                check=True,
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "src",
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_BUILD_NO_REUSE": "1",
+                "PLANTER_CREDHELPER_RETRY_DELAY": "0",
+            }
+            if extra_env:
+                run_env.update(extra_env)
+            out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            calls = (
+                call_log.read_text(encoding="utf-8").splitlines()
+                if call_log.exists()
+                else []
+            )
+            return out, calls
+
+    def test_transient_credhelper_timeout_retries_and_succeeds(self) -> None:
+        fx_script = (
+            'if [[ "$1" == build ]]; then\n'
+            '  count_file="$(dirname "$0")/build_attempts"\n'
+            '  n=$(cat "$count_file" 2>/dev/null || echo 0)\n'
+            "  n=$((n + 1))\n"
+            '  echo "$n" > "$count_file"\n'
+            '  if [[ "$n" -eq 1 ]]; then\n'
+            '    echo "ERROR: Unable to write all BEP events to file due to '
+            "'com.google.devtools.build.lib.remote.common.RemoteExecutionCapabilitiesException: "
+            "com.google.devtools.build.lib.authandtls.credentialhelper.CredentialHelperException: "
+            "Failed to get credentials for "
+            "https://remotebuildexecution.googleapis.com/build.bazel.remote.execution.v2.Capabilities "
+            "from helper /usr/bin/credhelper: process timed out'\"\n"
+            "    exit 1\n"
+            "  fi\n"
+            "fi\n"
+            "exit 0"
+        )
+        out, calls = self._run_credhelper_case(fx_script)
+        blocking = [f for f in out if f.get("severity") in ("ERROR", "WARNING")]
+        self.assertEqual(blocking, [], out)
+        build_calls = [
+            c for c in calls if c == "build" or c.startswith("build ")
+        ]
+        self.assertEqual(len(build_calls), 2, calls)
+
+    def test_persistent_credhelper_timeout_emits_rbe_auth_error(self) -> None:
+        fx_script = (
+            'if [[ "$1" == build ]]; then\n'
+            '  echo "ERROR: RemoteExecutionCapabilitiesException: '
+            "CredentialHelperException: Failed to get credentials for "
+            "'https://remotebuildexecution.googleapis.com/build.bazel.remote.execution.v2.Capabilities' "
+            "from helper '/usr/bin/credhelper': process timed out\"\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 0"
+        )
+        out, calls = self._run_credhelper_case(
+            fx_script, extra_env={"PLANTER_CREDHELPER_RETRIES": "2"}
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("rbe_auth_error", cats, out)
+        self.assertNotIn("build_failure_gn_build", cats, out)
+        rbe_msgs = [
+            f["message"] for f in out if f["category"] == "rbe_auth_error"
+        ]
+        self.assertTrue(
+            any("after 2 retry attempt(s)" in m for m in rbe_msgs), rbe_msgs
+        )
+        build_calls = [
+            c for c in calls if c == "build" or c.startswith("build ")
+        ]
+        self.assertEqual(len(build_calls), 3, calls)
+        self.assertTrue(any(c.startswith("lint") for c in calls), calls)
+        self.assertFalse(any(c.startswith("bazel") for c in calls), calls)
+
+    def test_non_timeout_credhelper_error_skips_retries_and_emits_rbe_auth_error(
+        self,
+    ) -> None:
+        fx_script = (
+            'if [[ "$1" == build ]]; then\n'
+            '  echo "ERROR: CredentialHelperException: Failed to get credentials for '
+            "'https://remotebuildexecution.googleapis.com/v2' "
+            "from helper '/usr/bin/credhelper': exited with code 1\"\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 0"
+        )
+        out, calls = self._run_credhelper_case(
+            fx_script, extra_env={"PLANTER_CREDHELPER_RETRIES": "2"}
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("rbe_auth_error", cats, out)
+        self.assertNotIn("build_failure_gn_build", cats, out)
+        build_calls = [
+            c for c in calls if c == "build" or c.startswith("build ")
+        ]
+        self.assertEqual(len(build_calls), 1, calls)
+
+    def test_shac_check_mentioning_credhelper_stays_shac_failure(self) -> None:
+        fx_script = (
+            'if [[ "$1" == lint ]]; then\n'
+            '  echo "[format/error] src/BUILD.bazel(1): CredentialHelperException: '
+            "Failed to get credentials for 'https://example.test' from helper "
+            "'/usr/bin/credhelper': process timed out\"\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 0"
+        )
+        out, _ = self._run_credhelper_case(fx_script)
+        cats = {f["category"] for f in out}
+        self.assertIn("build_failure_shac_check", cats, out)
+        self.assertNotIn("rbe_auth_error", cats, out)
 
 
 if __name__ == "__main__":

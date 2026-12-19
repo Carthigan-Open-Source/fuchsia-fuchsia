@@ -1329,7 +1329,54 @@ else:
         head_commit = git(["rev-parse", "--verify", "HEAD^{commit}"]).strip()
         if head_commit != base_commit:
             commit_msg = git(["log", "-1", "--format=%B", "HEAD"])
-    except (OSError, subprocess.CalledProcessError):
+        elif os.path.isdir(os.path.join(workdir, ".jj")):
+            # In a jj colocated checkout, git HEAD stays at @- while @ holds the
+            # working-copy description once described.
+            jj_id = subprocess.run(
+                [
+                    "jj",
+                    "--no-pager",
+                    "--ignore-working-copy",
+                    "-R",
+                    workdir,
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    "@",
+                    "-T",
+                    "commit_id",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            at_id = jj_id.stdout.strip() if jj_id.returncode == 0 else ""
+            if at_id and at_id != base_commit:
+                jj_desc = subprocess.run(
+                    [
+                        "jj",
+                        "--no-pager",
+                        "--ignore-working-copy",
+                        "-R",
+                        workdir,
+                        "log",
+                        "--no-graph",
+                        "-r",
+                        "@",
+                        "-T",
+                        "description",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if jj_desc.returncode == 0:
+                    commit_msg = jj_desc.stdout
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         commit_msg = ""
 
 jiri_digest = file_digest(os.path.join(workdir, ".jiri_root", "update_history", "latest"))

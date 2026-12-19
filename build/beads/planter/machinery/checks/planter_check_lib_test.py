@@ -592,6 +592,24 @@ class RdepsLibAndScriptsTest(unittest.TestCase):
             ["//:__subpackages__"],
         )
 
+        # Non-library production rules (e.g. binaries, components, packages) do
+        # not infer //:__subpackages__ solely from test/benchmark caller paths.
+        self.assertTrue(rl.is_non_library_target_rule("fx_cc_binary"))
+        self.assertTrue(rl.is_non_library_target_rule("fx_component"))
+        self.assertTrue(rl.is_non_library_target_rule("fx_package"))
+        self.assertFalse(rl.is_non_library_target_rule("fx_cc_library"))
+        non_lib_vis = rl.recommend_visibility(
+            test_callers,
+            "src/lib/helper",
+            target_name="helper_bin",
+            allow_test_bench_rdep_inference=False,
+        )
+        self.assertNotIn("//:__subpackages__", non_lib_vis)
+        self.assertEqual(
+            non_lib_vis,
+            rl.recommend_narrow_visibility(test_callers, "src/lib/helper"),
+        )
+
     def test_find_rdeps_and_visibility_audit_integration(self):
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         tools_dir = os.path.abspath(os.path.join(checks_dir, "..", "tools"))
@@ -6996,6 +7014,848 @@ class BazelTestPatternTest(unittest.TestCase):
                     repo_prefix="subrepos/acme",
                 )
             )
+
+    def test_expand_gn_local_label_refs_template_and_scope_foreach(self):
+        gn_src = textwrap.dedent(
+            """\
+            alpha_label = "alpha"
+            beta_label = "beta"
+            unused_label = "unused"
+            dead_ref = ":demo_${unused_label}_test"
+
+            template("unused_tmpl") {
+              fuchsia_unittest_component(target_name) {
+                deps = [ ":demo_unused_test" ]
+              }
+            }
+
+            template("demo_test_component") {
+              comp_label = target_name
+              _comp_name = invoker.component_name
+              test_target = ":demo_${comp_label}_test"
+              if (defined(invoker.expects_path)) {
+                fuchsia_test_component_with_expectations("${_comp_name}_component") {
+                  deps = [ test_target ]
+                  expectations = rebase_path(invoker.expects_path)
+                }
+              } else {
+                fuchsia_unittest_component("${_comp_name}_component") {
+                  deps = [ test_target ]
+                  if (defined(invoker.extra_dep)) {
+                    deps += [ invoker.extra_dep ]
+                  }
+                }
+              }
+            }
+
+            demo_tests = [
+              {
+                label = alpha_label
+                expects = true
+              },
+              {
+                label = beta_label
+                extra_dep = ":extra_includes"
+              },
+            ]
+
+            comp_names = []
+            foreach(item, demo_tests) {
+              _name = "demo_${item.label}_test"
+              demo_test_component(item.label) {
+                component_name = _name
+                if (defined(item.expects) && item.expects) {
+                  expects_path = "expects/${item.label}.json5"
+                }
+                if (defined(item.extra_dep)) {
+                  extra_dep = item.extra_dep
+                }
+              }
+              comp_names += [ _name ]
+            }
+
+            fuchsia_test_package("demo-tests") {
+              visibility = [ ":demo_vis_only_test" ]
+              assert_no_deps = [ ":demo_forbidden_test" ]
+              test_components = []
+              foreach(c, comp_names) {
+                test_components += [ ":${c}_component" ]
+              }
+              deps = [ "//src/demo/pkg:explicit_pkg_dep($host_toolchain)" ]
+              deps -= [ ":demo_subtracted_test" ]
+            }
+            """
+        )
+        refs = pcl.expand_gn_local_label_refs(gn_src, pkg_dir="src/demo/pkg")
+        self.assertIn("demo_alpha_test", refs)
+        self.assertIn("demo_beta_test", refs)
+        self.assertIn("extra_includes", refs)
+        self.assertIn("demo_alpha_test_component", refs)
+        self.assertIn("demo_beta_test_component", refs)
+        self.assertIn("explicit_pkg_dep", refs)
+        self.assertNotIn("demo_unused_test", refs)
+        self.assertNotIn("demo_vis_only_test", refs)
+        self.assertNotIn("demo_forbidden_test", refs)
+        self.assertNotIn("demo_subtracted_test", refs)
+        self.assertNotIn("demo-tests", refs)
+
+    def test_expand_gn_local_label_refs_same_pkg_gni_and_forward_vars(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg = os.path.join(tmpdir, "src/demo/pkg")
+            os.makedirs(pkg)
+            with open(
+                os.path.join(pkg, "helpers.gni"), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    textwrap.dedent(
+                        """\
+                        shared_items = [ "one", "two" ]
+                        template("wrap_unit") {
+                          fuchsia_unittest_component("${target_name}_comp") {
+                            forward_variables_from(invoker, [ "deps" ])
+                          }
+                        }
+                        """
+                    )
+                )
+            gn_src = textwrap.dedent(
+                """\
+                import("helpers.gni")
+                foreach(it, shared_items) {
+                  wrap_unit(it) {
+                    deps = [ ":mod_${it}_test" ]
+                  }
+                }
+                """
+            )
+            refs = pcl.expand_gn_local_label_refs(
+                gn_src, pkg_dir="src/demo/pkg", workdir=tmpdir
+            )
+            self.assertEqual(refs, {"mod_one_test", "mod_two_test"})
+
+    def test_cq_reachability_interpolated_pre_sentinel_template_ref(self):
+        script = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "cq_reachability.sh"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def write(rel, content):
+                full = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test.local"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+            write("build/bazel/rules/testing/fx_test.bzl", "")
+            write("build/bazel/bazel_test_suite.gni", "# exclude_tests\n")
+            write(
+                "src/demo/BUILD.gn",
+                """\
+                group("tests") {
+                  testonly = true
+                  deps = [ "pkg:tests" ]
+                }
+                """,
+            )
+            write(
+                "src/demo/pkg/BUILD.gn",
+                """\
+                group("tests") {
+                  testonly = true
+                }
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-qm", "init"], check=True
+            )
+
+            write(
+                "src/demo/pkg/BUILD.bazel",
+                """\
+                load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+                fx_cc_test_binary(
+                    name = "demo_wired_test",
+                    srcs = ["wired_test.cc"],
+                )
+
+                fx_cc_test_binary(
+                    name = "demo_orphan_test",
+                    srcs = ["orphan_test.cc"],
+                )
+                """,
+            )
+            write(
+                "src/demo/pkg/BUILD.gn",
+                """\
+                wired_label = "wired"
+
+                template("demo_comp") {
+                  test_target = ":demo_${target_name}_test"
+                  fuchsia_unittest_component("${target_name}_component") {
+                    deps = [ test_target ]
+                  }
+                }
+
+                items = [
+                  {
+                    label = wired_label
+                  },
+                ]
+
+                foreach(it, items) {
+                  demo_comp(it.label) {
+                  }
+                }
+
+                group("tests") {
+                  testonly = true
+                  deps = [ ":wired_component" ]
+                }
+
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                cc_test_executable("demo_wired_test") {
+                  sources = [ "wired_test.cc" ]
+                }
+                cc_test_executable("demo_orphan_test") {
+                  sources = [ "orphan_test.cc" ]
+                }
+                """,
+            )
+            env = dict(os.environ)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+            env.pop("PLANTER_CHANGE_BASE", None)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/demo/pkg"
+            env["PLANTER_TARGET_DIRS"] = "src/demo/pkg"
+            env["PLANTER_SKIP_BUILD"] = "1"
+            res = subprocess.run(
+                ["bash", script],
+                cwd=tmpdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            found = [
+                f
+                for f in json.loads(res.stdout)
+                if f["category"] == "orphaned_test_target"
+            ]
+            self.assertEqual(
+                [f["message"].split("'")[1] for f in found],
+                [":demo_orphan_test"],
+            )
+
+    def test_gni_template_injected_target_allows_subpackages_visibility(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+            with open(os.path.join(tmpdir, ".gitignore"), "w") as f:
+                f.write("/vendor/\n")
+            pkg_dir = os.path.join(tmpdir, "src/example/service")
+            consumer_dir = os.path.join(tmpdir, "src/consumer")
+            os.makedirs(pkg_dir)
+            os.makedirs(consumer_dir)
+            with open(os.path.join(pkg_dir, "package.gni"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        template("_private_only") {
+                          group(target_name) {
+                            deps = [ "//src/example/service:private_tmpl_dep" ]
+                          }
+                        }
+
+                        template("service_package") {
+                          fuchsia_package(target_name) {
+                            deps = [
+                              "//src/example/service:pkg_config",
+                              "//src/example/service:narrow_orig",
+                            ]
+                            deps -= [ "//src/example/service:removed_dep" ]
+                          }
+                        }
+                        """
+                    )
+                )
+            with open(os.path.join(pkg_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        fuchsia_component("pkg_config") {
+                          manifest = "meta/pkg_config.cml"
+                        }
+                        source_set("unreferenced_lib") {}
+                        source_set("private_tmpl_dep") {}
+                        source_set("removed_dep") {}
+                        source_set("vendor_tmpl_dep") {}
+                        source_set("narrow_orig") {
+                          visibility = [ "//src/consumer:*" ]
+                        }
+                        """
+                    )
+                )
+            with open(os.path.join(consumer_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        import("//src/example/service/package.gni")
+                        service_package("app") {}
+                        """
+                    )
+                )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "base"], check=True
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "update-ref",
+                    "refs/remotes/origin/main",
+                    "HEAD",
+                ],
+                check=True,
+            )
+
+            vg = os.path.join(tmpdir, rl.VG_ROOT)
+            os.makedirs(os.path.join(vg, "tmpl"))
+            subprocess.run(["git", "init", "-q", vg], check=True)
+            with open(os.path.join(vg, "tmpl/pkg.gni"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        template("vendor_pkg") {
+                          group(target_name) {
+                            deps = [ "//src/example/service:vendor_tmpl_dep" ]
+                          }
+                        }
+                        """
+                    )
+                )
+
+            with open(os.path.join(pkg_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                        fuchsia_component("pkg_config") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("unreferenced_lib") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("private_tmpl_dep") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("removed_dep") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("vendor_tmpl_dep") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("narrow_orig") {
+                          visibility = [ "//*" ]
+                        }
+                        """
+                    )
+                )
+            with open(os.path.join(pkg_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+                        load("//build/bazel/rules/components:fx_component.bzl", "fx_component")
+
+                        fx_component(
+                            name = "pkg_config",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "unreferenced_lib",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "private_tmpl_dep",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "removed_dep",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "vendor_tmpl_dep",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "narrow_orig",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        """
+                    )
+                )
+
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/example/service"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            va_out = subprocess.check_output([vis_audit_sh], env=env, text=True)
+            findings = json.loads(va_out)
+            disguised_targets = sorted(
+                re.search(r"Target '([^']+)'", f["message"]).group(1)
+                for f in findings
+                if f.get("category") == "disguised_public_visibility"
+            )
+            self.assertEqual(
+                disguised_targets,
+                [
+                    "narrow_orig",
+                    "private_tmpl_dep",
+                    "removed_dep",
+                    "unreferenced_lib",
+                    "vendor_tmpl_dep",
+                ],
+                findings,
+            )
+
+            # Keeping narrow visibility on pkg_config must remain valid (not forced wide).
+            with open(os.path.join(pkg_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        load("//build/bazel/rules/components:fx_component.bzl", "fx_component")
+
+                        fx_component(
+                            name = "pkg_config",
+                            visibility = ["//src/consumer:__pkg__"],
+                        )
+                        """
+                    )
+                )
+            va_out_narrow = subprocess.check_output(
+                [vis_audit_sh], env=env, text=True
+            )
+            narrow_errors = [
+                f
+                for f in json.loads(va_out_narrow)
+                if f.get("severity", "").lower() != "info"
+            ]
+            self.assertEqual(narrow_errors, [], narrow_errors)
+
+    def test_gn_format_stale_prebuilt_downgrades_to_info_when_pinned_passes(
+        self,
+    ):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        gn_format_sh = os.path.join(checks_dir, "gn_format.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            iso_tmp = os.path.join(tmpdir, "iso_tmp")
+            os.makedirs(iso_tmp, exist_ok=True)
+            repo = os.path.join(tmpdir, "repo")
+            os.makedirs(repo, exist_ok=True)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(rel, content, executable=False):
+                full = os.path.join(repo, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                if executable:
+                    os.chmod(full, 0o755)
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+            write(".gitignore", "/prebuilt/\n/.jiri_root/\n")
+            write(
+                "manifests/jiri.lock",
+                json.dumps(
+                    [
+                        {
+                            "package": "gn/gn/linux-amd64",
+                            "version": "git_revision:2222222222223333333333334444444444445555",
+                        }
+                    ]
+                )
+                + "\n",
+            )
+            write("src/pkg/BUILD.gn", 'group("pkg") {\n  deps = []\n}\n')
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+            base_rev = git("rev-parse", "HEAD")
+
+            # Local GN prebuilt is stale relative to manifests/jiri.lock.
+            write(
+                os.path.join(
+                    "prebuilt", "third_party", "gn", "linux-x64", "gn"
+                ),
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "if '--version' in sys.argv:\n"
+                    "    print('2673 (111111111111)')\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(0)\n"
+                ),
+                executable=True,
+            )
+            write("src/pkg/BUILD.gn", 'group("pkg") {\n  deps = [ ":a" ]\n}\n')
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env = dict(
+                base_env,
+                TMPDIR=iso_tmp,
+                PLANTER_WORKDIR=repo,
+                PLANTER_TARGET_DIR="src/pkg",
+                PLANTER_TARGET_DIRS="src/pkg",
+                PLANTER_CHANGE_BASE=base_rev,
+            )
+
+            # (1) CIPD export succeeds with pinned GN passing `format --dry-run`
+            # -> `stale_gn_prebuilt` is non-blocking INFO and no error is emitted.
+            write(
+                ".jiri_root/bin/cipd",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    "root = sys.argv[sys.argv.index('-root') + 1]\n"
+                    "gn_path = os.path.join(root, 'gn')\n"
+                    "with open(gn_path, 'w') as f:\n"
+                    "    f.write('#!/usr/bin/env python3\\n')\n"
+                    "    f.write('import sys\\n')\n"
+                    "    f.write(\"if '--version' in sys.argv: print('2674 (222222222222)'); sys.exit(0)\\n\")\n"
+                    "    f.write('sys.exit(0)\\n')\n"
+                    "os.chmod(gn_path, 0o755)\n"
+                ),
+                executable=True,
+            )
+            out_clean = json.loads(
+                subprocess.check_output(
+                    ["bash", gn_format_sh], env=env, text=True
+                )
+            )
+            self.assertEqual(len(out_clean), 1, out_clean)
+            self.assertEqual(out_clean[0]["category"], "stale_gn_prebuilt")
+            self.assertEqual(out_clean[0]["severity"], "info")
+
+            # (2) Pinned GN reports formatting drift (exit 2)
+            # -> both `stale_gn_prebuilt` and `gn_format` are blocking ERRORs.
+            iso_tmp_drift = os.path.join(tmpdir, "iso_tmp_drift")
+            os.makedirs(iso_tmp_drift, exist_ok=True)
+            write(
+                ".jiri_root/bin/cipd",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    "root = sys.argv[sys.argv.index('-root') + 1]\n"
+                    "gn_path = os.path.join(root, 'gn')\n"
+                    "with open(gn_path, 'w') as f:\n"
+                    "    f.write('#!/usr/bin/env python3\\n')\n"
+                    "    f.write('import sys\\n')\n"
+                    "    f.write(\"if '--version' in sys.argv: print('2674 (222222222222)'); sys.exit(0)\\n\")\n"
+                    "    f.write(\"if 'format' in sys.argv: sys.exit(2)\\n\")\n"
+                    "    f.write('sys.exit(0)\\n')\n"
+                    "os.chmod(gn_path, 0o755)\n"
+                ),
+                executable=True,
+            )
+            out_drift = json.loads(
+                subprocess.check_output(
+                    ["bash", gn_format_sh],
+                    env=dict(env, TMPDIR=iso_tmp_drift),
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "stale_gn_prebuilt"
+                    and f["severity"] == "error"
+                    for f in out_drift
+                ),
+                out_drift,
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "gn_format" and f["severity"] == "error"
+                    for f in out_drift
+                ),
+                out_drift,
+            )
+
+            # (3) CIPD export fails even though stale local GN exits 0
+            # -> `stale_gn_prebuilt` stays a blocking ERROR because pinned GN
+            # could not be verified.
+            iso_tmp_fail = os.path.join(tmpdir, "iso_tmp_fail")
+            os.makedirs(iso_tmp_fail, exist_ok=True)
+            write(
+                ".jiri_root/bin/cipd",
+                "#!/usr/bin/env bash\nexit 1\n",
+                executable=True,
+            )
+            out_unverified = json.loads(
+                subprocess.check_output(
+                    ["bash", gn_format_sh],
+                    env=dict(env, TMPDIR=iso_tmp_fail),
+                    text=True,
+                )
+            )
+            self.assertEqual(len(out_unverified), 1, out_unverified)
+            self.assertEqual(out_unverified[0]["category"], "stale_gn_prebuilt")
+            self.assertEqual(out_unverified[0]["severity"], "error")
+
+    def test_orig_gn_visibility_local_vars_and_templates(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", tmpdir, *args], text=True
+                ).strip()
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+
+            write(
+                "zircon/system/ulib/demo/rust/ffi/BUILD.gn",
+                '_base_vis = [ ":*", "//zircon/system/ulib/demo:*" ]\n'
+                '_visibility = _base_vis + [ "//zircon/system/ulib/demo/alt:*" ]\n'
+                '_wildcard_vis = [ "*" ]\n'
+                'template("local_restricted") {\n'
+                "  source_set(target_name) {\n"
+                "    visibility = _visibility\n"
+                "  }\n"
+                "}\n"
+                'template("local_passthrough") {\n'
+                "  source_set(target_name) {\n"
+                "    if (defined(invoker.visibility)) {\n"
+                "      visibility = invoker.visibility\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+                'source_set("ffi") {\n'
+                '  public = [ "ffi.h" ]\n'
+                "  visibility = _visibility\n"
+                "}\n"
+                'source_set("extended") {\n'
+                "  visibility = _base_vis\n"
+                "  if (is_fuchsia) {\n"
+                '    visibility += [ "//zircon/system/ulib/demo/extra:*" ]\n'
+                "  }\n"
+                "}\n"
+                'source_set("imported_restricted") {\n'
+                "  visibility = some_imported_visibility\n"
+                "}\n"
+                'source_set("wildcard_via_var") {\n'
+                "  visibility = _wildcard_vis\n"
+                "}\n"
+                'local_restricted("via_tmpl_restricted") {\n'
+                '  sources = [ "a.cc" ]\n'
+                "}\n"
+                'local_passthrough("via_tmpl_open") {\n'
+                '  sources = [ "b.cc" ]\n'
+                "}\n"
+                'source_set("default_open") {\n'
+                '  sources = [ "c.cc" ]\n'
+                "}\n",
+            )
+            write(
+                "zircon/system/ulib/demo/file_vis/BUILD.gn",
+                'visibility = [ ":*" ]\n'
+                'source_set("inherits_file_vis") {\n'
+                '  sources = [ "a.cc" ]\n'
+                "}\n"
+                'source_set("overrides_open") {\n'
+                '  visibility = [ "*" ]\n'
+                '  sources = [ "b.cc" ]\n'
+                "}\n",
+            )
+            write(
+                "zircon/system/ulib/demo/BUILD.bazel",
+                'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                "fx_cc_library(\n"
+                '    name = "demo",\n'
+                '    deps = ["//zircon/system/ulib/demo/rust/ffi:ffi"],\n'
+                ")\n",
+            )
+            write(
+                "zircon/system/ulib/demo/alt/BUILD.gn",
+                'source_set("alt") {\n'
+                '  deps = [ "//zircon/system/ulib/demo/rust/ffi:ffi" ]\n'
+                "}\n",
+            )
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            pkg = "zircon/system/ulib/demo/rust/ffi"
+            gn_scopes = rl.get_orig_gn_visibility_scopes(
+                tmpdir, pkg, change_base="HEAD"
+            )
+            self.assertEqual(
+                gn_scopes.get("ffi"),
+                [
+                    (pkg, "pkg"),
+                    ("zircon/system/ulib/demo", "pkg"),
+                    ("zircon/system/ulib/demo/alt", "pkg"),
+                ],
+            )
+            self.assertEqual(
+                gn_scopes.get("extended"),
+                [
+                    (pkg, "pkg"),
+                    ("zircon/system/ulib/demo", "pkg"),
+                    ("zircon/system/ulib/demo/extra", "pkg"),
+                ],
+            )
+            self.assertEqual(
+                gn_scopes.get("via_tmpl_restricted"), gn_scopes.get("ffi")
+            )
+            self.assertNotIn("imported_restricted", gn_scopes)
+            self.assertNotIn("wildcard_via_var", gn_scopes)
+            self.assertNotIn("via_tmpl_open", gn_scopes)
+            self.assertNotIn("default_open", gn_scopes)
+
+            unrestricted = rl.get_orig_gn_unrestricted_targets(
+                tmpdir, pkg, change_base="HEAD"
+            )
+            self.assertNotIn("ffi", unrestricted)
+            self.assertNotIn("extended", unrestricted)
+            self.assertNotIn("imported_restricted", unrestricted)
+            self.assertNotIn("via_tmpl_restricted", unrestricted)
+            self.assertIn("wildcard_via_var", unrestricted)
+            self.assertIn("via_tmpl_open", unrestricted)
+            self.assertIn("default_open", unrestricted)
+
+            file_vis_pkg = "zircon/system/ulib/demo/file_vis"
+            self.assertEqual(
+                rl.get_orig_gn_visibility_scopes(
+                    tmpdir, file_vis_pkg, change_base="HEAD"
+                ).get("inherits_file_vis"),
+                [(file_vis_pkg, "pkg")],
+            )
+            file_vis_unrestricted = rl.get_orig_gn_unrestricted_targets(
+                tmpdir, file_vis_pkg, change_base="HEAD"
+            )
+            self.assertNotIn("inherits_file_vis", file_vis_unrestricted)
+            self.assertIn("overrides_open", file_vis_unrestricted)
+
+            # End-to-end visibility_audit: narrow visibility on `ffi` (which used
+            # `visibility = _visibility` in GN) must NOT trigger
+            # `visibility_tightened_from_gn`.
+            write(
+                f"{pkg}/BUILD.bazel",
+                'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                "fx_cc_library(\n"
+                '    name = "ffi",\n'
+                '    hdrs = ["ffi.h"],\n'
+                "    visibility = [\n"
+                '        "//zircon/system/ulib/demo:__pkg__",\n'
+                '        "//zircon/system/ulib/demo/alt:__pkg__",\n'
+                "    ],\n"
+                ")\n",
+            )
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR=pkg,
+                PLANTER_CHANGE_BASE="HEAD",
+                PLANTER_SKIP_DIFF_COVERAGE="1",
+            )
+            out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            self.assertEqual(
+                [f for f in out if f.get("severity") == "error"], [], out
+            )
+
+    def test_expand_gn_local_label_refs_respects_target_dep_subtraction(self):
+        gn_text = (
+            'group("tests") {\n'
+            '  deps = [ ":kept_test", ":dropped_test" ]\n'
+            '  deps -= [ ":dropped_test" ]\n'
+            "}\n"
+        )
+        refs = pcl.expand_gn_local_label_refs(gn_text, pkg_dir="src/demo")
+        self.assertIn("kept_test", refs)
+        self.assertNotIn("dropped_test", refs)
+
+        scalar_gn = (
+            'fuchsia_test_component("c") {\n'
+            '  binary = ":default_bin"\n'
+            "  if (is_debug) {\n"
+            '    binary = ":debug_bin"\n'
+            "  }\n"
+            "}\n"
+        )
+        scalar_refs = pcl.expand_gn_local_label_refs(
+            scalar_gn, pkg_dir="src/demo"
+        )
+        self.assertEqual(scalar_refs, {"default_bin", "debug_bin"})
+
+    def test_run_checks_disputable_branch_rejects_genuine_review_diff_error(
+        self,
+    ):
+        run_checks_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "..",
+            "tools",
+            "run_checks.sh",
+        )
+        with open(run_checks_path, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertNotIn("missing_agg_findings\n            or all(", src)
+        self.assertIn(
+            "_is_missing_agg_disputable_finding(f, blocking_findings)\n"
+            "            or _is_disputable_review_diff_finding(f, workdir)",
+            src,
+        )
 
 
 if __name__ == "__main__":

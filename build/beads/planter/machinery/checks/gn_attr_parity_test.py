@@ -46,7 +46,12 @@ def _init_repo(repo: str, files: dict[str, str]) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _run_check(repo: str, pkg: str, base: str) -> list[dict[str, object]]:
+def _run_check(
+    repo: str,
+    pkg: str,
+    base: str,
+    changed_files: list[str] | None = None,
+) -> list[dict[str, object]]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")}
     env.update(
         {
@@ -57,6 +62,8 @@ def _run_check(repo: str, pkg: str, base: str) -> list[dict[str, object]]:
             "PLANTER_SKIP_DIFF_COVERAGE": "1",
         }
     )
+    if changed_files is not None:
+        env["PLANTER_CHANGED_FILES"] = "\n".join(changed_files)
     res = subprocess.run(
         ["bash", SCRIPT],
         env=env,
@@ -516,6 +523,212 @@ class GnAttrParityTestArgsTest(unittest.TestCase):
             )
             findings = _test_args_findings(tmpdir, pkg, base)
             self.assertEqual(len(findings), 1, findings)
+
+
+class GnAttrParityStaleInnerGuardTest(unittest.TestCase):
+    def _run_lib_migration(
+        self, base_files: dict[str, str], bazel_text: str
+    ) -> list[dict[str, object]]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, base_files)
+            _write_file(tmpdir, "src/area/lib/BUILD.bazel", bazel_text)
+            _write_file(
+                tmpdir,
+                "src/area/lib/BUILD.gn",
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + "if (is_fuchsia) {\n"
+                + '  static_library("lib") {\n'
+                + '    public = [ "api.h" ]\n'
+                + '    sources = [ "api.cc" ]\n'
+                + '    deps = [ "//src/area/dep" ]\n'
+                + "  }\n"
+                + "}\n",
+            )
+            findings = _run_check(
+                tmpdir,
+                "src/area/lib",
+                base,
+                ["src/area/lib/BUILD.bazel", "src/area/lib/BUILD.gn"],
+            )
+            return [
+                f
+                for f in findings
+                if f["category"] == "unrequested_gn_condition"
+            ]
+
+    def test_stale_inner_is_fuchsia_with_unguarded_fuchsia_header_allowed(
+        self,
+    ) -> None:
+        base_files = {
+            "src/area/dep/BUILD.gn": HEADER
+            + 'source_set("dep") {\n'
+            + '  public = [ "common.h" ]\n'
+            + "  if (is_fuchsia) {\n"
+            + '    public += [ "f_only.h" ]\n'
+            + "  }\n"
+            + "}\n",
+            "src/area/lib/api.h": '#include "src/area/dep/f_only.h"\n',
+            "src/area/lib/api.cc": '#include "src/area/lib/api.h"\n',
+            "src/area/lib/BUILD.gn": HEADER
+            + 'static_library("lib") {\n'
+            + '  public = [ "api.h" ]\n'
+            + '  sources = [ "api.cc" ]\n'
+            + '  deps = [ "//src/area/dep" ]\n'
+            + "  if (is_fuchsia) {\n"
+            + '    sources += [ "extra.cc" ]\n'
+            + "  }\n"
+            + "}\n",
+        }
+        bazel_text = (
+            HEADER
+            + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+            + "fx_cc_library(\n"
+            + '    name = "lib",\n'
+            + '    srcs = ["api.cc", "extra.cc"],\n'
+            + '    hdrs = ["api.h"],\n'
+            + '    target_compatible_with = ["@platforms//os:fuchsia"],\n'
+            + '    deps = ["//src/area/dep"],\n'
+            + ")\n"
+        )
+        self.assertEqual(self._run_lib_migration(base_files, bazel_text), [])
+
+    def test_genuinely_multiplatform_inner_is_fuchsia_still_flagged(
+        self,
+    ) -> None:
+        base_files = {
+            "src/area/dep/BUILD.gn": HEADER
+            + 'source_set("dep") {\n'
+            + '  public = [ "common.h" ]\n'
+            + "  if (is_fuchsia) {\n"
+            + '    public += [ "f_only.h" ]\n'
+            + "  }\n"
+            + "}\n",
+            "src/area/lib/api.h": (
+                '#include "src/area/dep/common.h"\n'
+                "#ifdef __Fuchsia__\n"
+                '#include "src/area/dep/f_only.h"\n'
+                "#endif\n"
+            ),
+            "src/area/lib/api.cc": '#include "src/area/lib/api.h"\n',
+            "src/area/lib/BUILD.gn": HEADER
+            + 'static_library("lib") {\n'
+            + '  public = [ "api.h" ]\n'
+            + '  sources = [ "api.cc" ]\n'
+            + '  deps = [ "//src/area/dep" ]\n'
+            + "  if (is_fuchsia) {\n"
+            + '    sources += [ "extra.cc" ]\n'
+            + "  }\n"
+            + "}\n",
+        }
+        bazel_text = (
+            HEADER
+            + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+            + "fx_cc_library(\n"
+            + '    name = "lib",\n'
+            + '    srcs = ["api.cc", "extra.cc"],\n'
+            + '    hdrs = ["api.h"],\n'
+            + '    target_compatible_with = ["@platforms//os:fuchsia"],\n'
+            + '    deps = ["//src/area/dep"],\n'
+            + ")\n"
+        )
+        self.assertEqual(
+            len(self._run_lib_migration(base_files, bazel_text)), 1
+        )
+
+    def test_stale_inner_is_fuchsia_with_unconditional_fuchsia_dep_allowed(
+        self,
+    ) -> None:
+        base_files = {
+            "src/area/dep/BUILD.gn": HEADER
+            + "if (is_fuchsia) {\n"
+            + '  source_set("dep") {\n'
+            + '    public = [ "dep.h" ]\n'
+            + "  }\n"
+            + "}\n",
+            "src/area/lib/api.h": "// header\n",
+            "src/area/lib/api.cc": "// source\n",
+            "src/area/lib/BUILD.gn": HEADER
+            + 'static_library("lib") {\n'
+            + '  public = [ "api.h" ]\n'
+            + '  sources = [ "api.cc" ]\n'
+            + '  deps = [ "//src/area/dep" ]\n'
+            + "  if (is_fuchsia) {\n"
+            + '    sources += [ "extra.cc" ]\n'
+            + "  }\n"
+            + "}\n",
+        }
+        bazel_text = (
+            HEADER
+            + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+            + "fx_cc_library(\n"
+            + '    name = "lib",\n'
+            + '    srcs = ["api.cc", "extra.cc"],\n'
+            + '    hdrs = ["api.h"],\n'
+            + '    target_compatible_with = ["@platforms//os:fuchsia"],\n'
+            + '    deps = ["//src/area/dep"],\n'
+            + ")\n"
+        )
+        self.assertEqual(self._run_lib_migration(base_files, bazel_text), [])
+
+    def test_default_toolchain_else_fallback_group_allowed(self) -> None:
+        base_gn = (
+            HEADER
+            + 'fuchsia_package("pkg") {\n'
+            + '  deps = [ ":comp" ]\n'
+            + "}\n"
+        )
+        after_gn = (
+            HEADER
+            + "if (current_toolchain == default_toolchain) {\n"
+            + '  bazel_fuchsia_package("pkg") {\n'
+            + '    bazel_target = ":pkg"\n'
+            + "  }\n"
+            + "} else {\n"
+            + '  group("pkg") {\n'
+            + '    deps = [ ":pkg($default_toolchain)" ]\n'
+            + "  }\n"
+            + "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {"src/area/pkg/BUILD.gn": base_gn})
+            _write_file(tmpdir, "src/area/pkg/BUILD.gn", after_gn)
+            findings = _run_check(
+                tmpdir, "src/area/pkg", base, ["src/area/pkg/BUILD.gn"]
+            )
+        unreq = [
+            f for f in findings if f["category"] == "unrequested_gn_condition"
+        ]
+        self.assertEqual(unreq, [], unreq)
+
+    def test_dual_template_if_else_kept_above_sentinel_allowed(self) -> None:
+        shared_gn = (
+            HEADER
+            + "if (is_fuchsia) {\n"
+            + '  source_set("dual") {\n'
+            + '    sources = [ "f.cc" ]\n'
+            + "  }\n"
+            + "} else {\n"
+            + '  group("dual") {\n'
+            + "    deps = []\n"
+            + "  }\n"
+            + "}\n"
+        )
+        after_gn = (
+            shared_gn
+            + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            + 'source_set("other") {}\n'
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {"src/area/pkg/BUILD.gn": shared_gn})
+            _write_file(tmpdir, "src/area/pkg/BUILD.gn", after_gn)
+            findings = _run_check(
+                tmpdir, "src/area/pkg", base, ["src/area/pkg/BUILD.gn"]
+            )
+        unreq = [
+            f for f in findings if f["category"] == "unrequested_gn_condition"
+        ]
+        self.assertEqual(unreq, [], unreq)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ Enforces:
 """
 
 import argparse
+import ast
 import dataclasses
 import json
 import os
@@ -42,6 +43,9 @@ MAX_DROPPED_FINDINGS = 25
 
 SENTINEL_RE = re.compile(
     r"^##\s*BAZEL2GN SENTINEL|#LOCAL_BAZEL_BUILD_SENTINEL", re.M
+)
+NEEDS_ATTENTION_SKIP_RE = re.compile(
+    r"^#\s*Needs reviewer attention \(bazel2gn skip\):", re.IGNORECASE
 )
 PKG_URL_RE = re.compile(r"^fuchsia-pkg://([^/]+)/([^#]+)#(.+)$")
 COMPONENT_URL_PREFIXES = ("fuchsia-pkg://", "fuchsia-boot:///")
@@ -62,6 +66,7 @@ GN_DIRECT_TEST_TEMPLATES = frozenset(
         "go_test",
         "python_host_test",
         "host_test",
+        "bootfs_test",
         "fuchsia_unittest_package",
         "fuchsia_test_package",
         "fuchsia_fuzzer_package",
@@ -396,7 +401,10 @@ def _blank_gn_comments(text: str) -> str:
     )
 
 
-def _closing_brace(code: str, open_idx: int) -> int:
+def _closing_delim(
+    code: str, open_idx: int, open_ch: str, close_ch: str
+) -> int:
+    """Returns the index of `close_ch` matching `open_ch` at `open_idx`, skipping strings."""
     depth = 0
     in_str = False
     i = open_idx
@@ -409,14 +417,23 @@ def _closing_brace(code: str, open_idx: int) -> int:
             in_str = ch != '"'
         elif ch == '"':
             in_str = True
-        elif ch == "{":
+        elif ch == open_ch:
             depth += 1
-        elif ch == "}":
+        elif ch == close_ch:
             depth -= 1
             if depth == 0:
                 return i
         i += 1
     return len(code)
+
+
+def _closing_brace(code: str, open_idx: int) -> int:
+    return _closing_delim(code, open_idx, "{", "}")
+
+
+def _closing_paren(code: str, open_idx: int) -> int:
+    """Returns the index of the `)` matching `code[open_idx]`, skipping strings."""
+    return _closing_delim(code, open_idx, "(", ")")
 
 
 def extract_gn_test_targets(
@@ -492,12 +509,257 @@ def extract_gn_test_targets(
     return targets
 
 
-def _kept_gn_test_names_above_sentinel(
+_GN_NON_TARGET_BLOCKS = frozenset(
+    {
+        "group",
+        "bazel_test_suite",
+        "standardized_test_groups",
+        "toolchain",
+        "pool",
+        "config",
+        "resource",
+        "copy",
+        "generated_file",
+    }
+)
+
+_GN_ASSIGN_OR_CALL_RE = re.compile(
+    r"(?P<assign>^[ \t]*(?P<var>[A-Za-z_]\w*)[ \t]*=(?!=)[ \t]*(?P<rhs>[^\n]*))"
+    r"|(?P<call>\b(?P<tmpl>[A-Za-z_]\w*)[ \t]*\()",
+    re.M,
+)
+
+_BAZEL2GN_DIRECTIVE_RE = re.compile(r"#\s*@bazel2gn\b[^\n]*")
+_GN_CONTROL_AND_GROUP_KEYWORDS = frozenset(
+    {
+        "if",
+        "else",
+        "foreach",
+        "template",
+        "assert",
+        "forward_variables_from",
+        "not_needed",
+        "group",
+        "bazel_test_suite",
+        "standardized_test_groups",
+        "config",
+        "toolchain",
+        "pool",
+    }
+)
+_BAZEL_NON_TARGET_CALLS = frozenset(
+    {
+        "load",
+        "package",
+        "exports_files",
+        "licenses",
+        "package_group",
+    }
+)
+_BAZEL_RUST_UNIT_TEST_RULES = frozenset(
+    {
+        "rustc_library",
+        "rustc_binary",
+        "rustc_proc_macro",
+        "rust_library",
+        "rust_binary",
+        "rust_proc_macro",
+    }
+)
+
+
+def _resolve_gn_str_expr(expr: str, str_vars: Mapping[str, str]) -> str | None:
+    """Resolves a GN string literal, variable, or `$var`/`${var}` template."""
+    cleaned = expr.strip()
+    if re.fullmatch(r"[A-Za-z_]\w*", cleaned):
+        return str_vars.get(cleaned)
+    if not re.fullmatch(r'"(?:\\.|[^"\\])*"', cleaned):
+        return None
+    inner = cleaned[1:-1]
+    if "$" not in inner:
+        return inner
+    unresolved = False
+
+    def _sub_var(match: re.Match[str]) -> str:
+        nonlocal unresolved
+        if match.group(0).startswith("\\"):
+            return match.group(0)
+        vname = match.group(1) or match.group(2)
+        if vname and vname in str_vars:
+            return str_vars[vname]
+        unresolved = True
+        return match.group(0)
+
+    expanded = re.sub(
+        r"\\.|(?:\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*))", _sub_var, inner
+    )
+    if unresolved or re.search(r"(?<!\\)(?:\\\\)*\$", expanded):
+        return None
+    return expanded
+
+
+# Scan hand-written pre-sentinel GN code for target invocations, resolving local
+# scalar string variables/interpolations and noting any dynamic target names
+# (such as `foreach` loops or computed expressions) outside `template()` bodies.
+def _scan_pre_sentinel_gn_targets(
+    clean_pre: str,
+) -> tuple[list[tuple[str, str, str]], bool]:
+    """Returns `(resolved_calls, has_dynamic)` for pre-sentinel GN targets."""
+    resolved_calls: list[tuple[str, str, str]] = []
+    has_dynamic = False
+    str_vars: dict[str, str] = {}
+    pos = 0
+    length = len(clean_pre)
+    while pos < length:
+        match = _GN_ASSIGN_OR_CALL_RE.search(clean_pre, pos)
+        if not match:
+            break
+        if match.group("assign") is not None:
+            var_name = match.group("var")
+            rhs = match.group("rhs")
+            resolved_rhs = _resolve_gn_str_expr(rhs, str_vars)
+            if resolved_rhs is not None:
+                str_vars[var_name] = resolved_rhs
+            else:
+                str_vars.pop(var_name, None)
+            stripped_rhs = rhs.lstrip()
+            if stripped_rhs.startswith("{"):
+                brace_idx = match.start("rhs") + (len(rhs) - len(stripped_rhs))
+                pos = _closing_brace(clean_pre, brace_idx) + 1
+            else:
+                pos = match.end()
+            continue
+
+        open_paren = match.end() - 1
+        close_paren = _closing_paren(clean_pre, open_paren)
+        after_paren = close_paren + 1
+        while after_paren < length and clean_pre[after_paren].isspace():
+            after_paren += 1
+        if after_paren >= length or clean_pre[after_paren] != "{":
+            pos = close_paren + 1
+            continue
+
+        tmpl = match.group("tmpl")
+        arg = clean_pre[open_paren + 1 : close_paren].strip()
+        if tmpl == "if":
+            pos = after_paren + 1
+            continue
+        if tmpl == "foreach":
+            loop_var = arg.split(",", 1)[0].strip()
+            if re.fullmatch(r"[A-Za-z_]\w*", loop_var):
+                str_vars.pop(loop_var, None)
+            pos = after_paren + 1
+            continue
+        body_end = _closing_brace(clean_pre, after_paren)
+        pos = body_end + 1
+        if (
+            tmpl in ("template", "declare_args")
+            or tmpl in _GN_NON_TARGET_BLOCKS
+        ):
+            continue
+        body = clean_pre[after_paren + 1 : body_end]
+        resolved_name = _resolve_gn_str_expr(arg, str_vars)
+        if resolved_name is not None:
+            resolved_calls.append((tmpl, resolved_name, body))
+        else:
+            has_dynamic = True
+    return resolved_calls, has_dynamic
+
+
+# Extract statically declared target and `package_name` names from BUILD.bazel
+# and report whether BUILD.bazel contains dynamic target name generation.
+def _extract_bazel_target_names(
+    bazel_text: str | None,
+) -> tuple[set[str], bool]:
+    """Returns `(bazel_names, has_dynamic_bazel)` for a `BUILD.bazel` file."""
+    if not bazel_text or not bazel_text.strip():
+        return set(), False
+    try:
+        tree = ast.parse(bazel_text)
+    except SyntaxError:
+        clean_bazel = _blank_gn_comments(bazel_text)
+        return set(re.findall(r'\bname\s*=\s*"([^"]+)"', clean_bazel)), True
+
+    names: set[str] = set()
+    has_dynamic_bazel = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg in ("name", "package_name"):
+                    if not (
+                        isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        has_dynamic_bazel = True
+
+    def _inspect_stmts(stmts: Sequence[ast.stmt]) -> None:
+        nonlocal has_dynamic_bazel
+        for stmt in stmts:
+            if isinstance(stmt, ast.Expr):
+                if isinstance(stmt.value, ast.ListComp):
+                    has_dynamic_bazel = True
+                elif isinstance(stmt.value, ast.Call):
+                    call = stmt.value
+                    callee = (
+                        call.func.id
+                        if isinstance(call.func, ast.Name)
+                        else (
+                            call.func.attr
+                            if isinstance(call.func, ast.Attribute)
+                            else ""
+                        )
+                    )
+                    if callee in _BAZEL_NON_TARGET_CALLS:
+                        continue
+                    kw_map = {
+                        kw.arg: kw.value for kw in call.keywords if kw.arg
+                    }
+                    name_node = kw_map.get("name")
+                    if not (
+                        isinstance(name_node, ast.Constant)
+                        and isinstance(name_node.value, str)
+                    ):
+                        has_dynamic_bazel = True
+                    else:
+                        nval = name_node.value
+                        names.add(nval)
+                        if callee in _BAZEL_RUST_UNIT_TEST_RULES:
+                            names.add(f"{nval}_test")
+                        elif callee == "ffx_plugin":
+                            names.update(
+                                {
+                                    f"{nval}_tests",
+                                    f"{nval}_test",
+                                    f"{nval}_args_test",
+                                    f"{nval}_lib_test",
+                                }
+                            )
+                        elif callee.endswith("fuzzer_package"):
+                            names.add(f"{nval}_package")
+                    pkg_node = kw_map.get("package_name")
+                    if isinstance(pkg_node, ast.Constant) and isinstance(
+                        pkg_node.value, str
+                    ):
+                        pval = pkg_node.value
+                        names.add(pval)
+                        if pval.endswith("-gn"):
+                            names.add(pval[:-3])
+                        if callee.endswith("fuzzer_package"):
+                            names.add(f"{pval}_package")
+            elif isinstance(stmt, (ast.For, ast.If)):
+                _inspect_stmts(stmt.body)
+                _inspect_stmts(stmt.orelse)
+
+    _inspect_stmts(tree.body)
+    return names, has_dynamic_bazel
+
+
+def _analyze_kept_gn_targets_above_sentinel(
     gn_text: str | None, bazel_text: str | None = None
-) -> set[str]:
-    """Returns GN test target names defined above any `## BAZEL2GN SENTINEL`."""
+) -> tuple[set[str], bool, set[str], set[str]]:
+    """Returns `(kept_names, has_dynamic_pre, post_names, bazel_names)`."""
     if not gn_text:
-        return set()
+        return set(), False, set(), set()
     m_sent = SENTINEL_RE.search(gn_text)
     pre = gn_text[: m_sent.start()] if m_sent else gn_text
     post = gn_text[m_sent.end() :] if m_sent else ""
@@ -506,10 +768,12 @@ def _kept_gn_test_names_above_sentinel(
         kept.add(item["name"])
     clean_pre = _blank_gn_comments(pre)
     clean_post = _blank_gn_comments(post)
-    clean_bazel = _blank_gn_comments(bazel_text or "")
     any_target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     post_names = {m.group(2) for m in any_target_re.finditer(clean_post)}
-    bazel_names = set(re.findall(r'\bname\s*=\s*"([^"]+)"', clean_bazel))
+    for item in extract_gn_test_targets(post, ""):
+        post_names.add(item["name"])
+    bazel_names, _ = _extract_bazel_target_names(bazel_text)
+    resolved_calls, has_dynamic = _scan_pre_sentinel_gn_targets(clean_pre)
     # Record unmigrated pre-sentinel GN targets and template-derived test package
     # subtargets: fuzzer `*_package` (`invoker.package_name` or `target_name`),
     # `fs_test_suite` `*-fs-tests`, and `slow_fs_test_suite` `*-slow-fs-tests`.
@@ -520,20 +784,22 @@ def _kept_gn_test_names_above_sentinel(
         "fs_test_suite": "-fs-tests",
         "slow_fs_test_suite": "-slow-fs-tests",
     }
-    for match in any_target_re.finditer(clean_pre):
-        tmpl, tname = match.group(1), match.group(2)
-        if tmpl in ("group", "bazel_test_suite", "standardized_test_groups"):
+    dual_discards: set[str] = set()
+    for tmpl, tname, body in resolved_calls:
+        m_pkg = re.search(r'\bpackage_name\s*=\s*"([^"$]+)"', body)
+        pkg_override = m_pkg.group(1) if m_pkg else ""
+        if tname.endswith("-gn") or pkg_override.endswith("-gn"):
+            dual_discards.add(tname)
+            dual_discards.add(f"{tname}_package")
+            if pkg_override:
+                dual_discards.add(f"{pkg_override}_package")
             continue
         if tname not in post_names and tname not in bazel_names:
             kept.add(tname)
         if tmpl in fuzzer_pkg_templates or tmpl.endswith("_fuzzer_package"):
-            body = clean_pre[
-                match.end() : _closing_brace(clean_pre, match.end() - 1)
-            ]
-            m_pkg = re.search(r'\bpackage_name\s*=\s*"([^"$]+)"', body)
             pkg_stems = {tname}
-            if m_pkg:
-                pkg_stems.add(m_pkg.group(1))
+            if pkg_override:
+                pkg_stems.add(pkg_override)
             for stem in pkg_stems:
                 pkg_subtarget = f"{stem}_package"
                 if (
@@ -549,20 +815,215 @@ def _kept_gn_test_names_above_sentinel(
             ):
                 kept.add(suite_subtarget)
     # Exclude `<pkg>-gn` dual-build wrapper packages from unmigrated GN-only set.
-    target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
-    for match in target_re.finditer(clean_pre):
-        tname = match.group(2)
+    kept -= dual_discards
+    return kept, has_dynamic, post_names, bazel_names
+
+
+def _is_kept_gn_only_target(
+    src_target_name: str,
+    b_by_var: Mapping[str, Any],
+    a_by_var: Mapping[str, Any],
+    kept_info: tuple[set[str], bool, set[str], set[str]],
+    allow_dynamic_bazel: bool = True,
+    extra_names: Sequence[str] = (),
+) -> bool:
+    """Returns True when a surviving GN test belongs to an unmigrated GN target."""
+    if "gn" not in a_by_var or "bazel" in a_by_var:
+        return False
+    kept_names, has_dynamic_pre, post_names, bazel_names = kept_info
+    if src_target_name in kept_names:
+        return True
+    return (
+        has_dynamic_pre
+        and allow_dynamic_bazel
+        and "gn" in b_by_var
+        and bool(src_target_name)
+        and not src_target_name.endswith("-gn")
+        and src_target_name not in post_names
+        and src_target_name not in bazel_names
+        and all(
+            en not in post_names and en not in bazel_names
+            for en in extra_names
+            if en
+        )
+    )
+
+
+PARTIAL_MIGRATION_TODO_RE = re.compile(
+    r"^TODO\((?:https://)?fxbug\.dev/\d+\):\s*"
+    r"partial migration:\s*kept in GN until .+\bmigrates?\b",
+    re.IGNORECASE,
+)
+
+
+# Collect target names and explicit `package_name` overrides of pre-sentinel
+# `fuchsia_test_package()` targets annotated with a declared partial-migration
+# TODO comment directly above the declaration.
+def _partial_migration_kept_test_packages(gn_text: str | None) -> set[str]:
+    """Returns names of partial-migration `fuchsia_test_package`s above sentinel."""
+    if not gn_text:
+        return set()
+    m_sent = SENTINEL_RE.search(gn_text)
+    if not m_sent:
+        return set()
+    pre = gn_text[: m_sent.start()]
+    clean_pre = _blank_gn_comments(pre)
+    pkg_re = re.compile(r'\bfuchsia_test_package\(\s*"([^"$]+)"\s*\)\s*\{')
+    annotated: set[str] = set()
+    for match in pkg_re.finditer(clean_pre):
+        line_start = pre.rfind("\n", 0, match.start()) + 1
+        prefix_lines = pre[:line_start].splitlines()
+        comment_bodies: list[str] = []
+        for raw_line in reversed(prefix_lines):
+            stripped = raw_line.strip()
+            if not stripped or not stripped.startswith("#"):
+                break
+            body = stripped.lstrip("#").strip()
+            if body:
+                comment_bodies.append(body)
+        comment_bodies.reverse()
+        has_partial_todo = any(
+            PARTIAL_MIGRATION_TODO_RE.match(" ".join(comment_bodies[i:]))
+            for i in range(len(comment_bodies))
+        )
+        if not has_partial_todo:
+            continue
+        tname = match.group(1)
+        annotated.add(tname)
         body = clean_pre[
             match.end() : _closing_brace(clean_pre, match.end() - 1)
         ]
         m_pkg = re.search(r'\bpackage_name\s*=\s*"([^"$]+)"', body)
+        if m_pkg:
+            annotated.add(m_pkg.group(1))
+    return annotated
+
+
+# Canonicalize BUILD.bazel AST while stripping visibility arguments so ancillary
+# visibility-only edits on pre-existing dual-build packages are recognized.
+def _canonicalize_bazel_without_visibility(
+    bazel_text: str | None,
+) -> str | None:
+    """Returns a canonical AST dump of `BUILD.bazel` ignoring visibility args."""
+    if not bazel_text or not bazel_text.strip():
+        return None
+    try:
+        tree = ast.parse(bazel_text)
+    except SyntaxError:
+        return None
+
+    class _StripVisibility(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            self.generic_visit(node)
+            node.keywords = sorted(
+                (
+                    kw
+                    for kw in node.keywords
+                    if kw.arg not in ("visibility", "default_visibility")
+                ),
+                key=lambda kw: kw.arg or "",
+            )
+            return node
+
+    return ast.dump(_StripVisibility().visit(tree), include_attributes=False)
+
+
+def _bazel_unchanged_ignoring_visibility(
+    before_bazel: str | None, after_bazel: str | None
+) -> bool:
+    """Returns True when `BUILD.bazel` has no semantic changes beyond visibility."""
+    if (before_bazel or "") == (after_bazel or ""):
+        return True
+    if _BAZEL2GN_DIRECTIVE_RE.findall(
+        before_bazel or ""
+    ) != _BAZEL2GN_DIRECTIVE_RE.findall(after_bazel or ""):
+        return False
+    before_canon = _canonicalize_bazel_without_visibility(before_bazel)
+    after_canon = _canonicalize_bazel_without_visibility(after_bazel)
+    return before_canon is not None and before_canon == after_canon
+
+
+def _has_dynamic_gn_targets(clean_gn: str) -> bool:
+    """Returns True when comment-stripped GN text contains loops or non-literal targets."""
+    if re.search(r"\bforeach\s*\(", clean_gn):
+        return True
+    for match in re.finditer(
+        r'\b([A-Za-z_]\w*)\(\s*([A-Za-z_]\w*|"[^"]*\$[^"]*")\s*\)\s*\{',
+        clean_gn,
+    ):
+        if match.group(1) not in _GN_CONTROL_AND_GROUP_KEYWORDS:
+            return True
+    return False
+
+
+def _has_non_group_gn_targets(clean_gn: str) -> bool:
+    """Returns True when comment-stripped GN text declares non-group targets."""
+    if _has_dynamic_gn_targets(clean_gn):
+        return True
+    for match in re.finditer(
+        r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{', clean_gn
+    ):
+        if match.group(1) not in _GN_CONTROL_AND_GROUP_KEYWORDS:
+            return True
+    return False
+
+
+# Collect target and package names generated below the sentinel or declared in
+# BUILD.bazel, and report whether BUILD.bazel contains dynamic target names.
+def _extract_migrated_target_names(
+    gn_text: str | None, bazel_text: str | None
+) -> tuple[set[str], bool]:
+    """Returns `(migrated_names, allows_dynamic_kept_gn)` for a dual-build package."""
+    if not gn_text:
+        return set(), False
+    m_sent = SENTINEL_RE.search(gn_text)
+    if not m_sent:
+        return set(), False
+    clean_pre = _blank_gn_comments(gn_text[: m_sent.start()])
+    clean_post = _blank_gn_comments(gn_text[m_sent.end() :])
+    if not _has_non_group_gn_targets(clean_pre) or _has_dynamic_gn_targets(
+        clean_post
+    ):
+        return set(), False
+
+    migrated: set[str] = set()
+    any_target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
+    for match in any_target_re.finditer(clean_post):
+        tmpl, tname = match.group(1), match.group(2)
+        migrated.add(tname)
+        body = clean_post[
+            match.end() : _closing_brace(clean_post, match.end() - 1)
+        ]
+        m_pkg = re.search(r'\bpackage_name\s*=\s*"([^"$]+)"', body)
         pkg_override = m_pkg.group(1) if m_pkg else ""
-        if tname.endswith("-gn") or pkg_override.endswith("-gn"):
-            kept.discard(tname)
-            kept.discard(f"{tname}_package")
+        if pkg_override:
+            migrated.add(pkg_override)
+            if pkg_override.endswith("-gn"):
+                migrated.add(pkg_override[:-3])
+        if tmpl in GN_RUST_UNIT_TEST_TEMPLATES:
+            migrated.add(f"{tname}_test")
+        elif tmpl == "ffx_plugin":
+            migrated.update(
+                {
+                    f"{tname}_tests",
+                    f"{tname}_test",
+                    f"{tname}_args_test",
+                    f"{tname}_lib_test",
+                }
+            )
+        elif tmpl in (
+            "fuchsia_fuzzer_package",
+            "fuzzer_package",
+        ) or tmpl.endswith("_fuzzer_package"):
+            migrated.add(f"{tname}_package")
             if pkg_override:
-                kept.discard(f"{pkg_override}_package")
-    return kept
+                migrated.add(f"{pkg_override}_package")
+
+    if not bazel_text or not bazel_text.strip():
+        return migrated, True
+    bazel_names, has_dynamic_bazel = _extract_bazel_target_names(bazel_text)
+    migrated.update(bazel_names)
+    return migrated, not has_dynamic_bazel
 
 
 def detect_package_mode(
@@ -584,15 +1045,16 @@ def detect_package_mode(
     if is_gn2gone_commit and has_bazel and not has_sentinel:
         return "case3_gn2gone"
     # A package that keeps its sentinel-less BUILD.gn and whose
-    # pre-existing BUILD.bazel (e.g. only a license target) is unchanged was
-    # not migrated: it is a GN package touched only to edit GN-side wiring
-    # (such as dropping a migrated child from a test list), not Case 1.
+    # pre-existing BUILD.bazel (e.g. only a license or visibility-widened
+    # target) has no non-visibility changes was not migrated: it is a GN
+    # package touched only for ancillary wiring, not Case 1.
     if (
         has_bazel
         and after_gn
         and after_gn.strip()
         and before_gn
-        and (before_bazel or "") == (after_bazel or "")
+        and bool(before_bazel and before_bazel.strip())
+        and _bazel_unchanged_ignoring_visibility(before_bazel, after_bazel)
     ):
         return "gn_only"
     if has_bazel:
@@ -603,12 +1065,14 @@ def detect_package_mode(
 def _is_unchanged_preexisting_dual_build(
     pstate: PackageState, mode: str
 ) -> bool:
-    """Returns True for a pre-existing dual-build package whose BUILD.bazel is untouched."""
+    """Returns True for a pre-existing dual-build package with no non-visibility Bazel edits."""
     return (
         mode == "case2_dual_build"
         and bool(pstate.before_gn and SENTINEL_RE.search(pstate.before_gn))
         and bool(pstate.before_bazel and pstate.before_bazel.strip())
-        and pstate.before_bazel == (pstate.after_bazel or "")
+        and _bazel_unchanged_ignoring_visibility(
+            pstate.before_bazel, pstate.after_bazel
+        )
     )
 
 
@@ -1877,6 +2341,188 @@ def _is_skipped_dual_test(
     return bool(candidates & skipped_dual_tests)
 
 
+# Parse Bazel test targets and `with_*unit_tests` attributes explicitly marked
+# with both `# Needs reviewer attention (bazel2gn skip):` and `# @bazel2gn:skip`.
+def _attention_skipped_bazel_tests(bazel_text: str | None) -> set[str]:
+    """Returns target/package names explicitly skipped via reviewer-attention comments."""
+    if not bazel_text or "@bazel2gn:skip" not in bazel_text:
+        return set()
+    try:
+        tree = ast.parse(bazel_text)
+    except SyntaxError:
+        return set()
+
+    lines = bazel_text.splitlines()
+
+    def _comment_flags(
+        start_line: int, min_line: int = 1, inline_line: int | None = None
+    ) -> tuple[bool, bool]:
+        has_skip = bool(
+            inline_line is not None
+            and 1 <= inline_line <= len(lines)
+            and "@bazel2gn:skip" in lines[inline_line - 1]
+        )
+        has_attention = False
+        idx = start_line - 2
+        while idx >= min_line - 1:
+            s = lines[idx].strip()
+            if not s:
+                idx -= 1
+                continue
+            if s.startswith("#"):
+                if "@bazel2gn:skip" in s:
+                    has_skip = True
+                if NEEDS_ATTENTION_SKIP_RE.search(s):
+                    has_attention = True
+                idx -= 1
+                continue
+            break
+        return has_skip, has_attention
+
+    def _str_kw(call: ast.Call, arg: str) -> str:
+        for kw in call.keywords:
+            if (
+                kw.arg == arg
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                return kw.value.value.strip()
+        return ""
+
+    targets: list[dict[str, Any]] = []
+    pkg_names_by_target: dict[str, str] = {}
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Expr) or not isinstance(
+            stmt.value, ast.Call
+        ):
+            continue
+        call = stmt.value
+        name = _str_kw(call, "name")
+        if not name:
+            continue
+        pkg_name = _str_kw(call, "package_name")
+        pkg_ref = _str_kw(call, "package")
+        pkg_names_by_target[name] = pkg_name or name
+        has_skip, has_attention = _comment_flags(stmt.lineno)
+        skipped_ut_attr = False
+        for kw in call.keywords:
+            if kw.arg in ("with_unit_tests", "with_host_unit_tests"):
+                a_skip, a_attn = _comment_flags(
+                    kw.lineno, min_line=stmt.lineno, inline_line=kw.lineno
+                )
+                if a_skip and a_attn:
+                    skipped_ut_attr = True
+        targets.append(
+            {
+                "name": name,
+                "package_name": pkg_name,
+                "package_ref": pkg_ref,
+                "attention_skipped": has_skip and has_attention,
+                "skipped_ut_attr": skipped_ut_attr,
+            }
+        )
+
+    skipped: set[str] = set()
+    for tgt in targets:
+        tname = tgt["name"]
+        if tgt["attention_skipped"]:
+            skipped.add(tname)
+            if tgt["package_name"]:
+                skipped.add(tgt["package_name"])
+            pkg_ref = tgt["package_ref"]
+            if pkg_ref.startswith(":"):
+                ref_name = pkg_ref[1:]
+                if ref_name in pkg_names_by_target:
+                    skipped.add(ref_name)
+                    skipped.add(pkg_names_by_target[ref_name])
+        if tgt["skipped_ut_attr"]:
+            skipped.update(
+                {
+                    f"{tname}_test",
+                    f"{tname}_host_test",
+                    f"{tname}_test_host_test",
+                    f"{tname}_lib_test",
+                    f"{tname}_bin_test",
+                }
+            )
+    return skipped
+
+
+def _is_attention_skipped_dual_test(
+    rec: Mapping[str, Any], skipped_names: set[str]
+) -> bool:
+    """Checks whether `rec` matches an attention-skipped Bazel test target."""
+    if not skipped_names:
+        return False
+    candidates: set[str] = set()
+    for lbl in (rec["label"], rec["source_label"]):
+        if lbl and ":" in lbl:
+            candidates.add(lbl.split(":", 1)[1])
+    url_match = PKG_URL_RE.match(rec["canonical_id"])
+    if url_match:
+        candidates.add(url_match.group(2))
+    return bool(candidates & skipped_names)
+
+
+# Build targeted remediation for dropped Case 2 dual-build GN test copies.
+def _dual_build_gn_dropped_remediation(
+    pkg: str,
+    target_label: str,
+    has_attention_skip: bool,
+    has_commit_msg: bool,
+    is_device: bool = False,
+) -> str:
+    pkg_rel = pkg[2:] if pkg.startswith("//") else pkg
+    if has_attention_skip and has_commit_msg:
+        return (
+            f"`{pkg_rel}/BUILD.bazel` marks this test with "
+            "`# Needs reviewer attention (bazel2gn skip):` and "
+            "`# @bazel2gn:skip`, so amend the commit message (`git commit "
+            "--amend`, preserving `Change-Id:` and `TAG:`) to add "
+            f"`Skipped-Dual-Tests: {target_label}` and a numeric `Bug: <id>` "
+            "footer for human reviewer sign-off. Never dispute "
+            "`dual_build_gn_variant_dropped`."
+        )
+    if is_device:
+        return (
+            "In a Case 2 dual-build (`## BAZEL2GN SENTINEL` present), keep "
+            "the `-gn` GN test copy in `<build dir>/tests.json`: let "
+            "`bazel2gn` generate `<pkg>-gn` below the sentinel and wire it "
+            f'into `group("tests")` in `{pkg_rel}/BUILD.gn`, or—when the '
+            "Bazel test package uses `# @bazel2gn:skip` for untranslatable "
+            "attributes (such as `select()` in `environments` or `resources`)—"
+            "keep the hand-written `fuchsia_unittest_package` / "
+            "`fuchsia_test_package` above the sentinel with "
+            '`package_name = "<pkg>-gn"` wrapping the bazel2gn-generated test '
+            "binary. Do not replace a GN test package with "
+            "`bazel_fuchsia_package` (it emits no `test_spec` metadata and "
+            "drops the GN test copy). Only when a Condition 5 or hardcoded "
+            "self-package-URL exception applies (e.g., "
+            "`dual_build_self_package_url_mismatch` or dual-testing cost on a "
+            "non-`sdk_*` library), annotate the test target in "
+            f"`{pkg_rel}/BUILD.bazel` with "
+            "`# Needs reviewer attention (bazel2gn skip): <reason>` directly "
+            "above `# @bazel2gn:skip`, and include `Needs reviewer attention:`, "
+            f"`Skipped-Dual-Tests: {target_label}`, and a numeric `Bug: <id>` "
+            "in `CoderReport.summary` (and in the commit footers once `HEAD` "
+            "has a `TAG: planter` commit)."
+        )
+    return (
+        "Keep the dual-build GN test copy generated by `bazel2gn` and wired "
+        f'into `group("tests")` in `{pkg_rel}/BUILD.gn` (remove any '
+        "unjustified `# @bazel2gn:skip` and re-run `fx bazel2gn`). Only when "
+        "a Condition 5 or hardcoded self-package-URL exception applies (e.g., "
+        "`dual_build_self_package_url_mismatch` or dual-testing cost on a "
+        "non-`sdk_*` library), annotate the test target in "
+        f"`{pkg_rel}/BUILD.bazel` with "
+        "`# Needs reviewer attention (bazel2gn skip): <reason>` directly "
+        "above `# @bazel2gn:skip`, and include `Needs reviewer attention:`, "
+        f"`Skipped-Dual-Tests: {target_label}`, and a numeric `Bug: <id>` in "
+        "`CoderReport.summary` (and in the commit footers once `HEAD` has a "
+        "`TAG: planter` commit)."
+    )
+
+
 def _best_Build_file(pkg: str, prefer_bazel: bool, workdir: str) -> str | None:
     if not pkg or not pkg.startswith("//") or not workdir:
         return None
@@ -2002,6 +2648,73 @@ def _ensure_normalized_record(
     return rec
 
 
+# Match a device test component split out of a declared partial-migration GN
+# `fuchsia_test_package` into its own same-directory `fx_package` when both the
+# baseline and post-change `(os, cpu, pkg, repo_host, fragment)` sides are 1:1.
+def _find_partial_migration_split_group(
+    os_name: str,
+    cpu: str,
+    canon_id: str,
+    b_rec: Mapping[str, Any],
+    pkg_modes: Mapping[str, str],
+    partial_kept_test_pkgs_by_pkg: Mapping[str, set[str]],
+    before_device_groups: Mapping[tuple[str, str, str], list[dict[str, Any]]],
+    after_device_by_canon: Mapping[tuple[str, str, str], list[dict[str, Any]]],
+    matched_after_ids: set[int],
+    unmatched_before_frag_counts: Mapping[tuple[str, str, str, str, str], int],
+) -> tuple[str, list[dict[str, Any]]] | None:
+    """Returns `(new_canon_id, after_group)` for a 1:1 partial-migration split."""
+    b_url = PKG_URL_RE.match(canon_id)
+    if not b_url:
+        return None
+    b_host, b_pkg_name, b_frag = b_url.groups()
+    pkg = package_of(b_rec["source_label"] or b_rec["label"])
+    if not pkg or pkg_modes.get(pkg) != "case2_dual_build":
+        return None
+    kept_partial_pkgs = partial_kept_test_pkgs_by_pkg.get(pkg, set())
+    if not kept_partial_pkgs:
+        return None
+    src_names = {
+        lbl.split(":", 1)[1]
+        for lbl in (b_rec["source_label"], b_rec["label"])
+        if lbl and ":" in lbl
+    }
+    if b_pkg_name not in kept_partial_pkgs and not (
+        src_names & kept_partial_pkgs
+    ):
+        return None
+    frag_key = (os_name, cpu, pkg, b_host, b_frag)
+    if unmatched_before_frag_counts.get(frag_key, 0) != 1:
+        return None
+    candidates: list[tuple[str, list[dict[str, Any]]]] = []
+    for (a_os, a_cpu, a_canon_id), cand_group in sorted(
+        after_device_by_canon.items()
+    ):
+        if (a_os, a_cpu) != (os_name, cpu) or a_canon_id == canon_id:
+            continue
+        if (a_os, a_cpu, a_canon_id) in before_device_groups:
+            continue
+        if any(id(r) in matched_after_ids for r in cand_group):
+            continue
+        a_url = PKG_URL_RE.match(a_canon_id)
+        if not a_url:
+            continue
+        a_host, _a_pkg_name, a_frag = a_url.groups()
+        if a_host != b_host or a_frag != b_frag:
+            continue
+        if not any(r["variant"] == "bazel" for r in cand_group):
+            continue
+        if not all(
+            package_of(r["source_label"] or r["label"]) == pkg
+            for r in cand_group
+        ):
+            continue
+        candidates.append((a_canon_id, cand_group))
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
+
+
 def verify_parity(
     before_tests: Sequence[Mapping[str, Any]],
     after_tests: Sequence[Mapping[str, Any]],
@@ -2029,9 +2742,18 @@ def verify_parity(
         )
 
     pkg_modes: dict[str, str] = {}
-    kept_gn_by_pkg: dict[str, set[str]] = {}
+    kept_gn_info_by_pkg: dict[
+        str, tuple[set[str], bool, set[str], set[str]]
+    ] = {}
+    partial_kept_test_pkgs_by_pkg: dict[str, set[str]] = {}
+    migrated_names_by_pkg: dict[str, set[str]] = {}
+    allows_dynamic_kept_by_pkg: dict[str, bool] = {}
+    bazel_has_dynamic_by_pkg: dict[str, bool] = {}
     bazel_only_host_by_pkg: dict[str, set[str]] = {}
+    bazel_only_device_by_pkg: dict[str, set[str]] = {}
+    attention_skipped_by_pkg: dict[str, set[str]] = {}
     unchanged_dual_build_pkgs: set[str] = set()
+    has_commit_msg = bool(commit_msg and commit_msg.strip())
     for pkg_key, pstate in pkg_states.items():
         norm_pkg = (
             pkg_key if pkg_key.startswith("//") else f"//{pkg_key.strip('/')}"
@@ -2045,15 +2767,40 @@ def verify_parity(
         )
         if _is_unchanged_preexisting_dual_build(pstate, pkg_modes[norm_pkg]):
             unchanged_dual_build_pkgs.add(norm_pkg)
-        kept_gn_by_pkg[norm_pkg] = _kept_gn_test_names_above_sentinel(
+        kept_info = _analyze_kept_gn_targets_above_sentinel(
             pstate.after_gn, pstate.after_bazel
         )
+        kept_gn_info_by_pkg[norm_pkg] = kept_info
+        partial_kept_test_pkgs_by_pkg[
+            norm_pkg
+        ] = _partial_migration_kept_test_packages(pstate.after_gn)
+        mig_names, allow_dyn = _extract_migrated_target_names(
+            pstate.after_gn, pstate.after_bazel
+        )
+        migrated_names_by_pkg[norm_pkg] = mig_names
+        allows_dynamic_kept_by_pkg[norm_pkg] = allow_dyn
+        _, has_dyn_bazel = _extract_bazel_target_names(pstate.after_bazel)
+        bazel_has_dynamic_by_pkg[norm_pkg] = has_dyn_bazel
+        attention_skipped_by_pkg[norm_pkg] = _attention_skipped_bazel_tests(
+            pstate.after_bazel
+        )
         if pstate.after_bazel:
+            clean_after_bazel = _blank_gn_comments(pstate.after_bazel)
             bazel_only_host_by_pkg[norm_pkg] = {
                 m.group(1)
                 for m in re.finditer(
                     r"\bdriver_bind_bytecode_test\s*\([^)]*?\bname\s*=\s*\"([^\"]+)\"",
-                    _blank_gn_comments(pstate.after_bazel),
+                    clean_after_bazel,
+                    re.S,
+                )
+            }
+            # `fx_bootfs_test` is `noGNEquivalent` in bazel2gn, so bazel2gn
+            # never generates a `-gn` GN copy for it in dual-build packages.
+            bazel_only_device_by_pkg[norm_pkg] = {
+                m.group(1)
+                for m in re.finditer(
+                    r"\bfx_bootfs_test\s*\([^)]*?\bname\s*=\s*\"([^\"]+)\"",
+                    clean_after_bazel,
                     re.S,
                 )
             }
@@ -2156,6 +2903,26 @@ def verify_parity(
     dropped_records: list[dict[str, Any]] = []
     matched_after_ids: set[int] = set(claimed_after_ids)
 
+    # Count unmatched baseline device tests per `(os, cpu, pkg, repo_host,
+    # fragment)` so partial-migration component splits out of a kept
+    # `fuchsia_test_package` only auto-match when strictly 1:1.
+    unmatched_before_frag_counts: dict[tuple[str, str, str, str, str], int] = {}
+    for (os_name, cpu, canon_id), b_group in before_device_groups.items():
+        if id(b_group[0]) in explicit_rename_map:
+            continue
+        if (os_name, cpu, canon_id) in after_device_by_canon:
+            continue
+        b_url = PKG_URL_RE.match(canon_id)
+        if not b_url:
+            continue
+        b_pkg = package_of(b_group[0]["source_label"] or b_group[0]["label"])
+        if not b_pkg:
+            continue
+        frag_key = (os_name, cpu, b_pkg, b_url.group(1), b_url.group(3))
+        unmatched_before_frag_counts[frag_key] = (
+            unmatched_before_frag_counts.get(frag_key, 0) + 1
+        )
+
     # 1. Verify all Fuchsia device test groups.
     for (os_name, cpu, canon_id), b_group in sorted(
         before_device_groups.items()
@@ -2182,6 +2949,36 @@ def verify_parity(
                         )
                     )
                     continue
+                split_match = _find_partial_migration_split_group(
+                    os_name,
+                    cpu,
+                    canon_id,
+                    b_group[0],
+                    pkg_modes,
+                    partial_kept_test_pkgs_by_pkg,
+                    before_device_groups,
+                    after_device_by_canon,
+                    matched_after_ids,
+                    unmatched_before_frag_counts,
+                )
+                if split_match is not None:
+                    split_canon_id, a_group = split_match
+                    split_pkg = package_of(
+                        b_group[0]["source_label"] or b_group[0]["label"]
+                    )
+                    findings.append(
+                        make_finding(
+                            "partial_migration_test_package_split",
+                            "INFO",
+                            f"Test `{canon_id}` ({os_name}/{cpu}) was split "
+                            "out of partial-migration GN "
+                            f"`fuchsia_test_package` in `{split_pkg}` into "
+                            f"`{split_canon_id}` with identical component "
+                            "manifest fragment (dual-build and attribute "
+                            "parity verified against the new package).",
+                            file=_best_Build_file(split_pkg, True, workdir),
+                        )
+                    )
 
         if not a_group:
             dropped_records.append(b_group[0])
@@ -2201,16 +2998,23 @@ def verify_parity(
         )
         mode = pkg_modes.get(pkg, "untouched")
         bfile = _best_Build_file(pkg, "bazel" in a_by_var, workdir)
-        kept_gn_names = kept_gn_by_pkg.get(pkg, set())
+        kept_gn_info = kept_gn_info_by_pkg.get(
+            pkg, (set(), False, set(), set())
+        )
         src_target_name = (
             (b_group[0]["source_label"] or "").split(":", 1)[1]
             if ":" in (b_group[0]["source_label"] or "")
             else ""
         )
-        is_kept_gn_only = (
-            src_target_name in kept_gn_names
-            and "gn" in a_by_var
-            and "bazel" not in a_by_var
+        url_m = PKG_URL_RE.match(canon_id)
+        pkg_url_name = url_m.group(2) if url_m else ""
+        is_kept_gn_only = _is_kept_gn_only_target(
+            src_target_name,
+            b_by_var,
+            a_by_var,
+            kept_gn_info,
+            allow_dynamic_bazel=not bazel_has_dynamic_by_pkg.get(pkg, False),
+            extra_names=(pkg_url_name,) if pkg_url_name else (),
         )
 
         if mode == "case1_full_removal":
@@ -2231,7 +3035,19 @@ def verify_parity(
                 pkg in unchanged_dual_build_pkgs
                 and set(b_by_var) == set(a_by_var)
             )
-            if is_kept_gn_only or is_unchanged_ancillary_dual:
+            migrated_names = migrated_names_by_pkg.get(pkg, set())
+            is_dynamic_kept_gn_only = (
+                allows_dynamic_kept_by_pkg.get(pkg, False)
+                and set(b_by_var) == {"gn"}
+                and set(a_by_var) == {"gn"}
+                and src_target_name not in migrated_names
+                and (not pkg_url_name or pkg_url_name not in migrated_names)
+            )
+            if (
+                is_kept_gn_only
+                or is_unchanged_ancillary_dual
+                or is_dynamic_kept_gn_only
+            ):
                 pass
             else:
                 if "bazel" not in a_by_var:
@@ -2246,26 +3062,93 @@ def verify_parity(
                             file=bfile,
                         )
                     )
+                bz_dev_rec = a_by_var.get("bazel")
+                bz_dev_lbl = (
+                    (bz_dev_rec["source_label"] or bz_dev_rec["label"])
+                    if bz_dev_rec
+                    else ""
+                )
+                bz_dev_tname = (
+                    bz_dev_lbl.split(":", 1)[1].split("(", 1)[0]
+                    if ":" in bz_dev_lbl
+                    else ""
+                )
+                is_bazel_only_device_test = (
+                    bz_dev_tname in bazel_only_device_by_pkg.get(pkg, set())
+                )
+                # BootFS / non-`fuchsia-pkg://` device tests keep variant `gn`
+                # (never `-gn`) alongside their Bazel variant.
+                is_non_pkg_gn_retained = "gn" in a_by_var and not url_m
                 if (
                     ("gn" in b_by_var or "gn_dual" in b_by_var)
                     and "gn_dual" not in a_by_var
+                    and not is_non_pkg_gn_retained
+                    and not is_bazel_only_device_test
                     and not any(
                         _is_skipped_dual_test(r, footers.skipped_dual_tests)
                         for r in (b_group + a_group)
                     )
                 ):
-                    findings.append(
-                        make_finding(
-                            "dual_build_gn_variant_dropped",
-                            "ERROR",
-                            f"Dual-build package `{pkg}` (`## BAZEL2GN "
-                            f"SENTINEL` present) dropped the `-gn` GN test "
-                            f"copy of `{canon_id}` from `<build dir>/tests.json` "
-                            "without `Skipped-Dual-Tests:` attestation.",
-                            remediation=REMEDIATION,
-                            file=bfile,
+                    has_attn_skip = any(
+                        _is_attention_skipped_dual_test(
+                            r, attention_skipped_by_pkg.get(pkg, set())
                         )
+                        for r in (b_group + a_group)
                     )
+                    tgt_lbl = (
+                        a_by_var["bazel"]["source_label"]
+                        if "bazel" in a_by_var
+                        and a_by_var["bazel"].get("source_label")
+                        else (b_group[0]["source_label"] or b_group[0]["label"])
+                    )
+                    if (
+                        not has_commit_msg
+                        and has_attn_skip
+                        and "bazel" in a_by_var
+                    ):
+                        findings.append(
+                            make_finding(
+                                "dual_build_gn_variant_skipped_pre_upload",
+                                "INFO",
+                                f"Dual-build package `{pkg}` skips the `-gn` "
+                                f"GN test copy of `{canon_id}` via "
+                                "`# Needs reviewer attention (bazel2gn skip):` "
+                                "+ `# @bazel2gn:skip` while the change is "
+                                "uncommitted (no commit message exists yet for "
+                                "a `Skipped-Dual-Tests:` footer); the Bazel "
+                                "variant passed parity.",
+                                remediation=(
+                                    "Include `Needs reviewer attention:`, "
+                                    f"`Skipped-Dual-Tests: {tgt_lbl}`, and a "
+                                    "numeric `Bug: <id>` in "
+                                    "`CoderReport.summary` (and add "
+                                    f"`Skipped-Dual-Tests: {tgt_lbl}` + "
+                                    "`Bug: <id>` to the commit footers once "
+                                    "`HEAD` has a `TAG: planter` commit). Do "
+                                    "not dispute this INFO note."
+                                ),
+                                file=bfile,
+                            )
+                        )
+                    else:
+                        findings.append(
+                            make_finding(
+                                "dual_build_gn_variant_dropped",
+                                "ERROR",
+                                f"Dual-build package `{pkg}` (`## BAZEL2GN "
+                                f"SENTINEL` present) dropped the `-gn` GN test "
+                                f"copy of `{canon_id}` from `<build dir>/tests.json` "
+                                "without `Skipped-Dual-Tests:` attestation.",
+                                remediation=_dual_build_gn_dropped_remediation(
+                                    pkg,
+                                    tgt_lbl,
+                                    has_attn_skip,
+                                    has_commit_msg,
+                                    is_device=True,
+                                ),
+                                file=bfile,
+                            )
+                        )
         elif mode == "case3_gn2gone":
             if "bazel" not in a_by_var:
                 findings.append(
@@ -2431,16 +3314,22 @@ def verify_parity(
         pkg = package_of(primary_b["source_label"] or primary_b["label"])
         mode = pkg_modes.get(pkg, "untouched")
         bfile = _best_Build_file(pkg, "bazel" in a_by_var, workdir)
-        kept_gn_names = kept_gn_by_pkg.get(pkg, set())
+        kept_gn_info = kept_gn_info_by_pkg.get(
+            pkg, (set(), False, set(), set())
+        )
         src_name = (
             (primary_b["source_label"] or "").split(":", 1)[1]
             if ":" in (primary_b["source_label"] or "")
             else ""
         )
-        is_kept_gn_only = (
-            src_name in kept_gn_names
-            and "gn" in a_by_var
-            and "bazel" not in a_by_var
+        host_base = os.path.basename(primary_b["name"] or "")
+        is_kept_gn_only = _is_kept_gn_only_target(
+            src_name,
+            b_by_var,
+            a_by_var,
+            kept_gn_info,
+            allow_dynamic_bazel=not bazel_has_dynamic_by_pkg.get(pkg, False),
+            extra_names=(host_base,) if host_base else (),
         )
 
         if mode == "case1_full_removal":
@@ -2461,7 +3350,19 @@ def verify_parity(
                 pkg in unchanged_dual_build_pkgs
                 and set(b_by_var) == set(a_by_var)
             )
-            if not is_kept_gn_only and not is_unchanged_ancillary_dual:
+            migrated_names = migrated_names_by_pkg.get(pkg, set())
+            is_dynamic_kept_gn_only = (
+                allows_dynamic_kept_by_pkg.get(pkg, False)
+                and set(b_by_var) == {"gn"}
+                and set(a_by_var) == {"gn"}
+                and src_name not in migrated_names
+                and (not host_base or host_base not in migrated_names)
+            )
+            if (
+                not is_kept_gn_only
+                and not is_unchanged_ancillary_dual
+                and not is_dynamic_kept_gn_only
+            ):
                 if "bazel" not in a_by_var:
                     findings.append(
                         make_finding(
@@ -2497,18 +3398,62 @@ def verify_parity(
                         for r in (b_grp + a_matches)
                     )
                 ):
-                    findings.append(
-                        make_finding(
-                            "dual_build_gn_variant_dropped",
-                            "ERROR",
-                            f"Dual-build package `{pkg}` (`## BAZEL2GN "
-                            "SENTINEL` present) dropped the GN host test copy "
-                            f"of `{primary_b['name']}` (`{primary_b['source_label']}`) "
-                            "without `Skipped-Dual-Tests:` attestation.",
-                            remediation=REMEDIATION,
-                            file=bfile,
+                    has_attn_skip = any(
+                        _is_attention_skipped_dual_test(
+                            r, attention_skipped_by_pkg.get(pkg, set())
                         )
+                        for r in (b_grp + a_matches)
                     )
+                    tgt_lbl = (
+                        bz_host_lbl
+                        if bz_host_lbl
+                        else (primary_b["source_label"] or primary_b["label"])
+                    )
+                    if (
+                        not has_commit_msg
+                        and has_attn_skip
+                        and "bazel" in a_by_var
+                    ):
+                        findings.append(
+                            make_finding(
+                                "dual_build_gn_variant_skipped_pre_upload",
+                                "INFO",
+                                f"Dual-build package `{pkg}` skips the GN host "
+                                f"test copy of `{primary_b['name']}` "
+                                f"(`{primary_b['source_label']}`) via "
+                                "`# Needs reviewer attention (bazel2gn skip):` "
+                                "+ `# @bazel2gn:skip` while the change is "
+                                "uncommitted (no commit message exists yet for "
+                                "a `Skipped-Dual-Tests:` footer); the Bazel "
+                                "host test passed parity.",
+                                remediation=(
+                                    "Include `Needs reviewer attention:`, "
+                                    f"`Skipped-Dual-Tests: {tgt_lbl}`, and a "
+                                    "numeric `Bug: <id>` in "
+                                    "`CoderReport.summary` (and add "
+                                    f"`Skipped-Dual-Tests: {tgt_lbl}` + "
+                                    "`Bug: <id>` to the commit footers once "
+                                    "`HEAD` has a `TAG: planter` commit). Do "
+                                    "not dispute this INFO note."
+                                ),
+                                file=bfile,
+                            )
+                        )
+                    else:
+                        findings.append(
+                            make_finding(
+                                "dual_build_gn_variant_dropped",
+                                "ERROR",
+                                f"Dual-build package `{pkg}` (`## BAZEL2GN "
+                                "SENTINEL` present) dropped the GN host test copy "
+                                f"of `{primary_b['name']}` (`{primary_b['source_label']}`) "
+                                "without `Skipped-Dual-Tests:` attestation.",
+                                remediation=_dual_build_gn_dropped_remediation(
+                                    pkg, tgt_lbl, has_attn_skip, has_commit_msg
+                                ),
+                                file=bfile,
+                            )
+                        )
         elif mode == "case3_gn2gone":
             if "bazel" not in a_by_var:
                 findings.append(

@@ -206,7 +206,9 @@ def _pre_sentinel_packages_test_bin(
     pre_clean = gn_code(scan_txt)
     if not re.search(
         r"\b(?:bootfs_test|fuchsia_test_package|fuchsia_unittest_package|"
-        r"fuchsia_test_component|fuchsia_unittest_component)\s*\(",
+        r"fuchsia_test_component|fuchsia_unittest_component|"
+        r"fuchsia_test_component_with_expectations|"
+        r"fuchsia_test_with_expectations_package)\s*\(",
         pre_clean,
     ):
         return False
@@ -229,6 +231,10 @@ def _pre_sentinel_packages_test_bin(
             pat = r'"' + re.escape(pref) + r'(?:\([^"]*\))?"'
         if re.search(pat, pre_clean):
             return True
+    if not rel_from_anc and "$" in pre_clean:
+        return bin_name in pcl.expand_gn_local_label_refs(
+            pre_clean, pkg_dir=pkg_dir, workdir=workdir
+        )
     return False
 
 
@@ -730,6 +736,189 @@ def selects_only_own_package(entry, pkg):
     return entry.split(":", 1)[0] == f"//{pkg}"
 
 
+GN_TARGET_DECL_RE = re.compile(
+    r'\b(?!(?:template|set_defaults)\b)[A-Za-z_]\w*\s*\(\s*"([^"]+)"\s*\)\s*\{'
+)
+
+
+# Return the set of GN target names declared in comment-stripped GN text.
+def _gn_declared_target_names(gn_clean_code):
+    return set(GN_TARGET_DECL_RE.findall(gn_clean_code or ""))
+
+
+# Check whether a same-package GN block references local target `name`.
+def _refs_local_or_default(body, pkg_dir, name):
+    if refs_local(body, pkg_dir, name):
+        return True
+    if pkg_dir and name == os.path.basename(pkg_dir):
+        return bool(
+            re.search(r'"//' + re.escape(pkg_dir) + r'(?:\([^"]*\))?"', body)
+        )
+    return False
+
+
+# Collect `target_name` plus same-package groups that transitively depend on it.
+def _local_forwarding_group_targets(gn_clean_code, pkg_dir, target_name):
+    groups = {}
+    for m in GN_GROUP_OR_STD_TEST_GROUPS_RE.finditer(gn_clean_code):
+        g_name = m.group(2)
+        body = gn_clean_code[m.end() : closing(gn_clean_code, m.end() - 1)]
+        groups[g_name] = groups.get(g_name, "") + "\n" + body
+    reached = {target_name}
+    changed = True
+    while changed:
+        changed = False
+        for g_name, body in groups.items():
+            if g_name in reached:
+                continue
+            if any(_refs_local_or_default(body, pkg_dir, t) for t in reached):
+                reached.add(g_name)
+                changed = True
+    return reached
+
+
+# Remove root test aggregation groups (`group("tests")`, `standardized_test_groups`, etc.)
+# from comment-stripped GN code so only custom/non-root callers remain.
+def _strip_gn_root_test_groups(gn_clean_code):
+    parts = []
+    pos = 0
+    for m in GN_GROUP_OR_STD_TEST_GROUPS_RE.finditer(gn_clean_code):
+        tmpl, g_name = m.group(1), m.group(2)
+        if tmpl == "standardized_test_groups" or g_name in ROOT_TEST_GROUPS:
+            if m.start() < pos:
+                continue
+            parts.append(gn_clean_code[pos : m.start()])
+            pos = closing(gn_clean_code, m.end() - 1) + 1
+    parts.append(gn_clean_code[pos:])
+    return "".join(parts)
+
+
+# Strip bazel_test_suite() blocks, visibility/assert_no_deps lists, target headers,
+# and scalar name attributes so non-dependency strings don't count as GN callers.
+def _strip_gn_non_dep_contexts(gn_clean_code):
+    parts = []
+    pos = 0
+    for m in SUITE_RE.finditer(gn_clean_code):
+        parts.append(gn_clean_code[pos : m.start()])
+        pos = closing(gn_clean_code, m.end() - 1) + 1
+    parts.append(gn_clean_code[pos:])
+    cleaned = "".join(parts)
+    cleaned = re.sub(
+        r"\b(?:[A-Za-z0-9_]*_?visibility(?:_[A-Za-z0-9_]+)?|assert_no_deps)\s*\+?=\s*\[[^\]]*\]",
+        "",
+        cleaned,
+        flags=re.DOTALL,
+    )
+    cleaned = re.sub(
+        r'(\b(?!template\b)[A-Za-z_]\w*\s*\(\s*")([^"]*)("\s*\)\s*\{)',
+        r"\1\3",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(\b(?:output_name|package_name|component_name|crate_name|binary_name|"
+        r'library_name|test_component_name|sdk_name|product_bundle_name)\s*=\s*")([^"]*)(")',
+        r"\1\3",
+        cleaned,
+    )
+    return cleaned
+
+
+# Check whether cleaned GN code in `caller_dir` references any target in `target_names`
+# belonging to `target_pkg`.
+def _gn_code_refs_pkg_targets(cleaned_code, caller_dir, target_pkg, target_names):
+    for m in re.finditer(r'"([^"\n]+)"', cleaned_code):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        lbl = re.sub(r"\([^)]*\)$", "", raw)
+        if not lbl or lbl.startswith(":") or any(ch in lbl for ch in (" ", "\t", "$", "*")):
+            continue
+        if lbl.startswith("//"):
+            body = lbl[2:]
+            if ":" in body:
+                ref_dir, ref_name = body.split(":", 1)
+                ref_dir = ref_dir.strip("/")
+            else:
+                ref_dir = body.strip("/")
+                ref_name = os.path.basename(ref_dir)
+        else:
+            if lbl.startswith("/") or lbl.startswith("-"):
+                continue
+            if ":" in lbl:
+                rel_part, ref_name = lbl.split(":", 1)
+            else:
+                rel_part, ref_name = lbl, ""
+            if not rel_part:
+                continue
+            joined = os.path.join(caller_dir, rel_part) if caller_dir else rel_part
+            ref_dir = os.path.normpath(joined).replace("\\", "/").strip("/")
+            if ref_dir == ".":
+                ref_dir = ""
+            if not ref_name:
+                ref_name = os.path.basename(ref_dir)
+        if ref_dir == target_pkg and ref_name in target_names:
+            return True
+    return False
+
+
+# Check whether a newly added per-package `bazel_test_suite(s_name)` preserves a
+# pre-existing GN test target that external GN callers (downstream sub-repositories
+# or non-ancestor/non-root GN test groups and bundles) depend on directly or via a
+# same-package forwarding group.
+def _has_external_forwarding_suite_caller(td, s_name, gn_src, td_base_gn_src):
+    if not td_base_gn_src:
+        return False
+    if s_name not in _gn_declared_target_names(gn_code(td_base_gn_src)):
+        return False
+    target_names = _local_forwarding_group_targets(gn_code(gn_src), td, s_name)
+
+    cand_rels = set()
+    anc = os.path.dirname(td)
+    while True:
+        anc_rel = os.path.join(anc, "BUILD.gn") if anc else "BUILD.gn"
+        if os.path.isfile(os.path.join(workdir, anc_rel)):
+            cand_rels.add(anc_rel)
+        if not anc:
+            break
+        anc = os.path.dirname(anc)
+
+    pats = ["-e", f"//{td}"]
+    base_td = os.path.basename(td)
+    if base_td:
+        pats += ["-e", f"{base_td}:{s_name}"]
+    if base_td and base_td not in ("tests", "test", "testing", "lib", "bin", "src"):
+        pats += ["-e", f"../{base_td}"]
+    if "/" in td:
+        tail2 = "/".join(td.split("/")[-2:])
+        pats += ["-e", f"/{tail2}"]
+    for abs_p in rl.grep_checkout_files(workdir, pats, ["*.gn", "*.gni"]):
+        rel = os.path.relpath(abs_p, workdir).replace("\\", "/")
+        if not rel.startswith(".."):
+            cand_rels.add(rel)
+
+    for caller_rel in sorted(cand_rels):
+        caller_dir = os.path.dirname(caller_rel).strip("/")
+        if caller_dir == td:
+            continue
+        code = read_gn(caller_rel)
+        if not code:
+            continue
+        is_subrepo = rl.is_any_vendor_pkg(caller_rel)
+        is_ancestor = not is_subrepo and (
+            caller_dir == "" or td.startswith(caller_dir + "/")
+        )
+        # Ancestor root test groups (`group("tests")`, etc.) in the main repo are
+        # standard area aggregation and should be removed rather than kept via a
+        # per-package suite; any other caller (downstream sub-repo, non-ancestor
+        # bundle, or custom non-root group) requires keeping the forwarding suite.
+        if is_ancestor and os.path.basename(caller_rel) == "BUILD.gn":
+            code = _strip_gn_root_test_groups(code)
+        cleaned = _strip_gn_non_dep_contexts(code)
+        if _gn_code_refs_pkg_targets(cleaned, caller_dir, td, target_names):
+            return True
+    return False
+
+
 def check_new_test_suites():
     """Flags test_suite()s that the change adds to any BUILD.bazel."""
     for rel in sorted(task_changed_files):
@@ -1007,6 +1196,8 @@ def was_unwired_gn_test_package_at_base(base_gn_text, parent_gn_text, target_nam
     ):
         return False
     if re.search(r'":' + re.escape(target_name) + r'(?:\(|")', base_clean):
+        return False
+    if "$" in base_clean and target_name in pcl.expand_gn_local_label_refs(base_clean):
         return False
     if parent_clean and re.search(
         r":" + re.escape(target_name) + r'(?:\(|")', parent_clean
@@ -2046,6 +2237,31 @@ def modify_delete_conflict_hint(conflict_msgs):
     )
 
 
+# Explain how to resolve conflicts in a migrated package's BUILD.gn where upstream modified
+# a GN target that this migration moved to BUILD.bazel (e.g. added or removed deps/sources).
+def migrated_build_gn_conflict_hint(conflicted_files):
+    migrated_gns = []
+    for rel_path in conflicted_files or []:
+        if os.path.basename(rel_path) != "BUILD.gn":
+            continue
+        pkg_dir = os.path.dirname(rel_path)
+        bazel_rel = f"{pkg_dir}/BUILD.bazel" if pkg_dir else "BUILD.bazel"
+        if os.path.isfile(os.path.join(workdir, bazel_rel)):
+            migrated_gns.append((rel_path, bazel_rel))
+    if not migrated_gns:
+        return ""
+    gn_desc = ", ".join(f"'{g}'" for g, _ in migrated_gns)
+    bz_desc = ", ".join(f"'{b}'" for _, b in migrated_gns)
+    return (
+        f" For the conflict in migrated {gn_desc}: if upstream modified a GN target "
+        f"that this change moved to {bz_desc} (such as adding or removing deps, "
+        "sources, or configs), do not re-add the deleted GN target in `BUILD.gn`; "
+        f"port upstream's target edits into the corresponding target in {bz_desc}, "
+        "re-run `fx bazel2gn` if dual-built, and keep `BUILD.gn` clean (or `git rm` "
+        "it in Case 1)."
+    )
+
+
 def build_rebase_command_hint(
     composite_ref, has_stacked_parents, drop_obsolete_ancestors=False
 ):
@@ -2833,11 +3049,15 @@ if origin_main and head_sha and head_sha != origin_main:
                     "(`checkout|jiri patch`) to fail across all builders "
                     "with `Failed to rebase`."
                 )
-                rem_text = build_rebase_command_hint(
-                    composite_ref_name,
-                    has_stacked_ancestors,
-                    drop_obsolete_ancestors,
-                ) + modify_delete_conflict_hint(conflict_msgs)
+                rem_text = (
+                    build_rebase_command_hint(
+                        composite_ref_name,
+                        has_stacked_ancestors,
+                        drop_obsolete_ancestors,
+                    )
+                    + modify_delete_conflict_hint(conflict_msgs)
+                    + migrated_build_gn_conflict_hint(conflicted_files)
+                )
                 findings.append({
                     "source": "cq_reachability",
                     "category": "upstream_rebase_conflict",
@@ -5809,6 +6029,33 @@ for td in effective_target_dirs:
             )
         )
 
+    # Check whether a pre-migration GN test binary existed in base BUILD.gn without
+    # any local, ancestor, or cross-package GN reference (so leaving its migrated
+    # copy unreferenced preserves 1-to-1 parity without speculative wiring).
+    def was_unreferenced_gn_test_binary_at_base(t_name):
+        if not base_gn_clean or not t_name:
+            return False
+        bin_decl_re = re.compile(
+            r'\b(?:test|cc_test_executable|rustc_test|go_test)\(\s*"'
+            + re.escape(t_name)
+            + r'"\s*\)'
+        )
+        if not bin_decl_re.search(base_gn_clean):
+            return False
+        base_dep_code = gn_dep_code(base_gn_clean)
+        local_ref_pat = (
+            r'"(?://' + re.escape(td) + r')?:' + re.escape(t_name) + r'(?:\(|")'
+            if td
+            else r'":' + re.escape(t_name) + r'(?:\(|")'
+        )
+        if td and t_name == os.path.basename(td):
+            local_ref_pat += r'|"//' + re.escape(td) + r'(?:\(|")'
+        if re.search(local_ref_pat, base_dep_code):
+            return False
+        if direct_gn_test_callers(td, t_name):
+            return False
+        return not _is_referenced_by_cross_pkg_gn(td, t_name)
+
     # Check whether any ancestor BUILD.gn references pkg_dir:tests($host_toolchain).
     def ancestor_gn_calls_host_tests_group(pkg_dir):
         if not pkg_dir:
@@ -6468,6 +6715,8 @@ for td in effective_target_dirs:
         if pkg_nm not in paired_gn_test_pkgs
     ]
 
+    gn_pre_expanded_refs = None
+    gn_full_expanded_refs = None
     for t_name, rule_name, lineno, check_linenos in reachability_targets:
         # Check if this test target (or test attribute) has `# @bazel2gn:skip` in BUILD.bazel
         # (so bazel2gn does not generate a GN copy; migration_sanity.sh validates the skip).
@@ -6493,8 +6742,20 @@ for td in effective_target_dirs:
             gn_pre_no_suites = strip_bazel_test_suites(gn_code(gn_src[: m_sent.start()]))
             gn_post_code = gn_code(gn_src[m_sent.end() :])
             ref_in_gn_pre = bool(
-                re.search(r'":' + re.escape(gn_t_name) + r'(?:\(|")', gn_pre_no_suites)
+                re.search(
+                    r'"(?://' + re.escape(td) + r')?:' + re.escape(gn_t_name) + r'(?:\(|")',
+                    gn_pre_no_suites,
+                )
             )
+            # Expand GN vars, foreach loops (including scope lists), and local template()
+            # invocations so interpolated pre-sentinel refs are recognized without matching
+            # uninvoked templates or unused variables.
+            if not ref_in_gn_pre and "$" in gn_pre_no_suites:
+                if gn_pre_expanded_refs is None:
+                    gn_pre_expanded_refs = pcl.expand_gn_local_label_refs(
+                        gn_pre_no_suites, pkg_dir=td, workdir=workdir
+                    )
+                ref_in_gn_pre = gn_t_name in gn_pre_expanded_refs
             needs_host_gn_ref = ran_on_host_in_base_gn(gn_t_name) and not bool(
                 re.search(
                     r'":' + re.escape(gn_t_name) + r'\(\$host_toolchain\)"',
@@ -6582,6 +6843,10 @@ for td in effective_target_dirs:
                 or ref_in_gn_post_pkg
                 or ref_in_ancestor_gn
                 or _is_referenced_by_cross_pkg_gn(td, gn_t_name)
+                or (
+                    rule_name in ("rustc_test", "cc_test", "fx_cc_test_binary", "go_test")
+                    and was_unreferenced_gn_test_binary_at_base(gn_t_name)
+                )
             ):
                 src_desc = (
                     f'`fx_package(name = "{gn_t_name}")` + `{rule_name}`'
@@ -6626,6 +6891,14 @@ for td in effective_target_dirs:
             f"{os.path.basename(td)}:{t_name}",
         ]
         referenced_in_gn = any(p in gn_src for p in ref_patterns)
+        if not referenced_in_gn and "$" in gn_src:
+            if gn_full_expanded_refs is None:
+                gn_full_expanded_refs = pcl.expand_gn_local_label_refs(
+                    strip_bazel_test_suites(gn_code(gn_src)),
+                    pkg_dir=td,
+                    workdir=workdir,
+                )
+            referenced_in_gn = t_name in gn_full_expanded_refs
         referenced_in_parent = any(p in parent_gn_src for p in ref_patterns) or (
             f'"{os.path.basename(td)}:tests"' in parent_gn_src
         )
@@ -6636,6 +6909,10 @@ for td in effective_target_dirs:
             or referenced_in_bazel
             or _is_referenced_by_cross_pkg_gn(td, t_name)
             or wired_via_bazel_test_suite(td, t_name)
+            or (
+                rule_name in ("rustc_test", "cc_test", "fx_cc_test_binary", "go_test")
+                and was_unreferenced_gn_test_binary_at_base(t_name)
+            )
         ):
             findings.append({
                 "source": "cq_reachability",
@@ -6822,39 +7099,6 @@ for td in effective_target_dirs:
         if src and not SENTINEL_RE.search(src):
             td_base_gn_src = src
             break
-    # Check whether a per-package `bazel_test_suite("<suite_name>")` preserves a pre-existing
-    # GN test target label that external GN files still reference directly.
-    def has_external_gn_suite_caller(pkg_dir, suite_name, base_gn_src):
-        if not base_gn_src:
-            return False
-        base_clean = gn_code(base_gn_src)
-        if not re.search(
-            r'\b[A-Za-z_]\w*\(\s*"' + re.escape(suite_name) + r'"\s*\)',
-            base_clean,
-        ):
-            return False
-        pkg_base = os.path.basename(pkg_dir)
-        pattern_args = ["-e", f"{pkg_base}:{suite_name}"]
-        if suite_name == pkg_base:
-            pattern_args.extend(["-e", f"//{pkg_dir}"])
-        file_globs = ["BUILD.gn", "**/BUILD.gn", "*.gni", "**/*.gni"]
-        own_gn = f"{pkg_dir}/BUILD.gn"
-        lbl_re = r'"//' + re.escape(pkg_dir) + r":" + re.escape(suite_name) + r'(?:\(|")'
-        if suite_name == pkg_base:
-            lbl_re += r'|"//' + re.escape(pkg_dir) + r'(?:\(|")'
-        for abs_p in rl.grep_checkout_files(workdir, pattern_args, file_globs):
-            rel = os.path.relpath(abs_p, workdir).replace(os.sep, "/")
-            if rel == own_gn:
-                continue
-            try:
-                with open(abs_p, encoding="utf-8", errors="replace") as fh:
-                    ext_clean = gn_code(fh.read())
-            except OSError:
-                continue
-            if re.search(lbl_re, ext_clean):
-                return True
-        return False
-
     # Verify that deleting BUILD.gn does not leave live references in other GN files
     # (such as product_bundle_test_group() or downstream vendor test groups), which
     # causes `gn gen` in CQ to fail with `Can't load input file`.
@@ -7003,9 +7247,12 @@ for td in effective_target_dirs:
             # that selects nothing but this one package is per-package.
             if not entries or not all(selects_only_own_package(e, td) for e in entries):
                 continue
-            # Keep a same-named forwarding suite when external GN targets (such as
-            # product_bundle_test_group entries) still reference //<td >:<s_name>.
-            if has_external_gn_suite_caller(td, s_name, td_base_gn_src):
+            # Preserve per-package forwarding suites that replace a pre-existing GN
+            # test target still referenced by downstream sub-repositories, non-ancestor
+            # test bundles, or custom non-root GN test groups.
+            if _has_external_forwarding_suite_caller(
+                td, s_name, gn_src, td_base_gn_src
+            ):
                 continue
             findings.append({
                 "source": "cq_reachability",
@@ -7023,7 +7270,9 @@ for td in effective_target_dirs:
                     f"entry and unused import) from '{gn_rel}'. For the tests, "
                     f"{test_selection_hint(td, ignore_gn_file=gn_rel)}. A nested suite is "
                     "fine when its tests mustn't run with the area suite (e.g. a "
-                    "config-gated suite whose tests the area suite excludes)."
+                    "config-gated suite whose tests the area suite excludes) or when it "
+                    "preserves a pre-existing GN test target for external test bundles "
+                    "that don't include the area suite."
                 ),
             })
     if not exportable or not FX_TEST_AVAILABLE:

@@ -114,7 +114,13 @@ emit findings to re-litigate rules owned by passing checks:
      upstream deps block any target or test, the entire directory must remain unmigrated - except
      for GN-kept test packages using `subpackages`, `renameable_subpackages`, `data_deps`, or
      `fuchsia_fuzzer_package`, together with any package-private `fuchsia_test_component` /
-     `fuchsia_component` wrappers consumed solely by them, when `migration_sanity` passes).
+     `fuchsia_component` wrappers consumed solely by them, when `migration_sanity` passes, OR
+     when the task is an authorized partial migration where each kept target is blocked on
+     unmigrated dependencies, carries `# TODO(https://fxbug.dev/<id>): partial migration: kept in
+     GN until <labels> migrate` directly above its definition, and is surfaced by
+     `migration_sanity` as `INFO: partial_migration_target_kept_above_sentinel` alongside a
+     `Needs reviewer attention:` note in the CL description — for those, keep `passed=true` and
+     emit at most an `"info"` finding).
    - Do **NOT** flag `unmatched_target` when a pre-migration GN target removed from `BUILD.gn` and
      omitted from `BUILD.bazel` is dead code with zero callers across the tree (verify with
      `find_rdeps`), especially when its `sources` and `public` headers are already compiled and
@@ -313,7 +319,10 @@ emit findings to re-litigate rules owned by passing checks:
      packages above the sentinel due to unmigrated external dependencies (other than GN-kept test
      packages using `subpackages`, `renameable_subpackages`, `data_deps`, or
      `fuchsia_fuzzer_package`, which remain above the sentinel alongside their package-private
-     components while convertible binaries and libraries migrate).
+     components while convertible binaries and libraries migrate, or targets explicitly authorized
+     and annotated with `# TODO(https://fxbug.dev/<id>): partial migration: kept in GN until
+     <labels> migrate`, which `migration_sanity` surfaces as
+     `INFO: partial_migration_target_kept_above_sentinel`).
    - **Valid `# @bazel2gn:skip` conditions on tests in Case 2**: Reject (`passed=false`)
      `# @bazel2gn:skip` on a test rule or attribute (`with_unit_tests`, `with_host_unit_tests`,
      `test_deps`) UNLESS one of these 5 conditions holds:

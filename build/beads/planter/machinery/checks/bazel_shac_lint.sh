@@ -73,6 +73,21 @@ REMEDIATION_BY_RULE = {
         "deps from parent BUILD.gn groups; the area's bazel_test_suite() pattern\n"
         "in BUILD.gn finds the tests instead."
     ),
+    "bazel_registered_repository_labels": (
+        "Replace the main-repository `//...` label with the `@<repo>` label reported\n"
+        "above (registered in `//build/bazel/toplevel.MODULE.bazel`) and re-run\n"
+        "`fx bazel2gn`. Do not add `# @bazel2gn:path_overwrite:` when\n"
+        "`//build/tools/bazel2gn/third_party_target_map.json` already maps the\n"
+        "`@<repo>` label to the original GN label; only add `path_overwrite` if\n"
+        "`fx bazel2gn` cannot translate that `@<repo>` target automatically.\n"
+        "If C/C++ sources or headers in the migrated package fail to compile against\n"
+        "`@<repo>` because they use repo-root-relative `#include \"<repo_path>/...\"`\n"
+        "directives, rewrite only those `#include` lines to the repository's canonical\n"
+        "header path (for example `#include <header/path.h>`), run\n"
+        "`fx format-code --changed-lines --files=<file>` to sort includes, and note\n"
+        "the include normalization in the commit body (`build_only_scope` allows\n"
+        "registered-repository `#include` normalization)."
+    ),
     "bazel_fuchsia_wrappers": (
         "Replace unwrapped upstream C/C++ or Rust rules (`cc_library`, `cc_binary`,\n"
         "`cc_shared_library`, `cc_test`, `rust_*`) on added or migrated targets with\n"
@@ -369,7 +384,9 @@ def file_kind(path):
     base = os.path.basename(path)
     if base.endswith(".bzl"):
         return "bzl"
-    return "build" if base in ("BUILD.bazel", "BUILD") else "other"
+    if base in ("BUILD.bazel", "BUILD") or base.endswith(".BUILD.bazel"):
+        return "build"
+    return "other"
 
 
 groups = {}
