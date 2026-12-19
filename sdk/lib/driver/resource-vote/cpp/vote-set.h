@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <source_location>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -84,19 +85,23 @@ enum class EntryKind : uint8_t {
 // Returns "live", "orphan" or "hold".
 std::string_view EntryKindToString(EntryKind kind);
 
-// Severity of a log message emitted by a `VoteSet`.
+// Severity of a log message emitted by resource-vote helpers.
 enum class LogSeverity : uint8_t {
+  kDebug,
+  kInfo,
   kWarning,
   kError,
 };
 
-// Receives log messages emitted by a `VoteSet`. By default messages go to the driver's global
-// logger (`fdf::Logger`), if one is set.
+// Receives log messages emitted by resource-vote helpers. By default messages go to the driver's
+// global logger (`fdf::Logger`), if one is set.
 using LogSink = fit::function<void(LogSeverity severity, const std::string& message)>;
 
 namespace internal {
 uint64_t NextId();
 void DefaultLog(LogSeverity severity, const std::string& message);
+void DefaultLogAt(LogSeverity severity, const std::string& message,
+                  const std::source_location& loc);
 }  // namespace internal
 
 // Identifies one consumer connection's vote. Votes are not tied to a particular `VoteSet`; they
