@@ -490,6 +490,20 @@ class NetworkDeviceTest : public ::testing::Test {
   }
 
  protected:
+  std::optional<bool> IsSessionRxValid() {
+    auto* dev = static_cast<internal::DeviceInterface*>(device_.get());
+    if (dev == nullptr) {
+      return std::nullopt;
+    }
+    fbl::AutoLock rx_lock(&dev->rx_lock_);
+    SharedAutoLock control_lock(&dev->control_lock_);
+    if (dev->session_ == nullptr) {
+      return std::nullopt;
+    }
+    dev->session_->AssertParentRxLock(*dev);
+    return dev->session_->IsRxValid();
+  }
+
   fdf_testing::DriverRuntime driver_runtime_;
   fdf::UnsynchronizedDispatcher impl_dispatcher_;
   libsync::Completion impl_dispatcher_shutdown_;
@@ -4677,6 +4691,213 @@ TEST_F(NetworkDeviceTest, CompleteRxZeroPartBuffer) {
   ASSERT_STATUS(WaitRxAvailable(zx::deadline_after(zx::msec(50))), ZX_ERR_TIMED_OUT);
   EXPECT_EQ(impl_.rx_buffer_count(), impl_.info().rx_depth);
 }
+
+namespace {
+
+// Binds |impl| onto an UnsynchronizedDispatcher with a distinct driver owner,
+// matching production where NetworkDeviceImpl belongs to a separate vendor
+// driver. This allows driver_runtime to inline calls into NetworkDeviceImpl
+// (such as Stop()) directly from DeviceInterface dispatchers.
+class SeparateOwnerDispatcher {
+ public:
+  explicit SeparateOwnerDispatcher(FakeNetworkDeviceImpl& impl) : impl_(impl) {
+    zx::result dispatcher = fdf_env::DispatcherBuilder::CreateUnsynchronizedWithOwner(
+        &driver_owner_, {}, "fake-netdev-impl",
+        [this](fdf_dispatcher_t*) { dispatcher_shutdown_.Signal(); });
+    ZX_ASSERT_MSG(dispatcher.is_ok(), "failed to create fake impl dispatcher: %s",
+                  dispatcher.status_string());
+    dispatcher_ = std::move(dispatcher.value());
+    impl_.set_dispatcher(dispatcher_.get());
+  }
+
+  void Shutdown() {
+    if (!dispatcher_.get()) {
+      return;
+    }
+    libsync::Completion driver_shutdown;
+    fdf_env::DriverShutdown shutdown;
+    ZX_ASSERT_MSG(
+        shutdown.Begin(&driver_owner_,
+                       [&driver_shutdown](const void*) { driver_shutdown.Signal(); }) == ZX_OK,
+        "failed to begin fake driver shutdown");
+    driver_shutdown.Wait();
+    dispatcher_shutdown_.Wait();
+    dispatcher_.reset();
+    impl_.set_dispatcher(nullptr);
+  }
+
+  ~SeparateOwnerDispatcher() { Shutdown(); }
+
+ private:
+  FakeNetworkDeviceImpl& impl_;
+  int driver_owner_ = 0;
+  libsync::Completion dispatcher_shutdown_;
+  fdf::UnsynchronizedDispatcher dispatcher_;
+};
+
+class SeparateOwnerNetworkDeviceTest : public NetworkDeviceTest {
+ public:
+  void SetUp() override {
+    NetworkDeviceTest::SetUp();
+    fake_impl_dispatcher_.emplace(impl_);
+  }
+
+  void TearDown() override {
+    impl_.SetOnStop(nullptr);
+    DiscardDeviceSync();
+    fake_impl_dispatcher_.reset();
+    NetworkDeviceTest::TearDown();
+  }
+
+ private:
+  std::optional<SeparateOwnerDispatcher> fake_impl_dispatcher_;
+};
+
+TEST_F(SeparateOwnerNetworkDeviceTest, SessionPurgesRxBeforeStoppingDevice) {
+  std::optional<bool> rx_valid_at_stop;
+  auto clear_on_stop = fit::defer([this] { impl_.SetOnStop(nullptr); });
+
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  TestSession session;
+  ASSERT_OK(OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength, {}, nullptr,
+                        netdev::wire::SessionFlags::kReceiveRxPowerLeases));
+  ASSERT_OK(AttachSessionPort(session, port13_));
+  ASSERT_OK(WaitSessionStarted());
+  ASSERT_OK(WaitStart());
+
+  // Queue 1 RX buffer and 1 TX buffer so the session remains alive with
+  // in-flight buffers when NetworkDeviceImpl::Stop() is invoked.
+  session.ResetDescriptor(kDescriptorIndex0);
+  ASSERT_OK(session.SendRx(kDescriptorIndex0));
+  ASSERT_OK(WaitRxAvailable());
+
+  const netdev::wire::PortId port13_id = GetSaltedPortId(kPort13);
+  buffer_descriptor_t& tx_desc = session.ResetDescriptor(kTxDescriptorStartIndex);
+  tx_desc.port_id = {
+      .base = port13_id.base,
+      .salt = port13_id.salt,
+  };
+  ASSERT_OK(session.SendTx(kTxDescriptorStartIndex));
+  ASSERT_OK(WaitTx());
+
+  // Issue a pending WatchDelegatedRxLease so rx_lease_completer_ is populated
+  // before closing the session.
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  std::optional<zx_status_t> watch_status;
+  fidl::WireClient<netdev::Session> session_cli(session.session().TakeClientEnd(),
+                                                loop.dispatcher());
+  session_cli->WatchDelegatedRxLease().Then(
+      [&watch_status](fidl::WireUnownedResult<netdev::Session::WatchDelegatedRxLease>& result) {
+        watch_status = result.status();
+      });
+  ASSERT_OK(loop.RunUntilIdle());
+  ASSERT_FALSE(watch_status.has_value());
+
+  impl_.SetOnStop([this, &rx_valid_at_stop] { rx_valid_at_stop = IsSessionRxValid(); });
+
+  ASSERT_OK(session_cli->Close().status());
+
+  ASSERT_OK(WaitStop());
+  ASSERT_OK(WaitSessionDied());
+
+  while (!watch_status.has_value()) {
+    ASSERT_OK(loop.Run(TEST_DEADLINE, true));
+  }
+  EXPECT_STATUS(watch_status.value(), ZX_ERR_CANCELED);
+  EXPECT_EQ(rx_valid_at_stop, std::optional<bool>(false));
+}
+
+TEST_F(SeparateOwnerNetworkDeviceTest, SessionCloseConcurrentWithBufferReturns) {
+  // Add worker threads to the default thread pool (under DriverRuntimeEnv's
+  // static thread spawning) so impl_dispatcher_, ifc_dispatcher_, and
+  // fake_impl_dispatcher_ execute concurrently across teardown and buffer
+  // returns.
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+
+  // Keep rx_depth below kDefaultTxDepth while queuing extra descriptors in
+  // fifo_rx_ so RxQueue::WatchThread actively attempts to replenish RX buffers
+  // concurrently with session close.
+  constexpr uint16_t kTestRxDepth = 4;
+  constexpr uint16_t kTotalRxDescriptors = kTestRxDepth + 2;
+  impl_.info().rx_depth = kTestRxDepth;
+  impl_.info().rx_threshold = kTestRxDepth / 2;
+  impl_.set_auto_stop(true);
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  const netdev::wire::PortId port13_id = GetSaltedPortId(kPort13);
+  constexpr size_t kIterations = 30;
+  for (size_t i = 0; i < kIterations; ++i) {
+    SCOPED_TRACE(i);
+    TestSession session;
+    ASSERT_OK(OpenSession(&session));
+    ASSERT_OK(AttachSessionPort(session, port13_));
+    ASSERT_OK(WaitStart());
+
+    std::array<uint16_t, kTotalRxDescriptors> rx_descriptors;
+    for (uint16_t idx = 0; idx < kTotalRxDescriptors; ++idx) {
+      session.ResetDescriptor(idx);
+      rx_descriptors[idx] = idx;
+    }
+    size_t actual = 0;
+    ASSERT_OK(session.SendRx(rx_descriptors.data(), rx_descriptors.size(), &actual));
+    ASSERT_EQ(actual, rx_descriptors.size());
+    while (impl_.rx_buffer_count() < kTestRxDepth) {
+      ASSERT_OK(WaitRxAvailable());
+    }
+
+    buffer_descriptor_t& tx_desc = session.ResetDescriptor(kTxDescriptorStartIndex);
+    tx_desc.port_id = {
+        .base = port13_id.base,
+        .salt = port13_id.salt,
+    };
+    ASSERT_OK(session.SendTx(kTxDescriptorStartIndex));
+    while (impl_.tx_buffer_count() < 1) {
+      ASSERT_OK(WaitTx());
+    }
+
+    ASSERT_OK(session.Close());
+
+    if (i % 2 == 1) {
+      fbl::SizedDoublyLinkedList tx_buffers = impl_.TakeTxBuffers();
+      if (!tx_buffers.is_empty()) {
+        TxFidlReturnTransaction tx_return(&impl_);
+        while (!tx_buffers.is_empty()) {
+          std::unique_ptr tx = tx_buffers.pop_front();
+          tx->set_status(ZX_ERR_UNAVAILABLE);
+          tx_return.Enqueue(std::move(tx));
+        }
+        tx_return.Commit();
+      }
+
+      fbl::SizedDoublyLinkedList rx_buffers = impl_.TakeRxBuffers();
+      if (!rx_buffers.is_empty()) {
+        RxFidlReturnTransaction rx_return(&impl_);
+        bool return_fulfilled = true;
+        while (!rx_buffers.is_empty()) {
+          std::unique_ptr rx = rx_buffers.pop_front();
+          if (return_fulfilled) {
+            rx->SetReturnLength(64);
+            rx_return.Enqueue(std::move(rx), kPort13);
+            return_fulfilled = false;
+          } else {
+            rx->SetReturnLength(0);
+            rx_return.Enqueue(std::move(rx), netdev::wire::kMaxPorts);
+          }
+        }
+        rx_return.Commit();
+      }
+    }
+
+    ASSERT_OK(WaitStop());
+    ASSERT_OK(WaitSessionDied());
+    ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
+    impl_.WaitReleased();
+  }
+}
+
+}  // namespace
 
 }  // namespace testing
 }  // namespace network

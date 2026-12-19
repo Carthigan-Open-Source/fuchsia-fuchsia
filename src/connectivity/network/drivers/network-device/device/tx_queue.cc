@@ -255,7 +255,7 @@ void TxQueue::Thread(cpp20::span<fuchsia_hardware_network_driver::wire::TxBuffer
 
 zx_status_t TxQueue::UpdateFifoWatches() {
   fbl::AutoLock lock(&parent_->tx_lock());
-  if (!session_.has_value()) {
+  if (!session_.has_value() || session_->stopped) {
     return ZX_OK;
   }
 
@@ -297,8 +297,8 @@ zx_status_t TxQueue::UpdateFifoWatches() {
 zx_status_t TxQueue::HandleFifoSignal(
     cpp20::span<fuchsia_hardware_network_driver::wire::TxBuffer> buffers, zx_signals_t signals) {
   fbl::AutoLock lock(&parent_->tx_lock());
-  // Session already removed from Tx queue, packet was lingering in the port.
-  if (!session_.has_value()) {
+  // Session already removed or stopped from Tx queue, packet was lingering in the port.
+  if (!session_.has_value() || session_->stopped) {
     return ZX_OK;
   }
 
@@ -378,6 +378,7 @@ bool TxQueue::ReturnBuffers() {
   // record if the queue was full, meaning that the session may have halted fetching tx frames due
   // to overruns:
   bool was_full = in_flight_->available() == 0;
+  ZX_ASSERT(return_queue_->count() == 0 || session_.has_value());
   while (return_queue_->count()) {
     auto& buff = in_flight_->Get(return_queue_->Peek());
     session_->session->MarkTxReturnResult(buff.descriptor_index, buff.result);
@@ -412,11 +413,27 @@ void TxQueue::SetSession(Session* session) {
     session_.reset();
   } else {
     ZX_ASSERT_MSG(!session_.has_value(), "Session already installed");
-    session_ = SessionWaiter{.session = session, .wait_installed = false};
+    session_ = SessionWaiter{.session = session, .wait_installed = false, .stopped = false};
     if (zx_status_t status = EnqueueUserPacket(kResumeKey); status != ZX_OK) {
       LOGF_ERROR("failed to notify of new session %s: %s", session->name(),
                  zx_status_get_string(status));
     }
+  }
+}
+
+void TxQueue::StopSession() {
+  if (!session_.has_value()) {
+    return;
+  }
+  SessionWaiter& waiter = *session_;
+  waiter.stopped = true;
+  if (waiter.wait_installed) {
+    zx_status_t status = port_.cancel_key(0u, 0u);
+    if (status != ZX_OK && status != ZX_ERR_NOT_FOUND) {
+      LOGF_ERROR("failed to cancel FIFO wait for session %s: %s", waiter.session->name(),
+                 zx_status_get_string(status));
+    }
+    waiter.wait_installed = false;
   }
 }
 
