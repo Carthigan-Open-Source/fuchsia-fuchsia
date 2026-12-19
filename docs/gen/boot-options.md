@@ -1001,6 +1001,25 @@ platform power driver when `kernel.power.rppm` is enabled). Currently only arm64
 PSCI CPU_SUSPEND idle states are supported; states that stop the local
 architectural timer are skipped unless an always-on wakeup timer is configured.
 
+### kernel.power.deep-suspend-keep-cpu-state=\<bool>
+
+**Default:** `false`
+
+Controls whether a deep system suspend (`zx_system_suspend_enter` with
+`ZX_SYSTEM_SUSPEND_OPTION_DEEP`) powers the secondary CPUs off in place with
+their state kept.
+
+When false (the default), deep suspend takes each secondary CPU offline before
+the system suspends, and boots it from scratch on resume.
+
+When true, deep suspend instead powers each secondary CPU off in place, with its
+state kept, and resumes it from where it left off. This only applies when the
+platform supports powering a CPU off this way. Otherwise the option has no
+effect.
+
+This option is temporary. It will be removed, together with the path that
+takes CPUs offline, once powering CPUs off in place has proven itself.
+
 ### kernel.power.opp-down-hysteresis-us=\<u64>
 
 **Default:** `0x1f4`
