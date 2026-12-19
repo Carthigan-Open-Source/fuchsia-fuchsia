@@ -230,39 +230,26 @@ template("generate_fuchsia-diagnostics-log-tests") {
 }
 
 template("generate_fidl-hlcpp-unit-tests") {
-  forward_variables_from(invoker,
-                         [
-                           "test_info",
-                           "fidl_coverage",
-                         ])
-  not_needed([ "fidl_coverage" ])
-
-  fuchsia_package_with_test(target_name) {
-    subpackages = [
-      test_info.target_label,
-      # These tests do not currently use a test realm factory.
-    ]
-    test_component = "//sdk/ctf/tests/pkg/fidl/cpp:fidl-hlcpp-unit-tests-root"
-    test_component_name = "fidl-hlcpp-unit-tests-root.cm"
+  pre_packaged_test_with_names(target_name) {
+    forward_variables_from(invoker, [ "fidl_coverage" ])
+    test_info = {
+      forward_variables_from(invoker.test_info, "*")
+      if (!defined(test_component_names)) {
+        test_component_names = [ "fidl-hlcpp-unit-tests" ]
+      }
+    }
   }
 }
 
 template("generate_fidl-hlcpp-conformance-tests") {
-  forward_variables_from(invoker,
-                         [
-                           "test_info",
-                           "fidl_coverage",
-                         ])
-  not_needed([ "fidl_coverage" ])
-
-  fuchsia_package_with_test(target_name) {
-    subpackages = [
-      test_info.target_label,
-      # These tests do not currently use a test realm factory.
-    ]
-    test_component =
-        "//sdk/ctf/tests/pkg/fidl/cpp:fidl-hlcpp-conformance-tests-root"
-    test_component_name = "fidl-hlcpp-conformance-tests-root.cm"
+  pre_packaged_test_with_names(target_name) {
+    forward_variables_from(invoker, [ "fidl_coverage" ])
+    test_info = {
+      forward_variables_from(invoker.test_info, "*")
+      if (!defined(test_component_names)) {
+        test_component_names = [ "fidl-hlcpp-conformance-tests" ]
+      }
+    }
   }
 }
 

@@ -18,7 +18,7 @@ hlcpp_visibility = [
   # FIDL implementation, tests, examples.
   "//build/bazel/rules/fidl/*",
   "//examples/fidl/fuchsia.examples:*",
-  "//sdk/ctf/tests/pkg/fidl/cpp:*",
+  "//sdk/lib/fidl/hlcpp/tests/*",
   "//src/lib/fostr/*",
   "//src/sys/fuzzing/fidl:*",
   "//src/testing/fidl/*",

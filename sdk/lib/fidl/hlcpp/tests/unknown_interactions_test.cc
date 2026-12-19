@@ -188,11 +188,10 @@ std::array<uint8_t, sizeof(fidl_message_header_t) + sizeof(fidl_union_t)> MakeMe
   };
   fidl_union_t body{
       .tag = static_cast<std::underlying_type_t<ResultUnionTag>>(result_union_tag),
-      .envelope =
-          {
-              .num_handles = 0,
-              .flags = 1,
-          },
+      .envelope = {
+          .num_handles = 0,
+          .flags = 1,
+      },
   };
   std::memcpy(body.envelope.inline_value, inline_value.data(), sizeof(body.envelope.inline_value));
   std::array<uint8_t, sizeof(fidl_message_header_t) + sizeof(fidl_union_t)> result;

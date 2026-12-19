@@ -76,7 +76,6 @@ idk_cc_source_library(
     # In GN, the library must be visible to any path that defines a `fidl()` target.
     visibility = [
         "//build/bazel/rules/fidl:__subpackages__",
-        "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
         "//sdk/lib/fidl:__subpackages__",
         "//sdk/lib/ld:__pkg__",
         "//sdk/testing/fidl:__pkg__",

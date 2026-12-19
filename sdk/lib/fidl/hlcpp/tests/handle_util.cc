@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "handle_util.h"
+#include "sdk/lib/fidl/hlcpp/tests/handle_util.h"
 
 #include <zircon/assert.h>
 

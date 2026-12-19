@@ -328,10 +328,6 @@ sdk_molecule("fuchsia_idk_atoms_host_tests") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//sdk/..." ]
   exclude_tests = [
-    # Run by its own suite, which minimal.x64 builds don't include, unlike
-    # this suite.
-    "//sdk/ctf/tests/pkg/fidl/cpp/...",
-
     # Exported by :bazel_bootfs_tests instead, only in builds that install
     # it in BootFS.
     "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
@@ -350,6 +346,13 @@ bazel_test_suite("bazel_tests") {
   if (is_hwasan) {
     exclude_tests += [ "//sdk/ctf/tests/pkg/vulkan/..." ]
   }
+}
+
+# The HLCPP FIDL subset of :bazel_tests, for //bundles/fidl:tests_no_e2e, which
+# must not pull in the rest of //sdk.
+bazel_test_suite("fidl_hlcpp_tests") {
+  visibility += [ "//bundles/fidl:*" ]
+  tests = [ "//sdk/lib/fidl/hlcpp/tests/..." ]
 }
 
 group("tests_no_e2e") {

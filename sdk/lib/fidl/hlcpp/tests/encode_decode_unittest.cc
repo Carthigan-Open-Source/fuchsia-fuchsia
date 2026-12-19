@@ -16,7 +16,7 @@
 #include "lib/fidl/cpp/interface_ptr.h"
 #include "lib/fidl/cpp/internal/message_reader.h"
 #include "lib/fidl/cpp/internal/proxy_controller.h"
-#include "test/test_util.h"
+#include "sdk/lib/fidl/hlcpp/tests/test_util.h"
 #include "testing/fidl/async_loop_for_test.h"
 #include "testing/fidl/frobinator_impl.h"
 

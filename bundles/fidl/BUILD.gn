@@ -9,7 +9,7 @@ group("tests_no_e2e") {
   deps = [
     ":tools",
     "//build/fidl:tests",
-    "//sdk/ctf/tests/pkg/fidl/cpp:tests",
+    "//sdk:fidl_hlcpp_tests",
     "//sdk/lib/fidl/cpp/wire:wire_sdk",
     "//src/lib/fidl:tests",
     "//src/lib/fidl_codec:tests",

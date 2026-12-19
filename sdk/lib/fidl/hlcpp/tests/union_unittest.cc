@@ -12,7 +12,7 @@
 
 #include <zxtest/zxtest.h>
 
-#include "test/test_util.h"
+#include "sdk/lib/fidl/hlcpp/tests/test_util.h"
 
 namespace fidl {
 namespace {
