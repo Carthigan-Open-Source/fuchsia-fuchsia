@@ -3993,7 +3993,7 @@ mod tests {
         Anon, CacheMode, DirEntry, EpollFileObject, FdFlags, FdNumber, FileHandle, FileMapping,
         FileSystem, FileSystemOps, FileSystemOptions, FileWriteGuardMode, FsNodeHandle, FsNodeInfo,
         FsStr, Mount, MountInfo, NamespaceNode, OpenAccessCheck, TimestampPolicy, WdNumber,
-        WeakFileHandle, WhatToMount, XattrOp, new_memfd,
+        WeakFileHandle, XattrOp, new_memfd,
     };
     use fidl_fuchsia_hardware_inlineencryption::{
         DeviceMarker as InlineEncryptionDeviceMarker,
@@ -5843,10 +5843,7 @@ mod tests {
         flags: MountpointFlags,
     ) -> (Arc<Mount>, NamespaceNode) {
         let fs = TmpFs::new_fs(current_task.kernel());
-        let mount = {
-            let mounts = current_task.kernel().mounts_lock();
-            Mount::new(&mounts, WhatToMount::Fs(fs.clone()), flags).expect("mount tmpfs")
-        };
+        let mount = Mount::new(fs.clone(), flags);
         let node = NamespaceNode::new(mount.clone(), fs.root().clone())
             .create_node(current_task, name.into(), mode!(IFREG, 0o600), DeviceId::NONE)
             .expect("create tmpfs node");
@@ -7917,15 +7914,8 @@ mod tests {
             // make `CurrentTask::open_file_for_exec()` return `EACCES` rather than `ETXTBSY` even
             // while an `O_RDWR` backing file is open.
             let outer_remount_fs = TmpFs::new_fs(current_task.kernel());
-            let outer_remount_mount = {
-                let mounts = current_task.kernel().mounts_lock();
-                Mount::new(
-                    &mounts,
-                    WhatToMount::Fs(outer_remount_fs.clone()),
-                    MountpointFlags::empty(),
-                )
-                .expect("mount outer remount tmpfs")
-            };
+            let outer_remount_mount =
+                Mount::new(outer_remount_fs.clone(), MountpointFlags::empty());
             let backing_weak = Arc::downgrade(&exec_rw_backing);
             let mount_for_open = outer_remount_mount.clone();
             let remount_on_open_node = outer_remount_fs.create_node_and_allocate_node_id(

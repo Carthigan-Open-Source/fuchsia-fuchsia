@@ -4152,7 +4152,7 @@ mod tests {
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use crate::vfs::{
         CacheMode, FileSystemOps, FileSystemOptions, MemoryRegularNode, MemoryXattrStorage, Mount,
-        WhatToMount, new_memfd,
+        new_memfd,
     };
     use linux_uapi::{
         VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_SELINUX, vfs_cap_data,
@@ -4542,14 +4542,7 @@ mod tests {
                     .expect("initial set_xattr");
             }
 
-            let ro_mount: MountInfo = {
-                let mounts_guard = current_task.kernel().mounts_lock();
-                Some(
-                    Mount::new(&mounts_guard, WhatToMount::Fs(node.fs()), MountpointFlags::RDONLY)
-                        .expect("create read-only mount"),
-                )
-                .into()
-            };
+            let ro_mount: MountInfo = Some(Mount::new(node.fs(), MountpointFlags::RDONLY)).into();
 
             let all_attrs: [(&FsStr, &[u8]); 8] = [
                 ("user.test".into(), b"user_new"),
@@ -6037,18 +6030,8 @@ mod tests {
                 info.time_modify = initial_mtime;
             });
 
-            let ro_mount: MountInfo = {
-                let mounts_guard = current_task.kernel().mounts_lock();
-                Some(
-                    Mount::new(
-                        &mounts_guard,
-                        WhatToMount::Fs(root.entry.node.fs()),
-                        MountpointFlags::RDONLY,
-                    )
-                    .expect("create read-only mount"),
-                )
-                .into()
-            };
+            let ro_mount: MountInfo =
+                Some(Mount::new(root.entry.node.fs(), MountpointFlags::RDONLY)).into();
 
             let invalid_updates = [
                 FsNodeAttributesUpdate { owner: Some(u32::MAX), ..Default::default() },

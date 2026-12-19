@@ -13,8 +13,8 @@ use crate::vfs::{
     Anon, AppendLockWriteGuard, DEFAULT_BYTES_PER_BLOCK, DirEntry, FallocMode, FileHandle,
     FileObject, FileOps, FileSystemHandle, FsNode, FsNodeFlags, FsNodeInfo, FsNodeLinkBehavior,
     FsNodeOps, FsString, MAX_LFS_FILESIZE, MemoryXattrStorage, Mount, NamespaceNode,
-    OpenAccessCheck, PosixAclCachePolicy, WhatToMount, XattrStorage as _, anon_fs,
-    fileops_impl_noop_sync, fs_node_impl_not_dir, fs_node_impl_xattr_delegate,
+    OpenAccessCheck, PosixAclCachePolicy, XattrStorage as _, anon_fs, fileops_impl_noop_sync,
+    fs_node_impl_not_dir, fs_node_impl_xattr_delegate,
 };
 use linux_uapi::{ASHMEM_GET_SIZE, ASHMEM_SET_SIZE};
 use memory_pinning::PinnedMapping;
@@ -920,9 +920,7 @@ pub fn new_memfd(
     let fs = current_task.kernel().expando.get_or_init(|| {
         let tmpfs = TmpFs::new_fs(current_task.kernel());
         security::file_system_resolve_security(&current_task, &tmpfs).expect("resolve fs security");
-        let mounts_guard = current_task.kernel().mounts_lock();
-        let mount = Mount::new(&mounts_guard, WhatToMount::Fs(tmpfs.clone()), Default::default())
-            .expect("create new tempfs mount for memfd");
+        let mount = Mount::new(tmpfs.clone(), Default::default());
         MemFdTmpfs { tmpfs, mount }
     });
 

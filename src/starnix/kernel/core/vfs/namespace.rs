@@ -64,10 +64,7 @@ impl Namespace {
 
     pub fn new_with_flags(fs: FileSystemHandle, flags: MountpointFlags) -> Arc<Namespace> {
         let kernel = fs.kernel.upgrade().expect("can't create namespace without a kernel");
-        let mounts_guard = kernel.mounts_lock();
-
-        let root_mount = Mount::new(&mounts_guard, WhatToMount::Fs(fs), flags)
-            .expect("creating root mount for new filesystem");
+        let root_mount = Mount::new(fs, flags);
         Arc::new(Self { root_mount, id: kernel.get_next_namespace_id() })
     }
 
@@ -870,21 +867,24 @@ enum WhatSubmount {
 }
 
 impl Mount {
-    pub fn new(
+    /// Creates an unattached mount backed by `fs`.
+    pub fn new(fs: FileSystemHandle, mut flags: MountpointFlags) -> MountHandle {
+        // If `flags` does not explicitly specify an access-time flag then default to `RELATIME`.
+        flags.default_atime_from(MountpointFlags::RELATIME);
+        Self::new_with_root(fs.root().clone(), flags)
+    }
+
+    fn new_from_what(
         mounts_guard: &MountsWriteToken,
         what: WhatToMount,
-        mut flags: MountpointFlags,
+        flags: MountpointFlags,
     ) -> Result<MountHandle, Errno> {
         let what = mounts_guard.defer_drop(what);
         match &*what {
-            WhatToMount::Fs(fs) => {
-                // If `flags` does not explicitly specify an access-time flag then default to `RELATIME`.
-                flags.default_atime_from(MountpointFlags::RELATIME);
-                Ok(Self::new_with_root(fs.root().clone(), flags))
-            }
+            WhatToMount::Fs(fs) => Ok(Self::new(Arc::clone(fs), flags)),
             WhatToMount::Bind(node) => {
-                // A target node may not have a mount point if it's an anonymous node. Modern Linux (6.15+)
-                // returns ENOENT in this case, rather than the more intuitive EINVAL.
+                // A target node may not have a mount point if it's an anonymous node. Modern Linux
+                // (6.15+) returns ENOENT in this case, rather than the more intuitive EINVAL.
                 let mount = node.mount.as_ref().ok_or_else(|| errno!(ENOENT))?;
                 // Prevent a detached mount from being cloned via lingering file descriptors.
                 if mount.is_detached(mounts_guard) {
@@ -943,7 +943,7 @@ impl Mount {
         // MountTest.QuizBRecursion.
         let mount = match what {
             WhatSubmount::Existing(mount) => mount,
-            WhatSubmount::New(what, flags) => Mount::new(mounts_guard, what, flags)?,
+            WhatSubmount::New(what, flags) => Mount::new_from_what(mounts_guard, what, flags)?,
         };
 
         if self.is_shared() {
@@ -6293,31 +6293,18 @@ mod test {
     async fn test_mount_drop_unregisters_submount_heap_keys_from_peer_group() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let parent_fs = TmpFs::new_fs(&kernel);
-            let child_fs = TmpFs::new_fs(&kernel);
-            let grandchild_fs = TmpFs::new_fs(&kernel);
-            let peer_fs = TmpFs::new_fs(&kernel);
-            let (parent, child, grandchild, peer_ref) = {
-                let mounts_guard = kernel.mounts_lock();
-                let new_mount = |fs| {
-                    super::Mount::new(&mounts_guard, WhatToMount::Fs(fs), MountpointFlags::empty())
-                        .unwrap()
-                };
-                (
-                    new_mount(parent_fs),
-                    new_mount(child_fs),
-                    new_mount(grandchild_fs),
-                    new_mount(peer_fs),
-                )
-            };
+            let parent = super::Mount::new(TmpFs::new_fs(&kernel), MountpointFlags::empty());
             let sub_dir = parent
                 .root()
                 .create_node(&current_task, "sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
                 .unwrap();
+            let child = super::Mount::new(TmpFs::new_fs(&kernel), MountpointFlags::empty());
             let child_sub_dir = child
                 .root()
                 .create_node(&current_task, "nested".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
                 .unwrap();
+            let grandchild = super::Mount::new(TmpFs::new_fs(&kernel), MountpointFlags::empty());
+            let peer_ref = super::Mount::new(TmpFs::new_fs(&kernel), MountpointFlags::empty());
 
             let group = {
                 let mounts_guard = kernel.mounts_lock();
