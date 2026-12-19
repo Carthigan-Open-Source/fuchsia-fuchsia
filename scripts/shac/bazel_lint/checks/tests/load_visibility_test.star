@@ -181,7 +181,7 @@ def test_policy_exempt_paths():
 
 def test_ignored_calls():
     res = _run_load_visibility_test({
-        # Target visibility is checked by bazel_target_visibility, not bazel_load_visibility.
+        # Target visibility is checked by bazel_no_public_target_visibility, not bazel_load_visibility.
         "src/target.bzl": 'filegroup(name = "foo", visibility = ["//visibility:public"])\n',
         # Nested visibility() calls inside functions are not top-level load visibility declarations.
         "src/nested_call.bzl": "def foo():\n    " + _PUBLIC_VISIBILITY,

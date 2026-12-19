@@ -10,7 +10,7 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
-# Shared with //scripts/shac/bazel_lint/checks/migration_unused_bazel2gn_metadata.py
+# Shared with //scripts/shac/bazel_lint/checks/migration_no_unused_bazel2gn_metadata.py
 # so gn2gone unsync and the shac lint check use a single table of GN-only attrs.
 exports_files(
     ["gn_only_bazel_attrs.json"],

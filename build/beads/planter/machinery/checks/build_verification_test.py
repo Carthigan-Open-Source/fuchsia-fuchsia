@@ -808,7 +808,7 @@ class BuildVerificationTest(unittest.TestCase):
                 PLANTER_TARGET_DIR=pkg_rel,
                 PLANTER_CHANGE_BASE=sub_base,
                 PLANTER_BUILD_NO_REUSE="1",
-                FAKE_LINT_OUT="[bazel_target_visibility/error] foo/BUILD.bazel(1): bad vis",
+                FAKE_LINT_OUT="[bazel_no_public_target_visibility/error] foo/BUILD.bazel(1): bad vis",
             )
             fail_out = json.loads(
                 subprocess.check_output(
@@ -843,7 +843,7 @@ class BuildVerificationTest(unittest.TestCase):
             # 3. Repo-relative shac finding in an untouched file is classified as preexisting.
             pre_env = dict(
                 fail_env,
-                FAKE_LINT_OUT="[bazel_target_visibility/error] other/BUILD.bazel(1): unrelated",
+                FAKE_LINT_OUT="[bazel_no_public_target_visibility/error] other/BUILD.bazel(1): unrelated",
             )
             pre_out = json.loads(
                 subprocess.check_output(

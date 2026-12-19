@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_test_visibility."""
+"""Tests for bazel_no_test_visibility."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_test_visibility",
+    "_bazel_no_test_visibility",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -28,15 +28,15 @@ host_test(
 )
 """
 
-def _run_test_visibility_test(files):
+def _run_no_test_visibility_test(files):
     return run_lint_test(
-        _bazel_test_visibility,
-        "bazel_test_visibility",
+        _bazel_no_test_visibility,
+        "bazel_no_test_visibility",
         files,
     )
 
 def test_disallowed_test_visibility():
-    res = _run_test_visibility_test({
+    res = _run_no_test_visibility_test({
         "src/foo/BUILD.bazel": _VIOLATION,
         # Custom .bzl wrapper macro resolved lazily through load().
         "src/bar/my_test.bzl": """
@@ -137,7 +137,7 @@ fx_bootfs_test(
     ))
 
 def test_allowed_test_visibility():
-    res = _run_test_visibility_test({
+    res = _run_no_test_visibility_test({
         "src/bootfs/BUILD.bazel": """
 load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
@@ -225,7 +225,7 @@ _EXPECTED_BOOTFS_INHERITED_MSG = (
 )
 
 def test_inherited_package_default_visibility():
-    res = _run_test_visibility_test({
+    res = _run_no_test_visibility_test({
         "src/bootfs_inherited/BUILD.bazel": """
 load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
@@ -298,13 +298,13 @@ fx_test(
     ))
 
 def test_policy_exempt_paths():
-    res = _run_test_visibility_test({
+    res = _run_no_test_visibility_test({
         "build/bazel_sdk/tests/BUILD.bazel": _VIOLATION,
     })
     asserts.eq(res.findings, ())
 
 def test_ignored_file_types():
-    res = _run_test_visibility_test({
+    res = _run_no_test_visibility_test({
         "src/foo/defs.bzl": _VIOLATION,
         "MODULE.bazel": _VIOLATION,
     })

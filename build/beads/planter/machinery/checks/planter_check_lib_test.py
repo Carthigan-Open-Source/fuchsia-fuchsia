@@ -737,9 +737,7 @@ rustc_library(
             git("init", "-q")
             git("config", "user.email", "test-user")
             git("config", "user.name", "Test")
-            allow_rel = (
-                "build/bazel/shac/allowlists/bazel_target_visibility.json"
-            )
+            allow_rel = "build/bazel/shac/allowlists/bazel_no_public_target_visibility.json"
             write(
                 allow_rel,
                 json.dumps(
@@ -3927,9 +3925,7 @@ class BazelTestPatternTest(unittest.TestCase):
             git(sub_repo, "init", "-q")
             git(sub_repo, "config", "user.email", "test-user")
             git(sub_repo, "config", "user.name", "Test")
-            allow_repo_rel = (
-                "build/bazel/shac/allowlists/bazel_target_visibility.json"
-            )
+            allow_repo_rel = "build/bazel/shac/allowlists/bazel_no_public_target_visibility.json"
             allow_ws_rel = f"vendor/acme/{allow_repo_rel}"
             write(
                 sub_repo,

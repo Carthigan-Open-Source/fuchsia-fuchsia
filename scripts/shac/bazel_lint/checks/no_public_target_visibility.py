@@ -23,10 +23,10 @@ _ERROR_MSG = (
 
 
 @register_check
-class TargetVisibilityCheck(BazelCheck):
+class NoPublicTargetVisibilityCheck(BazelCheck):
     """Disallows `"//visibility:public"` on targets outside exempted directories."""
 
-    name = "bazel_target_visibility"
+    name = "bazel_no_public_target_visibility"
     file_kinds = frozenset({FileKind.BUILD, FileKind.BZL})
     policy_exempt_globs = (
         # Files in the Bazel SDK's rules directories are consumed by external

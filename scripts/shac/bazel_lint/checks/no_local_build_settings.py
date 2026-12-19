@@ -56,10 +56,10 @@ def _native_rule_error_message(func_name: str) -> str:
 
 
 @register_check
-class BuildSettingsCheck(BazelCheck):
+class NoLocalBuildSettingsCheck(BazelCheck):
     """Disallows `build_setting` definitions outside designated packages."""
 
-    name = "bazel_build_settings"
+    name = "bazel_no_local_build_settings"
     file_kinds = frozenset({FileKind.BUILD, FileKind.BZL})
     policy_exempt_globs = (
         # Canonical location for platform build configuration variables.

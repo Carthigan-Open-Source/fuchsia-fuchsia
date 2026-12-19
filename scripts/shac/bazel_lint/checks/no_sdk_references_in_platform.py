@@ -49,10 +49,10 @@ def _error_message(label: str) -> str:
 
 
 @register_check
-class RepositoryPathsCheck(BazelCheck):
+class NoSdkReferencesInPlatformCheck(BazelCheck):
     """Disallows Fuchsia Bazel SDK repository and `bazel_sdk` label paths in platform code."""
 
-    name = "bazel_repository_paths"
+    name = "bazel_no_sdk_references_in_platform"
     file_kinds = frozenset({FileKind.BUILD, FileKind.BZL})
     policy_exempt_globs = (
         # Files under //build/bazel_sdk/ are part of the Fuchsia Bazel SDK

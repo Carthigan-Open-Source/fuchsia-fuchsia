@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_registered_repository_labels."""
+"""Tests for bazel_no_main_repo_labels_for_external_repos."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_registered_repository_labels",
+    "_bazel_no_main_repo_labels_for_external_repos",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -89,14 +89,14 @@ local_repository(
 
 _VIOLATION_TARGET = 'filegroup(name = "zlib_dep", deps = ["//third_party/zlib"])\n'
 
-def _run_registered_repository_labels_test(files, use_real_module = False):
+def _run_no_main_repo_labels_for_external_repos_test(files, use_real_module = False):
     test_files = {}
     if not use_real_module:
         test_files["build/bazel/toplevel.MODULE.bazel"] = _TEST_TOPLEVEL_MODULE
     test_files.update(files)
     return run_lint_test(
-        _bazel_registered_repository_labels,
-        "bazel_registered_repository_labels",
+        _bazel_no_main_repo_labels_for_external_repos,
+        "bazel_no_main_repo_labels_for_external_repos",
         test_files,
     )
 
@@ -112,7 +112,7 @@ def _msg(label, repo_path, repo_name, replacement):
     )
 
 def test_local_path_override_violations():
-    res = _run_registered_repository_labels_test({
+    res = _run_no_main_repo_labels_for_external_repos_test({
         "src/BUILD.bazel": """
 load("//third_party/zlib:defs.bzl", "zlib_macro")
 filegroup(name = "zlib_pkg", deps = ["//third_party/zlib"])
@@ -230,7 +230,7 @@ ZLIB_DEP = "//third_party/zlib:z"
     ))
 
 def test_local_and_new_local_repository_violations():
-    res = _run_registered_repository_labels_test({
+    res = _run_no_main_repo_labels_for_external_repos_test({
         "src/BUILD.bazel": """
 filegroup(name = "freetype_pkg", deps = ["//third_party/freetype2"])
 filegroup(name = "freetype_vis", visibility = ["//third_party/freetype2:__pkg__"])
@@ -319,7 +319,7 @@ filegroup(name = "perfetto_pkg", deps = ["//third_party/perfetto"])
     ))
 
 def test_allowed_labels_and_exemptions():
-    res = _run_registered_repository_labels_test({
+    res = _run_no_main_repo_labels_for_external_repos_test({
         "src/BUILD.bazel": """
 load("@zlib//:defs.bzl", "zlib_macro")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
@@ -369,7 +369,7 @@ my_rule = rule(
     asserts.eq(res.findings, ())
 
 def test_ignored_file_types():
-    res = _run_registered_repository_labels_test({
+    res = _run_no_main_repo_labels_for_external_repos_test({
         "MODULE.bazel": _VIOLATION_TARGET,
         "custom.MODULE.bazel": (
             'new_local_repository(name = "zlib", build_file = "//third_party/zlib:BUILD.bazel", path = "third_party/zlib")\n' +
@@ -383,7 +383,7 @@ def test_ignored_file_types():
 def test_real_toplevel_module_violations():
     # Exercises dynamic parsing of the real //build/bazel/toplevel.MODULE.bazel
     # staged via `_EXTRA_DATA` in //scripts/shac/bazel_lint/checks/tests/BUILD.bazel.
-    res = _run_registered_repository_labels_test(
+    res = _run_no_main_repo_labels_for_external_repos_test(
         {
             "src/violating/BUILD.bazel": """
 filegroup(name = "zlib_minizip", deps = ["//fuchsia_build_generated/zlib:minizip"])
@@ -430,7 +430,7 @@ filegroup(name = "spirv_tools_dep", deps = ["//third_party/spirv-tools/src:spirv
     ))
 
 def test_real_toplevel_module_allowed():
-    res = _run_registered_repository_labels_test(
+    res = _run_no_main_repo_labels_for_external_repos_test(
         {
             "src/allowed/BUILD.bazel": """
 filegroup(

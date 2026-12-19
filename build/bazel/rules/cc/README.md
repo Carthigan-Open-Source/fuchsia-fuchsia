@@ -97,24 +97,24 @@ When adding a new Fuchsia wrapper macro or rule equivalent for an upstream
    * See [Wrapping built-in and common rules, macros, and functions](/docs/development/languages/bazel/style/rules_macros.md#wrapping-built-in-and-common-rules-macros-and-functions).
    * Prefix the wrapper name with `fx_` (never `fuchsia_`), define its
      implementation in `//build/bazel/rules/cc/private/<wrapper_name>.bzl` (so
-     it is covered by the `bazel_fuchsia_wrappers` policy exemption), and
+     it is covered by the `bazel_no_unwrapped_upstream_rule_uses` policy exemption), and
      re-export it from `//build/bazel/rules/cc/<wrapper_name>.bzl`.
-2. **Register the wrapper in the `bazel_fuchsia_wrappers` SHAC check**:
+2. **Register the wrapper in the `bazel_no_unwrapped_upstream_rule_uses` SHAC check**:
    * Add an entry to `_WRAPPED_RULES` in
-     [`//scripts/shac/bazel_lint/checks/fuchsia_wrappers.py`](/scripts/shac/bazel_lint/checks/fuchsia_wrappers.py)
+     [`//scripts/shac/bazel_lint/checks/no_unwrapped_upstream_rule_uses.py`](/scripts/shac/bazel_lint/checks/no_unwrapped_upstream_rule_uses.py)
      mapping the upstream `@rules_cc//` symbol to the new wrapper symbol and
      module label.
 3. **Add unit tests for the SHAC check**:
-   * Update [`//scripts/shac/bazel_lint/checks/tests/fuchsia_wrappers_test.star`](/scripts/shac/bazel_lint/checks/tests/fuchsia_wrappers_test.star)
+   * Update [`//scripts/shac/bazel_lint/checks/tests/no_unwrapped_upstream_rule_uses_test.star`](/scripts/shac/bazel_lint/checks/tests/no_unwrapped_upstream_rule_uses_test.star)
      to verify that loading or calling the upstream symbol (including aliased
      loads and `native.*` calls) is flagged as an error, and that loading and
      calling the new wrapper is allowed.
 4. **Migrate or allowlist pre-existing uses**:
-   * Run `fx host-tool shac check --only bazel_fuchsia_wrappers --all` across
+   * Run `fx host-tool shac check --only bazel_no_unwrapped_upstream_rule_uses --all` across
      the repository.
    * Migrate existing in-tree uses to the new wrapper where feasible, or add
      remaining pre-existing violations to
-     [`//build/bazel/shac/allowlists/bazel_fuchsia_wrappers.json`](/build/bazel/shac/allowlists/bazel_fuchsia_wrappers.json)
+     [`//build/bazel/shac/allowlists/bazel_no_unwrapped_upstream_rule_uses.json`](/build/bazel/shac/allowlists/bazel_no_unwrapped_upstream_rule_uses.json)
      under `https://fxbug.dev/570203009`, following the sorting and formatting
      rules in
      [`//build/bazel/shac/allowlists/README.md`](/build/bazel/shac/allowlists/README.md).
@@ -126,6 +126,6 @@ When adding a new Fuchsia wrapper macro or rule equivalent for an upstream
    * Document the new `.bzl` file and symbol in the [Contents](#contents)
      section above.
 6. **Verify tests and checks**:
-   * Run `fx test --host @//scripts/shac/bazel_lint/checks/tests:fuchsia_wrappers_test`.
-   * Run `fx host-tool shac check --only bazel_fuchsia_wrappers --all`.
+   * Run `fx test --host @//scripts/shac/bazel_lint/checks/tests:no_unwrapped_upstream_rule_uses_test`.
+   * Run `fx host-tool shac check --only bazel_no_unwrapped_upstream_rule_uses --all`.
    * Run `fx doc-checker`.

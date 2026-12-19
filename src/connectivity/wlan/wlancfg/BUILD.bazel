@@ -339,7 +339,7 @@ fuzzer_component(
     deps = [":fuzz_saved_networks_manager_store"],
 )
 
-# Stays private per bazel_test_visibility while GN dual-builds wlancfg-fuzzers-gn via bazel2gn.
+# Stays private per bazel_no_test_visibility while GN dual-builds wlancfg-fuzzers-gn via bazel2gn.
 fuzzer_package(
     name = "wlancfg-fuzzers",
     rust_fuzzer_components = [":fuzz-saved-networks-manager-store-component"],

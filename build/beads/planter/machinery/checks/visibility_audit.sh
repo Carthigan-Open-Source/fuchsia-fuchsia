@@ -203,7 +203,7 @@ def covers(cover, spec):
     return c_pkg == "" or s_pkg == c_pkg or s_pkg.startswith(c_pkg + "/")
 
 # Rules that are public by default in Bazel. shac's
-# bazel_visibility_for_public_by_default_types requires them to set
+# bazel_no_implicit_public_target_visibility requires them to set
 # `visibility` explicitly, so a lone `"//visibility:private"` entry is not
 # redundant on them and omitting `visibility` is not a fix. Keep in sync with
 # PUBLIC_BY_DEFAULT_TYPES in scripts/shac/bazel_lint/checks/visibility_utils.py.
@@ -2307,7 +2307,7 @@ for rel_path in sorted(candidate_files):
             rec_target_vis = preserved_gn_vis
 
         # Discoverable test rules forbidden from setting non-private visibility by
-        # shac's `bazel_test_visibility` (e.g. `fuzzer_package`, `fx_test`,
+        # shac's `bazel_no_test_visibility` (e.g. `fuzzer_package`, `fx_test`,
         # `fx_unittest_package`, `host_*_test`) must never trigger
         # `missing_target_visibility`.
         requires_vis_for_callers = (

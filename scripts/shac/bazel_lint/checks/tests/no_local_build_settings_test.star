@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_build_settings."""
+"""Tests for bazel_no_local_build_settings."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_build_settings",
+    "_bazel_no_local_build_settings",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -39,15 +39,15 @@ def _native_rule_msg(func_name):
         _DOCS_SUFFIX
     )
 
-def _run_build_settings_test(files):
+def _run_no_local_build_settings_test(files):
     return run_lint_test(
-        _bazel_build_settings,
-        "bazel_build_settings",
+        _bazel_no_local_build_settings,
+        "bazel_no_local_build_settings",
         files,
     )
 
 def test_disallowed_common_settings_loads():
-    res = _run_build_settings_test({
+    res = _run_no_local_build_settings_test({
         # Sibling files or subpackages next to the policy-exempt BUILD.bazel
         # files are NOT exempt.
         "build/bazel/config/variables/defs.bzl": _VIOLATION_LOAD + "\n",
@@ -119,7 +119,7 @@ load("@@bazel_skylib//rules:common_settings.bzl", _custom_flag = "string_list_fl
     ))
 
 def test_disallowed_rule_build_setting():
-    res = _run_build_settings_test({
+    res = _run_no_local_build_settings_test({
         # Files next to the policy-exempt @fuchsia_rules_common BUILD.bazel
         # file are still checked.
         "build/bazel_sdk/fuchsia_rules_common/build_flags/defs.bzl": _VIOLATION_RULE + "\n",
@@ -173,7 +173,7 @@ native_flag = native.rule(implementation = _native_flag_impl, build_setting = co
     ))
 
 def test_disallowed_native_build_setting_rules():
-    res = _run_build_settings_test({
+    res = _run_no_local_build_settings_test({
         "pkg/BUILD.bazel": "\n" + _VIOLATION_LABEL_FLAG + """
 label_setting(name = "local_label_setting", build_setting_default = ":default_target")
 """,
@@ -219,7 +219,7 @@ def local_label_setting(name): native.label_setting(name = name, build_setting_d
     ))
 
 def test_allowed_build_settings():
-    res = _run_build_settings_test({
+    res = _run_no_local_build_settings_test({
         "pkg/BUILD.bazel": """
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("//pkg:custom_helpers.bzl", "custom_helper", "string_flag")
@@ -266,7 +266,7 @@ helper_label_flag = helper_namespace.label_flag(name = "not_native_label_flag")
     asserts.eq(res.findings, ())
 
 def test_policy_exempt_paths():
-    res = _run_build_settings_test({
+    res = _run_no_local_build_settings_test({
         "build/bazel/config/variables/BUILD.bazel": _VIOLATION_LOAD + "\n",
         "build/bazel/versioning/BUILD.bazel": _VIOLATION_LOAD + "\n",
         # All files in the Bazel SDK's rules directory are exempt.
@@ -278,7 +278,7 @@ def test_policy_exempt_paths():
     asserts.eq(res.findings, ())
 
 def test_ignored_file_types():
-    res = _run_build_settings_test({
+    res = _run_no_local_build_settings_test({
         "MODULE.bazel": _VIOLATION_LOAD + "\n",
         "REPO.bazel": _VIOLATION_RULE + "\n",
         "WORKSPACE.bazel": _VIOLATION_LABEL_FLAG + "\n",

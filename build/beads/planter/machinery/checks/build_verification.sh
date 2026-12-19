@@ -4438,8 +4438,8 @@ def _shac_finding_in_change(p, msg):
         return True
     repo_p = _to_repo_path(p)
     if (
-        p in ("build/bazel/shac/glob_allowlist.json", "build/bazel/shac/recursive_glob_allowlist.json")
-        or repo_p in ("build/bazel/shac/glob_allowlist.json", "build/bazel/shac/recursive_glob_allowlist.json")
+        p in ("build/bazel/shac/bazel_no_glob.json", "build/bazel/shac/bazel_no_recursive_glob.json")
+        or repo_p in ("build/bazel/shac/bazel_no_glob.json", "build/bazel/shac/bazel_no_recursive_glob.json")
     ):
         m_entry = _GLOB_ALLOWLIST_STALE_ENTRY.match(msg or "")
         if not m_entry:

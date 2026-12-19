@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_disallowed_workspace_root_package_labels."""
+"""Tests for bazel_no_root_package_labels."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_disallowed_workspace_root_package_labels",
+    "_bazel_no_root_package_labels",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -16,15 +16,15 @@ _MESSAGE_SUFFIX = (
     "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/common#prohibited-label-patterns."
 )
 
-def _run_root_package_labels_test(files):
+def _run_no_root_package_labels_test(files):
     return run_lint_test(
-        _bazel_disallowed_workspace_root_package_labels,
-        "bazel_disallowed_workspace_root_package_labels",
+        _bazel_no_root_package_labels,
+        "bazel_no_root_package_labels",
         files,
     )
 
 def test_disallowed_workspace_root_package_labels():
-    res = _run_root_package_labels_test({
+    res = _run_no_root_package_labels_test({
         "foo/BUILD.bazel": """
 load("//:foo/bar.bzl", "symbol")
 src = '//:bar/baz'
@@ -123,7 +123,7 @@ slash_label = "//:foo/bar/baz"
     ))
 
 def test_allowed_labels_in_build_files():
-    res = _run_root_package_labels_test({
+    res = _run_no_root_package_labels_test({
         "foo/BUILD.bazel": """
 # Comment line //:foo/bar/baz
 normal_target = "//src/lib:lib"
@@ -137,7 +137,7 @@ my_rule(val = 'foo "#" bar')
     asserts.eq(res.findings, ())
 
 def test_policy_exempt_workspace_root_exports():
-    res = _run_root_package_labels_test({
+    res = _run_no_root_package_labels_test({
         "exports/BUILD.bazel": """
 prebuilt_clang = "//:prebuilt/third_party/clang/bin/clang"
 jiri_snapshot = "//:fuchsia_build_generated/jiri_snapshot.xml"
@@ -147,7 +147,7 @@ milestone = "//:integration/MILESTONE"
     asserts.eq(res.findings, ())
 
 def test_policy_exempt_external_repository_files():
-    res = _run_root_package_labels_test({
+    res = _run_no_root_package_labels_test({
         "build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/repository_utils.bzl": 'tool = "//:bin/clang"\n',
         "build/bazel/toolchains/rust/rust.BUILD.bazel": 'tool = "//:bin/rustc"\n',
         "build/bazel/update-rustc-third-party/BUILD.bazel": 'cargo = "//:rust_toolchain/bin/cargo"\n',
@@ -158,7 +158,7 @@ manifest = "//:meta/manifest.json"
     asserts.eq(res.findings, ())
 
 def test_disallowed_external_repo_label_in_regular_build_file():
-    res = _run_root_package_labels_test({
+    res = _run_no_root_package_labels_test({
         "src/BUILD.bazel": 'tool = "//:bin/clang"\n',
     })
     asserts.eq(res.findings, (

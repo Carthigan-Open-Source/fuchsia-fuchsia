@@ -101,10 +101,10 @@ def _has_default_visibility(fc: FileContext) -> bool:
 
 
 @register_check
-class TestVisibilityCheck(BazelCheck):
+class NoTestVisibilityCheck(BazelCheck):
     """Disallows non-private `visibility` on discoverable Bazel test targets."""
 
-    name = "bazel_test_visibility"
+    name = "bazel_no_test_visibility"
     # Macros in .bzl files legitimately forward `visibility` to inner test
     # rules, so only check BUILD.bazel files.
     file_kinds = frozenset({FileKind.BUILD})

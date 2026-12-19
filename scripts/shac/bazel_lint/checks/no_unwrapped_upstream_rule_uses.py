@@ -286,10 +286,10 @@ def _resolve_wrapped_rule(fc: FileContext, call: CallInfo) -> str | None:
 
 
 @register_check
-class FuchsiaWrappersCheck(BazelCheck):
+class NoUnwrappedUpstreamRuleUsesCheck(BazelCheck):
     """Requires Fuchsia-specific wrapper macros instead of upstream rules."""
 
-    name = "bazel_fuchsia_wrappers"
+    name = "bazel_no_unwrapped_upstream_rule_uses"
     file_kinds = frozenset({FileKind.BUILD, FileKind.BZL})
     policy_exempt_globs = (
         # Standalone workspace that only runs during development when updating

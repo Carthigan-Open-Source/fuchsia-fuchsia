@@ -115,10 +115,10 @@ def _has_bazel2gn_managed_build_gn(fc: FileContext) -> bool:
 
 
 @register_check
-class BazelMigrationUnusedBazel2gnMetadataCheck(BazelCheck):
+class BazelMigrationNoUnusedBazel2gnMetadataCheck(BazelCheck):
     """Warns on bazel2gn-only attributes/annotations without a managed BUILD.gn."""
 
-    name = "bazel_migration_unused_bazel2gn_metadata"
+    name = "bazel_migration_no_unused_bazel2gn_metadata"
     file_kinds = frozenset({FileKind.BUILD})
     policy_exempt_globs = (
         # Tests of the build's own Bazel rules and toolchains intentionally

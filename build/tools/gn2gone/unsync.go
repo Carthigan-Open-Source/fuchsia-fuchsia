@@ -389,8 +389,8 @@ func mustLoadGNOnlyBazelAttrs() map[string]map[string]bool {
 // GN conversion only."` or `Ignored in Bazel` in //build/bazel/rules).
 //
 // Loaded from gn_only_bazel_attrs.json, which is shared with the
-// `bazel_migration_unused_bazel2gn_metadata` shac lint check in
-// //scripts/shac/bazel_lint/checks/migration_unused_bazel2gn_metadata.py.
+// `bazel_migration_no_unused_bazel2gn_metadata` shac lint check in
+// //scripts/shac/bazel_lint/checks/migration_no_unused_bazel2gn_metadata.py.
 // Note that wrappers that remove or actively use an inherited attribute (such
 // as `rustc_fuzzer(output_name)`, `cc_fuzzer(gn_output_name)`,
 // `icu_executable(gn_output_name)`, `cc_driver(public_configs)`, and

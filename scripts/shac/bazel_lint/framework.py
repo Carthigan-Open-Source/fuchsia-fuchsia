@@ -742,8 +742,9 @@ class FileContext:
 class BazelCheck:
     """Base class for pluggable AST-based Bazel lint checks."""
 
-    # Name of the check (e.g. "bazel_target_visibility"). Must match the check
-    # registration in //scripts/shac/bazel.star and allowlist filename.
+    # Name of the check (e.g. "bazel_no_public_target_visibility"). Must match
+    # the check registration in //scripts/shac/bazel.star and allowlist
+    # filename.
     name: str = ""
     # The file kinds this check applies to (e.g. FileKind.BUILD, FileKind.BZL).
     # NOTE: Files of each declared FileKind must be included in the globs
@@ -765,8 +766,8 @@ class BazelCheck:
     # Authors should determine whether there are reasonable use cases for
     # allowing exceptions to the check, such as to unblock work where the check
     # cannot be reasonably resolved, or whether the check is non-negotiable
-    # (such as `bazel_vendor_paths`, where vendor subpaths must never be
-    # referenced in public Fuchsia code).
+    # (such as `bazel_no_disallowed_vendor_paths`, where vendor subpaths must
+    # never be referenced in public Fuchsia code).
     supports_allowlist: bool = False
     supports_targets_allowlist: bool = False
 

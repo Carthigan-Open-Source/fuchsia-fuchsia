@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_visibility_for_public_by_default_types."""
+"""Tests for bazel_no_implicit_public_target_visibility."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_visibility_for_public_by_default_types",
+    "_bazel_no_implicit_public_target_visibility",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -22,15 +22,15 @@ _EXPORTS_FILES_ERROR_MSG = (
     _DOCS_SUFFIX
 )
 
-def _run_visibility_for_public_by_default_types_test(files):
+def _run_no_implicit_public_target_visibility_test(files):
     return run_lint_test(
-        _bazel_visibility_for_public_by_default_types,
-        "bazel_visibility_for_public_by_default_types",
+        _bazel_no_implicit_public_target_visibility,
+        "bazel_no_implicit_public_target_visibility",
         files,
     )
 
 def test_missing_explicit_visibility():
-    res = _run_visibility_for_public_by_default_types_test({
+    res = _run_no_implicit_public_target_visibility_test({
         "src/BUILD.bazel": """
 config_setting(name = "my_config_setting", values = {"cpu": "x64"})
 exports_files(["exported_file.txt"])
@@ -97,7 +97,7 @@ def export_files_with_kwargs(**kwargs): native.exports_files(["forwarded_file.tx
     ))
 
 def test_allowed_explicit_visibility():
-    res = _run_visibility_for_public_by_default_types_test({
+    res = _run_no_implicit_public_target_visibility_test({
         "src/BUILD.bazel": """
 config_setting(
     name = "my_config_setting",
@@ -131,7 +131,7 @@ def my_macro():
     asserts.eq(res.findings, ())
 
 def test_ignored_file_types():
-    res = _run_visibility_for_public_by_default_types_test({
+    res = _run_no_implicit_public_target_visibility_test({
         "MODULE.bazel": 'exports_files(["exported_from_module.txt"])\n',
         "WORKSPACE.bazel": 'exports_files(["exported_from_workspace.txt"])\n',
     })

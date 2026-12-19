@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_bzl_require_load_visibility."""
+"""Tests for bazel_bzl_files_have_load_visibility."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_bzl_require_load_visibility",
+    "_bazel_bzl_files_have_load_visibility",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -20,15 +20,15 @@ _ERROR_MSG = (
 
 _MISSING_VISIBILITY_CONTENT = 'FOO = "bar"\n'
 
-def _run_bzl_require_load_visibility_test(files):
+def _run_bzl_files_have_load_visibility_test(files):
     return run_lint_test(
-        _bazel_bzl_require_load_visibility,
-        "bazel_bzl_require_load_visibility",
+        _bazel_bzl_files_have_load_visibility,
+        "bazel_bzl_files_have_load_visibility",
         files,
     )
 
 def test_missing_load_visibility():
-    res = _run_bzl_require_load_visibility_test({
+    res = _run_bzl_files_have_load_visibility_test({
         "src/empty.bzl": "",
         "src/missing.bzl": _MISSING_VISIBILITY_CONTENT,
         # A `visibility()` call nested inside a function is not a top-level load
@@ -57,7 +57,7 @@ def my_macro():
     ))
 
 def test_allowed_load_visibility():
-    res = _run_bzl_require_load_visibility_test({
+    res = _run_bzl_files_have_load_visibility_test({
         "src/kwarg.bzl": 'visibility(value = "private")\n',
         "src/list.bzl": """
 \"\"\"Module docstring.\"\"\"
@@ -74,7 +74,7 @@ def my_macro(name):
     asserts.eq(res.findings, ())
 
 def test_ignored_file_types():
-    res = _run_bzl_require_load_visibility_test({
+    res = _run_bzl_files_have_load_visibility_test({
         "MODULE.bazel": _MISSING_VISIBILITY_CONTENT,
         "WORKSPACE.bazel": _MISSING_VISIBILITY_CONTENT,
         "src/BUILD.bazel": _MISSING_VISIBILITY_CONTENT,

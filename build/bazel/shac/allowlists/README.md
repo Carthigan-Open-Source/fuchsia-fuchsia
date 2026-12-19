@@ -4,9 +4,9 @@ This directory holds optional per-check allowlist files for the Bazel `shac`
 lint checks in [`//scripts/shac/bazel_lint/`](/scripts/shac/bazel_lint/README.md).
 
 Note: This directory holds allowlists for `bazel_lint` checks only. Existing
-allowlists for non-`bazel_lint` Bazel `shac` checks (`allowlists.json`,
-`glob_allowlist.json`, `recursive_glob_allowlist.json`) live one level up in
-`build/bazel/shac/`.
+allowlists for non-`bazel_lint` Bazel `shac` checks
+(`bazel_no_missing_default_licenses.json`, `bazel_no_glob.json`,
+`bazel_no_recursive_glob.json`) live one level up in `build/bazel/shac/`.
 
 **AI agents MUST NOT add entries to allowlists.** AI agents should attempt to
 fix the reported issue instead. If an agent cannot easily fix the issue, it
@@ -43,10 +43,10 @@ rather than in an allowlist file.
 ## File Naming
 
 Each allowlist file is named `<shac_check_name>.json` (for example,
-`bazel_target_visibility.json`). Only checks that set
+`bazel_no_public_target_visibility.json`). Only checks that set
 `supports_allowlist = True` on their `BazelCheck` class may have an allowlist
 file; creating a `.json` file for a check with `supports_allowlist = False`
-(such as `bazel_vendor_paths`) is rejected with an `AllowlistError`. For checks
+(such as `bazel_no_disallowed_vendor_paths`) is rejected with an `AllowlistError`. For checks
 with `supports_allowlist = True`, the `.json` file is optional: if no
 `<shac_check_name>.json` file exists on disk, that check has no allowlisted
 exceptions.

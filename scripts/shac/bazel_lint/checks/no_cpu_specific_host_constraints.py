@@ -44,10 +44,10 @@ def _is_host_constraints_name(fc: FileContext, name: str) -> bool:
 
 
 @register_check
-class HostConstraintsCheck(BazelCheck):
+class NoCpuSpecificHostConstraintsCheck(BazelCheck):
     """Disallows loading `HOST_CONSTRAINTS` from `@platforms//host:constraints.bzl` or using it in `target_compatible_with`."""
 
-    name = "bazel_host_constraints"
+    name = "bazel_no_cpu_specific_host_constraints"
     file_kinds = ALL_BAZEL_FILE_KINDS
     policy_exempt_globs = (
         # Standalone workspace that only runs during development when updating

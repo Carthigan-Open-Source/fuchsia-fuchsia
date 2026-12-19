@@ -543,7 +543,7 @@ annotate_corrupted_worktree_review_diff(all_findings)
 # Load the shac default_applicable_licenses allowlist (same file used by
 # scripts/shac/bazel.star) to identify packages exempt from requiring "//:license".
 def _load_license_shac_allowlist(wdir):
-    allowlist_path = os.path.join(wdir, "build", "bazel", "shac", "allowlists.json")
+    allowlist_path = os.path.join(wdir, "build", "bazel", "shac", "bazel_no_missing_default_licenses.json")
     try:
         with open(allowlist_path, encoding="utf-8", errors="replace") as fp:
             data = json.load(fp)
@@ -643,13 +643,13 @@ def annotate_allowlisted_package_license_review_diff(findings_list, wdir):
         rel = os.path.normpath((f.get("file") or "").strip()).lstrip("/")
         f["remediation"] = (
             f"`{rel}` is exempt from requiring `\"//:license\"` under "
-            "`build/bazel/shac/allowlists.json` and already declares its own "
+            "`build/bazel/shac/bazel_no_missing_default_licenses.json` and already declares its own "
             "`package(default_applicable_licenses = ...)` target. Do NOT replace "
             "its package-specific license with `\"//:license\"`. Once all fixable "
             "deterministic checks pass, dispute `review_diff/package_hygiene` in "
             "`CoderReport.disputed_findings` (`source: \"review_diff\"`, "
             f"`category: \"package_hygiene\"`, `file: \"{rel}\"`) explaining that "
-            "the package uses its own license target per `allowlists.json`."
+            "the package uses its own license target per `bazel_no_missing_default_licenses.json`."
         )
 
 
@@ -948,7 +948,7 @@ def _format_disputable_guidance_note(
         lic_hint = ""
         if has_allowlisted_license_error:
             lic_hint = (
-                " Keep each `allowlists.json`-exempt package's own "
+                " Keep each `bazel_no_missing_default_licenses.json`-exempt package's own "
                 "`default_applicable_licenses` (do not replace it with `\"//:license\"`; "
                 "dispute `review_diff/package_hygiene` in `CoderReport.disputed_findings` "
                 "after a full `run_checks.sh` run)."
@@ -980,7 +980,7 @@ def _format_disputable_guidance_note(
     if has_allowlisted_license_error:
         extra_notes.append(
             "For `review_diff/package_hygiene` on packages exempt under "
-            "`build/bazel/shac/allowlists.json` that already declare their own "
+            "`build/bazel/shac/bazel_no_missing_default_licenses.json` that already declare their own "
             "`package(default_applicable_licenses = ...)`, keep the package's "
             "license unchanged (do not switch to `\"//:license\"`) and dispute "
             "it in `CoderReport.disputed_findings` (`source: \"review_diff\"`, "

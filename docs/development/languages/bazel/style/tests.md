@@ -83,7 +83,7 @@ group("tests") {
   visibility, which is generally the default (see [Target
   visibility][target-visibility]). `fx gen` builds discovered tests as
   top-level targets, so they don't need to be visible to the `BUILD.gn` file
-  or to any other package. The `bazel_test_visibility` `shac` check enforces
+  or to any other package. The `bazel_no_test_visibility` `shac` check enforces
   this in `BUILD.bazel` files.
 
 ### Don't define rollup test_suite() targets {:#no-rollup-test-suites}

@@ -746,7 +746,7 @@ fuzzer_component(
     deps = [":fuzz_allocator_key_compare"],
 )
 
-# Stays private per bazel_test_visibility while GN dual-builds fxfs-fuzzers-gn via bazel2gn.
+# Stays private per bazel_no_test_visibility while GN dual-builds fxfs-fuzzers-gn via bazel2gn.
 fuzzer_package(
     name = "fxfs-fuzzers",
     rust_fuzzer_components = [

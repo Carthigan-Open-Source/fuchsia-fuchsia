@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_target_visibility."""
+"""Tests for bazel_no_public_target_visibility."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_target_visibility",
+    "_bazel_no_public_target_visibility",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -18,15 +18,15 @@ _ERROR_MSG = (
     "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/common#do-not-use-public-visibility."
 )
 
-def _run_target_visibility_test(files):
+def _run_no_public_target_visibility_test(files):
     return run_lint_test(
-        _bazel_target_visibility,
-        "bazel_target_visibility",
+        _bazel_no_public_target_visibility,
+        "bazel_no_public_target_visibility",
         files,
     )
 
 def test_disallowed_public_target_visibility():
-    res = _run_target_visibility_test({
+    res = _run_no_public_target_visibility_test({
         "build/bazel_sdk/tests/foo/BUILD.bazel": 'filegroup(name = "test", visibility = ["//visibility:public"])\n',
         "src/BUILD.bazel": """
 filegroup(
@@ -70,7 +70,7 @@ def my_macro():
     ))
 
 def test_allowed_target_visibility():
-    res = _run_target_visibility_test({
+    res = _run_no_public_target_visibility_test({
         "src/BUILD.bazel": """
 filegroup(
     name = "allowed_vendor_target",
@@ -97,7 +97,7 @@ def my_macro(vis):
     asserts.eq(res.findings, ())
 
 def test_policy_exempt_directories():
-    res = _run_target_visibility_test({
+    res = _run_no_public_target_visibility_test({
         "build/bazel_sdk/bazel_rules_fuchsia/foo/BUILD.bazel": 'filegroup(name = "sdk", visibility = ["//visibility:public"])\n',
         "build/bazel_sdk/fuchsia_rules_common/foo/defs.bzl": 'VIS = ["//visibility:public"]\n',
         "build/config/foo/BUILD.bazel": 'filegroup(name = "flags", visibility = ["//visibility:public"])\n',

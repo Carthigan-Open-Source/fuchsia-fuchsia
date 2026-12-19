@@ -93,10 +93,10 @@ def _is_label_permitted(label: str, rel_path: str) -> bool:
 
 
 @register_check
-class RootPackageLabelsCheck(BazelCheck):
+class NoRootPackageLabelsCheck(BazelCheck):
     """Checks file content for disallowed workspace root package labels."""
 
-    name = "bazel_disallowed_workspace_root_package_labels"
+    name = "bazel_no_root_package_labels"
     file_kinds = ALL_BAZEL_FILE_KINDS
     supports_allowlist = True
 

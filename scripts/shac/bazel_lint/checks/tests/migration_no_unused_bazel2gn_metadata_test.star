@@ -2,20 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_migration_unused_bazel2gn_metadata."""
+"""Tests for bazel_migration_no_unused_bazel2gn_metadata."""
 
 load(
     "//scripts/shac/bazel_migration.star",
-    "_bazel_migration_unused_bazel2gn_metadata",
+    "_bazel_migration_no_unused_bazel2gn_metadata",
 )
 load("./base_test.star", "run_lint_test")
 
 _SENTINEL = "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##"
 
-def _run_migration_unused_bazel2gn_metadata_test(files):
+def _run_migration_no_unused_bazel2gn_metadata_test(files):
     return run_lint_test(
-        _bazel_migration_unused_bazel2gn_metadata,
-        "bazel_migration_unused_bazel2gn_metadata",
+        _bazel_migration_no_unused_bazel2gn_metadata,
+        "bazel_migration_no_unused_bazel2gn_metadata",
         files,
     )
 
@@ -33,7 +33,7 @@ def _comment_msg(comment_text):
     )
 
 def test_unused_cc_attributes_without_build_gn():
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "src/example/BUILD.bazel": """
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
@@ -129,7 +129,7 @@ host_cc_test(
     ))
 
 def test_unused_other_rule_attributes_without_build_gn():
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "src/other/BUILD.bazel": """
 load("//build/bazel/rules:compiled_action.bzl", "compiled_action")
 load("//build/bazel/rules/devicetree:devicetree.bzl", "devicetree")
@@ -203,7 +203,7 @@ rustc_staticlib(
     asserts.eq(all([f.level == "warning" for f in res.findings]), True)
 
 def test_unused_attributes_aliased_canonical_and_relative_loads():
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "src/lib/dso/BUILD.bazel": """
 load("@//build/bazel/rules/cc:fx_cc_binary.bzl", my_cc_binary = "fx_cc_binary")
 load("@@//build/bazel/rules/rust:rustc_dylib.bzl", my_dylib = "rustc_dylib")
@@ -223,7 +223,7 @@ fuchsia_cc_dso(name = "local_dso", is_async = True, public_configs = [":cfg"])
     )
 
 def test_unused_annotations_and_unmanaged_build_gn():
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "src/unmanaged/BUILD.gn": 'group("tests") {}\n',
         "src/unmanaged/BUILD.bazel": """
 # @bazel2gn:transformer=file_paths
@@ -309,7 +309,7 @@ def test_triggered_by_sibling_build_gn_delete_or_edit():
         ),
         affected = False,
     )
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         # Deleting BUILD.gn should trigger the untouched sibling BUILD.bazel.
         "src/deleted_gn/BUILD.gn": testing.file(action = "D"),
         "src/deleted_gn/BUILD.bazel": untouched_bazel,
@@ -335,7 +335,7 @@ def test_triggered_by_sibling_build_gn_delete_or_edit():
     )
 
 def test_allowed_with_bazel2gn_managed_build_gn():
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "src/managed/BUILD.gn": (
             "# Hand-written header\n" +
             _SENTINEL + "\n" +
@@ -380,7 +380,7 @@ rustc_staticlib(
     asserts.eq(res.findings, ())
 
 def test_allowed_active_attributes_unrelated_rules_and_non_directive_text():
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "src/clean/BUILD.bazel": """
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
@@ -433,7 +433,7 @@ load("//build/bazel/rules/devicetree:devicetree.bzl", "devicetree")
 fx_cc_binary(name = "toolchain_test_bin", disable_syslog_backend = True)
 devicetree(name = "rule_test_dt", gn_release_output = True)
 """
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "build/bazel/rules/devicetree/tests/BUILD.bazel": content,
         "build/bazel/tests/BUILD.bazel": content,
         "build/bazel/toolchains/tests/BUILD.bazel": content,
@@ -442,7 +442,7 @@ devicetree(name = "rule_test_dt", gn_release_output = True)
     asserts.eq(res.findings, ())
 
 def test_non_test_file_under_build_bazel_not_exempt():
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "build/bazel/rules/cc/BUILD.bazel": """
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 fx_cc_binary(name = "helper_bin", gn_output_name = "helper")
@@ -461,7 +461,7 @@ load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 # @bazel2gn:skip
 fx_cc_binary(name = "ignored_bin", gn_output_name = "ignored")
 """
-    res = _run_migration_unused_bazel2gn_metadata_test({
+    res = _run_migration_no_unused_bazel2gn_metadata_test({
         "src/example/macros.bzl": content,
         "src/example/external.BUILD.bazel": content,
     })

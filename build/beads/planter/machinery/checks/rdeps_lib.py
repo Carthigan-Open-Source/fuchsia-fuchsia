@@ -145,7 +145,7 @@ BAZEL_GN_SYNCED_TEST_RULES = {
     "host_go_test",
 }
 
-# Discoverable Bazel test rules/macros that shac's `bazel_test_visibility`
+# Discoverable Bazel test rules/macros that shac's `bazel_no_test_visibility`
 # requires to stay private (`fx gen` selects them via `bazel_test_suite()`
 # patterns; setting non-private `visibility` fails `fx lint`). `fx_bootfs_test`
 # is excluded because it may grant `//src/bringup/tests:__pkg__`.
@@ -4339,7 +4339,7 @@ def compute_package_rdeps(
                 continue
             # Discoverable Bazel test rules/macros (such as `fuzzer_package()`,
             # `fx_test()`, `fx_unittest_package()`, and `host_*_test()`) must stay
-            # private per shac's `bazel_test_visibility`. When synced to GN via
+            # private per shac's `bazel_no_test_visibility`. When synced to GN via
             # `bazel2gn`, omitting `visibility` leaves the generated GN target
             # unrestricted, so GN-only callers never require Bazel visibility.
             if rel.endswith((".gn", ".gni")) and (

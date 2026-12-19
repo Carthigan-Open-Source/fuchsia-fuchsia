@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_host_constraints."""
+"""Tests for bazel_no_cpu_specific_host_constraints."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_host_constraints",
+    "_bazel_no_cpu_specific_host_constraints",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -29,11 +29,11 @@ load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 filegroup(name = "host_tool", target_compatible_with = HOST_CONSTRAINTS)
 """
 
-def _run_host_constraints_test(files):
-    return run_lint_test(_bazel_host_constraints, "bazel_host_constraints", files)
+def _run_no_cpu_specific_host_constraints_test(files):
+    return run_lint_test(_bazel_no_cpu_specific_host_constraints, "bazel_no_cpu_specific_host_constraints", files)
 
 def test_disallowed_host_constraints():
-    res = _run_host_constraints_test({
+    res = _run_no_cpu_specific_host_constraints_test({
         "MODULE.bazel": 'load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")\n',
         "WORKSPACE.bazel": 'load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")\n',
         "src/BUILD.bazel": """
@@ -115,7 +115,7 @@ def direct_macro(): native.filegroup(name = "direct_target", target_compatible_w
     ))
 
 def test_allowed_host_constraints():
-    res = _run_host_constraints_test({
+    res = _run_no_cpu_specific_host_constraints_test({
         "REPO.bazel": 'ignore_directories(["third_party/foo"])\n',
         "src/BUILD.bazel": """
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
@@ -146,7 +146,7 @@ def my_macro(name, target_compatible_with = HOST_OS_CONSTRAINTS, **kwargs):
     asserts.eq(res.findings, ())
 
 def test_policy_exempt_paths():
-    res = _run_host_constraints_test({
+    res = _run_no_cpu_specific_host_constraints_test({
         "build/bazel/update-rustc-third-party/BUILD.bazel": _VIOLATION_BUILD,
         "build/bazel/update-rustc-third-party/subpkg/BUILD.bazel": _VIOLATION_BUILD,
         "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/tools/BUILD.bazel": _VIOLATION_BUILD,

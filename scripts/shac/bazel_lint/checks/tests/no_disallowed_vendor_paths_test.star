@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_vendor_paths."""
+"""Tests for bazel_no_disallowed_vendor_paths."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_vendor_paths",
+    "_bazel_no_disallowed_vendor_paths",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -22,11 +22,11 @@ _ERROR_MSG = (
 
 _VIOLATION_TARGET = 'filegroup(name = "bad_vendor", visibility = ["//vendor/google/foo:__pkg__"])\n'
 
-def _run_vendor_paths_test(files):
-    return run_lint_test(_bazel_vendor_paths, "bazel_vendor_paths", files)
+def _run_no_disallowed_vendor_paths_test(files):
+    return run_lint_test(_bazel_no_disallowed_vendor_paths, "bazel_no_disallowed_vendor_paths", files)
 
 def test_disallowed_vendor_load_visibility():
-    res = _run_vendor_paths_test({
+    res = _run_no_disallowed_vendor_paths_test({
         "src/bad_subpath.bzl": 'visibility(["//vendor/google/tools/subpath/..."])\n',
         "src/bad_vendor.bzl": 'visibility(["//vendor/google/foo/..."])\n',
         "src/relative_vendor.bzl": 'visibility(["vendor/foo/..."])\n',
@@ -77,7 +77,7 @@ def test_disallowed_vendor_load_visibility():
     ))
 
 def test_disallowed_vendor_package_groups():
-    res = _run_vendor_paths_test({
+    res = _run_no_disallowed_vendor_paths_test({
         "src/BUILD.bazel": """
 package_group(name = "pg", packages = ["//vendor/google/foo/..."])
 package_group(name = "pg_typo_rel", packages = ["vendorfoo/..."])
@@ -103,7 +103,7 @@ package_group(name = "pg_typo_rel", packages = ["vendorfoo/..."])
     ))
 
 def test_disallowed_vendor_default_visibility():
-    res = _run_vendor_paths_test({
+    res = _run_no_disallowed_vendor_paths_test({
         "src/default_vis/BUILD.bazel": """
 package(default_visibility = ["//vendor/foo:__pkg__"])
 package(default_visibility = ["vendor/foo:__pkg__"])
@@ -156,7 +156,7 @@ package(default_visibility = ["//vendorfoo:__pkg__"])
     ))
 
 def test_disallowed_vendor_target_visibility():
-    res = _run_vendor_paths_test({
+    res = _run_no_disallowed_vendor_paths_test({
         "src/target_vis/BUILD.bazel": """
 filegroup(name = "bad_vendor", visibility = ["//vendor/google/foo:__pkg__"])
 filegroup(name = "bad_subpath", visibility = ["//vendor/google/tools/subpath:__pkg__"])
@@ -218,7 +218,7 @@ filegroup(name = "canonical_vendor", visibility = ["@@//vendor/google/foo:__pkg_
     ))
 
 def test_disallowed_general_vendor_paths():
-    res = _run_vendor_paths_test({
+    res = _run_no_disallowed_vendor_paths_test({
         "MODULE.bazel": _VIOLATION_TARGET,
         "WORKSPACE.bazel": _VIOLATION_TARGET,
         "src/BUILD.bazel": """
@@ -271,7 +271,7 @@ filegroup(name = "relative_dep", deps = ["vendor/foo:bar"])
     ))
 
 def test_allowed_vendor_paths():
-    res = _run_vendor_paths_test({
+    res = _run_no_disallowed_vendor_paths_test({
         "build/bazel/toplevel.MODULE.bazel": """
 fuchsia_sdk_ext.local(
     visibility_templates = {
@@ -424,7 +424,7 @@ my_rule = rule(
     asserts.eq(res.findings, ())
 
 def test_policy_exempt_vendor_directory():
-    res = _run_vendor_paths_test({
+    res = _run_no_disallowed_vendor_paths_test({
         "vendor/google/foo/BUILD.bazel": _VIOLATION_TARGET,
         "vendor/foo/bar/BUILD.bazel": _VIOLATION_TARGET,
     })

@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_repository_paths."""
+"""Tests for bazel_no_sdk_references_in_platform."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_repository_paths",
+    "_bazel_no_sdk_references_in_platform",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -14,8 +14,8 @@ _DOCS_SUFFIX = "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/
 
 _VIOLATION_TARGET = 'filegroup(name = "fuchsia_sdk_dep", deps = ["@fuchsia_sdk//pkg/zx"])\n'
 
-def _run_repository_paths_test(files):
-    return run_lint_test(_bazel_repository_paths, "bazel_repository_paths", files)
+def _run_no_sdk_references_in_platform_test(files):
+    return run_lint_test(_bazel_no_sdk_references_in_platform, "bazel_no_sdk_references_in_platform", files)
 
 def _msg(label):
     return (
@@ -26,7 +26,7 @@ def _msg(label):
     )
 
 def test_disallowed_sdk_repository_paths():
-    res = _run_repository_paths_test({
+    res = _run_no_sdk_references_in_platform_test({
         "src/BUILD.bazel": (
             'load("@fuchsia_sdk//fuchsia:defs.bzl", "fuchsia_cc_binary")\n' +
             'load("@@fuchsia_sdk//fuchsia:defs.bzl", "fuchsia_cc_test")\n' +
@@ -171,7 +171,7 @@ def test_disallowed_sdk_repository_paths():
     ))
 
 def test_disallowed_bazel_sdk_label_paths():
-    res = _run_repository_paths_test({
+    res = _run_no_sdk_references_in_platform_test({
         # Note: `//build/bazel_sdk/fuchsia_rules_common` is disallowed as an
         # in-tree `//build/bazel_sdk/...` label path (must use the
         # `@fuchsia_rules_common//` repository instead), and
@@ -265,7 +265,7 @@ filegroup(name = "common_dir", deps = ["//build/bazel_sdk/fuchsia_rules_common"]
     ))
 
 def test_allowed_repository_and_label_paths():
-    res = _run_repository_paths_test({
+    res = _run_no_sdk_references_in_platform_test({
         "src/BUILD.bazel": """
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@@fuchsia_rules_common//packages:resources.bzl", "fuchsia_resource")
@@ -305,7 +305,7 @@ my_rule = rule(
     asserts.eq(res.findings, ())
 
 def test_policy_exempt_directories():
-    res = _run_repository_paths_test({
+    res = _run_no_sdk_references_in_platform_test({
         "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/BUILD.bazel": _VIOLATION_TARGET,
         "build/bazel_sdk/tests/foo/BUILD.bazel": _VIOLATION_TARGET,
         "boards/foo/BUILD.bazel": _VIOLATION_TARGET,
@@ -327,7 +327,7 @@ def test_policy_exempt_directories():
     asserts.eq(res.findings, ())
 
 def test_ignored_file_types():
-    res = _run_repository_paths_test({
+    res = _run_no_sdk_references_in_platform_test({
         "MODULE.bazel": _VIOLATION_TARGET,
         "WORKSPACE.bazel": _VIOLATION_TARGET,
     })

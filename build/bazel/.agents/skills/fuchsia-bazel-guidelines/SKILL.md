@@ -49,9 +49,9 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
 - **Never use `glob()` or recursive globs (`**`):** List source and data files
   explicitly (SHAC error). Because `fx build` invokes Bazel from Ninja actions,
   Ninja cannot detect newly added files that match an existing `glob()`, causing
-  stale incremental builds and `fx test` runs. Do not edit `glob_allowlist.json`
-  files (such as `build/bazel/shac/*glob_allowlist.json`) without Build team
-  approval.
+  stale incremental builds and `fx test` runs. Do not edit glob allowlist files
+  (such as `build/bazel/shac/bazel_no_glob.json` or
+  `build/bazel/shac/bazel_no_recursive_glob.json`) without Build team approval.
 - **Shared list variables:** Local variables are permitted in `BUILD.bazel` for
   large, substantially similar `srcs`, `deps`, or `visibility` lists. Never
   remove or subtract items from a list variable.

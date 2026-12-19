@@ -180,7 +180,7 @@ fx_example = macro(
 - **Prefix platform wrappers with `fx_`:** Wrap built-in or upstream symbols for
   platform rules with `fx_` (`fx_cc_library`, `fx_package`), never `fuchsia_`
   (`rustc_*` is the established Rust exception). Update the
-  `bazel_fuchsia_wrappers` SHAC check per
+  `bazel_no_unwrapped_upstream_rule_uses` SHAC check per
   `//build/bazel/rules/{cc,rust}/README.md` when adding C++ or Rust wrappers.
 - **Fail loudly and forward complete providers:** Call `fail(...)` with a clear
   diagnostic on invalid or unsupported attribute combinations rather than

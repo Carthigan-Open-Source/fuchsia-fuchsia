@@ -81,10 +81,10 @@ def _starts_with_vendor_prefix(
 
 
 @register_check
-class VendorPathsCheck(BazelCheck):
+class NoDisallowedVendorPathsCheck(BazelCheck):
     """Disallows private `//vendor/...` subpath references in public Fuchsia Bazel files."""
 
-    name = "bazel_vendor_paths"
+    name = "bazel_no_disallowed_vendor_paths"
     file_kinds = ALL_BAZEL_FILE_KINDS
     policy_exempt_globs = (
         # Vendor repositories themselves may reference paths within //vendor/.

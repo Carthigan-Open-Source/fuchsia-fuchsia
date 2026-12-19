@@ -206,10 +206,10 @@ def _match_registered_repo(
 
 
 @register_check
-class RegisteredRepositoryLabelsCheck(BazelCheck):
+class NoMainRepoLabelsForExternalReposCheck(BazelCheck):
     """Disallows `//...` labels for projects registered as repositories in `toplevel.MODULE.bazel`."""
 
-    name = "bazel_registered_repository_labels"
+    name = "bazel_no_main_repo_labels_for_external_repos"
     file_kinds = frozenset({FileKind.BUILD, FileKind.BZL})
     supports_allowlist = True
     supports_targets_allowlist = True

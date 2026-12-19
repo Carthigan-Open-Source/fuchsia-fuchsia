@@ -20,10 +20,10 @@ from .visibility_utils import (
 
 
 @register_check
-class VisibilityForPublicByDefaultTypesCheck(BazelCheck):
+class NoImplicitPublicTargetVisibilityCheck(BazelCheck):
     """Requires `config_setting()` and `exports_files()` to explicitly set `visibility`."""
 
-    name = "bazel_visibility_for_public_by_default_types"
+    name = "bazel_no_implicit_public_target_visibility"
     file_kinds = frozenset({FileKind.BUILD, FileKind.BZL})
     supports_allowlist = True
     # Note: Only named targets (such as `config_setting(name = ...)`) can be

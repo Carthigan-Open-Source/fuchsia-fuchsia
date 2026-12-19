@@ -8,30 +8,30 @@ package(default_applicable_licenses = ["//:license"])
 
 # LINT.IfChange(all_check_test_files)
 _CHECKS = [
-    "build_settings",
-    "bzl_require_load_visibility",
-    "fuchsia_wrappers",
+    "bzl_files_have_load_visibility",
     "fx_test_unique_package",
-    "host_constraints",
     "load_visibility",
     "migration_bazel2gn_overwrites",
-    "migration_unused_bazel2gn_metadata",
+    "migration_no_unused_bazel2gn_metadata",
+    "no_cpu_specific_host_constraints",
+    "no_disallowed_vendor_paths",
+    "no_implicit_public_target_visibility",
+    "no_local_build_settings",
+    "no_main_repo_labels_for_external_repos",
+    "no_public_target_visibility",
+    "no_root_package_labels",
+    "no_sdk_references_in_platform",
     "no_test_suite_rollups",
+    "no_test_visibility",
     "no_undiscovered_test_targets",
+    "no_unwrapped_upstream_rule_uses",
     "package_default_visibility",
-    "registered_repository_labels",
-    "repository_paths",
-    "root_package_labels",
-    "target_visibility",
-    "test_visibility",
-    "vendor_paths",
-    "visibility_for_public_by_default_types",
 ]
 # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)
 
 _EXTRA_DATA = {
+    "no_main_repo_labels_for_external_repos": ["//build/bazel:toplevel.MODULE.bazel"],
     "no_undiscovered_test_targets": ["//build/prebuilt/third_party/gn"],
-    "registered_repository_labels": ["//build/bazel:toplevel.MODULE.bazel"],
 }
 
 # One target per check, rather than a single target that runs every check's

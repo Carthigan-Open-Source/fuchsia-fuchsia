@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for bazel_fuchsia_wrappers."""
+"""Tests for bazel_no_unwrapped_upstream_rule_uses."""
 
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_fuchsia_wrappers",
+    "_bazel_no_unwrapped_upstream_rule_uses",
 )
 load("./base_test.star", "run_lint_test")
 
@@ -14,8 +14,8 @@ _DOCS_SUFFIX = "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/
 
 _VIOLATION_CALL = 'cc_library(name = "unwrapped_cc_lib")\n'
 
-def _run_fuchsia_wrappers_test(files):
-    return run_lint_test(_bazel_fuchsia_wrappers, "bazel_fuchsia_wrappers", files)
+def _run_no_unwrapped_upstream_rule_uses_test(files):
+    return run_lint_test(_bazel_no_unwrapped_upstream_rule_uses, "bazel_no_unwrapped_upstream_rule_uses", files)
 
 def _load_msg(exported, module_label, wrapper, wrapper_module, alt_wrapper = None, alt_module = None):
     alt = (
@@ -47,7 +47,7 @@ def _call_msg(rule_name, wrapper, wrapper_module, alt_wrapper = None, alt_module
     )
 
 def test_disallowed_host_test_wrappers():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/BUILD.bazel": (
             'load("@io_bazel_rules_go//go:def.bzl", "go_test")\n' +
             'load("@rules_go//go:def.bzl", "go_test")\n' +
@@ -118,7 +118,7 @@ def test_disallowed_host_test_wrappers():
     ))
 
 def test_disallowed_cc_wrappers():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/BUILD.bazel": (
             'load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")\n' +
             'load("@@rules_cc//cc:cc_library.bzl", "cc_library")\n' +
@@ -268,7 +268,7 @@ def native_cc_test(): native.cc_test(name = "native_test")
     ))
 
 def test_disallowed_cc_shared_library():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/BUILD.bazel": """
 load("@rules_cc//cc:defs.bzl", "cc_shared_library")
 cc_shared_library(name = "unwrapped_cc_shared_lib")
@@ -323,7 +323,7 @@ def native_cc_shared_lib(): native.cc_shared_library(name = "native_shared_lib")
     ))
 
 def test_disallowed_rust_wrappers():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/BUILD.bazel": """
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_proc_macro", "rust_test")
 rust_binary(name = "unwrapped_rust_bin")
@@ -471,7 +471,7 @@ def aliased_rust_test(): _rt(name = "aliased_test")
     ))
 
 def test_disallowed_rust_dylib_library():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/BUILD.bazel": """
 load("@rules_rust//rust:defs.bzl", "rust_dylib_library")
 rust_dylib_library(name = "unwrapped_rust_dylib")
@@ -517,7 +517,7 @@ def aliased_rust_dylib(): _rdl(name = "aliased_dylib")
     ))
 
 def test_disallowed_rust_library_group():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/BUILD.bazel": """
 load("@rules_rust//rust:defs.bzl", "rust_library_group")
 rust_library_group(name = "unwrapped_rust_lib_group")
@@ -563,7 +563,7 @@ def aliased_rust_lib_group(): _rlg(name = "aliased_lib_group")
     ))
 
 def test_allowed_wrappers_and_unwrapped_symbols():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/BUILD.bazel": """
 load("@rules_cc//cc:defs.bzl", "CcInfo", "cc_common", "cc_import")
 load("@rules_rust//crate_universe:defs.bzl", "crates_vendor")
@@ -607,7 +607,7 @@ my_macro = macro(
     asserts.eq(res.findings, ())
 
 def test_sdk_files_skipped():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/rules_fuchsia/BUILD.bazel": (
             'load("@rules_fuchsia//fuchsia:defs.bzl", "fuchsia_cc_binary")\n' +
             'load("@rules_cc//cc:defs.bzl", "cc_library")\n' +
@@ -629,7 +629,7 @@ def test_sdk_files_skipped():
     asserts.eq(res.findings, ())
 
 def test_sdk_deps_targets_skipped():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/cc_sdk/BUILD.bazel": """
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_shared_library")
@@ -711,7 +711,7 @@ def sdk_native_macro(name):
     asserts.eq(res.findings, ())
 
 def test_mixed_sdk_and_non_sdk_targets_in_same_file():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/mixed/BUILD.bazel": """
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 
@@ -828,7 +828,7 @@ def platform_macro(name, deps = []):
     ))
 
 def test_dual_mode_select_patterns_flagged():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/dual_mode/BUILD.bazel": """
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
@@ -957,7 +957,7 @@ cc_library(
     ))
 
 def test_non_dependency_sdk_strings_in_conditions_flagged():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "src/cond/BUILD.bazel": """
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
@@ -1007,7 +1007,7 @@ cc_library(
     ))
 
 def test_policy_exempt_directories():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "build/bazel/rules/cc/private/fx_cc_library.bzl": _VIOLATION_CALL,
         "build/bazel/rules/host_tests/host_go_test.bzl": (
             'load("@io_bazel_rules_go//go:def.bzl", "go_test")\n' +
@@ -1029,7 +1029,7 @@ def test_policy_exempt_directories():
     asserts.eq(res.findings, ())
 
 def test_non_exempt_rules_cc_paths_flagged():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "build/bazel/rules/cc/fx_cc_library.bzl": _VIOLATION_CALL,
         "build/bazel/rules/cc/private/BUILD.bazel": _VIOLATION_CALL,
         "build/bazel/rules/cc/private/nested/helper.bzl": _VIOLATION_CALL,
@@ -1078,7 +1078,7 @@ def test_non_exempt_rules_cc_paths_flagged():
     ))
 
 def test_ignored_file_types():
-    res = _run_fuchsia_wrappers_test({
+    res = _run_no_unwrapped_upstream_rule_uses_test({
         "MODULE.bazel": _VIOLATION_CALL,
         "WORKSPACE.bazel": _VIOLATION_CALL,
     })

@@ -25,14 +25,14 @@ _MISSING_VISIBILITY_ERROR_MSG = (
 
 
 @register_check
-class BzlRequireLoadVisibilityCheck(BazelCheck):
+class BzlFilesHaveLoadVisibilityCheck(BazelCheck):
     """Requires `.bzl` files to declare top-level load `visibility(...)`."""
 
-    name = "bazel_bzl_require_load_visibility"
+    name = "bazel_bzl_files_have_load_visibility"
     file_kinds = frozenset({FileKind.BZL})
     # Unlike `bazel_load_visibility` (which exempts `build/bazel_sdk/` rules
     # directories because SDK rules are loaded by external repositories and may
-    # legitimately use `visibility("public")`), `bazel_bzl_require_load_visibility`
+    # legitimately use `visibility("public")`), `bazel_bzl_files_have_load_visibility`
     # has no `policy_exempt_globs` because even SDK `.bzl` files should
     # explicitly declare `visibility(...)` (e.g., `visibility("private")` in
     # `fuchsia/private/**`).
