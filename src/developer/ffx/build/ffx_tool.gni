@@ -12,7 +12,6 @@ import("//build/testing/host_test_data.gni")
 import("//sdk/categories/compatibility.gni")
 import("//src/developer/ffx/build/ffx_action.gni")
 import("//src/developer/ffx/config.gni")
-import("//src/developer/ffx/lib/version/build/ffx_apply_version.gni")
 
 # Registers an in-tree standalone ffx subtool in the ffx subtool manifest
 # (`ffx_tools.json`, see `//src/developer/ffx:tool_manifest`).
@@ -204,16 +203,33 @@ template("ffx_tool") {
     forward_variables_from(_concurrent_jobs.vars, "*")
   }
 
-  # Replace the special linker sections containing the version information with
-  # the real values
-  ffx_apply_version(target_versioned_bin) {
+  # Subtools obtain `build_version` from `<output_name>.json` rather than
+  # patching a post-link `.ffx_build` section; copy the binary to its public
+  # `<output_name>` path and emit `tool_paths` metadata.
+  variant_target("copy") {
+    target_name = target_versioned_bin
+    variant_shared_redirection = false
+    forward_variables_from(invoker, [ "testonly" ])
     output_name = output_versioned
-    ffx_unversioned_binary_path = "${root_out_dir}/${output_unversioned}"
-    runtime_files = [ "$root_out_dir/$output_metadata" ]
+    sources = [ "${root_out_dir}/${output_unversioned}" ]
+    outputs = [ "${root_out_dir}/${output_versioned}" ]
     deps = [
       ":$target_metadata",
       ":$target_unversioned",
     ]
+    metadata = {
+      tool_paths = [
+        {
+          cpu = current_cpu
+          label = get_label_info(":$target_name", "label_with_toolchain")
+          name = output_name
+          os = current_os
+          path = rebase_path(outputs[0], root_build_dir)
+          runtime_files =
+              [ rebase_path("$root_out_dir/$output_metadata", root_build_dir) ]
+        },
+      ]
+    }
   }
 
   # internal target to create metadata about this tool for use by
@@ -461,7 +477,7 @@ template("bazel_ffx_tool") {
   bazel_host_tool(target_name) {
     forward_variables_from(invoker, _forwarded_args + [ "deps" ])
     bazel_target = _bazel_target
-    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/${output_name}_unversioned"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/${output_name}"
     output_name = "${output_name}_unversioned"
   }
 

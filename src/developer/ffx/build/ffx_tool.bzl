@@ -8,7 +8,6 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
 load("//build/bazel/rules/python:py_toolchain.bzl", "PY_TOOLCHAIN_ATTRS", "generate_python_build_action")
-load("//src/developer/ffx/lib/version/build:ffx_apply_version.bzl", "ffx_apply_version")
 
 def _ffx_static_metadata_impl(ctx):
     output = ctx.actions.declare_file(ctx.attr.output_name)
@@ -75,6 +74,7 @@ _ffx_static_metadata = rule(
 def _ffx_tool_impl(
         name,
         binary_name,
+        crate_name,
         runtime_test_data,
         description,
         rustc_env,
@@ -109,7 +109,8 @@ def _ffx_tool_impl(
 
     rustc_binary_host_tool(
         name = name,
-        binary_name = output_name + "_unversioned",
+        binary_name = output_name,
+        crate_name = crate_name or (output_name + "_bin").replace("-", "_"),
         rustc_env = metadata_env if rustc_env == None else rustc_env | metadata_env,
         target_compatible_with = target_compatible_with,
         visibility = visibility,
@@ -127,11 +128,12 @@ def _ffx_tool_impl(
         testonly = testonly,
     )
 
-    ffx_apply_version(
+    native.filegroup(
         name = versioned_name,
-        unversioned_binary = ":" + name,
-        output_name = output_name,
-        runtime_files = [":" + metadata_name],
+        srcs = [
+            ":" + name,
+            ":" + metadata_name,
+        ],
         target_compatible_with = subtarget_compatible_with,
         visibility = visibility,
         testonly = testonly,
@@ -140,7 +142,7 @@ def _ffx_tool_impl(
     host_test_data_files(
         name = test_data_name,
         srcs = [
-            ":" + versioned_name,
+            ":" + name,
             ":" + metadata_name,
         ] + runtime_test_data,
         dest_dir = "host-tools",
@@ -154,23 +156,17 @@ ffx_tool = macro(
 
     To also include the tool in the IDK, use `idk_ffx_tool()` instead.
 
-    Wraps `rustc_binary_host_tool` to create an unversioned binary, statically
-    writes its subtool metadata JSON (verified against `argh::CommandInfo` at
-    compile time), applies version info to create the versioned binary, and
-    exposes host test data.
+    Wraps `rustc_binary_host_tool` to create the subtool binary `<output_name>`,
+    statically writes its `<output_name>.json` metadata (including `build_version`,
+    and verified against `argh::CommandInfo` at compile time), bundles both in
+    `<name>_versioned`, and provides host test data.
 
     Subtargets created by this macro:
 
-      - name: The unversioned binary (`<output_name>_unversioned`).
+      - name: The compiled subtool binary (`<output_name>`).
       - name + "_metadata": The subtool metadata JSON (`<output_name>.json`).
-      - name + "_versioned": The versioned binary (`<output_name>`), with `<output_name>.json` in runfiles.
+      - name + "_versioned": Filegroup bundling `<output_name>` and `<output_name>.json`.
       - name + "_test_data": Host test data placing `<output_name>` and `<output_name>.json` under `host-tools/`.
-
-    An unversioned binary is created to avoid build cache invalidations. This makes incremental
-    builds much faster for users who don't need version information in ffx binaries.
-
-    A versioned binary is created for official builds, SDK distributions, and runtime version
-    reporting (such as `ffx version`, `ffx doctor`, logging, and analytics).
     """,
     implementation = _ffx_tool_impl,
     inherit_attrs = rustc_binary_host_tool,
@@ -180,6 +176,11 @@ ffx_tool = macro(
         # as an always-truthy `select()`, and the `name` fallback never applies.
         "binary_name": attr.string(
             doc = "Name of the output binary. Defaults to the target name.",
+            configurable = False,
+        ),
+        "crate_name": attr.string(
+            doc = "Rust crate name for the subtool binary. Defaults to `<output_name>_bin` (with `-` replaced by `_`).",
+            default = "",
             configurable = False,
         ),
         "runtime_test_data": attr.label_list(
