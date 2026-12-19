@@ -53,10 +53,13 @@ exceptions.
 
 ## Format
 
-Each allowlist file is a JSON object with a single top-level `"entries"` array.
-Entries must be kept in alphabetical order by `path` or `path_prefix`. Within
-each entry object, place `path` or `path_prefix` first, followed by `bug`, then
-optional `comment` and `targets` (with `targets` sorted alphabetically).
+Each allowlist file is a JSON object with a top-level `"entries"` array. It
+should also start with a `"_comment"` string that says exactly what an entry in
+the file allows, so that reviewers of a change to the file don't have to look up
+the check. Entries must be kept in alphabetical order by `path` or
+`path_prefix`. Within each entry object, place `path` or `path_prefix` first,
+followed by `bug`, then optional `comment` and `targets` (with `targets` sorted
+alphabetically).
 
 ### Entry Fields
 
@@ -81,6 +84,7 @@ optional `comment` and `targets` (with `targets` sorted alphabetically).
 
 ```json
 {
+    "_comment": "Files and targets that currently use `//visibility:public` instead of visibility scoped to specific packages or subtrees.",
     "entries": [
         {
             "path": "examples/my_component/BUILD.bazel",

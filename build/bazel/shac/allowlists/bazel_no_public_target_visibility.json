@@ -1,4 +1,5 @@
 {
+    "_comment": "Files and targets that currently use `//visibility:public` instead of visibility scoped to specific packages or subtrees. This list should only shrink.",
     "entries": [
         {
             "path": "build/bazel/bazel_sdk/BUILD.bazel",

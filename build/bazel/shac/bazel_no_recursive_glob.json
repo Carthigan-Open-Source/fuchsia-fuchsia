@@ -1,4 +1,5 @@
 {
+    "_comment": "Bazel files (`*.bazel` and `*.bzl` outside `third_party`) that currently contain recursive glob patterns (`**`) in string literals. An entry ending in a slash covers every file under that directory. This list should only shrink.",
     "allowed_paths": [
         "build/bazel/toolchains/clang/prebuilt_clang.BUILD.bazel",
         "build/bazel/toolchains/clang/prebuilt_llvm.BUILD.bazel",

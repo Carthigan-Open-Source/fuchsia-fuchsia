@@ -1,4 +1,5 @@
 {
+    "_comment": ".bzl files, and directories of them, that currently omit calling `visibility(...)` at the top level (so they can be loaded from anywhere by default). This list should only shrink.",
     "entries": [
         {
             "path": "boards/vim3/vim3_features.bzl",

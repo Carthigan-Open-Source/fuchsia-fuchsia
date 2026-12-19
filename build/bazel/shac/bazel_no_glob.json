@@ -1,4 +1,5 @@
 {
+    "_comment": "Bazel files (`*.bazel` and `*.bzl` outside `third_party`) that currently call `glob()`. An entry ending in a slash covers every file under that directory. `glob()` is otherwise banned because Ninja doesn't notice new files that a glob would match, so incremental builds go stale. This list should only shrink.",
     "allowed_paths": [
         "build/bazel/toolchains/clang/prebuilt_clang.BUILD.bazel",
         "build/bazel/toolchains/clang/prebuilt_llvm.BUILD.bazel",

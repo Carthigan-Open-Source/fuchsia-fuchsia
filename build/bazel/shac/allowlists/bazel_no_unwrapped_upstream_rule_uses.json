@@ -1,4 +1,5 @@
 {
+    "_comment": "Non-SDK files and targets that currently use wrapped upstream rules directly (e.g. `cc_library`, `rust_library`, `py_test`) instead of the Fuchsia wrappers in `//build/bazel/rules` (e.g. `fx_cc_library`). This list should only shrink.",
     "entries": [
         {
             "path": "build/bazel/bazel_idk/tests/BUILD.bazel",

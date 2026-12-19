@@ -1,4 +1,5 @@
 {
+    "_comment": "Files and targets in platform code (outside exempted `fuchsia.git` SDK, board, and driver directories) that currently refer to the Fuchsia Bazel SDK (`@fuchsia_sdk`, `@internal_sdk`, `@rules_fuchsia//fuchsia`, or `bazel_sdk` label paths). This list should only shrink.",
     "entries": [
         {
             "path": "build/bazel/assembly/partitions_configurations/BUILD.bazel",

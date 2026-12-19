@@ -278,6 +278,9 @@ If existing files in the repository trigger findings:
       allowlist.
 2.  **Create `build/bazel/shac/allowlists/bazel_<check_name>.json`** for
     remaining pre-existing violations that cannot be fixed trivially in advance:
+    * Start the JSON object with a top-level `"_comment"` string that says
+      exactly what an entry in the file allows (so reviewers of a change to the
+      file don't have to look up the check), followed by `"entries"`.
     * Format with 4-space indentation and keep `"entries"` sorted strictly
       alphabetically by `"path"` or `"path_prefix"`.
     * Order keys within each entry object with `"path"` or `"path_prefix"`

@@ -1,4 +1,5 @@
 {
+    "_comment": "Files and targets with `config_setting()` or `exports_files()` calls that omit `visibility = ...` (which makes them `//visibility:public` by default). This list should only shrink.",
     "entries": [
         {
             "path": "build/bazel/BUILD.bazel",

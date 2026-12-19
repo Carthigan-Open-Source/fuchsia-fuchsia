@@ -1,4 +1,5 @@
 {
+    "_comment": "BUILD.bazel files and directory prefixes that may omit setting `default_applicable_licenses` to `//:license` in `package()`.",
     "ignored_files": [],
     "ignored_prefixes": [
         "build/bazel/fuchsia_idk",

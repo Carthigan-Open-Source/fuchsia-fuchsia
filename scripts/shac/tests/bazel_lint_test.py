@@ -74,6 +74,7 @@ class TestAllowlist(unittest.TestCase):
             al_path.write_text(
                 json.dumps(
                     {
+                        "_comment": "Exceptions to my_check.",
                         "entries": [
                             {
                                 "bug": "https://fxbug.dev/570203009",
@@ -89,7 +90,7 @@ class TestAllowlist(unittest.TestCase):
                                 "bug": "https://fxbug.dev/570203009",
                                 "path": "src/whole_file/BUILD.bazel",
                             },
-                        ]
+                        ],
                     }
                 )
             )
@@ -126,6 +127,24 @@ class TestAllowlist(unittest.TestCase):
 
     def test_invalid_allowlist_schemas(self) -> None:
         cases = [
+            (
+                "unknown top-level key",
+                {"description": "Exceptions to my_check.", "entries": []},
+                False,
+                "unknown top-level keys",
+            ),
+            (
+                "empty top-level comment",
+                {"_comment": "", "entries": []},
+                False,
+                "'_comment' must be a non-empty string",
+            ),
+            (
+                "non-string top-level comment",
+                {"_comment": ["Exceptions to my_check."], "entries": []},
+                False,
+                "'_comment' must be a non-empty string",
+            ),
             (
                 "missing bug",
                 {"entries": [{"path": "a/BUILD.bazel"}]},

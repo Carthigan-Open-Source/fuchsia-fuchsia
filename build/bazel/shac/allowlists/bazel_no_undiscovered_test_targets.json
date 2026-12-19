@@ -1,4 +1,5 @@
 {
+    "_comment": "Files and non-manual Bazel test targets in `BUILD.bazel` (outside `//build/bazel_sdk`) that no `bazel_test_suite()` in an ancestor `BUILD.gn` covers, so the build doesn't discover or run them.",
     "entries": [
         {
             "path": "sdk/ctf/tests/pkg/fdio/BUILD.bazel",

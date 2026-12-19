@@ -1,4 +1,5 @@
 {
+    "_comment": "BUILD files (`BUILD.bazel` and `*.BUILD.bazel`) and directories that currently set `default_visibility` in `package()` instead of setting `visibility` on individual targets. This list should only shrink.",
     "entries": [
         {
             "path_prefix": "bundles/assembly/bazel_inputs/",

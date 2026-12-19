@@ -1,4 +1,5 @@
 {
+    "_comment": "Files and test targets (outside `//build/bazel_sdk`) that currently have visibility to other packages or inherit `package(default_visibility)` (beyond `fx_bootfs_test()` visibility to `//src/bringup/tests:__pkg__`). Tests should otherwise be private, because the build discovers them through `bazel_test_suite()` patterns, so nothing should need to depend on them. This list should only shrink.",
     "entries": [
         {
             "path": "examples/fidl/cpp/domain_objects/BUILD.bazel",
