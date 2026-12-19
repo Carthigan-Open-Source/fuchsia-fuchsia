@@ -8,19 +8,25 @@
 #include <fidl/fuchsia.hardware.display/cpp/wire.h>
 #include <fidl/fuchsia.hardware.display/cpp/wire_test_base.h>
 #include <fidl/fuchsia.sysmem2/cpp/wire.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
+#include <lib/fdf/cpp/arena.h>
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fdf/dispatcher.h>
 #include <lib/fidl/cpp/wire/client_base.h>
 #include <lib/fidl/cpp/wire/wire_messaging.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/zx/result.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -28,6 +34,7 @@
 #include "src/graphics/display/drivers/coordinator/client-id.h"
 #include "src/graphics/display/drivers/coordinator/controller.h"
 #include "src/graphics/display/drivers/coordinator/engine-driver-client-fidl.h"
+#include "src/graphics/display/drivers/coordinator/testing/deferred-import-image-reply.h"
 #include "src/graphics/display/drivers/coordinator/testing/mock-engine-fidl.h"
 #include "src/graphics/display/lib/api-types/cpp/buffer-collection-id.h"
 #include "src/graphics/display/lib/api-types/cpp/client-priority.h"
@@ -126,11 +133,68 @@ class MockCoordinatorListener
   std::vector<std::pair<display::DisplayId, display::ConfigStamp>> latched_events_;
 };
 
+constexpr display::ImageMetadata kImageMetadata({
+    .width = 640,
+    .height = 480,
+    .tiling_type = display::ImageTilingType::kLinear,
+});
+constexpr display::ImageMetadata kCaptureImageMetadata({
+    .width = 640,
+    .height = 480,
+    .tiling_type = display::ImageTilingType::kCapture,
+});
+
+// Not zero, so that a lost buffer index fails the engine request check.
+constexpr uint32_t kBufferIndex = 3;
+
+constexpr uint32_t kMaxOutstandingImageImports =
+    fuchsia_hardware_display::wire::kMaxOutstandingImageImports;
+
+// A buffer collection, by the IDs the client and the engine driver know it by.
+struct TestBufferCollection {
+  display::BufferCollectionId id;
+  display::DriverBufferCollectionId driver_id;
+};
+
+// The Controller assigns driver buffer collection IDs in order, starting at 1.
+constexpr TestBufferCollection kBufferCollection = {
+    .id = display::BufferCollectionId(1),
+    .driver_id = display::DriverBufferCollectionId(1),
+};
+constexpr TestBufferCollection kOtherBufferCollection = {
+    .id = display::BufferCollectionId(2),
+    .driver_id = display::DriverBufferCollectionId(2),
+};
+
+class CoordinatorEventHandler
+    : public fidl::WireAsyncEventHandler<fuchsia_hardware_display::Coordinator> {
+ public:
+  void on_fidl_error(fidl::UnbindInfo unbind_info) override { unbind_info_ = unbind_info; }
+
+  const std::optional<fidl::UnbindInfo>& unbind_info() const { return unbind_info_; }
+
+  // Forgets the error of a previous connection.
+  void Reset() { unbind_info_.reset(); }
+
+ private:
+  std::optional<fidl::UnbindInfo> unbind_info_;
+};
+
+// A `Coordinator.ImportImage()` call whose `Engine.ImportImage()` call waits in
+// the mock engine for its reply.
+struct OutstandingImport {
+  testing::DeferredImportImageReply engine_reply;
+
+  // Set to the status of the coordinator's reply when it arrives.
+  std::optional<zx_status_t> reply;
+};
+
 class ClientTest : public ::testing::Test {
  public:
   void SetUp() override {
     auto [engine_client_end, engine_server_end] =
         fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
+    fdf::BindServer(engine_dispatcher_->get(), std::move(engine_server_end), &mock_engine_);
     std::unique_ptr<EngineDriverClient> engine_driver_client =
         std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end),
                                                  driver_dispatcher_->borrow());
@@ -145,9 +209,23 @@ class ClientTest : public ::testing::Test {
         fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
     coordinator_client_end_ = std::move(coordinator_client_end);
 
-    controller_.emplace(std::move(engine_driver_client), driver_dispatcher_->borrow(),
-                        inspect::Inspector{}, /*fallback_horizontal_size_mm=*/0,
-                        /*fallback_vertical_size_mm=*/0);
+    mock_engine_.ExpectCompleteCoordinatorConnection(
+        [](fuchsia_hardware_display_engine::wire::EngineCompleteCoordinatorConnectionRequest*
+               request,
+           fdf::Arena& arena,
+           testing::MockEngineFidl::CompleteCoordinatorConnectionCompleter::Sync& completer) {
+          constexpr display::EngineInfo kEngineInfo({
+              .max_layer_count = 3,
+              .max_connected_display_count = 1,
+              .is_capture_supported = true,
+          });
+          completer.buffer(arena).Reply(kEngineInfo.ToFidl());
+        });
+    zx::result<std::unique_ptr<Controller>> create_controller_result = Controller::Create(
+        std::move(engine_driver_client), driver_dispatcher_->borrow(), inspect::Inspector{},
+        /*fallback_horizontal_size_mm=*/0, /*fallback_vertical_size_mm=*/0);
+    ASSERT_OK(create_controller_result);
+    controller_ = std::move(create_controller_result).value();
 
     zx::result<> create_result = controller_->CreateClient(display::ClientPriority::kCompositor,
                                                            std::move(coordinator_server_end),
@@ -159,12 +237,226 @@ class ClientTest : public ::testing::Test {
     ASSERT_EQ(ClientId(1), client_->id());
   }
 
+  // `PrepareStop()` releases the client's remaining images, and then its
+  // buffer collections, on the engine driver. Tests that leave either behind
+  // set the matching expectations as their last statements.
   void TearDown() override {
     client_ = nullptr;
-    controller_->PrepareStop();
+    coordinator_.reset();
+    if (!prepare_stop_called_) {
+      PrepareStop();
+    }
     driver_runtime_.RunUntilIdle();
     controller_.reset();
+    mock_engine_.CheckAllCallsReplayed();
     driver_runtime_.ShutdownAllDispatchers(/*dut_initial_dispatcher=*/nullptr);
+  }
+
+  // Runs `Controller::PrepareStop()`, and waits for its last engine call.
+  void PrepareStop() {
+    libsync::Completion engine_unset_listener_received;
+    mock_engine_.ExpectUnsetListener(
+        [&](fdf::Arena& arena, testing::MockEngineFidl::UnsetListenerCompleter::Sync& completer) {
+          engine_unset_listener_received.Signal();
+        });
+    controller_->PrepareStop();
+    engine_unset_listener_received.Wait();
+    prepare_stop_called_ = true;
+  }
+
+  // Binds `coordinator_` to the connection of the client created in `SetUp()`.
+  void BindCoordinator() {
+    coordinator_.emplace(std::move(coordinator_client_end_), driver_dispatcher_->async_dispatcher(),
+                         &coordinator_event_handler_);
+  }
+
+  // Connects a new compositor client, and binds `coordinator_` to it.
+  //
+  // The client created in `SetUp()` must have been destroyed.
+  void ConnectNewClient() {
+    auto [listener_client_end, listener_server_end] =
+        fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+    new_client_listener_server_binding_.emplace(
+        fidl::BindServer(driver_dispatcher_->async_dispatcher(), std::move(listener_server_end),
+                         &mock_coordinator_listener));
+    auto [coordinator_client_end, coordinator_server_end] =
+        fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+    ASSERT_OK(controller_->CreateClient(display::ClientPriority::kCompositor,
+                                        std::move(coordinator_server_end),
+                                        std::move(listener_client_end)));
+
+    coordinator_event_handler_.Reset();
+    coordinator_.emplace(std::move(coordinator_client_end), driver_dispatcher_->async_dispatcher(),
+                         &coordinator_event_handler_);
+  }
+
+  // Sends a two-way call on `coordinator_`, and waits for the reply. The
+  // coordinator has processed all the calls sent before it.
+  void RoundTripCoordinator() {
+    bool replied = false;
+    (*coordinator_)
+        ->GetLatestCommittedConfigStamp()
+        .Then([&](fidl::WireUnownedResult<
+                  fuchsia_hardware_display::Coordinator::GetLatestCommittedConfigStamp>& result) {
+          EXPECT_TRUE(result.ok()) << result.FormatDescription();
+          replied = true;
+        });
+    driver_runtime_.RunUntil([&] { return replied; });
+  }
+
+  void WaitForConnectionClosed() {
+    driver_runtime_.RunUntil([&] { return coordinator_event_handler_.unbind_info().has_value(); });
+  }
+
+  // The client connected to `coordinator_` is destroyed once it processes the
+  // closure of its connection.
+  void WaitForClientDestroyed() {
+    client_ = nullptr;
+    driver_runtime_.RunUntil(
+        [&] { return controller_->ClientsForTesting().GetClientOwningDisplays() == nullptr; });
+  }
+
+  // Imports `buffer_collection` on `coordinator_`.
+  void ImportBufferCollection(const TestBufferCollection& buffer_collection = kBufferCollection) {
+    mock_engine_.ExpectImportBufferCollection(
+        [driver_id = buffer_collection.driver_id](
+            fuchsia_hardware_display_engine::wire::EngineImportBufferCollectionRequest* request,
+            fdf::Arena& arena,
+            testing::MockEngineFidl::ImportBufferCollectionCompleter::Sync& completer) {
+          EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id), driver_id);
+          completer.buffer(arena).ReplySuccess();
+        });
+
+    auto [token_client_end, token_server_end] =
+        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    bool replied = false;
+    (*coordinator_)
+        ->ImportBufferCollection(buffer_collection.id.ToFidl(), std::move(token_client_end))
+        .Then([&](fidl::WireUnownedResult<
+                  fuchsia_hardware_display::Coordinator::ImportBufferCollection>& result) {
+          replied = true;
+          ASSERT_OK(result.status()) << result.FormatDescription();
+          EXPECT_OK(result.value());
+        });
+    driver_runtime_.RunUntil([&] { return replied; });
+  }
+
+  void CreateLayer(display::LayerId layer_id) {
+    bool replied = false;
+    (*coordinator_)
+        ->CreateLayer(layer_id.ToFidl())
+        .Then([&](fidl::WireUnownedResult<fuchsia_hardware_display::Coordinator::CreateLayer>&
+                      result) {
+          replied = true;
+          ASSERT_OK(result.status()) << result.FormatDescription();
+          EXPECT_OK(result.value());
+        });
+    driver_runtime_.RunUntil([&] { return replied; });
+  }
+
+  // Sends `Coordinator.ImportImage()` on `coordinator_`, for buffer
+  // `kBufferIndex` in `buffer_collection`.
+  //
+  // `reply` must be non-null, and `*reply` must outlive the pending call.
+  // `*reply` is set to the status of the reply when it arrives, and is not set
+  // if the connection closes first.
+  void SendImportImage(display::ImageId image_id, std::optional<zx_status_t>* reply,
+                       const display::ImageMetadata& image_metadata = kImageMetadata,
+                       const TestBufferCollection& buffer_collection = kBufferCollection) {
+    ZX_ASSERT(reply != nullptr);
+    (*coordinator_)
+        ->ImportImage(image_metadata.ToFidl(), buffer_collection.id.ToFidl(), kBufferIndex,
+                      image_id.ToFidl())
+        .Then([reply](fidl::WireUnownedResult<fuchsia_hardware_display::Coordinator::ImportImage>&
+                          result) {
+          if (!result.ok()) {
+            return;
+          }
+          EXPECT_FALSE(reply->has_value());
+          *reply = result->is_ok() ? ZX_OK : result->error_value();
+        });
+  }
+
+  // Sends `Coordinator.ImportImage()` for `image_id`, and waits until the mock
+  // engine has received the resulting `Engine.ImportImage()` call, whose reply
+  // the test sends later.
+  std::unique_ptr<OutstandingImport> StartOutstandingImport(
+      display::ImageId image_id,
+      const TestBufferCollection& buffer_collection = kBufferCollection) {
+    auto import = std::make_unique<OutstandingImport>();
+    mock_engine_.ExpectImportImage(import->engine_reply.Checker({{
+        .image_metadata = kImageMetadata,
+        .buffer_collection_id = buffer_collection.driver_id,
+        .buffer_index = kBufferIndex,
+    }}));
+    SendImportImage(image_id, &import->reply, kImageMetadata, buffer_collection);
+    driver_runtime_.RunUntil([&] { return import->engine_reply.received(); });
+    return import;
+  }
+
+  // Starts `count` outstanding imports, with image IDs 1 to `count`.
+  std::vector<std::unique_ptr<OutstandingImport>> StartOutstandingImports(uint32_t count) {
+    std::vector<std::unique_ptr<OutstandingImport>> imports;
+    for (uint32_t i = 0; i < count; ++i) {
+      imports.push_back(StartOutstandingImport(display::ImageId(i + 1)));
+    }
+    return imports;
+  }
+
+  // Replies to `import`'s engine call from a task on the mock engine's
+  // dispatcher, while the coordinator's dispatcher is idle. The driver runtime
+  // then delivers the reply on the engine driver's thread, before the task
+  // returns. The test thread keeps the coordinator's dispatcher idle until then.
+  void ReplySuccessFromEngineDispatcher(OutstandingImport& import,
+                                        display::DriverImageId driver_image_id) {
+    libsync::Completion engine_reply_sent;
+    ASSERT_OK(async::PostTask(engine_dispatcher_->async_dispatcher(), [&] {
+      import.engine_reply.ReplySuccess(driver_image_id);
+      engine_reply_sent.Signal();
+    }));
+    engine_reply_sent.Wait();
+  }
+
+  // `received`, if not null, is signaled when the call arrives.
+  void ExpectEngineReleaseImage(display::DriverImageId driver_image_id,
+                                libsync::Completion* received = nullptr) {
+    mock_engine_.ExpectReleaseImage(
+        [driver_image_id, received](
+            fuchsia_hardware_display_engine::wire::EngineReleaseImageRequest* request,
+            fdf::Arena& arena) {
+          EXPECT_EQ(display::DriverImageId(request->image_id), driver_image_id);
+          if (received != nullptr) {
+            received->Signal();
+          }
+        });
+  }
+
+  // `received`, if not null, is signaled when the call arrives.
+  void ExpectEngineReleaseBufferCollection(
+      const TestBufferCollection& buffer_collection = kBufferCollection,
+      libsync::Completion* received = nullptr) {
+    mock_engine_.ExpectReleaseBufferCollection(
+        [driver_id = buffer_collection.driver_id, received](
+            fuchsia_hardware_display_engine::wire::EngineReleaseBufferCollectionRequest* request,
+            fdf::Arena& arena,
+            testing::MockEngineFidl::ReleaseBufferCollectionCompleter::Sync& completer) {
+          EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id), driver_id);
+          completer.buffer(arena).ReplySuccess();
+          if (received != nullptr) {
+            received->Signal();
+          }
+        });
+  }
+
+  // Makes a synchronous engine call. The strict mock engine crashes the test if
+  // it received any call that the test did not expect before this one.
+  void FlushEngineCalls() {
+    mock_engine_.ExpectSetMinimumRgb(
+        [](fuchsia_hardware_display_engine::wire::EngineSetMinimumRgbRequest* request,
+           fdf::Arena& arena, testing::MockEngineFidl::SetMinimumRgbCompleter::Sync& completer) {
+          completer.buffer(arena).ReplySuccess();
+        });
+    EXPECT_OK(controller_->engine_driver_client()->SetMinimumRgb(0));
   }
 
  protected:
@@ -173,14 +465,23 @@ class ClientTest : public ::testing::Test {
   inspect::Inspector inspector_;
 
   fdf::UnownedSynchronizedDispatcher driver_dispatcher_ = driver_runtime_.GetForegroundDispatcher();
+  fdf::UnownedSynchronizedDispatcher engine_dispatcher_ =
+      driver_runtime_.StartBackgroundDispatcher();
+  testing::MockEngineFidl mock_engine_;
 
   MockCoordinatorListener mock_coordinator_listener;
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_display::CoordinatorListener>>
       listener_server_binding_;
+  std::optional<fidl::ServerBindingRef<fuchsia_hardware_display::CoordinatorListener>>
+      new_client_listener_server_binding_;
 
   fidl::ClientEnd<fuchsia_hardware_display::Coordinator> coordinator_client_end_;
-  std::optional<Controller> controller_;
+  CoordinatorEventHandler coordinator_event_handler_;
+  std::optional<fidl::WireClient<fuchsia_hardware_display::Coordinator>> coordinator_;
+
+  std::unique_ptr<Controller> controller_;
   Client* client_ = nullptr;
+  bool prepare_stop_called_ = false;
 };
 
 TEST_F(ClientTest, ClientVSyncDelivery) {
@@ -374,7 +675,8 @@ TEST_F(ClientTest, NonOwningClientCannotStartCaptureOrSetDisplayPowerMode) {
     EXPECT_STATUS(power_result->error_value(), ZX_ERR_NOT_CONNECTED);
 
     // Non-owning clients are silently ignored without forwarding over the
-    // (unbound) engine channel; the subsequent two-way call flushes the channel.
+    // engine channel, where the strict mock engine would reject the call; the
+    // subsequent two-way call flushes the channel.
     fidl::OneWayStatus present_hint_status = virtcon_client->NotifyExpectedPresent(
         display::DisplayId(1).ToFidl(), zx::time_monotonic(100'000'000),
         /*frame_interval=*/8'333'333);
@@ -1372,6 +1674,744 @@ TEST_F(MultiDisplayClientTest, PrepareStopSuppressesReleaseImageOnBothDisplays) 
         completer.buffer(arena).ReplySuccess();
       });
   TeardownController(/*expect_unset_listener=*/true);
+}
+
+TEST_F(ClientTest, OtherRequestsProcessedWhileImportImageOutstanding) {
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(display::ImageId(1));
+
+  // Engine driver VSync events reach the client through tasks on the same
+  // driver dispatcher that processes these requests.
+  bool check_config_replied = false;
+  (*coordinator_)
+      ->CheckConfig()
+      .Then(
+          [&](fidl::WireUnownedResult<fuchsia_hardware_display::Coordinator::CheckConfig>& result) {
+            ASSERT_TRUE(result.ok()) << result.FormatDescription();
+            check_config_replied = true;
+          });
+  driver_runtime_.RunUntil([&] { return check_config_replied; });
+
+  fidl::OneWayStatus acknowledge_vsync_status = (*coordinator_)->AcknowledgeVsync(/*cookie=*/1);
+  ASSERT_TRUE(acknowledge_vsync_status.ok()) << acknowledge_vsync_status.FormatDescription();
+  RoundTripCoordinator();
+
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+  EXPECT_FALSE(import->reply.has_value());
+
+  import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_STATUS(*import->reply, ZX_ERR_NOT_SUPPORTED);
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ImportImageSucceedsWhenEngineSucceeds) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+  static constexpr display::LayerId kLayerId(3);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+  RoundTripCoordinator();
+  EXPECT_FALSE(import->reply.has_value());
+
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_OK(*import->reply);
+
+  // The imported image can be used.
+  CreateLayer(kLayerId);
+  ASSERT_TRUE(
+      (*coordinator_)->SetLayerPrimaryConfig(kLayerId.ToFidl(), kImageMetadata.ToFidl()).ok());
+  ASSERT_TRUE(
+      (*coordinator_)
+          ->SetLayerImage2(kLayerId.ToFidl(), kImageId.ToFidl(), display::kInvalidEventId.ToFidl())
+          .ok());
+  RoundTripCoordinator();
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ImportImageRepliesInAnyOrder) {
+  static constexpr display::ImageId kFirstImageId(1);
+  static constexpr display::ImageId kSecondImageId(2);
+  static constexpr display::DriverImageId kFirstDriverImageId(10);
+  static constexpr display::DriverImageId kSecondDriverImageId(20);
+  static constexpr display::LayerId kLayerId(3);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> first_import = StartOutstandingImport(kFirstImageId);
+  std::unique_ptr<OutstandingImport> second_import = StartOutstandingImport(kSecondImageId);
+
+  second_import->engine_reply.ReplySuccess(kSecondDriverImageId);
+  driver_runtime_.RunUntil([&] { return second_import->reply.has_value(); });
+  EXPECT_OK(*second_import->reply);
+  EXPECT_FALSE(first_import->reply.has_value());
+
+  // The second image can be used while the first import is still outstanding.
+  CreateLayer(kLayerId);
+  ASSERT_TRUE(
+      (*coordinator_)->SetLayerPrimaryConfig(kLayerId.ToFidl(), kImageMetadata.ToFidl()).ok());
+  ASSERT_TRUE((*coordinator_)
+                  ->SetLayerImage2(kLayerId.ToFidl(), kSecondImageId.ToFidl(),
+                                   display::kInvalidEventId.ToFidl())
+                  .ok());
+  RoundTripCoordinator();
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+
+  first_import->engine_reply.ReplySuccess(kFirstDriverImageId);
+  driver_runtime_.RunUntil([&] { return first_import->reply.has_value(); });
+  EXPECT_OK(*first_import->reply);
+
+  ASSERT_TRUE((*coordinator_)
+                  ->SetLayerImage2(kLayerId.ToFidl(), kFirstImageId.ToFidl(),
+                                   display::kInvalidEventId.ToFidl())
+                  .ok());
+  RoundTripCoordinator();
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+
+  libsync::Completion engine_release_second_image_received;
+  ExpectEngineReleaseImage(kSecondDriverImageId, &engine_release_second_image_received);
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kSecondImageId.ToFidl()).ok());
+  driver_runtime_.RunUntil([&] { return engine_release_second_image_received.signaled(); });
+
+  ExpectEngineReleaseImage(kFirstDriverImageId);
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ImportImageForwardsEngineError) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> failed_import = StartOutstandingImport(kImageId);
+  failed_import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return failed_import->reply.has_value(); });
+  EXPECT_STATUS(*failed_import->reply, ZX_ERR_NOT_SUPPORTED);
+
+  // The image ID can be used again.
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_OK(*import->reply);
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ImportImageWithImageIdOutstandingFails) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  // The strict mock engine fails the test if this import reaches the engine.
+  std::optional<zx_status_t> duplicate_import_reply;
+  SendImportImage(kImageId, &duplicate_import_reply);
+  driver_runtime_.RunUntil([&] { return duplicate_import_reply.has_value(); });
+  EXPECT_STATUS(*duplicate_import_reply, ZX_ERR_ALREADY_EXISTS);
+  EXPECT_FALSE(import->reply.has_value());
+
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_OK(*import->reply);
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ImportImageWithCaptureTilingAndImageIdOutstandingFails) {
+  static constexpr display::ImageId kImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  // The strict mock engine fails the test if this import reaches the engine.
+  std::optional<zx_status_t> capture_import_reply;
+  SendImportImage(kImageId, &capture_import_reply, kCaptureImageMetadata);
+  driver_runtime_.RunUntil([&] { return capture_import_reply.has_value(); });
+  EXPECT_STATUS(*capture_import_reply, ZX_ERR_ALREADY_EXISTS);
+  EXPECT_FALSE(import->reply.has_value());
+
+  import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_STATUS(*import->reply, ZX_ERR_NOT_SUPPORTED);
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ImportImageFailsWhenTooManyOutstanding) {
+  static constexpr display::ImageId kExtraImageId(kMaxOutstandingImageImports + 1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::vector<std::unique_ptr<OutstandingImport>> imports =
+      StartOutstandingImports(kMaxOutstandingImageImports);
+
+  // The strict mock engine fails the test if this import reaches the engine.
+  std::optional<zx_status_t> over_limit_reply;
+  SendImportImage(kExtraImageId, &over_limit_reply);
+  driver_runtime_.RunUntil([&] { return over_limit_reply.has_value(); });
+  EXPECT_STATUS(*over_limit_reply, ZX_ERR_SHOULD_WAIT);
+  for (size_t i = 0; i < imports.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_FALSE(imports[i]->reply.has_value());
+  }
+
+  // Once an import concludes, another import is accepted.
+  imports[0]->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return imports[0]->reply.has_value(); });
+  imports.push_back(StartOutstandingImport(kExtraImageId));
+
+  for (size_t i = 1; i < imports.size(); ++i) {
+    SCOPED_TRACE(i);
+    imports[i]->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+    driver_runtime_.RunUntil([&] { return imports[i]->reply.has_value(); });
+    EXPECT_STATUS(*imports[i]->reply, ZX_ERR_NOT_SUPPORTED);
+  }
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ImportImageWithCaptureTilingFailsWhenTooManyOutstanding) {
+  static constexpr display::ImageId kExtraImageId(kMaxOutstandingImageImports + 1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::vector<std::unique_ptr<OutstandingImport>> imports =
+      StartOutstandingImports(kMaxOutstandingImageImports);
+
+  // The strict mock engine fails the test if this import reaches the engine.
+  std::optional<zx_status_t> capture_import_reply;
+  SendImportImage(kExtraImageId, &capture_import_reply, kCaptureImageMetadata);
+  driver_runtime_.RunUntil([&] { return capture_import_reply.has_value(); });
+  EXPECT_STATUS(*capture_import_reply, ZX_ERR_SHOULD_WAIT);
+
+  for (size_t i = 0; i < imports.size(); ++i) {
+    SCOPED_TRACE(i);
+    imports[i]->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+    driver_runtime_.RunUntil([&] { return imports[i]->reply.has_value(); });
+  }
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ReleaseImageReleasesImportedImage) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kReleasedDriverImageId(2);
+  static constexpr display::DriverImageId kDriverImageId(3);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> released_import = StartOutstandingImport(kImageId);
+  released_import->engine_reply.ReplySuccess(kReleasedDriverImageId);
+  driver_runtime_.RunUntil([&] { return released_import->reply.has_value(); });
+  EXPECT_OK(*released_import->reply);
+
+  libsync::Completion engine_release_image_received;
+  ExpectEngineReleaseImage(kReleasedDriverImageId, &engine_release_image_received);
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kImageId.ToFidl()).ok());
+  driver_runtime_.RunUntil([&] { return engine_release_image_received.signaled(); });
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+
+  // The image ID can be used again.
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_OK(*import->reply);
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ReleaseImageWhileOutstandingCancelsImportThatSucceeds) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kImageId.ToFidl()).ok());
+  RoundTripCoordinator();
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+  EXPECT_FALSE(import->reply.has_value());
+
+  libsync::Completion engine_release_image_received;
+  ExpectEngineReleaseImage(kDriverImageId, &engine_release_image_received);
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_STATUS(*import->reply, ZX_ERR_CANCELED);
+  engine_release_image_received.Wait();
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ReleaseImageWhileOutstandingCancelsImportThatFails) {
+  static constexpr display::ImageId kImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kImageId.ToFidl()).ok());
+  RoundTripCoordinator();
+  EXPECT_FALSE(import->reply.has_value());
+
+  import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_STATUS(*import->reply, ZX_ERR_CANCELED);
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ReleaseImageAfterAlreadyExistsReplyCancelsOutstandingImport) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  std::optional<zx_status_t> duplicate_import_reply;
+  SendImportImage(kImageId, &duplicate_import_reply);
+  driver_runtime_.RunUntil([&] { return duplicate_import_reply.has_value(); });
+  EXPECT_STATUS(*duplicate_import_reply, ZX_ERR_ALREADY_EXISTS);
+
+  // The image ID still refers to the first import.
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kImageId.ToFidl()).ok());
+  RoundTripCoordinator();
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+  EXPECT_FALSE(import->reply.has_value());
+
+  libsync::Completion engine_release_image_received;
+  ExpectEngineReleaseImage(kDriverImageId, &engine_release_image_received);
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_STATUS(*import->reply, ZX_ERR_CANCELED);
+  engine_release_image_received.Wait();
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ReleaseImageAfterImportErrorReplyIsIgnored) {
+  static constexpr display::ImageId kImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+  import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_STATUS(*import->reply, ZX_ERR_NOT_SUPPORTED);
+
+  // A client that released the image before it received the error reply does
+  // not lose its connection.
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kImageId.ToFidl()).ok());
+  RoundTripCoordinator();
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, CanceledImportOutstandingKeepsImageIdAndCountsTowardsLimit) {
+  // Image ID 1 is the first import started below.
+  static constexpr display::ImageId kCanceledImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::vector<std::unique_ptr<OutstandingImport>> imports =
+      StartOutstandingImports(kMaxOutstandingImageImports);
+
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kCanceledImageId.ToFidl()).ok());
+  // Releasing the image again has no effect.
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kCanceledImageId.ToFidl()).ok());
+
+  // The strict mock engine fails the test if these imports reach the engine.
+  std::optional<zx_status_t> duplicate_import_reply;
+  SendImportImage(kCanceledImageId, &duplicate_import_reply);
+  driver_runtime_.RunUntil([&] { return duplicate_import_reply.has_value(); });
+  EXPECT_STATUS(*duplicate_import_reply, ZX_ERR_ALREADY_EXISTS);
+
+  std::optional<zx_status_t> over_limit_reply;
+  SendImportImage(display::ImageId(kMaxOutstandingImageImports + 1), &over_limit_reply);
+  driver_runtime_.RunUntil([&] { return over_limit_reply.has_value(); });
+  EXPECT_STATUS(*over_limit_reply, ZX_ERR_SHOULD_WAIT);
+
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+  EXPECT_FALSE(imports[0]->reply.has_value());
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  imports[0]->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return imports[0]->reply.has_value(); });
+  EXPECT_STATUS(*imports[0]->reply, ZX_ERR_CANCELED);
+
+  for (size_t i = 1; i < imports.size(); ++i) {
+    SCOPED_TRACE(i);
+    imports[i]->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+    driver_runtime_.RunUntil([&] { return imports[i]->reply.has_value(); });
+  }
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, SetLayerImageWithCanceledImportOutstandingClosesConnection) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::LayerId kLayerId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  CreateLayer(kLayerId);
+  ASSERT_TRUE(
+      (*coordinator_)->SetLayerPrimaryConfig(kLayerId.ToFidl(), kImageMetadata.ToFidl()).ok());
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kImageId.ToFidl()).ok());
+  ASSERT_TRUE(
+      (*coordinator_)
+          ->SetLayerImage2(kLayerId.ToFidl(), kImageId.ToFidl(), display::kInvalidEventId.ToFidl())
+          .ok());
+  WaitForConnectionClosed();
+  EXPECT_STATUS(coordinator_event_handler_.unbind_info()->status(), ZX_ERR_INVALID_ARGS);
+  WaitForClientDestroyed();
+
+  // The buffer collection is released once the import concludes.
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+  EXPECT_FALSE(import->reply.has_value());
+}
+
+TEST_F(ClientTest, ReleaseBufferCollectionWithCanceledImportOutstandingClosesConnection) {
+  static constexpr display::ImageId kImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kImageId.ToFidl()).ok());
+  ASSERT_TRUE((*coordinator_)->ReleaseBufferCollection(kBufferCollection.id.ToFidl()).ok());
+  WaitForConnectionClosed();
+  EXPECT_STATUS(coordinator_event_handler_.unbind_info()->status(), ZX_ERR_BAD_STATE);
+  WaitForClientDestroyed();
+
+  // The buffer collection is released once the import concludes.
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+  EXPECT_FALSE(import->reply.has_value());
+}
+
+TEST_F(ClientTest, ImageIdCanBeImportedAgainAfterCanceledReply) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kCanceledDriverImageId(2);
+  static constexpr display::DriverImageId kDriverImageId(3);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> canceled_import = StartOutstandingImport(kImageId);
+  ASSERT_TRUE((*coordinator_)->ReleaseImage(kImageId.ToFidl()).ok());
+  RoundTripCoordinator();
+  ExpectEngineReleaseImage(kCanceledDriverImageId);
+  canceled_import->engine_reply.ReplySuccess(kCanceledDriverImageId);
+  driver_runtime_.RunUntil([&] { return canceled_import->reply.has_value(); });
+  EXPECT_STATUS(*canceled_import->reply, ZX_ERR_CANCELED);
+
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_OK(*import->reply);
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, SetLayerImageWithImportOutstandingClosesConnection) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+  static constexpr display::LayerId kLayerId(3);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  CreateLayer(kLayerId);
+  ASSERT_TRUE(
+      (*coordinator_)->SetLayerPrimaryConfig(kLayerId.ToFidl(), kImageMetadata.ToFidl()).ok());
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  ASSERT_TRUE(
+      (*coordinator_)
+          ->SetLayerImage2(kLayerId.ToFidl(), kImageId.ToFidl(), display::kInvalidEventId.ToFidl())
+          .ok());
+  WaitForConnectionClosed();
+  EXPECT_STATUS(coordinator_event_handler_.unbind_info()->status(), ZX_ERR_INVALID_ARGS);
+  WaitForClientDestroyed();
+
+  // The image is released once the import succeeds, followed by the buffer
+  // collection.
+  ExpectEngineReleaseImage(kDriverImageId);
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+  EXPECT_FALSE(import->reply.has_value());
+}
+
+TEST_F(ClientTest, ReleaseBufferCollectionWithImportOutstandingClosesConnection) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  ASSERT_TRUE((*coordinator_)->ReleaseBufferCollection(kBufferCollection.id.ToFidl()).ok());
+  WaitForConnectionClosed();
+  EXPECT_STATUS(coordinator_event_handler_.unbind_info()->status(), ZX_ERR_BAD_STATE);
+  WaitForClientDestroyed();
+
+  // The buffer collection is not released while the import is outstanding.
+  FlushEngineCalls();
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+}
+
+TEST_F(ClientTest, ReleaseBufferCollectionWithImportOutstandingOnOtherCollectionSucceeds) {
+  static constexpr display::ImageId kImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection(kBufferCollection);
+  ImportBufferCollection(kOtherBufferCollection);
+  std::unique_ptr<OutstandingImport> import =
+      StartOutstandingImport(kImageId, kOtherBufferCollection);
+
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  ASSERT_TRUE((*coordinator_)->ReleaseBufferCollection(kBufferCollection.id.ToFidl()).ok());
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+  RoundTripCoordinator();
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+  EXPECT_FALSE(import->reply.has_value());
+
+  import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_STATUS(*import->reply, ZX_ERR_NOT_SUPPORTED);
+
+  ExpectEngineReleaseBufferCollection(kOtherBufferCollection);
+}
+
+TEST_F(ClientTest, ClientDisconnectsWithImportsOutstanding) {
+  static constexpr display::DriverImageId kFirstDriverImageId(1);
+  static constexpr display::DriverImageId kSecondDriverImageId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> first_import = StartOutstandingImport(display::ImageId(1));
+  std::unique_ptr<OutstandingImport> second_import = StartOutstandingImport(display::ImageId(2));
+
+  coordinator_.reset();
+  WaitForClientDestroyed();
+
+  // The buffer collection is not released while imports are outstanding.
+  FlushEngineCalls();
+
+  libsync::Completion engine_release_first_image_received;
+  ExpectEngineReleaseImage(kFirstDriverImageId, &engine_release_first_image_received);
+  first_import->engine_reply.ReplySuccess(kFirstDriverImageId);
+  driver_runtime_.RunUntil([&] { return engine_release_first_image_received.signaled(); });
+
+  ExpectEngineReleaseImage(kSecondDriverImageId);
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  second_import->engine_reply.ReplySuccess(kSecondDriverImageId);
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+
+  // The buffer collection is released exactly once.
+  driver_runtime_.RunUntilIdle();
+  FlushEngineCalls();
+}
+
+TEST_F(ClientTest, ClientDisconnectsWithImportsOutstandingOnTwoCollections) {
+  static constexpr display::DriverImageId kDriverImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection(kBufferCollection);
+  ImportBufferCollection(kOtherBufferCollection);
+  std::unique_ptr<OutstandingImport> import =
+      StartOutstandingImport(display::ImageId(1), kBufferCollection);
+  std::unique_ptr<OutstandingImport> other_import =
+      StartOutstandingImport(display::ImageId(2), kOtherBufferCollection);
+
+  coordinator_.reset();
+  WaitForClientDestroyed();
+
+  // Neither buffer collection is released while it has an outstanding import.
+  FlushEngineCalls();
+
+  // Each buffer collection is released once its own import concludes.
+  ExpectEngineReleaseImage(kDriverImageId);
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+  driver_runtime_.RunUntilIdle();
+  FlushEngineCalls();
+
+  libsync::Completion engine_release_other_collection_received;
+  ExpectEngineReleaseBufferCollection(kOtherBufferCollection,
+                                      &engine_release_other_collection_received);
+  other_import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return engine_release_other_collection_received.signaled(); });
+}
+
+TEST_F(ClientTest, EngineReplyAfterClientReconnectsIsNotRoutedToNewClient) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kOldClientDriverImageId(1);
+  static constexpr display::DriverImageId kNewClientDriverImageId(2);
+
+  // The new client uses the same client-side IDs as the old client. The
+  // Controller assigns the next driver buffer collection ID to its import.
+  static constexpr TestBufferCollection kNewClientBufferCollection = {
+      .id = kBufferCollection.id,
+      .driver_id = display::DriverBufferCollectionId(2),
+  };
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> old_client_import = StartOutstandingImport(kImageId);
+
+  coordinator_.reset();
+  WaitForClientDestroyed();
+
+  ConnectNewClient();
+  ImportBufferCollection(kNewClientBufferCollection);
+  std::unique_ptr<OutstandingImport> new_client_import =
+      StartOutstandingImport(kImageId, kNewClientBufferCollection);
+
+  // The old client's import concludes as if the old client had not been
+  // replaced.
+  ExpectEngineReleaseImage(kOldClientDriverImageId);
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  old_client_import->engine_reply.ReplySuccess(kOldClientDriverImageId);
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+  RoundTripCoordinator();
+  EXPECT_FALSE(coordinator_event_handler_.unbind_info().has_value());
+  EXPECT_FALSE(new_client_import->reply.has_value());
+  EXPECT_FALSE(old_client_import->reply.has_value());
+
+  new_client_import->engine_reply.ReplySuccess(kNewClientDriverImageId);
+  driver_runtime_.RunUntil([&] { return new_client_import->reply.has_value(); });
+  EXPECT_OK(*new_client_import->reply);
+
+  ExpectEngineReleaseImage(kNewClientDriverImageId);
+  ExpectEngineReleaseBufferCollection(kNewClientBufferCollection);
+}
+
+TEST_F(ClientTest, ImportImageSucceedsWhenEngineRepliesFromItsDispatcher) {
+  static constexpr display::ImageId kImageId(1);
+  static constexpr display::DriverImageId kDriverImageId(2);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+
+  ReplySuccessFromEngineDispatcher(*import, kDriverImageId);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_OK(*import->reply);
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ClientDisconnectsWithImportOutstandingAndEngineRepliesFromItsDispatcher) {
+  static constexpr display::DriverImageId kDriverImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(display::ImageId(1));
+
+  coordinator_.reset();
+  WaitForClientDestroyed();
+
+  ExpectEngineReleaseImage(kDriverImageId);
+  libsync::Completion engine_release_collection_received;
+  ExpectEngineReleaseBufferCollection(kBufferCollection, &engine_release_collection_received);
+  ReplySuccessFromEngineDispatcher(*import, kDriverImageId);
+  driver_runtime_.RunUntil([&] { return engine_release_collection_received.signaled(); });
+}
+
+TEST_F(ClientTest, PrepareStopWithImportOutstanding) {
+  static constexpr display::DriverImageId kDriverImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(display::ImageId(1));
+
+  // The buffer collection is not released, because an import is outstanding.
+  client_ = nullptr;
+  PrepareStop();
+
+  // The engine driver is not asked to release the image or the buffer
+  // collection after the import concludes.
+  import->engine_reply.ReplySuccess(kDriverImageId);
+  driver_runtime_.RunUntilIdle();
+  FlushEngineCalls();
+}
+
+TEST_F(ClientTest, ImportImageReportsEngineCanceledAsInternal) {
+  static constexpr display::ImageId kImageId(1);
+
+  BindCoordinator();
+  ImportBufferCollection();
+  std::unique_ptr<OutstandingImport> failed_import = StartOutstandingImport(kImageId);
+  failed_import->engine_reply.ReplyError(ZX_ERR_CANCELED);
+  driver_runtime_.RunUntil([&] { return failed_import->reply.has_value(); });
+  EXPECT_STATUS(*failed_import->reply, ZX_ERR_INTERNAL);
+
+  // The image ID can be used again.
+  std::unique_ptr<OutstandingImport> import = StartOutstandingImport(kImageId);
+  import->engine_reply.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  driver_runtime_.RunUntil([&] { return import->reply.has_value(); });
+  EXPECT_STATUS(*import->reply, ZX_ERR_NOT_SUPPORTED);
+
+  ExpectEngineReleaseBufferCollection();
+}
+
+TEST_F(ClientTest, ImportImageWithCaptureTilingReportsEngineCanceledAsInternal) {
+  BindCoordinator();
+  ImportBufferCollection();
+  mock_engine_.ExpectImportImageForCapture(
+      [](fuchsia_hardware_display_engine::wire::EngineImportImageForCaptureRequest* request,
+         fdf::Arena& arena,
+         testing::MockEngineFidl::ImportImageForCaptureCompleter::Sync& completer) {
+        EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id),
+                  kBufferCollection.driver_id);
+        EXPECT_EQ(request->buffer_collection_index, kBufferIndex);
+        completer.buffer(arena).ReplyError(ZX_ERR_CANCELED);
+      });
+
+  std::optional<zx_status_t> import_reply;
+  SendImportImage(display::ImageId(1), &import_reply, kCaptureImageMetadata);
+  driver_runtime_.RunUntil([&] { return import_reply.has_value(); });
+  EXPECT_STATUS(*import_reply, ZX_ERR_INTERNAL);
+
+  ExpectEngineReleaseBufferCollection();
 }
 
 }  // namespace

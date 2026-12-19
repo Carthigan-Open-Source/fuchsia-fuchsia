@@ -65,9 +65,6 @@ class EngineDriverClientFidl : public EngineDriverClient {
       fdf::ClientEnd<fuchsia_hardware_display_engine::EngineListener> fidl_listener_client)
       override;
   void UnsetListener() override;
-  zx::result<display::DriverImageId> ImportImage(const display::ImageMetadata& image_metadata,
-                                                 display::DriverBufferCollectionId collection_id,
-                                                 uint32_t index) override;
   // Aborts on any FIDL transport error, like every other method, except for
   // the dispatcher shutting down, which drops `callback` without calling it.
   //

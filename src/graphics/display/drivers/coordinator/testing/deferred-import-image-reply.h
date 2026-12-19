@@ -6,11 +6,15 @@
 #define SRC_GRAPHICS_DISPLAY_DRIVERS_COORDINATOR_TESTING_DEFERRED_IMPORT_IMAGE_REPLY_H_
 
 #include <lib/sync/cpp/completion.h>
+#include <zircon/types.h>
 
+#include <cstdint>
 #include <optional>
 
 #include "src/graphics/display/drivers/coordinator/testing/mock-engine-fidl.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-buffer-collection-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-image-id.h"
+#include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
 
 namespace display_coordinator::testing {
 
@@ -22,8 +26,8 @@ namespace display_coordinator::testing {
 // thread for the client's dispatcher, so the client then processes the reply on
 // the test thread, inside `DriverRuntime::Run*()`.
 //
-// The methods may be called from any thread. `ReplySuccess()` may be called at
-// most once.
+// The methods may be called from any thread. At most one call may be made to
+// `ReplySuccess()` or `ReplyError()`, in total.
 class DeferredImportImageReply {
  public:
   DeferredImportImageReply();
@@ -31,10 +35,24 @@ class DeferredImportImageReply {
   DeferredImportImageReply& operator=(const DeferredImportImageReply&) = delete;
   ~DeferredImportImageReply();
 
+  // The arguments of an `Engine.ImportImage()` call.
+  struct Request {
+    display::ImageMetadata image_metadata;
+    display::DriverBufferCollectionId buffer_collection_id;
+    uint32_t buffer_index;
+  };
+
   // Returns a mock expectation that stores the call in this instance.
   //
+  // If `expected_request` is set, the expectation also checks the call's
+  // arguments against it.
+  //
   // This instance must outlive the returned checker's call.
-  MockEngineFidl::ImportImageChecker Checker();
+  MockEngineFidl::ImportImageChecker Checker(
+      std::optional<Request> expected_request = std::nullopt);
+
+  // True if the mock engine has received the call. Does not block.
+  bool received() const;
 
   // Blocks until the mock engine has received the call.
   void WaitUntilReceived();
@@ -44,6 +62,12 @@ class DeferredImportImageReply {
   // Waits until the mock engine has received the call. Must be called at most
   // once.
   void ReplySuccess(display::DriverImageId driver_image_id);
+
+  // Replies to the call with the error `status`.
+  //
+  // Waits until the mock engine has received the call. Must be called at most
+  // once.
+  void ReplyError(zx_status_t status);
 
  private:
   // Signaled after `completer_` is set.

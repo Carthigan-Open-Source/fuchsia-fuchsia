@@ -94,11 +94,7 @@ class EngineDriverClient {
   virtual display::EngineInfo CompleteCoordinatorConnection(
       fdf::ClientEnd<fuchsia_hardware_display_engine::EngineListener> fidl_listener_client) = 0;
   virtual void UnsetListener() = 0;
-  virtual zx::result<display::DriverImageId> ImportImage(
-      const display::ImageMetadata& image_metadata, display::DriverBufferCollectionId collection_id,
-      uint32_t index) = 0;
-  // Asynchronous version of `ImportImage()`. See `ImportImageCallback` for when
-  // and how `callback` is called.
+  // See `ImportImageCallback` for when and how `callback` is called.
   //
   // Other calls may be made while the import is outstanding.
   virtual void ImportImage(const display::ImageMetadata& image_metadata,
