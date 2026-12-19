@@ -685,7 +685,22 @@ impl SocketOps for ZxioBackedSocket {
             return error!(EAGAIN);
         }
 
-        let mut info = self.recvmsg(socket, current_task, data, flags)?;
+        // Pass `MSG_TRUNC` to zxio for non-stream sockets so `info.message_length` reports the
+        // full un-truncated message length while `syncio::Zxio::recvmsg` clamps `info.bytes_read`
+        // to the buffer capacity. Callers then compare `bytes_read != message_length` to set
+        // `MSG_TRUNC` in `msghdr.msg_flags` and inspect the caller's original `flags` to decide
+        // whether to return `message_length` or `bytes_read`.
+        //
+        // Avoid setting `MSG_TRUNC` for stream sockets: although `zxio_recvmsg_inner` currently
+        // ignores it (https://fxbug.dev/42146893), Linux defines `MSG_TRUNC` on `SOCK_STREAM` as
+        // discarding bytes without copying them into user buffers.
+        let recv_flags = if socket.socket_type != SocketType::Stream {
+            flags | SocketMessageFlags::TRUNC
+        } else {
+            flags
+        };
+
+        let mut info = self.recvmsg(socket, current_task, data, recv_flags)?;
 
         let bytes_read = info.bytes_read;
 
