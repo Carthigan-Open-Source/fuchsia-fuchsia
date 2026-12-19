@@ -28,11 +28,12 @@ use crate::node::{
     CollectionServerEnd, GroupServerEnd, IsAlternateOutcome, NodeCommon, NodeOwner, NodeState,
     RequestOutcome, SharedStream, TokenServerEnd, collection, common_get_node_ref,
     common_is_alternate_for, emplace_orphaned, fail_sync, handle_attach_node_tracking_v2,
-    handle_get_buffer_collection_id_v2, handle_release, handle_set_debug_client_info_v1,
-    handle_set_debug_client_info_v2, handle_set_debug_timeout_log_deadline_v1,
-    handle_set_debug_timeout_log_deadline_v2, handle_set_name_v1, handle_set_name_v2,
-    handle_set_verbose_logging, handle_set_weak_ok_v2, handle_set_weak_v2, handle_sync,
-    is_node_done, log_and_fail_down_from, log_and_fail_node, run_node_stream, token_group,
+    handle_get_buffer_collection_id_v2, handle_opt_in_to_constraints_oplock_v2, handle_release,
+    handle_set_debug_client_info_v1, handle_set_debug_client_info_v2,
+    handle_set_debug_timeout_log_deadline_v1, handle_set_debug_timeout_log_deadline_v2,
+    handle_set_name_v1, handle_set_name_v2, handle_set_verbose_logging, handle_set_weak_ok_v2,
+    handle_set_weak_v2, handle_sync, is_node_done, log_and_fail_down_from, log_and_fail_node,
+    run_node_stream, token_group,
 };
 use crate::node_properties::{ClientDebugInfo, ConnectionVersion, ErrorPropagationMode, NodeId};
 
@@ -634,6 +635,16 @@ fn handle_token_request<O: NodeOwner>(
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
             handle_attach_node_tracking_v2(&mut *o, node_id, payload.server_end, &control_handle)
         }
+        Req::OptInToConstraintsOplockV2 { payload, control_handle } => {
+            let mut o = owner.borrow_mut();
+            set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
+            handle_opt_in_to_constraints_oplock_v2(
+                &mut *o,
+                node_id,
+                payload.server_end,
+                &control_handle,
+            )
+        }
 
         // ---- V2 Token methods ----
         Req::DuplicateSyncV2 { payload, responder } => {
@@ -773,6 +784,32 @@ fn handle_token_request<O: NodeOwner>(
                 }
             };
             token_group::create_token_group(owner, child_id, GroupServerEnd::V2(group_request));
+            RequestOutcome::Continue
+        }
+        Req::AttachSpeculativeOplockV2 { payload, control_handle } => {
+            let mut o = owner.borrow_mut();
+            set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
+            if is_node_done(&*o, node_id) {
+                return fail_sync(
+                    &mut *o,
+                    node_id,
+                    ConnectionVersion::Version2,
+                    &control_handle,
+                    zx::Status::BAD_STATE,
+                    "AttachSpeculativeOplock after Release",
+                );
+            }
+            let Some(oplock_request) = payload.oplock_request else {
+                return fail_sync(
+                    &mut *o,
+                    node_id,
+                    ConnectionVersion::Version2,
+                    &control_handle,
+                    zx::Status::INVALID_ARGS,
+                    "AttachSpeculativeOplock requires oplock_request set",
+                );
+            };
+            o.attach_speculative_oplock(node_id, oplock_request);
             RequestOutcome::Continue
         }
         Req::_UnknownMethod { ordinal, control_handle, .. } => {

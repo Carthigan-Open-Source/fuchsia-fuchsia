@@ -9,14 +9,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::LazyLock;
-use std::task::{Context, Poll};
+#[cfg(test)]
+use std::task::Poll;
 
 #[cfg(test)]
 use bind_fuchsia_sysmem_heap as sysmem_heap;
-use fidl::endpoints::ServerEnd;
+use fidl::endpoints::{ClientEnd, ServerEnd};
 use fidl_fuchsia_hardware_sysmem as fhw_sysmem;
 use fidl_fuchsia_images2 as fimages2;
 use fidl_fuchsia_math as fmath;
@@ -36,11 +36,18 @@ use crate::node_properties::{
     AllocationResult, ClientDebugInfo, ConnectionVersion, ErrorPropagationMode, NodeFilterResult,
     NodeId, NodeTree,
 };
+use crate::oplock::{
+    CachedSubtree, MAX_SPECULATIVE_OPLOCKS_PER_NODE, OplockRegistry, OplockState, WeakOplockState,
+    splice_cached_subtree, validate_and_snapshot_subtree,
+};
 use crate::pad_for_block_size::padded_size_from_block_size;
 use crate::sanitized_constraints::{self, ConstraintsContext, ConstraintsEntry};
 use crate::table_diff::log_diffs_buffer_collection_info;
 use crate::usage_pixel_format_cost::UsagePixelFormatCost;
-use crate::utils::{barrier_after_flush, check_round_up_u32, check_round_up_u64};
+use crate::utils::{
+    OnSignalsSlot, RcHandle, SharedOnSignals, barrier_after_flush, check_round_up_u32,
+    check_round_up_u64,
+};
 use crate::vmo_zeroing_pool::{VmoCommitCancel, VmoCommitMode, VmoCommitOutcome};
 
 /// Sysmem creates the VMOs so it holds all default VMO rights except `ZX_RIGHT_EXECUTE`.
@@ -124,6 +131,9 @@ pub trait SysmemHost: 'static {
 
     /// Sysmem Cobalt metrics recorder.
     fn metrics(&mut self) -> &mut SysmemMetrics;
+
+    /// Registry of active and speculative constraints oplocks.
+    fn oplock_registry(&self) -> &Rc<RefCell<OplockRegistry>>;
 
     /// Returns `true` iff all configured secure heaps/allocators are currently ready.
     fn is_secure_mem_ready(&self) -> bool;
@@ -232,6 +242,25 @@ fn delete_vmos(
     }
 }
 
+/// Outcome of [`LogicalBufferCollection::sweep_and_splice_attached_oplocks`].
+enum OplockSweepOutcome {
+    /// One or more live nodes are not yet ready for allocation.
+    NotReady,
+    /// All attached/spliced oplocks passed the synchronous sweep (or none were attached).
+    Proceed,
+    /// One or more attached/spliced oplocks failed or was invalidated.
+    Failed,
+}
+
+/// One `AttachCachedSubtree()` entry paired with its monotonic call-order sequence number so
+/// `sweep_and_splice_attached_oplocks()` splices attached subtrees in deterministic call order
+/// regardless of asynchronous FIFO drain completion order.
+struct AttachedOplock {
+    call_seq: u64,
+    parent_id: NodeId,
+    state: Rc<RefCell<OplockState>>,
+}
+
 /// Main-thread continuation state for an offloaded eager VMO commit. Stays strictly on the
 /// single-threaded `LocalExecutor` (never sent to worker threads).
 struct PendingEagerCommit {
@@ -241,6 +270,9 @@ struct PendingEagerCommit {
     nodes: Vec<NodeId>,
     all_subtree_nodes: Vec<NodeId>,
     use_write_combining: bool,
+    /// Pre-computed speculative oplock snapshots captured right before `allocate()` marks
+    /// unselected `TokenGroup` children `DoNotPropagate`. Keyed by `oplock_id`.
+    precomputed_oplock_snapshots: HashMap<u64, CachedSubtree>,
 }
 
 /// Owns the `oneshot::Receiver` and [`PendingEagerCommit`] inside the `spawn_local` continuation
@@ -342,6 +374,7 @@ impl PendingEagerCommit {
             &self.nodes,
             &self.all_subtree_nodes,
             self.bci,
+            Some(self.precomputed_oplock_snapshots),
         );
         // Re-run `maybe_allocate` in case any `AttachToken()` subtrees became ready while the
         // initial allocation was pending.
@@ -424,48 +457,6 @@ struct BufferedLogEntry {
     message: String,
 }
 
-/// Thin newtype implementing [`zx::AsHandleRef`] for `Rc<zx::Vmo>` so [`fasync::OnSignals`] can
-/// watch the sole `zx::Vmo` without duplicating its kernel handle.
-struct RcVmo(Rc<zx::Vmo>);
-
-impl zx::AsHandleRef for RcVmo {
-    fn as_handle_ref(&self) -> zx::HandleRef<'_> {
-        self.0.as_handle_ref()
-    }
-}
-
-/// Shared, synchronously cancellable wrapper around [`fasync::OnSignals`] owning an [`RcVmo`].
-///
-/// Dropping a [`fasync::Task`] on `fuchsia_async` may defer dropping its future onto the
-/// executor's run queue. Clearing the inner `Option` synchronously drops the `OnSignals` (calling
-/// `zx_port_cancel_key` and releasing its `Rc<zx::Vmo>` clone) immediately, guaranteeing that
-/// `Rc::try_unwrap` on the VMO handle in [`TrackedParentVmo::cancel_and_take_vmo`] always succeeds
-/// synchronously with zero lingering duplicate handles.
-type OnSignalsSlot = Rc<Cell<Option<Pin<Box<fasync::OnSignals<'static, RcVmo>>>>>>;
-
-struct SharedOnSignals(OnSignalsSlot);
-
-impl Future for SharedOnSignals {
-    type Output = Option<Result<zx::Signals, zx::Status>>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Some(mut fut) = self.0.take() else {
-            return Poll::Ready(None);
-        };
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => {
-                self.0.set(Some(fut));
-                Poll::Pending
-            }
-            Poll::Ready(res) => {
-                // `fut` drops before returning `Ready`, releasing its `Rc<zx::Vmo>` clone so the
-                // completion callback immediately observes `Rc::strong_count == 1`.
-                Poll::Ready(Some(res))
-            }
-        }
-    }
-}
-
 /// Tracks a parent VMO (`parent_vmo`, `strong_parent_vmo`, or a per-sent `weak_parent_vmo`) and
 /// watches for `ZX_VMO_ZERO_CHILDREN`.
 ///
@@ -479,7 +470,7 @@ impl Future for SharedOnSignals {
 /// unwrapped synchronously once the wait either fires or is cancelled.
 struct TrackedParentVmo {
     vmo: Option<Rc<zx::Vmo>>,
-    on_signals_slot: OnSignalsSlot,
+    on_signals_slot: OnSignalsSlot<zx::Vmo>,
     wait_task: Option<fasync::Task<()>>,
     /// For `TrackedParentVmo`s that are direct parents of sysmem-provided VMOs, the child VMO's
     /// koid is retained here for calling `SysmemHost::remove_vmo_koid` on `ZX_VMO_ZERO_CHILDREN`.
@@ -503,10 +494,10 @@ impl TrackedParentVmo {
     ) -> Self {
         let vmo_rc = Rc::new(vmo);
         let on_signals = Box::pin(fasync::OnSignals::new(
-            RcVmo(Rc::clone(&vmo_rc)),
+            RcHandle(Rc::clone(&vmo_rc)),
             zx::Signals::VMO_ZERO_CHILDREN,
         ));
-        let slot: OnSignalsSlot = Rc::new(Cell::new(Some(on_signals)));
+        let slot: OnSignalsSlot<zx::Vmo> = Rc::new(Cell::new(Some(on_signals)));
         let shared_fut = SharedOnSignals(Rc::clone(&slot));
 
         let wait_task = scope.compute_local(async move {
@@ -690,6 +681,8 @@ pub struct LogicalBufferCollection {
     self_weak: Weak<RefCell<Self>>,
 
     buffer_collection_id: u64,
+    /// Unforgeable server-assigned `Allocator` connection ID used for per-allocator oplock caps.
+    allocator_id: u64,
     create_time_monotonic: zx::MonotonicInstant,
 
     tree: NodeTree,
@@ -762,6 +755,26 @@ pub struct LogicalBufferCollection {
     /// Interior-mutable log buffer active during speculative group child combination attempts and
     /// `GetVmoInfo` `constraints_to_check` probes.
     log_buffer: RefCell<Option<Vec<BufferedLogEntry>>>,
+
+    /// Speculative constraints oplocks attached to token nodes in this collection:
+    /// `(subtree_root_node_id, oplock_state)`. Finalized in `set_allocation_result()`, or
+    /// invalidated on `on_root_failed()` / `set_failed_allocation_result()` / `Drop`.
+    speculative_oplock_roots: Vec<(NodeId, WeakOplockState)>,
+    /// Monotonic call-order sequence number assigned in `attach_cached_subtree()`.
+    next_attached_oplock_seq: u64,
+    /// Cached subtrees attached via `BufferCollection.AttachCachedSubtree()` that have finished
+    /// FIFO channel drain. Swept and sorted by `call_seq` before splicing into `self.tree` right
+    /// before initial constraint aggregation in `sweep_and_splice_attached_oplocks()`.
+    attached_oplocks: Vec<AttachedOplock>,
+    /// Already-spliced cached-subtree oplocks retained until initial allocation completes (or
+    /// fails/drops) so `RegisterSecureMem()` retries re-sweep them before allocating.
+    spliced_oplocks: Vec<AttachedOplock>,
+    /// Count of `AttachCachedSubtree()` calls still waiting for `serve_oplock` FIFO drain.
+    pending_cached_subtree_count: usize,
+    /// Set to `true` if any `AttachCachedSubtree()` resolved to an invalidated/unknown oplock.
+    oplock_attach_failed: bool,
+    /// Set to `true` once `attached_oplocks` have been swept and spliced into `self.tree`.
+    cached_subtrees_spliced: bool,
 }
 
 #[cfg(test)]
@@ -783,6 +796,7 @@ impl Drop for LogicalBufferCollection {
         // Cancel creation timer and signal any pending offloaded VMO commit before member drops.
         self.creation_timer = None;
         self.pending_vmo_commit = None;
+        self.cleanup_oplocks();
 
         // Synchronously cancel any remaining VMO waits and return backing VMOs to allocator.
         self.clear_buffers();
@@ -863,6 +877,7 @@ impl LogicalBufferCollection {
             host: Rc::clone(&host),
             self_weak: Weak::new(),
             buffer_collection_id,
+            allocator_id: 0,
             create_time_monotonic: zx::MonotonicInstant::get(),
             tree,
             is_allocate_attempted: false,
@@ -890,6 +905,13 @@ impl LogicalBufferCollection {
             done_with_group_child_selection: false,
             current_node_id: None,
             log_buffer: RefCell::new(None),
+            speculative_oplock_roots: Vec::new(),
+            next_attached_oplock_seq: 0,
+            attached_oplocks: Vec::new(),
+            spliced_oplocks: Vec::new(),
+            pending_cached_subtree_count: 0,
+            oplock_attach_failed: false,
+            cached_subtrees_spliced: false,
         }));
 
         {
@@ -907,25 +929,42 @@ impl LogicalBufferCollection {
         (lbc, root_id)
     }
 
-    /// Creates a new `LogicalBufferCollection` rooted at a V1 `BufferCollectionToken`.
+    /// Creates a new `LogicalBufferCollection` rooted at a V1 `BufferCollectionToken`, tagging
+    /// it with the server-assigned `allocator_id` used for per-`Allocator` oplock quota caps.
     #[allow(deprecated)]
-    pub fn create_v1(
+    pub fn create_v1_with_allocator_id(
         host: Rc<RefCell<dyn SysmemHost>>,
         token_server_end: ServerEnd<fsysmem::BufferCollectionTokenMarker>,
         client_debug_info: Option<&ClientDebugInfo>,
+        allocator_id: u64,
     ) -> Rc<RefCell<Self>> {
         let (lbc, root_id) = Self::common_create(host, client_debug_info);
+        lbc.borrow_mut().allocator_id = allocator_id;
         token::create_token(&lbc, root_id, TokenServerEnd::V1(token_server_end));
         lbc
     }
 
-    /// Creates a new `LogicalBufferCollection` rooted at a V2 `BufferCollectionToken`.
+    /// Creates a new `LogicalBufferCollection` rooted at a V2 `BufferCollectionToken` with
+    /// default `allocator_id = 0` (for unit tests).
+    #[cfg(test)]
     pub fn create_v2(
         host: Rc<RefCell<dyn SysmemHost>>,
         token_server_end: ServerEnd<fsysmem2::BufferCollectionTokenMarker>,
         client_debug_info: Option<&ClientDebugInfo>,
     ) -> Rc<RefCell<Self>> {
+        Self::create_v2_with_allocator_id(host, token_server_end, client_debug_info, 0)
+    }
+
+    /// Creates a new `LogicalBufferCollection` rooted at a V2 `BufferCollectionToken`, tagging
+    /// it with the server-assigned `allocator_id` used for per-`Allocator` oplock quota caps.
+    pub fn create_v2_with_allocator_id(
+        host: Rc<RefCell<dyn SysmemHost>>,
+        token_server_end: ServerEnd<fsysmem2::BufferCollectionTokenMarker>,
+        client_debug_info: Option<&ClientDebugInfo>,
+        allocator_id: u64,
+    ) -> Rc<RefCell<Self>> {
         let (lbc, root_id) = Self::common_create(host, client_debug_info);
+        lbc.borrow_mut().allocator_id = allocator_id;
         token::create_token(&lbc, root_id, TokenServerEnd::V2(token_server_end));
         lbc
     }
@@ -1852,12 +1891,20 @@ impl LogicalBufferCollection {
                             {
                                 continue;
                             }
+                            let is_oplock_invalidated = lbc.maybe_allocation_error
+                                == Some(fsysmem2::Error::OplockInvalidated);
                             if is_root {
                                 if lbc.is_allocate_attempted {
                                     lbc.log_client(
                                         LogSeverity::InfoOrDebug,
                                         Some(nid),
                                         "Zero clients remain (after allocation).",
+                                    );
+                                } else if is_oplock_invalidated {
+                                    lbc.log_client(
+                                        LogSeverity::InfoOrDebug,
+                                        Some(nid),
+                                        "Zero clients remain (after oplock invalidation).",
                                     );
                                 } else {
                                     lbc.log_client(
@@ -1868,7 +1915,11 @@ impl LogicalBufferCollection {
                                 }
                             } else {
                                 lbc.log_client(
-                                    LogSeverity::Error,
+                                    if is_oplock_invalidated {
+                                        LogSeverity::InfoOrDebug
+                                    } else {
+                                        LogSeverity::Error
+                                    },
                                     Some(nid),
                                     &format!(
                                         "Sub-tree has zero clients remaining - \
@@ -1897,14 +1948,27 @@ impl LogicalBufferCollection {
                 }
             }
 
-            let eligible_subtrees = {
+            let should_return = {
                 let lbc = owner.borrow();
                 if lbc.tree.root().is_none() {
                     lbc.log_info(
                         "Root node was failed due to sub-tree having zero clients remaining. (1)",
                     );
-                    return;
+                    true
+                } else if lbc.maybe_allocation_error.is_some() {
+                    // Allocation already failed (e.g. `OplockInvalidated` keeping V2
+                    // `BufferCollection` channels open until clients read the error and close).
+                    true
+                } else {
+                    !lbc.is_allocate_attempted && lbc.pending_cached_subtree_count > 0
                 }
+            };
+            if should_return {
+                return;
+            }
+
+            let eligible_subtrees = {
+                let lbc = owner.borrow();
                 lbc.pruned_subtrees_eligible_for_logical_allocation()
             };
 
@@ -1964,11 +2028,217 @@ impl LogicalBufferCollection {
         did_something
     }
 
+    /// Returns `true` if every node in the pruned subtree rooted at `subtree_id` is ready for
+    /// allocation, using an explicit heap stack (zero-allocation when `subtree_id` is a single
+    /// node or single-child chain) to avoid stack overflow on deeply nested trees.
+    fn all_pruned_subtree_nodes_ready(&self, subtree_id: NodeId) -> bool {
+        let mut stack = Vec::new();
+        let mut next = Some(subtree_id);
+        while let Some(nid) = next.or_else(|| stack.pop()) {
+            next = None;
+            if !self.pruned_subtree_filter_step(subtree_id, nid) {
+                continue;
+            }
+            let Some(p) = self.tree.get(nid) else {
+                continue;
+            };
+            if !p.node_state().ready_for_allocation(p.has_constraints()) {
+                return false;
+            }
+            if let Some((&first, rest)) = p.children().split_first() {
+                stack.extend_from_slice(rest);
+                next = Some(first);
+            }
+        }
+        true
+    }
+
+    /// Filters out entries whose `parent_id` was removed from `tree` (releasing their attach ref)
+    /// and synchronously sweeps remaining oplocks in `entries` in-place. Returns `false` as soon
+    /// as any remaining oplock is no longer active (callers release any remaining entries).
+    fn sweep_oplock_entries(
+        tree: &NodeTree,
+        reg: &Rc<RefCell<OplockRegistry>>,
+        entries: &mut Vec<AttachedOplock>,
+        sweep_gen: u64,
+    ) -> bool {
+        let mut all_valid = true;
+        entries.retain(|entry| {
+            if !all_valid {
+                return true;
+            }
+            if !tree.contains(entry.parent_id) {
+                OplockRegistry::release_attach(reg, &entry.state);
+                return false;
+            }
+            if !OplockRegistry::sweep_and_check_active(reg, &entry.state, sweep_gen) {
+                all_valid = false;
+            }
+            true
+        });
+        all_valid
+    }
+
+    /// Returns `true` if any live node in the pruned subtree rooted at `subtree_id` specifies
+    /// non-empty `image_format_constraints` or `must_match_vmo` pointing to an image collection,
+    /// using an iterative walk to avoid stack overflow on deeply nested trees.
+    fn pruned_subtree_has_image_format_constraints(&self, subtree_id: NodeId) -> bool {
+        let mut stack = Vec::new();
+        let mut next = Some(subtree_id);
+        while let Some(nid) = next.or_else(|| stack.pop()) {
+            next = None;
+            if !self.pruned_subtree_filter_step(subtree_id, nid) {
+                continue;
+            }
+            let Some(p) = self.tree.get(nid) else {
+                continue;
+            };
+            if p.buffer_collection_constraints()
+                .and_then(|c| c.image_format_constraints.as_ref())
+                .is_some_and(|v| !v.is_empty())
+                || p.must_match_settings().is_some_and(|s| s.image_format_constraints.is_some())
+            {
+                return true;
+            }
+            if let Some((&first, rest)) = p.children().split_first() {
+                stack.extend_from_slice(rest);
+                next = Some(first);
+            }
+        }
+        false
+    }
+
+    /// Waits until all live nodes in `eligible_subtree` are ready, synchronously sweeps attached
+    /// and already-spliced oplocks, and splices newly attached cached subtrees into `self.tree`.
+    fn sweep_and_splice_attached_oplocks(
+        &mut self,
+        eligible_subtree: NodeId,
+    ) -> OplockSweepOutcome {
+        if self.is_allocate_attempted {
+            return OplockSweepOutcome::Proceed;
+        }
+        if !self.oplock_attach_failed
+            && self.attached_oplocks.is_empty()
+            && self.spliced_oplocks.is_empty()
+        {
+            return OplockSweepOutcome::Proceed;
+        }
+
+        // Wait until all live nodes in `eligible_subtree` are ready so pipelined requests
+        // (including `SetConstraints()` and `WaitForAllBuffersAllocated()`) are processed before
+        // failing with `Error::OplockInvalidated` or splicing cached subtrees.
+        if !self.all_pruned_subtree_nodes_ready(eligible_subtree) {
+            return OplockSweepOutcome::NotReady;
+        }
+
+        let reg = Rc::clone(self.host.borrow().oplock_registry());
+        if self.oplock_attach_failed {
+            self.release_attached_and_spliced_oplocks(&reg);
+            return OplockSweepOutcome::Failed;
+        }
+
+        let sweep_gen = reg.borrow_mut().begin_sweep();
+
+        // Re-sweep already-spliced oplocks on retries (e.g. after waiting for
+        // `RegisterSecureMem()`), skipping any whose `parent_id` was removed in the meantime
+        // (such as a pruned/dispensable node) while still releasing their attach ref.
+        if !self.spliced_oplocks.is_empty()
+            && !Self::sweep_oplock_entries(&self.tree, &reg, &mut self.spliced_oplocks, sweep_gen)
+        {
+            self.release_attached_and_spliced_oplocks(&reg);
+            return OplockSweepOutcome::Failed;
+        }
+
+        if self.attached_oplocks.is_empty() || self.cached_subtrees_spliced {
+            return OplockSweepOutcome::Proceed;
+        }
+
+        let mut attached = std::mem::take(&mut self.attached_oplocks);
+        if !Self::sweep_oplock_entries(&self.tree, &reg, &mut attached, sweep_gen) {
+            for entry in attached {
+                OplockRegistry::release_attach(&reg, &entry.state);
+            }
+            self.release_attached_and_spliced_oplocks(&reg);
+            return OplockSweepOutcome::Failed;
+        }
+
+        // Reject cross-kind reuse (raw-buffer oplock attached to an image collection, or vice
+        // versa) so raw-only `min_size_bytes > 1` constraints learned on a raw collection cannot
+        // be silently spliced into an image collection.
+        let target_is_image_collection = self
+            .pruned_subtree_has_image_format_constraints(eligible_subtree)
+            || attached.iter().any(|entry| {
+                entry
+                    .state
+                    .borrow()
+                    .cached_subtree()
+                    .is_some_and(CachedSubtree::has_any_image_format_constraints)
+            });
+        let has_kind_mismatch =
+            attached.iter().any(|entry| {
+                entry.state.borrow().cached_subtree().is_some_and(|cached| {
+                    cached.is_image_collection() != target_is_image_collection
+                })
+            });
+        if has_kind_mismatch {
+            for entry in attached {
+                OplockRegistry::release_attach(&reg, &entry.state);
+            }
+            self.release_attached_and_spliced_oplocks(&reg);
+            return OplockSweepOutcome::Failed;
+        }
+
+        attached.sort_by_key(|entry| entry.call_seq);
+        for entry in &attached {
+            let st_borrow = entry.state.borrow();
+            if let Some(cached) = st_borrow.cached_subtree() {
+                splice_cached_subtree(&mut self.tree, entry.parent_id, cached);
+            }
+        }
+        // Retain `attached` (without calling `release_attach()`) until initial allocation succeeds
+        // (or fails/drops) so `RegisterSecureMem()` retries can re-sweep them.
+        debug_assert!(self.spliced_oplocks.is_empty());
+        self.spliced_oplocks = attached;
+        self.cached_subtrees_spliced = true;
+        OplockSweepOutcome::Proceed
+    }
+
+    fn release_attached_and_spliced_oplocks(&mut self, reg: &Rc<RefCell<OplockRegistry>>) {
+        for entry in std::mem::take(&mut self.attached_oplocks) {
+            OplockRegistry::release_attach(reg, &entry.state);
+        }
+        for entry in std::mem::take(&mut self.spliced_oplocks) {
+            OplockRegistry::release_attach(reg, &entry.state);
+        }
+    }
+
     fn process_eligible_subtree_inner(
         owner: &Rc<RefCell<Self>>,
         eligible_subtree: NodeId,
         maybe_subtree_error: &mut Option<fsysmem2::Error>,
     ) -> bool {
+        if owner.borrow().pending_vmo_commit.is_some() {
+            *maybe_subtree_error = Some(fsysmem2::Error::Pending);
+            return false;
+        }
+
+        // Before running constraint aggregation for initial allocation, wait until all live nodes
+        // are ready, then synchronously sweep all attached/spliced cached-subtree oplocks (via
+        // `wait_one(ZX_EVENTPAIR_PEER_CLOSED, INFINITE_PAST)`) and splice newly attached subtrees
+        // into `self.tree`.
+        let sweep_outcome = owner.borrow_mut().sweep_and_splice_attached_oplocks(eligible_subtree);
+        match sweep_outcome {
+            OplockSweepOutcome::NotReady => return false,
+            OplockSweepOutcome::Proceed => {}
+            OplockSweepOutcome::Failed => {
+                *maybe_subtree_error = Some(fsysmem2::Error::OplockInvalidated);
+                Self::set_failed_allocation_result(owner, fsysmem2::Error::OplockInvalidated);
+                return true;
+            }
+        }
+
+        // Recompute `groups` and `all_nodes` AFTER splicing so newly spliced cached `TokenGroup`
+        // and `Collection` children are included in group enumeration and constraint aggregation.
         let (groups_by_priority, all_subtree_nodes, was_allocate_attempted) = {
             let mut lbc = owner.borrow_mut();
             let groups = lbc.prioritized_groups_of_pruned_subtree_eligible_for_logical_allocation(
@@ -2071,7 +2341,13 @@ impl LogicalBufferCollection {
                     Ok(info) => {
                         *maybe_subtree_error = None;
                         done_with_subtree = true;
-                        Self::complete_initial_allocation(owner, &nodes, &all_subtree_nodes, info);
+                        Self::complete_initial_allocation(
+                            owner,
+                            &nodes,
+                            &all_subtree_nodes,
+                            info,
+                            None,
+                        );
                     }
                 }
             }
@@ -2443,6 +2719,10 @@ impl LogicalBufferCollection {
 
             lbc.creation_timer = None;
             lbc.pending_vmo_commit = None;
+            // Invalidate/release all speculative and attached oplocks BEFORE replying to
+            // `WaitForAllBuffersAllocated` so clients immediately observe `CHANNEL_PEER_CLOSED`
+            // on speculative oplocks upon waking on `Err`.
+            lbc.cleanup_oplocks();
             lbc.maybe_allocation_error = Some(error);
             lbc.has_allocation_result = true;
             if lbc.creation_timer_run_count != 0 {
@@ -2462,6 +2742,7 @@ impl LogicalBufferCollection {
         nodes: &[NodeId],
         all_subtree_nodes: &[NodeId],
         bci: fsysmem2::BufferCollectionInfo,
+        precomputed_oplock_snapshots: Option<HashMap<u64, CachedSubtree>>,
     ) {
         {
             let mut lbc = owner.borrow_mut();
@@ -2472,7 +2753,13 @@ impl LogicalBufferCollection {
             }
             lbc.is_allocate_attempted = true;
         }
-        Self::set_allocation_result(owner, nodes, bci, all_subtree_nodes);
+        Self::set_allocation_result(
+            owner,
+            nodes,
+            bci,
+            all_subtree_nodes,
+            precomputed_oplock_snapshots,
+        );
     }
 
     fn set_allocation_result(
@@ -2480,7 +2767,10 @@ impl LogicalBufferCollection {
         visible_pruned_sub_tree: &[NodeId],
         info: fsysmem2::BufferCollectionInfo,
         whole_pruned_sub_tree: &[NodeId],
+        precomputed_oplock_snapshots: Option<HashMap<u64, CachedSubtree>>,
     ) {
+        let is_image_collection =
+            info.settings.as_ref().is_some_and(|s| s.image_format_constraints.is_some());
         {
             let mut lbc = owner.borrow_mut();
             debug_assert!(!lbc.has_allocation_result);
@@ -2493,10 +2783,129 @@ impl LogicalBufferCollection {
                 let ms = (zx::MonotonicInstant::get() - lbc.create_time_monotonic).into_millis();
                 lbc.log_info(&format!("allocation eventually succeeded after {ms} ms"));
             }
+            // Release retained `spliced_oplocks` BEFORE replying so one-shot
+            // `AttachCachedSubtree()` callers immediately observe participant cleanup and zeroed
+            // registry counts when `WaitForAllBuffersAllocated()` returns.
+            if !lbc.spliced_oplocks.is_empty() || !lbc.attached_oplocks.is_empty() {
+                let reg = Rc::clone(lbc.host.borrow().oplock_registry());
+                lbc.release_attached_and_spliced_oplocks(&reg);
+            }
         }
+
+        // Finalize any speculative constraints oplocks BEFORE `fail_unselected_group_subtrees()`
+        // prunes unselected `BufferCollectionTokenGroup` children (so full group subtrees including
+        // fallback children are validated and snapshotted cleanly).
+        Self::finalize_speculative_oplocks(
+            owner,
+            visible_pruned_sub_tree,
+            is_image_collection,
+            precomputed_oplock_snapshots,
+        );
 
         Self::send_allocation_result(owner, visible_pruned_sub_tree);
         Self::fail_unselected_group_subtrees(owner, whole_pruned_sub_tree);
+    }
+
+    fn cleanup_oplocks(&mut self) {
+        let speculative = std::mem::take(&mut self.speculative_oplock_roots);
+        if speculative.is_empty()
+            && self.attached_oplocks.is_empty()
+            && self.spliced_oplocks.is_empty()
+        {
+            return;
+        }
+        let reg = Rc::clone(self.host.borrow().oplock_registry());
+        for (_, weak) in speculative {
+            if let Some(st) = weak.upgrade()
+                && st.borrow().is_speculative()
+            {
+                OplockRegistry::invalidate(&reg, &st);
+            }
+        }
+        self.release_attached_and_spliced_oplocks(&reg);
+    }
+
+    /// Snapshots all valid speculative oplocks whose root node is in `visible_pruned_sub_tree`.
+    /// Called before `allocate()` mutates unselected `TokenGroup` children to `DoNotPropagate`
+    /// on the offloaded eager-commit path.
+    fn snapshot_speculative_oplocks(
+        &self,
+        visible_pruned_sub_tree: &[NodeId],
+        is_image_collection: bool,
+    ) -> HashMap<u64, CachedSubtree> {
+        let mut snapshots = HashMap::new();
+        for (root_sub_id, weak) in &self.speculative_oplock_roots {
+            let Some(st) = weak.upgrade() else {
+                continue;
+            };
+            let oplock_id = {
+                let st_b = st.borrow();
+                if !st_b.is_speculative() {
+                    continue;
+                }
+                st_b.id()
+            };
+            if !visible_pruned_sub_tree.contains(root_sub_id) {
+                continue;
+            }
+            if let Some(snapshot) = validate_and_snapshot_subtree(
+                &self.tree,
+                *root_sub_id,
+                oplock_id,
+                is_image_collection,
+            ) {
+                snapshots.insert(oplock_id, snapshot);
+            }
+        }
+        snapshots
+    }
+
+    fn finalize_speculative_oplocks(
+        owner: &Rc<RefCell<Self>>,
+        visible_pruned_sub_tree: &[NodeId],
+        is_image_collection: bool,
+        mut precomputed_snapshots: Option<HashMap<u64, CachedSubtree>>,
+    ) {
+        let (reg, roots) = {
+            let mut lbc = owner.borrow_mut();
+            let roots = std::mem::take(&mut lbc.speculative_oplock_roots);
+            if roots.is_empty() {
+                return;
+            }
+            (Rc::clone(lbc.host.borrow().oplock_registry()), roots)
+        };
+        for (root_sub_id, weak) in roots {
+            let Some(st) = weak.upgrade() else {
+                continue;
+            };
+            let oplock_id = {
+                let st_b = st.borrow();
+                if !st_b.is_speculative() {
+                    continue;
+                }
+                st_b.id()
+            };
+            if !visible_pruned_sub_tree.contains(&root_sub_id) {
+                OplockRegistry::invalidate(&reg, &st);
+                continue;
+            }
+            let maybe_snapshot = match precomputed_snapshots.as_mut() {
+                Some(map) => map.remove(&oplock_id),
+                None => {
+                    let lbc = owner.borrow();
+                    validate_and_snapshot_subtree(
+                        &lbc.tree,
+                        root_sub_id,
+                        oplock_id,
+                        is_image_collection,
+                    )
+                }
+            };
+            match maybe_snapshot {
+                Some(snapshot) => OplockRegistry::activate(&reg, &st, snapshot),
+                None => OplockRegistry::invalidate(&reg, &st),
+            }
+        }
     }
 
     fn send_allocation_result(owner: &Rc<RefCell<Self>>, nodes: &[NodeId]) {
@@ -2531,6 +2940,69 @@ impl LogicalBufferCollection {
         };
 
         if let Some(error) = maybe_error {
+            if error == fsysmem2::Error::OplockInvalidated {
+                // Keep V2 `BufferCollection` channels open on `OplockInvalidated` so clients that
+                // pipelined or subsequently send `WaitForAllBuffersAllocated()` or
+                // `CheckAllBuffersAllocated()` reliably receive `Error::OplockInvalidated`. Close
+                // any remaining non-V2 / `Token` / `TokenGroup` channels individually (converting
+                // them to `OrphanedNode` without propagating failure to V2 collections).
+                let (has_v2_collection, dropped_states, dropped_tasks) = {
+                    let mut lbc = owner.borrow_mut();
+                    let mut has_v2 = false;
+                    let mut old_states = Vec::new();
+                    let mut tasks = Vec::new();
+                    for &nid in nodes {
+                        let keep_open = lbc.tree.get(nid).is_some_and(
+                            |p| matches!(p.node_state(), NodeState::Collection(c) if c.is_v2()),
+                        );
+                        if keep_open {
+                            has_v2 = true;
+                            continue;
+                        }
+                        let is_live = lbc.tree.get(nid).is_some_and(|p| {
+                            matches!(
+                                p.node_state(),
+                                NodeState::Token(_)
+                                    | NodeState::Collection(_)
+                                    | NodeState::TokenGroup(_)
+                            )
+                        });
+                        if is_live {
+                            let token_koid = {
+                                let props = lbc.tree.get_mut(nid).expect("node exists");
+                                let (koid, task) = props.node_state_mut().fail(error);
+                                if let Some(t) = task {
+                                    tasks.push(t);
+                                }
+                                koid
+                            };
+                            if let Some(koid) = token_koid {
+                                lbc.untrack_token_koid(koid);
+                            }
+                            let old = lbc.tree.set_node_state(
+                                nid,
+                                NodeState::Orphaned(node::orphaned::OrphanedNode),
+                            );
+                            // An OrphanedNode is always weak so `strong_node_count` accurately
+                            // reflects remaining live strong V2 collections.
+                            let _ = lbc.tree.set_weak(nid);
+                            old_states.push(old);
+                        }
+                    }
+                    (has_v2, old_states, tasks)
+                };
+                drop(dropped_tasks);
+                drop(dropped_states);
+                if !has_v2_collection {
+                    Self::log_and_fail_root_node(
+                        owner,
+                        error,
+                        "LogicalBufferCollection::SendAllocationResult() done sending \
+                         OplockInvalidated (no V2 collections remaining) - now auto-failing self.",
+                    );
+                }
+                return;
+            }
             Self::log_and_fail_root_node(
                 owner,
                 error,
@@ -3163,6 +3635,14 @@ impl LogicalBufferCollection {
             let use_write_combining = mode == VmoCommitMode::WriteCombining;
             let commit_size = buffer_settings.raw_vmo_size.unwrap();
             let (rx, cancel) = self.host.borrow().commit_vmos(raw_vmos, commit_size, mode);
+            let is_image_collection =
+                builder.settings.as_ref().is_some_and(|s| s.image_format_constraints.is_some());
+            // Snapshot speculative oplocks BEFORE mutating unselected `TokenGroup` children to
+            // `DoNotPropagate` below, while keeping `self.speculative_oplock_roots` intact
+            // so `cleanup_oplocks()` still invalidates them if the offloaded commit fails or is
+            // canceled.
+            let precomputed_oplock_snapshots =
+                self.snapshot_speculative_oplocks(nodes, is_image_collection);
             let pending = PendingEagerCommit {
                 allocator_rc: Rc::clone(&allocator_rc),
                 bci: std::mem::take(builder),
@@ -3170,6 +3650,7 @@ impl LogicalBufferCollection {
                 nodes: nodes.to_vec(),
                 all_subtree_nodes: all_subtree_nodes.to_vec(),
                 use_write_combining,
+                precomputed_oplock_snapshots,
             };
             let lbc_weak = Rc::downgrade(owner);
             // Spawn on `SysmemHost::scope()` rather than storing the `Task` on `self`, so
@@ -4040,7 +4521,13 @@ impl NodeOwner for LogicalBufferCollection {
                     // root failure) and no `close_weak_asap` needs signaling. Skip straight to
                     // `log_and_fail_root_node` if `root` is still present (avoiding redundant log
                     // output if already failed for another reason).
-                    lbc.tree.root().is_some()
+                    lbc.tree.root().is_some_and(|root_id| {
+                        lbc.maybe_allocation_error != Some(fsysmem2::Error::OplockInvalidated)
+                            || lbc
+                                .tree
+                                .get(root_id)
+                                .is_some_and(|p| p.connected_client_count() == 0)
+                    })
                 }
             };
             if need_fail_before_alloc {
@@ -4058,6 +4545,7 @@ impl NodeOwner for LogicalBufferCollection {
         // Cancel any in-flight offloaded VMO commit immediately (including on `Sysmem::shutdown`
         // before `LogicalBufferCollection::drop` runs).
         self.pending_vmo_commit = None;
+        self.cleanup_oplocks();
         // All nodes are gone, so no further strong VMOs can be vended; drop cached strong VMO
         // handles immediately so `ZX_VMO_ZERO_CHILDREN` can fire once clients close theirs.
         self.allocation_result_info = None;
@@ -4131,6 +4619,193 @@ impl NodeOwner for LogicalBufferCollection {
         {
             sanitized_constraints::log_constraints(self, Some(node_id), constraints);
         }
+    }
+
+    fn attach_speculative_oplock(
+        &mut self,
+        node_id: NodeId,
+        oplock_request: ServerEnd<fsysmem2::ConstraintsOplockMarker>,
+    ) {
+        if self.is_allocate_attempted
+            || self.pending_vmo_commit.is_some()
+            || self.has_allocation_result
+            || !self.tree.is_potentially_included_in_initial_allocation(node_id)
+        {
+            drop(oplock_request);
+            return;
+        }
+        let Some(props) = self.tree.get(node_id) else {
+            drop(oplock_request);
+            return;
+        };
+        // Reject attaching a speculative oplock after children were created or after this node
+        // already opted in, or when the per-node speculative oplock cap is reached.
+        if !props.children().is_empty()
+            || props.has_any_oplock_opt_in()
+            || props.speculative_oplocks().len() >= MAX_SPECULATIVE_OPLOCKS_PER_NODE
+        {
+            drop(oplock_request);
+            return;
+        }
+        let allocator_id = self.allocator_id;
+        let (reg, scope) = {
+            let host = self.host.borrow();
+            (Rc::clone(host.oplock_registry()), host.scope().to_handle())
+        };
+        if let Ok(state) =
+            OplockRegistry::create_speculative(&reg, allocator_id, oplock_request, &scope)
+        {
+            let weak = Rc::downgrade(&state);
+            if let Some(props) = self.tree.get_mut(node_id) {
+                props.add_speculative_oplock(weak.clone());
+            }
+            self.speculative_oplock_roots.push((node_id, weak));
+        }
+    }
+
+    fn opt_in_to_constraints_oplock(&mut self, node_id: NodeId, server_end: zx::EventPair) {
+        if self.is_allocate_attempted
+            || self.pending_vmo_commit.is_some()
+            || self.has_allocation_result
+        {
+            drop(server_end);
+            return;
+        }
+        let states: Vec<Rc<RefCell<OplockState>>> = match self.tree.get(node_id) {
+            Some(props) if !props.speculative_oplocks().is_empty() => props
+                .speculative_oplocks()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|st| !props.oplock_opted_in_for(st.borrow().id()))
+                .collect(),
+            _ => {
+                drop(server_end);
+                return;
+            }
+        };
+        if states.is_empty() {
+            drop(server_end);
+            return;
+        }
+        let (reg, scope) = {
+            let host = self.host.borrow();
+            (Rc::clone(host.oplock_registry()), host.scope().to_handle())
+        };
+        let accepted_ids =
+            OplockRegistry::add_participant_to_oplocks(&reg, &states, server_end, &scope);
+        if !accepted_ids.is_empty()
+            && let Some(props) = self.tree.get_mut(node_id)
+        {
+            props.add_oplock_opt_in_ids(&accepted_ids);
+        }
+    }
+
+    fn attach_cached_subtree(
+        owner: &Rc<RefCell<Self>>,
+        node_id: NodeId,
+        oplock: ClientEnd<fsysmem2::ConstraintsOplockMarker>,
+    ) {
+        let (call_seq, reg, scope) = {
+            let mut lbc = owner.borrow_mut();
+            if lbc.is_allocate_attempted
+                || lbc.pending_vmo_commit.is_some()
+                || lbc.has_allocation_result
+                || lbc.cached_subtrees_spliced
+            {
+                drop(oplock);
+                drop(lbc);
+                node::log_and_fail_node(
+                    owner,
+                    node_id,
+                    fsysmem2::Error::ProtocolDeviation,
+                    "AttachCachedSubtree() attempted after allocation started or completed",
+                );
+                return;
+            }
+            if !lbc.tree.is_potentially_included_in_initial_allocation(node_id) {
+                drop(oplock);
+                drop(lbc);
+                node::log_and_fail_node(
+                    owner,
+                    node_id,
+                    fsysmem2::Error::ProtocolDeviation,
+                    "AttachCachedSubtree() is not permitted on AttachToken() subtrees",
+                );
+                return;
+            }
+            if lbc.pending_cached_subtree_count + lbc.attached_oplocks.len()
+                >= fsysmem2::MAX_COUNT_DUPLICATES as usize
+            {
+                drop(oplock);
+                drop(lbc);
+                node::log_and_fail_node(
+                    owner,
+                    node_id,
+                    fsysmem2::Error::ProtocolDeviation,
+                    "AttachCachedSubtree() exceeded per-collection cap (MAX_COUNT_DUPLICATES)",
+                );
+                return;
+            }
+            let call_seq = lbc.next_attached_oplock_seq;
+            lbc.next_attached_oplock_seq += 1;
+            lbc.pending_cached_subtree_count += 1;
+            let host = lbc.host.borrow();
+            (call_seq, Rc::clone(host.oplock_registry()), host.scope().to_handle())
+        };
+        let owner_weak = Rc::downgrade(owner);
+        let reg_weak = Rc::downgrade(&reg);
+        OplockRegistry::attach_on_drain(
+            &reg,
+            oplock.into_channel(),
+            &scope,
+            Box::new(move |res| {
+                let Some(lbc_rc) = owner_weak.upgrade() else {
+                    if let (Ok(st), Some(reg_rc)) = (res, reg_weak.upgrade()) {
+                        OplockRegistry::release_attach(&reg_rc, &st);
+                    }
+                    return;
+                };
+                let should_maybe_allocate = {
+                    let mut lbc = lbc_rc.borrow_mut();
+                    lbc.pending_cached_subtree_count =
+                        lbc.pending_cached_subtree_count.saturating_sub(1);
+                    let closed_or_started = lbc.tree.root().is_none()
+                        || lbc.is_allocate_attempted
+                        || lbc.pending_vmo_commit.is_some()
+                        || lbc.has_allocation_result
+                        || lbc.cached_subtrees_spliced;
+                    let all_drained = lbc.pending_cached_subtree_count == 0;
+                    match res {
+                        Ok(st) => {
+                            if closed_or_started {
+                                if let Some(reg_rc) = reg_weak.upgrade() {
+                                    OplockRegistry::release_attach(&reg_rc, &st);
+                                }
+                                false
+                            } else {
+                                lbc.attached_oplocks.push(AttachedOplock {
+                                    call_seq,
+                                    parent_id: node_id,
+                                    state: st,
+                                });
+                                all_drained
+                            }
+                        }
+                        Err(_) => {
+                            if closed_or_started {
+                                false
+                            } else {
+                                lbc.oplock_attach_failed = true;
+                                all_drained
+                            }
+                        }
+                    }
+                };
+                if should_maybe_allocate {
+                    Self::maybe_allocate(&lbc_rc);
+                }
+            }),
+        );
     }
 }
 
@@ -4246,6 +4921,7 @@ mod tests {
         cost_table: UsagePixelFormatCost,
         settings: SysmemSettings,
         metrics: SysmemMetrics,
+        oplock_registry: Rc<RefCell<OplockRegistry>>,
         secure_mem_ready: bool,
         /// Separate from `secure_mem_ready` so tests can model the post-`UnregisterSecureMem()`
         /// state (`was_secure_mem_ready && !secure_mem_ready`).
@@ -4290,6 +4966,7 @@ mod tests {
                 cost_table: UsagePixelFormatCost::default(),
                 settings: SysmemSettings::default(),
                 metrics: SysmemMetrics::new(),
+                oplock_registry: Rc::new(RefCell::new(OplockRegistry::default())),
                 secure_mem_ready: true,
                 was_secure_mem_ready: true,
                 allocators,
@@ -4342,6 +5019,9 @@ mod tests {
         }
         fn metrics(&mut self) -> &mut SysmemMetrics {
             &mut self.metrics
+        }
+        fn oplock_registry(&self) -> &Rc<RefCell<OplockRegistry>> {
+            &self.oplock_registry
         }
         fn is_secure_mem_ready(&self) -> bool {
             self.secure_mem_ready
@@ -7717,5 +8397,2357 @@ mod tests {
             assert_eq!(parent_info.populated_bytes, parent_info.size_bytes);
             assert!(parent_info.size_bytes > 0);
         }
+    }
+
+    fn size_independent_participant_constraints(
+        bytes_per_row_divisor: u32,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+    ) -> fsysmem2::BufferCollectionConstraints {
+        fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_SAMPLED),
+                ..Default::default()
+            }),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                cpu_domain_supported: Some(true),
+                ram_domain_supported: Some(true),
+                ..Default::default()
+            }),
+            image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                bytes_per_row_divisor: Some(bytes_per_row_divisor),
+                max_size: match (max_width, max_height) {
+                    (Some(w), Some(h)) => Some(fmath::SizeU { width: w, height: h }),
+                    _ => None,
+                },
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    }
+
+    async fn learn_single_participant_oplock(
+        host_dyn: &Rc<RefCell<dyn SysmemHost>>,
+        allocator_id: u64,
+        participant_constraints: fsysmem2::BufferCollectionConstraints,
+    ) -> (ClientEnd<fsysmem2::ConstraintsOplockMarker>, zx::EventPair) {
+        let debug_info =
+            ClientDebugInfo { name: format!("alloc-{allocator_id}"), id: allocator_id };
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2_with_allocator_id(
+            Rc::clone(host_dyn),
+            tok_server,
+            Some(&debug_info),
+            allocator_id,
+        );
+        let tok_proxy = tok_client.into_proxy();
+        let (part_tok_client, part_tok_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(part_tok_server),
+                ..Default::default()
+            })
+            .unwrap();
+        let part_tok_proxy = part_tok_client.into_proxy();
+        let (oplock_client, oplock_server) =
+            create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        part_tok_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(oplock_server),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        tok_proxy.sync().await.unwrap();
+
+        let init_coll = bind_v2_token(host_dyn, tok_proxy.into_client_end().unwrap());
+        let part_coll = bind_v2_token(host_dyn, part_tok_proxy.into_client_end().unwrap());
+        let (part_ep_client, part_ep_server) = zx::EventPair::create();
+        part_coll
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(part_ep_server),
+                ..Default::default()
+            })
+            .unwrap();
+        part_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(participant_constraints),
+                ..Default::default()
+            })
+            .unwrap();
+        part_coll.release().unwrap();
+        drop(part_coll);
+
+        init_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        init_coll.wait_for_all_buffers_allocated().await.unwrap().expect("learn alloc succeeded");
+        (oplock_client, part_ep_client)
+    }
+
+    async fn learn_token_group_oplock(
+        host_dyn: &Rc<RefCell<dyn SysmemHost>>,
+        opt_in_group: bool,
+        opt_in_fallback_child: bool,
+    ) -> (ClientEnd<fsysmem2::ConstraintsOplockMarker>, Vec<zx::EventPair>) {
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(host_dyn), tok_server, None);
+        let tok_proxy = tok_client.into_proxy();
+        let (hub_tok_client, hub_tok_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(hub_tok_server),
+                ..Default::default()
+            })
+            .unwrap();
+        let hub_tok_proxy = hub_tok_client.into_proxy();
+        let (oplock_client, oplock_server) =
+            create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        hub_tok_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(oplock_server),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        tok_proxy.sync().await.unwrap();
+
+        let mut participant_eps = Vec::new();
+        let (hub_ep_c, hub_ep_s) = zx::EventPair::create();
+        participant_eps.push(hub_ep_c);
+        hub_tok_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(hub_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (group_client, group_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+        hub_tok_proxy
+            .create_buffer_collection_token_group(
+                fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                    group_request: Some(group_server),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let group_proxy = group_client.into_proxy();
+        if opt_in_group {
+            let (grp_ep_c, grp_ep_s) = zx::EventPair::create();
+            participant_eps.push(grp_ep_c);
+            group_proxy
+                .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                    server_end: Some(grp_ep_s),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let (c0_tok_client, c0_tok_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        group_proxy
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c0_tok_server),
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                ..Default::default()
+            })
+            .unwrap();
+        let (c1_tok_client, c1_tok_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        group_proxy
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c1_tok_server),
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                ..Default::default()
+            })
+            .unwrap();
+        group_proxy.all_children_present().unwrap();
+        group_proxy.sync().await.unwrap();
+        hub_tok_proxy.release().unwrap();
+        drop(hub_tok_proxy);
+
+        let c0_coll = bind_v2_token(host_dyn, c0_tok_client);
+        let (c0_ep_c, c0_ep_s) = zx::EventPair::create();
+        participant_eps.push(c0_ep_c);
+        c0_coll
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(c0_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+        c0_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(size_independent_participant_constraints(
+                    256,
+                    Some(128),
+                    Some(128),
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        c0_coll.release().unwrap();
+        drop(c0_coll);
+
+        let c1_tok_proxy = c1_tok_client.into_proxy();
+        if opt_in_fallback_child {
+            let (c1_ep_c, c1_ep_s) = zx::EventPair::create();
+            participant_eps.push(c1_ep_c);
+            c1_tok_proxy
+                .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                    server_end: Some(c1_ep_s),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        c1_tok_proxy.release().unwrap();
+        drop(c1_tok_proxy);
+        group_proxy.release().unwrap();
+        drop(group_proxy);
+
+        let init_coll = bind_v2_token(host_dyn, tok_proxy.into_client_end().unwrap());
+        init_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        init_coll.wait_for_all_buffers_allocated().await.unwrap().expect("group learn ok");
+        (oplock_client, participant_eps)
+    }
+
+    async fn reuse_oplock_zero_sync(
+        host_dyn: &Rc<RefCell<dyn SysmemHost>>,
+        oplock_client: ClientEnd<fsysmem2::ConstraintsOplockMarker>,
+        width: u32,
+        height: u32,
+    ) -> (
+        ClientEnd<fsysmem2::ConstraintsOplockMarker>,
+        Result<fsysmem2::BufferCollectionInfo, fsysmem2::Error>,
+    ) {
+        let oplock_proxy = oplock_client.into_proxy();
+        let (next_client, next_server) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        oplock_proxy
+            .duplicate(fsysmem2::ConstraintsOplockDuplicateRequest {
+                oplock_request: Some(next_server),
+                ..Default::default()
+            })
+            .unwrap();
+        let transfer_client = oplock_proxy.into_client_end().unwrap();
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(host_dyn), tok_server, None);
+        let coll = bind_v2_token(host_dyn, tok_client);
+        coll.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+            oplock: Some(transfer_client),
+            ..Default::default()
+        })
+        .unwrap();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(
+                1,
+                fimages2::PixelFormat::R8G8B8A8,
+                width,
+                height,
+            )),
+            ..Default::default()
+        })
+        .unwrap();
+        let res = coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .expect("FIDL call succeeded")
+            .map(|resp| resp.buffer_collection_info.unwrap());
+        (next_client, res)
+    }
+
+    #[fuchsia::test]
+    async fn oplock_basic_learn_and_zero_sync_reuse() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (oplock_client, part_ep_client) = learn_single_participant_oplock(
+            &host_dyn,
+            1,
+            size_independent_participant_constraints(256, None, None),
+        )
+        .await;
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 1);
+
+        // Zero-Sync() reuse with 128x128.
+        let (oplock1_client, res1) =
+            reuse_oplock_zero_sync(&host_dyn, oplock_client, 128, 128).await;
+        let s1 = res1.expect("cached alloc 1 succeeded").settings.unwrap();
+        assert_eq!(s1.image_format_constraints.as_ref().unwrap().bytes_per_row_divisor, Some(256));
+        assert_eq!(
+            s1.image_format_constraints.as_ref().unwrap().min_size,
+            Some(fmath::SizeU { width: 128, height: 128 })
+        );
+        assert!(s1.buffer_settings.as_ref().unwrap().size_bytes.unwrap() >= 128 * 4 * 128);
+
+        // Second reuse with 32x32.
+        let (oplock2_client, res2) =
+            reuse_oplock_zero_sync(&host_dyn, oplock1_client, 32, 32).await;
+        assert_eq!(
+            res2.expect("cached alloc 2 succeeded")
+                .settings
+                .unwrap()
+                .image_format_constraints
+                .unwrap()
+                .bytes_per_row_divisor,
+            Some(256)
+        );
+
+        drop((oplock2_client, part_ep_client));
+    }
+
+    #[fuchsia::test]
+    async fn oplock_participant_close_revokes_synchronously() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (oplock_client, part_ep_client) = learn_single_participant_oplock(
+            &host_dyn,
+            1,
+            size_independent_participant_constraints(256, None, None),
+        )
+        .await;
+
+        // Multi-initiator invalidation: Duplicate() + Sync().await BEFORE dropping
+        // participant so both channels are registered and observe synchronous PEER_CLOSED.
+        let oplock_proxy = oplock_client.into_proxy();
+        let (oplock1_client, oplock1_server) =
+            create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        oplock_proxy
+            .duplicate(fsysmem2::ConstraintsOplockDuplicateRequest {
+                oplock_request: Some(oplock1_server),
+                ..Default::default()
+            })
+            .unwrap();
+        oplock_proxy.sync().await.unwrap();
+        let oplock0_client = oplock_proxy.into_client_end().unwrap();
+
+        // Drain AttachCachedSubtree() into attached_oplocks BEFORE dropping participant so
+        // sweep_and_check_active() is guaranteed to run on maybe_allocate().
+        let (tok2_client, tok2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok2_server, None);
+        let coll2 = bind_v2_token(&host_dyn, tok2_client);
+        coll2
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(oplock0_client),
+                ..Default::default()
+            })
+            .unwrap();
+        coll2.sync().await.unwrap();
+        for _ in 0..64 {
+            if lbc2.borrow().pending_cached_subtree_count == 0 {
+                break;
+            }
+            yield_now().await;
+        }
+        assert_eq!(lbc2.borrow().pending_cached_subtree_count, 0);
+        assert_eq!(lbc2.borrow().attached_oplocks.len(), 1);
+
+        // Close participant eventpair and immediately trigger allocation without yielding.
+        drop(part_ep_client);
+        coll2
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Must deliver exact Ok(Err(OplockInvalidated)) reliably.
+        let err = coll2.wait_for_all_buffers_allocated().await;
+        assert!(
+            matches!(err, Ok(Err(fsysmem2::Error::OplockInvalidated))),
+            "expected exact Ok(Err(OplockInvalidated)), got {err:?}"
+        );
+        // CheckAllBuffersAllocated() must also return OplockInvalidated while channel stays open.
+        assert_eq!(
+            coll2.check_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+        // Initiator duplicate channel must already observe non-blocking PEER_CLOSED.
+        assert_eq!(
+            oplock1_client
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 0);
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_koid_count(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn oplock_token_group_full_subtree_and_fallback_child() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (oplock_client, participant_eps) = learn_token_group_oplock(
+            &host_dyn, /*opt_in_group=*/ true, /*opt_in_fallback=*/ true,
+        )
+        .await;
+
+        // First reuse: 64x64 with pipelined Duplicate() -> child 0 preferred (divisor 256).
+        let (oplock1_client, res_64) =
+            reuse_oplock_zero_sync(&host_dyn, oplock_client, 64, 64).await;
+        assert_eq!(
+            res_64
+                .expect("64x64 reuse succeeded")
+                .settings
+                .unwrap()
+                .image_format_constraints
+                .unwrap()
+                .bytes_per_row_divisor,
+            Some(256)
+        );
+
+        // Final one-shot 256x256 reuse (exceeds child 0's 128x128 max_size) -> falls back to
+        // child 1 (divisor 4) and closes all participant handles & zeros registry counts.
+        let (tok2_client, tok2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok2_server, None);
+        let coll2 = bind_v2_token(&host_dyn, tok2_client);
+        coll2
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(oplock1_client),
+                ..Default::default()
+            })
+            .unwrap();
+        coll2
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    256,
+                    256,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        let bci2 = coll2
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("cached TokenGroup fallback to child 1 succeeded")
+            .buffer_collection_info
+            .unwrap();
+        assert_eq!(
+            bci2.settings.unwrap().image_format_constraints.unwrap().bytes_per_row_divisor,
+            Some(4)
+        );
+        for ep in &participant_eps {
+            assert_eq!(
+                ep.wait_one(
+                    zx::Signals::EVENTPAIR_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE_PAST
+                )
+                .to_result(),
+                Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+            );
+        }
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 0);
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_koid_count(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn oplock_token_group_rejected_when_group_or_fallback_child_does_not_opt_in() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // 1. Omitting opt-in on fallback child rejects oplock synchronously.
+        let (oplock1, eps1) = learn_token_group_oplock(
+            &host_dyn, /*opt_in_group=*/ true, /*opt_in_fallback=*/ false,
+        )
+        .await;
+        assert_eq!(
+            oplock1
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        for ep in &eps1 {
+            assert_eq!(
+                ep.wait_one(
+                    zx::Signals::EVENTPAIR_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE_PAST
+                )
+                .to_result(),
+                Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+            );
+        }
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 0);
+
+        // 2. Omitting opt-in on TokenGroup itself rejects oplock synchronously.
+        let (oplock2, eps2) = learn_token_group_oplock(
+            &host_dyn, /*opt_in_group=*/ false, /*opt_in_fallback=*/ true,
+        )
+        .await;
+        assert_eq!(
+            oplock2
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        for ep in &eps2 {
+            assert_eq!(
+                ep.wait_one(
+                    zx::Signals::EVENTPAIR_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE_PAST
+                )
+                .to_result(),
+                Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+            );
+        }
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn oplock_rejected_synchronously_when_min_size_bytes_set_with_image_format_constraints() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let mut bad_constraints = size_independent_participant_constraints(256, None, None);
+        bad_constraints.buffer_memory_constraints.as_mut().unwrap().min_size_bytes = Some(4096);
+        let (oplock_client, part_ep_client) =
+            learn_single_participant_oplock(&host_dyn, 1, bad_constraints).await;
+
+        // Non-blocking PEER_CLOSED must already be asserted right after
+        // wait_for_all_buffers_allocated() returns.
+        assert_eq!(
+            oplock_client
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        assert_eq!(
+            part_ep_client
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn oplock_eviction_caps_per_allocator_and_global_lru() {
+        let fake_host = FakeSysmemHost::new();
+        // Per-allocator cap = 2, global cap = 3.
+        fake_host.borrow_mut().oplock_registry = Rc::new(RefCell::new(OplockRegistry::new(2, 3)));
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let c = size_independent_participant_constraints(256, None, None);
+        let (o_a1, p_a1) = learn_single_participant_oplock(&host_dyn, 100, c.clone()).await;
+        let (o_a2, p_a2) = learn_single_participant_oplock(&host_dyn, 100, c.clone()).await;
+
+        // Reuse o_a1 BEFORE learning o_a3 so o_a2 becomes LRU and is evicted instead of o_a1.
+        let (o_a1, res) = reuse_oplock_zero_sync(&host_dyn, o_a1, 64, 64).await;
+        assert!(res.is_ok());
+
+        let (o_a3, p_a3) = learn_single_participant_oplock(&host_dyn, 100, c.clone()).await;
+        assert_eq!(
+            o_a2.channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        assert_eq!(
+            p_a2.wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert_eq!(
+            o_a1.channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 2);
+
+        // Allocator 200 learns 2 oplocks -> global cap (3) evicts o_a1 (now LRU globally).
+        let (_o_b1, _p_b1) = learn_single_participant_oplock(&host_dyn, 200, c.clone()).await;
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 3);
+        let (_o_b2, _p_b2) = learn_single_participant_oplock(&host_dyn, 200, c).await;
+        assert_eq!(
+            o_a1.channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        assert_eq!(
+            p_a1.wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 3);
+        assert_eq!(
+            o_a3.channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        drop((o_a3, p_a3));
+    }
+
+    #[fuchsia::test]
+    async fn oplock_error_delivery_koid_miss_speculative_and_two_v2_collections() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // 1. Koid-miss (unknown oplock) with pipelined SetConstraints + WaitForAllBuffersAllocated.
+        let (fake_oplock_c, _fake_oplock_s) =
+            create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_s, None);
+        let coll = bind_v2_token(&host_dyn, tok_c);
+        coll.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+            oplock: Some(fake_oplock_c),
+            ..Default::default()
+        })
+        .unwrap();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            coll.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+        assert_eq!(
+            coll.check_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+
+        // 2. Attaching a still-Speculative oplock fails attacher without invalidating learning oplock.
+        let (ltok_c, ltok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc_learn = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), ltok_s, None);
+        let ltok_proxy = ltok_c.into_proxy();
+        let (lpart_c, lpart_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        ltok_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(lpart_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let lpart_proxy = lpart_c.into_proxy();
+        let (spec_c, spec_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        lpart_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(spec_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        ltok_proxy.sync().await.unwrap();
+        let spec_proxy = spec_c.into_proxy();
+        let (spec_dup_c, spec_dup_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        spec_proxy
+            .duplicate(fsysmem2::ConstraintsOplockDuplicateRequest {
+                oplock_request: Some(spec_dup_s),
+                ..Default::default()
+            })
+            .unwrap();
+        spec_proxy.sync().await.unwrap();
+
+        let (att_tok_c, att_tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc_att = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), att_tok_s, None);
+        let att_coll = bind_v2_token(&host_dyn, att_tok_c);
+        att_coll
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(spec_dup_c),
+                ..Default::default()
+            })
+            .unwrap();
+        att_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            att_coll.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+        // Learning oplock must still be open!
+        assert_eq!(
+            spec_proxy
+                .as_channel()
+                .as_ref()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+
+        // 3. Two V2 collections on an OplockInvalidated collection: dropping A does not kill B.
+        let (t2_c, t2_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t2_s, None);
+        let t2_proxy = t2_c.into_proxy();
+        let (t2b_c, t2b_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        t2_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(t2b_s),
+                ..Default::default()
+            })
+            .unwrap();
+        t2_proxy.sync().await.unwrap();
+        let coll_a = bind_v2_token(&host_dyn, t2_proxy.into_client_end().unwrap());
+        let coll_b = bind_v2_token(&host_dyn, t2b_c);
+        let (bad_op_c, _bad_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        coll_a
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(bad_op_c),
+                ..Default::default()
+            })
+            .unwrap();
+        coll_a
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        coll_b
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            coll_a.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+        // Drop coll_a without Release(); coll_b must still receive OplockInvalidated!
+        drop(coll_a);
+        assert_eq!(
+            coll_b.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn oplock_failed_learning_closes_synchronously_and_must_match_vmo_rejected() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // 1. Failed learning allocation closes speculative oplock BEFORE Wait replies.
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_s, None);
+        let tok_proxy = tok_c.into_proxy();
+        let (op_c, op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        tok_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let coll = bind_v2_token(&host_dyn, tok_proxy.into_client_end().unwrap());
+        let (_ep_c, ep_s) = zx::EventPair::create();
+        coll.opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+            server_end: Some(ep_s),
+            ..Default::default()
+        })
+        .unwrap();
+        // Empty constraints -> ConstraintsIntersectionEmpty failure.
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest::default()).unwrap();
+        let res = coll.wait_for_all_buffers_allocated().await;
+        assert!(res.is_err() || matches!(res, Ok(Err(_))));
+        assert_eq!(
+            op_c.channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 0);
+
+        // 2. Opted-in participant passing must_match_vmo rejects oplock.
+        let (src_tok_c, src_tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _src_lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), src_tok_s, None);
+        let src_coll = bind_v2_token(&host_dyn, src_tok_c);
+        src_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        let src_vmo = src_coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .unwrap()
+            .buffer_collection_info
+            .unwrap()
+            .buffers
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .vmo
+            .unwrap();
+
+        let (t_c, t_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t_s, None);
+        let t_proxy = t_c.into_proxy();
+        let (p_c, p_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        t_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(p_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let p_proxy = p_c.into_proxy();
+        let (mm_op_c, mm_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        p_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(mm_op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        t_proxy.sync().await.unwrap();
+        let ic = bind_v2_token(&host_dyn, t_proxy.into_client_end().unwrap());
+        let pc = bind_v2_token(&host_dyn, p_proxy.into_client_end().unwrap());
+        let (mm_ep_c, mm_ep_s) = zx::EventPair::create();
+        pc.opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+            server_end: Some(mm_ep_s),
+            ..Default::default()
+        })
+        .unwrap();
+        pc.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            must_match_vmo: Some(src_vmo),
+            ..Default::default()
+        })
+        .unwrap();
+        pc.release().unwrap();
+        ic.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+        ic.wait_for_all_buffers_allocated().await.unwrap().expect("alloc with must_match_vmo ok");
+        assert_eq!(
+            mm_op_c
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        assert_eq!(
+            mm_ep_c
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn oplock_per_id_opt_in_and_nested_ordering_and_caps() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // 1. Node opts into outer oplock, then attaches inner oplock -> inner must NOT activate.
+        let (t1_c, t1_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc1 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t1_s, None);
+        let t1_proxy = t1_c.into_proxy();
+        let (outer_c, outer_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        t1_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(outer_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (ep1_c, ep1_s) = zx::EventPair::create();
+        t1_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(ep1_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let (inner_c, inner_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        t1_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(inner_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Verify `inner_c` was already closed when `attach_speculative_oplock` saw
+        // `has_any_oplock_opt_in()`.
+        t1_proxy.sync().await.unwrap();
+        assert_eq!(
+            inner_c
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        drop((t1_proxy, outer_c, ep1_c));
+
+        // 2. Ancestor attaches oplock AFTER child already created -> closed immediately.
+        let (t2_c, t2_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t2_s, None);
+        let t2_proxy = t2_c.into_proxy();
+        let (child_c, child_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        t2_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(child_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let (late_op_c, late_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        t2_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(late_op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        t2_proxy.sync().await.unwrap();
+        assert_eq!(
+            late_op_c
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        drop((t2_proxy, child_c));
+
+        // 3. Per-collection cap on AttachCachedSubtree (MAX_COUNT_DUPLICATES) fails with ProtocolDeviation.
+        let (t3_c, t3_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc3 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t3_s, None);
+        let c3 = bind_v2_token(&host_dyn, t3_c);
+        // AttachNodeTracking eventpair to verify the channel closes before the eventpair.
+        let (track_c, track_s) = zx::EventPair::create();
+        c3.attach_node_tracking(fsysmem2::NodeAttachNodeTrackingRequest {
+            server_end: Some(track_s),
+            ..Default::default()
+        })
+        .unwrap();
+        for _ in 0..=fsysmem2::MAX_COUNT_DUPLICATES {
+            let (dummy_c, _dummy_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+            let _ =
+                c3.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                    oplock: Some(dummy_c),
+                    ..Default::default()
+                });
+        }
+        fasync::OnSignals::new(&track_c, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+        // Invariant: BufferCollection channel MUST already be closed by the time AttachNodeTracking fires.
+        let sigs = c3
+            .as_channel()
+            .as_ref()
+            .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+            .to_result()
+            .expect("c3 channel peer closed");
+        assert!(sigs.contains(zx::Signals::CHANNEL_PEER_CLOSED));
+    }
+
+    #[fuchsia::test]
+    async fn oplock_attach_token_isolation_and_secure_mem_retry_and_composition() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (op1, ep1) = learn_single_participant_oplock(
+            &host_dyn,
+            1,
+            size_independent_participant_constraints(256, None, None),
+        )
+        .await;
+        // 192 is not a divisor of 256, so lcm(256, 192, 64) = 768 proves op2 is not masked by op1.
+        let (op2, ep2) = learn_single_participant_oplock(
+            &host_dyn,
+            1,
+            size_independent_participant_constraints(192, None, None),
+        )
+        .await;
+
+        // 1. Pre-allocation AttachToken() calling AttachCachedSubtree() fails only AttachToken().
+        let (t1_c, t1_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc1 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t1_s, None);
+        let c1 = bind_v2_token(&host_dyn, t1_c);
+        let (at_tok_c, at_tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        c1.attach_token(fsysmem2::BufferCollectionAttachTokenRequest {
+            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+            token_request: Some(at_tok_s),
+            ..Default::default()
+        })
+        .unwrap();
+        c1.sync().await.unwrap();
+        // Speculative oplock on AttachToken() is dropped.
+        let at_tok_proxy = at_tok_c.into_proxy();
+        let (at_spec_c, at_spec_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        at_tok_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(at_spec_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        at_tok_proxy.sync().await.unwrap();
+        assert_eq!(
+            at_spec_c
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        // AttachCachedSubtree() on AttachToken() fails ONLY the AttachToken(), not root c1.
+        let at_coll = bind_v2_token(&host_dyn, at_tok_proxy.into_client_end().unwrap());
+        let (bad_op_c, _bad_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        at_coll
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(bad_op_c),
+                ..Default::default()
+            })
+            .unwrap();
+        fasync::OnSignals::new(at_coll.as_channel(), zx::Signals::CHANNEL_PEER_CLOSED)
+            .await
+            .unwrap();
+        // Root collection c1 still allocates cleanly!
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+        c1.wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("root alloc unaffected by AttachToken");
+
+        // 2. Composing two AttachCachedSubtree() calls + live Duplicate() arriving after drain +
+        //    post-allocation AttachCachedSubtree() rejection + late AttachToken() enforcing cached
+        //    constraints.
+        let (t2_c, t2_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t2_s, None);
+        let t2_proxy = t2_c.into_proxy();
+        let (live_dup_c, live_dup_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        t2_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(live_dup_s),
+                ..Default::default()
+            })
+            .unwrap();
+        t2_proxy.sync().await.unwrap();
+        let c2 = bind_v2_token(&host_dyn, t2_proxy.into_client_end().unwrap());
+        c2.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+            oplock: Some(op1),
+            ..Default::default()
+        })
+        .unwrap();
+        c2.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+            oplock: Some(op2),
+            ..Default::default()
+        })
+        .unwrap();
+        c2.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+        // Drain completes before live_dup sets constraints (!all_live_ready deferral).
+        c2.sync().await.unwrap();
+        for _ in 0..64 {
+            if lbc2.borrow().pending_cached_subtree_count == 0 {
+                break;
+            }
+            yield_now().await;
+        }
+        assert_eq!(lbc2.borrow().pending_cached_subtree_count, 0);
+        assert_eq!(lbc2.borrow().attached_oplocks.len(), 2);
+        let live_coll = bind_v2_token(&host_dyn, live_dup_c);
+        live_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(size_independent_participant_constraints(64, None, None)),
+                ..Default::default()
+            })
+            .unwrap();
+        let bci = c2
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("composed alloc succeeded")
+            .buffer_collection_info
+            .unwrap();
+        assert_eq!(
+            bci.settings.unwrap().image_format_constraints.unwrap().bytes_per_row_divisor,
+            Some(768)
+        );
+        // Late AttachToken() enforces spliced cached constraints (768 bytes/row > max 512).
+        let (late_tok_c, late_tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        c2.attach_token(fsysmem2::BufferCollectionAttachTokenRequest {
+            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+            token_request: Some(late_tok_s),
+            ..Default::default()
+        })
+        .unwrap();
+        c2.sync().await.unwrap();
+        let late_coll = bind_v2_token(&host_dyn, late_tok_c);
+        let mut bad_late = size_independent_participant_constraints(64, None, None);
+        bad_late.image_format_constraints.as_mut().unwrap()[0].max_bytes_per_row = Some(512);
+        late_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(bad_late),
+                ..Default::default()
+            })
+            .unwrap();
+        fasync::OnSignals::new(late_coll.as_channel(), zx::Signals::CHANNEL_PEER_CLOSED)
+            .await
+            .unwrap();
+        // Post-allocation AttachCachedSubtree() is rejected.
+        let (post_op_c, _post_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        c2.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+            oplock: Some(post_op_c),
+            ..Default::default()
+        })
+        .unwrap();
+        fasync::OnSignals::new(c2.as_channel(), zx::Signals::CHANNEL_PEER_CLOSED).await.unwrap();
+        drop((ep1, ep2, live_coll));
+
+        // 3. secure_mem_ready = false, revoke participant while waiting for RegisterSecureMem().
+        let mut secure_part = size_independent_participant_constraints(256, None, None);
+        secure_part.buffer_memory_constraints.as_mut().unwrap().inaccessible_domain_supported =
+            Some(true);
+        let (sec_op, sec_ep) = learn_single_participant_oplock(&host_dyn, 1, secure_part).await;
+        fake_host.borrow_mut().secure_mem_ready = false;
+        fake_host.borrow_mut().was_secure_mem_ready = false;
+
+        let (ts_c, ts_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let sec_lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), ts_s, None);
+        let sec_coll = bind_v2_token(&host_dyn, ts_c);
+        sec_coll
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(sec_op),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut sec_init = basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        sec_init.buffer_memory_constraints.as_mut().unwrap().secure_required = Some(true);
+        sec_init.buffer_memory_constraints.as_mut().unwrap().inaccessible_domain_supported =
+            Some(true);
+        sec_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(sec_init),
+                ..Default::default()
+            })
+            .unwrap();
+        sec_coll.sync().await.unwrap();
+        for _ in 0..64 {
+            if sec_lbc.borrow().waiting_for_secure_allocators_ready {
+                break;
+            }
+            yield_now().await;
+        }
+        assert_eq!(sec_lbc.borrow().pending_cached_subtree_count, 0);
+        assert!(sec_lbc.borrow().cached_subtrees_spliced);
+        assert!(sec_lbc.borrow().waiting_for_secure_allocators_ready);
+        assert_eq!(sec_lbc.borrow().spliced_oplocks.len(), 1);
+        // Revoke participant while waiting for RegisterSecureMem().
+        drop(sec_ep);
+        fake_host.borrow_mut().secure_mem_ready = true;
+        fake_host.borrow_mut().was_secure_mem_ready = true;
+        LogicalBufferCollection::maybe_allocate(&sec_lbc);
+        assert_eq!(
+            sec_coll.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn oplock_pending_vmo_commit_guards_and_group_snapshot() {
+        // FakeSysmemHost with eager_commit_non_cpu_gfx + hold_vmo_commits enabled.
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        fake_host.borrow_mut().hold_vmo_commits = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_s, None);
+        let tok_proxy = tok_c.into_proxy();
+        let (hub_c, hub_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(hub_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let hub_proxy = hub_c.into_proxy();
+        let (op_c, op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        hub_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        tok_proxy.sync().await.unwrap();
+
+        let (hub_ep_c, hub_ep_s) = zx::EventPair::create();
+        hub_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(hub_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let (grp_c, grp_s) = create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+        hub_proxy
+            .create_buffer_collection_token_group(
+                fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                    group_request: Some(grp_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let grp_proxy = grp_c.into_proxy();
+        let (grp_ep_c, grp_ep_s) = zx::EventPair::create();
+        grp_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(grp_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let (c0_c, c0_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        grp_proxy
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c0_s),
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                ..Default::default()
+            })
+            .unwrap();
+        let (c1_c, c1_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        grp_proxy
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c1_s),
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                ..Default::default()
+            })
+            .unwrap();
+        grp_proxy.all_children_present().unwrap();
+        grp_proxy.sync().await.unwrap();
+        hub_proxy.release().unwrap();
+        drop(hub_proxy);
+
+        let c0_coll = bind_v2_token(&host_dyn, c0_c);
+        let (c0_ep_c, c0_ep_s) = zx::EventPair::create();
+        c0_coll
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(c0_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+        c0_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(size_independent_participant_constraints(
+                    256,
+                    Some(128),
+                    Some(128),
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        c0_coll.release().unwrap();
+
+        let c1_proxy = c1_c.into_proxy();
+        let (c1_ep_c, c1_ep_s) = zx::EventPair::create();
+        c1_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(c1_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+        // Bind child 1 as a collection with size-independent constraints so it is ready.
+        let c1_coll = bind_v2_token(&host_dyn, c1_proxy.into_client_end().unwrap());
+        c1_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(size_independent_participant_constraints(64, None, None)),
+                ..Default::default()
+            })
+            .unwrap();
+        grp_proxy.release().unwrap();
+
+        let init_coll = bind_v2_token(&host_dyn, tok_proxy.into_client_end().unwrap());
+        let mut init_constraints =
+            basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        init_constraints.usage = Some(fsysmem2::BufferUsage {
+            display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        init_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(init_constraints),
+                ..Default::default()
+            })
+            .unwrap();
+        init_coll.sync().await.unwrap();
+        assert!(lbc.borrow().pending_vmo_commit.is_some());
+
+        // Close unselected child 1 mid-commit -> pre-computed snapshot must preserve full group.
+        drop(c1_coll);
+        // Release held VMO commits so allocation completes.
+        fake_host.borrow_mut().release_held_vmo_commits();
+        init_coll.wait_for_all_buffers_allocated().await.unwrap().expect("eager commit alloc ok");
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 1);
+        assert_eq!(
+            op_c.channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        drop((hub_ep_c, grp_ep_c, c0_ep_c, c1_ep_c, op_c));
+    }
+
+    #[fuchsia::test]
+    async fn oplock_repeated_opt_in_with_distinct_eventpair_is_noop() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_s, None);
+        let tok_proxy = tok_c.into_proxy();
+
+        let (p_tok_c, p_tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(p_tok_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let (op_c, op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        let p_tok_proxy = p_tok_c.into_proxy();
+        p_tok_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // First opt-in with ep1.
+        let (ep1_c, ep1_s) = zx::EventPair::create();
+        p_tok_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(ep1_s),
+                ..Default::default()
+            })
+            .unwrap();
+        // Second opt-in on the same node with a distinct eventpair ep2 must be a harmless no-op
+        // that drops ep2_s immediately without attaching a second watcher.
+        let (ep2_c, ep2_s) = zx::EventPair::create();
+        p_tok_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(ep2_s),
+                ..Default::default()
+            })
+            .unwrap();
+        p_tok_proxy.sync().await.unwrap();
+
+        // ep2's server end was dropped immediately; closing ep2_c must NOT invalidate the oplock.
+        assert_eq!(
+            ep2_c
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        drop(ep2_c);
+
+        let p_coll = bind_v2_token(&host_dyn, p_tok_proxy.into_client_end().unwrap());
+        p_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(size_independent_participant_constraints(64, None, None)),
+                ..Default::default()
+            })
+            .unwrap();
+        let init_coll = bind_v2_token(&host_dyn, tok_proxy.into_client_end().unwrap());
+        init_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        init_coll.wait_for_all_buffers_allocated().await.unwrap().expect("alloc ok");
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 1);
+        assert_eq!(
+            op_c.channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        drop((ep1_c, op_c, p_coll, init_coll));
+    }
+
+    #[fuchsia::test]
+    async fn oplock_invalidated_orphans_strong_non_v2_node_without_leaking_strong_count() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_s, None);
+        let tok_proxy = tok_c.into_proxy();
+
+        // Create a live strong non-V2 `TokenGroup` node alongside the V2 initiator collection.
+        let (grp_c, grp_s) = create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+        tok_proxy
+            .create_buffer_collection_token_group(
+                fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                    group_request: Some(grp_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let grp_proxy = grp_c.into_proxy();
+        let (child_c, child_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        grp_proxy
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(child_s),
+                ..Default::default()
+            })
+            .unwrap();
+        // Release the group's child so the group is ready, while keeping `grp_proxy` open (a live
+        // strong non-V2 `TokenGroup` node) when `OplockInvalidated` fires.
+        child_c.into_proxy().release().unwrap();
+        grp_proxy.all_children_present().unwrap();
+        grp_proxy.sync().await.unwrap();
+
+        let init_coll = bind_v2_token(&host_dyn, tok_proxy.into_client_end().unwrap());
+        // Attach an unknown oplock to trigger `OplockInvalidated`.
+        let (bad_op_c, _bad_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        init_coll
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(bad_op_c),
+                ..Default::default()
+            })
+            .unwrap();
+        init_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let err = init_coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect_err("expected OplockInvalidated");
+        assert_eq!(err, fsysmem2::Error::OplockInvalidated);
+
+        let (track_c, track_s) = zx::EventPair::create();
+        init_coll
+            .attach_node_tracking(fsysmem2::NodeAttachNodeTrackingRequest {
+                server_end: Some(track_s),
+                ..Default::default()
+            })
+            .unwrap();
+        // `grp_proxy` was orphaned and marked weak; only `init_coll` remains strong (count == 1).
+        assert_eq!(lbc.borrow().tree.strong_node_count(), 1);
+        drop(init_coll);
+        // Wait for `init_coll`'s node to be torn down; `strong_node_count` must reach 0 (no leak
+        // from the orphaned group).
+        fasync::OnSignals::new(&track_c, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+        assert_eq!(lbc.borrow().tree.strong_node_count(), 0);
+        drop(grp_proxy);
+    }
+
+    #[fuchsia::test]
+    async fn oplock_invalidated_keeps_weak_v2_sibling_open_when_strong_closes() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_s, None);
+        let tok_proxy = tok_c.into_proxy();
+        let (weak_tok_c, weak_tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(weak_tok_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let weak_tok = weak_tok_c.into_proxy();
+        weak_tok.set_weak().unwrap();
+        weak_tok
+            .set_weak_ok(fsysmem2::NodeSetWeakOkRequest {
+                for_child_nodes_also: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        weak_tok.sync().await.unwrap();
+
+        let strong_coll = bind_v2_token(&host_dyn, tok_proxy.into_client_end().unwrap());
+        let weak_coll = bind_v2_token(&host_dyn, weak_tok.into_client_end().unwrap());
+        let (bad_op_c, _bad_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        strong_coll
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(bad_op_c),
+                ..Default::default()
+            })
+            .unwrap();
+        strong_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        weak_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(size_independent_participant_constraints(64, None, None)),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let capture = TestLogCapture::start();
+
+        assert_eq!(
+            strong_coll.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+        // Drop the sole strong V2 collection without Release() and let on_strong_node_count_zero run.
+        drop(strong_coll);
+        for _ in 0..64 {
+            if lbc.borrow().tree.strong_node_count() == 0 {
+                break;
+            }
+            yield_now().await;
+        }
+        yield_now().await;
+        assert_eq!(lbc.borrow().tree.strong_node_count(), 0);
+        // The surviving weak V2 sibling must still observe OplockInvalidated cleanly.
+        assert_eq!(
+            weak_coll.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+        let (track_c, track_s) = zx::EventPair::create();
+        weak_coll
+            .attach_node_tracking(fsysmem2::NodeAttachNodeTrackingRequest {
+                server_end: Some(track_s),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(weak_coll);
+        fasync::OnSignals::new(&track_c, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+
+        // Normal OplockInvalidated fallback teardown must not emit any log::Level::Error.
+        let logs = capture.take();
+        assert!(
+            !logs.iter().any(|(lvl, _)| *lvl == log::Level::Error),
+            "unexpected Error logs during OplockInvalidated teardown: {logs:?}"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn oplock_invalidated_deep_orphaned_chain_does_not_overflow_stack() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_s, None);
+        let coll = bind_v2_token(&host_dyn, tok_c);
+
+        // Build a 5,000-node deep chain of ready Orphaned nodes under root directly in NodeTree,
+        // then trigger AttachCachedSubtree() with an unknown oplock (setting oplock_attach_failed)
+        // and verify maybe_allocate() completes without stack overflow and fails with
+        // Error::OplockInvalidated.
+        {
+            let mut lbc_b = lbc.borrow_mut();
+            let mut parent_id = lbc_b.tree.root().expect("root exists");
+            for _ in 0..5000 {
+                parent_id = lbc_b.tree.new_weak_orphaned_child(
+                    parent_id,
+                    crate::node_properties::LogicalNodeType::Collection,
+                    ClientDebugInfo::default(),
+                    None,
+                );
+            }
+        }
+
+        let (bad_op_c, _bad_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        coll.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+            oplock: Some(bad_op_c),
+            ..Default::default()
+        })
+        .unwrap();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(
+            coll.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn oplock_cross_kind_reuse_fails_with_oplock_invalidated() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // 1. Learn a raw-collection oplock with min_size_bytes > 1 (allowed on raw collections).
+        let (raw_t_c, raw_t_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc_raw = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), raw_t_s, None);
+        let raw_t_proxy = raw_t_c.into_proxy();
+        let (raw_sub_c, raw_sub_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        raw_t_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(raw_sub_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let raw_sub = raw_sub_c.into_proxy();
+        let (raw_op_c, raw_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        raw_sub
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(raw_op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_raw_rev_c, raw_rev_s) = zx::EventPair::create();
+        raw_sub
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(raw_rev_s),
+                ..Default::default()
+            })
+            .unwrap();
+        raw_sub.sync().await.unwrap();
+        let raw_init_coll = bind_v2_token(&host_dyn, raw_t_proxy.into_client_end().unwrap());
+        let raw_sub_coll = bind_v2_token(&host_dyn, raw_sub.into_client_end().unwrap());
+        raw_init_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(4096),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        raw_sub_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(65536),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let raw_res = raw_init_coll.wait_for_all_buffers_allocated().await.unwrap();
+        assert!(raw_res.is_ok(), "raw learning allocation failed: {raw_res:?}");
+
+        // Attaching that raw-learned oplock to an image collection must fail with
+        // Error::OplockInvalidated rather than splicing min_size_bytes = 65536 into an image.
+        let (img_t_c, img_t_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc_img = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), img_t_s, None);
+        let img_coll = bind_v2_token(&host_dyn, img_t_c);
+        img_coll
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(raw_op_c),
+                ..Default::default()
+            })
+            .unwrap();
+        img_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            img_coll.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+
+        // 2. Learn an image-collection oplock whose participant omits local IFCs, then attach it
+        //    to a raw collection -> must also fail with Error::OplockInvalidated.
+        let (img2_t_c, img2_t_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc_img2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), img2_t_s, None);
+        let img2_t_proxy = img2_t_c.into_proxy();
+        let (img2_sub_c, img2_sub_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        img2_t_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(img2_sub_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let img2_sub = img2_sub_c.into_proxy();
+        let (img_op_c, img_op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        img2_sub
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(img_op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_img_rev_c, img_rev_s) = zx::EventPair::create();
+        img2_sub
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(img_rev_s),
+                ..Default::default()
+            })
+            .unwrap();
+        img2_sub.sync().await.unwrap();
+        let img2_init_coll = bind_v2_token(&host_dyn, img2_t_proxy.into_client_end().unwrap());
+        let img2_sub_coll = bind_v2_token(&host_dyn, img2_sub.into_client_end().unwrap());
+        img2_init_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::R8G8B8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        img2_sub_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let img2_res = img2_init_coll.wait_for_all_buffers_allocated().await.unwrap();
+        assert!(img2_res.is_ok(), "image learning allocation failed: {img2_res:?}");
+
+        let (raw2_t_c, raw2_t_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc_raw2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), raw2_t_s, None);
+        let raw2_coll = bind_v2_token(&host_dyn, raw2_t_c);
+        raw2_coll
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(img_op_c),
+                ..Default::default()
+            })
+            .unwrap();
+        raw2_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(4096),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            raw2_coll.wait_for_all_buffers_allocated().await.unwrap(),
+            Err(fsysmem2::Error::OplockInvalidated)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn oplock_attach_cached_subtree_preserves_call_order_with_pipelined_duplicate() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        async fn learn_preferred_format_group_oplock(
+            host_dyn: &Rc<RefCell<dyn SysmemHost>>,
+            pixel_format: fimages2::PixelFormat,
+            bytes_per_row_divisor: u32,
+        ) -> (ClientEnd<fsysmem2::ConstraintsOplockMarker>, Vec<zx::EventPair>) {
+            let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            let _lbc = LogicalBufferCollection::create_v2(Rc::clone(host_dyn), tok_s, None);
+            let tok_proxy = tok_c.into_proxy();
+            let (hub_c, hub_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            tok_proxy
+                .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                    rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                    token_request: Some(hub_s),
+                    ..Default::default()
+                })
+                .unwrap();
+            let hub_proxy = hub_c.into_proxy();
+            let (op_c, op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+            hub_proxy
+                .attach_speculative_oplock(
+                    fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                        oplock_request: Some(op_s),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            tok_proxy.sync().await.unwrap();
+
+            let mut eps = Vec::new();
+            let (hub_ep_c, hub_ep_s) = zx::EventPair::create();
+            eps.push(hub_ep_c);
+            hub_proxy
+                .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                    server_end: Some(hub_ep_s),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let (grp_c, grp_s) = create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+            hub_proxy
+                .create_buffer_collection_token_group(
+                    fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                        group_request: Some(grp_s),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let grp_proxy = grp_c.into_proxy();
+            let (grp_ep_c, grp_ep_s) = zx::EventPair::create();
+            eps.push(grp_ep_c);
+            grp_proxy
+                .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                    server_end: Some(grp_ep_s),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let (c0_c, c0_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            grp_proxy
+                .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                    token_request: Some(c0_s),
+                    rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                    ..Default::default()
+                })
+                .unwrap();
+            let (c1_c, c1_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            grp_proxy
+                .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                    token_request: Some(c1_s),
+                    rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                    ..Default::default()
+                })
+                .unwrap();
+            grp_proxy.all_children_present().unwrap();
+            grp_proxy.sync().await.unwrap();
+            hub_proxy.release().unwrap();
+            drop(hub_proxy);
+
+            let c0_coll = bind_v2_token(host_dyn, c0_c);
+            let (c0_ep_c, c0_ep_s) = zx::EventPair::create();
+            eps.push(c0_ep_c);
+            c0_coll
+                .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                    server_end: Some(c0_ep_s),
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut preferred =
+                size_independent_participant_constraints(bytes_per_row_divisor, None, None);
+            preferred.image_format_constraints.as_mut().unwrap()[0].pixel_format =
+                Some(pixel_format);
+            c0_coll
+                .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                    constraints: Some(preferred),
+                    ..Default::default()
+                })
+                .unwrap();
+            c0_coll.release().unwrap();
+            drop(c0_coll);
+
+            let c1_proxy = c1_c.into_proxy();
+            let (c1_ep_c, c1_ep_s) = zx::EventPair::create();
+            eps.push(c1_ep_c);
+            c1_proxy
+                .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                    server_end: Some(c1_ep_s),
+                    ..Default::default()
+                })
+                .unwrap();
+            c1_proxy.release().unwrap();
+            drop(c1_proxy);
+            grp_proxy.release().unwrap();
+            drop(grp_proxy);
+
+            let init_coll = bind_v2_token(host_dyn, tok_proxy.into_client_end().unwrap());
+            init_coll
+                .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                    constraints: Some(basic_image_constraints(1, pixel_format, 64, 64)),
+                    ..Default::default()
+                })
+                .unwrap();
+            init_coll
+                .wait_for_all_buffers_allocated()
+                .await
+                .unwrap()
+                .expect("preferred-format TokenGroup learn succeeded");
+            (op_c, eps)
+        }
+
+        fn dual_format_initiator_constraints() -> fsysmem2::BufferCollectionConstraints {
+            let mut c = basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+            let mut bgra = c.image_format_constraints.as_ref().unwrap()[0].clone();
+            bgra.pixel_format = Some(fimages2::PixelFormat::B8G8R8A8);
+            c.image_format_constraints.as_mut().unwrap().push(bgra);
+            c
+        }
+
+        let (op_rgba, _eps_rgba) =
+            learn_preferred_format_group_oplock(&host_dyn, fimages2::PixelFormat::R8G8B8A8, 256)
+                .await;
+        let (op_bgra, _eps_bgra) =
+            learn_preferred_format_group_oplock(&host_dyn, fimages2::PixelFormat::B8G8R8A8, 512)
+                .await;
+
+        // Pre-duplicate `op_bgra` and sync so `op_bgra` has no queued Duplicate() in Round 1.
+        let op_bgra_proxy = op_bgra.into_proxy();
+        let (op_bgra_2, op_bgra_2_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        op_bgra_proxy
+            .duplicate(fsysmem2::ConstraintsOplockDuplicateRequest {
+                oplock_request: Some(op_bgra_2_s),
+                ..Default::default()
+            })
+            .unwrap();
+        op_bgra_proxy.sync().await.unwrap();
+        let op_bgra = op_bgra_proxy.into_client_end().unwrap();
+
+        // Round 1: Attach `op_rgba` first WITH a pipelined Duplicate(), then `op_bgra`.
+        // First AttachCachedSubtree() call must have higher TokenGroup priority (R8G8B8A8 / 256).
+        let (t1_c, t1_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc1 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t1_s, None);
+        let coll1 = bind_v2_token(&host_dyn, t1_c);
+        let op_rgba_proxy = op_rgba.into_proxy();
+        let (op_rgba_2, op_rgba_2_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        op_rgba_proxy
+            .duplicate(fsysmem2::ConstraintsOplockDuplicateRequest {
+                oplock_request: Some(op_rgba_2_s),
+                ..Default::default()
+            })
+            .unwrap();
+        coll1
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(op_rgba_proxy.into_client_end().unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        coll1
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(op_bgra),
+                ..Default::default()
+            })
+            .unwrap();
+        coll1
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(dual_format_initiator_constraints()),
+                ..Default::default()
+            })
+            .unwrap();
+        let bci1 = coll1
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("round 1 composed allocation succeeded")
+            .buffer_collection_info
+            .unwrap();
+        let ifc1 = bci1.settings.unwrap().image_format_constraints.unwrap();
+        assert_eq!(ifc1.pixel_format, Some(fimages2::PixelFormat::R8G8B8A8));
+        assert_eq!(ifc1.bytes_per_row_divisor, Some(256));
+
+        // Round 2: Reverse call order (`op_bgra_2` with pipelined Duplicate() first, `op_rgba_2`
+        // second) -> `op_bgra_2` must win (B8G8R8A8 / 512).
+        let op_rgba_2_proxy = op_rgba_2.into_proxy();
+        let (op_rgba_3, op_rgba_3_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        op_rgba_2_proxy
+            .duplicate(fsysmem2::ConstraintsOplockDuplicateRequest {
+                oplock_request: Some(op_rgba_3_s),
+                ..Default::default()
+            })
+            .unwrap();
+        op_rgba_2_proxy.sync().await.unwrap();
+        let op_rgba_2 = op_rgba_2_proxy.into_client_end().unwrap();
+
+        let (t2_c, t2_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t2_s, None);
+        let coll2 = bind_v2_token(&host_dyn, t2_c);
+        let op_bgra_2_proxy = op_bgra_2.into_proxy();
+        let (op_bgra_3, op_bgra_3_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        op_bgra_2_proxy
+            .duplicate(fsysmem2::ConstraintsOplockDuplicateRequest {
+                oplock_request: Some(op_bgra_3_s),
+                ..Default::default()
+            })
+            .unwrap();
+        coll2
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(op_bgra_2_proxy.into_client_end().unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        coll2
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(op_rgba_2),
+                ..Default::default()
+            })
+            .unwrap();
+        coll2
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(dual_format_initiator_constraints()),
+                ..Default::default()
+            })
+            .unwrap();
+        let bci2 = coll2
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("round 2 composed allocation succeeded")
+            .buffer_collection_info
+            .unwrap();
+        let ifc2 = bci2.settings.unwrap().image_format_constraints.unwrap();
+        assert_eq!(ifc2.pixel_format, Some(fimages2::PixelFormat::B8G8R8A8));
+        assert_eq!(ifc2.bytes_per_row_divisor, Some(512));
+
+        // Round 3: Simulate out-of-order async drain completion by reversing `attached_oplocks`
+        // before `SetConstraints()` and verifying `call_seq` sorting still picks the first call.
+        let (t3_c, t3_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc3 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), t3_s, None);
+        let coll3 = bind_v2_token(&host_dyn, t3_c);
+        let op_rgba_3_proxy = op_rgba_3.into_proxy();
+        let (_op_rgba_4, op_rgba_4_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        op_rgba_3_proxy
+            .duplicate(fsysmem2::ConstraintsOplockDuplicateRequest {
+                oplock_request: Some(op_rgba_4_s),
+                ..Default::default()
+            })
+            .unwrap();
+        coll3
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(op_rgba_3_proxy.into_client_end().unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        coll3
+            .attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+                oplock: Some(op_bgra_3),
+                ..Default::default()
+            })
+            .unwrap();
+        coll3.sync().await.unwrap();
+        for _ in 0..64 {
+            if lbc3.borrow().pending_cached_subtree_count == 0
+                && lbc3.borrow().attached_oplocks.len() == 2
+            {
+                break;
+            }
+            yield_now().await;
+        }
+        assert_eq!(lbc3.borrow().pending_cached_subtree_count, 0);
+        assert_eq!(lbc3.borrow().attached_oplocks.len(), 2);
+        {
+            let mut lbc_mut = lbc3.borrow_mut();
+            lbc_mut.attached_oplocks.sort_by(|a, b| b.call_seq.cmp(&a.call_seq));
+            assert!(lbc_mut.attached_oplocks[0].call_seq > lbc_mut.attached_oplocks[1].call_seq);
+        }
+        coll3
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(dual_format_initiator_constraints()),
+                ..Default::default()
+            })
+            .unwrap();
+        let bci3 = coll3
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("round 3 reversed-drain composed allocation succeeded")
+            .buffer_collection_info
+            .unwrap();
+        let ifc3 = bci3.settings.unwrap().image_format_constraints.unwrap();
+        assert_eq!(ifc3.pixel_format, Some(fimages2::PixelFormat::R8G8B8A8));
+        assert_eq!(ifc3.bytes_per_row_divisor, Some(256));
+    }
+
+    #[fuchsia::test]
+    async fn oplock_token_group_selected_raw_with_unselected_image_child_closes_synchronously() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_s, None);
+        let tok_proxy = tok_c.into_proxy();
+        let (hub_c, hub_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok_proxy
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(hub_s),
+                ..Default::default()
+            })
+            .unwrap();
+        let hub_proxy = hub_c.into_proxy();
+        let (op_c, op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        hub_proxy
+            .attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        tok_proxy.sync().await.unwrap();
+
+        let mut participant_eps = Vec::new();
+        let (hub_ep_c, hub_ep_s) = zx::EventPair::create();
+        participant_eps.push(hub_ep_c);
+        hub_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(hub_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (grp_c, grp_s) = create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+        hub_proxy
+            .create_buffer_collection_token_group(
+                fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                    group_request: Some(grp_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let grp_proxy = grp_c.into_proxy();
+        let (grp_ep_c, grp_ep_s) = zx::EventPair::create();
+        participant_eps.push(grp_ep_c);
+        grp_proxy
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(grp_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Child 0 (selected): raw buffer constraints (no image_format_constraints).
+        let (c0_c, c0_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        grp_proxy
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c0_s),
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                ..Default::default()
+            })
+            .unwrap();
+        // Child 1 (unselected): size-independent image_format_constraints.
+        let (c1_c, c1_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        grp_proxy
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c1_s),
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                ..Default::default()
+            })
+            .unwrap();
+        grp_proxy.all_children_present().unwrap();
+        grp_proxy.sync().await.unwrap();
+        hub_proxy.release().unwrap();
+        drop(hub_proxy);
+
+        let c0_coll = bind_v2_token(&host_dyn, c0_c);
+        let (c0_ep_c, c0_ep_s) = zx::EventPair::create();
+        participant_eps.push(c0_ep_c);
+        c0_coll
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(c0_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+        c0_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(4096),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        c0_coll.release().unwrap();
+        drop(c0_coll);
+
+        let c1_coll = bind_v2_token(&host_dyn, c1_c);
+        let (c1_ep_c, c1_ep_s) = zx::EventPair::create();
+        participant_eps.push(c1_ep_c);
+        c1_coll
+            .opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(c1_ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+        c1_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(size_independent_participant_constraints(256, None, None)),
+                ..Default::default()
+            })
+            .unwrap();
+        c1_coll.release().unwrap();
+        drop(c1_coll);
+        grp_proxy.release().unwrap();
+        drop(grp_proxy);
+
+        let init_coll = bind_v2_token(&host_dyn, tok_proxy.into_client_end().unwrap());
+        init_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(4096),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let bci = init_coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("raw allocation with unselected image child succeeded")
+            .buffer_collection_info
+            .unwrap();
+        assert!(bci.settings.unwrap().image_format_constraints.is_none());
+
+        // Speculative oplock must close synchronously at allocation completion with zero active
+        // oplocks because the unselected image branch makes the raw-learned snapshot unusable.
+        assert_eq!(
+            op_c.channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        for ep in &participant_eps {
+            assert_eq!(
+                ep.wait_one(
+                    zx::Signals::EVENTPAIR_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE_PAST
+                )
+                .to_result(),
+                Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+            );
+        }
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_oplock_count(), 0);
+        assert_eq!(fake_host.borrow().oplock_registry.borrow().active_koid_count(), 0);
     }
 }

@@ -32,6 +32,7 @@ rustc_library(
         "src/node/token.rs",
         "src/node/token_group.rs",
         "src/node_properties.rs",
+        "src/oplock.rs",
         "src/pad_for_block_size.rs",
         "src/protected_ranges.rs",
         "src/region_bookkeeper.rs",

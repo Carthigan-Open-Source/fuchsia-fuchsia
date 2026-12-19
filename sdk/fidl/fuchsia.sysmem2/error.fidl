@@ -110,4 +110,19 @@ type Error = flexible enum : uint32 {
     /// no more strong vmo handles remain to the logical buffer.
     @available(added=32)
     NO_MORE_STRONG_VMO_HANDLES = 9;
+
+    /// One or more [`fuchsia.sysmem2/ConstraintsOplock`] handles attached via
+    /// [`fuchsia.sysmem2/BufferCollection.AttachCachedSubtree`] was revoked,
+    /// evicted, not found, or not yet established. The caller should retry
+    /// allocation via normal [`BufferCollectionToken`] distribution.
+    ///
+    /// Unlike other allocation failures, `OPLOCK_INVALIDATED` keeps V2
+    /// [`fuchsia.sysmem2/BufferCollection`] channels open so callers can
+    /// reliably observe `OPLOCK_INVALIDATED` from
+    /// `WaitForAllBuffersAllocated` or `CheckAllBuffersAllocated`, and allows
+    /// closing those channels without calling `Release` without failing sibling
+    /// V2 collections. Calling `AttachToken` on an `OPLOCK_INVALIDATED`
+    /// collection fails the node's failure domain and closes the channel.
+    @available(added=HEAD)
+    OPLOCK_INVALIDATED = 10;
 };

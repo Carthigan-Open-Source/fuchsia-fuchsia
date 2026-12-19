@@ -5,9 +5,16 @@
 //! Usage predicates, overflow-checked alignment/rounding helpers, scheduler role helpers, and DMA
 //! memory barriers.
 
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll};
+
 use bind_fuchsia_sysmem_heap as sysmem_heap;
 use fidl_fuchsia_scheduler as fscheduler;
 use fidl_fuchsia_sysmem2 as fsysmem2;
+use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol_sync;
 
 /// Returns `true` if `buffer_usage` requests any CPU, Vulkan, or Video write usage.
@@ -217,6 +224,55 @@ pub(crate) fn set_thread_role(role_name: &str) -> Result<(), SetThreadRoleError>
             Err(SetThreadRoleError::RoleManager(zx::Status::err_from_raw(status_raw)))
         }
         Err(err) => Err(SetThreadRoleError::Fidl(err)),
+    }
+}
+
+/// Thin newtype implementing [`zx::AsHandleRef`] for `Rc<T>` so [`fasync::OnSignals`] can watch a
+/// handle owned by `Rc<T>` without duplicating its kernel handle.
+pub(crate) struct RcHandle<T>(pub(crate) Rc<T>);
+
+impl<T> Clone for RcHandle<T> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<T: zx::AsHandleRef> zx::AsHandleRef for RcHandle<T> {
+    fn as_handle_ref(&self) -> zx::HandleRef<'_> {
+        self.0.as_handle_ref()
+    }
+}
+
+/// Shared, synchronously cancellable slot wrapping [`fasync::OnSignals`] over an [`RcHandle`].
+///
+/// Dropping a [`fasync::Task`] on `fuchsia_async` may defer dropping its future onto the
+/// executor's run queue. Clearing the inner `Option` synchronously drops the `OnSignals` (calling
+/// `zx_port_cancel_key` and releasing its `Rc<T>` clone) immediately. Uses `Cell` rather than `RefCell`
+/// so completion callbacks can mutate owning state without borrow conflicts.
+pub(crate) type OnSignalsSlot<T> =
+    Rc<Cell<Option<Pin<Box<fasync::OnSignals<'static, RcHandle<T>>>>>>>;
+
+/// Future polling an [`OnSignalsSlot`], returning `None` if cancelled before completion.
+pub(crate) struct SharedOnSignals<T: zx::AsHandleRef + 'static>(pub(crate) OnSignalsSlot<T>);
+
+impl<T: zx::AsHandleRef + 'static> Future for SharedOnSignals<T> {
+    type Output = Option<Result<zx::Signals, zx::Status>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(mut fut) = self.0.take() else {
+            return Poll::Ready(None);
+        };
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => {
+                self.0.set(Some(fut));
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                // `fut` drops before returning `Ready`, releasing its `Rc<T>` clone immediately so
+                // callers such as `Rc::try_unwrap` observe the updated strong count.
+                Poll::Ready(Some(res))
+            }
+        }
     }
 }
 

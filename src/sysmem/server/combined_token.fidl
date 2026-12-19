@@ -148,6 +148,10 @@ open protocol CombinedBufferCollectionToken {
     flexible AttachNodeTrackingV2(resource table {
         1: server_end zx.Handle:EVENTPAIR;
     });
+    @selector("fuchsia.sysmem2/Node.OptInToConstraintsOplock")
+    flexible OptInToConstraintsOplockV2(resource table {
+        1: server_end zx.Handle:<EVENTPAIR, zx.Rights.WAIT>;
+    });
     // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem2/collection.fidl:v2_node)
 
     // LINT.IfChange(v2_token)
@@ -171,6 +175,10 @@ open protocol CombinedBufferCollectionToken {
     @selector("fuchsia.sysmem2/BufferCollectionToken.CreateBufferCollectionTokenGroup")
     flexible CreateBufferCollectionTokenGroupV2(resource table {
         1: group_request server_end:fuchsia.sysmem2.BufferCollectionTokenGroup;
+    });
+    @selector("fuchsia.sysmem2/BufferCollectionToken.AttachSpeculativeOplock")
+    flexible AttachSpeculativeOplockV2(resource table {
+        1: oplock_request server_end:fuchsia.sysmem2.ConstraintsOplock;
     });
     // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem2/collection.fidl:v2_token)
 };
@@ -217,6 +225,11 @@ open protocol ServerBufferCollectionV2 {
     flexible AttachLifetimeTracking(resource table {
         1: server_end zx.Handle:EVENTPAIR;
         2: buffers_remaining uint32;
+    });
+
+    @selector("fuchsia.sysmem2/BufferCollection.AttachCachedSubtree")
+    flexible AttachCachedSubtree(resource table {
+        1: oplock client_end:fuchsia.sysmem2.ConstraintsOplock;
     });
 };
 // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem2/collection.fidl:v2_collection)

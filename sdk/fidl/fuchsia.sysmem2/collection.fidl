@@ -27,6 +27,65 @@ const MAX_COUNT_CREATE_CHILDREN int32 = 64;
 @available(added=19)
 const MAX_CLIENT_NAME_LENGTH int32 = 256;
 
+/// A handle held by an upstream caller (initiator) to reference a cached
+/// constraints subtree rooted at a previously negotiated
+/// [`fuchsia.sysmem2/BufferCollectionToken`].
+///
+/// Epitaphs are not used in this protocol.
+///
+/// Closing all client ends for an oplock destroys the server-side cached
+/// subtree and drops all associated participant eventpair handles.
+///
+/// Server-enforced limits & eviction: sysmem enforces bounded per-`Allocator`
+/// (billed to the `Allocator` connection that created the collection) and
+/// global caps on both speculative and active oplocks (evicting oldest
+/// speculative or least recently used active oplocks under cap pressure,
+/// including an estimated retained byte cap on active subtrees), a global cap
+/// on deduplicated participant revocation watchers, and per-oplock
+/// initiator-channel and subtree depth/node-count caps. Callers must always be
+/// prepared to handle `ZX_CHANNEL_PEER_CLOSED` or
+/// [`fuchsia.sysmem2/Error.OPLOCK_INVALIDATED`] by falling back to normal
+/// [`fuchsia.sysmem2/BufferCollectionToken`] distribution.
+///
+/// Causal ordering: before aggregating constraints for an allocation with
+/// attached cached subtrees, sysmem synchronously polls all participant
+/// revocation eventpairs for `ZX_EVENTPAIR_PEER_CLOSED`, guaranteeing that any
+/// participant revocation causally preceding `AttachCachedSubtree()` is
+/// observed before allocation can succeed.
+@available(added=HEAD)
+open protocol ConstraintsOplock {
+    /// Creates a duplicate handle referencing the same cached subtree.
+    ///
+    /// Zero-`Sync()` reuse pattern for serialized callers:
+    /// Call one-way `O_0.Duplicate(S_1)`, pass the *original* `O_0` to
+    /// [`fuchsia.sysmem2/BufferCollection.AttachCachedSubtree`], and retain `O_1` for future
+    /// allocations. Because `AttachCachedSubtree(O_0)` drains `S_0`
+    /// (processing `Duplicate(S_1)` via Zircon channel FIFO) before
+    /// `WaitForAllBuffersAllocated()` replies, `S_1` is guaranteed to be
+    /// registered in sysmem before the next serialized allocation begins.
+    ///
+    /// CAVEAT for concurrent async pipelining: if an async initiator pipelines
+    /// a second allocation (`AttachCachedSubtree(O_1)`) *before* the first
+    /// allocation's `WaitForAllBuffersAllocated()` returns,
+    /// `AttachCachedSubtree(O_1)` can race ahead of `S_0` draining
+    /// `Duplicate(S_1)`. Concurrent-pipelining callers must call `O_1.Sync()`
+    /// or wait for the prior allocation to complete before reusing `O_1`.
+    ///
+    /// Exceeding the per-oplock initiator-channel cap closes only the new
+    /// `oplock_request` (leaving the calling channel valid). Omitting
+    /// `oplock_request` closes the calling channel and fails any pending
+    /// `AttachCachedSubtree` on it with `Error.OPLOCK_INVALIDATED`.
+    flexible Duplicate(resource table {
+        /// This field must be set. Server end of the new duplicate
+        /// [`ConstraintsOplock`] handle referencing the same cached subtree.
+        1: oplock_request server_end:ConstraintsOplock;
+    });
+
+    /// Ensures all prior `Duplicate()` calls on this channel have been
+    /// processed by sysmem.
+    flexible Sync() -> ();
+};
+
 // LINT.IfChange(v2_node)
 /// This protocol is the parent protocol for all nodes in the tree established
 /// by [`fuchsia.sysmem2/BufferCollectionToken`] creation and
@@ -478,6 +537,58 @@ open protocol Node {
         /// longer in effect in the logical buffer collection.
         1: server_end zx.Handle:EVENTPAIR;
     });
+
+    /// Opts this node into any speculative constraints oplock active on this
+    /// node (self-opt-in) or an ancestor [`BufferCollectionToken`]. Must be
+    /// sent prior to `SetConstraints()` (for a `BufferCollection`), prior to
+    /// `AllChildrenPresent()` (for a [`BufferCollectionTokenGroup`]), or prior
+    /// to `Release()` (for any node type); calling after `Release()` or after
+    /// the node is ready for allocation fails the node's failure domain and
+    /// closes its channel.
+    ///
+    /// Every node in the speculative subtree (including
+    /// [`BufferCollectionTokenGroup`] nodes and unconstrained fallback
+    /// children) must opt in for the oplock to activate. Repeated calls on the
+    /// same node are accepted as a harmless no-op (closing the extra
+    /// `server_end`) once the node has already opted in to the active
+    /// speculative oplocks; if no speculative oplock is active on this node or
+    /// its ancestors, sysmem harmlessly closes `server_end`.
+    ///
+    /// Closing all handles to the client peer of `server_end` revokes every
+    /// oplock that accepted it (consistent with participant crash/`abort()`).
+    /// Because `EVENTPAIR` handles are duplicable, a participant may hold a
+    /// single revocation eventpair and send duplicated `server_end` peers
+    /// across multiple collections; sysmem deduplicates participant koids per
+    /// oplock.
+    ///
+    /// Requirements on opting-in participants:
+    /// - Must not set the `must_match_vmo` field of
+    ///   [`fuchsia.sysmem2/BufferCollection.SetConstraints`].
+    /// - Must not drive overall bulk buffer size in extent-dependent ways
+    ///   within the oplock's valid range. Specifically, sysmem rejects opt-in
+    ///   activation when:
+    ///   * `BufferMemoryConstraints.min_size_bytes > 1` on an image collection
+    ///     (even if this node omits local `image_format_constraints`) or when
+    ///     this node sets non-empty `image_format_constraints`, or
+    ///   * any `ImageFormatConstraints` entry sets `min_size` with width or
+    ///     height > 1, `min_bytes_per_row > 0`, `required_min_size` other than
+    ///     `{UINT32_MAX, UINT32_MAX}`, `required_max_size` with width or
+    ///     height > 1, or a non-empty `required_max_size_list`.
+    ///   Express hardware alignment/padding via size-independent fields such
+    ///   as `size_alignment`, `bytes_per_row_divisor`, or `pad_for_block_size`.
+    /// - Typically only appropriate when the participant would otherwise call
+    ///   `SetConstraints()` followed by `Release()` (since on cache hits,
+    ///   cached subtrees do not receive live VMOs or lifetime tracking unless
+    ///   paired with a separate late-attach mechanism).
+    @available(added=HEAD)
+    flexible OptInToConstraintsOplock(resource table {
+        /// This field must be set. An eventpair peer held by sysmem while the
+        /// associated oplock(s) remain valid; closing all handles to the
+        /// participant's peer signals `ZX_EVENTPAIR_PEER_CLOSED` to revoke
+        /// those oplocks. Must include `ZX_RIGHT_WAIT` (the sender also needs
+        /// `ZX_RIGHT_TRANSFER` to transmit the handle).
+        1: server_end zx.Handle:<EVENTPAIR, zx.Rights.WAIT>;
+    });
 };
 // LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v2_node)
 
@@ -716,6 +827,35 @@ open protocol BufferCollectionToken {
     flexible CreateBufferCollectionTokenGroup(resource table {
         1: group_request server_end:BufferCollectionTokenGroup;
     });
+
+    /// Attaches a speculative constraints oplock to this token before sending
+    /// it downstream. Calling after `Release()` or omitting `oplock_request`
+    /// fails the token's failure domain. Otherwise `oplock_request` is
+    /// harmlessly closed if this token already has children or opted in via
+    /// [`Node.OptInToConstraintsOplock`], belongs to an `AttachToken()`
+    /// subtree, initial allocation has already started or completed, the
+    /// per-node speculative oplock cap is reached, or the subtree contains an
+    /// `AttachToken()` child or empty [`BufferCollectionTokenGroup`]. All
+    /// descendant `Duplicate()`,
+    /// [`BufferCollectionTokenGroup`], and `CreateChild()` nodes automatically
+    /// inherit membership in this speculative oplock.
+    ///
+    /// If every node in the subtree (including this node and any
+    /// [`BufferCollectionTokenGroup`] nodes) explicitly opts in via
+    /// [`Node.OptInToConstraintsOplock`] and initial allocation succeeds with
+    /// this node included in the selected subtree, `oplock_request` remains
+    /// open and usable via [`BufferCollection.AttachCachedSubtree`]. Otherwise
+    /// sysmem closes it and drops any associated participant eventpair handles.
+    ///
+    /// Note: nested [`BufferCollection.AttachCachedSubtree`] subtrees spliced
+    /// under a speculative oplock do not satisfy opt-in for an outer
+    /// speculative oplock (the outer speculative oplock will not activate).
+    @available(added=HEAD)
+    flexible AttachSpeculativeOplock(resource table {
+        /// This field must be set. Server end of the [`ConstraintsOplock`]
+        /// channel to activate if learning succeeds.
+        1: oplock_request server_end:ConstraintsOplock;
+    });
 };
 // LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v2_token)
 
@@ -847,6 +987,13 @@ open protocol BufferCollection {
     ///   error code if there aren't enough buffers in the pre-existing
     ///   collection to satisfy the constraints set on the attached token and
     ///   any sub-tree of tokens derived from the attached token.
+    /// * error [`fuchsia.sysmem2/Error.OPLOCK_INVALIDATED`] One or more
+    ///   [`ConstraintsOplock`] handles attached via
+    ///   [`fuchsia.sysmem2/BufferCollection.AttachCachedSubtree`] was revoked,
+    ///   evicted, unknown, or not yet active. The caller should retry
+    ///   allocation via normal [`BufferCollectionToken`] distribution. V2
+    ///   `BufferCollection` channels remain open after this error (and may be
+    ///   closed without `Release`) so callers can reliably observe it.
     flexible WaitForAllBuffersAllocated() -> (resource table {
         1: buffer_collection_info BufferCollectionInfo;
     }) error Error;
@@ -1059,6 +1206,37 @@ open protocol BufferCollection {
     flexible AttachLifetimeTracking(resource table {
         1: server_end zx.Handle:EVENTPAIR;
         2: buffers_remaining uint32;
+    });
+
+    /// Attaches a previously established cached constraints subtree to this
+    /// `BufferCollection` in place of duplicating and sending a live
+    /// [`BufferCollectionToken`] downstream.
+    ///
+    /// Must be called before `SetConstraints()` and `Release()` on this
+    /// `BufferCollection`, before initial allocation starts, and is not
+    /// permitted on subtrees created via `AttachToken()`. Callable multiple
+    /// times across a logical buffer collection up to
+    /// [`fuchsia.sysmem2/MAX_COUNT_DUPLICATES`] total attached subtrees and
+    /// freely composable with live `Duplicate()` tokens on the same collection;
+    /// attached subtrees are appended in call order after existing live
+    /// children. Violating these preconditions or exceeding the cap fails the
+    /// node's failure domain and closes its channel.
+    ///
+    /// Cached subtree nodes contribute constraints only (for constraints
+    /// aggregation and late `AttachToken`/`GetVmoInfo` checks); VMO handles,
+    /// rights attenuation, and strong/weak lifetime tracking apply only to
+    /// live nodes on this collection.
+    ///
+    /// If any attached oplock was revoked, evicted, not found, not yet
+    /// established, or learned on a different collection kind (raw buffer vs.
+    /// image collection; this check inspects all branches of any
+    /// [`BufferCollectionTokenGroup`]), `WaitForAllBuffersAllocated()` and
+    /// `CheckAllBuffersAllocated()` fail with `Error.OPLOCK_INVALIDATED`.
+    @available(added=HEAD)
+    flexible AttachCachedSubtree(resource table {
+        /// This field must be set. Client end of a previously established
+        /// [`ConstraintsOplock`] handle (consumed by this call).
+        1: oplock client_end:ConstraintsOplock;
     });
 };
 // LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v2_collection)
