@@ -149,7 +149,6 @@ rustc_test("bt-rfcomm_test") {
   }
   deps += [
     "//src/connectivity/bluetooth/lib/bt-channel:bt-channel-test-utils",
-    "//src/lib/fuchsia-sync",
     "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures-test",
     "//third_party/rust_crates:test-case",
