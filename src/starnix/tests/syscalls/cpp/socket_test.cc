@@ -780,6 +780,202 @@ TEST(UnixSocket, ConnectLargeSize) {
   EXPECT_EQ(errno, EINVAL);
 }
 
+TEST(UnixSocket, ConnectFilesystemPathErrors) {
+  test_helper::ScopedTempDir temp_dir;
+
+  auto make_path_addr = [](const std::string& path, struct sockaddr_un& addr, socklen_t& len) {
+    ASSERT_LT(path.size(), sizeof(addr.sun_path));
+    addr = {};
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path.size() + 1);
+  };
+
+  auto make_abstract_addr = [](std::string_view name, struct sockaddr_un& addr, socklen_t& len) {
+    ASSERT_LT(name.size(), sizeof(addr.sun_path) - 1);
+    addr = {};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, name.data(), name.size());
+    len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + name.size());
+  };
+
+  auto connect_to = [](int type, const struct sockaddr_un& addr, socklen_t len) -> int {
+    fbl::unique_fd client(socket(AF_UNIX, type, 0));
+    EXPECT_TRUE(client.is_valid()) << strerror(errno);
+    return connect(client.get(), reinterpret_cast<const struct sockaddr*>(&addr), len);
+  };
+
+  // Writable regular file (0666).
+  std::string reg_rw_path = temp_dir.path() + "/reg_rw";
+  {
+    fbl::unique_fd fd(open(reg_rw_path.c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(fchmod(fd.get(), 0666), SyscallSucceeds());
+  }
+
+  // Read-only regular file (0444).
+  std::string reg_ro_path = temp_dir.path() + "/reg_ro";
+  {
+    fbl::unique_fd fd(open(reg_ro_path.c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(fchmod(fd.get(), 0444), SyscallSucceeds());
+  }
+
+  // Bound-but-not-listening stream socket (0777).
+  std::string bound_path = temp_dir.path() + "/bound";
+  fbl::unique_fd bound_sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(bound_sock.is_valid()) << strerror(errno);
+  {
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(bound_path, addr, len));
+    ASSERT_THAT(bind(bound_sock.get(), reinterpret_cast<const struct sockaddr*>(&addr), len),
+                SyscallSucceeds());
+    ASSERT_THAT(chmod(bound_path.c_str(), 0777), SyscallSucceeds());
+  }
+
+  // Bound-then-closed stream socket (0777).
+  std::string closed_path = temp_dir.path() + "/closed";
+  {
+    fbl::unique_fd closed_sock(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_TRUE(closed_sock.is_valid()) << strerror(errno);
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(closed_path, addr, len));
+    ASSERT_THAT(bind(closed_sock.get(), reinterpret_cast<const struct sockaddr*>(&addr), len),
+                SyscallSucceeds());
+    ASSERT_THAT(chmod(closed_path.c_str(), 0777), SyscallSucceeds());
+  }
+
+  // Listening stream socket (0777) and read-only listening stream socket (0444).
+  std::string listen_path = temp_dir.path() + "/listen";
+  fbl::unique_fd listen_sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(listen_sock.is_valid()) << strerror(errno);
+  {
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(listen_path, addr, len));
+    ASSERT_THAT(bind(listen_sock.get(), reinterpret_cast<const struct sockaddr*>(&addr), len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listen_sock.get(), 1), SyscallSucceeds());
+    ASSERT_THAT(chmod(listen_path.c_str(), 0777), SyscallSucceeds());
+  }
+
+  std::string listen_ro_path = temp_dir.path() + "/listen_ro";
+  fbl::unique_fd listen_ro_sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(listen_ro_sock.is_valid()) << strerror(errno);
+  {
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(listen_ro_path, addr, len));
+    ASSERT_THAT(bind(listen_ro_sock.get(), reinterpret_cast<const struct sockaddr*>(&addr), len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listen_ro_sock.get(), 1), SyscallSucceeds());
+    ASSERT_THAT(chmod(listen_ro_path.c_str(), 0444), SyscallSucceeds());
+  }
+
+  // Symlink loop.
+  std::string loop_a = temp_dir.path() + "/la";
+  std::string loop_b = temp_dir.path() + "/lb";
+  ASSERT_THAT(symlink(loop_b.c_str(), loop_a.c_str()), SyscallSucceeds());
+  ASSERT_THAT(symlink(loop_a.c_str(), loop_b.c_str()), SyscallSucceeds());
+
+  // Missing filesystem path and missing parent return ENOENT for both blocking and O_NONBLOCK.
+  constexpr int kFilesystemSocketTypes[] = {
+      SOCK_STREAM,
+      SOCK_STREAM | SOCK_NONBLOCK,
+      SOCK_SEQPACKET,
+      SOCK_DGRAM,
+  };
+  for (int sock_type : kFilesystemSocketTypes) {
+    SCOPED_TRACE(sock_type);
+    struct sockaddr_un addr;
+    socklen_t len;
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(temp_dir.path() + "/missing", addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(temp_dir.path() + "/no_dir/sock", addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(reg_rw_path + "/child", addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ENOTDIR));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(listen_path + "/", addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ENOTDIR));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(loop_a, addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ELOOP));
+  }
+
+  // Missing abstract namespace socket returns ECONNREFUSED (blocking and O_NONBLOCK).
+  std::string missing_abstract = fxl::StringPrintf("starnix_missing_abstract_%d", getpid());
+  constexpr int kAbstractSocketTypes[] = {
+      SOCK_STREAM,
+      SOCK_STREAM | SOCK_NONBLOCK,
+      SOCK_DGRAM,
+  };
+  for (int sock_type : kAbstractSocketTypes) {
+    SCOPED_TRACE(sock_type);
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_abstract_addr(missing_abstract, addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ECONNREFUSED));
+  }
+
+  // Existing writable non-socket file, non-listening socket, and closed socket return ECONNREFUSED.
+  for (const std::string& path : {reg_rw_path, bound_path, closed_path}) {
+    SCOPED_TRACE(path);
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(path, addr, len));
+    EXPECT_THAT(connect_to(SOCK_STREAM, addr, len), SyscallFailsWithErrno(ECONNREFUSED));
+    EXPECT_THAT(connect_to(SOCK_STREAM | SOCK_NONBLOCK, addr, len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+  }
+
+  // Unconnected SOCK_DGRAM sendto() mirrors the same path error mapping.
+  {
+    fbl::unique_fd dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_TRUE(dgram.is_valid()) << strerror(errno);
+    const char payload = 'x';
+    struct sockaddr_un addr;
+    socklen_t len;
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(temp_dir.path() + "/missing", addr, len));
+    EXPECT_THAT(
+        sendto(dgram.get(), &payload, 1, 0, reinterpret_cast<const struct sockaddr*>(&addr), len),
+        SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(reg_rw_path, addr, len));
+    EXPECT_THAT(
+        sendto(dgram.get(), &payload, 1, 0, reinterpret_cast<const struct sockaddr*>(&addr), len),
+        SyscallFailsWithErrno(ECONNREFUSED));
+
+    ASSERT_NO_FATAL_FAILURE(make_abstract_addr(missing_abstract, addr, len));
+    EXPECT_THAT(
+        sendto(dgram.get(), &payload, 1, 0, reinterpret_cast<const struct sockaddr*>(&addr), len),
+        SyscallFailsWithErrno(ECONNREFUSED));
+  }
+
+  // Without CAP_DAC_OVERRIDE, Linux checks write permission before S_ISSOCK, so connecting to a
+  // read-only regular file or read-only listening socket returns EACCES.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::DropAllCapabilities();
+    struct sockaddr_un addr;
+    socklen_t len;
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(reg_ro_path, addr, len));
+    EXPECT_THAT(connect_to(SOCK_STREAM, addr, len), SyscallFailsWithErrno(EACCES));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(listen_ro_path, addr, len));
+    EXPECT_THAT(connect_to(SOCK_STREAM, addr, len), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 TEST(InetSocket, ConnectLargeSize) {
   struct sockaddr_in in;
   in.sin_family = AF_INET;
@@ -1630,6 +1826,85 @@ TEST(UnixSocket, WriteBeforeAcceptPreservesCredentials) {
   EXPECT_EQ(cred->pid, getpid());
   EXPECT_EQ(cred->uid, getuid());
   EXPECT_EQ(cred->gid, getgid());
+}
+
+TEST(UnixSocket, SeqPacketPasscredNoCredsOnEof) {
+  auto expect_eof_without_creds = [](int fd, int flags) {
+    char rbuf[16] = {};
+    struct iovec iov = {.iov_base = rbuf, .iov_len = sizeof(rbuf)};
+    char cmsg_buf[CMSG_SPACE(sizeof(struct ucred))] = {};
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = cmsg_buf,
+        .msg_controllen = sizeof(cmsg_buf),
+    };
+    ASSERT_THAT(recvmsg(fd, &msg, flags), SyscallSucceedsWithValue(0));
+    EXPECT_EQ(msg.msg_controllen, 0u);
+    EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  };
+
+  // Case 1: Peer closes immediately with SO_PASSCRED enabled on the receiver.
+  {
+    test_helper::ScopedSocketPair sv(SOCK_SEQPACKET);
+    ASSERT_TRUE(sv);
+    int one = 1;
+    ASSERT_THAT(setsockopt(sv[1].get(), SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)),
+                SyscallSucceeds());
+    sv[0].reset();
+
+    ASSERT_NO_FATAL_FAILURE(expect_eof_without_creds(sv[1].get(), MSG_PEEK));
+    ASSERT_NO_FATAL_FAILURE(expect_eof_without_creds(sv[1].get(), 0));
+  }
+
+  // Case 2: Peer sends one message then closes; the data message carries SCM_CREDENTIALS, while
+  // the subsequent EOF read returns 0 with msg_controllen == 0.
+  {
+    test_helper::ScopedSocketPair sv(SOCK_SEQPACKET);
+    ASSERT_TRUE(sv);
+    int one = 1;
+    ASSERT_THAT(setsockopt(sv[1].get(), SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)),
+                SyscallSucceeds());
+    ASSERT_THAT(send(sv[0].get(), "x", 1, 0), SyscallSucceedsWithValue(1));
+    sv[0].reset();
+
+    char rbuf[16] = {};
+    struct iovec iov = {.iov_base = rbuf, .iov_len = sizeof(rbuf)};
+    char cmsg_buf[CMSG_SPACE(sizeof(struct ucred))] = {};
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = cmsg_buf,
+        .msg_controllen = sizeof(cmsg_buf),
+    };
+    ASSERT_THAT(recvmsg(sv[1].get(), &msg, 0), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(rbuf[0], 'x');
+
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    ASSERT_NE(cmsg, nullptr);
+    EXPECT_EQ(cmsg->cmsg_level, SOL_SOCKET);
+    EXPECT_EQ(cmsg->cmsg_type, SCM_CREDENTIALS);
+    ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct ucred)));
+    struct ucred cred = {};
+    memcpy(&cred, CMSG_DATA(cmsg), sizeof(cred));
+    EXPECT_EQ(cred.pid, getpid());
+    EXPECT_EQ(cred.uid, getuid());
+    EXPECT_EQ(cred.gid, getgid());
+
+    ASSERT_NO_FATAL_FAILURE(expect_eof_without_creds(sv[1].get(), 0));
+  }
+
+  // Case 3: Peer calls shutdown(SHUT_WR) with SO_PASSCRED enabled on the receiver.
+  {
+    test_helper::ScopedSocketPair sv(SOCK_SEQPACKET);
+    ASSERT_TRUE(sv);
+    int one = 1;
+    ASSERT_THAT(setsockopt(sv[1].get(), SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)),
+                SyscallSucceeds());
+    ASSERT_THAT(shutdown(sv[0].get(), SHUT_WR), SyscallSucceeds());
+
+    ASSERT_NO_FATAL_FAILURE(expect_eof_without_creds(sv[1].get(), 0));
+  }
 }
 
 TEST(UnixSocket, StreamWaitAllPasscred) {

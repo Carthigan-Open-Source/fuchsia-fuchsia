@@ -37,9 +37,7 @@ use rustc_hash::FxHashSet;
 use starnix_logging::track_stub;
 use starnix_sync::{LockDepGuard, LockDepMutex, UnixSocketInnerLock, ordered_lock};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
-use starnix_uapi::errors::{
-    EACCES, EAGAIN, ECONNREFUSED, ECONNRESET, EINTR, EPERM, EPIPE, Errno, ErrnoCode,
-};
+use starnix_uapi::errors::{EAGAIN, ECONNREFUSED, ECONNRESET, EPIPE, Errno, ErrnoCode};
 use starnix_uapi::file_mode::Access;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserRef};
@@ -1807,9 +1805,7 @@ pub fn resolve_unix_socket_address(
         let mut context = LookupContext::default();
         let (parent, basename) =
             current_task.lookup_parent_at(&mut context, FdNumber::AT_FDCWD, name)?;
-        let name = parent.lookup_child(current_task, &mut context, basename).map_err(|errno| {
-            if matches!(errno.code, EACCES | EPERM | EINTR) { errno } else { errno!(ECONNREFUSED) }
-        })?;
+        let name = parent.lookup_child(current_task, &mut context, basename)?;
         name.check_access(current_task, AccessCheck::for_internal(Access::WRITE))?;
         name.entry.node.bound_socket().map(|s| s.clone()).ok_or_else(|| errno!(ECONNREFUSED))
     }
