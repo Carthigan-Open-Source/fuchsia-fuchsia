@@ -7,7 +7,6 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
-load("//build/bazel/rules/packages:resources.bzl", "resource")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -204,21 +203,6 @@ genrule(
     outs = ["test_fvm_small.sparse.blk"],
     cmd = "$(execpath //src/storage/bin/fvm) $@ sparse --compress lz4 --slice 32k --blob $(execpath :test-blobfs-image-gen) --data $(execpath :test-minfs-image-gen) --reserve-slices 4",
     tools = ["//src/storage/bin/fvm"],
-)
-
-# Kept above the sentinel in BUILD.gn alongside its compiled_action inputs.
-# @bazel2gn:skip
-resource(
-    name = "adapter-test-images",
-    testonly = True,
-    srcs = [
-        ":test-blobfs-image-gen",
-        ":test-fvm-sparse-image-gen",
-        ":test-fvm-sparse-small-image-gen",
-        ":test-minfs-image-gen",
-    ],
-    outputs = ["data/test_images/{{source_file_part}}"],
-    visibility = ["//src/storage/volume_image:__pkg__"],
 )
 
 fx_cc_library(

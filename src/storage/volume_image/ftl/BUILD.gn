@@ -184,10 +184,6 @@ source_set("ftl-test") {
     "//src/storage/volume_image/utils:fd-io",
     "//third_party/googletest:gtest",
   ]
-  visibility = [
-    ":*",
-    "//src/storage/volume_image:*",
-  ]
 }
 
 source_set("ftl-integration-test") {
@@ -203,9 +199,5 @@ source_set("ftl-integration-test") {
     "//src/storage/volume_image/utils:block-utils",
     "//src/storage/volume_image/utils:fd-io",
     "//third_party/googletest:gtest",
-  ]
-  visibility = [
-    ":*",
-    "//src/storage/volume_image:*",
   ]
 }
