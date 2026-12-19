@@ -1463,25 +1463,40 @@ mod ebpf_test {
         let cookie = get_socket_cookie(recv_socket.as_fd()).expect("Failed to get SO_COOKIE");
         maps.set_target_cookie(cookie);
 
-        let _attached = program.attach();
+        let mut attached_prog = Some(program.attach());
 
         let send_socket = UdpSocket::bind("127.0.0.1:0").expect("Failed to create UPD socket");
 
-        // Send an IPv4 packet.
+        // Send an IPv4 packet and receive it via `recv()` (`recvfrom` with a null
+        // source address). On Linux, `BPF_CGROUP_UDP6_RECVMSG` is not invoked when
+        // the source address pointer is null.
         let dst_port = recv_socket.local_addr().expect("Failed to get local ip").port();
         send_socket
             .send_to(&[1, 2, 3], ("127.0.0.1", dst_port))
             .expect("Failed to send UDP packet");
 
-        // The program shouldn't be called until `recv()`.
         assert_eq!(maps.get_count(), 0);
 
         let mut buf = [0; 10];
-        recv_socket.recv(&mut buf).expect("Failed to receive a UDP packet");
+        let n = recv_socket.recv(&mut buf).expect("Failed to receive a UDP packet");
+        assert_eq!(&buf[..n], &[1, 2, 3]);
+        assert_eq!(maps.get_count(), 0);
+
+        // Send a second IPv4 packet and receive it with `recv_from` (non-null
+        // source address), which invokes `BPF_CGROUP_UDP6_RECVMSG` with
+        // `::ffff:127.0.0.1`.
+        send_socket
+            .send_to(&[4, 5, 6], ("127.0.0.1", dst_port))
+            .expect("Failed to send second UDP packet");
+
+        let (n, src_addr) =
+            recv_socket.recv_from(&mut buf).expect("Failed to receive second UDP packet");
+        assert_eq!(&buf[..n], &[4, 5, 6]);
 
         assert_eq!(maps.get_count(), 1);
         let test_result = maps.get_test_result();
         let src_port = send_socket.local_addr().expect("Failed to get local ip").port();
+        assert_eq!(src_addr.port(), src_port);
         assert_eq!(test_result.sockaddr_port, src_port.to_be() as u32);
         assert_eq!(test_result.sockaddr_family, linux_uapi::AF_INET6);
         assert_eq!(test_result.sockaddr_ip, [0, 0, 0xffff0000, 0x0100007F]);
@@ -1489,6 +1504,196 @@ mod ebpf_test {
         assert_eq!(test_result.sk_protocol, IPPROTO_UDP as u32);
         assert_eq!(test_result.sk_family, linux_uapi::AF_INET6);
         assert_eq!(test_result.sk_state, linux_uapi::BPF_TCP_CLOSE);
+
+        // Unlike `recvfrom`, `recvmsg()` on Linux invokes `BPF_CGROUP_UDP6_RECVMSG`
+        // even when `msg_name` is null.
+        let recvmsg_raw = |fd: libc::c_int,
+                           with_name: bool,
+                           name_len: libc::socklen_t,
+                           flags: libc::c_int|
+         -> Result<Vec<u8>, std::io::Error> {
+            let mut msg_buf = [0u8; 64];
+            let mut iov =
+                libc::iovec { iov_base: msg_buf.as_mut_ptr().cast(), iov_len: msg_buf.len() };
+            // SAFETY: `sockaddr_storage` and `msghdr` are plain C structs safe to zero-initialize.
+            let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_iov = &mut iov;
+            hdr.msg_iovlen = 1;
+            if with_name {
+                hdr.msg_name = (&mut addr as *mut libc::sockaddr_storage).cast();
+            }
+            hdr.msg_namelen = name_len;
+            // SAFETY: `fd` is a valid open socket FD and `hdr` references live buffers for the
+            // duration of the syscall.
+            let n = unsafe { libc::recvmsg(fd, &mut hdr, flags) };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(msg_buf[..n as usize].to_vec())
+            }
+        };
+        let recvfrom_raw =
+            |fd: libc::c_int, mut addr_len: libc::socklen_t| -> Result<usize, std::io::Error> {
+                let mut msg_buf = [0u8; 64];
+                // SAFETY: `sockaddr_storage` is a plain C struct safe to zero-initialize.
+                let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                // SAFETY: `fd` is a valid open socket FD and `msg_buf`, `addr`, and `addr_len`
+                // are valid writable buffers for the duration of the syscall.
+                let n = unsafe {
+                    libc::recvfrom(
+                        fd,
+                        msg_buf.as_mut_ptr().cast(),
+                        msg_buf.len(),
+                        0,
+                        (&mut addr as *mut libc::sockaddr_storage).cast(),
+                        &mut addr_len,
+                    )
+                };
+                if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+            };
+        let addr_storage_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+
+        send_socket
+            .send_to(&[7, 8], ("127.0.0.1", dst_port))
+            .expect("Failed to send third UDP packet");
+        assert_eq!(recvmsg_raw(recv_socket.as_raw_fd(), false, 0, 0).unwrap(), vec![7, 8]);
+        assert_eq!(maps.get_count(), 2);
+
+        send_socket
+            .send_to(&[9, 10], ("127.0.0.1", dst_port))
+            .expect("Failed to send fourth UDP packet");
+        assert_eq!(
+            recvmsg_raw(recv_socket.as_raw_fd(), true, addr_storage_len, 0).unwrap(),
+            vec![9, 10]
+        );
+        assert_eq!(maps.get_count(), 3);
+
+        // `recvmsg` with non-null `msg_name` and negative `msg_namelen` (`> i32::MAX`)
+        // returns `EINVAL` before dequeuing the packet or invoking the hook.
+        send_socket
+            .send_to(&[11, 12], ("127.0.0.1", dst_port))
+            .expect("Failed to send fifth UDP packet");
+        let err = recvmsg_raw(recv_socket.as_raw_fd(), true, u32::MAX, 0).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(maps.get_count(), 3);
+
+        // When `msg_name` is null, `msg_namelen` is ignored, so the queued packet is
+        // still delivered and invokes the hook.
+        assert_eq!(recvmsg_raw(recv_socket.as_raw_fd(), false, u32::MAX, 0).unwrap(), vec![11, 12]);
+        assert_eq!(maps.get_count(), 4);
+
+        // Empty queue with non-null `msg_name` and negative `msg_namelen` also fails
+        // with `EINVAL` rather than `EAGAIN`.
+        let err =
+            recvmsg_raw(recv_socket.as_raw_fd(), true, u32::MAX, libc::MSG_DONTWAIT).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(maps.get_count(), 4);
+
+        // Unlike `recvmsg`, `recvfrom` with non-null `src_addr` and negative `*addrlen`
+        // dequeues the packet and runs the hook before failing with `EINVAL`.
+        send_socket
+            .send_to(&[13, 14], ("127.0.0.1", dst_port))
+            .expect("Failed to send sixth UDP packet");
+        let err = recvfrom_raw(recv_socket.as_raw_fd(), u32::MAX).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(maps.get_count(), 5);
+        recv_socket.set_nonblocking(true).expect("Failed to set nonblocking");
+        assert_eq!(recv_socket.recv(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        recv_socket.set_nonblocking(false).expect("Failed to restore blocking");
+
+        // A zero-length UDP datagram still carries a peer address and invokes the hook.
+        send_socket
+            .send_to(&[], ("127.0.0.1", dst_port))
+            .expect("Failed to send zero-length UDP packet");
+        assert_eq!(
+            recvmsg_raw(recv_socket.as_raw_fd(), true, addr_storage_len, 0).unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(maps.get_count(), 6);
+
+        // Non-UDP IPv6 datagram sockets (ICMPv6 ping) must not invoke the UDP hook.
+        {
+            const PING_GROUP_RANGE_PATH: &str = "/proc/sys/net/ipv4/ping_group_range";
+            struct PingGroupRangeGuard(String);
+            impl Drop for PingGroupRangeGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut f) = OpenOptions::new().write(true).open(PING_GROUP_RANGE_PATH) {
+                        let _ = f.write_all(self.0.as_bytes());
+                    }
+                }
+            }
+            let orig_range = std::fs::read_to_string(PING_GROUP_RANGE_PATH)
+                .expect("Failed to read ping_group_range");
+            let _guard = PingGroupRangeGuard(orig_range);
+            OpenOptions::new()
+                .write(true)
+                .open(PING_GROUP_RANGE_PATH)
+                .expect("Failed to open ping_group_range")
+                .write_all(b"0 2147483647")
+                .expect("Failed to write ping_group_range");
+
+            // SAFETY: Creating an ICMPv6 datagram socket.
+            let ping_raw =
+                unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, libc::IPPROTO_ICMPV6) };
+            assert!(ping_raw >= 0, "socket(ICMPV6) failed: {:?}", std::io::Error::last_os_error());
+            // SAFETY: `ping_raw` is a newly created valid FD.
+            let ping_fd = unsafe { OwnedFd::from_raw_fd(ping_raw) };
+            let ping_cookie =
+                get_socket_cookie(ping_fd.as_fd()).expect("Failed to get ping cookie");
+            maps.set_target_cookie(ping_cookie);
+
+            // SAFETY: `sockaddr_in6` is a plain C struct safe to zero-initialize.
+            let mut dst: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            dst.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            dst.sin6_addr = libc::in6_addr { s6_addr: std::net::Ipv6Addr::LOCALHOST.octets() };
+            let echo_req: [u8; 8] = [128, 0, 0, 0, 0, 0, 0, 1];
+            // SAFETY: `ping_fd` is valid and `echo_req`/`dst` are readable for the syscall.
+            let sent = unsafe {
+                libc::sendto(
+                    ping_fd.as_raw_fd(),
+                    echo_req.as_ptr().cast(),
+                    echo_req.len(),
+                    0,
+                    (&dst as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(sent as usize, echo_req.len(), "sendto(ICMPV6) failed");
+            let recvd = recvfrom_raw(ping_fd.as_raw_fd(), addr_storage_len)
+                .expect("recvfrom(ICMPV6) failed");
+            assert!(recvd >= echo_req.len());
+            assert_eq!(maps.get_count(), 6);
+        }
+
+        // `SHUT_RD` and `SHUT_RDWR` EOF must return 0 without failing or invoking the hook,
+        // both with and without an attached eBPF program.
+        for with_hook in [true, false] {
+            if !with_hook {
+                assert!(attached_prog.take().is_some());
+            }
+            for how in [libc::SHUT_RD, libc::SHUT_RDWR] {
+                let s = UdpSocket::bind("[::]:0").expect("Failed to bind EOF UDP socket");
+                // Connect first so `shutdown` succeeds on UDP rather than returning `ENOTCONN`.
+                s.connect("[::1]:12345").expect("Failed to connect EOF UDP socket");
+                let s_cookie = get_socket_cookie(s.as_fd()).expect("Failed to get SO_COOKIE");
+                maps.set_target_cookie(s_cookie);
+                // SAFETY: `s` is a valid open socket FD.
+                let ret = unsafe { libc::shutdown(s.as_raw_fd(), how) };
+                assert_eq!(ret, 0, "shutdown(how={how}) failed");
+                assert_eq!(
+                    recvmsg_raw(s.as_raw_fd(), true, addr_storage_len, 0)
+                        .expect("recvmsg on shutdown socket failed"),
+                    Vec::<u8>::new()
+                );
+                assert_eq!(
+                    recvfrom_raw(s.as_raw_fd(), addr_storage_len)
+                        .expect("recvfrom on shutdown socket failed"),
+                    0
+                );
+                assert_eq!(maps.get_count(), 6);
+            }
+        }
     }
 
     // The following tests both attach eBPF programs to

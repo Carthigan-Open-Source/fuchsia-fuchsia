@@ -177,6 +177,10 @@ pub fn recvmsg_with_header(
     deadline: Option<zx::MonotonicInstant>,
 ) -> Result<usize, Errno> {
     let socket_ops = SocketFile::get_from_file(file)?;
+    let msg_name = message_header.name;
+    if !msg_name.is_null() && message_header.name_len > i32::MAX as u32 {
+        return error!(EINVAL);
+    }
     let iovec = read_iovec_from_msghdr(current_task, message_header.as_unmut())?;
 
     let flags = SocketMessageFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL))?;
@@ -230,11 +234,7 @@ pub fn recvmsg_with_header(
 
     message_header.control_len = cmsg_bytes_written;
 
-    let msg_name = message_header.name;
     if !msg_name.is_null() {
-        if message_header.name_len > i32::MAX as u32 {
-            return error!(EINVAL);
-        }
         let bytes = info.address.map(|a| a.to_bytes()).unwrap_or_else(|| vec![]);
         let num_bytes = std::cmp::min(message_header.name_len as usize, bytes.len());
         message_header.name_len = bytes.len() as u32;
@@ -291,25 +291,24 @@ pub fn recvfrom_impl(
 
     let flags = SocketMessageFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL))?;
     let socket_ops = file.downcast_file::<SocketFile>().unwrap();
-    let info = socket_ops.recvmsg(
-        current_task,
-        &file,
-        &mut UserBuffersOutputBuffer::unified_new_at(current_task, user_buffer, buffer_length)?,
-        flags,
-        None,
-    )?;
-
-    if !user_src_address.is_null() {
+    let mut output_buffer =
+        UserBuffersOutputBuffer::unified_new_at(current_task, user_buffer, buffer_length)?;
+    let (bytes_read, message_length) = if user_src_address.is_null() {
+        let info = socket_ops.recv_data(current_task, &file, &mut output_buffer, flags)?;
+        (info.bytes_read, info.message_length)
+    } else {
+        let info = socket_ops.recvmsg(current_task, &file, &mut output_buffer, flags, None)?;
         let bytes = info.address.map(|a| a.to_bytes()).unwrap_or_else(|| vec![]);
         write_socket_address(current_task, user_src_address, user_src_address_length, &bytes)?;
-    }
+        (info.bytes_read, info.message_length)
+    };
 
     if flags.contains(SocketMessageFlags::TRUNC)
         && socket_ops.socket.socket_type != SocketType::Stream
     {
-        Ok(info.message_length)
+        Ok(message_length)
     } else {
-        Ok(info.bytes_read)
+        Ok(bytes_read)
     }
 }
 
