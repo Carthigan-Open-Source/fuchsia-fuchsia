@@ -48,6 +48,7 @@ fuchsia_board_configuration(
         "fuchsia::utc_start_at_startup",
         "fuchsia::vulkan_gpu",
         "fuchsia::vulkan_lavapipe",
+        "fuchsia::xhci",
         # keep-sorted end
     ],
     # Virtual QEMU board without physical flash partition size limits.
