@@ -269,13 +269,16 @@ impl AioContextInner {
         let id = validated.id;
         let iocb_addr = validated.iocb_addr;
         let eventfd = validated.eventfd.clone();
-        let async_id = self.operations.reserve_async_slot(
-            worker_type,
-            id,
-            Arc::clone(&validated.file),
-            iocb_addr,
-            eventfd.clone(),
-        )?;
+        let (async_id, validated) =
+            match self.operations.try_reserve_async_slot(worker_type, validated, mm)? {
+                ReserveAsyncOutcome::Reserved(async_id, validated) => (async_id, validated),
+                ReserveAsyncOutcome::EnqueuedSync { should_spawn } => {
+                    if should_spawn {
+                        self.spawn_worker_for(current_task, worker_type);
+                    }
+                    return Ok(());
+                }
+            };
         let effective_offset =
             if validated.file.ops().is_seekable() { Some(validated.offset) } else { None };
         let weak_inner = Arc::downgrade(self);
@@ -363,9 +366,10 @@ impl AioContextInner {
                 Ok(())
             }
             Ok(None) => {
-                // Build the fallback operation outside `AioPendingOperationsLock` so write buffer
-                // snapshots never read user memory while holding the queue lock.
-                let op = validated.into_sync_operation(mm);
+                // Keep async-capable write fallbacks lazy so user buffers are not read until the
+                // write worker runs `FileOps::write` (preserving backend backpressure bounds).
+                let (op, released_file) = validated.into_deferred_sync_operation(mm);
+                drop(released_file);
                 match self.operations.convert_unused_async_slot_to_sync(async_id, op)? {
                     SyncConversion::SpawnWorker(should_spawn) => {
                         if should_spawn {
@@ -621,11 +625,32 @@ impl ValidatedIocb {
         };
         IoOperation { op, offset, id, iocb_addr, eventfd }
     }
+
+    /// Converts an async-capable operation into a sync-worker operation without reading user
+    /// memory eagerly. Returns any displaced `FileHandle` so callers holding
+    /// `AioPendingOperationsLock` can drop it after releasing the lock.
+    fn into_deferred_sync_operation(
+        self,
+        mm: &Arc<MemoryManager>,
+    ) -> (IoOperation, Option<FileHandle>) {
+        let Self { file, op_type, buffers, offset, id, iocb_addr, eventfd, .. } = self;
+        let (op, released_file) = match op_type {
+            OpType::PRead | OpType::PReadV => (
+                IoOperationType::Read { file: Arc::downgrade(&file), mm: Arc::clone(mm), buffers },
+                Some(file),
+            ),
+            OpType::PWrite | OpType::PWriteV => {
+                (IoOperationType::DeferredWrite { file, mm: Arc::clone(mm), buffers }, None)
+            }
+        };
+        (IoOperation { op, offset, id, iocb_addr, eventfd }, released_file)
+    }
 }
 
 enum IoOperationType {
     Read { file: WeakFileHandle, mm: Arc<MemoryManager>, buffers: UserBuffers },
     Write { file: FileHandle, buffer: Result<VecInputBuffer, Errno> },
+    DeferredWrite { file: FileHandle, mm: Arc<MemoryManager>, buffers: UserBuffers },
 }
 
 struct IoOperation {
@@ -640,8 +665,23 @@ impl IoOperation {
     fn worker_type(&self) -> WorkerType {
         match &self.op {
             IoOperationType::Read { .. } => WorkerType::Read,
-            IoOperationType::Write { .. } => WorkerType::Write,
+            IoOperationType::Write { .. } | IoOperationType::DeferredWrite { .. } => {
+                WorkerType::Write
+            }
         }
+    }
+
+    fn weak_file(&self) -> &WeakFileHandle {
+        match &self.op {
+            IoOperationType::Read { file, .. } => file,
+            IoOperationType::Write { file, .. } | IoOperationType::DeferredWrite { file, .. } => {
+                file.weak_handle()
+            }
+        }
+    }
+
+    fn is_deferred_write(&self) -> bool {
+        matches!(self.op, IoOperationType::DeferredWrite { .. })
     }
 
     fn execute(&mut self, current_task: &CurrentTask) -> Option<Result<SyscallResult, Errno>> {
@@ -662,6 +702,10 @@ impl IoOperation {
                 }
                 Err(errno) => Err(errno.clone()),
             },
+            IoOperationType::DeferredWrite { file, mm, buffers } => {
+                Self::do_deferred_write(current_task, file, mm, std::mem::take(buffers), offset)
+                    .map(Into::into)
+            }
         };
         Some(result)
     }
@@ -683,6 +727,17 @@ impl IoOperation {
         } else {
             file.read(current_task, &mut output_buffer)
         }
+    }
+
+    fn do_deferred_write(
+        current_task: &CurrentTask,
+        file: &FileHandle,
+        mm: &MemoryManager,
+        buffers: UserBuffers,
+        offset: usize,
+    ) -> Result<usize, Errno> {
+        let mut input_buffer = UserBuffersInputBuffer::syscall_new(mm, buffers)?;
+        Self::do_write(current_task, file, offset, &mut input_buffer)
     }
 
     fn do_write(
@@ -760,6 +815,16 @@ impl ActiveAsyncOp {
     }
 }
 
+enum ReserveAsyncOutcome {
+    Reserved(u64, ValidatedIocb),
+    EnqueuedSync { should_spawn: bool },
+}
+
+struct ActiveSyncWrite {
+    file: WeakFileHandle,
+    is_deferred: bool,
+}
+
 #[derive(Default)]
 struct PendingOperations {
     is_stopped: bool,
@@ -770,7 +835,8 @@ struct PendingOperations {
     // directly during `io_submit` and tracked in `active_async_ops`.
     read_ops: VecDeque<IoOperation>,
     write_ops: VecDeque<IoOperation>,
-    in_flight_sync_ops: usize,
+    active_sync_read_file: Option<WeakFileHandle>,
+    active_sync_write: Option<ActiveSyncWrite>,
     next_async_id: u64,
     active_async_ops: BTreeMap<u64, ActiveAsyncOp>,
     completing_read_waiters: Vec<Arc<zx::Event>>,
@@ -796,8 +862,21 @@ impl PendingOperations {
     fn ops_len(&self) -> usize {
         self.read_ops.len()
             + self.write_ops.len()
-            + self.in_flight_sync_ops
+            + usize::from(self.active_sync_read_file.is_some())
+            + usize::from(self.active_sync_write.is_some())
             + self.active_async_ops.len()
+    }
+
+    fn has_pending_sync_op_for(&self, worker_type: WorkerType, file: &FileHandle) -> bool {
+        let target = file.weak_handle();
+        let (active, ops) = match worker_type {
+            WorkerType::Read => (self.active_sync_read_file.as_ref(), &self.read_ops),
+            WorkerType::Write => {
+                (self.active_sync_write.as_ref().map(|w| &w.file), &self.write_ops)
+            }
+        };
+        active.is_some_and(|w| Weak::ptr_eq(w, target))
+            || ops.iter().any(|op| Weak::ptr_eq(op.weak_file(), target))
     }
 }
 
@@ -825,35 +904,50 @@ impl OperationQueue {
         }
     }
 
-    fn reserve_async_slot(
+    /// Reserves an async slot when no fallback sync operations for `validated.file` are queued or
+    /// in flight on `worker_type`, or atomically enqueues a deferred sync operation behind them to
+    /// preserve per-file FIFO ordering.
+    fn try_reserve_async_slot(
         &self,
         worker_type: WorkerType,
-        id: u64,
-        file: FileHandle,
-        iocb_addr: IocbPtr,
-        eventfd: Option<WeakFileHandle>,
-    ) -> Result<u64, Errno> {
-        let mut pending = self.pending.lock();
-        if pending.is_stopped {
-            return error!(EINVAL);
+        validated: ValidatedIocb,
+        mm: &Arc<MemoryManager>,
+    ) -> Result<ReserveAsyncOutcome, Errno> {
+        let (result, drop_file, drop_validated) = {
+            let mut pending = self.pending.lock();
+            if pending.is_stopped {
+                (error!(EINVAL), None, Some(validated))
+            } else if pending.ops_len() >= self.max_operations {
+                (error!(EAGAIN), None, Some(validated))
+            } else if pending.has_pending_sync_op_for(worker_type, &validated.file) {
+                let (op, released_file) = validated.into_deferred_sync_operation(mm);
+                pending.ops_for(worker_type).push_back(op);
+                let should_spawn =
+                    !std::mem::replace(pending.worker_spawned_mut(worker_type), true);
+                (Ok(ReserveAsyncOutcome::EnqueuedSync { should_spawn }), released_file, None)
+            } else {
+                let async_id = pending.next_async_id;
+                pending.next_async_id = pending.next_async_id.wrapping_add(1);
+                pending.active_async_ops.insert(
+                    async_id,
+                    ActiveAsyncOp {
+                        worker_type,
+                        id: validated.id,
+                        file: Arc::clone(&validated.file),
+                        iocb_addr: validated.iocb_addr,
+                        eventfd: validated.eventfd.clone(),
+                        state: AsyncSlotState::Submitting,
+                    },
+                );
+                (Ok(ReserveAsyncOutcome::Reserved(async_id, validated)), None, None)
+            }
+        };
+        drop(drop_file);
+        drop(drop_validated);
+        if matches!(result, Ok(ReserveAsyncOutcome::EnqueuedSync { .. })) {
+            self.waiters_for(worker_type).notify_unordered_count(1);
         }
-        if pending.ops_len() >= self.max_operations {
-            return error!(EAGAIN);
-        }
-        let async_id = pending.next_async_id;
-        pending.next_async_id = pending.next_async_id.wrapping_add(1);
-        pending.active_async_ops.insert(
-            async_id,
-            ActiveAsyncOp {
-                worker_type,
-                id,
-                file,
-                iocb_addr,
-                eventfd,
-                state: AsyncSlotState::Submitting,
-            },
-        );
-        Ok(async_id)
+        result
     }
 
     fn activate_async_slot(
@@ -1056,14 +1150,28 @@ impl OperationQueue {
     }
 
     fn stop(&self, cancel_writes: bool) -> (bool, bool) {
-        let (read_ops, write_ops, async_ops, wait_read, wait_write) = {
+        let (read_ops, write_ops, async_ops, read_task, write_task, wait_read, wait_write) = {
             let mut pending = self.pending.lock();
             pending.is_stopped = true;
             let read_ops = std::mem::take(&mut pending.read_ops);
             let write_ops = if cancel_writes {
                 std::mem::take(&mut pending.write_ops)
             } else {
-                VecDeque::new()
+                // Cancel queued `DeferredWrite` fallbacks on implicit teardown too: they hold a
+                // strong `FileHandle` and `Arc<MemoryManager>` and may block on the endpoint file
+                // closing (which waits for `AioContext::drop`), whereas eager-snapshot `Write`
+                // operations for non-async files continue draining.
+                let mut retained = VecDeque::new();
+                let mut canceled = VecDeque::new();
+                for op in std::mem::take(&mut pending.write_ops) {
+                    if op.is_deferred_write() {
+                        canceled.push_back(op);
+                    } else {
+                        retained.push_back(op);
+                    }
+                }
+                pending.write_ops = retained;
+                canceled
             };
             let mut retained_async = BTreeMap::new();
             let mut extracted_async = Vec::new();
@@ -1086,24 +1194,35 @@ impl OperationQueue {
                 }
             }
             pending.active_async_ops = retained_async;
-            if let Some(task) = std::mem::take(&mut pending.active_read_task).upgrade() {
+            let read_task = std::mem::take(&mut pending.active_read_task).upgrade();
+            if let Some(task) = read_task.as_ref() {
                 task.write().set_flags(TaskFlags::WORK_CANCELLED, true);
                 task.interrupt();
             }
-            if cancel_writes {
-                if let Some(task) = std::mem::take(&mut pending.active_write_task).upgrade() {
+            let write_task = if cancel_writes
+                || pending.active_sync_write.as_ref().is_some_and(|w| w.is_deferred)
+            {
+                let task = std::mem::take(&mut pending.active_write_task).upgrade();
+                if let Some(task) = task.as_ref() {
                     task.write().set_flags(TaskFlags::WORK_CANCELLED, true);
                     task.interrupt();
                 }
-            }
+                task
+            } else {
+                None
+            };
             (
                 read_ops,
                 write_ops,
                 extracted_async,
+                read_task,
+                write_task,
                 pending.read_worker_spawned,
                 pending.write_worker_spawned,
             )
         };
+        drop(read_task);
+        drop(write_task);
         for op in async_ops {
             if cancel_writes || op.worker_type == WorkerType::Read {
                 op.cancel_and_release();
@@ -1119,16 +1238,26 @@ impl OperationQueue {
     }
 
     fn finish_active_sync_op(&self, current_task: &CurrentTask, worker_type: WorkerType) -> bool {
-        let mut pending = self.pending.lock();
-        pending.in_flight_sync_ops = pending.in_flight_sync_ops.saturating_sub(1);
-        match worker_type {
-            WorkerType::Read => pending.active_read_task = Default::default(),
-            WorkerType::Write => pending.active_write_task = Default::default(),
-        }
-        let mut task_state = current_task.write();
-        let was_cancelled = task_state.base.flags().contains(TaskFlags::WORK_CANCELLED);
-        task_state.set_flags(TaskFlags::WORK_CANCELLED, false);
-        !was_cancelled
+        let (should_emit, drop_file, drop_task) = {
+            let mut pending = self.pending.lock();
+            let (drop_file, drop_task) = match worker_type {
+                WorkerType::Read => (
+                    pending.active_sync_read_file.take(),
+                    std::mem::take(&mut pending.active_read_task),
+                ),
+                WorkerType::Write => (
+                    pending.active_sync_write.take().map(|w| w.file),
+                    std::mem::take(&mut pending.active_write_task),
+                ),
+            };
+            let mut task_state = current_task.write();
+            let was_cancelled = task_state.base.flags().contains(TaskFlags::WORK_CANCELLED);
+            task_state.set_flags(TaskFlags::WORK_CANCELLED, false);
+            (!was_cancelled, drop_file, drop_task)
+        };
+        drop(drop_file);
+        drop(drop_task);
+        should_emit
     }
 
     fn dequeue(&self, current_task: &CurrentTask, worker_type: WorkerType) -> Option<IoAction> {
@@ -1139,8 +1268,9 @@ impl OperationQueue {
                     return Some(IoAction::Stop);
                 }
                 if let Some(op) = pending.read_ops.pop_front() {
+                    debug_assert!(pending.active_sync_read_file.is_none());
+                    pending.active_sync_read_file = Some(op.weak_file().clone());
                     pending.active_read_task = current_task.weak_task();
-                    pending.in_flight_sync_ops += 1;
                     Some(IoAction::Op(op))
                 } else {
                     None
@@ -1148,8 +1278,12 @@ impl OperationQueue {
             }
             WorkerType::Write => {
                 if let Some(op) = pending.write_ops.pop_front() {
+                    debug_assert!(pending.active_sync_write.is_none());
+                    pending.active_sync_write = Some(ActiveSyncWrite {
+                        file: op.weak_file().clone(),
+                        is_deferred: op.is_deferred_write(),
+                    });
                     pending.active_write_task = current_task.weak_task();
-                    pending.in_flight_sync_ops += 1;
                     return Some(IoAction::Op(op));
                 }
                 if pending.is_stopped {
@@ -4666,6 +4800,706 @@ mod tests {
             assert_eq!(pending_signals, SigSet::default());
 
             aio_ctx.destroy();
+        })
+        .await;
+    }
+
+    struct TestFallbackOrderingFile {
+        max_async_len: usize,
+        async_write_calls: Arc<std::sync::atomic::AtomicUsize>,
+        async_read_calls: Arc<std::sync::atomic::AtomicUsize>,
+        sync_write_entered: Arc<zx::Event>,
+        sync_write_gate: Arc<zx::Event>,
+        sync_read_entered: Arc<zx::Event>,
+        sync_read_gate: Arc<zx::Event>,
+        writes_recorded: Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>,
+        reads_recorded: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl FileOps for TestFallbackOrderingFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn supports_async_io(&self) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            let _ = self.sync_read_entered.signal(zx::Signals::NONE, zx::Signals::USER_0);
+            let _ =
+                self.sync_read_gate.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE);
+            self.reads_recorded.lock().push("sync");
+            data.write(b"sync")
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            let _ = self.sync_write_entered.signal(zx::Signals::NONE, zx::Signals::USER_0);
+            let _ =
+                self.sync_write_gate.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE);
+            let bytes = data.read_all()?;
+            let len = bytes.len();
+            self.writes_recorded.lock().push(("sync", bytes));
+            Ok(len)
+        }
+
+        fn async_read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            max_len: usize,
+            mut completer: AsyncReadCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            self.async_read_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if max_len > self.max_async_len {
+                completer.disarm();
+                return Ok(None);
+            }
+            self.reads_recorded.lock().push("async");
+            completer.complete_with(|out| out.write(b"fast"));
+            Ok(Some(AsyncIoCanceler::new(|| {})))
+        }
+
+        fn async_write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+            mut completer: AsyncWriteCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            self.async_write_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if data.available() > self.max_async_len {
+                completer.disarm();
+                return Ok(None);
+            }
+            let bytes = data.read_all()?;
+            let len = bytes.len();
+            self.writes_recorded.lock().push(("async", bytes));
+            completer.complete(Ok(len));
+            Ok(Some(AsyncIoCanceler::new(|| {})))
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_async_fallback_preserves_per_file_fifo_and_defers_write_reads() {
+        spawn_kernel_and_run(async |current_task| {
+            let page = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let w1_buf = page;
+            let w2_buf = (page + 16u64).unwrap();
+            let w3_buf = (page + 48u64).unwrap();
+            let v1_buf = (page + 64u64).unwrap();
+            let v2_buf = (page + 80u64).unwrap();
+            let iov_buf = (page + 96u64).unwrap();
+            let w4_buf = (page + 160u64).unwrap();
+            let r_buf = (page + 192u64).unwrap();
+            let unmapped_buf = UserAddress::from(0x1000u64);
+
+            current_task.write_memory(w1_buf, b"W1__").expect("w1");
+            current_task.write_memory(w2_buf, b"W2_INITIAL").expect("w2");
+            current_task.write_memory(w3_buf, b"W3__").expect("w3");
+            current_task.write_memory(v1_buf, b"V1+").expect("v1");
+            current_task.write_memory(v2_buf, b"V2").expect("v2");
+            current_task.write_memory(w4_buf, b"W4__").expect("w4");
+            let iovs = [
+                UserBuffer { address: v1_buf, length: 3 },
+                UserBuffer { address: v2_buf, length: 2 },
+            ];
+            current_task.write_objects(UserRef::new(iov_buf), &iovs).expect("write iovs");
+
+            let async_write_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let async_read_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sync_write_entered = Arc::new(zx::Event::create());
+            let sync_write_gate = Arc::new(zx::Event::create());
+            let sync_read_entered = Arc::new(zx::Event::create());
+            let sync_read_gate = Arc::new(zx::Event::create());
+            let writes_recorded = Arc::new(Mutex::new(Vec::new()));
+            let reads_recorded = Arc::new(Mutex::new(Vec::new()));
+
+            let file1 = Anon::new_private_file(
+                current_task,
+                Box::new(TestFallbackOrderingFile {
+                    max_async_len: 4,
+                    async_write_calls: Arc::clone(&async_write_calls),
+                    async_read_calls: Arc::clone(&async_read_calls),
+                    sync_write_entered: Arc::clone(&sync_write_entered),
+                    sync_write_gate: Arc::clone(&sync_write_gate),
+                    sync_read_entered: Arc::clone(&sync_read_entered),
+                    sync_read_gate: Arc::clone(&sync_read_gate),
+                    writes_recorded: Arc::clone(&writes_recorded),
+                    reads_recorded: Arc::clone(&reads_recorded),
+                }),
+                OpenFlags::RDWR,
+                "[test-fallback-fifo-1]",
+            );
+            let fd1 = current_task.add_file(file1, FdFlags::empty()).expect("fd1");
+
+            // Unrelated async file on the same AioContext must not be serialized behind file1.
+            let other_ops = TestAsyncIoFile::new(None);
+            let other_pending_writes = Arc::clone(&other_ops.pending_writes);
+            let file2 = Anon::new_private_file(
+                current_task,
+                Box::new(other_ops),
+                OpenFlags::RDWR,
+                "[test-fallback-fifo-other]",
+            );
+            let fd2 = current_task.add_file(file2, FdFlags::empty()).expect("fd2");
+
+            let ctx_id = AioContext::create(current_task, 16).expect("create ctx");
+            let aio = current_task.mm().unwrap().get_aio_context(ctx_id.into()).unwrap();
+
+            let iocb_ref = |idx: u64| IocbPtr::new((page + (512u64 + idx * 64u64)).unwrap());
+
+            // 1. Small write takes async fast path.
+            let cb_w1 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w1_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x1,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_w1, iocb_ref(0)).expect("submit w1");
+            assert_eq!(async_write_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // 2. Oversized write falls back to write_worker (DeferredWrite) and blocks before read.
+            let cb_w2 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w2_buf.ptr() as u64,
+                aio_nbytes: 10,
+                aio_data: 0x2,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_w2, iocb_ref(1)).expect("submit w2");
+            assert_eq!(async_write_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            sync_write_entered
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("w2 entered sync write");
+
+            // 3. Smaller write on the SAME file must queue behind w2 instead of calling async_write.
+            let cb_w3 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w3_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x3,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_w3, iocb_ref(2)).expect("submit w3");
+            assert_eq!(
+                async_write_calls.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "small write must not bypass queued/active sync fallback write for same file"
+            );
+
+            // 4. Vectored PWRITEV, a canceled write, and an EFAULT write queued behind w3.
+            let cb_w3v = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITEV as u16,
+                aio_buf: iov_buf.ptr() as u64,
+                aio_nbytes: 2,
+                aio_data: 0x4,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_w3v, iocb_ref(3)).expect("submit w3v");
+
+            let cb_cancel = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w3_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x5,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_cancel, iocb_ref(4)).expect("submit cancel");
+            aio.cancel(current_task, cb_cancel, iocb_ref(4)).expect("cancel queued DeferredWrite");
+
+            let cb_efault = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: unmapped_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x6,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_efault, iocb_ref(5)).expect("submit efault");
+
+            // 5. Write on unrelated file2 still dispatches via async_write immediately.
+            let cb_other = iocb {
+                aio_fildes: fd2.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w1_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x7,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_other, iocb_ref(6)).expect("submit other");
+            let (other_bytes, other_completer) =
+                other_pending_writes.lock().pop_front().expect("file2 dispatched async");
+            assert_eq!(other_bytes, b"W1__");
+            other_completer.complete(Ok(4));
+
+            // 6. Update w2's user buffer before releasing sync_write_gate to prove DeferredWrite
+            // did not snapshot user memory eagerly during io_submit.
+            current_task.write_memory(w2_buf, b"W2_UPDATED").expect("mutate w2");
+            sync_write_gate.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("release w2");
+
+            let events = aio
+                .get_events(current_task, 7, 16, zx::MonotonicInstant::INFINITE)
+                .expect("get write events");
+            let ecanceled_res = errno!(ECANCELED).return_value() as i64;
+            let efault_res = errno!(EFAULT).return_value() as i64;
+            let mut results: BTreeMap<u64, i64> = BTreeMap::new();
+            for ev in events {
+                results.insert(ev.data, ev.res);
+            }
+            assert_eq!(results.get(&0x1), Some(&4));
+            assert_eq!(results.get(&0x2), Some(&10));
+            assert_eq!(results.get(&0x3), Some(&4));
+            assert_eq!(results.get(&0x4), Some(&5));
+            assert_eq!(results.get(&0x5), Some(&ecanceled_res));
+            assert_eq!(results.get(&0x6), Some(&efault_res));
+            assert_eq!(results.get(&0x7), Some(&4));
+
+            assert_eq!(
+                *writes_recorded.lock(),
+                vec![
+                    ("async", b"W1__".to_vec()),
+                    ("sync", b"W2_UPDATED".to_vec()),
+                    ("sync", b"W3__".to_vec()),
+                    ("sync", b"V1+V2".to_vec()),
+                ],
+                "writes must execute in strict FIFO order without bypassing fallback writes"
+            );
+
+            // 7. Once sync write backlog drains, subsequent small writes resume async_write.
+            let cb_w4 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w4_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x8,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_w4, iocb_ref(7)).expect("submit w4");
+            assert_eq!(async_write_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+            let ev_w4 =
+                aio.get_events(current_task, 1, 1, zx::MonotonicInstant::INFINITE).expect("get w4");
+            assert_eq!((ev_w4[0].data, ev_w4[0].res), (0x8, 4));
+            assert_eq!(writes_recorded.lock().last(), Some(&("async", b"W4__".to_vec())));
+
+            // 8. Mirror check for async_read Ok(None) fallback FIFO ordering.
+            let cb_r1 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                aio_buf: r_buf.ptr() as u64,
+                aio_nbytes: 8,
+                aio_data: 0x11,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_r1, iocb_ref(8)).expect("submit r1");
+            assert_eq!(async_read_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            sync_read_entered
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("r1 entered sync read");
+
+            let cb_r2 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                aio_buf: r_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x12,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_r2, iocb_ref(9)).expect("submit r2");
+            assert_eq!(
+                async_read_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "small read must not bypass active sync fallback read for same file"
+            );
+
+            sync_read_gate.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("release reads");
+            let read_events = aio
+                .get_events(current_task, 2, 2, zx::MonotonicInstant::INFINITE)
+                .expect("get read events");
+            assert_eq!(read_events.len(), 2);
+            assert_eq!(*reads_recorded.lock(), vec!["sync", "sync"]);
+
+            let cb_r3 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                aio_buf: r_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x13,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_r3, iocb_ref(10)).expect("submit r3");
+            assert_eq!(async_read_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            let ev_r3 =
+                aio.get_events(current_task, 1, 1, zx::MonotonicInstant::INFINITE).expect("get r3");
+            assert_eq!((ev_r3[0].data, ev_r3[0].res), (0x13, 4));
+            assert_eq!(*reads_recorded.lock(), vec!["sync", "sync", "async"]);
+
+            // 9. Queued-only scan check: block each worker on a different file (`blocker_fd`) so
+            // `active_sync_*` points to `blocker_fd`, queue a fallback op for `fd1` behind it, and
+            // verify a subsequent small op for `fd1` matches the queued scan instead of bypassing
+            // via `async_write` / `async_read`.
+            let blocker_write_entered = Arc::new(zx::Event::create());
+            let blocker_write_gate = Arc::new(zx::Event::create());
+            let blocker_read_entered = Arc::new(zx::Event::create());
+            let blocker_read_gate = Arc::new(zx::Event::create());
+            let blocker_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestFallbackOrderingFile {
+                    max_async_len: 0,
+                    async_write_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    async_read_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    sync_write_entered: Arc::clone(&blocker_write_entered),
+                    sync_write_gate: Arc::clone(&blocker_write_gate),
+                    sync_read_entered: Arc::clone(&blocker_read_entered),
+                    sync_read_gate: Arc::clone(&blocker_read_gate),
+                    writes_recorded: Arc::new(Mutex::new(Vec::new())),
+                    reads_recorded: Arc::new(Mutex::new(Vec::new())),
+                }),
+                OpenFlags::RDWR,
+                "[test-fallback-fifo-blocker]",
+            );
+            let blocker_fd = current_task.add_file(blocker_file, FdFlags::empty()).expect("bfd");
+
+            writes_recorded.lock().clear();
+            let cb_bw = iocb {
+                aio_fildes: blocker_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w1_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x21,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_bw, iocb_ref(11)).expect("submit blocker write");
+            blocker_write_entered
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("blocker write active");
+
+            // Oversized write on fd1 falls back into `write_ops` behind blocker_fd's active write.
+            let cb_qw1 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w2_buf.ptr() as u64,
+                aio_nbytes: 10,
+                aio_data: 0x22,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_qw1, iocb_ref(12)).expect("submit queued write 1");
+            assert_eq!(async_write_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+            // Small write on fd1 must match the queued `write_ops` scan (not `active_sync_write`)
+            // and stay behind `cb_qw1` without calling `async_write`.
+            let cb_qw2 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: w3_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x23,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_qw2, iocb_ref(13)).expect("submit queued write 2");
+            assert_eq!(
+                async_write_calls.load(std::sync::atomic::Ordering::SeqCst),
+                4,
+                "small write must match queued fallback write when another file is active"
+            );
+
+            blocker_write_gate
+                .signal(zx::Signals::NONE, zx::Signals::USER_0)
+                .expect("release blocker write");
+            let qw_events = aio
+                .get_events(current_task, 3, 3, zx::MonotonicInstant::INFINITE)
+                .expect("get queued write events");
+            assert_eq!(qw_events.len(), 3);
+            assert_eq!(
+                *writes_recorded.lock(),
+                vec![("sync", b"W2_UPDATED".to_vec()), ("sync", b"W3__".to_vec())],
+                "queued fallback write and trailing small write must run in FIFO order"
+            );
+
+            // Mirror queued-only scan check for reads.
+            reads_recorded.lock().clear();
+            let cb_br = iocb {
+                aio_fildes: blocker_fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                aio_buf: r_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x31,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_br, iocb_ref(14)).expect("submit blocker read");
+            blocker_read_entered
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("blocker read active");
+
+            let cb_qr1 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                aio_buf: r_buf.ptr() as u64,
+                aio_nbytes: 8,
+                aio_data: 0x32,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_qr1, iocb_ref(15)).expect("submit queued read 1");
+            assert_eq!(async_read_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+            let cb_qr2 = iocb {
+                aio_fildes: fd1.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PREAD as u16,
+                aio_buf: r_buf.ptr() as u64,
+                aio_nbytes: 4,
+                aio_data: 0x33,
+                ..Default::default()
+            };
+            aio.submit(current_task, cb_qr2, iocb_ref(16)).expect("submit queued read 2");
+            assert_eq!(
+                async_read_calls.load(std::sync::atomic::Ordering::SeqCst),
+                3,
+                "small read must match queued fallback read when another file is active"
+            );
+
+            blocker_read_gate
+                .signal(zx::Signals::NONE, zx::Signals::USER_0)
+                .expect("release blocker read");
+            let qr_events = aio
+                .get_events(current_task, 3, 3, zx::MonotonicInstant::INFINITE)
+                .expect("get queued read events");
+            assert_eq!(qr_events.len(), 3);
+            assert_eq!(*reads_recorded.lock(), vec!["sync", "sync"]);
+        })
+        .await;
+    }
+
+    struct TestInterruptibleFallbackWriteFile {
+        supports_async: bool,
+        entered: Arc<zx::Event>,
+        wait_queue: Arc<WaitQueue>,
+        unblocked: Arc<std::sync::atomic::AtomicBool>,
+        written: Arc<Mutex<Vec<Vec<u8>>>>,
+        file_released: Arc<zx::Event>,
+    }
+
+    impl Drop for TestInterruptibleFallbackWriteFile {
+        fn drop(&mut self) {
+            let _ = self.file_released.signal(zx::Signals::NONE, zx::Signals::USER_0);
+        }
+    }
+
+    impl FileOps for TestInterruptibleFallbackWriteFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn supports_async_io(&self) -> bool {
+            self.supports_async
+        }
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            error!(EINVAL)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            let _ = self.entered.signal(zx::Signals::NONE, zx::Signals::USER_0);
+            while !self.unblocked.load(std::sync::atomic::Ordering::Acquire) {
+                let waiter = Waiter::new();
+                self.wait_queue.wait_async(&waiter);
+                if self.unblocked.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                waiter.wait(current_task)?;
+            }
+            let bytes = data.read_all()?;
+            let len = bytes.len();
+            self.written.lock().push(bytes);
+            Ok(len)
+        }
+
+        fn async_write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+            mut completer: AsyncWriteCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            completer.disarm();
+            Ok(None)
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_deferred_write_teardown_interrupts_while_eager_write_drains() {
+        spawn_kernel_and_run(async |current_task| {
+            let page = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            current_task.write_memory(page, b"farewell-deferred").expect("write payload");
+            let iocb_ref1 = IocbPtr::new((page + 64u64).unwrap());
+            let iocb_ref2 = IocbPtr::new((page + 128u64).unwrap());
+            let iocb_ref3 = IocbPtr::new((page + 192u64).unwrap());
+
+            // Parts 1 & 2: Both explicit `destroy()` (`stop(true)`) and implicit `Drop`
+            // (`stop(false)`) interrupt an active `DeferredWrite` blocked in `Waiter::wait`, drop
+            // queued `DeferredWrite`s, release all `FileHandle`s, and account for `max_operations`.
+            for explicit_destroy in [true, false] {
+                let entered = Arc::new(zx::Event::create());
+                let released = Arc::new(zx::Event::create());
+                let wait_queue = Arc::new(WaitQueue::default());
+                let unblocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let written = Arc::new(Mutex::new(Vec::new()));
+                let file = Anon::new_private_file(
+                    current_task,
+                    Box::new(TestInterruptibleFallbackWriteFile {
+                        supports_async: true,
+                        entered: Arc::clone(&entered),
+                        wait_queue: Arc::clone(&wait_queue),
+                        unblocked: Arc::clone(&unblocked),
+                        written: Arc::clone(&written),
+                        file_released: Arc::clone(&released),
+                    }),
+                    OpenFlags::RDWR,
+                    "[test-deferred-teardown]",
+                );
+                let fd = current_task.add_file(file, FdFlags::empty()).expect("fd");
+                // Capacity 2: 1 active + 1 queued DeferredWrite fills max_operations.
+                let ctx = AioContext::create(current_task, 2).expect("ctx");
+                let aio = current_task.mm().unwrap().get_aio_context(ctx.into()).unwrap();
+                let cb_a = iocb {
+                    aio_fildes: fd.raw() as u32,
+                    aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                    aio_buf: page.ptr() as u64,
+                    aio_nbytes: 17,
+                    aio_data: 0x21,
+                    ..Default::default()
+                };
+                let cb_b = iocb { aio_data: 0x22, ..cb_a };
+                let cb_over = iocb { aio_data: 0x23, ..cb_a };
+
+                aio.submit(current_task, cb_a, iocb_ref1).expect("submit active");
+                entered
+                    .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                    .expect("write entered");
+                aio.submit(current_task, cb_b, iocb_ref2).expect("submit queued");
+                assert_eq!(
+                    aio.submit(current_task, cb_over, iocb_ref3),
+                    error!(EAGAIN),
+                    "active + queued DeferredWrite must count toward max_operations"
+                );
+                current_task.files().close(fd).expect("close fd");
+                drop(aio);
+
+                let aio = current_task.mm().unwrap().destroy_aio_context(ctx.into()).unwrap();
+                if explicit_destroy {
+                    aio.destroy();
+                }
+                drop(aio);
+                current_task.trigger_delayed_releaser();
+
+                released
+                    .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                    .expect("teardown must cancel active+queued DeferredWrite and release file");
+                assert!(written.lock().is_empty());
+            }
+
+            // Part 3: Implicit `Drop` (`stop(false)`) on a non-async file does NOT interrupt an
+            // active eager-snapshot `IoOperationType::Write` in `Waiter::wait` and drains both
+            // active and queued writes cleanly.
+            let entered = Arc::new(zx::Event::create());
+            let released = Arc::new(zx::Event::create());
+            let wait_queue = Arc::new(WaitQueue::default());
+            let unblocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let file = Anon::new_private_file(
+                current_task,
+                Box::new(TestInterruptibleFallbackWriteFile {
+                    supports_async: false,
+                    entered: Arc::clone(&entered),
+                    wait_queue: Arc::clone(&wait_queue),
+                    unblocked: Arc::clone(&unblocked),
+                    written: Arc::clone(&written),
+                    file_released: Arc::clone(&released),
+                }),
+                OpenFlags::RDWR,
+                "[test-eager-drop-drain]",
+            );
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("fd");
+            let ctx = AioContext::create(current_task, 8).expect("ctx");
+            let aio = current_task.mm().unwrap().get_aio_context(ctx.into()).unwrap();
+            let cb_a = iocb {
+                aio_fildes: fd.raw() as u32,
+                aio_lio_opcode: IOCB_CMD_PWRITE as u16,
+                aio_buf: page.ptr() as u64,
+                aio_nbytes: 17,
+                aio_data: 0x31,
+                ..Default::default()
+            };
+            let cb_b = iocb { aio_data: 0x32, ..cb_a };
+            aio.submit(current_task, cb_a, iocb_ref1).expect("submit eager1");
+            entered
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("eager1 entered");
+            aio.submit(current_task, cb_b, iocb_ref2).expect("submit eager2");
+            current_task.files().close(fd).expect("close fd");
+            drop(aio);
+
+            let aio = current_task.mm().unwrap().destroy_aio_context(ctx.into()).unwrap();
+            let weak_inner = Arc::downgrade(&aio.inner);
+            let wait_queue_t = Arc::clone(&wait_queue);
+            let unblocked_t = Arc::clone(&unblocked);
+            let releaser = std::thread::spawn(move || {
+                // Wait until `Drop` -> `stop(false)` has set `is_stopped` before waking the
+                // blocked `Waiter::wait` so any spurious interruption would fail the assertion.
+                loop {
+                    if let Some(inner) = weak_inner.upgrade() {
+                        if inner.operations.pending.lock().is_stopped {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                unblocked_t.store(true, std::sync::atomic::Ordering::Release);
+                wait_queue_t.notify_all();
+            });
+            drop(aio);
+            releaser.join().expect("join releaser");
+            current_task.trigger_delayed_releaser();
+
+            released
+                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                .expect("implicit Drop must drain eager writes and release FileHandle");
+            assert_eq!(
+                *written.lock(),
+                vec![b"farewell-deferred".to_vec(), b"farewell-deferred".to_vec()]
+            );
         })
         .await;
     }
