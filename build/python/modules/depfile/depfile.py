@@ -99,24 +99,22 @@ class DepFile:
 
     def update(self, other: Self | Iterable[FilePath]) -> None:
         """Add each input to this depfile"""
-        # If other is another DepFile, just snag the values from it's internal
-        # dict.
-        inputs: Iterable[FilePath] = set()
+        # If other is another DepFile, just snag the values from its internal
+        # set. Otherwise deduplicate before calling os.path.relpath() so
+        # callers with repeated inputs don't pay a relpath() call per duplicate.
+        inputs: set[FilePath]
         if isinstance(other, self.__class__):
             inputs = other.deps
-        elif isinstance(other, Iterable):
+        elif isinstance(other, set):
             inputs = other
+        elif isinstance(other, Iterable):
+            inputs = set(other)
         else:
             raise TypeError(
                 "update() can only accept a DepFile or an iterable of paths"
             )
 
-        # Rebase them all in a bulk operation.
-        inputs = [self._rebase(input) for input in inputs]
-
-        # And then update the set of deps.
-        for input in inputs:
-            self.deps.add(input)
+        self.deps.update(self._rebase(input) for input in inputs)
 
     @classmethod
     def from_deps(

@@ -7,6 +7,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from depfile import DepFile
 
@@ -95,6 +96,29 @@ class DepFileTests(unittest.TestCase):
             str(depfile),
             "foo/bar/output\\ with\\ space: \\\n  things/input\\ with\\ space\n",
         )
+
+    def test_update_with_set(self) -> None:
+        depfile = DepFile("baz/output")
+        with mock.patch("os.path.relpath", wraps=os.path.relpath) as relpath:
+            depfile.update({"things/input_a", "things/input_b", "../input_c"})
+        self.assertEqual(relpath.call_count, 3)
+        self.assertEqual(str(depfile), DepFileTests.expected)
+
+    def test_update_deduplicates_before_relpath(self) -> None:
+        depfile = DepFile("baz/output")
+        with mock.patch("os.path.relpath", wraps=os.path.relpath) as relpath:
+            depfile.update(
+                [
+                    "things/input_a",
+                    "things/input_b",
+                    "things/input_a",
+                    "../input_c",
+                    "things/input_b",
+                    "../input_c",
+                ]
+            )
+        self.assertEqual(relpath.call_count, 3)
+        self.assertEqual(str(depfile), DepFileTests.expected)
 
 
 class DepFileSingleLineReadingTests(unittest.TestCase):

@@ -659,6 +659,7 @@ class BazelActionRunner(object):
                 invocation_error = e
 
             # Parse genquery output files
+            time_profile.start("filter_aspect_manifests")
             genquery_output_map = {}
             for entry in aspect_manifest_outputs.genquery_output_files:
                 # Expected entry format <label>,<file_path>, e.g.
@@ -1226,7 +1227,9 @@ class BazelActionRunner(object):
             ]
         )
 
-        time_profile.start("map_source_paths")
+        time_profile.start(
+            f"map_source_paths.read_manifests (n={len(source_files_manifest_paths)})"
+        )
         source_mapper = bazel_source_path_mapper.BazelSourcePathMapper(
             self.paths
         )
@@ -1250,6 +1253,10 @@ class BazelActionRunner(object):
                 if label.startswith("//buildfiles_genquery"):
                     continue
                 input_file_paths[label] = set(sources)
+
+        time_profile.start(
+            f"map_source_paths.resolve_paths (targets={len(input_file_paths)})"
+        )
 
         # The prefix to prepend to all source paths to make them relative to the ninja outdir
         # as expected for the Ninja depfile.

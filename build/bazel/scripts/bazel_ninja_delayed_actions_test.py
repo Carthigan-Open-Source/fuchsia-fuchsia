@@ -308,8 +308,8 @@ class ComputeSourcesByOwnerTest(unittest.TestCase):
                 _HOST,
             ),
             {
-                TargetWithPlatform("//a:stamp", _HOST): ["a.cc"],
-                TargetWithPlatform("//b:stamp", _HOST): ["b.cc"],
+                TargetWithPlatform("//a:stamp", _HOST): {"a.cc"},
+                TargetWithPlatform("//b:stamp", _HOST): {"b.cc"},
             },
         )
 
@@ -318,7 +318,7 @@ class ComputeSourcesByOwnerTest(unittest.TestCase):
         # action whose suite list is empty still needs an entry.
         self.assertEqual(
             compute_sources_by_owner({}, ["//a:stamp"], {}, _HOST),
-            {TargetWithPlatform("//a:stamp", _HOST): []},
+            {TargetWithPlatform("//a:stamp", _HOST): set()},
         )
 
     def test_directly_named_extra_targets_belong_only_to_their_owner(
@@ -337,8 +337,8 @@ class ComputeSourcesByOwnerTest(unittest.TestCase):
                 _HOST,
             ),
             {
-                first: ["foo/BUILD.bazel"],
-                second: ["bar/BUILD.bazel"],
+                first: {"foo/BUILD.bazel"},
+                second: {"bar/BUILD.bazel"},
             },
         )
 
@@ -362,16 +362,20 @@ class ComputeSourcesByOwnerTest(unittest.TestCase):
             compute_sources_by_owner(
                 {
                     "//src/foo/bar:bar": ["bar.cc"],
-                    "//foo/tests:tests": ["foo/tests/BUILD.bazel"],
-                    "//bar:tests": ["bar/BUILD.bazel"],
+                    "//foo/tests:tests": ["foo/tests/BUILD.bazel", "shared.h"],
+                    "//bar:tests": ["bar/BUILD.bazel", "shared.h"],
                 },
                 ["//src/foo/bar", "//target_tests:stamp"],
                 {tests_owner: ["//foo/tests", "@//bar:tests"]},
                 _FUCHSIA,
             ),
             {
-                bar_owner: ["bar.cc"],
-                tests_owner: ["foo/tests/BUILD.bazel", "bar/BUILD.bazel"],
+                bar_owner: {"bar.cc"},
+                tests_owner: {
+                    "foo/tests/BUILD.bazel",
+                    "bar/BUILD.bazel",
+                    "shared.h",
+                },
             },
         )
 
