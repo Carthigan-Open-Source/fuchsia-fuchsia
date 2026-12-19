@@ -61,7 +61,6 @@ group("tests") {
     "lib/trace:wlan-trace-tests",
     "testing/hw-sim:wlan-hw-sim-lib-tests",
     "testing/hw-sim/test:wlan-hw-sim-component-tests",
-    "testing/wlan-service-util:wlan-service-util-tests",
     "testing/wlantap-driver:tests",
     "tests",
     "wlancfg:tests",

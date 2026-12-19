@@ -78,7 +78,6 @@ once_cell_visibility = [
   "//src/starnix/modules/ext4:*",
   "//src/starnix/modules/overlayfs:*",
   "//src/storage/ext4:*",
-  "//src/testing/sl4f:*",
 
   # At this time we are not enforcing restrictions on the below.
   "//third_party/*",
