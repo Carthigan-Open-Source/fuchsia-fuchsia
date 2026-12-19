@@ -53,6 +53,7 @@ exports_files(
         "//src/lib/fxl:__pkg__",
         "//src/media/audio/lib/wav:__pkg__",
         "//src/media/audio/services/ffxdaemon:__pkg__",
+        "//src/memory/legacy/monitor/tests:__pkg__",
         "//src/settings/light:__pkg__",
         "//src/settings/service:__pkg__",
         "//src/settings/storage:__pkg__",
