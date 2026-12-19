@@ -313,7 +313,6 @@ if (is_fuchsia) {
       "//src/connectivity/bluetooth/hci/transport/usb:*",
       "//src/connectivity/ethernet/drivers/asix-88179:*",
       "//src/connectivity/ethernet/drivers/asix-88772b:*",
-      "//src/connectivity/ethernet/drivers/usb-cdc-ecm:*",
       "//src/devices/serial/drivers/ftdi:*",
       "//src/devices/serial/drivers/ftdi/test:*",
       "//src/devices/serial/drivers/usb-cdc-acm:*",

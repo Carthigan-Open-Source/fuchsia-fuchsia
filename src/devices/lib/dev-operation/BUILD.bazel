@@ -58,10 +58,13 @@ fx_cc_source_library_zx(
     includes = ["include"],
     public_configs = [":enable-dfv2-compat-logging"],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    # Deprecated Banjo operation target: keep an explicit per-package allowlist
+    # to block new usages while legacy drivers migrate off Banjo ethernet/usb.
     visibility = [
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88772b:__pkg__",
         "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:__pkg__",
+        "//src/connectivity/ethernet/drivers/usb-cdc-ecm:__pkg__",
         "//src/connectivity/ethernet/drivers/virtio:__pkg__",
         "//src/devices/usb/lib/usb:__pkg__",
     ],

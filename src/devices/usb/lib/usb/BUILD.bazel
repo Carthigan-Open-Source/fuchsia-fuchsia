@@ -397,7 +397,6 @@ fx_cc_library(
         "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88772b:__pkg__",
-        "//src/connectivity/ethernet/drivers/usb-cdc-ecm:__pkg__",
         "//src/devices/serial/drivers/ftdi:__pkg__",
         "//src/devices/serial/drivers/ftdi/test:__pkg__",
         "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",

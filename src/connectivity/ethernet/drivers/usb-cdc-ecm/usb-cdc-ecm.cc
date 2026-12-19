@@ -9,8 +9,6 @@
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.request/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
-#include <fuchsia/hardware/usb/composite/c/banjo.h>
 #include <fuchsia/hardware/usb/composite/cpp/banjo.h>
 #include <lib/driver/compat/cpp/banjo_client.h>
 #include <lib/driver/component/cpp/driver_export2.h>
@@ -29,6 +27,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -41,6 +40,7 @@
 #include <fbl/auto_lock.h>
 #include <usb/cdc.h>
 #include <usb/descriptors.h>
+#include <usb/interface-list.h>
 
 #include "src/connectivity/ethernet/drivers/usb-cdc-ecm/usb-cdc-ecm-lib.h"
 
@@ -184,22 +184,49 @@ zx_status_t PrepareInRequest(usb::FidlRequest& request,
 
 namespace usb_cdc_ecm {
 
-static bool WantInterface(usb_interface_descriptor_t* intf, void* arg) {
-  return intf->b_interface_class == fidl::ToUnderlying(fdescriptor::UsbClass::kCdc);
-}
-
-static bool HasCdcDataInterface(usb::UsbDevice& usb) {
-  std::optional<usb::InterfaceList> interfaces;
-  if (usb::InterfaceList::Create(usb, /*skip_alt=*/true, &interfaces) != ZX_OK) {
-    return false;
+static zx::result<bool> HasCdcDataInterface(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb) {
+  zx::result interfaces = usb_descriptors::InterfaceList::Create(usb, /*skip_alt=*/true);
+  if (interfaces.is_error()) {
+    return interfaces.take_error();
   }
-  for (const usb::Interface& interface : *interfaces) {
+  for (const usb_descriptors::Interface& interface : *interfaces) {
     if (interface.descriptor()->b_interface_class ==
         fidl::ToUnderlying(fdescriptor::UsbClass::kCdc)) {
-      return true;
+      return zx::ok(true);
     }
   }
-  return false;
+  return zx::ok(false);
+}
+
+static zx_status_t ClaimCdcDataInterfaces(ddk::UsbCompositeProtocolClient& composite) {
+  const size_t length = composite.GetAdditionalDescriptorLength();
+  std::vector<uint8_t> descriptors(length);
+  size_t actual = 0;
+  zx_status_t status =
+      composite.GetAdditionalDescriptorList(descriptors.data(), descriptors.size(), &actual);
+  if (status != ZX_OK) {
+    return status;
+  }
+  descriptors.resize(std::min(actual, descriptors.size()));
+
+  usb_descriptors::UnownedInterfaceList interfaces(descriptors, /*skip_alt=*/true);
+  for (const usb_descriptors::Interface& intf : interfaces) {
+    const usb_interface_info_descriptor_t* desc = intf.descriptor();
+    if (desc->b_interface_class != fidl::ToUnderlying(fdescriptor::UsbClass::kCdc)) {
+      break;
+    }
+    const size_t intf_length = intf.length(/*skip_alt=*/true);
+    if (intf_length > std::numeric_limits<uint32_t>::max()) {
+      return ZX_ERR_OUT_OF_RANGE;
+    }
+    static_assert(sizeof(usb_interface_descriptor_t) == sizeof(usb_interface_info_descriptor_t));
+    status = composite.ClaimInterface(reinterpret_cast<const usb_interface_descriptor_t*>(desc),
+                                      static_cast<uint32_t>(intf_length));
+    if (status != ZX_OK) {
+      return status;
+    }
+  }
+  return ZX_OK;
 }
 
 void UsbCdcEcm::Stop(fdf::StopCompleter completer) {
@@ -249,10 +276,59 @@ void UsbCdcEcm::Stop(fdf::StopCompleter completer) {
   completer(zx::ok());
 }
 
+zx_status_t UsbCdcEcm::ControlOut(uint8_t request_type, uint8_t request, uint16_t value,
+                                  uint16_t index) {
+  if (!usb_request_is_out(request_type)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = request_type,
+      .b_request = request,
+      .w_value = value,
+      .w_index = index,
+      .w_length = 0,
+  };
+  const fidl::WireResult result =
+      fidl::WireCall(usb_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  if (!result.ok()) {
+    return result.status();
+  }
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    return err == ZX_OK ? ZX_ERR_INTERNAL : err;
+  }
+  return ZX_OK;
+}
+
+zx_status_t UsbCdcEcm::ResetEndpoint(uint8_t ep_addr) {
+  const fidl::WireResult result = fidl::WireCall(usb_)->ResetEndpoint(ep_addr);
+  if (!result.ok()) {
+    // Keep transport errors distinct from the tolerated ZX_ERR_INVALID_ARGS domain error.
+    return result.status() == ZX_ERR_INVALID_ARGS ? ZX_ERR_INTERNAL : result.status();
+  }
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    return err == ZX_OK ? ZX_ERR_INTERNAL : err;
+  }
+  return ZX_OK;
+}
+
+zx_status_t UsbCdcEcm::SetInterface(uint8_t interface_number, uint8_t alt_setting) {
+  const fidl::WireResult result = fidl::WireCall(usb_)->SetInterface(interface_number, alt_setting);
+  if (!result.ok()) {
+    return result.status();
+  }
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    return err == ZX_OK ? ZX_ERR_INTERNAL : err;
+  }
+  return ZX_OK;
+}
+
 bool UsbCdcEcm::ResetTxEndpoint() {
   ZX_ASSERT(tx_ep_addr_ != 0);
   fdf::debug("Resetting transmit endpoint");
-  const zx_status_t status = usb_.ResetEndpoint(tx_ep_addr_);
+  const zx_status_t status = ResetEndpoint(tx_ep_addr_);
   if (IsEndpointResetOk(status)) {
     return true;
   }
@@ -722,9 +798,9 @@ zx_status_t UsbCdcEcm::SetPacketFilterMode(uint16_t mode, bool on) {
   // Hold packet_filter_mutex_ across ControlOut() (which never re-enters
   // UsbCdcEcm) so concurrent SetParam() callers serialize wire updates with
   // rx_packet_filter_.
-  status = usb_.ControlOut(kClassInterfaceOut,
-                           fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter),
-                           bits, comm_intf_num_, ZX_TIME_INFINITE, nullptr, 0);
+  status = ControlOut(kClassInterfaceOut,
+                      fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter), bits,
+                      comm_intf_num_);
 
   if (status != ZX_OK) {
     fdf::error("Set packet filter failed: {}", status);
@@ -863,7 +939,7 @@ void UsbCdcEcm::InterruptComplete(std::vector<fendpoint::Completion> completions
 
   if (needs_reset) {
     fdf::debug("Resetting interrupt endpoint");
-    const zx_status_t reset_status = usb_.ResetEndpoint(int_ep_addr_);
+    const zx_status_t reset_status = ResetEndpoint(int_ep_addr_);
     if (!IsEndpointResetOk(reset_status)) {
       if (IsDisconnectOrCanceledUsbStatus(reset_status)) {
         fdf::debug("Failed to reset interrupt endpoint: {}", zx_status_get_string(reset_status));
@@ -903,11 +979,11 @@ void UsbCdcEcm::InterruptComplete(std::vector<fendpoint::Completion> completions
   }
 }
 
-zx_status_t UsbCdcEcm::Init(fidl::ClientEnd<fuchsia_hardware_usb::Usb>& usb_fidl) {
+zx_status_t UsbCdcEcm::Init() {
   fdf::debug("Starting {}", __FUNCTION__);
 
   // Find the CDC descriptors and endpoints.
-  auto parser = UsbCdcDescriptorParser::Parse(usb_);
+  auto parser = UsbCdcDescriptorParser::Parse(usb_.borrow());
   if (parser.is_error()) {
     fdf::error("Failed to parse usb descriptor: {}", parser);
     return parser.error_value();
@@ -930,9 +1006,9 @@ zx_status_t UsbCdcEcm::Init(fidl::ClientEnd<fuchsia_hardware_usb::Usb>& usb_fidl
   comm_intf_num_ = parser->GetCommInterface().number;
 
   // Initialize context.
-  if (zx_status_t status = usb_.ControlOut(
+  if (zx_status_t status = ControlOut(
           kClassInterfaceOut, fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter),
-          kEthernetInitialPacketFilter, comm_intf_num_, ZX_TIME_INFINITE, nullptr, 0);
+          kEthernetInitialPacketFilter, comm_intf_num_);
       status != ZX_OK) {
     fdf::error("Failed to set initial packet filter: {}", zx_status_get_string(status));
     return status;
@@ -961,13 +1037,20 @@ zx_status_t UsbCdcEcm::Init(fidl::ClientEnd<fuchsia_hardware_usb::Usb>& usb_fidl
 
   // Reset by selecting default interface followed by data interface. We can't start queueing
   // transactions until this is complete.
-  usb_.SetInterface(default_ifc.number, default_ifc.alternate_setting);
-  usb_.SetInterface(data_ifc.number, data_ifc.alternate_setting);
+  if (zx_status_t status = SetInterface(default_ifc.number, default_ifc.alternate_setting);
+      status != ZX_OK) {
+    fdf::warn("Failed to select default interface {} alt {}: {}", default_ifc.number,
+              default_ifc.alternate_setting, zx_status_get_string(status));
+  }
+  if (zx_status_t status = SetInterface(data_ifc.number, data_ifc.alternate_setting);
+      status != ZX_OK) {
+    fdf::warn("Failed to select data interface {} alt {}: {}", data_ifc.number,
+              data_ifc.alternate_setting, zx_status_get_string(status));
+  }
 
-  auto init_ep = [this, &usb_fidl](usb::EndpointClient<UsbCdcEcm>& ep, uint8_t addr,
-                                   const char* name, size_t req_count,
-                                   size_t req_size) -> zx_status_t {
-    const zx_status_t ep_status = ep.Init(addr, usb_fidl, dispatcher());
+  auto init_ep = [this](usb::EndpointClient<UsbCdcEcm>& ep, uint8_t addr, const char* name,
+                        size_t req_count, size_t req_size) -> zx_status_t {
+    const zx_status_t ep_status = ep.Init(addr, usb_, dispatcher());
     if (ep_status != ZX_OK) {
       fdf::error("Failed to init {} endpoint (0x{:02x}): {}", name, addr,
                  zx_status_get_string(ep_status));
@@ -1008,43 +1091,35 @@ zx::result<> UsbCdcEcm::Start(fdf::DriverContext context) {
 
   auto incoming = std::shared_ptr<fdf::Namespace>(context.take_incoming());
 
-  zx::result<ddk::UsbProtocolClient> usb_client =
-      compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
-  if (usb_client.is_error()) {
-    fdf::error("Failed to connect to USB banjo protocol: {}", usb_client);
-    return usb_client.take_error();
-  }
-  usb_protocol_t usb_proto;
-  usb_client->GetProto(&usb_proto);
-  usb_ = usb::UsbDevice(&usb_proto);
-  if (!usb_.is_valid()) {
-    fdf::error("Received invalid USB banjo protocol client");
-    return zx::error(ZX_ERR_PROTOCOL_NOT_SUPPORTED);
-  }
-
   zx::result usb_fidl = incoming->Connect<fuchsia_hardware_usb::UsbService::Device>();
   if (usb_fidl.is_error()) {
     fdf::error("Failed to connect to USB FIDL service: {}", usb_fidl);
     return usb_fidl.take_error();
   }
+  usb_ = std::move(*usb_fidl);
 
   // When bound to an Interface Association Descriptor (BIND_PROTOCOL.INTERFACE_ASSOCIATION),
   // usb-composite already includes both the communications and CDC data interfaces in usb_'s
   // descriptor list. Only claim additional interfaces when bound to the standalone communications
   // interface (BIND_PROTOCOL.INTERFACE).
-  if (!HasCdcDataInterface(usb_)) {
+  zx::result<bool> has_cdc_data = HasCdcDataInterface(usb_.borrow());
+  if (has_cdc_data.is_error()) {
+    fdf::error("Failed to inspect USB descriptors: {}", has_cdc_data);
+    return has_cdc_data.take_error();
+  }
+  if (!*has_cdc_data) {
     zx::result<ddk::UsbCompositeProtocolClient> usb_composite_client =
         compat::ConnectBanjo<ddk::UsbCompositeProtocolClient>(incoming);
     if (usb_composite_client.is_error()) {
       fdf::error("Failed to connect to USB composite banjo protocol: {}", usb_composite_client);
       return usb_composite_client.take_error();
     }
-    usb_composite_protocol_t usb_composite;
-    usb_composite_client->GetProto(&usb_composite);
+    if (!usb_composite_client->is_valid()) {
+      fdf::error("Received invalid USB composite banjo protocol client");
+      return zx::error(ZX_ERR_PROTOCOL_NOT_SUPPORTED);
+    }
 
-    if (zx_status_t status =
-            usb_claim_additional_interfaces(&usb_composite, WantInterface, nullptr);
-        status != ZX_OK) {
+    if (zx_status_t status = ClaimCdcDataInterfaces(*usb_composite_client); status != ZX_OK) {
       fdf::error("Failed to claim additional interfaces: {}", zx::make_result(status));
       return zx::error(status);
     }
@@ -1056,7 +1131,7 @@ zx::result<> UsbCdcEcm::Start(fdf::DriverContext context) {
     tx_ep_.Close();
   });
 
-  if (zx_status_t status = Init(usb_fidl.value()); status != ZX_OK) {
+  if (zx_status_t status = Init(); status != ZX_OK) {
     fdf::error("Failed to initialize device: {}", zx::make_result(status));
     return zx::error(status);
   }
@@ -1229,7 +1304,7 @@ void UsbCdcEcm::ReadComplete(std::vector<fendpoint::Completion> completions) {
       fdf::debug("Slowing down RX requests to {} usec", *last_new_delay);
     }
     fdf::debug("Resetting receive endpoint");
-    const zx_status_t reset_status = usb_.ResetEndpoint(rx_ep_addr_);
+    const zx_status_t reset_status = ResetEndpoint(rx_ep_addr_);
     if (!IsEndpointResetOk(reset_status)) {
       if (IsDisconnectOrCanceledUsbStatus(reset_status)) {
         fdf::debug("Failed to reset receive endpoint: {}", zx_status_get_string(reset_status));
