@@ -32,8 +32,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     processor = suspend.SuspendMetricsProcessor()
     model = trace_importing.create_model_from_trace_file_path(
         args.path_to_trace,
-        patterns=processor.event_patterns,
-        categories=processor.category_names,
+        event_filter=processor.event_filter,
     )
     trace_results = processor.process_metrics(model)
 

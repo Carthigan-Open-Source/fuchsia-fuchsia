@@ -11,8 +11,8 @@ import os
 import sys
 import types
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Set
-from typing import Any, NamedTuple, Self, TypeVar
+from collections.abc import Collection, Iterable, Iterator, Mapping, Set
+from typing import Any, Final, NamedTuple, Self, TypeVar
 
 from tp_shell import PerfettoTraceProcessor
 from trace_processing import trace_model, trace_time
@@ -179,28 +179,142 @@ class _ThreadRow(NamedTuple):
     name: str
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class EventFilter:
+    """Normalized filter selecting which trace events to import.
+
+    `name_patterns` and `categories` have OR semantics: an event is kept if its
+    name full-matches one of `name_patterns` OR its category is in `categories`.
+    `include_all=True` selects every event and subsumes any specific patterns or
+    categories; `include_all=False` with empty `name_patterns` and `categories`
+    discards all events (kernel scheduling records are always preserved).
+    """
+
+    include_all: bool = False
+    name_patterns: frozenset[str] = frozenset()
+    categories: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        # Under OR semantics, `include_all` or the wildcard pattern `r".*"`
+        # matches every event and subsumes any specific patterns or categories.
+        # Clearing both avoids running a no-op `REGEXP` or mistakenly narrowing
+        # the import to `categories`.
+        if self.include_all or r".*" in self.name_patterns:
+            object.__setattr__(self, "include_all", True)
+            object.__setattr__(self, "name_patterns", frozenset())
+            object.__setattr__(self, "categories", frozenset())
+
+    @classmethod
+    def from_patterns(cls, patterns: Iterable[str]) -> Self:
+        """Returns a filter matching events whose name full-matches any pattern."""
+        if isinstance(patterns, (str, bytes)):
+            raise TypeError(
+                "patterns must be an iterable of strings, not a bare str/bytes"
+            )
+        return cls(name_patterns=frozenset(patterns))
+
+    @classmethod
+    def from_categories(cls, categories: Iterable[str]) -> Self:
+        """Returns a filter matching events in any of the given categories."""
+        if isinstance(categories, (str, bytes)):
+            raise TypeError(
+                "categories must be an iterable of strings, not a bare str/bytes"
+            )
+        return cls(categories=frozenset(categories))
+
+    def __or__(self, other: object) -> EventFilter:
+        if not isinstance(other, EventFilter):
+            return NotImplemented
+        if self.include_all or other.include_all:
+            return ALL_EVENTS
+        return EventFilter(
+            name_patterns=self.name_patterns | other.name_patterns,
+            categories=self.categories | other.categories,
+        )
+
+    @classmethod
+    def union(cls, filters: Iterable[Self]) -> Self:
+        """Returns the OR-union of all given filters (`NO_EVENTS` if empty)."""
+        patterns: set[str] = set()
+        categories: set[str] = set()
+        for f in filters:
+            if f.include_all:
+                return cls(include_all=True)
+            patterns.update(f.name_patterns)
+            categories.update(f.categories)
+        return cls(
+            name_patterns=frozenset(patterns),
+            categories=frozenset(categories),
+        )
+
+    @classmethod
+    def _from_legacy_args(
+        cls,
+        patterns: Collection[str] | None,
+        categories: Collection[str] | None,
+    ) -> Self:
+        # Import is unfiltered when neither `patterns` nor `categories` was
+        # specified. (`r".*"` in `patterns` is normalized to `include_all=True`
+        # by `__post_init__`.)
+        if patterns is None and not categories:
+            return cls(include_all=True)
+        return cls(
+            name_patterns=frozenset(patterns) if patterns else frozenset(),
+            categories=frozenset(categories) if categories else frozenset(),
+        )
+
+
+ALL_EVENTS: Final[EventFilter] = EventFilter(include_all=True)
+NO_EVENTS: Final[EventFilter] = EventFilter()
+
+
+def _resolve_event_filter(
+    patterns: Set[str] | None,
+    categories: Set[str] | None,
+    event_filter: EventFilter | None,
+) -> EventFilter:
+    if event_filter is not None:
+        if patterns is not None or categories is not None:
+            raise ValueError(
+                "Cannot specify `event_filter` together with legacy "
+                "`patterns` or `categories` arguments."
+            )
+        return event_filter
+    return EventFilter._from_legacy_args(patterns, categories)
+
+
 def create_model_using_tp_shell(
     session: PerfettoTraceProcessor,
     patterns: Set[str] | None = None,
     categories: Set[str] | None = None,
+    *,
+    event_filter: EventFilter | None = None,
 ) -> trace_model.Model:
     """Creates a trace model directly from an active PerfettoTraceProcessor session.
 
     Args:
         session: Active PerfettoTraceProcessor instance.
-        patterns: Optional regex patterns to filter events.
-        categories: Optional categories to filter events.
+        patterns: Deprecated (b/587038888); use `event_filter`. Optional regex
+            patterns to filter events. `None` imports everything (unless
+            `categories` is non-empty); an empty set matches no names, so only
+            events in `categories` are imported.
+        categories: Deprecated (b/587038888); use `event_filter`. Optional
+            categories to filter events. `None` or empty defers to `patterns`.
+        event_filter: Optional `EventFilter` selecting which events to import.
+            Defaults to `ALL_EVENTS` when omitted (and legacy args are omitted).
+            Cannot be combined with `patterns` or `categories`.
 
     Returns:
         A Model object.
     """
+    resolved_filter = _resolve_event_filter(patterns, categories, event_filter)
     # Import allocates millions of long-lived objects and creates no garbage
     # cycles worth collecting, so the cyclic GC would repeatedly traverse an
     # ever-growing heap for no benefit. Pause it for the duration of import.
     gc_was_enabled = gc.isenabled()
     gc.disable()
     try:
-        importer = _FxtImporter(session, patterns, categories)
+        importer = _FxtImporter(session, event_filter=resolved_filter)
         processes = importer.get_pid_to_name()
         threads = importer.get_threads()
         events = importer.get_events()
@@ -222,6 +336,8 @@ def create_model_from_trace_file_path(
     trace_path: str | os.PathLike[str],
     patterns: Set[str] | None = None,
     categories: Set[str] | None = None,
+    *,
+    event_filter: EventFilter | None = None,
 ) -> trace_model.Model:
     """Creates a trace Model from the specified trace file.
 
@@ -230,68 +346,24 @@ def create_model_from_trace_file_path(
 
     Args:
       trace_path: The path to the trace file to import.
-      patterns: Regexps to match against event names. Only events that match one or more of these
-                patterns will be included in the imported model.
-                Pass None to include all events.
-                Pass the empty set to discard all events.
-      categories: The names of categories to include. An event will be included if it either
-                  matches one of the elements of `patterns`, OR it is in one of the categories
-                  listed here.
-                  Pass None or the empty set to defer entirely to `patterns`.
+      patterns: Deprecated (b/587038888); use `event_filter`. Regexps to match
+                against event names. `None` imports everything (unless
+                `categories` is non-empty); an empty set matches no names, so
+                only events in `categories` are imported.
+      categories: Deprecated (b/587038888); use `event_filter`. Category names
+                  to include. `None` or empty defers to `patterns`.
+      event_filter: Optional `EventFilter` selecting which events to import.
+                    Defaults to `ALL_EVENTS` when omitted (and legacy args are
+                    omitted). Cannot be combined with `patterns` or
+                    `categories`.
 
     Returns:
         A Model object.
     """
+    resolved_filter = _resolve_event_filter(patterns, categories, event_filter)
     with PerfettoTraceProcessor(trace_path=str(trace_path)) as session:
-        return create_model_using_tp_shell(session, patterns, categories)
-
-
-@dataclasses.dataclass(frozen=True)
-class _EventFilter:
-    """Normalized event filter compiled from `(patterns, categories)` arguments.
-
-    `patterns` and `categories` have OR semantics (`trace_metrics.py`): an event
-    is kept if its name full-matches `patterns` OR its category is in
-    `categories`. Resolving the `None`, `set()`, and `r".*"` edge cases once
-    into `include_all` avoids repeating `None`-vs.-empty disambiguation across
-    slice, counter, flow, and argument queries.
-
-    TODO(b/587038888): Promote this to a public `EventFilter` type accepted by
-    `MetricsProcessor` and `trace_importing` in place of the split
-    `patterns` / `categories` arguments, so callers express "all events",
-    "no events", name patterns, and categories directly instead of via `None`,
-    `set()`, and `r".*"` sentinels.
-    """
-
-    include_all: bool
-    name_patterns: frozenset[str]
-    categories: frozenset[str]
-
-    @classmethod
-    def from_args(
-        cls,
-        patterns: Set[str] | None,
-        categories: Set[str] | None,
-    ) -> Self:
-        # Import is unfiltered in two cases:
-        # 1. Neither `patterns` nor `categories` was specified
-        #    (`patterns is None and not categories`).
-        # 2. `patterns` contains `r".*"` (e.g. `MetricsProcessor.event_patterns`
-        #    default). Under OR semantics, `r".*"` matches every event name and
-        #    subsumes any `categories` filter; clearing both avoids running a
-        #    no-op `REGEXP` or mistakenly narrowing the import to `categories`.
-        if (patterns is None and not categories) or (
-            patterns is not None and r".*" in patterns
-        ):
-            return cls(
-                include_all=True,
-                name_patterns=frozenset(),
-                categories=frozenset(),
-            )
-        return cls(
-            include_all=False,
-            name_patterns=frozenset(patterns) if patterns else frozenset(),
-            categories=frozenset(categories) if categories else frozenset(),
+        return create_model_using_tp_shell(
+            session, event_filter=resolved_filter
         )
 
 
@@ -325,11 +397,10 @@ class _FxtImporter:
     def __init__(
         self,
         session: PerfettoTraceProcessor,
-        patterns: Set[str] | None = None,
-        categories: Set[str] | None = None,
+        event_filter: EventFilter = ALL_EVENTS,
     ) -> None:
         self.session = session
-        self._filter = _EventFilter.from_args(patterns, categories)
+        self._filter = event_filter
         self._args_map: (
             Mapping[int, types.MappingProxyType[str, Any]] | None
         ) = None
@@ -505,11 +576,10 @@ class _FxtImporter:
         otherwise.
 
         Note: Perfetto's Fuchsia trace parser discards FXT counter categories
-        when populating `counter_track` (all imported `CounterEvent`s have
-        `category=""`), and `MetricsProcessor.category_names` is used only for
-        slice/flow chains while counter processors always declare
-        `event_patterns`. Consequently, category-only filters return `"0"` here
-        and match no counters.
+        when populating `counter_track`, so all imported `CounterEvent`s have
+        `category=""`. Counter processors declare `name_patterns` on their
+        `EventFilter`, so a category-only `EventFilter` without `name_patterns`
+        returns `"0"` here and matches no counters.
         """
         if self._filter.include_all:
             return None

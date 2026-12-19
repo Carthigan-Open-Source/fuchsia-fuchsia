@@ -37,6 +37,137 @@ _DYING = trace_model.ThreadState.ZX_THREAD_STATE_DYING
 _DEAD = trace_model.ThreadState.ZX_THREAD_STATE_DEAD
 
 
+class EventFilterTest(unittest.TestCase):
+    """Unit tests for EventFilter normalization, operators, and validation."""
+
+    def test_constants_and_factories(self) -> None:
+        self.assertTrue(trace_importing.ALL_EVENTS.include_all)
+        self.assertEqual(trace_importing.ALL_EVENTS.name_patterns, frozenset())
+        self.assertEqual(trace_importing.ALL_EVENTS.categories, frozenset())
+
+        self.assertFalse(trace_importing.NO_EVENTS.include_all)
+        self.assertEqual(trace_importing.NO_EVENTS.name_patterns, frozenset())
+        self.assertEqual(trace_importing.NO_EVENTS.categories, frozenset())
+
+        self.assertEqual(
+            trace_importing.EventFilter.from_patterns([]),
+            trace_importing.NO_EVENTS,
+        )
+        self.assertEqual(
+            trace_importing.EventFilter.from_categories([]),
+            trace_importing.NO_EVENTS,
+        )
+        self.assertEqual(
+            trace_importing.EventFilter.from_patterns(["Read", "Write"]),
+            trace_importing.EventFilter(
+                name_patterns=frozenset({"Read", "Write"})
+            ),
+        )
+        self.assertEqual(
+            trace_importing.EventFilter.from_categories(["io", "gfx"]),
+            trace_importing.EventFilter(categories=frozenset({"io", "gfx"})),
+        )
+
+    def test_bare_str_rejected(self) -> None:
+        with self.assertRaises(TypeError):
+            trace_importing.EventFilter.from_patterns("cpu_usage")
+        with self.assertRaises(TypeError):
+            trace_importing.EventFilter.from_categories("gfx")
+
+    def test_normalization_and_wildcard_subsumption(self) -> None:
+        # include_all=True clears patterns and categories.
+        self.assertEqual(
+            trace_importing.EventFilter(
+                include_all=True,
+                name_patterns=frozenset({"Read"}),
+                categories=frozenset({"io"}),
+            ),
+            trace_importing.ALL_EVENTS,
+        )
+        # Wildcard pattern r".*" normalizes to ALL_EVENTS and clears categories.
+        self.assertEqual(
+            trace_importing.EventFilter(
+                name_patterns=frozenset({"Read", r".*"}),
+                categories=frozenset({"io"}),
+            ),
+            trace_importing.ALL_EVENTS,
+        )
+        self.assertEqual(
+            trace_importing.EventFilter.from_patterns([r".*"]),
+            trace_importing.ALL_EVENTS,
+        )
+
+    def test_union_and_or_operator(self) -> None:
+        pat = trace_importing.EventFilter.from_patterns({"Read"})
+        cat = trace_importing.EventFilter.from_categories({"io"})
+        combined = pat | cat
+        self.assertEqual(
+            combined,
+            trace_importing.EventFilter(
+                name_patterns=frozenset({"Read"}),
+                categories=frozenset({"io"}),
+            ),
+        )
+        self.assertEqual(
+            trace_importing.EventFilter.union([pat, cat]), combined
+        )
+        # Single-pass generator inputs work cleanly.
+        self.assertEqual(
+            trace_importing.EventFilter.union(f for f in (pat, cat)),
+            combined,
+        )
+
+        # NO_EVENTS is the identity element.
+        self.assertEqual(trace_importing.NO_EVENTS | pat, pat)
+        self.assertEqual(pat | trace_importing.NO_EVENTS, pat)
+        self.assertEqual(
+            trace_importing.EventFilter.union([]), trace_importing.NO_EVENTS
+        )
+
+        # ALL_EVENTS is the absorbing element (including via generator).
+        self.assertEqual(
+            trace_importing.ALL_EVENTS | combined, trace_importing.ALL_EVENTS
+        )
+        self.assertEqual(
+            combined | trace_importing.ALL_EVENTS, trace_importing.ALL_EVENTS
+        )
+        self.assertEqual(
+            trace_importing.EventFilter.union(
+                f for f in (pat, trace_importing.ALL_EVENTS, cat)
+            ),
+            trace_importing.ALL_EVENTS,
+        )
+
+        # Non-EventFilter operand returns NotImplemented -> TypeError.
+        with self.assertRaises(TypeError):
+            _ = pat | "Read"
+
+    def test_equality_and_hashability(self) -> None:
+        ef1 = trace_importing.EventFilter.from_patterns(["Read"])
+        ef2 = trace_importing.EventFilter(name_patterns=frozenset({"Read"}))
+        self.assertEqual(ef1, ef2)
+        self.assertEqual(hash(ef1), hash(ef2))
+        self.assertEqual(len({ef1, ef2, trace_importing.ALL_EVENTS}), 2)
+
+    def test_mixing_event_filter_and_legacy_args_raises(self) -> None:
+        fake_session = mock.MagicMock(spec=PerfettoTraceProcessor)
+        ef = trace_importing.EventFilter.from_patterns({"Read"})
+        for kwargs in (
+            {"patterns": {"Read"}, "event_filter": ef},
+            {"categories": {"io"}, "event_filter": ef},
+            {"patterns": set(), "categories": set(), "event_filter": ef},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    trace_importing.create_model_using_tp_shell(
+                        fake_session, **kwargs  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    trace_importing.create_model_from_trace_file_path(
+                        "nonexistent.fxt", **kwargs  # type: ignore[arg-type]
+                    )
+
+
 class QueriesTest(unittest.TestCase):
     """Dedicated unit test suite validating trace query helper methods on _FxtImporter."""
 
@@ -87,7 +218,8 @@ class QueriesTest(unittest.TestCase):
         # 1. Filter by pattern uses full-match semantics: "Read" matches "Read"
         # but not "ReadSubBegin", while "Read.*" matches both.
         importer_filtered = trace_importing._FxtImporter(
-            self.session, patterns={"Read"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns({"Read"}),
         )
         events, _, _ = importer_filtered.get_slices()
         self.assertGreater(len(events), 0)
@@ -95,39 +227,68 @@ class QueriesTest(unittest.TestCase):
             self.assertEqual(event.name, "Read")
 
         importer_prefix = trace_importing._FxtImporter(
-            self.session, patterns={"Read.*"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns({"Read.*"}),
         )
         prefix_events, _, _ = importer_prefix.get_slices()
         self.assertIn("ReadSubBegin", {e.name for e in prefix_events})
 
-        # 2. Filter by category (both with patterns=None and patterns=set())
+        # 2. Filter by category.
         all_events, _, _ = self.importer.get_slices()
         target_cat = all_events[0].category
-        patterns_opts: tuple[set[str] | None, ...] = (None, set())
-        for patterns_arg in patterns_opts:
-            importer_cat = trace_importing._FxtImporter(
-                self.session, patterns=patterns_arg, categories={target_cat}
-            )
-            cat_events, _, _ = importer_cat.get_slices()
-            self.assertGreater(len(cat_events), 0)
-            for event in cat_events:
-                self.assertEqual(event.category, target_cat)
+        importer_cat = trace_importing._FxtImporter(
+            self.session,
+            event_filter=trace_importing.EventFilter.from_categories(
+                {target_cat}
+            ),
+        )
+        cat_events, _, _ = importer_cat.get_slices()
+        self.assertGreater(len(cat_events), 0)
+        for event in cat_events:
+            self.assertEqual(event.category, target_cat)
 
-        # 3. Empty pattern set with no categories discards all events.
+        # 3. NO_EVENTS discards all events.
         importer_empty = trace_importing._FxtImporter(
-            self.session, patterns=set()
+            self.session, event_filter=trace_importing.NO_EVENTS
         )
         empty_events, _, _ = importer_empty.get_slices()
         self.assertEqual(len(empty_events), 0)
 
-        # 4. Wildcard pattern r".*" short-circuits filtering (including when
-        # combined with categories under OR semantics).
-        importer_wildcard = trace_importing._FxtImporter(
-            self.session, patterns={r".*"}, categories={target_cat}
+        # 4. OR combination of patterns and categories keeps matching slices OR
+        # matching counters/names (including non-"io" slice `global_instant`
+        # while dropping `process_instant` and `thread_instant`).
+        or_filter = trace_importing.EventFilter.from_categories(
+            {"io"}
+        ) | trace_importing.EventFilter.from_patterns(
+            {"global_instant", "cpu_usage"}
         )
-        self.assertTrue(importer_wildcard._filter.include_all)
-        self.assertEqual(importer_wildcard._filter.name_patterns, frozenset())
-        self.assertEqual(importer_wildcard._filter.categories, frozenset())
+        importer_or = trace_importing._FxtImporter(
+            self.session, event_filter=or_filter
+        )
+        or_slices = importer_or.get_slices().events
+        test_utils.assertEventListsEqual(
+            self,
+            or_slices,
+            [
+                e
+                for e in all_events
+                if e.category == "io" or e.name == "global_instant"
+            ],
+        )
+        or_counters = importer_or.get_counter_events().events
+        self.assertGreater(len(or_counters), 0)
+        self.assertEqual(
+            {e.name for e in or_counters},
+            {"cpu_usage"},
+        )
+
+        # 5. ALL_EVENTS / wildcard pattern r".*" short-circuits filtering.
+        importer_wildcard = trace_importing._FxtImporter(
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns({r".*"})
+            | trace_importing.EventFilter.from_categories({target_cat}),
+        )
+        self.assertEqual(importer_wildcard._filter, trace_importing.ALL_EVENTS)
         wildcard_events, _, _ = importer_wildcard.get_slices()
         self.assertEqual(len(wildcard_events), len(all_events))
         all_counters = self.importer.get_counter_events().events
@@ -135,6 +296,70 @@ class QueriesTest(unittest.TestCase):
         self.assertEqual(
             len(importer_wildcard.get_counter_events().events),
             len(all_counters),
+        )
+
+    # TODO(b/587038888): Remove in Phase 3 once legacy patterns/categories
+    # arguments are removed.
+    def test_legacy_patterns_and_categories_compat(self) -> None:
+        expected_all = test_utils.get_test_model()
+
+        # Default (both None) and patterns=None with empty categories -> all.
+        test_utils.assertModelsEqual(
+            self,
+            expected_all,
+            trace_importing.create_model_using_tp_shell(self.session),
+        )
+        test_utils.assertModelsEqual(
+            self,
+            expected_all,
+            trace_importing.create_model_using_tp_shell(
+                self.session, patterns=None, categories=set()
+            ),
+        )
+
+        # Category with patterns=None or patterns=set() -> only that category.
+        expected_io_events = [
+            e for e in expected_all.all_events() if e.category == "io"
+        ]
+        patterns_opts: tuple[set[str] | None, ...] = (None, set())
+        for patterns_arg in patterns_opts:
+            model_cat = trace_importing.create_model_using_tp_shell(
+                self.session, patterns=patterns_arg, categories={"io"}
+            )
+            test_utils.assertEventListsEqual(
+                self, list(model_cat.all_events()), expected_io_events
+            )
+
+        # Non-wildcard patterns AND category -> OR semantics (slices + counters).
+        model_or = trace_importing.create_model_using_tp_shell(
+            self.session,
+            patterns={"global_instant", "cpu_usage"},
+            categories={"io"},
+        )
+        test_utils.assertEventListsEqual(
+            self,
+            list(model_or.all_events()),
+            [
+                e
+                for e in expected_all.all_events()
+                if e.category == "io"
+                or e.name in {"global_instant", "cpu_usage"}
+            ],
+        )
+
+        # Empty patterns with no categories -> no events.
+        model_empty = trace_importing.create_model_using_tp_shell(
+            self.session, patterns=set(), categories=set()
+        )
+        self.assertEqual(list(model_empty.all_events()), [])
+
+        # Wildcard r".*" with categories -> all events.
+        test_utils.assertModelsEqual(
+            self,
+            expected_all,
+            trace_importing.create_model_using_tp_shell(
+                self.session, patterns={r".*"}, categories={"io"}
+            ),
         )
 
     def test_get_pid_to_name(self) -> None:
@@ -245,9 +470,9 @@ class QueriesTest(unittest.TestCase):
             for key in arg_proxy:
                 self.assertIs(key, sys.intern(key))
 
-        # Empty pattern set with no categories short-circuits without querying SQL.
+        # NO_EVENTS short-circuits without querying SQL.
         empty_importer = trace_importing._FxtImporter(
-            self.session, patterns=set()
+            self.session, event_filter=trace_importing.NO_EVENTS
         )
         with mock.patch.object(
             empty_importer, "_query_as", wraps=empty_importer._query_as
@@ -260,7 +485,10 @@ class QueriesTest(unittest.TestCase):
         # `thread_instant`, and flow/track arg sets) and preserves slice/counter
         # `.args` identically to unfiltered import.
         filtered_importer = trace_importing._FxtImporter(
-            self.session, patterns={"^global_instant$", "^Read$", "cpu_usage"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns(
+                {"^global_instant$", "^Read$", "cpu_usage"}
+            ),
         )
         with mock.patch.object(
             filtered_importer, "_query_as", wraps=filtered_importer._query_as
@@ -312,16 +540,19 @@ class QueriesTest(unittest.TestCase):
                 )
 
     def test_get_counter_events_with_filtering(self) -> None:
-        # Empty pattern set returns no counter events.
+        # NO_EVENTS returns no counter events.
         empty_importer = trace_importing._FxtImporter(
-            self.session, patterns=set()
+            self.session, event_filter=trace_importing.NO_EVENTS
         )
         self.assertEqual(empty_importer.get_counter_events().events, [])
 
         # Non-empty pattern set keeps matching counter tracks (`cpu_usage`) and
         # excludes non-matching tracks.
         matching_importer = trace_importing._FxtImporter(
-            self.session, patterns={"cpu_usage"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns(
+                {"cpu_usage"}
+            ),
         )
         matching_events = matching_importer.get_counter_events().events
         self.assertGreater(len(matching_events), 0)
@@ -336,13 +567,19 @@ class QueriesTest(unittest.TestCase):
         # "^cpu_usage$" do.
         for non_matching_pat in ("cpu", ".*percentage"):
             partial_importer = trace_importing._FxtImporter(
-                self.session, patterns={non_matching_pat}
+                self.session,
+                event_filter=trace_importing.EventFilter.from_patterns(
+                    {non_matching_pat}
+                ),
             )
             self.assertEqual(partial_importer.get_counter_events().events, [])
 
         for matching_pat in ("cpu.*", "^cpu_usage$"):
             regex_importer = trace_importing._FxtImporter(
-                self.session, patterns={matching_pat}
+                self.session,
+                event_filter=trace_importing.EventFilter.from_patterns(
+                    {matching_pat}
+                ),
             )
             self.assertEqual(
                 [
@@ -352,16 +589,20 @@ class QueriesTest(unittest.TestCase):
                 ["cpu_usage"] * len(matching_events),
             )
 
-        # Category-only filter with empty patterns returns no counter events.
+        # Category-only filter returns no counter events.
         category_only_importer = trace_importing._FxtImporter(
-            self.session, patterns=set(), categories={"io"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_categories({"io"}),
         )
         self.assertEqual(category_only_importer.get_counter_events().events, [])
 
         # Colon-containing counter event names (e.g. "Demand:Constant:CPU:3")
         # are right-split consistently with `_parse_counter_track`.
         colon_importer = trace_importing._FxtImporter(
-            self.session, patterns={"Demand:Constant"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns(
+                {"Demand:Constant"}
+            ),
         )
         colon_filter = colon_importer._counter_filter_sql("ct")
         assert colon_filter is not None
@@ -378,7 +619,8 @@ class QueriesTest(unittest.TestCase):
         self.assertSequenceEqual(matched_tracks, ("Demand:Constant:CPU:3",))
 
         non_matching_importer = trace_importing._FxtImporter(
-            self.session, patterns={"^Read$"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns({"^Read$"}),
         )
         self.assertEqual(non_matching_importer.get_counter_events().events, [])
 
@@ -891,7 +1133,10 @@ class QueriesTest(unittest.TestCase):
         all_slices = self.importer.get_slices()
         target_cat = all_slices.events[0].category
         filtered_importer = trace_importing._FxtImporter(
-            self.session, categories={target_cat}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_categories(
+                {target_cat}
+            ),
         )
         filtered_slices = filtered_importer.get_slices()
         flows = filtered_importer.get_flow_events(
@@ -993,7 +1238,10 @@ class QueriesTest(unittest.TestCase):
         # to Read and WriteSubBegin/WriteSubEnd to Write, while suppressing the
         # intra-Write self-loop (Write -> Write).
         filtered_importer = trace_importing._FxtImporter(
-            self.session, patterns={"^Read$", "^Write$"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns(
+                {"^Read$", "^Write$"}
+            ),
         )
         events = filtered_importer.get_events().events
 
@@ -1017,7 +1265,10 @@ class QueriesTest(unittest.TestCase):
         # (WriteSubBegin -> WriteSubEnd) contracts across WriteSubBegin to
         # connect Read -> WriteSubEnd.
         filtered_importer = trace_importing._FxtImporter(
-            self.session, patterns={"^Read$", "^WriteSubEnd$"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns(
+                {"^Read$", "^WriteSubEnd$"}
+            ),
         )
         events = filtered_importer.get_events().events
 
@@ -1089,7 +1340,10 @@ class QueriesTest(unittest.TestCase):
         # child (WriteSubBegin) is kept, parent_id resolves to NULL so the kept
         # child has no parent.
         importer_dropped_parent = trace_importing._FxtImporter(
-            self.session, patterns={"^WriteSubBegin$"}
+            self.session,
+            event_filter=trace_importing.EventFilter.from_patterns(
+                {"^WriteSubBegin$"}
+            ),
         )
         test_utils.assertEventListsEqual(
             self,
@@ -1151,11 +1405,13 @@ class QueriesTest(unittest.TestCase):
             with PerfettoTraceProcessor(trace_path=tmp.name) as nested_session:
                 importer_filtered = trace_importing._FxtImporter(
                     nested_session,
-                    patterns={
-                        "^GreatGrandparent$",
-                        "^Grandparent$",
-                        "^KeptChild$",
-                    },
+                    event_filter=trace_importing.EventFilter.from_patterns(
+                        {
+                            "^GreatGrandparent$",
+                            "^Grandparent$",
+                            "^KeptChild$",
+                        }
+                    ),
                 )
                 events = importer_filtered.get_events().events
 
@@ -1352,6 +1608,85 @@ class TraceImportingTest(unittest.TestCase):
             test_utils.runtime_dep_path("model.fxt")
         )
         test_utils.assertModelsEqual(self, expected, actual)
+
+    def test_create_model_from_trace_file_path_with_event_filter(self) -> None:
+        """Tests end-to-end EventFilter modes through create_model_from_trace_file_path."""
+        trace_path = test_utils.runtime_dep_path("model.fxt")
+        expected_all = test_utils.get_test_model()
+
+        # ALL_EVENTS matches unfiltered import.
+        actual_all = trace_importing.create_model_from_trace_file_path(
+            trace_path, event_filter=trace_importing.ALL_EVENTS
+        )
+        test_utils.assertModelsEqual(self, expected_all, actual_all)
+
+        # NO_EVENTS drops all events while keeping processes/threads/scheduling.
+        # Perfetto synthesizes a placeholder `pid == 0` process absent from
+        # `expected_all` (matching `assertModelsEqual`), and synthetic
+        # `tid == 0` threads are only created when async/counter events are
+        # imported so they are excluded from `expected_all`.
+        actual_none = trace_importing.create_model_from_trace_file_path(
+            trace_path, event_filter=trace_importing.NO_EVENTS
+        )
+        self.assertEqual(list(actual_none.all_events()), [])
+        self.assertEqual(
+            [
+                (p.pid, p.name, [(t.tid, t.name) for t in p.threads])
+                for p in actual_none.processes
+                if p.pid != 0
+            ],
+            [
+                (
+                    p.pid,
+                    p.name,
+                    [(t.tid, t.name) for t in p.threads if t.tid != 0],
+                )
+                for p in expected_all.processes
+            ],
+        )
+        test_utils.assertSchedulingRecordsEqual(
+            self,
+            expected_all.scheduling_records,
+            actual_none.scheduling_records,
+        )
+
+        # Name pattern filter keeps matching slices and counters.
+        actual_patterns = trace_importing.create_model_from_trace_file_path(
+            trace_path,
+            event_filter=trace_importing.EventFilter.from_patterns(
+                {"AsyncReadWrite", "global_instant", "cpu_usage"}
+            ),
+        )
+        test_utils.assertEventListsEqual(
+            self,
+            list(actual_patterns.all_events()),
+            [
+                e
+                for e in expected_all.all_events()
+                if e.name in {"AsyncReadWrite", "global_instant", "cpu_usage"}
+            ],
+        )
+
+        # OR combination of literal category "io" + patterns {"global_instant",
+        # "cpu_usage"} keeps all "io" events, `global_instant`, and `cpu_usage`
+        # counters, while dropping `process_instant` and `thread_instant`.
+        actual_or = trace_importing.create_model_from_trace_file_path(
+            trace_path,
+            event_filter=trace_importing.EventFilter.from_categories({"io"})
+            | trace_importing.EventFilter.from_patterns(
+                {"global_instant", "cpu_usage"}
+            ),
+        )
+        expected_or_events = [
+            e
+            for e in expected_all.all_events()
+            if e.category == "io" or e.name in {"global_instant", "cpu_usage"}
+        ]
+        test_utils.assertEventListsEqual(
+            self,
+            list(actual_or.all_events()),
+            expected_or_events,
+        )
 
 
 class CpuMaskPowerCounterFxtTest(unittest.TestCase):
