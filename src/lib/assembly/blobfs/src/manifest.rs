@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use fuchsia_hash::Hash;
 use fuchsia_pkg::PackageManifest;
 use pathdiff::diff_paths;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub struct BlobManifest {
     /// Map between file merkle and path on the host.
     /// The path is relative to the working directory.
-    packages: BTreeMap<Hash, PathBuf>,
+    blobs: BTreeMap<Hash, PathBuf>,
 }
 
 impl BlobManifest {
@@ -28,7 +28,7 @@ impl BlobManifest {
         }
         for subpackage in subpackages {
             let subpackage_manifest = PackageManifest::try_load_from(&subpackage.manifest_path)?;
-            if !self.packages.contains_key(&subpackage_manifest.hash()) {
+            if !self.blobs.contains_key(&subpackage_manifest.hash()) {
                 self.add_package(subpackage_manifest).with_context(|| {
                     format!(
                         "adding subpackage '{}' from {}",
@@ -38,6 +38,11 @@ impl BlobManifest {
             }
         }
         Ok(())
+    }
+
+    /// Remove any blobs in `excluded_blobs` from the manifest.
+    pub fn remove_blobs(&mut self, excluded_blobs: &HashSet<Hash>) {
+        self.blobs.retain(|hash, _| !excluded_blobs.contains(hash));
     }
 
     /// Add a file from the host at `path`.
@@ -54,7 +59,7 @@ impl BlobManifest {
 
     /// Add a file from the host at `path` with `merkle`.
     fn add_file_with_merkle(&mut self, path: impl AsRef<Path>, merkle: Hash) {
-        self.packages.insert(merkle, path.as_ref().to_path_buf());
+        self.blobs.insert(merkle, path.as_ref().to_path_buf());
     }
 
     /// Generate the manifest of blobs to insert into BlobFS and write it to
@@ -72,7 +77,7 @@ impl BlobManifest {
             .ok_or_else(|| anyhow!("Failed to get parent path of the output blob manifest"))?;
         let mut out = File::create(&path)
             .context(format!("Failed to create file: {}", path.as_ref().display(),))?;
-        for (merkle, blob_path) in self.packages.iter() {
+        for (merkle, blob_path) in self.blobs.iter() {
             let blob_path = path_relative_to_dir(&blob_path, &manifest_parent).context(format!(
                 "Failed to get relative path for blob: {}",
                 blob_path.display()
@@ -88,7 +93,7 @@ impl BlobManifest {
 
     /// Returns a vector containing the hash and source path for blobs in the manifest.
     pub fn to_vec(&self) -> Vec<(Hash, PathBuf)> {
-        self.packages.iter().map(|(h, p)| (h.clone(), p.clone())).collect::<Vec<_>>()
+        self.blobs.iter().map(|(h, p)| (h.clone(), p.clone())).collect::<Vec<_>>()
     }
 }
 
