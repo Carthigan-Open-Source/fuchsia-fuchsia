@@ -35,9 +35,6 @@ enum class OperationType {
   kUsbBusDeviceAdded,
   kUsbBusDeviceRemoved,
   kUsbBusSetHubInterface,
-  kUsbControlIn,
-  kUsbControlOut,
-  kUsbEnableEndpoint,
   kHasOps,
   kConnectDevice,
   kDisconnectDevice,
@@ -58,21 +55,9 @@ struct IOEntry : fbl::DoublyLinkedListable<std::unique_ptr<IOEntry>> {
   IOQueue* complete_queue;
   OperationType type;
   void* ctx;
-  uint8_t request_type = 0;
-  uint8_t request = 0;
-  uint16_t value = 0;
-  uint16_t index = 0;
-  int64_t timeout = 0;
-  uint8_t* read_buffer = nullptr;
-  const uint8_t* write_buffer = nullptr;
-  size_t transfer_size = 0;
-  size_t actual = 0;
   uint32_t port;
   zx_status_t status;
   usb_hub_descriptor_t hub_desc;
-  const usb_endpoint_descriptor_t* ep_desc;
-  const usb_ss_ep_comp_descriptor_t* ss_com_desc;
-  bool enable;
   usb_speed_t speed;
   usb_hub_interface_protocol_t hub_interface;
   bool multi_tt;
@@ -741,12 +726,28 @@ class FakeInterruptEndpoint : public fidl::Server<fendpoint::Endpoint>,
 
 class FakeUsbServer : public fidl::Server<fusb::Usb> {
  public:
-  explicit FakeUsbServer(std::shared_ptr<FakeInterruptEndpoint> endpoint)
-      : endpoint_(std::move(endpoint)) {}
+  struct Handlers {
+    fit::function<fdescriptor::UsbSpeed()> get_device_speed;
+    fit::function<zx::result<std::vector<uint8_t>>()> get_descriptors;
+    fit::function<zx::result<std::vector<uint8_t>>(const fdescriptor::UsbSetup&, zx_duration_t,
+                                                   const std::vector<uint8_t>&)>
+        control_transfer;
+    fit::function<zx_status_t(const fdescriptor::UsbEndpointDescriptor&,
+                              const fdescriptor::UsbSsEpCompDescriptor&, bool)>
+        enable_endpoint;
+  };
+
+  FakeUsbServer(std::shared_ptr<FakeInterruptEndpoint> endpoint, Handlers handlers)
+      : endpoint_(std::move(endpoint)), handlers_(std::move(handlers)) {}
 
   fidl::ProtocolHandler<fusb::Usb> CreateHandler(async_dispatcher_t* dispatcher) {
     dispatcher_ = dispatcher;
     return bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure);
+  }
+
+  void Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<fusb::Usb> server) {
+    dispatcher_ = dispatcher;
+    bindings_.AddBinding(dispatcher, std::move(server), this, fidl::kIgnoreBindingClosure);
   }
 
   void SetExpectedEndpoint(uint8_t ep_addr, size_t max_packet) {
@@ -755,6 +756,8 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
   }
 
   void SetConnectStatus(zx_status_t status) { connect_status_.store(status); }
+
+  void SetCloseOnGetDeviceSpeed(bool close) { close_on_get_device_speed_.store(close); }
 
   uint8_t last_connected_endpoint() const { return last_connected_endpoint_.load(); }
   uint32_t invalid_connect_endpoint_count() const { return invalid_connect_endpoint_count_.load(); }
@@ -778,7 +781,11 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
   }
 
   void GetDeviceSpeed(GetDeviceSpeedCompleter::Sync& completer) override {
-    completer.Reply(fdescriptor::UsbSpeed::kUndefined);
+    if (close_on_get_device_speed_.load()) {
+      completer.Close(ZX_ERR_PEER_CLOSED);
+      return;
+    }
+    completer.Reply(handlers_.get_device_speed());
   }
   void GetDeviceId(GetDeviceIdCompleter::Sync& completer) override { completer.Reply(0); }
   void GetDeviceDescriptor(GetDeviceDescriptorCompleter::Sync& completer) override {
@@ -789,7 +796,12 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
     completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
   }
   void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override {
-    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+    zx::result<std::vector<uint8_t>> result = handlers_.get_descriptors();
+    if (result.is_error()) {
+      completer.Reply(fit::error(result.error_value()));
+      return;
+    }
+    completer.Reply(fit::ok(fusb::UsbGetDescriptorsResponse{{.descriptors = std::move(*result)}}));
   }
   void GetStringDescriptor(GetStringDescriptorRequest& request,
                            GetStringDescriptorCompleter::Sync& completer) override {
@@ -805,11 +817,23 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
   }
   void ControlTransfer(ControlTransferRequest& request,
                        ControlTransferCompleter::Sync& completer) override {
-    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+    zx::result<std::vector<uint8_t>> result =
+        handlers_.control_transfer(request.setup(), request.timeout_ns(), request.write_data());
+    if (result.is_error()) {
+      completer.Reply(fit::error(result.error_value()));
+      return;
+    }
+    completer.Reply(fit::ok(fusb::UsbControlTransferResponse{{.read_data = std::move(*result)}}));
   }
   void EnableEndpoint(EnableEndpointRequest& request,
                       EnableEndpointCompleter::Sync& completer) override {
-    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+    zx_status_t status =
+        handlers_.enable_endpoint(request.ep_desc(), request.ss_com_desc(), request.enable());
+    if (status != ZX_OK) {
+      completer.Reply(fit::error(status));
+      return;
+    }
+    completer.Reply(fit::ok());
   }
   void ResetEndpoint(ResetEndpointRequest& request,
                      ResetEndpointCompleter::Sync& completer) override {
@@ -825,17 +849,19 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
 
  private:
   std::shared_ptr<FakeInterruptEndpoint> endpoint_;
+  Handlers handlers_;
   async_dispatcher_t* dispatcher_ = nullptr;
   fidl::ServerBindingGroup<fusb::Usb> bindings_;
   std::atomic<uint8_t> expected_endpoint_ = 0;
   std::atomic<size_t> expected_max_packet_ = 0;
   std::atomic<zx_status_t> connect_status_ = ZX_OK;
+  std::atomic<bool> close_on_get_device_speed_ = false;
   std::atomic<uint8_t> last_connected_endpoint_ = 0;
   std::atomic<uint32_t> invalid_connect_endpoint_count_ = 0;
 };
 
 class FakeDevice;
-class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtocol<FakeDevice> {
+class FakeDevice : public ddk::UsbBusProtocol<FakeDevice> {
  public:
   using RegisterVmosMode = FakeInterruptEndpoint::RegisterVmosMode;
   using SendCompletionFn = FakeInterruptEndpoint::SendCompletionFn;
@@ -850,7 +876,24 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   explicit FakeDevice(EmulationMode mode)
       : endpoint_(
             std::make_shared<FakeInterruptEndpoint>([this] { return GeneratePortBitmask(); })),
-        usb_server_(endpoint_),
+        usb_server_(
+            endpoint_,
+            FakeUsbServer::Handlers{
+                .get_device_speed = [this] {
+                  return static_cast<fdescriptor::UsbSpeed>(emulation_.speed);
+                },
+                .get_descriptors = [this] { return HandleGetDescriptors(); },
+                .control_transfer = [this](const fdescriptor::UsbSetup& setup,
+                                           zx_duration_t timeout_ns,
+                                           const std::vector<uint8_t>& write_data) {
+                  return HandleControlTransfer(setup, timeout_ns, write_data);
+                },
+                .enable_endpoint = [this](const fdescriptor::UsbEndpointDescriptor& ep_desc,
+                                          const fdescriptor::UsbSsEpCompDescriptor& ss_com_desc,
+                                          bool enable) {
+                  return HandleEnableEndpoint(ep_desc, ss_com_desc, enable);
+                },
+            }),
         loop_(&kAsyncLoopConfigNeverAttachToThread),
         emulation_(mode) {
     queue_.StartThread(fit::bind_member(this, &FakeDevice::MessageLoop));
@@ -867,6 +910,10 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     return to_driver_vfs.AddService<fusb::UsbService>(fusb::UsbService::InstanceHandler({
         .device = usb_server_.CreateHandler(dispatcher),
     }));
+  }
+
+  void BindUsbServer(async_dispatcher_t* dispatcher, fidl::ServerEnd<fusb::Usb> server) {
+    usb_server_.Bind(dispatcher, std::move(server));
   }
 
   void AsyncCompletionThread() {
@@ -903,18 +950,6 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     while (true) {
       auto message = queue_.Wait();
       switch (message->type) {
-        case OperationType::kUsbControlIn:
-          message->status = ControlIn(message->request_type, message->request, message->value,
-                                      message->index, message->timeout, message->read_buffer,
-                                      message->transfer_size, &message->actual);
-          Complete(std::move(message));
-          break;
-        case OperationType::kUsbControlOut:
-          message->status =
-              ControlOut(message->request_type, message->request, message->value, message->index,
-                         message->timeout, message->write_buffer, message->transfer_size);
-          Complete(std::move(message));
-          break;
         case OperationType::kResetPort:
           outgoing_synchronous_methods_.Insert(std::move(message));
           break;
@@ -965,11 +1000,6 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
           break;
         case OperationType::kUsbBusSetHubInterface:
           UsbBusSetHubInterfaceDispatch(std::move(message));
-          break;
-        case OperationType::kUsbEnableEndpoint:
-          message->status =
-              UsbEnableEndpointDispatch(message->ep_desc, message->ss_com_desc, message->enable);
-          Complete(std::move(message));
           break;
       }
     }
@@ -1040,51 +1070,66 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     }
   }
 
-  // USB protocol implementation
-  zx_status_t UsbControlIn(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                           int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
-                           size_t* out_read_actual) {
-    if (synthetic_) {
-      if (control_in_callback_) {
-        return (*control_in_callback_)(request_type, request, value, index, timeout,
-                                       out_read_buffer, read_size, out_read_actual);
+  // FIDL USB protocol handlers
+  zx::result<std::vector<uint8_t>> HandleControlTransfer(const fdescriptor::UsbSetup& setup,
+                                                         zx_duration_t timeout_ns,
+                                                         const std::vector<uint8_t>& write_data) {
+    if (usb_request_is_in(setup.bm_request_type())) {
+      if (!write_data.empty()) {
+        return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      return ControlIn(request_type, request, value, index, timeout, out_read_buffer, read_size,
-                       out_read_actual);
+      const size_t read_size = setup.w_length();
+      std::vector<uint8_t> buf(read_size);
+      size_t actual = 0;
+      zx_status_t status = ZX_OK;
+      bool handled = false;
+      if (synthetic_) {
+        fbl::AutoLock l(&callback_mutex_);
+        if (control_in_callback_) {
+          status =
+              (*control_in_callback_)(setup.bm_request_type(), setup.b_request(), setup.w_value(),
+                                      setup.w_index(), timeout_ns, buf.data(), read_size, &actual);
+          handled = true;
+        }
+      }
+      if (!handled) {
+        status = ControlIn(setup.bm_request_type(), setup.b_request(), setup.w_value(),
+                           setup.w_index(), timeout_ns, buf.data(), read_size, &actual);
+      }
+      if (status != ZX_OK) {
+        return zx::error(status);
+      }
+      if (actual > fusb::kMaxControlRequestLen) {
+        return zx::error(ZX_ERR_IO_OVERRUN);
+      }
+      // Preserve actual > read_size so ControlIn overrun tests exercise driver-side rejection.
+      buf.resize(actual);
+      return zx::ok(std::move(buf));
     }
-    auto entry = MakeSyncEntry(OperationType::kUsbControlIn);
-    entry->request_type = request_type;
-    entry->request = request;
-    entry->value = value;
-    entry->index = index;
-    entry->timeout = timeout;
-    entry->read_buffer = out_read_buffer;
-    entry->transfer_size = read_size;
-    entry = SendMessageSync(std::move(entry));
-    if (out_read_actual != nullptr) {
-      *out_read_actual = entry->actual;
-    }
-    return entry->status;
-  }
 
-  zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                            int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
-    if (synthetic_) {
-      if (control_out_callback_) {
-        return (*control_out_callback_)(request_type, request, value, index, timeout, write_buffer,
-                                        write_size);
-      }
-      return ControlOut(request_type, request, value, index, timeout, write_buffer, write_size);
+    if (write_data.size() != setup.w_length()) {
+      return zx::error(ZX_ERR_INVALID_ARGS);
     }
-    auto entry = MakeSyncEntry(OperationType::kUsbControlOut);
-    entry->request_type = request_type;
-    entry->request = request;
-    entry->value = value;
-    entry->index = index;
-    entry->timeout = timeout;
-    entry->write_buffer = write_buffer;
-    entry->transfer_size = write_size;
-    return SendMessageSync(std::move(entry))->status;
+    const uint8_t* write_ptr = write_data.empty() ? nullptr : write_data.data();
+    zx_status_t status = ZX_OK;
+    bool handled = false;
+    if (synthetic_) {
+      fbl::AutoLock l(&callback_mutex_);
+      if (control_out_callback_) {
+        status =
+            (*control_out_callback_)(setup.bm_request_type(), setup.b_request(), setup.w_value(),
+                                     setup.w_index(), timeout_ns, write_ptr, write_data.size());
+        handled = true;
+      }
+    }
+    if (!handled) {
+      status = ControlOut(setup.bm_request_type(), setup.b_request(), setup.w_value(),
+                          setup.w_index(), timeout_ns, write_ptr, write_data.size());
+    }
+    if (status != ZX_OK) {
+      return zx::error(status);
+    }
+    return zx::ok(std::vector<uint8_t>{});
   }
 
   uint8_t GeneratePortBitmask() {
@@ -1165,8 +1210,8 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
         switch (value) {
           case USB_FEATURE_PORT_ENABLE:
             clear_port_enable_count_++;
-            if (emulation_.speed == USB_SPEED_SUPER ||
-                emulation_.speed == USB_SPEED_ENHANCED_SUPER) {
+            if (emulation_.speed == fdescriptor::UsbSpeed::kSuper ||
+                emulation_.speed == fdescriptor::UsbSpeed::kEnhancedSuper) {
               return ZX_ERR_IO_REFUSED;
             }
             port_status_[index - 1].ClearBit(PortStatusBit::kEnabled);
@@ -1223,6 +1268,9 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
             }
             __FALLTHROUGH;
           case fidl::ToUnderlying(fdescriptor::DescriptorType::kHub):
+            if (read_size < emulation_.secondary_descriptor.size()) {
+              return ZX_ERR_BUFFER_TOO_SMALL;
+            }
             // Fetch secondary hub descriptor
             memcpy(out_read_buffer, emulation_.secondary_descriptor.data(),
                    emulation_.secondary_descriptor.size());
@@ -1233,6 +1281,9 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
       case Opcode::GetStandardDescriptor: {
         switch (usb_descriptor_type_from_w_value(value)) {
           case fdescriptor::DescriptorType::kDevice: {
+            if (read_size < emulation_.device_descriptor.size()) {
+              return ZX_ERR_BUFFER_TOO_SMALL;
+            }
             memcpy(out_read_buffer, emulation_.device_descriptor.data(),
                    emulation_.device_descriptor.size());
             *out_read_actual = emulation_.device_descriptor.size();
@@ -1248,6 +1299,9 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
           return status;
         }
         auto status = port_status_[index - 1].GetStatus();
+        if (read_size < sizeof(status)) {
+          return ZX_ERR_BUFFER_TOO_SMALL;
+        }
         memcpy(out_read_buffer, &status, sizeof(status));
         *out_read_actual = sizeof(status);
         return ZX_OK;
@@ -1255,37 +1309,25 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     }
     return ZX_ERR_NOT_SUPPORTED;
   }
-  void UsbRequestQueue(usb_request_t* request, const usb_request_complete_callback_t* completion) {
-    banjo_request_queue_count_++;
-    if (request != nullptr) {
-      request->response.status = ZX_ERR_NOT_SUPPORTED;
-      request->response.actual = 0;
-    }
-    if (completion != nullptr && completion->callback != nullptr) {
-      completion->callback(completion->ctx, request);
-    }
-  }
-
-  usb_speed_t UsbGetSpeed() { return emulation_.speed; }
-
-  zx_status_t UsbSetInterface(uint8_t interface_number, uint8_t alt_setting) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  uint8_t UsbGetConfiguration() { return 0; }
-
-  zx_status_t UsbSetConfiguration(uint8_t configuration) { return ZX_ERR_NOT_SUPPORTED; }
 
   struct ClearTtBufferCall {
     uint16_t value;
     uint16_t index;
   };
 
-  zx_status_t UsbEnableEndpointDispatch(const usb_endpoint_descriptor_t* ep_desc,
-                                        const usb_ss_ep_comp_descriptor_t* ss_com_desc,
-                                        bool enable) {
+  zx_status_t HandleEnableEndpoint(const fdescriptor::UsbEndpointDescriptor& ep_desc,
+                                   const fdescriptor::UsbSsEpCompDescriptor& ss_com_desc,
+                                   bool enable) {
+    constexpr uint8_t kReservedMask = 0x70u;
+    const uint8_t ep_addr = ep_desc.b_endpoint_address();
+    const uint8_t ep_num = ep_addr & 0x7fu;
+    if (ep_num == 0 || ep_num > 15 || (ep_addr & kReservedMask) != 0 ||
+        ep_desc.b_length() < sizeof(usb_endpoint_info_descriptor_t) ||
+        ep_desc.b_descriptor_type() != fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint)) {
+      return ZX_ERR_INVALID_ARGS;
+    }
     if (!enable) {
-      if (ep_desc == nullptr || ep_desc->b_endpoint_address != interrupt_endpoint_.load()) {
+      if (ep_addr != interrupt_endpoint_.load()) {
         return ZX_ERR_INVALID_ARGS;
       }
       disable_endpoint_count_++;
@@ -1296,87 +1338,38 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     if (enable_endpoint_status_ != ZX_OK) {
       return enable_endpoint_status_;
     }
-    const uint8_t ep_addr = ep_desc->b_endpoint_address;
     interrupt_endpoint_ = ep_addr;
     interrupt_endpoint_enabled_ = true;
     usb_server_.SetExpectedEndpoint(ep_addr, usb_ep_max_packet(ep_desc));
-    if (ss_com_desc != nullptr) {
-      enabled_ss_companion_ = *ss_com_desc;
-    } else {
-      enabled_ss_companion_ = std::nullopt;
+    {
+      fbl::AutoLock l(&trace_mutex_);
+      if (ss_com_desc.b_length() >= sizeof(usb_ss_ep_comp_descriptor_info_t) &&
+          ss_com_desc.b_descriptor_type() ==
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion)) {
+        enabled_ss_companion_ = ss_com_desc;
+      } else {
+        enabled_ss_companion_ = std::nullopt;
+      }
     }
     return ZX_OK;
   }
 
-  zx_status_t UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
-                                const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable) {
-    auto entry = MakeSyncEntry(OperationType::kUsbEnableEndpoint);
-    entry->ep_desc = ep_desc;
-    entry->ss_com_desc = ss_com_desc;
-    entry->enable = enable;
-    return SendMessageSync(std::move(entry))->status;
-  }
-
-  zx_status_t UsbResetEndpoint(uint8_t ep_address) { return ZX_ERR_NOT_SUPPORTED; }
-
-  zx_status_t UsbResetDevice() { return ZX_ERR_NOT_SUPPORTED; }
-
-  size_t UsbGetMaxTransferSize(uint8_t ep_address) { return 0; }
-
-  uint32_t UsbGetDeviceId() { return 0; }
-
-  void UsbGetDeviceDescriptor(usb_device_descriptor_t* out_desc) {}
-
-  zx_status_t UsbGetConfigurationDescriptorLength(uint8_t configuration, size_t* out_length) {
-    return 0;
-  }
-
-  zx_status_t UsbGetConfigurationDescriptor(uint8_t configuration, uint8_t* out_desc_buffer,
-                                            size_t desc_size, size_t* out_desc_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  size_t UsbGetDescriptorsLength() {
-    return descriptor_override_.has_value() ? descriptor_override_->size()
-                                            : emulation_.descriptor.size();
-  }
-
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size, size_t* out_descs_actual) {
+  zx::result<std::vector<uint8_t>> HandleGetDescriptors() {
+    if (zx_status_t status = get_descriptors_status_.load(); status != ZX_OK) {
+      return zx::error(status);
+    }
     const auto desc = descriptor_override_.value_or(emulation_.descriptor);
-    memcpy(out_descs_buffer, desc.data(), desc.size());
-    *out_descs_actual = desc.size();
-  }
-
-  zx_status_t UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
-                                     uint8_t* out_string_buffer, size_t string_size,
-                                     size_t* out_string_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  zx_status_t UsbCancelAll(uint8_t ep_address) {
-    banjo_cancel_all_count_++;
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  uint64_t UsbGetCurrentFrame() { return 0; }
-
-  size_t UsbGetRequestSize() {
-    banjo_get_request_size_count_++;
-    return 0;
+    return zx::ok(std::vector<uint8_t>(desc.begin(), desc.end()));
   }
 
   usb_hub::UsbHubDevice* device() { return static_cast<usb_hub::UsbHubDevice*>(ctx_); }
 
   zx_status_t GetProtocol(uint32_t proto, void* protocol) {
     switch (proto) {
-      case ZX_PROTOCOL_USB: {
-        auto proto = static_cast<usb_protocol_t*>(protocol);
-        proto->ctx = this;
-        proto->ops = &usb_protocol_ops_;
-      }
-        return ZX_OK;
       case ZX_PROTOCOL_USB_BUS: {
-        auto proto = static_cast<usb_bus_protocol_t*>(protocol);
-        proto->ctx = this;
-        proto->ops = &usb_bus_protocol_ops_;
+        auto bus_proto = static_cast<usb_bus_protocol_t*>(protocol);
+        bus_proto->ctx = this;
+        bus_proto->ops = &usb_bus_protocol_ops_;
       }
         return ZX_OK;
       default:
@@ -1479,11 +1472,13 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
 
   void SetControlInCallback(ControlInCallback callback) {
     ZX_ASSERT(synthetic_);
+    fbl::AutoLock l(&callback_mutex_);
     control_in_callback_ = std::move(callback);
   }
 
   void SetControlOutCallback(ControlOutCallback callback) {
     ZX_ASSERT(synthetic_);
+    fbl::AutoLock l(&callback_mutex_);
     control_out_callback_ = std::move(callback);
   }
 
@@ -1491,6 +1486,10 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   bool serve_usb_service() const { return serve_usb_service_.load(); }
 
   void SetConnectToEndpointStatus(zx_status_t status) { usb_server_.SetConnectStatus(status); }
+
+  void SetGetDescriptorsStatus(zx_status_t status) { get_descriptors_status_ = status; }
+
+  void SetCloseOnGetDeviceSpeed(bool close) { usb_server_.SetCloseOnGetDeviceSpeed(close); }
 
   void SetRegisterVmosMode(RegisterVmosMode mode) { endpoint_->SetRegisterVmosMode(mode); }
 
@@ -1563,9 +1562,6 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   }
   uint32_t disable_endpoint_count() const { return disable_endpoint_count_.load(); }
   bool interrupt_endpoint_enabled() const { return interrupt_endpoint_enabled_.load(); }
-  uint32_t banjo_request_queue_count() const { return banjo_request_queue_count_.load(); }
-  uint32_t banjo_cancel_all_count() const { return banjo_cancel_all_count_.load(); }
-  uint32_t banjo_get_request_size_count() const { return banjo_get_request_size_count_.load(); }
   uint32_t banjo_bus_request_queue_count() const { return banjo_bus_request_queue_count_.load(); }
   uint32_t get_port_status_count() const { return get_port_status_count_.load(); }
   uint32_t port_reset_count() const { return port_reset_count_.load(); }
@@ -1579,7 +1575,8 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   }
   uint32_t clear_port_enable_count() const { return clear_port_enable_count_.load(); }
   uint8_t interrupt_endpoint() const { return interrupt_endpoint_.load(); }
-  std::optional<usb_ss_ep_comp_descriptor_t> enabled_ss_companion() const {
+  std::optional<fdescriptor::UsbSsEpCompDescriptor> enabled_ss_companion() {
+    fbl::AutoLock l(&trace_mutex_);
     return enabled_ss_companion_;
   }
 
@@ -1601,13 +1598,11 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   std::atomic<uint32_t> disable_endpoint_count_ = 0;
   std::atomic<bool> interrupt_endpoint_enabled_ = false;
   std::atomic<bool> serve_usb_service_ = true;
-  std::atomic<uint32_t> banjo_request_queue_count_ = 0;
-  std::atomic<uint32_t> banjo_cancel_all_count_ = 0;
-  std::atomic<uint32_t> banjo_get_request_size_count_ = 0;
   std::atomic<uint32_t> banjo_bus_request_queue_count_ = 0;
   std::atomic<uint32_t> clear_port_enable_count_ = 0;
   std::atomic<zx_status_t> configure_hub_status_ = ZX_OK;
   std::atomic<zx_status_t> enable_endpoint_status_ = ZX_OK;
+  std::atomic<zx_status_t> get_descriptors_status_ = ZX_OK;
   std::atomic<zx_status_t> get_port_status_status_ = ZX_OK;
   std::atomic<zx_status_t> next_port_reset_status_ = ZX_OK;
   std::atomic<bool> disconnect_on_next_port_reset_ = false;
@@ -1616,10 +1611,12 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   std::atomic<uint32_t> port_reset_count_ = 0;
   std::shared_ptr<FakeInterruptEndpoint> endpoint_;
   FakeUsbServer usb_server_;
-  std::optional<usb_ss_ep_comp_descriptor_t> enabled_ss_companion_;
   std::optional<cpp20::span<const uint8_t>> descriptor_override_;
   fbl::Mutex trace_mutex_;
+  std::optional<fdescriptor::UsbSsEpCompDescriptor> enabled_ss_companion_
+      __TA_GUARDED(trace_mutex_);
   std::vector<ClearTtBufferCall> clear_tt_buffer_calls_ __TA_GUARDED(trace_mutex_);
+  fbl::Mutex callback_mutex_;
   // State change queue which is read from by a test
   IOQueue state_change_queue_;
   // Incoming request queue
@@ -1638,13 +1635,13 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   uint8_t power_on_expected_ = 1;
   // Port status (simulated hardware register)
   PortStatus port_status_[7];
-  // Interrupt endpoint set by UsbEnableEndpoint
+  // Interrupt endpoint set by HandleEnableEndpoint
   std::atomic<uint8_t> interrupt_endpoint_ = 0;
   void* ctx_;
   EmulationMetadata emulation_;
   usb_hub_interface_protocol_t hub_protocol_;
-  std::optional<ControlInCallback> control_in_callback_;
-  std::optional<ControlOutCallback> control_out_callback_;
+  std::optional<ControlInCallback> control_in_callback_ __TA_GUARDED(callback_mutex_);
+  std::optional<ControlOutCallback> control_out_callback_ __TA_GUARDED(callback_mutex_);
 };
 
 #endif  // SRC_DEVICES_USB_DRIVERS_USB_HUB_FAKE_DEVICE_H_

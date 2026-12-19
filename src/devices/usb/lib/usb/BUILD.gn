@@ -318,7 +318,6 @@ if (is_fuchsia) {
       "//src/devices/serial/drivers/usb-cdc-acm:*",
       "//src/devices/usb/drivers/usb-bus:*",
       "//src/devices/usb/drivers/usb-composite:*",
-      "//src/devices/usb/drivers/usb-hub:*",
       "//src/devices/usb/drivers/usb-virtual-bus:*",
       "//src/devices/usb/drivers/usb-virtual-bus/tests:*",
       "//src/devices/usb/drivers/usb-virtual-bus/tests/virtual-bus-tester:*",

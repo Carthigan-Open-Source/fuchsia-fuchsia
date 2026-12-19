@@ -402,7 +402,6 @@ fx_cc_library(
         "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",
         "//src/devices/usb/drivers/usb-bus:__pkg__",
         "//src/devices/usb/drivers/usb-composite:__pkg__",
-        "//src/devices/usb/drivers/usb-hub:__pkg__",
         "//src/devices/usb/drivers/usb-virtual-bus:__pkg__",
         "//src/devices/usb/drivers/usb-virtual-bus/tests:__pkg__",
         "//src/devices/usb/drivers/usb-virtual-bus/tests/virtual-bus-tester:__pkg__",
