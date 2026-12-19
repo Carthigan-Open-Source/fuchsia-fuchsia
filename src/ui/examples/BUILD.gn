@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("examples") {
   public_deps = [
@@ -21,15 +21,8 @@ group("tests") {
   ]
 }
 
-fuchsia_package("flatland-examples") {
-  package_name = "flatland-examples"
-  deps = [
-    "flatland-rainbow",
-    "flatland-rainbow:flatland-rainbow-vulkan",
-    "screen_recording:screen_recording_component",
-    "simplest-app-flatland",
-    "simplest-app-flatland:simplest-app-flatland-session",
-    "simplest_sysmem:simplest_sysmem_component",
-    "snake-flatland",
-  ]
+# Bridged in GN because GN consumers (such as //src/graphics/benchmarks and
+# //src/testing/end_to_end/honeydew) depend on this package from GN.
+bazel_fuchsia_package("flatland-examples") {
+  bazel_config = "fuchsia_platform"
 }

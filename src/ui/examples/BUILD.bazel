@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_package(
+    name = "flatland-examples",
+    components = [
+        "//src/ui/examples/flatland-rainbow",
+        "//src/ui/examples/flatland-rainbow:flatland-rainbow-vulkan",
+        "//src/ui/examples/screen_recording:screen_recording_component",
+        "//src/ui/examples/simplest-app-flatland",
+        "//src/ui/examples/simplest-app-flatland:simplest-app-flatland-session",
+        "//src/ui/examples/simplest_sysmem:simplest_sysmem_component",
+        "//src/ui/examples/snake-flatland",
+    ],
+)
