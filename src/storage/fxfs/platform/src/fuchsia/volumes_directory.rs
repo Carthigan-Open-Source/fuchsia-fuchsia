@@ -4045,6 +4045,61 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
+    async fn test_allocate_does_not_deadlock_under_critical_memory_pressure() {
+        let fixture = TestFixture::new_unencrypted().await;
+        let page_bytes = page_size().get();
+        let flags = fio::Flags::FLAG_MAYBE_CREATE
+            | fio::PERM_READABLE
+            | fio::PERM_WRITABLE
+            | fio::Flags::PROTOCOL_FILE;
+
+        // Create a target file with an unaligned CoW tail page and flush it so `allocate()` must
+        // dirty page 0 during `vmo.set_stream_size()`.
+        let target = open_file_checked(fixture.root(), "target", flags, &Default::default()).await;
+        file::write(&target, &vec![0xaa; 100]).await.unwrap();
+        target.sync().await.unwrap().map_err(Status::err_from_raw).unwrap();
+
+        // Keep a separate file dirty so `minimize_memory()` needs a transaction to flush it.
+        let dirty_file =
+            open_file_checked(fixture.root(), "dirty", flags, &Default::default()).await;
+        file::write(&dirty_file, &vec![0xbb; 100]).await.unwrap();
+
+        let _ = fixture
+            .memory_pressure_proxy()
+            .on_level_changed(MemoryPressureLevel::Critical)
+            .await
+            .expect("memory pressure FIDL");
+        fixture.volumes_directory().max_dirty_bytes_when_critical.store(1, Ordering::Relaxed);
+
+        // Guards `prepare_allocate()` against holding a transaction across
+        // `vmo.set_stream_size()`: hold 3 of the 4 in-flight transaction slots so
+        // `minimize_memory` would block waiting for a slot to flush `dirty`, deadlocking the
+        // pager dirty request.
+        let mut held_txns = Vec::new();
+        for _ in 0..3 {
+            held_txns.push(
+                fixture
+                    .fs()
+                    .root_store()
+                    .new_transaction(lock_keys![], Options::default())
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        target
+            .allocate(page_bytes, page_bytes, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(Status::err_from_raw)
+            .expect("allocate failed");
+        drop(held_txns);
+        close_file_checked(dirty_file).await;
+        close_file_checked(target).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
     async fn test_delete_crypt_for_volume() {
         let device = DeviceHolder::new(FakeDevice::new(8192, 512));
         let filesystem = FxFilesystem::new_empty(device).await.unwrap();

@@ -4,12 +4,14 @@
 
 use crate::drop_event::DropEvent;
 use crate::errors::FxfsError;
+use crate::filesystem::MAX_FILE_SIZE;
 use crate::log::*;
 use crate::lsm_tree::Query;
 use crate::lsm_tree::types::{ItemRef, LayerIterator};
 use crate::object_handle::{
     LayerObject, ObjectHandle, ObjectProperties, ReadObjectHandle, WriteBytes, WriteObjectHandle,
 };
+use crate::object_store::allocator::{Preallocation, Reservation};
 use crate::object_store::extent_record::{ExtentMode, ExtentValue};
 use crate::object_store::object_manager::ObjectManager;
 use crate::object_store::object_record::{
@@ -17,8 +19,9 @@ use crate::object_store::object_record::{
 };
 use crate::object_store::store_object_handle::{MaybeChecksums, NeedsTrim};
 use crate::object_store::transaction::{
-    self, AssocObj, AssociatedObject, LockKey, Mutation, ObjectStoreMutation, Operation, Options,
-    ReadGuard, ReservationOptions, Transaction, lock_keys,
+    self, AssocObj, AssociatedObject, LockKey, MetadataReservation, Mutation, ObjectStoreMutation,
+    Operation, Options, ReadGuard, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT,
+    Transaction, lock_keys,
 };
 use crate::object_store::{
     AttributeId, Extent, HandleOptions, LocalHandleOwner, StoreObjectHandle,
@@ -32,6 +35,7 @@ use futures::TryStreamExt;
 use futures::stream::FuturesOrdered;
 use fxfs_crypto::Cipher;
 use std::cmp::min;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::{Deref, Range};
 use std::pin::Pin;
@@ -134,6 +138,42 @@ pub struct OverwriteOptions {
     // preallocate_range or from existing writes.
     pub allow_allocations: bool,
     pub barrier_on_first_write: bool,
+}
+
+/// An allocation prepared by [`DataObjectHandle::prepare_allocate`], holding preallocated device
+/// extents and reserved metadata space without holding a [`Transaction`] or object locks.
+///
+/// No extent plan is cached across the gap: [`PreparedAllocation::commit`] re-scans the object's
+/// extents under the transaction locks, carving from the preallocated pool and falling back to
+/// normal allocation or topping up the metadata reservation if a concurrent writer increased the
+/// work.
+#[must_use]
+pub struct PreparedAllocation<'a, S: LocalHandleOwner> {
+    handle: &'a DataObjectHandle<S>,
+    metadata_reservation: Option<Reservation>,
+    preallocations: VecDeque<Preallocation>,
+    range: Range<u64>,
+    aligned_range: Range<u64>,
+}
+
+impl<S: LocalHandleOwner> std::fmt::Debug for PreparedAllocation<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedAllocation")
+            .field("object_id", &self.handle.object_id())
+            .field("metadata_reservation", &self.metadata_reservation)
+            .field("preallocations", &self.preallocations)
+            .field("range", &self.range)
+            .field("aligned_range", &self.aligned_range)
+            .finish()
+    }
+}
+
+impl<S: LocalHandleOwner> PreparedAllocation<'_, S> {
+    /// Commits the allocation.  Cannot fail with `FxfsError::NoSpace` unless a concurrent mutator
+    /// increased the required space or batch count since [`DataObjectHandle::prepare_allocate`].
+    pub async fn commit(self) -> Result<(), Error> {
+        self.handle.commit_allocate(self).await
+    }
 }
 
 impl<S: LocalHandleOwner> Deref for DataObjectHandle<S> {
@@ -413,32 +453,144 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// Pre-allocate disk space for the given logical file range. If any part of the allocation
     /// range is beyond the end of the file, the file size is updated.
     ///
-    /// # Multi-batch partial commits
-    ///
-    /// Large allocations or mode switches exceeding `TRANSACTION_MUTATION_THRESHOLD` are split
-    /// across multiple transactions via `CommittedTransaction::continue_transaction`. If a later
-    /// batch fails (for example with `FxfsError::NoSpace`) or the future is dropped after earlier
-    /// batches have committed, those earlier batches are **not** rolled back:
-    /// - Extents switched to `ExtentMode::Overwrite` or newly allocated as
-    ///   `ExtentMode::OverwritePartial` in committed batches remain allocated (and accounted in
-    ///   `allocated_size` and in-memory `overwrite_ranges`).
-    /// - The file size may have been advanced partway toward `range.end` (up to the end of the
-    ///   last committed extent, clamped to `range.end`) so that committed overwrite extents never
-    ///   exceed the file size on disk.
-    ///
-    /// This matches POSIX `posix_fallocate` semantics, which do not guarantee atomicity or
-    /// rollback on `ENOSPC`.
+    /// Non-`NoSpace` (journal/I/O) failures, or `NoSpace` when a concurrent mutator increases the
+    /// required space after preparation, are not rolled back for earlier committed batches: those
+    /// extents remain allocated and the file size may advance to the end of the last committed
+    /// extent (clamped to `range.end`).
     pub async fn allocate(&self, range: Range<u64>) -> Result<(), Error> {
-        debug_assert!(range.start < range.end);
+        self.prepare_allocate(range).await?.commit().await
+    }
+
+    /// Prepares to pre-allocate disk space for the given logical file range.  This preallocates
+    /// device extents and reserves batch metadata up front, so it fails with `FxfsError::NoSpace`
+    /// before anything is written rather than part way through.  Nothing is written to the file
+    /// until [`PreparedAllocation::commit`]; dropping the `PreparedAllocation` releases everything.
+    ///
+    /// No [`Transaction`] or object lock is held across the boundary between `prepare_allocate`
+    /// and `commit`, avoiding pinning a transaction concurrency slot.
+    pub async fn prepare_allocate(
+        &self,
+        range: Range<u64>,
+    ) -> Result<PreparedAllocation<'_, S>, Error> {
+        ensure!(range.start < range.end, FxfsError::InvalidArgs);
+
+        // NB: FxfsError::TooBig turns into EFBIG when passed through starnix, which is the
+        // required error code when the requested range is larger than the max file size.
+        ensure!(range.end <= MAX_FILE_SIZE, FxfsError::TooBig);
 
         // It's not required that callers of allocate use block aligned ranges, but we need to make
         // the extents block aligned. Luckily, fallocate in posix is allowed to allocate more than
-        // what was asked for for block alignment purposes. We just need to make sure that the size
-        // NB: FxfsError::TooBig turns into EFBIG when passed through starnix, which is the
-        // required error code when the requested range is larger than the file size.
+        // what was asked for for block alignment purposes.
         let new_range = self.block_size().align_range_outwards(&range).ok_or(FxfsError::TooBig)?;
 
         let transaction = self.new_transaction().await?;
+        // Also calls `get_key(None)` so key-load errors surface before the caller grows the file.
+        let (transaction, _key_id, to_switch, to_allocate) =
+            self.trim_and_scan_for_allocate(transaction, range.end, new_range.clone()).await?;
+        // Release the transaction slot and locks before waiting on space or returning to the
+        // caller.
+        drop(transaction);
+
+        // Reserve total bytes up front so requests larger than free space fail immediately without
+        // fragmenting the strategy, then carve contiguous preallocations per target range so the
+        // uncontended commit path matches the exact extent count here.
+        let store = self.store();
+        let allocator = store.allocator();
+        let total_to_allocate: u64 = to_allocate.iter().map(|r| r.end - r.start).sum();
+        let mut preallocations = VecDeque::new();
+        if total_to_allocate > 0 {
+            let mut reservation = allocator
+                .clone()
+                .reserve(Some(store.store_object_id()), total_to_allocate)
+                .ok_or(FxfsError::NoSpace)?;
+            for allocate_range in to_allocate {
+                let mut offset = allocate_range.start;
+                while offset < allocate_range.end {
+                    let preallocation = allocator
+                        .preallocate_from_reservation(&mut reservation, allocate_range.end - offset)
+                        .await
+                        .context("allocation failed")?;
+                    let len = preallocation.remaining();
+                    debug_assert!(len > 0);
+                    preallocations.push_back(preallocation);
+                    offset += len;
+                }
+            }
+            debug_assert_eq!(reservation.amount(), 0);
+        }
+
+        let batches = Self::allocate_batch_count(to_switch.len(), preallocations.len());
+        let metadata_bytes = (batches as u64)
+            .checked_mul(TRANSACTION_METADATA_MAX_AMOUNT)
+            .ok_or(FxfsError::NoSpace)?;
+        let metadata_reservation = store
+            .filesystem()
+            .options()
+            .image_builder_mode
+            .is_none()
+            .then(|| allocator.reserve(None, metadata_bytes).ok_or(FxfsError::NoSpace))
+            .transpose()?;
+
+        Ok(PreparedAllocation {
+            handle: self,
+            metadata_reservation,
+            preallocations,
+            range,
+            aligned_range: new_range,
+        })
+    }
+
+    const ALLOCATE_SWITCH_MUTATIONS: usize = 1;
+    // 1 extent mode switch + 1 trailing attribute size update.
+    const ALLOCATE_SWITCH_FLUSH_HEADROOM: usize = Self::ALLOCATE_SWITCH_MUTATIONS + 1;
+    const ALLOCATE_EXTENT_MUTATIONS: usize = 2;
+    // 2 mutations (allocation + extent merge) + 2 trailing attribute and `allocated_size` updates.
+    const ALLOCATE_EXTENT_FLUSH_HEADROOM: usize = Self::ALLOCATE_EXTENT_MUTATIONS + 2;
+
+    /// Counts the transaction batches `commit_allocate` will emit for `num_switches` mode switches
+    /// and `num_allocations` new extents.
+    fn allocate_batch_count(num_switches: usize, num_allocations: usize) -> usize {
+        let mut batches = 1;
+        let mut mutations = 0;
+        for _ in 0..num_switches {
+            if mutations + Self::ALLOCATE_SWITCH_FLUSH_HEADROOM >= TRANSACTION_MUTATION_THRESHOLD {
+                batches += 1;
+                mutations = 0;
+            }
+            mutations += Self::ALLOCATE_SWITCH_MUTATIONS;
+        }
+        for _ in 0..num_allocations {
+            if mutations + Self::ALLOCATE_EXTENT_FLUSH_HEADROOM >= TRANSACTION_MUTATION_THRESHOLD {
+                batches += 1;
+                mutations = 0;
+            }
+            mutations += Self::ALLOCATE_EXTENT_MUTATIONS;
+        }
+        batches
+    }
+
+    async fn commit_allocate(&self, prepared: PreparedAllocation<'_, S>) -> Result<(), Error> {
+        let PreparedAllocation {
+            metadata_reservation,
+            mut preallocations,
+            range,
+            aligned_range: new_range,
+            ..
+        } = prepared;
+
+        let mut options = self.default_transaction_options();
+        if metadata_reservation.is_some() {
+            // `Borrowed` skips reserving from free space so we can install our owned `Reservation`
+            // below before any mutation (`New` would reserve from free space, `Hold` would route
+            // extent allocations through it, and `ReservationOptions` is `Copy` so it cannot carry
+            // an owned `Reservation`). `continue_transaction()` still tops up automatically if a
+            // concurrent writer increases the work.
+            options.reservation = ReservationOptions::Borrowed;
+        }
+        let mut transaction = self.new_transaction_with_options(options).await?;
+        if let Some(reservation) = metadata_reservation {
+            transaction.metadata_reservation = MetadataReservation::Reservation(reservation);
+        }
         let (mut transaction, key_id, to_switch, to_allocate) =
             self.trim_and_scan_for_allocate(transaction, range.end, new_range).await?;
 
@@ -451,11 +603,9 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         let mut current_max_size = self.get_size();
 
         for (switch_range, device_offset) in to_switch {
-            // We flush before we reach the transaction mutation threshold. We need space for this
-            // extent (1 mutation) and a trailing attribute size update (1 mutation). Note that the
-            // exact threshold does not need to be precise, as `TRANSACTION_MUTATION_THRESHOLD` is
-            // a significant under-estimate for maximum size.
-            if transaction.mutations().len() + 2 >= TRANSACTION_MUTATION_THRESHOLD {
+            if transaction.mutations().len() + Self::ALLOCATE_SWITCH_FLUSH_HEADROOM
+                >= TRANSACTION_MUTATION_THRESHOLD
+            {
                 transaction.add_with_object(
                     self.store().store_object_id(),
                     Mutation::replace_or_insert_object(
@@ -493,12 +643,9 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         let allocator = self.store().allocator();
         for mut allocate_range in to_allocate {
             while allocate_range.start < allocate_range.end {
-                // We flush before we reach the transaction mutation threshold. We need space for
-                // this extent (2 mutations, including the allocation) and trailing attribute and
-                // allocated_size updates (2 mutations). Note that the exact threshold does not
-                // need to be precise, as `TRANSACTION_MUTATION_THRESHOLD` is a significant
-                // under-estimate for maximum size.
-                if transaction.mutations().len() + 4 >= TRANSACTION_MUTATION_THRESHOLD {
+                if transaction.mutations().len() + Self::ALLOCATE_EXTENT_FLUSH_HEADROOM
+                    >= TRANSACTION_MUTATION_THRESHOLD
+                {
                     transaction.add_with_object(
                         self.store().store_object_id(),
                         Mutation::replace_or_insert_object(
@@ -519,14 +666,24 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                     allocated = 0;
                 }
 
-                let device_range = allocator
-                    .allocate(
-                        &mut transaction,
-                        self.store().store_object_id(),
-                        allocate_range.end - allocate_range.start,
-                    )
-                    .await
-                    .context("allocation failed")?;
+                let device_range = if let Some(preallocation) = preallocations.front_mut() {
+                    let taken = preallocation
+                        .take(&mut transaction, allocate_range.end - allocate_range.start)
+                        .expect("non-empty preallocation");
+                    if preallocation.is_empty() {
+                        preallocations.pop_front();
+                    }
+                    taken
+                } else {
+                    allocator
+                        .allocate(
+                            &mut transaction,
+                            self.store().store_object_id(),
+                            allocate_range.end - allocate_range.start,
+                        )
+                        .await
+                        .context("allocation failed")?
+                };
                 let device_range_len = device_range.end - device_range.start;
 
                 transaction.add_with_object(
@@ -567,6 +724,8 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             AssocObj::Borrowed(self),
         );
         self.update_allocated_size(&mut transaction, allocated, 0).await?;
+        // Release any unused preallocated tails promptly before committing.
+        std::mem::drop(preallocations);
         transaction.commit().await?;
 
         Ok(())
@@ -2079,7 +2238,9 @@ impl<'a, S: LocalHandleOwner> WriteBytes for DirectWriter<'a, S> {
 pub mod tests {
     use crate::bitmap::Bitmap;
     use crate::errors::FxfsError;
-    use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions};
+    use crate::filesystem::{
+        FxFilesystem, FxFilesystemBuilder, MAX_FILE_SIZE, OpenFxFilesystem, SyncOptions,
+    };
     use crate::fsck::{
         FsckOptions, fsck, fsck_volume, fsck_volume_with_options, fsck_with_options,
     };
@@ -2094,7 +2255,9 @@ pub mod tests {
     use crate::object_store::store_object_handle::{
         MAX_INLINE_XATTR_SIZE, SetExtendedAttributeMode,
     };
-    use crate::object_store::transaction::{Mutation, Options, ReservationOptions, lock_keys};
+    use crate::object_store::transaction::{
+        Mutation, Options, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT, lock_keys,
+    };
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
         AttributeId, AttributeKey, DataObjectHandle, DirType, Directory, Extent, ExtentMode,
@@ -4858,9 +5021,7 @@ pub mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_allocate_partial_commit_does_not_expand_size() {
-        use crate::object_store::transaction::TRANSACTION_METADATA_MAX_AMOUNT;
-
+    async fn test_allocate_is_all_or_nothing_on_no_space() {
         let device = DeviceHolder::new(FakeDevice::new(32768, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
         let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
@@ -4890,9 +5051,10 @@ pub mod tests {
             file.write_or_append(Some(i * 8192), buf.as_ref()).await.expect("write extent");
         }
 
-        // `DataObjectHandle::allocate` updates file size incrementally per batch rather than
-        // committing `new_size` in Batch 0 before later batches allocate beyond `old_size`.
+        // `DataObjectHandle::allocate` reserves all required space and batch metadata up front, so
+        // a multi-batch allocation that lacks space fails without changing size or allocated bytes.
         let old_size = file.get_size();
+        let old_allocated = file.get_properties().await.unwrap().allocated_size;
         let new_size = old_size + 4096;
         let held = fs
             .allocator()
@@ -4900,15 +5062,23 @@ pub mod tests {
         let err = file
             .allocate(0..new_size)
             .await
-            .expect_err("file.allocate should fail with NoSpace on Batch 1");
+            .expect_err("file.allocate should fail with NoSpace during prepare");
         assert!(FxfsError::NoSpace.matches(&err), "Expected NoSpace, got: {err:?}");
-        assert_eq!(
-            file.get_size(),
-            old_size,
-            "file.allocate should not commit new_size before the batch that \
-             allocates past old_size"
-        );
+        assert_eq!(file.get_size(), old_size);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, old_allocated);
         drop(held);
+
+        // Once prepared with free space available, draining every remaining free byte on disk must
+        // not prevent `commit()` from completing all batches.
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.expect("sync");
+        let end = 260 * 8192;
+        let prepared = file.prepare_allocate(0..end).await.expect("prepare_allocate");
+        let held = fs.allocator().reserve_with(None, |limit| limit);
+        let result = prepared.commit().await;
+        drop(held);
+        result.expect("commit after prepare_allocate must not fail with NoSpace");
+        assert_eq!(file.get_size(), end);
+        fsck(fs.clone()).await.expect("fsck failed");
 
         fs.close().await.expect("close failed");
     }
@@ -7322,6 +7492,101 @@ pub mod tests {
         .await
         .expect("fsck failed");
         replayed_fs.close().await.expect("replayed close failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_prepare_allocate_rescans_after_concurrent_mutation() {
+        let (fs, store, file) = trim_test_setup(None).await;
+        let store_id = store.store_object_id();
+        let block_size = fs.block_size().get();
+        let mut buf = store.device().allocate_buffer(block_size as usize).await;
+        buf.as_mut_ptr_slice().fill(0xab);
+        let assert_no_leak = || {
+            assert_eq!(
+                fs.allocator().get_owner_bytes_used(store_id),
+                fs.allocator().get_owner_allocated_bytes().get(&store_id).copied().unwrap_or(0)
+            );
+        };
+
+        // 1. A concurrent write fills and splits the hole after `prepare_allocate` reserved 3
+        // blocks. Draining remaining free space verifies `commit()` re-scans, preserves the
+        // written middle block, carves 2 blocks from the pool (without falling back to normal
+        // allocation), and drops the unused third block.
+        let prepared = file.prepare_allocate(0..3 * block_size).await.expect("prepare_allocate");
+        file.write_or_append(Some(block_size), buf.as_ref()).await.expect("concurrent write");
+        let held = fs.allocator().reserve_with(None, |limit| limit);
+        let commit_result = prepared.commit().await;
+        drop(held);
+        commit_result.expect("commit after concurrent write");
+        assert_eq!(file.get_size(), 3 * block_size);
+        assert_eq!(
+            file.read_bytes(block_size..2 * block_size).await.unwrap().as_ref(),
+            &vec![0xab; block_size as usize]
+        );
+        assert_eq!(
+            file.read_bytes(0..block_size).await.unwrap().as_ref(),
+            &vec![0u8; block_size as usize]
+        );
+        assert_eq!(
+            file.read_bytes(2 * block_size..3 * block_size).await.unwrap().as_ref(),
+            &vec![0u8; block_size as usize]
+        );
+        assert_no_leak();
+
+        // 2. A concurrent truncate removes the 3 extents after `prepare_allocate` reserved 0 new
+        // blocks. `commit()` must re-scan and fall back to normal allocation.
+        let prepared = file.prepare_allocate(0..3 * block_size).await.expect("prepare_allocate 2");
+        file.truncate(0).await.expect("concurrent truncate");
+        prepared.commit().await.expect("commit after concurrent truncate");
+        assert_eq!(file.get_size(), 3 * block_size);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 3 * block_size);
+        assert_no_leak();
+
+        // 3. Concurrent writes fragment a single-batch hole across multiple batches (105 switches
+        // + 105 allocations > TRANSACTION_MUTATION_THRESHOLD). `commit()` must re-scan and top up
+        // its metadata reservation across the extra batches.
+        file.truncate(0).await.expect("truncate before fragment");
+        let prepared =
+            file.prepare_allocate(0..210 * block_size).await.expect("prepare_allocate 3");
+        for i in 0..105u64 {
+            file.write_or_append(Some(i * 2 * block_size), buf.as_ref())
+                .await
+                .expect("fragment write");
+        }
+        prepared.commit().await.expect("commit after fragmenting writes");
+        assert_eq!(file.get_size(), 210 * block_size);
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 210 * block_size);
+        assert_no_leak();
+
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_prepare_allocate_checks_max_file_size_and_verity_state() {
+        let (fs, _store, file) = trim_test_setup(None).await;
+
+        let err = file
+            .allocate(0..MAX_FILE_SIZE + 1)
+            .await
+            .expect_err("allocate beyond MAX_FILE_SIZE should fail");
+        assert!(FxfsError::TooBig.matches(&err), "expected TooBig, got {err:?}");
+
+        // Enable fs-verity between `prepare_allocate` and `commit`.
+        let prepared = file.prepare_allocate(0..4096).await.expect("prepare_allocate");
+        file.enable_verity(fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![]),
+            ..Default::default()
+        })
+        .await
+        .expect("enable_verity");
+        let err = prepared.commit().await.expect_err("commit after enable_verity should fail");
+        assert!(FxfsError::AccessDenied.matches(&err), "expected AccessDenied, got {err:?}");
+
+        assert_eq!(file.get_size(), 0);
+        fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }
 }
