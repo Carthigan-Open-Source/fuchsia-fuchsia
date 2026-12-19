@@ -3920,7 +3920,7 @@ zx_status_t WithAndWithoutRequestResponse_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -4531,7 +4531,7 @@ zx_status_t WithErrorSyntax_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -4972,7 +4972,7 @@ zx_status_t ChannelProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -5154,7 +5154,7 @@ zx_status_t DiscoverableProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -5263,7 +5263,7 @@ zx_status_t AnotherDiscoverableProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -5361,7 +5361,7 @@ zx_status_t PlatformServer_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -5459,7 +5459,7 @@ zx_status_t PlatformClient_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -5557,7 +5557,7 @@ zx_status_t PlatformServerAndExternalClient_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -5673,7 +5673,7 @@ zx_status_t WithSelector_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -5874,7 +5874,7 @@ zx_status_t HandleRightsProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -6152,7 +6152,7 @@ zx_status_t WithProtocolEnds_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -6324,7 +6324,7 @@ zx_status_t ManyParameters_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -6484,7 +6484,7 @@ zx_status_t MethodWithUnion_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 

@@ -16995,7 +16995,7 @@ zx_status_t UnknownInteractionsProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -17990,7 +17990,7 @@ zx_status_t UnknownInteractionsAjarProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -18732,7 +18732,7 @@ zx_status_t UnknownInteractionsClosedProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
