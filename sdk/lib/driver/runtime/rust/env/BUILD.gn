@@ -66,7 +66,8 @@ if (is_fuchsia) {
       "src/test.rs",
     ]
     edition = "2024"
-    link_deps = [ "//src/devices/lib/driver:driver_runtime" ]
+    link_deps = [ "//src/devices/lib/driver:driver_runtime" ] +
+                [ "//src/devices/bin/driver_runtime" ]
     deps = [
       "//sdk/lib/async/rust/dispatcher",
       "//sdk/lib/driver/runtime/rust/core",

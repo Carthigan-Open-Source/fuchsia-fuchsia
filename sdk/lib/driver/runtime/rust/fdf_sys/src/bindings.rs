@@ -642,11 +642,14 @@ pub struct fdf_dispatcher_dump_entry {
     pub debug_stats: fdf_dispatcher_debug_stats_t,
     pub queued_tasks: *const fdf_task_debug_info_t,
     pub num_queued_tasks: usize,
+    pub suspended: bool,
+    pub num_sleeping_requests: usize,
+    pub num_wake_requests: usize,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of fdf_dispatcher_dump_entry"]
-        [::core::mem::size_of::<fdf_dispatcher_dump_entry>() - 152usize];
+        [::core::mem::size_of::<fdf_dispatcher_dump_entry>() - 176usize];
     ["Alignment of fdf_dispatcher_dump_entry"]
         [::core::mem::align_of::<fdf_dispatcher_dump_entry>() - 8usize];
     ["Offset of field: fdf_dispatcher_dump_entry::driver"]
@@ -677,6 +680,12 @@ const _: () = {
         [::core::mem::offset_of!(fdf_dispatcher_dump_entry, queued_tasks) - 136usize];
     ["Offset of field: fdf_dispatcher_dump_entry::num_queued_tasks"]
         [::core::mem::offset_of!(fdf_dispatcher_dump_entry, num_queued_tasks) - 144usize];
+    ["Offset of field: fdf_dispatcher_dump_entry::suspended"]
+        [::core::mem::offset_of!(fdf_dispatcher_dump_entry, suspended) - 152usize];
+    ["Offset of field: fdf_dispatcher_dump_entry::num_sleeping_requests"]
+        [::core::mem::offset_of!(fdf_dispatcher_dump_entry, num_sleeping_requests) - 160usize];
+    ["Offset of field: fdf_dispatcher_dump_entry::num_wake_requests"]
+        [::core::mem::offset_of!(fdf_dispatcher_dump_entry, num_wake_requests) - 168usize];
 };
 impl Default for fdf_dispatcher_dump_entry {
     fn default() -> Self {

@@ -9,9 +9,13 @@
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fdf/cpp/env.h>
 #include <lib/fdf/testing.h>
+#include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/event.h>
+
+#include <algorithm>
+#include <initializer_list>
 
 #include "src/devices/bin/driver_runtime/dispatcher.h"
 #include "src/devices/bin/driver_runtime/dispatcher_coordinator.h"
@@ -618,4 +622,94 @@ TEST_F(DispatcherDumpTest, UnmanagedAndManagedAllowSyncCallsWaitDebugStatsMatch)
   ASSERT_OK(fdf_testing_run_until_idle());
   managed_shutdown.Wait();
   unmanaged_shutdown.Wait();
+}
+
+TEST_F(DispatcherDumpTest, DumpSuspendedAndQueues) {
+  driver_runtime::Dispatcher* runtime_dispatcher = dispatcher_.get()->GetDispatcher();
+  auto expect_dump = [&](bool suspended, size_t sleeping, size_t wake,
+                         std::initializer_list<std::string_view> expected_lines) {
+    driver_runtime::DumpState state;
+    runtime_dispatcher->Dump(&state);
+    EXPECT_EQ(state.suspended, suspended);
+    EXPECT_EQ(state.num_sleeping_requests, sleeping);
+    EXPECT_EQ(state.num_wake_requests, wake);
+
+    if (expected_lines.size() > 0) {
+      std::vector<std::string> lines;
+      runtime_dispatcher->FormatDump(&state, &lines);
+      for (std::string_view expected : expected_lines) {
+        EXPECT_NE(std::find(lines.begin(), lines.end(), expected), lines.end(),
+                  "missing dump line: %.*s", static_cast<int>(expected.size()), expected.data());
+      }
+    }
+
+    fdf_dispatcher_dump_entry_t* entries = nullptr;
+    size_t count = 0;
+    fdf_env_get_all_dispatchers_dump(&entries, &count);
+    ASSERT_NE(entries, nullptr);
+    auto free_entries = fit::defer([&] { fdf_env_free_all_dispatchers_dump(entries, count); });
+    bool found = false;
+    for (size_t i = 0; i < count; ++i) {
+      if (std::string_view(entries[i].name) == kDispatcherName) {
+        found = true;
+        EXPECT_EQ(entries[i].suspended, suspended);
+        EXPECT_EQ(entries[i].num_sleeping_requests, sleeping);
+        EXPECT_EQ(entries[i].num_wake_requests, wake);
+        break;
+      }
+    }
+    EXPECT_TRUE(found);
+  };
+
+  // Running state: not suspended and empty sleep/wake queues.
+  ASSERT_NO_FATAL_FAILURE(expect_dump(false, 0u, 0u, {"Suspended: false"}));
+
+  // Register a wake vector and wait on an event before suspending.
+  zx::event wake_event;
+  ASSERT_OK(zx::event::create(0, &wake_event));
+  ASSERT_OK(
+      fdf_dispatcher_register_wake_vector(dispatcher_.get(), wake_event.get(), ZX_USER_SIGNAL_0));
+  auto unregister_wake = fit::defer([&] {
+    EXPECT_OK(fdf_dispatcher_unregister_wake_vector(dispatcher_.get(), wake_event.get(),
+                                                    ZX_USER_SIGNAL_0));
+  });
+
+  libsync::Completion wake_ran;
+  async::WaitOnce wake_wait(wake_event.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(wake_wait.Begin(
+      dispatcher_.async_dispatcher(),
+      [&](async_dispatcher_t*, async::WaitOnce*, zx_status_t status, const zx_packet_signal_t*) {
+        ASSERT_OK(status);
+        wake_ran.Signal();
+      }));
+
+  // Suspend fake_driver_.
+  struct SuspendCompleter : fdf_env_suspend_completer_t {
+    libsync::Completion completed;
+  } completer;
+  completer.handler = [](fdf_env_suspend_completer_t* c) {
+    static_cast<SuspendCompleter*>(c)->completed.Signal();
+  };
+  fdf_env_driver_suspend(fake_driver_, &completer);
+  ASSERT_OK(completer.completed.Wait(zx::time::infinite()));
+
+  // Queue two regular tasks (sleep_queue_) and trigger the wake event (wake_queue_).
+  libsync::Completion task1_ran;
+  libsync::Completion task2_ran;
+  ASSERT_OK(async::PostTask(dispatcher_.async_dispatcher(), [&] { task1_ran.Signal(); }));
+  ASSERT_OK(async::PostTask(dispatcher_.async_dispatcher(), [&] { task2_ran.Signal(); }));
+  ASSERT_OK(wake_event.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(fdf_testing_run_until_idle());
+
+  ASSERT_NO_FATAL_FAILURE(
+      expect_dump(true, 2u, 1u, {"Suspended: true", "Sleeping requests: 2, wake requests: 1"}));
+
+  // Resume and drain all queued work; counts must return to zero.
+  fdf_env_driver_resume(fake_driver_);
+  ASSERT_OK(fdf_testing_run_until_idle());
+  ASSERT_OK(wake_ran.Wait(zx::time::infinite()));
+  ASSERT_OK(task1_ran.Wait(zx::time::infinite()));
+  ASSERT_OK(task2_ran.Wait(zx::time::infinite()));
+
+  ASSERT_NO_FATAL_FAILURE(expect_dump(false, 0u, 0u, {}));
 }

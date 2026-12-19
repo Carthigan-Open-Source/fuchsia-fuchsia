@@ -1590,6 +1590,7 @@ zx_status_t Dispatcher::ScheduleTokenCallback(fdf_token_t* token, zx_status_t st
 }
 
 void Dispatcher::SuspendAsync(fit::closure completion_callback) {
+  TRACE_DURATION("driver_runtime", "Dispatcher::SuspendAsync", "dispatcher_name", name_.c_str());
   bool should_trigger_resume = false;
   bool should_complete_immediately = false;
   fdf_env_resume_requester_t* local_resume_requester = nullptr;
@@ -1661,6 +1662,7 @@ void Dispatcher::SuspendAsync(fit::closure completion_callback) {
 }
 
 void Dispatcher::Resume() {
+  TRACE_DURATION("driver_runtime", "Dispatcher::Resume", "dispatcher_name", name_.c_str());
   fit::closure completion_callback;
   {
     fbl::AutoLock lock(&callback_lock_);
