@@ -20,8 +20,8 @@ pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
     AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode, FdTableId,
     FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef, FsNodeAttrFlags,
-    FsNodeHandle, FsString, FscryptPolicyFlags, MountWriteGuard, NamespaceNode, RecordLockCommand,
-    RecordLockOwner,
+    FsNodeHandle, FsString, FscryptFilenamesMode, FscryptPolicyFlags, MountWriteGuard,
+    NamespaceNode, RecordLockCommand, RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -33,7 +33,7 @@ use fidl::endpoints::ProtocolMarker as _;
 use fuchsia_rcu::rcu_drop;
 use linux_uapi::{
     __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, FSCRYPT_MAX_KEY_SIZE,
-    FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_XTS,
+    FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_AES_256_XTS,
 };
 use smallvec::SmallVec;
 use starnix_logging::{CATEGORY_STARNIX_MM, log_error, track_stub};
@@ -1823,13 +1823,6 @@ pub fn default_vfs_ioctl(
                     policy.contents_encryption_mode
                 );
             }
-            if policy.filenames_encryption_mode as u32 != FSCRYPT_MODE_AES_256_CTS {
-                track_stub!(
-                    TODO("https://fxbug.dev/375684057"),
-                    "fscrypt encryption modes",
-                    policy.filenames_encryption_mode
-                );
-            }
             // Like Linux, reject flags that aren't defined rather than silently ignoring them.
             let flags =
                 FscryptPolicyFlags::from_bits(policy.flags).ok_or_else(|| errno!(EINVAL))?;
@@ -1850,6 +1843,24 @@ pub fn default_vfs_ioctl(
             {
                 return error!(EINVAL);
             }
+            let filenames_mode = match policy.filenames_encryption_mode as u32 {
+                FSCRYPT_MODE_AES_256_CTS => FscryptFilenamesMode::Aes256Cts,
+                FSCRYPT_MODE_AES_256_HCTR2
+                    if flags.contains(FscryptPolicyFlags::IV_INO_LBLK_64) =>
+                {
+                    FscryptFilenamesMode::Aes256Hctr2
+                }
+                // Preserve the existing CTS fallback for non-IV_INO_LBLK_64 HCTR2 and unknown
+                // modes (exercised by `set_encryption_policy_hctr2`) until wired up.
+                _ => {
+                    track_stub!(
+                        TODO("https://fxbug.dev/375684057"),
+                        "fscrypt encryption modes",
+                        policy.filenames_encryption_mode
+                    );
+                    FscryptFilenamesMode::Aes256Cts
+                }
+            };
 
             let user_id = current_task.current_creds().uid;
             if user_id != file.node().info().uid {
@@ -1875,13 +1886,12 @@ pub fn default_vfs_ioctl(
             let new_policy = crate::vfs::FscryptNodePolicy {
                 key_identifier: policy.master_key_identifier,
                 flags,
+                filenames_mode,
             };
 
             let attributes = file.node().fetch_and_refresh_info(current_task)?;
             if let Some(existing_policy) = &attributes.encryption_policy {
-                if existing_policy.key_identifier != new_policy.key_identifier
-                    || existing_policy.flags != new_policy.flags
-                {
+                if *existing_policy != new_policy {
                     return error!(EEXIST);
                 }
             } else {
@@ -1917,13 +1927,10 @@ pub fn default_vfs_ioctl(
                 return error!(EOVERFLOW);
             }
 
-            // Starnix/Fxfs only supports v2 policies with AES-256-XTS for contents and
-            // AES-256-CTS for filenames (see https://fxbug.dev/375684057), so only `key_identifier`
-            // and `flags` are persisted on the node.
             let policy = uapi::fscrypt_policy_v2 {
                 version: FSCRYPT_POLICY_V2 as u8,
                 contents_encryption_mode: FSCRYPT_MODE_AES_256_XTS as u8,
-                filenames_encryption_mode: FSCRYPT_MODE_AES_256_CTS as u8,
+                filenames_encryption_mode: node_policy.filenames_mode.as_uapi_mode(),
                 flags: node_policy.flags.bits(),
                 log2_data_unit_size: 0,
                 __reserved: [0; 3],

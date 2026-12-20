@@ -286,10 +286,29 @@ bitflags! {
     }
 }
 
+/// Filenames encryption mode for an fscrypt v2 policy
+/// (`fscrypt_policy_v2.filenames_encryption_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FscryptFilenamesMode {
+    #[default]
+    Aes256Cts,
+    Aes256Hctr2,
+}
+
+impl FscryptFilenamesMode {
+    pub const fn as_uapi_mode(self) -> u8 {
+        match self {
+            Self::Aes256Cts => uapi::FSCRYPT_MODE_AES_256_CTS as u8,
+            Self::Aes256Hctr2 => uapi::FSCRYPT_MODE_AES_256_HCTR2 as u8,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FscryptNodePolicy {
     pub key_identifier: [u8; 16],
     pub flags: FscryptPolicyFlags,
+    pub filenames_mode: FscryptFilenamesMode,
 }
 
 bitflags! {
