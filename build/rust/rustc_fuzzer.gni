@@ -128,10 +128,21 @@ template("rustc_fuzzer") {
   if (is_fuchsia) {
     ignored_parameters += [ "test_inputs" ]
 
+    # Match //build/config/fuchsia:large_rust_stack (2 MiB main-thread stack).
+    # rustc_staticlib drops rustc link args, and fuchsia_library_fuzzer links
+    # the final binary as a C++ executable whose default Zircon main-thread
+    # stack is only 256 KiB.
     fuchsia_library_fuzzer(target_name) {
-      forward_variables_from(invoker, "*", staticlib_vars + ignored_parameters)
+      forward_variables_from(
+          invoker,
+          "*",
+          staticlib_vars + ignored_parameters + [ "ldflags" ])
       forward_variables_from(invoker, [ "visibility" ])
       deps = [ ":$fuzzer_lib" ]
+      ldflags = [ "-Wl,-zstack-size=0x200000" ]
+      if (defined(invoker.ldflags)) {
+        ldflags += invoker.ldflags
+      }
       configs += [ "//build/config/rust:one_codegen_unit" ]
     }
   } else {
