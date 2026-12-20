@@ -23,7 +23,7 @@ _lto_if_compatible = toolchain_variant.tags + [
 
 # LINT.IfChange(fat_lto_objects)
 config("fat-lto-objects") {
-  if (!is_kernel) {
+  if (use_fat_lto_objects) {
     configs = [
       ":fat-lto-objects-compilation",
       ":fat-lto-objects-linking",
@@ -32,54 +32,34 @@ config("fat-lto-objects") {
 }
 
 config("fat-lto-objects-compilation") {
-  if (fat_lto_objects && !is_gcc) {
-    # TODO(https://fxbug.dev/340553826): - Add FatLTO support for Mach-O and COFF file formats
-    # Currently, FatLTO requires ELF, so its only valid on non-EFI Fuchsia and
-    # Linux
-    if (is_elf) {
-      cflags = [ "-ffat-lto-objects" ]
-    }
+  if (use_fat_lto_objects) {
+    cflags = [ "-ffat-lto-objects" ]
   }
 }
 
 compiler_config("fat-lto-objects-linking") {
-  if (fat_lto_objects && !is_gcc) {
-    # TODO(https://fxbug.dev/340553826): - Add FatLTO support for Mach-O and COFF file formats
-    # Currently, FatLTO requires ELF, so its only valid on non-EFI Fuchsia and
-    # Linux
-    if (is_elf) {
-      ldflags = [ "-ffat-lto-objects" ]
+  if (use_fat_lto_objects) {
+    ldflags = [ "-ffat-lto-objects" ]
 
-      # TODO(https://fxbug.dev/520129672): Enabling this on non-CFI builds leads to
-      # unexpected TLS effects, so let's enable this only on CFI builds for now.
-      if (toolchain_variant.tags + [ "cfi" ] - [ "cfi" ] !=
-          toolchain_variant.tags) {
-        rust_linker_flags = [ "--fat-lto-objects" ]
-      }
+    # TODO(https://fxbug.dev/520129672): Enabling this on non-CFI builds leads to
+    # unexpected TLS effects, so let's enable this only on CFI builds for now.
+    if (toolchain_variant.tags + [ "cfi" ] - [ "cfi" ] !=
+        toolchain_variant.tags) {
+      rust_linker_flags = [ "--fat-lto-objects" ]
     }
   }
 }
 
 config("no-fat-lto-objects-compilation") {
-  if (fat_lto_objects && !is_gcc) {
-    # TODO(https://fxbug.dev/340553826): - Add FatLTO support for Mach-O and COFF file formats
-    # Currently, FatLTO requires ELF, so its only valid on non-EFI Fuchsia and
-    # Linux
-    if (is_elf) {
-      cflags = [ "-fno-fat-lto-objects" ]
-    }
+  if (use_fat_lto_objects) {
+    cflags = [ "-fno-fat-lto-objects" ]
   }
 }
 
 compiler_config("no-fat-lto-objects-linking") {
   # The --no-fat-lto-objects option is only valid in LLD
-  if (fat_lto_objects && !is_gcc) {
-    # TODO(https://fxbug.dev/340553826): - Add FatLTO support for Mach-O and COFF file formats
-    # Currently, FatLTO requires ELF, so its only valid on non-EFI Fuchsia and
-    # Linux
-    if (is_elf) {
-      linker_flags = [ "--no-fat-lto-objects" ]
-    }
+  if (use_fat_lto_objects) {
+    linker_flags = [ "--no-fat-lto-objects" ]
   }
 }
 

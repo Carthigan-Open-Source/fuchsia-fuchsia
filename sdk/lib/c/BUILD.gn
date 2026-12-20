@@ -3,8 +3,10 @@
 # found in the LICENSE file.
 
 import("//build/assembly/bootfs_files_for_assembly.gni")
+import("//build/config/compiler.gni")
 import("//build/config/compiler_config.gni")
 import("//build/config/linker.gni")
+import("//build/config/lto/config.gni")
 import("//build/config/sanitizers/sanitizer_runtime_symbols.gni")
 import("//build/config/sysroot.gni")
 import("//build/config/zircon/standard.gni")
@@ -201,6 +203,33 @@ config("llvm-libc-export.config") {
 config("llvm-libc-function-attr.config") {
   visibility = [ "./*" ]
   defines = [ "LLVM_LIBC_FUNCTION_ATTR=[[gnu::visibility(\"default\")]]" ]
+}
+
+# Used for performance-critical non-test libc code (such as string functions)
+# that should always be maximally optimized for speed and exempted from
+# coverage instrumentation, while preserving PGO profile and sanitizer/sancov
+# instrumentation.  Targets using this also remove
+# `//build/config:default_optimize`.
+config("optimize-speed.config") {
+  visibility = [ "./*" ]
+
+  configs = [ "//build/config/profile:no-coverage" ]
+
+  # Match ThinLTO or full LTO when the toolchain's `optimize` mode already
+  # selects it (preserving cross-TU inlining in kernel and `*_thinlto` builds).
+  # Otherwise, use full LTO when FatLTO objects are active so LTO links can
+  # optimize across translation units while non-LTO links use the -O3 native
+  # ELF object code.  (hermetic_source_set() partial links discard the bitcode,
+  # so those always contribute only native code.)  Fall back to non-LTO -O3
+  # when FatLTO objects are not enabled in this toolchain context.
+  if (string_replace(optimize, "_thinlto", "") != optimize) {
+    configs += [ "//build/config:optimize_speed_thinlto" ]
+  } else if (string_replace(optimize, "_lto", "") != optimize ||
+             use_fat_lto_objects) {
+    configs += [ "//build/config:optimize_speed_lto" ]
+  } else {
+    configs += [ "//build/config:optimize_speed" ]
+  }
 }
 
 # Every libc_source_set() implicitly depends on this.

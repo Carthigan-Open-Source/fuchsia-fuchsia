@@ -29,6 +29,8 @@ llvm_libc_group("string") {
 # See ../BUILD.gn.
 llvm_libc_source_set("strverscmp") {
   functions = [ "strverscmp" ]
+
+  forward_variables_from(libc_optimize_speed_vars, "*")
 }
 
 # These are the pure functions (no ambient state references) that are called
@@ -75,6 +77,8 @@ llvm_libc_source_set("pure-no-compiler") {
     ":memcmp",
     ":strlen",
   ]
+
+  forward_variables_from(libc_optimize_speed_vars, "*")
 }
 
 unsanitized_funcs = [
@@ -178,6 +182,8 @@ foreach(funcs,
       ]
 
       functions = [ func ]
+
+      forward_variables_from(libc_optimize_speed_vars, "*")
 
       # Avoid self-referential libcalls.
       configs = [ ":no-builtin-${funcs[0]}" ]
@@ -314,6 +320,8 @@ llvm_libc_source_set("impure") {
     #"strerror_r",
     #"strsignal",
   ]
+
+  forward_variables_from(libc_optimize_speed_vars, "*")
 }
 
 llvm_libc_source_set("strsignalerror") {
