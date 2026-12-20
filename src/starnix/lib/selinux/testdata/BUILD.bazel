@@ -386,6 +386,7 @@ rustc_embed_files(
     },
     visibility = [
         "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/kernel/dma_heap:__pkg__",
         "//src/starnix/lib/selinux:__pkg__",
         "//src/starnix/modules/binderfs:__pkg__",
     ],

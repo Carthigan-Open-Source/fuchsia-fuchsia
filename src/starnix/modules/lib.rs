@@ -28,6 +28,7 @@ use starnix_core::vfs::fs_registry::FsRegistry;
 use starnix_core::vfs::pipe::register_pipe_fs;
 use starnix_core::vfs::socket::{SocketDomain, SocketDomainRegistry};
 use starnix_cpu_class::register_cpu_devices;
+use starnix_dma_heap::dma_heap_device_register_system;
 use starnix_logging::log_error;
 pub use starnix_module_registry::{FnModule, ModuleRegistry, Modules, StarnixModule};
 use starnix_modules_android_usb::usb_device_init;
@@ -148,6 +149,10 @@ pub fn register_default_modules(registry: &mut ModuleRegistry) {
                 create_device_mapper,
             )?;
             device_mapper_init(kernel)?;
+            Ok(())
+        }))
+        .register(FnModule::no_args("dma_heap", |kernel| {
+            dma_heap_device_register_system(kernel)?;
             Ok(())
         }))
         .register(FnModule::no_args("fastrpc", |kernel| {
@@ -289,6 +294,7 @@ pub fn register_default_modules(registry: &mut ModuleRegistry) {
             Ok(())
         }))
         .register_conflict("battery_manager", "hvdcp_opti")
+        .register_conflict("dma_heap", "fastrpc")
         .register_conflict("google_odpm", "hvdcp_opti");
 }
 

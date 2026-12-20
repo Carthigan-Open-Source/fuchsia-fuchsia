@@ -190,6 +190,7 @@ rustc_embed_files("selinux_test_policies") {
   edition = "2024"
   visibility = [
     "//src/starnix/kernel/core:*",
+    "//src/starnix/kernel/dma_heap:*",
     "//src/starnix/lib/selinux:*",
     "//src/starnix/modules/binderfs:*",
   ]

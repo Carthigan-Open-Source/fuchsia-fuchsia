@@ -1,0 +1,102 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "dma_heap",
+    srcs = ["lib.rs"],
+    crate_name = "starnix_dma_heap",
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = [
+        "//src/starnix/kernel:__subpackages__",
+        "//src/starnix/modules:__subpackages__",
+    ],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/linux_uapi",
+        "//src/starnix/lib/starnix_syscalls",
+        "//src/starnix/lib/starnix_types",
+        "//src/starnix/lib/starnix_uapi",
+    ],
+)
+
+rustc_test(
+    name = "dma_heap_test",
+    crate = ":dma_heap",
+    # Matches program.binary in meta/starnix_dma_heap_tests.cml for the generated GN test.
+    crate_name = "starnix_dma_heap_lib_test",
+    edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/starnix/lib/selinux/testdata:selinux_test_policies",
+    ],
+)
+
+fx_packaged_binary(
+    name = "dma_heap_test_packaged_bin",
+    testonly = True,
+    binary = ":dma_heap_test",
+    binary_name = "starnix_dma_heap_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix_dma_heap_tests-manifest",
+    testonly = True,
+    component_name = "starnix_dma_heap_tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_dma_heap_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix_dma_heap_tests-component",
+    compiled_manifest = ":starnix_dma_heap_tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":dma_heap_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+    ],
+)
+
+fx_package(
+    name = "starnix_dma_heap_tests-package",
+    package_name = "starnix_dma_heap_tests",
+    test_components = [":starnix_dma_heap_tests-component"],
+)
+
+fx_test(
+    name = "starnix_dma_heap_tests",
+    create_no_exception_channel = True,
+    package = ":starnix_dma_heap_tests-package",
+    test_type = "starnix",
+)

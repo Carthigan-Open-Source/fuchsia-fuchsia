@@ -40,6 +40,7 @@ rustc_library("starnix_syscalls") {
   visibility = [
     ":*",
     "//src/starnix/kernel/core:*",
+    "//src/starnix/kernel/dma_heap:*",
     "//src/starnix/kernel/syscall_loop:*",
     "//src/starnix/modules/*",
     "//vendor/google/*",
