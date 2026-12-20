@@ -229,6 +229,7 @@ pub(super) struct HwHooks {
     pub(super) write_vconn: Option<
         Box<dyn FnMut(Option<fconnector::Orientation>, &mut HwState) -> Option<Result<()>> + Send>,
     >,
+    pub(super) on_partner_attached: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl HwHooks {
@@ -378,6 +379,10 @@ impl FakeTcpcHw {
 
     pub(super) fn hooks(&self) -> fuchsia_sync::MutexGuard<'_, HwHooks> {
         self.hooks.try_lock().expect("HwHooks already locked")
+    }
+
+    pub(in crate::tests) fn on_partner_attached(&self, hook: impl FnMut() + Send + 'static) {
+        self.hooks().on_partner_attached = Some(Box::new(hook));
     }
 
     pub(in crate::tests) fn hw_writes(&self) -> Vec<HwWrite> {

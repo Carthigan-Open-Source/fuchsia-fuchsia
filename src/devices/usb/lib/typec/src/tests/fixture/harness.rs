@@ -371,16 +371,16 @@ pub(in crate::tests) fn source_stuck(
     }
 }
 
-pub(in crate::tests) fn inspect_snapshot<D: 'static>(
-    tcpc: &PortHandle<D>,
+pub(in crate::tests) fn inspect_snapshot<D: 'static, E>(
+    tcpc: &PortHandle<D, E>,
 ) -> fuchsia_inspect::Inspector {
     let inspector = fuchsia_inspect::Inspector::default();
     tcpc.record_typec_inspect(inspector.root());
     inspector
 }
 
-pub(in crate::tests) async fn assert_no_inspect_property<D: 'static>(
-    tcpc: &PortHandle<D>,
+pub(in crate::tests) async fn assert_no_inspect_property<D: 'static, E>(
+    tcpc: &PortHandle<D, E>,
     name: &str,
 ) {
     let inspector = inspect_snapshot(tcpc);

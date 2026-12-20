@@ -779,6 +779,12 @@ impl Typec for FakeTcpcDriver {
         if should_yield {
             fasync::yield_now().await;
         }
+        {
+            let mut hooks = self.0.hooks();
+            if let Some(hook) = hooks.on_partner_attached.as_mut() {
+                hook();
+            }
+        }
         let mut hw = self.0.hw();
         if partner.vconn_enabled {
             assert_eq!(hw.hw_vconn, Some(true));

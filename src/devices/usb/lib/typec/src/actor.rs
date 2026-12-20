@@ -5,36 +5,57 @@
 //! Single-task actor driving [`TypecPort`] policy, timers, and serialized controller access.
 
 use crate::cc::PowerRole;
+use crate::engine::{CcSampleMode, UnitAction};
 use crate::error::{Error, Result};
+use crate::inspect::{ActiveTurn, ActorTelemetry, record_actor};
 use crate::port::{PortType, TypecConfig, TypecInspectSnapshot, TypecStatus};
-use crate::timer::{EnableStatus, TimerOutcome};
+use crate::timer::EnableStatus;
 use crate::{PendingTimer, PortController, Typec, TypecPort};
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
+use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
+use log::{error, warn};
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
+// Exceeds USB Type-C debounce windows (tPDDebounce 10-20ms, tErrorRecovery 25ms) while
+// tolerating normal synchronous bus transactions.
+const SLOW_TURN_WARN_THRESHOLD: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(50);
+
+#[derive(Clone, Copy)]
+enum TurnKind {
+    Irq,
+    Command,
+    Timer,
+    Controller,
+}
+
+impl TurnKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Irq => "irq",
+            Self::Command => "command",
+            Self::Timer => "timer",
+            Self::Controller => "controller",
+        }
+    }
+}
+
 enum CommandKind {
-    CcStatus(Option<zx::EventPair>, oneshot::Sender<Result<()>>),
-    SyncInitialState(Option<zx::EventPair>, oneshot::Sender<Result<()>>),
-    VbusChange(Option<zx::EventPair>, oneshot::Sender<Result<()>>),
-    RefreshRoleControl(oneshot::Sender<Result<()>>),
-    SetPortType(PortType, Option<zx::EventPair>, oneshot::Sender<Result<()>>),
-    VbusFault(Option<zx::EventPair>, oneshot::Sender<Result<()>>),
-    VconnFault(Option<zx::EventPair>, oneshot::Sender<Result<()>>),
-    SourceSupplyLost(Option<zx::EventPair>, oneshot::Sender<Result<()>>),
-    RetrySourceAttach(Option<zx::EventPair>, oneshot::Sender<Result<()>>),
+    Unit {
+        action: UnitAction,
+        wake_lease: Option<zx::EventPair>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     SetEnabled {
         enabled: bool,
         wake_lease: Option<zx::EventPair>,
         reply: oneshot::Sender<Result<()>>,
     },
-    RecoverFromReset(Option<zx::EventPair>, oneshot::Sender<Result<()>>),
     SampleAttachableRole(oneshot::Sender<Result<Option<PowerRole>>>),
 }
 
@@ -43,11 +64,67 @@ struct Command {
     enqueued_at: fasync::BootInstant,
 }
 
+/// High-priority interrupt handler run on [`PortHandle`]'s IRQ lane ahead of queued policy
+/// commands, due timers, and [`PortHandle::with_controller`] tasks.
+pub trait IrqHandler<C>: Send + 'static {
+    /// Error returned by [`Self::handle_irq`].
+    type Error: fmt::Debug + Send + 'static;
+
+    /// Clones `err` when multiple queued [`PortHandle::service_irq`] calls coalesce into a single
+    /// failed [`Self::handle_irq`] turn.
+    fn clone_error(err: &Self::Error) -> Self::Error;
+
+    /// Services one hardware interrupt turn against `controller` and `port`.
+    ///
+    /// Implementations run on the single-task port actor and must finish in bounded time, must not
+    /// await [`PortHandle`] commands on the same port (doing so deadlocks the actor), must await
+    /// any mutating [`TypecPort`] turn to completion (dropping a mutating turn mid-await poisons
+    /// [`TypecStatus::turn_aborted`]), and must not directly mutate hardware state tracked by
+    /// [`TypecPort`] (`ROLE_CONTROL`, VBUS source/sink, VCONN, or discharge) outside
+    /// [`TypecPort`] turns so cached port state stays consistent.
+    fn handle_irq(
+        &mut self,
+        controller: &mut C,
+        port: &mut TypecPort,
+        wake_lease: Option<&zx::EventPair>,
+    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send;
+}
+
+struct NoIrq;
+
+impl<C: Send + 'static> IrqHandler<C> for NoIrq {
+    type Error = std::convert::Infallible;
+
+    fn clone_error(err: &Self::Error) -> Self::Error {
+        match *err {}
+    }
+
+    async fn handle_irq(
+        &mut self,
+        _controller: &mut C,
+        _typec: &mut TypecPort,
+        _wake_lease: Option<&zx::EventPair>,
+    ) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+struct IrqRequest<E> {
+    wake_lease: Option<zx::EventPair>,
+    reply: oneshot::Sender<std::result::Result<(), E>>,
+}
+
+struct ControllerRequest<C> {
+    f: Box<dyn for<'a> FnOnce(&'a mut C, TurnTracker<'a>) -> BoxFuture<'a, ()> + Send>,
+}
+
 #[cfg(test)]
 type MutateFn = Box<dyn FnOnce(&mut crate::runner::PortState) + Send>;
 
-enum PortMessage {
+enum PortMessage<C, E> {
+    Irq(IrqRequest<E>),
     Command(Command),
+    Controller(ControllerRequest<C>),
     WaitIdle(oneshot::Sender<()>),
     #[cfg(test)]
     Mutate(MutateFn, oneshot::Sender<()>),
@@ -55,69 +132,192 @@ enum PortMessage {
 
 struct SharedState {
     inspect: TypecInspectSnapshot,
-    turn_active: bool,
-    queued_messages: usize,
+    telemetry: ActorTelemetry,
 }
 
 impl SharedState {
     fn status(&self) -> TypecStatus {
         let mut status = self.inspect.status();
-        status.busy |= self.turn_active || self.queued_messages > 0;
+        status.busy |= self.telemetry.active_turn.is_some() || self.telemetry.queued_messages > 0;
         status
     }
 }
 
-struct ActiveTurn<'a> {
+struct TurnTracker<'a> {
     shared: &'a Mutex<SharedState>,
+    kind: TurnKind,
+    started_at: fasync::MonotonicInstant,
 }
 
-impl<'a> ActiveTurn<'a> {
-    fn start(shared: &'a Mutex<SharedState>, dequeued: usize) -> Self {
+impl<'a> TurnTracker<'a> {
+    fn start(shared: &'a Mutex<SharedState>, kind: TurnKind, dequeued: usize) -> Self {
+        let started_at = fasync::MonotonicInstant::now();
         {
             let mut s = shared.lock();
-            s.queued_messages = s.queued_messages.saturating_sub(dequeued);
-            s.turn_active = true;
+            s.telemetry.queued_messages = s.telemetry.queued_messages.saturating_sub(dequeued);
+            if matches!(kind, TurnKind::Irq) {
+                s.telemetry.irq_count += 1;
+            }
+            s.telemetry.active_turn = Some(ActiveTurn { kind: kind.as_str(), started_at });
         }
-        Self { shared }
+        Self { shared, kind, started_at }
     }
 }
 
-impl Drop for ActiveTurn<'_> {
+impl Drop for TurnTracker<'_> {
     fn drop(&mut self) {
-        self.shared.lock().turn_active = false;
+        let elapsed = fasync::MonotonicInstant::now() - self.started_at;
+        let warn_ms = {
+            let mut shared = self.shared.lock();
+            shared.telemetry.active_turn = None;
+            let is_new_max = elapsed > shared.telemetry.max_turn_duration;
+            if is_new_max {
+                shared.telemetry.max_turn_duration = elapsed;
+            }
+            if elapsed >= SLOW_TURN_WARN_THRESHOLD {
+                shared.telemetry.slow_turn_count += 1;
+                (shared.telemetry.slow_turn_count == 1 || is_new_max)
+                    .then_some(elapsed.into_millis())
+            } else {
+                None
+            }
+        };
+        if let Some(elapsed_ms) = warn_ms {
+            warn!(
+                "Type-C port actor {} turn took {}ms (threshold {}ms)",
+                self.kind.as_str(),
+                elapsed_ms,
+                SLOW_TURN_WARN_THRESHOLD.into_millis(),
+            );
+        }
     }
 }
 
-fn spawn_actor_inner<C: PortController + Typec + 'static>(
-    scope: &fasync::ScopeHandle,
+/// Cloneable read-only snapshot reader for [`PortHandle`] that does not keep the port actor alive.
+///
+/// Drivers or outer layers can store this via [`PortActorSetup::new`], [`spawn_port_with`], or
+/// [`PortHandle::status_reader`] to read live port state or export Inspect properties without
+/// creating a handle reference cycle.
+#[derive(Clone)]
+pub struct PortStatusReader {
+    shared: Arc<Mutex<SharedState>>,
+}
+
+impl fmt::Debug for PortStatusReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortStatusReader").field("status", &self.status()).finish_non_exhaustive()
+    }
+}
+
+impl PortStatusReader {
+    /// Returns an immutable [`TypecStatus`] snapshot of the port's operational state.
+    ///
+    /// `status().busy` reflects in-flight actor turns, pending queue depth, and armed timers. Its
+    /// turn and queue contribution clears before waking callers on completed commands, while
+    /// `busy` stays `true` while debounce, hold, `ErrorRecovery`, or `vSafe0V` timers are armed.
+    pub fn status(&self) -> TypecStatus {
+        self.shared.lock().status()
+    }
+
+    /// Records the port's last published Type-C state, debounce telemetry, and actor latency metrics
+    /// onto `node`.
+    pub fn record_typec_inspect(&self, node: &fuchsia_inspect::Node) {
+        let (inspect, telemetry) = {
+            let s = self.shared.lock();
+            (s.inspect, s.telemetry)
+        };
+        inspect.record(node);
+        record_actor(telemetry, node);
+    }
+}
+
+/// Pre-spawn builder pairing [`TypecPort`] and controller `C` for synchronous or async startup
+/// initialization before handing ownership to [`Self::spawn`].
+pub struct PortActorSetup<C> {
     typec: TypecPort,
     controller: C,
-) -> PortHandle<C> {
-    let shared = Arc::new(Mutex::new(SharedState {
-        inspect: typec.inspect_snapshot(),
-        turn_active: false,
-        queued_messages: 0,
-    }));
-    let shared_for_publish = Arc::clone(&shared);
-    let typec = typec.with_snapshot_observer(move |inspect| {
-        shared_for_publish.lock().inspect = inspect;
-    });
-    let (tx, rx) = mpsc::unbounded();
-    let actor = PortActor {
-        typec,
-        controller,
-        shared: Arc::clone(&shared),
-        rx,
-        cmds: VecDeque::new(),
-        #[cfg(test)]
-        mutates: VecDeque::new(),
-        idle_waiters: Vec::new(),
-        enable_waiters: Vec::new(),
-        rx_closed: false,
-    };
-    scope.spawn(actor.run());
+    shared: Arc<Mutex<SharedState>>,
+}
 
-    PortHandle { tx, shared, _controller: PhantomData }
+impl<C> fmt::Debug for PortActorSetup<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortActorSetup")
+            .field("status", &self.typec.status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: PortController + Typec + 'static> PortActorSetup<C> {
+    /// Constructs a pre-spawn `(TypecPort, C)` pair wired to live snapshot publishing and returns
+    /// a [`PortStatusReader`] to `make_controller` before spawning the actor.
+    pub fn new(config: TypecConfig, make_controller: impl FnOnce(PortStatusReader) -> C) -> Self {
+        let typec = TypecPort::new(config);
+        let shared = Arc::new(Mutex::new(SharedState {
+            inspect: typec.inspect_snapshot(),
+            telemetry: ActorTelemetry::new(),
+        }));
+        let shared_for_publish = Arc::clone(&shared);
+        let typec = typec.with_snapshot_observer(move |inspect| {
+            shared_for_publish.lock().inspect = inspect;
+        });
+
+        let controller = make_controller(PortStatusReader { shared: Arc::clone(&shared) });
+        Self { typec, controller, shared }
+    }
+
+    /// Returns a cloneable read-only [`PortStatusReader`] snapshot handle before spawning.
+    pub fn status_reader(&self) -> PortStatusReader {
+        PortStatusReader { shared: Arc::clone(&self.shared) }
+    }
+
+    /// Returns mutable references to both the [`TypecPort`] and controller for pre-spawn sync.
+    pub fn parts_mut(&mut self) -> (&mut TypecPort, &mut C) {
+        (&mut self.typec, &mut self.controller)
+    }
+
+    /// Spawns the single-task port actor onto `scope` and returns a [`PortHandle`].
+    pub fn spawn(self, scope: &fasync::ScopeHandle) -> PortHandle<C> {
+        self.spawn_actor(scope, NoIrq)
+    }
+
+    /// Spawns the single-task port actor onto `scope` with high-priority interrupt handler `irq`,
+    /// returning a [`PortHandle`] exposing [`PortHandle::service_irq`].
+    pub fn spawn_with_irq<I: IrqHandler<C>>(
+        self,
+        scope: &fasync::ScopeHandle,
+        irq: I,
+    ) -> PortHandle<C, I::Error> {
+        self.spawn_actor(scope, irq)
+    }
+
+    fn spawn_actor<I: IrqHandler<C>>(
+        self,
+        scope: &fasync::ScopeHandle,
+        irq: I,
+    ) -> PortHandle<C, I::Error> {
+        let Self { mut typec, controller, shared } = self;
+        let _ = typec.take_enable_outcome();
+        shared.lock().telemetry.actor_running = true;
+        let (tx, rx) = mpsc::unbounded();
+        let actor = PortActor {
+            typec,
+            controller,
+            irq,
+            shared: Arc::clone(&shared),
+            rx,
+            irqs: VecDeque::new(),
+            cmds: VecDeque::new(),
+            controllers: VecDeque::new(),
+            #[cfg(test)]
+            mutates: VecDeque::new(),
+            idle_waiters: Vec::new(),
+            enable_waiters: Vec::new(),
+            rx_closed: false,
+        };
+        scope.spawn(actor.run());
+
+        PortHandle { tx, reader: PortStatusReader { shared } }
+    }
 }
 
 /// Spawns a single-task actor driving [`TypecPort`] and `controller` on `scope`, returning a
@@ -129,18 +329,49 @@ fn spawn_actor_inner<C: PortController + Typec + 'static>(
 ///   this task. Awaiting any [`PortHandle`] command method from inside a callback on the same port
 ///   deadlocks the actor, and holding a cloned [`PortHandle`] inside `controller` keeps the command
 ///   channel open so the actor never exits on its own.
-/// - **Shutdown & hardware power paths:** Dropping all [`PortHandle`] clones drains already-queued
-///   commands and exits the actor without waiting for armed timers (closing the channel drops
-///   abandoned timer wake leases), while cancelling `scope` stops the task mid-await. Neither turns
-///   off VBUS/VCONN or forces CC open; await `handle.set_enabled(false, lease)` before dropping the
-///   last handle for a clean hardware shutdown.
+/// - **Shutdown & hardware power paths:** Dropping all [`PortHandle`] clones (including any
+///   keep-alive clone held by an active `set_enabled(true)` call waiting on `tErrorRecovery`)
+///   drains already-queued commands and exits the actor without waiting for armed timers (closing
+///   the channel drops abandoned timer wake leases), while cancelling `scope` stops the task
+///   mid-await. Neither turns off VBUS/VCONN or forces CC open; await `handle.set_enabled(false,
+///   lease)` before dropping the last handle for a clean hardware shutdown.
 pub fn spawn_port<C: PortController + Typec + 'static>(
     scope: &fasync::ScopeHandle,
     config: TypecConfig,
     controller: C,
 ) -> PortHandle<C> {
-    let typec = TypecPort::new(config);
-    spawn_actor_inner(scope, typec, controller)
+    spawn_port_with(scope, config, |_| controller)
+}
+
+/// Variant of [`spawn_port`] that passes a cycle-free [`PortStatusReader`] into `make_controller`
+/// before spawning the actor so [`Typec`] callbacks can read live status on the very first turn.
+pub fn spawn_port_with<C: PortController + Typec + 'static>(
+    scope: &fasync::ScopeHandle,
+    config: TypecConfig,
+    make_controller: impl FnOnce(PortStatusReader) -> C,
+) -> PortHandle<C> {
+    PortActorSetup::new(config, make_controller).spawn(scope)
+}
+
+#[cfg(test)]
+struct TestNoIrq;
+
+#[cfg(test)]
+impl<C: Send + 'static> IrqHandler<C> for TestNoIrq {
+    type Error = Error;
+
+    fn clone_error(err: &Self::Error) -> Self::Error {
+        err.clone_error()
+    }
+
+    async fn handle_irq(
+        &mut self,
+        _controller: &mut C,
+        _typec: &mut TypecPort,
+        _wake_lease: Option<&zx::EventPair>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -151,66 +382,78 @@ pub(crate) fn spawn_test_port_actor<C: PortController + Typec + 'static>(
     make_observer: impl FnOnce(
         &crate::runner::PortState,
     ) -> Box<dyn FnMut(&crate::runner::PortState) + Send>,
-) -> PortHandle<C> {
-    let mut typec = TypecPort::new(config);
-    let observer = make_observer(&typec.state);
-    typec.set_test_observer(observer);
-    spawn_actor_inner(scope, typec, controller)
+) -> PortHandle<C, Error> {
+    let mut setup = PortActorSetup::new(config, |_| controller);
+    let (port, _) = setup.parts_mut();
+    let observer = make_observer(&port.state);
+    port.set_test_observer(observer);
+    setup.spawn_actor(scope, TestNoIrq)
 }
 
-/// Handle to a single-task Type-C port actor started by [`spawn_port`].
+/// Handle to a single-task Type-C port actor started by [`spawn_port`], [`PortActorSetup::spawn`],
+/// or [`PortActorSetup::spawn_with_irq`].
 ///
 /// Command methods enqueue eagerly on the synchronous call before the returned future is polled
-/// (dropping the future does not cancel execution) and run sequentially in FIFO order, with due
-/// timers prioritized ahead of commands enqueued after a timer's deadline. Calls after the actor
-/// stops drop any passed `wake_lease` synchronously and resolve to [`Error::ActorClosed`].
-pub struct PortHandle<C> {
-    tx: mpsc::UnboundedSender<PortMessage>,
-    shared: Arc<Mutex<SharedState>>,
-    _controller: PhantomData<fn() -> C>,
+/// (dropping the future does not cancel execution). [`PortHandle::service_irq`] coalesces queued
+/// IRQ requests into one turn ahead of queued policy commands, due timers, and
+/// [`PortHandle::with_controller`] tasks (yielding after one IRQ turn when other work is queued);
+/// policy commands and timers honor command arrival order against timer deadlines;
+/// [`PortHandle::with_controller`] runs at lowest priority on the same actor task. Calls after the
+/// actor stops drop any passed `wake_lease` synchronously and resolve to [`Error::ActorClosed`].
+pub struct PortHandle<C, E = std::convert::Infallible> {
+    tx: mpsc::UnboundedSender<PortMessage<C, E>>,
+    reader: PortStatusReader,
 }
 
-impl<C> Clone for PortHandle<C> {
+impl<C, E> Clone for PortHandle<C, E> {
     fn clone(&self) -> Self {
-        Self { tx: self.tx.clone(), shared: Arc::clone(&self.shared), _controller: PhantomData }
+        Self { tx: self.tx.clone(), reader: self.reader.clone() }
     }
 }
 
-impl<C> fmt::Debug for PortHandle<C> {
+impl<C, E> fmt::Debug for PortHandle<C, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PortHandle").field("status", &self.status()).finish_non_exhaustive()
     }
 }
 
-impl<C> PortHandle<C> {
-    /// Returns an immutable [`TypecStatus`] snapshot of the port's operational state.
-    ///
-    /// `status().busy` reflects in-flight actor turns and pending queue depth and is cleared
-    /// before waking callers on completed commands.
-    pub fn status(&self) -> TypecStatus {
-        self.shared.lock().status()
+impl<C, E> PortHandle<C, E> {
+    /// Returns a cloneable read-only [`PortStatusReader`] snapshot handle that does not keep the
+    /// actor channel alive.
+    pub fn status_reader(&self) -> PortStatusReader {
+        self.reader.clone()
     }
 
-    /// Records the port's last published Type-C state and telemetry properties onto `node`.
+    /// Returns an immutable [`TypecStatus`] snapshot of the port's operational state.
+    ///
+    /// `status().busy` reflects in-flight actor turns, pending queue depth, and armed timers. Its
+    /// turn and queue contribution clears before waking callers on completed commands, while
+    /// `busy` stays `true` while debounce, hold, `ErrorRecovery`, or `vSafe0V` timers are armed.
+    pub fn status(&self) -> TypecStatus {
+        self.reader.status()
+    }
+
+    /// Records the port's last published Type-C state, debounce telemetry, and actor latency metrics
+    /// onto `node`.
     pub fn record_typec_inspect(&self, node: &fuchsia_inspect::Node) {
-        let snapshot = self.shared.lock().inspect;
-        snapshot.record(node);
+        self.reader.record_typec_inspect(node);
     }
 }
 
-impl<C: 'static> PortHandle<C> {
-    fn enqueue(&self, msg: PortMessage) -> Result<()> {
+impl<C: 'static, E: Send + 'static> PortHandle<C, E> {
+    fn enqueue(&self, msg: PortMessage<C, E>) -> Result<()> {
         let res = {
             // Hold `shared` across `unbounded_send` so `queued_messages` increments before the
-            // actor's `ActiveTurn::start` can decrement it.
-            let mut shared = self.shared.lock();
+            // actor's `TurnTracker::start` can decrement it.
+            let mut shared = self.reader.shared.lock();
             let res = self.tx.unbounded_send(msg);
             if res.is_ok() {
-                shared.queued_messages += 1;
+                shared.telemetry.queued_messages += 1;
             }
             res
         };
-        // Drop any failed `TrySendError` (and its wake lease) after releasing `shared`.
+        // Drop any failed `TrySendError` (and its wake lease) after releasing `shared` so user
+        // `Drop` impls calling `status()` cannot self-deadlock.
         res.map_err(|_| Error::ActorClosed)
     }
 
@@ -242,12 +485,41 @@ impl<C: 'static> PortHandle<C> {
         }
     }
 
+    /// Enqueues a high-priority hardware interrupt turn via the actor's [`IrqHandler`] ahead of
+    /// queued policy commands, due timers, and [`Self::with_controller`] tasks.
+    ///
+    /// Multiple queued [`Self::service_irq`] calls coalesce into a single [`IrqHandler::handle_irq`]
+    /// turn, keeping all passed wake leases alive until the turn finishes and fanning the result
+    /// out to all waiters.
+    pub fn service_irq(
+        &self,
+        wake_lease: Option<zx::EventPair>,
+    ) -> impl Future<Output = std::result::Result<(), E>> + Send + 'static
+    where
+        E: From<Error>,
+    {
+        let (tx, rx) = oneshot::channel();
+        let queued = self.enqueue(PortMessage::Irq(IrqRequest { wake_lease, reply: tx }));
+        async move {
+            queued?;
+            rx.await.unwrap_or_else(|_| Err(Error::ActorClosed.into()))
+        }
+    }
+
+    fn send_unit(
+        &self,
+        action: UnitAction,
+        wake_lease: Option<zx::EventPair>,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.send_cmd(move |reply| CommandKind::Unit { action, wake_lease, reply })
+    }
+
     /// Processes a hardware CC-status change; see [`TypecPort::handle_cc_status`].
     pub fn handle_cc_status(
         &self,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::CcStatus(wake_lease, reply))
+        self.send_unit(UnitAction::CcStatus(CcSampleMode::Alert), wake_lease)
     }
 
     /// Synchronizes initial port state at startup; see [`TypecPort::sync_initial_state`].
@@ -255,7 +527,7 @@ impl<C: 'static> PortHandle<C> {
         &self,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::SyncInitialState(wake_lease, reply))
+        self.send_unit(UnitAction::CcStatus(CcSampleMode::InitialSync), wake_lease)
     }
 
     /// Processes a VBUS status change; see [`TypecPort::handle_vbus_change`].
@@ -263,12 +535,12 @@ impl<C: 'static> PortHandle<C> {
         &self,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::VbusChange(wake_lease, reply))
+        self.send_unit(UnitAction::VbusChange, wake_lease)
     }
 
     /// Reads `ROLE_CONTROL` from hardware on the actor; see [`TypecPort::refresh_role_control`].
     pub fn refresh_role_control(&self) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(CommandKind::RefreshRoleControl)
+        self.send_unit(UnitAction::RefreshRoleControl, None)
     }
 
     /// Updates [`PortType`] on the port actor; see [`TypecPort::set_port_type`].
@@ -277,7 +549,7 @@ impl<C: 'static> PortHandle<C> {
         port_type: PortType,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::SetPortType(port_type, wake_lease, reply))
+        self.send_unit(UnitAction::SetPortType(port_type), wake_lease)
     }
 
     /// Handles a VBUS fault; see [`TypecPort::handle_vbus_fault`].
@@ -285,7 +557,7 @@ impl<C: 'static> PortHandle<C> {
         &self,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::VbusFault(wake_lease, reply))
+        self.send_unit(UnitAction::VbusFault, wake_lease)
     }
 
     /// Handles a VCONN fault; see [`TypecPort::handle_vconn_fault`].
@@ -293,16 +565,19 @@ impl<C: 'static> PortHandle<C> {
         &self,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::VconnFault(wake_lease, reply))
+        self.send_unit(UnitAction::VconnFault, wake_lease)
     }
 
     /// Enables (`true`) or disables (`false`) port CC terminations on the port actor; see
     /// [`TypecPort::set_enabled`].
     ///
-    /// Unlike [`TypecPort::set_enabled`], `set_enabled(true, ..)` waits for any remaining
-    /// `tErrorRecovery` hold to elapse before completing (`Ok(())`), or resolves with
-    /// [`Error::EnableCancelled`] if `set_enabled(false, ..)` intervenes, [`Error::ActorClosed`] if
-    /// the actor shuts down first, or [`Error::Driver`] / [`Error::SourceStuck`] if enabling fails.
+    /// Unlike [`TypecPort::set_enabled`], `set_enabled(true, ..)` holds a cloned [`PortHandle`] so
+    /// the actor keeps running until any remaining `tErrorRecovery` hold elapses (at which point
+    /// dropping that keep-alive may let the actor exit right after re-enabling CC if no other
+    /// handle remains). Resolves with `Ok(())`, [`Error::EnableCancelled`] if
+    /// `set_enabled(false, ..)` intervenes, [`Error::TurnAborted`] if a concurrent turn aborts
+    /// during the hold, [`Error::ActorClosed`] if the actor shuts down first, or
+    /// [`Error::Driver`] / [`Error::SourceStuck`] if enabling fails.
     pub fn set_enabled(
         &self,
         enabled: bool,
@@ -329,7 +604,7 @@ impl<C: 'static> PortHandle<C> {
         &self,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::RecoverFromReset(wake_lease, reply))
+        self.send_unit(UnitAction::RecoverFromReset, wake_lease)
     }
 
     /// Handles loss of the external Source VBUS supply; see [`TypecPort::handle_source_supply_lost`].
@@ -337,7 +612,7 @@ impl<C: 'static> PortHandle<C> {
         &self,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::SourceSupplyLost(wake_lease, reply))
+        self.send_unit(UnitAction::SourceSupplyLost, wake_lease)
     }
 
     /// Retries a held Source attach once supply is available; see [`TypecPort::retry_source_attach`].
@@ -345,7 +620,7 @@ impl<C: 'static> PortHandle<C> {
         &self,
         wake_lease: Option<zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.send_cmd(move |reply| CommandKind::RetrySourceAttach(wake_lease, reply))
+        self.send_unit(UnitAction::RetrySourceAttach, wake_lease)
     }
 
     /// Samples instantaneous attachable [`PowerRole`]; see [`TypecPort::sample_attachable_role`].
@@ -353,6 +628,40 @@ impl<C: 'static> PortHandle<C> {
         &self,
     ) -> impl Future<Output = Result<Option<PowerRole>>> + Send + 'static {
         self.send_cmd(CommandKind::SampleAttachableRole)
+    }
+
+    /// Runs `f` sequentially against `&mut C` on the port actor at lowest priority and awaits its
+    /// result.
+    ///
+    /// `f` must finish in bounded time, must not await [`PortHandle`] commands on the same port
+    /// (doing so deadlocks the single-task actor), and must not directly mutate hardware state
+    /// tracked by [`TypecPort`] (`ROLE_CONTROL`, VBUS source/sink, VCONN, or discharge) or call
+    /// [`PortController`] methods directly so cached port state stays consistent.
+    ///
+    /// Enqueues at call time and runs after queued [`Self::service_irq`] turns, queued policy
+    /// commands, and expired timers. Dropping the returned future does not cancel an already-
+    /// enqueued task, and an already-enqueued task runs to completion before the actor retires if
+    /// the last [`PortHandle`] drops.
+    pub fn with_controller<R, F>(&self, f: F) -> impl Future<Output = Result<R>> + Send + 'static
+    where
+        C: Send,
+        R: Send + 'static,
+        F: for<'a> FnOnce(&'a mut C) -> BoxFuture<'a, R> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let queued = self.enqueue(PortMessage::Controller(ControllerRequest {
+            f: Box::new(move |controller, turn| {
+                Box::pin(async move {
+                    let result = f(controller).await;
+                    drop(turn);
+                    let _ = tx.send(result);
+                })
+            }),
+        }));
+        async move {
+            queued?;
+            rx.await.map_err(|_| Error::ActorClosed)
+        }
     }
 }
 
@@ -363,11 +672,12 @@ pub mod testing {
 
     /// Synchronization helpers for tests driving [`PortHandle`].
     pub trait PortTestExt {
-        /// Waits until the port has no queued messages, active turn, or active debounce timer.
+        /// Waits until the port has no queued messages, active turn, or armed debounce,
+        /// enable-hold, `ErrorRecovery`, or `vSafe0V` timer.
         fn wait_for_debounce(&self) -> impl Future<Output = ()> + Send;
     }
 
-    impl<C: 'static> PortTestExt for PortHandle<C> {
+    impl<C: 'static, E: Send + 'static> PortTestExt for PortHandle<C, E> {
         fn wait_for_debounce(&self) -> impl Future<Output = ()> + Send {
             let (tx, rx) = oneshot::channel();
             // Bypass `enqueue` intentionally so test synchronization does not inflate
@@ -382,12 +692,15 @@ pub mod testing {
     }
 }
 
-struct PortActor<C> {
+struct PortActor<C, I: IrqHandler<C>> {
     typec: TypecPort,
     controller: C,
+    irq: I,
     shared: Arc<Mutex<SharedState>>,
-    rx: mpsc::UnboundedReceiver<PortMessage>,
+    rx: mpsc::UnboundedReceiver<PortMessage<C, I::Error>>,
+    irqs: VecDeque<IrqRequest<I::Error>>,
     cmds: VecDeque<Command>,
+    controllers: VecDeque<ControllerRequest<C>>,
     #[cfg(test)]
     mutates: VecDeque<(MutateFn, oneshot::Sender<()>)>,
     idle_waiters: Vec<oneshot::Sender<()>>,
@@ -395,23 +708,59 @@ struct PortActor<C> {
     rx_closed: bool,
 }
 
-impl<C> Drop for PortActor<C> {
+impl<C, I: IrqHandler<C>> Drop for PortActor<C, I> {
     fn drop(&mut self) {
         let mut shared = self.shared.lock();
         self.rx.close();
-        shared.queued_messages = 0;
+        shared.telemetry.queued_messages = 0;
+        shared.telemetry.actor_running = false;
     }
 }
 
-fn finish_command<T>(turn: ActiveTurn<'_>, reply: oneshot::Sender<T>, res: T) {
+fn finish_command<T>(turn: TurnTracker<'_>, reply: oneshot::Sender<T>, res: T) {
     drop(turn);
     let _ = reply.send(res);
 }
 
-impl<C: PortController + Typec + 'static> PortActor<C> {
-    fn push_message(&mut self, msg: PortMessage) {
+/// Fans out `res` across `waiters` (cloning errors for earlier waiters and moving the original
+/// error into the last send). Returns `Some(err)` if `res` was `Err` and every receiver had already
+/// dropped.
+fn send_cloned_result<E>(
+    waiters: impl IntoIterator<Item = oneshot::Sender<std::result::Result<(), E>>>,
+    res: std::result::Result<(), E>,
+    clone_err: impl Fn(&E) -> E,
+) -> Option<E> {
+    match res {
+        Ok(()) => {
+            for tx in waiters {
+                let _ = tx.send(Ok(()));
+            }
+            None
+        }
+        Err(err) => {
+            let mut iter = waiters.into_iter().peekable();
+            let mut any_sent = false;
+            while let Some(tx) = iter.next() {
+                if iter.peek().is_none() {
+                    return match tx.send(Err(err)) {
+                        Ok(()) => None,
+                        Err(Err(err)) => (!any_sent).then_some(err),
+                        Err(Ok(())) => unreachable!(),
+                    };
+                }
+                any_sent |= tx.send(Err(clone_err(&err))).is_ok();
+            }
+            Some(err)
+        }
+    }
+}
+
+impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
+    fn push_message(&mut self, msg: PortMessage<C, I::Error>) {
         match msg {
+            PortMessage::Irq(req) => self.irqs.push_back(req),
             PortMessage::Command(cmd) => self.cmds.push_back(cmd),
+            PortMessage::Controller(req) => self.controllers.push_back(req),
             PortMessage::WaitIdle(tx) => {
                 self.idle_waiters.retain(|w| !w.is_canceled());
                 self.idle_waiters.push(tx);
@@ -439,54 +788,39 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
 
     #[cfg(test)]
     fn run_mutate(&mut self, mutate: MutateFn, reply: oneshot::Sender<()>) {
-        let turn = ActiveTurn::start(&self.shared, 1);
+        let turn = TurnTracker::start(&self.shared, TurnKind::Command, 1);
         self.typec.begin_turn();
         mutate(&mut self.typec.state);
         self.typec.finish_turn();
         finish_command(turn, reply, ());
     }
 
+    async fn run_irq(&mut self, mut reqs: VecDeque<IrqRequest<I::Error>>) {
+        let count = reqs.len();
+        let res = {
+            let _turn = TurnTracker::start(&self.shared, TurnKind::Irq, count);
+            let lease = reqs.iter().rev().find_map(|req| req.wake_lease.as_ref());
+            self.irq.handle_irq(&mut self.controller, &mut self.typec, lease).await
+        };
+        for req in &mut reqs {
+            req.wake_lease = None;
+        }
+        self.reconcile_enable_waiters();
+        if let Some(err) =
+            send_cloned_result(reqs.into_iter().map(|req| req.reply), res, I::clone_error)
+        {
+            error!("Type-C IRQ turn failed after caller dropped: {err:?}");
+        }
+    }
+
     async fn run_command(&mut self, cmd: Command) {
-        let turn = ActiveTurn::start(&self.shared, 1);
+        let turn = TurnTracker::start(&self.shared, TurnKind::Command, 1);
         match cmd.kind {
-            CommandKind::CcStatus(lease, reply) => {
-                let res = self.typec.handle_cc_status(&mut self.controller, lease.as_ref()).await;
-                finish_command(turn, reply, res);
-            }
-            CommandKind::SyncInitialState(lease, reply) => {
-                let res = self.typec.sync_initial_state(&mut self.controller, lease.as_ref()).await;
-                finish_command(turn, reply, res);
-            }
-            CommandKind::VbusChange(lease, reply) => {
-                let res = self.typec.handle_vbus_change(&mut self.controller, lease.as_ref()).await;
-                finish_command(turn, reply, res);
-            }
-            CommandKind::RefreshRoleControl(reply) => {
-                let res = self.typec.refresh_role_control(&mut self.controller).await;
-                finish_command(turn, reply, res);
-            }
-            CommandKind::SetPortType(pt, lease, reply) => {
-                let res = self.typec.set_port_type(&mut self.controller, pt, lease.as_ref()).await;
-                finish_command(turn, reply, res);
-            }
-            CommandKind::VbusFault(lease, reply) => {
-                let res = self.typec.handle_vbus_fault(&mut self.controller, lease.as_ref()).await;
-                finish_command(turn, reply, res);
-            }
-            CommandKind::VconnFault(lease, reply) => {
-                let res = self.typec.handle_vconn_fault(&mut self.controller, lease.as_ref()).await;
-                finish_command(turn, reply, res);
-            }
-            CommandKind::SourceSupplyLost(lease, reply) => {
+            CommandKind::Unit { action, wake_lease, reply } => {
                 let res = self
                     .typec
-                    .handle_source_supply_lost(&mut self.controller, lease.as_ref())
+                    .run_unit_turn(&mut self.controller, wake_lease.as_ref(), action)
                     .await;
-                finish_command(turn, reply, res);
-            }
-            CommandKind::RetrySourceAttach(lease, reply) => {
-                let res =
-                    self.typec.retry_source_attach(&mut self.controller, lease.as_ref()).await;
                 finish_command(turn, reply, res);
             }
             CommandKind::SetEnabled { enabled, wake_lease, reply } => {
@@ -495,27 +829,18 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
                     .set_enabled(&mut self.controller, enabled, wake_lease.as_ref())
                     .await;
                 drop(turn);
+                if enabled && matches!(res, Ok(EnableStatus::Holding)) {
+                    self.enable_waiters.retain(|w| !w.is_canceled());
+                    self.enable_waiters.push(reply);
+                    return;
+                }
+                let _ = self.typec.take_enable_outcome();
                 if enabled {
-                    match res {
-                        Ok(EnableStatus::Holding) => {
-                            self.enable_waiters.retain(|w| !w.is_canceled());
-                            self.enable_waiters.push(reply);
-                        }
-                        Ok(EnableStatus::Complete) => {
-                            self.finish_enable_waiters(Ok(()), Some(reply));
-                        }
-                        Err(err) => {
-                            self.finish_enable_waiters(Err(err), Some(reply));
-                        }
-                    }
+                    self.finish_enable_waiters(res.map(|_| ()), Some(reply));
                 } else {
                     self.finish_enable_waiters(Err(Error::EnableCancelled), None);
                     let _ = reply.send(res.map(|_| ()));
                 }
-            }
-            CommandKind::RecoverFromReset(lease, reply) => {
-                let res = self.typec.recover_from_reset(&mut self.controller, lease.as_ref()).await;
-                finish_command(turn, reply, res);
             }
             CommandKind::SampleAttachableRole(reply) => {
                 let res = self.typec.sample_attachable_role(&mut self.controller).await;
@@ -529,39 +854,35 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
         res: Result<()>,
         extra: Option<oneshot::Sender<Result<()>>>,
     ) {
-        match res {
-            Ok(()) => {
-                for tx in self.enable_waiters.drain(..).chain(extra) {
-                    let _ = tx.send(Ok(()));
-                }
-            }
-            Err(err) => {
-                let last = match extra {
-                    Some(tx) => tx,
-                    None => match self.enable_waiters.pop() {
-                        Some(tx) => tx,
-                        None => return,
-                    },
-                };
-                for tx in self.enable_waiters.drain(..) {
-                    let _ = tx.send(Err(err.clone_error()));
-                }
-                let _ = last.send(Err(err));
-            }
+        let _ =
+            send_cloned_result(self.enable_waiters.drain(..).chain(extra), res, Error::clone_error);
+    }
+
+    fn reconcile_enable_waiters(&mut self) {
+        if let Some(res) = self.typec.take_enable_outcome() {
+            self.finish_enable_waiters(res, None);
         }
+        debug_assert!(
+            self.enable_waiters.is_empty() || self.typec.state.runner.enable_hold_timer.is_active(),
+            "enable_waiters left stranded without an active EnableHold"
+        );
     }
 
     async fn run_timer(&mut self, timer: PendingTimer) {
-        let outcome = {
-            let _turn = ActiveTurn::start(&self.shared, 0);
-            self.typec.run_timer(&mut self.controller, timer).await
-        };
-        if let Some(TimerOutcome::EnableCompleted(res)) = outcome {
-            self.finish_enable_waiters(res, None);
+        {
+            let _turn = TurnTracker::start(&self.shared, TurnKind::Timer, 0);
+            let _ = self.typec.run_timer(&mut self.controller, timer).await;
         }
+        self.reconcile_enable_waiters();
+    }
+
+    async fn run_controller(&mut self, req: ControllerRequest<C>) {
+        let turn = TurnTracker::start(&self.shared, TurnKind::Controller, 1);
+        (req.f)(&mut self.controller, turn).await;
     }
 
     async fn run(mut self) {
+        let mut ran_irq_last = false;
         loop {
             self.drain_channel();
             #[cfg(test)]
@@ -569,6 +890,27 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
                 self.run_mutate(mutate, reply);
                 continue;
             }
+            // Queued IRQs preempt already-due timers so fresh hardware fault or CC state runs ahead
+            // of stale debounce expiry; yielding 1-for-1 after an IRQ turn keeps timers, commands,
+            // and controller tasks from starving.
+            let mut due_timer = None;
+            let yield_irq = if ran_irq_last && !self.irqs.is_empty() {
+                if !self.cmds.is_empty() || !self.controllers.is_empty() {
+                    true
+                } else {
+                    due_timer = self.typec.next_due_timer(fasync::BootInstant::INFINITE);
+                    due_timer.is_some()
+                }
+            } else {
+                false
+            };
+            if !self.irqs.is_empty() && !yield_irq {
+                let reqs = std::mem::take(&mut self.irqs);
+                self.run_irq(reqs).await;
+                ran_irq_last = true;
+                continue;
+            }
+            ran_irq_last = false;
             if let Some(cmd) = self.cmds.front() {
                 if let Some(timer) = self.typec.next_due_timer(cmd.enqueued_at) {
                     self.run_timer(timer).await;
@@ -577,8 +919,14 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
                 }
                 continue;
             }
-            if let Some(timer) = self.typec.next_due_timer(fasync::BootInstant::now()) {
+            if let Some(timer) =
+                due_timer.or_else(|| self.typec.next_due_timer(fasync::BootInstant::INFINITE))
+            {
                 self.run_timer(timer).await;
+                continue;
+            }
+            if let Some(req) = self.controllers.pop_front() {
+                self.run_controller(req).await;
                 continue;
             }
             if !self.idle_waiters.is_empty() && !self.typec.status().busy {
@@ -599,5 +947,71 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::send_cloned_result;
+    use futures::channel::oneshot;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TestErr(&'static str, bool);
+
+    fn clone_test_err(err: &TestErr) -> TestErr {
+        TestErr(err.0, true)
+    }
+
+    /// Verifies `send_cloned_result`'s error cloning, last-waiter move optimization, and
+    /// all-dropped `Option<E>` return contract.
+    #[fuchsia::test]
+    fn test_send_cloned_result_delivery_and_dropped_waiters() {
+        // 1. `Ok(())` delivers `Ok(())` to live receivers and returns `None`.
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        assert_eq!(send_cloned_result([tx1, tx2], Ok(()), clone_test_err), None);
+        assert_eq!(rx1.try_recv(), Ok(Some(Ok(()))));
+        assert_eq!(rx2.try_recv(), Ok(Some(Ok(()))));
+
+        // 2. Empty iterator on `Err` returns `Some(err)`.
+        assert_eq!(
+            send_cloned_result(
+                std::iter::empty::<oneshot::Sender<Result<(), TestErr>>>(),
+                Err(TestErr("empty", false)),
+                clone_test_err,
+            ),
+            Some(TestErr("empty", false))
+        );
+
+        // 3. All receivers dropped returns `Some(err)`.
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        drop(rx1);
+        drop(rx2);
+        assert_eq!(
+            send_cloned_result([tx1, tx2], Err(TestErr("all_dropped", false)), clone_test_err),
+            Some(TestErr("all_dropped", false))
+        );
+
+        // 4. Last receiver dropped with surviving first receiver returns `None` and delivers the
+        // cloned error to the surviving waiter.
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        drop(rx2);
+        assert_eq!(
+            send_cloned_result([tx1, tx2], Err(TestErr("last_dropped", false)), clone_test_err),
+            None
+        );
+        assert_eq!(rx1.try_recv(), Ok(Some(Err(TestErr("last_dropped", true)))));
+
+        // 5. First receiver dropped with surviving last receiver returns `None` and moves the
+        // original (uncloned) error to the surviving waiter.
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        drop(rx1);
+        assert_eq!(
+            send_cloned_result([tx1, tx2], Err(TestErr("first_dropped", false)), clone_test_err),
+            None
+        );
+        assert_eq!(rx2.try_recv(), Ok(Some(Err(TestErr("first_dropped", false)))));
     }
 }

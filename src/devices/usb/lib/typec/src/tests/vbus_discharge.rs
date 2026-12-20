@@ -1215,6 +1215,14 @@ fn test_discharge_timer_wake_lease_forwarded_to_on_vsafe0v() {
         vec![CallbackEvent::Detached { lease: true }, CallbackEvent::Vsafe0v { lease: true }]
     );
     assert!(is_lease_closed(&detach_observer));
+
+    let inspector = fuchsia_inspect::Inspector::default();
+    h.tcpc.record_typec_inspect(inspector.root());
+    h.run(async move {
+        assert_data_tree!(inspector, root: contains {
+            vsafe0v_count: 1u64,
+        });
+    });
 }
 
 /// Verifies that if unconfirmed-enabled discharge carries `discharge_timer` into `Attached.SNK` on

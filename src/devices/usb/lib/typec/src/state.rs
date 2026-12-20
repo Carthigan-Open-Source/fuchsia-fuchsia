@@ -1761,6 +1761,8 @@ pub(crate) struct Telemetry {
     pub(crate) reset_recovery_count: u64,
     /// Times `vSafe0V` did not arrive within the discharge timeout.
     pub(crate) discharge_timeout_count: u64,
+    /// Completed `vSafe0V` disarms that invoked `Typec::on_vsafe0v`.
+    pub(crate) vsafe0v_count: u64,
     /// Entries into `Try.SNK`.
     pub(crate) try_snk_count: u64,
     /// `Try.SNK` entries that ended in `Attached.SNK`.
@@ -1787,6 +1789,7 @@ impl Telemetry {
             enable_failure_count: 0,
             reset_recovery_count: 0,
             discharge_timeout_count: 0,
+            vsafe0v_count: 0,
             try_snk_count: 0,
             try_snk_sink_count: 0,
         }

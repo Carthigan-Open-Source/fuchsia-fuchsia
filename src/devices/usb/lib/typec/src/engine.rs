@@ -160,6 +160,7 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
     }
 
     pub(crate) async fn notify_vsafe0v(&mut self, wake_lease: Option<&zx::EventPair>) {
+        self.state().machine.telemetry.vsafe0v_count += 1;
         self.port.publish_snapshot();
         self.driver.on_vsafe0v(wake_lease).await;
     }
@@ -212,7 +213,8 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
 }
 
 /// Port action dispatched by [`TypecPort::run_unit_turn`].
-enum UnitAction {
+#[derive(Clone, Copy)]
+pub(crate) enum UnitAction {
     /// Sample `CC_STATUS` for an alert or initial hardware sync.
     CcStatus(CcSampleMode),
     /// Sample VBUS to qualify a pending attach, detect Sink VBUS loss, or debounce `vSafe0V`.
@@ -312,6 +314,10 @@ impl TypecPort {
     /// Records the port's Type-C state and telemetry properties directly onto `node`.
     pub fn record_typec_inspect(&self, node: &fuchsia_inspect::Node) {
         self.inspect_snapshot().record(node);
+    }
+
+    pub(crate) fn take_enable_outcome(&mut self) -> Option<Result<()>> {
+        self.state.runner.enable_outcome.take()
     }
 
     pub(crate) fn publish_snapshot(&mut self) {
@@ -426,7 +432,7 @@ impl TypecPort {
         outcome
     }
 
-    async fn run_unit_turn(
+    pub(crate) async fn run_unit_turn(
         &mut self,
         driver: &mut (impl PortController + Typec),
         wake_lease: Option<&zx::EventPair>,

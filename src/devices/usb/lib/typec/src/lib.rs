@@ -9,8 +9,9 @@
 //! | Configures | [`TypecConfig`]: timings, [`PortType`], feature flags |
 //! | Implements | [`PortController`]: port controller hardware operations (`&mut self`) |
 //! | Implements | [`Typec`]: partner callbacks (receiving [`AttachInfo`] on attach) |
+//! | Implements | [`IrqHandler`]: optional high-priority interrupt handler on [`PortHandle`]'s IRQ lane |
 //! | Drives | [`TypecPort`]: single-owner `&mut self` engine, timers, and snapshots |
-//! | Spawns | [`PortHandle`] / [`spawn_port`]: optional single-task actor shell |
+//! | Spawns | [`PortHandle`] / [`spawn_port`] / [`PortActorSetup`]: optional single-task actor shell |
 //! | Reports | [`CcStatus`] and [`RoleControl`]: CC line state and presented terminations |
 
 mod actor;
@@ -26,7 +27,9 @@ mod state;
 mod timer;
 mod typec;
 
-pub use actor::{PortHandle, spawn_port};
+pub use actor::{
+    IrqHandler, PortActorSetup, PortHandle, PortStatusReader, spawn_port, spawn_port_with,
+};
 pub use cc::{Accessory, CcPinState, CcStatus, CcTermination, PowerRole, RoleControl, RpValue};
 pub use engine::TypecPort;
 pub use error::{Error, Result};

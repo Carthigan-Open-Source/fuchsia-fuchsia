@@ -83,7 +83,8 @@ Implement `PortController` (the hardware operations) and `Typec` (the port's cal
 `AttachInfo` on attach) on your driver struct, both taking `&mut self`. Own a `TypecPort::new(config)`
 alongside `&mut driver` inside a single-task event loop (`select_biased!` over incoming
 commands/IRQs and `port.wait_next_timer()` -> `port.run_timer(&mut driver, timer)`), or spawn the
-built-in single-task actor via `spawn_port` (producing a `PortHandle`):
+built-in single-task actor via `spawn_port` / `spawn_port_with` / `PortActorSetup` (used directly
+or wrapped by outer protocol layers):
 
 ```rust
 use anyhow::Result;
@@ -222,7 +223,7 @@ impl Typec for MyTcpc {
 | **Port Disable / Enable** | `port.set_enabled(&mut driver, enabled, lease).await?` cuts VBUS sink and source power when disabled (details below) and returns `Ok(EnableStatus::Holding)` when waiting out `tErrorRecovery`. A hold ends when `run_timer()` returns `Some(TimerOutcome::EnableCompleted(res))`, when `set_enabled(false)` cancels it, when another `set_enabled(true)` after the deadline finishes inline (making the prior timer token return `None` from `run_timer()`), or when an aborted mutating turn sets `turn_aborted` (`recover_from_reset()` refreshes a non-aborted hold deadline without ending it) |
 | **Register Reset** | `port.recover_from_reset(&mut driver, lease).await?` stops sourcing, detaches any partner, runs `on_port_reset`, updates discharge, rewrites `ROLE_CONTROL` (retrying once; `status().role_control_synced` stays `false` on `Err` so alerts refuse CC decode and self-heal on retry), and starts connection detection / re-samples `CC_STATUS` unless disabled |
 | **Event Loop & Timers** | Drive timers with `port.wait_next_timer()` (cancel-safe for `select_biased!`), `port.next_due_timer(arrival)` (to prioritize timers due before a command's arrival timestamp), and `port.run_timer(&mut driver, timer)` (returning `Option<TimerOutcome>`). Dropping a mutating turn mid-await clears armed timers and their wake leases, clears any active `EnableHold` deadline, rolls back uncommitted attach state, preserves interrupted attach/detach callbacks for `recover_from_reset()` (which invokes `on_partner_detached` strictly before `on_port_reset`), clears `busy`, and sets `status().turn_aborted` (Inspect `turn_aborted`), causing every turn except `recover_from_reset()` to return `Err(Error::TurnAborted)` while hardware VBUS/VCONN may stay active until `recover_from_reset()` runs |
-| **State Queries & Diagnostics** | Synchronous snapshots: `port.status()`, `port.inspect_snapshot()`, `port.with_snapshot_observer(\|snap\| ...)` (receiving `TypecInspectSnapshot` on turn boundaries and callbacks), and `port.record_typec_inspect(&node)`, plus async queries `refresh_role_control(&mut driver)` / `sample_attachable_role(&mut driver)`. `TypecState` is `#[non_exhaustive]`; use its query methods rather than matching variants |
+| **State Queries & Diagnostics** | Synchronous snapshots: `port.status()`, `port.inspect_snapshot()`, `port.with_snapshot_observer(\|snap\| ...)` (receiving `TypecInspectSnapshot` on turn boundaries and callbacks), and `port.record_typec_inspect(&node)`, plus async queries `refresh_role_control(&mut driver)` / `sample_attachable_role(&mut driver)`. When using `PortHandle`, `PortStatusReader` provides synchronous live snapshots and actor turns run in priority order (`service_irq` > commands/timers > `with_controller`, with 1-for-1 IRQ yield). `TypecState` is `#[non_exhaustive]`; use its query methods rather than matching variants |
 | **Unit Tests** | Drive timing boundaries directly via `TypecPort` + `fuchsia_async::TestExecutor::new_with_fake_time()`, or configure zero debounce / `tErrorRecovery` durations and `zx::BootDuration::INFINITE` on `with_discharge_timeout` (use `typec::testing::PortTestExt::wait_for_debounce()` when testing `PortHandle`) |
 
 ### Power Path, Discharge, and Recovery Details
@@ -360,6 +361,17 @@ recovery).
 | `discharge_timeout_count` | uint | VBUS discharges or `AttachWait.SRC` / `TryWait.SRC` `vSafe0V` waits that expired without reaching `vSafe0V` |
 | `try_snk_count` | uint | Entries into `Try.SNK` |
 | `try_snk_sink_count` | uint | `Try.SNK` entries that ended in `Attached.SNK` |
+
+The `actor` Inspect child exported by `PortHandle` / `PortStatusReader` records:
+
+| Property | Type | Meaning |
+| :--- | :--- | :--- |
+| `actor_running` | bool | Whether the `PortActor` task is still running (`false` after retirement or cancellation) |
+| `active_turn` | string | Currently executing actor turn (`"irq"`, `"command"`, `"timer"`, `"controller"`, or `"none"`) |
+| `active_turn_started_ns` | int | Monotonic start timestamp of the active turn; absent while idle |
+| `queued_messages` | uint | Count of queued `service_irq`, policy command, and `with_controller` requests |
+| `max_turn_duration_ns` | uint | Maximum completed actor turn duration observed in monotonic time |
+| `slow_turn_count` | uint | Count of completed actor turns taking `>= 50 ms` |
 
 ## Spec Notes
 

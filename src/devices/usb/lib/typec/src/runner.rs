@@ -384,11 +384,11 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
 
     pub(crate) async fn handle_timer_expired(&mut self, kind: TimerKind) -> Option<TimerOutcome> {
         match kind {
-            TimerKind::EnableHold => {
-                return Some(TimerOutcome::EnableCompleted(self.finish_enable_port().await));
-            }
             TimerKind::Debounce { allow_recovery } => {
                 self.handle_debounce_expired(allow_recovery).await;
+            }
+            TimerKind::EnableHold => {
+                return Some(TimerOutcome::EnableCompleted(self.finish_enable_port_hold().await));
             }
             TimerKind::ErrorRecovery => {
                 let _ = self.finish_error_recovery().await;
@@ -871,7 +871,9 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         if self.is_disabled() {
             let try_cut = {
                 let state = self.state();
-                state.clear_enable_hold();
+                if state.clear_enable_hold() {
+                    state.runner.enable_outcome = Some(Err(Error::EnableCancelled));
+                }
                 state.runner.hw.is_any_source_enabled()
             };
             let res = if try_cut
@@ -990,7 +992,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         // gates only re-presenting CC terminations.
         self.stop_stuck_sources_for_enable().await?;
         let wake_lease = self.wake_lease;
-        let rescued = {
+        let (was_holding, rescued) = {
             let config = &self.port.config;
             let state = &mut self.port.state;
             if let Some(timer) = state.runner.enable_hold_timer.deadline_info() {
@@ -998,7 +1000,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                     let _ = state.runner.enable_hold_timer.retain_active(wake_lease);
                     return Ok(EnableStatus::Holding);
                 }
-                state.runner.enable_hold_timer.take_wake_lease_and_clear()
+                (true, state.runner.enable_hold_timer.take_wake_lease_and_clear())
             } else if let Some(hold_until) =
                 state.runner.disabled_at.map(|at| at + state.error_recovery_duration(config))
                 && hold_until > fasync::BootInstant::now()
@@ -1006,12 +1008,28 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                 self.arm_timer(TimerKind::EnableHold);
                 return Ok(EnableStatus::Holding);
             } else {
-                None
+                (false, None)
             }
         };
 
         let mut turn = self.with_wake_lease(wake_lease.or(rescued.as_ref()));
-        turn.finish_enable_port().await.map(|()| EnableStatus::Complete)
+        let res = if was_holding {
+            turn.finish_enable_port_hold().await
+        } else {
+            turn.finish_enable_port().await
+        };
+        res.map(|()| EnableStatus::Complete)
+    }
+
+    async fn finish_enable_port_hold(&mut self) -> Result<()> {
+        // `enable_hold_timer` was just cleared by `run_timer`, so `abort_turn` can no longer detect
+        // the hold if this future is dropped mid-await; pre-seed `TurnAborted` for
+        // `reconcile_enable_waiters`.
+        self.state().runner.enable_outcome = Some(Err(Error::TurnAborted));
+        let res = self.finish_enable_port().await;
+        self.state().runner.enable_outcome =
+            Some(res.as_ref().map(|&()| ()).map_err(Error::clone_error));
+        res
     }
 
     async fn finish_enable_port(&mut self) -> Result<()> {
@@ -1141,6 +1159,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             }
         }
         if snap.had_enable_hold {
+            self.state().runner.enable_outcome = None;
             let turn_lease = self.wake_lease;
             self.with_wake_lease(snap.enable_lease.as_ref().or(turn_lease))
                 .arm_timer(TimerKind::EnableHold);
@@ -1733,6 +1752,9 @@ pub(crate) struct RunnerState {
     /// Whether an `Unattached` transition skipped [`Typec::on_unattached`] because
     /// `ROLE_CONTROL` / `clear_attached` was unsynced and must deliver it on the next resync.
     pub(crate) pending_unattached_notify: bool,
+    /// Outcome recorded when an active `EnableHold` finishes, is cancelled, or is aborted, for
+    /// [`crate::actor::PortActor`] waiter fan-out.
+    pub(crate) enable_outcome: Option<Result<()>>,
     /// Direction of an in-flight committed `on_partner_attached` or `on_partner_detached` callback.
     pub(crate) committed_callback: Option<DebounceDirection>,
     /// Whether an aborted mutating turn left a committed `on_partner_detached` undelivered for the
@@ -1759,6 +1781,7 @@ impl RunnerState {
             disabled_at: None,
             pending_residual_bleed: false,
             pending_unattached_notify: false,
+            enable_outcome: None,
             committed_callback: None,
             detach_pending_after_abort: false,
             turn_aborted: false,
@@ -1862,6 +1885,9 @@ impl PortState {
         let discharge_lease = self.runner.discharge_timer.take_wake_lease_and_clear();
         let had_enable_hold = self.runner.enable_hold_timer.is_active();
         let enable_lease = self.runner.enable_hold_timer.take_wake_lease_and_clear();
+        if had_enable_hold {
+            self.runner.enable_outcome = Some(Err(Error::TurnAborted));
+        }
         let rescued_lease = vsafe0v_lease.or(discharge_lease).or(err_rec_lease).or(debounce_lease);
         ResetSnapshot {
             was_aborted,
@@ -2018,8 +2044,8 @@ impl PortState {
         self.cancel_timer();
     }
 
-    pub(crate) fn clear_enable_hold(&mut self) {
-        self.runner.enable_hold_timer.clear();
+    pub(crate) fn clear_enable_hold(&mut self) -> bool {
+        self.runner.enable_hold_timer.clear()
     }
 
     /// Drops a `discharge_timer` that was running only to bound `AttachWait.SRC` or `TryWait.SRC`
@@ -2123,7 +2149,9 @@ impl PortState {
                 );
             }
             self.runner.turn_aborted = true;
-            self.clear_enable_hold();
+            if self.clear_enable_hold() {
+                self.runner.enable_outcome = Some(Err(Error::TurnAborted));
+            }
             self.runner.clear_timers();
             match self.runner.committed_callback {
                 Some(DebounceDirection::Attach) => {
@@ -2146,6 +2174,7 @@ impl PortState {
         self.runner.turn_busy = false;
         self.runner.clear_timers();
         self.runner.pending_residual_bleed = false;
+        self.runner.enable_outcome = None;
         self.runner.detach_pending_after_abort = false;
     }
 

@@ -58,7 +58,7 @@ impl TestPortView {
 
 /// Test handle wrapping [`PortHandle`] with private state inspection and direct state mutation.
 pub(in crate::tests) struct TestPort<C> {
-    handle: PortHandle<C>,
+    handle: PortHandle<C, crate::Error>,
     test_state: Arc<Mutex<TestPortView>>,
 }
 
@@ -75,7 +75,7 @@ impl<C> fmt::Debug for TestPort<C> {
 }
 
 impl<C> std::ops::Deref for TestPort<C> {
-    type Target = PortHandle<C>;
+    type Target = PortHandle<C, crate::Error>;
 
     fn deref(&self) -> &Self::Target {
         &self.handle

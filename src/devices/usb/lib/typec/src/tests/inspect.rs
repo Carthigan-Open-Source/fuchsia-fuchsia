@@ -265,8 +265,17 @@ async fn test_port_config_and_initial_inspect_schema() {
         enable_failure_count: 0u64,
         reset_recovery_count: 0u64,
         discharge_timeout_count: 0u64,
+        vsafe0v_count: 0u64,
         try_snk_count: 0u64,
         try_snk_sink_count: 0u64,
+        actor: {
+            actor_running: true,
+            active_turn: "none",
+            queued_messages: 0u64,
+            max_turn_duration_ns: 0u64,
+            slow_turn_count: 0u64,
+            irq_count: 0u64,
+        },
     });
 
     assert_eq!(tcpc.role_control(), None);
