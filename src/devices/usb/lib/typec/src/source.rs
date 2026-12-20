@@ -390,7 +390,9 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             let prev_reason = state.with_machine(Machine::retry_held_source_attach);
             if prev_reason.is_some() {
                 state.cancel_timer();
-                let _ = state.cancel_vsafe0v_timer();
+                if state.cancel_vsafe0v_timer() {
+                    state.runner.hw.invalidate_discharge_confirmation();
+                }
             }
             prev_reason
         }) else {

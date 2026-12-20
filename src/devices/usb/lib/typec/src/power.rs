@@ -124,6 +124,15 @@ impl HardwareState {
         matches!(self.vconn, SourceState::Off)
     }
 
+    /// Marks an enabled VBUS discharge as unconfirmed (for example after a `vSafe0V` bounce where
+    /// edge-triggered `ForceDischarge` stopped below `vSafe0V`) so the next arm emits a `0 -> 1`
+    /// edge.
+    pub(crate) fn invalidate_discharge_confirmation(&mut self) {
+        if self.vbus_discharge.is_enabled() {
+            self.vbus_discharge = PowerPathState::Enabled { confirmed: false };
+        }
+    }
+
     pub(crate) fn allows_best_effort_clear_attached(&self, role: RoleControl) -> bool {
         role == RoleControl::FORCE_OPEN && self.is_any_source_enabled()
     }
@@ -911,7 +920,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
 
     /// Arms `DischargeTimeout` while `needs_vsafe0v_bound()` holds, even when hardware discharge
     /// was skipped to protect live partner VBUS.
-    fn arm_vsafe0v_bound(&mut self) {
+    pub(crate) fn arm_vsafe0v_bound(&mut self) {
         if !self.state().machine.needs_vsafe0v_bound() {
             return;
         }
@@ -999,8 +1008,10 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     /// If `is_vbus_present()` sees 5 V partner VBUS after VBUS already dipped to `vSafe0V`,
     /// disarms discharge in `Unattached` or `TryWait.SRC` (re-arming `TryWait.SRC`'s
     /// `DischargeTimeout` bound so level-triggered discharge hardware also removes its load) and
-    /// skips re-arming in `AttachWait.SRC`. An `is_vbus_present()` read error assumes live VBUS
-    /// and skips re-arming so a Source plugging in concurrently is not clamped.
+    /// skips re-arming in `AttachWait.SRC` (so a post-`vSafe0V` jump to 5 V live partner VBUS is
+    /// not clamped with a fresh `0 -> 1` strobe, unlike initial `AttachWait.SRC` entry). An
+    /// `is_vbus_present()` read error assumes live VBUS and skips re-arming so a Source plugging in
+    /// concurrently is not clamped.
     pub(crate) async fn rearm_vbus_discharge_after_bounce(&mut self) {
         if !self.state().can_disarm_vsafe0v() {
             return;
@@ -1022,7 +1033,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         }
         // Edge-triggered `ForceDischarge` hardware stops below `vSafe0V`, so hardware discharge is
         // no longer confirmed active until `write_vbus_discharge(true)` runs again.
-        self.state().runner.hw.vbus_discharge = PowerPathState::Enabled { confirmed: false };
+        self.state().runner.hw.invalidate_discharge_confirmation();
         if let Err(e) = self.set_vbus_discharge(true).await {
             log::warn!("Failed to re-arm VBUS discharge after vSafe0V bounce: {e:?}");
         }

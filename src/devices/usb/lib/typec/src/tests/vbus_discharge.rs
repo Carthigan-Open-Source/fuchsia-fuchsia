@@ -1993,3 +1993,238 @@ fn test_reconcile_hw_arms_discharge_timeout_after_failed_arm_from_unconfirmed_en
     assert!(port.status().vbus_discharge_armed);
     assert!(port.state.runner.discharge_timer.is_active());
 }
+
+/// Verifies that an unattached CC bounce (`SRC_RA_RA -> OPEN`) while a `vSafe0V` debounce timer
+/// is active preserves the remaining elapsed time and wake lease until `on_vsafe0v`, while a
+/// `Safe0V -> Gap` bounce on re-entry cancels the stale `vSafe0V` timer without extending the turn's
+/// wake lease and re-arms VBUS discharge once.
+#[fuchsia::test(logging = false)]
+fn test_unattached_reentry_preserves_active_vsafe0v_debounce() {
+    const VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(50);
+    const HALF_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(25);
+    const REMAINING_DEBOUNCE: zx::BootDuration =
+        zx::BootDuration::from_nanos(VSAFE0V_DEBOUNCE.into_nanos() - HALF_DEBOUNCE.into_nanos());
+
+    // 1. CC bounce while still at `vSafe0V` preserves elapsed countdown and wake lease.
+    let mut h = FakeTimeHarness::new(SNK_CC1, |p| {
+        p.with_vsafe0v_debounce(VSAFE0V_DEBOUNCE).with_discharge_timeout(DEFAULT_DISCHARGE_TIMEOUT)
+    });
+    h.tcpc.set_vbus_level(VbusLevel::Present);
+    h.sync(None).unwrap();
+    h.tcpc.clear_events();
+
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    h.tcpc.set_cc(OPEN);
+    h.vbus_alert(None).unwrap();
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    assert!(!h.tcpc.is_vsafe0v_timer_active());
+
+    let (vsafe0v_lease, vsafe0v_peer) = zx::EventPair::create();
+    h.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    h.vbus_alert(Some(vsafe0v_lease)).unwrap();
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    assert!(h.tcpc.is_vsafe0v_timer_active());
+    assert!(!is_lease_closed(&vsafe0v_peer));
+
+    assert!(!h.advance(HALF_DEBOUNCE));
+    h.tcpc.clear_events();
+    h.cc_alert(SRC_RA_RA, None).unwrap();
+    h.cc_alert(OPEN, None).unwrap();
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    assert!(h.tcpc.is_vsafe0v_timer_active());
+    assert!(!is_lease_closed(&vsafe0v_peer));
+    assert!(h.tcpc.events().is_empty());
+
+    assert!(h.advance(REMAINING_DEBOUNCE));
+    assert!(is_lease_closed(&vsafe0v_peer));
+    assert!(!h.tcpc.is_vbus_discharge_armed());
+    assert!(!h.tcpc.is_vsafe0v_timer_active());
+    assert_eq!(h.tcpc.events(), vec![CallbackEvent::Vsafe0v { lease: true }]);
+
+    // 2. `Safe0V -> Gap` bounce on Unattached re-entry cancels `vSafe0V`, re-arms discharge once,
+    // and does not extend the bounce turn's wake lease onto `discharge_timer`.
+    h.tcpc.set_vbus_level(VbusLevel::Present);
+    h.cc_alert(SNK_CC1, None).unwrap();
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    h.tcpc.set_cc(OPEN);
+    h.vbus_alert(None).unwrap();
+    let (vsafe0v_lease2, vsafe0v_peer2) = zx::EventPair::create();
+    h.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    h.vbus_alert(Some(vsafe0v_lease2)).unwrap();
+    assert!(h.tcpc.is_vsafe0v_timer_active());
+    assert!(!is_lease_closed(&vsafe0v_peer2));
+
+    h.cc_alert(SRC_RA_RA, None).unwrap();
+    h.tcpc.clear_events();
+    h.tcpc.clear_discharge_writes();
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    let (bounce_lease, bounce_peer) = zx::EventPair::create();
+    h.cc_alert(OPEN, Some(bounce_lease)).unwrap();
+    assert!(is_lease_closed(&vsafe0v_peer2));
+    assert!(is_lease_closed(&bounce_peer));
+    assert!(!h.tcpc.is_vsafe0v_timer_active());
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    assert_eq!(h.tcpc.pending_timer(), "discharge_timeout");
+    assert_eq!(h.tcpc.discharge_writes(), vec![true]);
+    assert!(h.tcpc.events().is_empty());
+
+    // 3. `PartnerLive` disarm failure still cancels `vsafe0v_timer` and releases its wake lease.
+    let (vsafe0v_lease3, vsafe0v_peer3) = zx::EventPair::create();
+    h.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    h.vbus_alert(Some(vsafe0v_lease3)).unwrap();
+    assert!(h.tcpc.is_vsafe0v_timer_active());
+    assert!(!is_lease_closed(&vsafe0v_peer3));
+
+    h.cc_alert(SRC_RA_RA, None).unwrap();
+    h.tcpc.set_vbus_level(VbusLevel::Present);
+    h.tcpc.hw().faults.discharge = Fault::Once;
+    h.cc_alert(OPEN, None).unwrap();
+    assert!(is_lease_closed(&vsafe0v_peer3));
+    assert!(!h.tcpc.is_vsafe0v_timer_active());
+    assert_eq!(h.tcpc.pending_timer(), "discharge_timeout");
+    h.cancel_scope();
+    drop(h);
+
+    // 4. `sync_initial_state` arriving after reset recovery with a failed role write while
+    // `vsafe0v_timer` is active uses the same Unattached power path, preserving the active
+    // `vSafe0V` countdown.
+    let mut h_sync = FakeTimeHarness::new(OPEN, |p| p.with_vsafe0v_debounce(VSAFE0V_DEBOUNCE));
+    h_sync.tcpc.set_vbus_level(VbusLevel::Gap);
+    h_sync.sync(None).unwrap();
+    assert!(h_sync.tcpc.is_vbus_discharge_armed());
+
+    h_sync.tcpc.hw().faults.role_write = Fault::Always;
+    assert!(h_sync.recover_from_reset(None).is_err());
+    assert!(h_sync.tcpc.is_vbus_discharge_armed());
+    assert!(!h_sync.tcpc.status().role_control_synced);
+
+    let (sync_lease, sync_peer) = zx::EventPair::create();
+    h_sync.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    assert!(h_sync.vbus_alert(Some(sync_lease)).is_err());
+    assert!(!h_sync.tcpc.status().role_control_synced);
+    assert!(h_sync.tcpc.is_vsafe0v_timer_active());
+    assert!(!is_lease_closed(&sync_peer));
+    assert!(!h_sync.advance(HALF_DEBOUNCE));
+
+    h_sync.tcpc.clear_events();
+    h_sync.tcpc.hw().faults.role_write = Fault::Ok;
+    h_sync.sync(None).unwrap();
+    assert!(h_sync.tcpc.status().role_control_synced);
+    assert!(h_sync.tcpc.is_vbus_discharge_armed());
+    assert!(h_sync.tcpc.is_vsafe0v_timer_active());
+    assert!(!is_lease_closed(&sync_peer));
+    assert!(h_sync.tcpc.events().is_empty());
+
+    assert!(h_sync.advance(REMAINING_DEBOUNCE));
+    assert!(is_lease_closed(&sync_peer));
+    assert!(!h_sync.tcpc.is_vbus_discharge_armed());
+    assert_eq!(h_sync.tcpc.events(), vec![CallbackEvent::Vsafe0v { lease: true }]);
+}
+
+/// Verifies that entering `AttachWait.SRC` while an active `vSafe0V` debounce is running and VBUS
+/// bounced above `vSafe0V` immediately cancels `vsafe0v_timer`, re-strobes `ForceDischarge` on
+/// sub-`vVBUSPresent` residual VBUS, and skips clamping live 5 V partner VBUS while keeping
+/// `DischargeTimeout` armed.
+#[fuchsia::test]
+fn test_attach_wait_src_entry_cancels_vsafe0v_and_rearms_discharge_on_bounce() {
+    const CC_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(100);
+    const VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(50);
+
+    let mut h = FakeTimeHarness::new(OPEN, |p| {
+        p.with_cc_debounce(CC_DEBOUNCE)
+            .with_vsafe0v_debounce(VSAFE0V_DEBOUNCE)
+            .with_discharge_timeout(DEFAULT_DISCHARGE_TIMEOUT)
+    });
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    h.sync(None).unwrap();
+    assert!(h.tcpc.is_vbus_discharge_armed());
+
+    // 1. `Safe0V -> Gap` bounce on entering `AttachWait.SRC` cancels `vsafe0v_timer` and
+    // immediately re-strobes hardware discharge.
+    let (vsafe0v_lease, vsafe0v_peer) = zx::EventPair::create();
+    h.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    h.vbus_alert(Some(vsafe0v_lease)).unwrap();
+    assert!(h.tcpc.is_vsafe0v_timer_active());
+    assert!(!is_lease_closed(&vsafe0v_peer));
+
+    h.tcpc.clear_discharge_writes();
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    let (cc_lease, cc_peer) = zx::EventPair::create();
+    h.cc_alert(SRC_CC1, Some(cc_lease)).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(is_lease_closed(&vsafe0v_peer));
+    assert!(!is_lease_closed(&cc_peer));
+    assert!(!h.tcpc.is_vsafe0v_timer_active());
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    assert!(h.tcpc.hw().hw_discharge_bleeding);
+    assert_eq!(h.tcpc.discharge_writes(), vec![true]);
+
+    // 2. `Safe0V -> Present` live 5 V bounce on entering `AttachWait.SRC` cancels `vsafe0v_timer`,
+    // avoids clamping live VBUS, and keeps `AttachWait.SRC` bounded by `DischargeTimeout` with the
+    // CC alert's wake lease retained.
+    h.cc_alert(OPEN, None).unwrap();
+    let (vsafe0v_lease2, vsafe0v_peer2) = zx::EventPair::create();
+    h.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    h.vbus_alert(Some(vsafe0v_lease2)).unwrap();
+    assert!(h.tcpc.is_vsafe0v_timer_active());
+    assert!(!is_lease_closed(&vsafe0v_peer2));
+
+    h.tcpc.clear_discharge_writes();
+    h.tcpc.set_vbus_level(VbusLevel::Present);
+    let (cc_lease2, cc_peer2) = zx::EventPair::create();
+    h.cc_alert(SRC_CC1, Some(cc_lease2)).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(is_lease_closed(&vsafe0v_peer2));
+    assert!(!is_lease_closed(&cc_peer2));
+    assert!(!h.tcpc.is_vsafe0v_timer_active());
+    assert!(h.tcpc.discharge_writes().is_empty());
+
+    assert!(h.advance(CC_DEBOUNCE));
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert_eq!(h.tcpc.pending_timer(), "discharge_timeout");
+    assert!(is_lease_closed(&cc_peer));
+    assert!(!is_lease_closed(&cc_peer2));
+    h.cancel_scope();
+}
+
+/// Verifies that `retry_source_attach` invalidates the confirmed `vbus_discharge` cache when it
+/// cancels an active `vSafe0V` debounce timer, so a `Safe0V -> Gap` bounce emits a fresh `0 -> 1`
+/// `ForceDischarge` edge before entering `DischargeTimeout`.
+#[fuchsia::test]
+fn test_retry_source_attach_rearms_discharge_after_vsafe0v_bounce() {
+    const CC_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(100);
+    const VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(50);
+
+    let mut h = FakeTimeHarness::new(OPEN, |p| {
+        p.with_cc_debounce(CC_DEBOUNCE)
+            .with_vsafe0v_debounce(VSAFE0V_DEBOUNCE)
+            .with_discharge_timeout(DEFAULT_DISCHARGE_TIMEOUT)
+    });
+    h.sync(None).unwrap();
+
+    h.cc_alert(SRC_CC1, None).unwrap();
+    h.advance_to_expiry(CC_DEBOUNCE);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+
+    // Supply loss while VBUS is in the gap arms `ForceDischarge`, then dipping to `vSafe0V` starts
+    // the `vSafe0V` debounce timer while `vbus_discharge` remains `Enabled { confirmed: true }`.
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    h.source_supply_lost(None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(h.tcpc.is_vbus_discharge_armed());
+
+    h.tcpc.set_vbus_level(VbusLevel::Safe0V);
+    h.vbus_alert(None).unwrap();
+    assert!(h.tcpc.is_vsafe0v_timer_active());
+
+    // VBUS bounces above `vSafe0V` before `vsafe0v_debounce` expires, and `retry_source_attach`
+    // must re-strobe `write_vbus_discharge(true)` (`0 -> 1` edge) rather than skipping it.
+    h.tcpc.clear_discharge_writes();
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    h.retry_source_attach(None).unwrap();
+    assert!(!h.tcpc.is_vsafe0v_timer_active());
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    assert_eq!(h.tcpc.discharge_writes(), vec![true]);
+    assert_eq!(h.tcpc.pending_timer(), "discharge_timeout");
+    h.cancel_scope();
+}
