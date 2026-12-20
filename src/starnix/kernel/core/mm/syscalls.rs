@@ -217,32 +217,6 @@ mod tests {
     use starnix_uapi::{PROT_NONE, PROT_READ, uapi};
 
     #[::fuchsia::test]
-    async fn test_mmap_with_colliding_hint() {
-        spawn_kernel_and_run(async |current_task| {
-            let page_size = *PAGE_SIZE;
-
-            let mapped_address = map_memory(&current_task, UserAddress::default(), page_size);
-            match do_mmap(
-                &current_task,
-                mapped_address,
-                page_size as usize,
-                PROT_READ,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                FdNumber::from_raw(-1),
-                0,
-            ) {
-                Ok(address) => {
-                    assert_ne!(address, mapped_address);
-                }
-                error => {
-                    panic!("mmap with colliding hint failed: {error:?}");
-                }
-            }
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_mmap_with_fixed_collision() {
         spawn_kernel_and_run(async |current_task| {
             let page_size = *PAGE_SIZE;
@@ -290,30 +264,6 @@ mod tests {
                     panic!("mmap with fixed_noreplace collision failed: {result:?}");
                 }
             }
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_mmap_growsdown_requires_private_mapping() {
-        spawn_kernel_and_run(async |current_task| {
-            let page_size = *PAGE_SIZE as usize;
-            let mmap_anonymous = |flags| {
-                do_mmap(
-                    &current_task,
-                    UserAddress::default(),
-                    page_size,
-                    PROT_READ,
-                    flags | MAP_ANONYMOUS,
-                    FdNumber::from_raw(-1),
-                    0,
-                )
-            };
-
-            assert!(mmap_anonymous(MAP_PRIVATE | MAP_GROWSDOWN).is_ok());
-            assert_eq!(mmap_anonymous(MAP_SHARED | MAP_GROWSDOWN), error!(EINVAL));
-            assert_eq!(mmap_anonymous(MAP_SHARED_VALIDATE), error!(EINVAL));
-            assert_eq!(mmap_anonymous(MAP_SHARED_VALIDATE | MAP_GROWSDOWN), error!(EINVAL));
         })
         .await;
     }

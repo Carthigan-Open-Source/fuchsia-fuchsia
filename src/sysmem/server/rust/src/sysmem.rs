@@ -39,6 +39,7 @@ use crate::memory_allocator::{
     SystemRamMemoryAllocator,
 };
 use crate::metrics::{SysmemMetrics, UnusedPageCheckMetricDimensionEvent};
+use crate::oplock::OplockRegistry;
 use crate::protected_ranges::{ProtectedRangesCoreControl, Range};
 use crate::snapshot_annotation::SnapshotAnnotationRegister;
 use crate::usage_pixel_format_cost::UsagePixelFormatCost;
@@ -293,6 +294,8 @@ pub struct Sysmem {
 
     /// Maps the server-end channel koid of each live `BufferCollectionToken` to its `TokenRef`.
     tokens_by_koid: HashMap<zx::Koid, TokenRef>,
+    /// Registry of active and speculative hierarchical subtree constraints oplocks.
+    oplock_registry: Rc<RefCell<OplockRegistry>>,
     /// Bounded ring buffer (at most `MAX_UNFOUND_TOKEN_COUNT` = 8) of recently unfound token
     /// server koids, used to diagnose missing `Sync()` calls when a token is bound before sysmem
     /// has processed its creation.
@@ -508,6 +511,7 @@ impl Sysmem {
             collections_node,
             bti,
             tokens_by_koid: HashMap::new(),
+            oplock_registry: Rc::new(RefCell::new(OplockRegistry::default())),
             unfound_token_koids: VecDeque::new(),
             allocators: HashMap::new(),
             secure_allocators: HashMap::new(),
@@ -1361,6 +1365,8 @@ impl Sysmem {
         for lbc in live_collections {
             LogicalBufferCollection::fail(&lbc);
         }
+        let oplock_registry = Rc::clone(&sysmem.borrow().oplock_registry);
+        OplockRegistry::shutdown(&oplock_registry);
         let (
             old_scope,
             old_vmo_zeroing_pool,
@@ -1651,6 +1657,10 @@ impl SysmemHost for Sysmem {
 
     fn metrics(&mut self) -> &mut SysmemMetrics {
         &mut self.metrics
+    }
+
+    fn oplock_registry(&self) -> &Rc<RefCell<OplockRegistry>> {
+        &self.oplock_registry
     }
 
     // Returns `false` iff secure mem is expected but not yet ready; returns `true` when secure mem
@@ -4259,5 +4269,172 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(diff_resp.vmo_settings_match, Some(false));
+    }
+
+    #[fuchsia::test]
+    #[allow(deprecated)]
+    async fn allocator_v1_and_v2_distinct_oplock_quota_buckets_and_shutdown() {
+        let env = TestSysmem::new();
+        // Per-allocator cap = 1, global cap = 4 so two distinct Allocator connections must NOT
+        // evict each other's oplocks.
+        env.sysmem.borrow_mut().oplock_registry = Rc::new(RefCell::new(OplockRegistry::new(1, 4)));
+
+        async fn learn_raw_oplock_from_token(
+            tok: fsysmem2::BufferCollectionTokenProxy,
+            alloc_v2_for_bind: &fsysmem2::AllocatorProxy,
+            expect_msg: &str,
+        ) -> (fidl::endpoints::ClientEnd<fsysmem2::ConstraintsOplockMarker>, zx::EventPair)
+        {
+            let (op_c, op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+            tok.attach_speculative_oplock(
+                fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                    oplock_request: Some(op_s),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (ep_c, ep_s) = zx::EventPair::create();
+            tok.opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                server_end: Some(ep_s),
+                ..Default::default()
+            })
+            .unwrap();
+            tok.sync().await.unwrap();
+            let (coll_c, coll_s) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
+            alloc_v2_for_bind
+                .bind_shared_collection(fsysmem2::AllocatorBindSharedCollectionRequest {
+                    token: Some(tok.into_client_end().unwrap()),
+                    buffer_collection_request: Some(coll_s),
+                    ..Default::default()
+                })
+                .unwrap();
+            let coll = coll_c.into_proxy();
+            coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(4096),
+                        cpu_domain_supported: Some(true),
+                        ram_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            coll.wait_for_all_buffers_allocated().await.unwrap().expect(expect_msg);
+            (op_c, ep_c)
+        }
+
+        // Helper to learn a minimal raw-buffer oplock on a V2 Allocator connection.
+        async fn learn_v2_raw_oplock(
+            alloc: &fsysmem2::AllocatorProxy,
+        ) -> (fidl::endpoints::ClientEnd<fsysmem2::ConstraintsOplockMarker>, zx::EventPair)
+        {
+            let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            alloc
+                .allocate_shared_collection(fsysmem2::AllocatorAllocateSharedCollectionRequest {
+                    token_request: Some(tok_s),
+                    ..Default::default()
+                })
+                .unwrap();
+            learn_raw_oplock_from_token(tok_c.into_proxy(), alloc, "v2 alloc ok").await
+        }
+
+        // Helper to learn an oplock via a V1 Allocator connection (V1 token accepts V2
+        // AttachSpeculativeOplock via CombinedBufferCollectionToken).
+        async fn learn_v1_raw_oplock(
+            alloc_v1: &fsysmem::AllocatorProxy,
+            alloc_v2_for_bind: &fsysmem2::AllocatorProxy,
+        ) -> (fidl::endpoints::ClientEnd<fsysmem2::ConstraintsOplockMarker>, zx::EventPair)
+        {
+            let (v1_tok_c, v1_tok_s) = create_endpoints::<fsysmem::BufferCollectionTokenMarker>();
+            alloc_v1.allocate_shared_collection(v1_tok_s).unwrap();
+            let v2_tok = fidl::endpoints::ClientEnd::<fsysmem2::BufferCollectionTokenMarker>::new(
+                v1_tok_c.into_channel(),
+            )
+            .into_proxy();
+            learn_raw_oplock_from_token(v2_tok, alloc_v2_for_bind, "v1 alloc ok").await
+        }
+
+        // Two V2 Allocator connections must receive distinct quota buckets.
+        let v2_a = env.connect_v2();
+        let v2_b = env.connect_v2();
+        let (o_v2a, _p_v2a) = learn_v2_raw_oplock(&v2_a).await;
+        let (o_v2b, _p_v2b) = learn_v2_raw_oplock(&v2_b).await;
+        assert_eq!(
+            o_v2a
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        assert_eq!(
+            o_v2b
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+
+        // Two V1 Allocator connections must ALSO receive distinct quota buckets.
+        let v1_a = env.connect_v1();
+        let v1_b = env.connect_v1();
+        let (o_v1a, _p_v1a) = learn_v1_raw_oplock(&v1_a, &v2_a).await;
+        let (o_v1b, _p_v1b) = learn_v1_raw_oplock(&v1_b, &v2_a).await;
+        assert_eq!(
+            o_v1a
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        assert_eq!(
+            o_v1b
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        assert_eq!(env.sysmem.borrow().oplock_registry.borrow().active_oplock_count(), 4);
+
+        // A V2 Allocator opened via ConnectToSysmem2Allocator inherits its parent V1 quota bucket,
+        // so learning an oplock on it evicts o_v1a rather than creating a fresh bucket.
+        let (v2_from_v1a_c, v2_from_v1a_s) =
+            fidl::endpoints::create_proxy::<fsysmem2::AllocatorMarker>();
+        v1_a.connect_to_sysmem2_allocator(v2_from_v1a_s).unwrap();
+        let (o_v2_from_v1a, _p_v2_from_v1a) = learn_v2_raw_oplock(&v2_from_v1a_c).await;
+        assert_eq!(
+            o_v1a
+                .channel()
+                .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+        for ch in [o_v2a.channel(), o_v2b.channel(), o_v1b.channel(), o_v2_from_v1a.channel()] {
+            assert_eq!(
+                ch.wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                    .to_result(),
+                Err(zx::Status::TIMED_OUT)
+            );
+        }
+        assert_eq!(env.sysmem.borrow().oplock_registry.borrow().active_oplock_count(), 4);
+
+        // Sysmem::shutdown() must call OplockRegistry::shutdown() and close all oplocks.
+        Sysmem::shutdown(&env.sysmem);
+        for ch in [o_v2a.channel(), o_v2b.channel(), o_v1b.channel(), o_v2_from_v1a.channel()] {
+            assert_eq!(
+                ch.wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                    .to_result(),
+                Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+            );
+        }
+        assert_eq!(env.sysmem.borrow().oplock_registry.borrow().active_oplock_count(), 0);
+        assert_eq!(env.sysmem.borrow().oplock_registry.borrow().active_koid_count(), 0);
     }
 }

@@ -286,7 +286,7 @@
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
-             revision="3007bca80d2251f9f4f08c49c62c02c9a0308a98"/>
+             revision="97eb60d650669ad9ba84a5d2a23fa83130d18c32"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
              revision="08cf78a72edb46eb528fd9b223105276b4116a44"
@@ -406,7 +406,7 @@
              path="third_party/pigweed/src"
              remote="https://fuchsia.googlesource.com/third_party/pigweed.googlesource.com/pigweed/pigweed"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="27317be563806f89575e21575dfff8909b431666"/>
+             revision="be75297ebbc9fc0e617c4d87b437cb0b7ae99c89"/>
     <project name="third_party/github.com/google/python_portpicker"
              path="third_party/python_portpicker/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/python_portpicker"

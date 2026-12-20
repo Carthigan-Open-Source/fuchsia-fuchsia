@@ -67,45 +67,47 @@ fn charger_watch_options() -> fcharger::WatchOptions {
     }
 }
 
-impl<'a> From<CachedStatus<'a>> for fpower::BatteryInfo {
-    fn from(cached: CachedStatus<'a>) -> Self {
-        let mut info = match cached.battery {
-            Some(battery) => battery_status_to_battery_info(battery),
-            None => fpower::BatteryInfo {
-                status: Some(fpower::BatteryStatus::NotAvailable),
-                charge_status: Some(fpower::ChargeStatus::Unknown),
-                charge_source: Some(fpower::ChargeSource::Unknown),
-                timestamp: Some(zx::BootInstant::get().into_nanos()),
-                ..Default::default()
-            },
-        };
+fn cached_to_battery_info(
+    cached: CachedStatus<'_>,
+    full_soc_threshold_percent: u8,
+) -> fpower::BatteryInfo {
+    let mut info = match cached.battery {
+        Some(battery) => battery_status_to_battery_info(battery),
+        None => fpower::BatteryInfo {
+            status: Some(fpower::BatteryStatus::NotAvailable),
+            charge_status: Some(fpower::ChargeStatus::Unknown),
+            charge_source: Some(fpower::ChargeSource::Unknown),
+            timestamp: Some(zx::BootInstant::get().into_nanos()),
+            ..Default::default()
+        },
+    };
 
-        if let Some(charger) = cached.charger {
-            let (charge_source, charge_status) = resolve_charger_state(charger, info.level_percent);
-            info.charge_source = Some(charge_source);
-            info.charge_status = Some(charge_status);
-        }
-
-        if cached.battery_spec.is_some() || cached.charger_spec.is_some() {
-            info.battery_spec = Some(fpower::BatterySpec {
-                design_capacity_uah: cached
-                    .battery_spec
-                    .and_then(|s| s.design_capacity_uah)
-                    .map(|v| v.try_into().unwrap_or(i32::MAX)),
-                max_charging_current_ua: cached
-                    .charger_spec
-                    .and_then(|s| s.max_charge_current_ua)
-                    .map(|v| v.try_into().unwrap_or(i32::MAX)),
-                max_charging_voltage_uv: cached
-                    .charger_spec
-                    .and_then(|s| s.max_charge_voltage_uv)
-                    .map(|v| v.try_into().unwrap_or(i32::MAX)),
-                ..Default::default()
-            });
-        }
-
-        info
+    if let Some(charger) = cached.charger {
+        let (charge_source, charge_status) =
+            resolve_charger_state(charger, info.level_percent, full_soc_threshold_percent);
+        info.charge_source = Some(charge_source);
+        info.charge_status = Some(charge_status);
     }
+
+    if cached.battery_spec.is_some() || cached.charger_spec.is_some() {
+        info.battery_spec = Some(fpower::BatterySpec {
+            design_capacity_uah: cached
+                .battery_spec
+                .and_then(|s| s.design_capacity_uah)
+                .map(|v| v.try_into().unwrap_or(i32::MAX)),
+            max_charging_current_ua: cached
+                .charger_spec
+                .and_then(|s| s.max_charge_current_ua)
+                .map(|v| v.try_into().unwrap_or(i32::MAX)),
+            max_charging_voltage_uv: cached
+                .charger_spec
+                .and_then(|s| s.max_charge_voltage_uv)
+                .map(|v| v.try_into().unwrap_or(i32::MAX)),
+            ..Default::default()
+        });
+    }
+
+    info
 }
 
 /// An event from one of the driver watch loops, destined for `BatteryManager::apply_update`.
@@ -250,16 +252,6 @@ fn battery_status_to_battery_info(battery: &fbattery::Status) -> fpower::Battery
     }
 }
 
-/// Minimum raw battery level, in percent, at which charge termination (`ChargePhase::Done`) is
-/// reported as `ChargeStatus::Full`.
-///
-/// Termination only means the charger reached its programmed float voltage and termination
-/// current, which can happen well below a full pack (e.g. a float voltage below the pack's
-/// full-charge voltage, an intermediate step-charging tier, or a charge limit). Reporting `Full`
-/// there would splice the UI level to 100% (see `Polisher::apply_spoofing`), so termination below
-/// this level is reported as `NotCharging` instead.
-const FULL_CHARGE_MIN_LEVEL_PERCENT: f32 = 95.0;
-
 /// Interval at which the battery is sampled while the system is awake. The samples find changes
 /// that the battery driver does not push, such as a level that drifts down below 1%.
 pub(crate) const BATTERY_SAMPLE_INTERVAL: zx::BootDuration = zx::BootDuration::from_seconds(47);
@@ -297,10 +289,15 @@ fn has_user_visible_change(previous: &fpower::BatteryInfo, info: &fpower::Batter
 ///
 /// The charger is the authority on whether external power is attached and whether charging has
 /// terminated, so `Full` is only reported while the charger is online and reports
-/// `ChargePhase::Done`. Losing input power always resolves to `Discharging`.
+/// `ChargePhase::Done` at or above `full_soc_threshold_percent`. Termination only means the charger
+/// reached its programmed float voltage and termination current, which can happen well below a full
+/// pack (e.g. an intermediate step-charging tier or a charge limit); reporting `Full` there would
+/// splice the UI level to 100%, so termination below `full_soc_threshold_percent` resolves to
+/// `NotCharging` instead. Losing input power always resolves to `Discharging`.
 fn resolve_charger_state(
     charger: &fcharger::Status,
     level_percent: Option<f32>,
+    full_soc_threshold_percent: u8,
 ) -> (fpower::ChargeSource, fpower::ChargeStatus) {
     if !charger.online.unwrap_or(false)
         || matches!(
@@ -324,7 +321,8 @@ fn resolve_charger_state(
         match charger.charge_phase {
             // Without a level to compare against, trust the charger's termination.
             Some(fcharger::ChargePhase::Done)
-                if level_percent.is_none_or(|level| level >= FULL_CHARGE_MIN_LEVEL_PERCENT) =>
+                if level_percent
+                    .is_none_or(|level| level >= f32::from(full_soc_threshold_percent)) =>
             {
                 fpower::ChargeStatus::Full
             }
@@ -734,6 +732,7 @@ pub struct BatteryManager {
     /// values untouched.
     simulated_overrides: RefCell<Option<fpower::BatteryInfo>>,
     data_polisher: RefCell<Polisher>,
+    full_soc_threshold_percent: u8,
     info_recorders: BatteryInfoRecorders,
     /// Caches raw battery and charger status and spec and serves them to governors.
     cache: Rc<Cache>,
@@ -803,6 +802,8 @@ impl BatteryManager {
             Subscription::from_charger_driver(None, Some(charger_watch_options())),
         ));
 
+        let full_soc_threshold_percent = battery_manager_config.full_soc_threshold_percent();
+
         BatteryManager {
             cached_battery_info,
             watchers: watchers_rc,
@@ -813,7 +814,8 @@ impl BatteryManager {
             data_polisher: RefCell::new(Polisher::new_with_battery_manager_config(
                 battery_manager_config,
             )),
-            info_recorders: BatteryInfoRecorders::new(recorder_config),
+            full_soc_threshold_percent,
+            info_recorders: BatteryInfoRecorders::new(recorder_config, full_soc_threshold_percent),
             cache,
             last_applied_driver_state: RefCell::new(AppliedDriverState::default()),
             update_sender: sender,
@@ -1055,27 +1057,41 @@ impl BatteryManager {
         let new_charge_status = info.charge_status;
         let recovery_event = self.info_recorders.update(raw_level, new_charge_status);
         self.info_recorders.record_raw_level_on_change(&info);
+        self.info_recorders.record_raw_charge_status_on_change(new_charge_status);
+
+        let old_is_plugged_in = Polisher::is_plugged_in(&self.cached_battery_info.borrow());
+        let new_is_plugged_in = Polisher::is_plugged_in(&info);
+
+        let (mut info, flap_event, full_latched) = {
+            let mut data_polisher = self.data_polisher.borrow_mut();
+            if !old_is_plugged_in && new_is_plugged_in {
+                data_polisher.reset_average_current();
+            }
+            if recovery_event == FaultRecoveryEvent::Recovered {
+                data_polisher.reset_rate_limiter();
+            }
+            let info = data_polisher.polish_info(info);
+            (info, data_polisher.charger_flap_event(), data_polisher.is_full_latched())
+        };
 
         let charger_inspect = self.cache.with_cached(|cached| {
-            // Detect when the charger reports charge termination (`ChargePhase::Done`) while
-            // online and in an active charging mode (not discharging, OTG, or passthrough), but
-            // the raw fuel gauge SOC is still below `FULL_CHARGE_MIN_LEVEL_PERCENT` (95%).
-            // `resolve_charger_state` maps this condition to `ChargeStatus::NotCharging` to
-            // prevent `Polisher` from splicing the UI level to 100%, so we inspect the cached
-            // charger status directly to record the premature termination in Inspect diagnostics.
-            let premature_charge_done = cached.charger.is_some_and(|charger| {
-                charger.online.unwrap_or(false)
-                    && !matches!(
-                        charger.operating_mode,
-                        Some(
-                            fcharger::OperatingMode::Discharging
-                                | fcharger::OperatingMode::Otg
-                                | fcharger::OperatingMode::Passthrough
+            // `ChargePhase::Done` below `full_soc_threshold_percent` raw SOC is premature unless
+            // `Full` is already latched.
+            let premature_charge_done = !full_latched
+                && cached.charger.is_some_and(|charger| {
+                    charger.online.unwrap_or(false)
+                        && !matches!(
+                            charger.operating_mode,
+                            Some(
+                                fcharger::OperatingMode::Discharging
+                                    | fcharger::OperatingMode::Otg
+                                    | fcharger::OperatingMode::Passthrough
+                            )
                         )
-                    )
-                    && charger.charge_phase == Some(fcharger::ChargePhase::Done)
-                    && raw_level.is_some_and(|level| level < FULL_CHARGE_MIN_LEVEL_PERCENT)
-            });
+                        && charger.charge_phase == Some(fcharger::ChargePhase::Done)
+                        && raw_level
+                            .is_some_and(|level| level < f32::from(self.full_soc_threshold_percent))
+                });
             ChargerInspectSnapshot {
                 charge_phase: cached.charger.and_then(|c| c.charge_phase),
                 // Only record `input_current_ua` when the charger status itself was updated;
@@ -1085,23 +1101,9 @@ impl BatteryManager {
                     .flatten(),
                 premature_charge_done,
                 charge_source: inspect_charge_source,
+                raw_charge_status: new_charge_status,
             }
         });
-
-        let old_is_plugged_in = Polisher::is_plugged_in(&self.cached_battery_info.borrow());
-        let new_is_plugged_in = Polisher::is_plugged_in(&info);
-
-        let (mut info, flap_event) = {
-            let mut data_polisher = self.data_polisher.borrow_mut();
-            if !old_is_plugged_in && new_is_plugged_in {
-                data_polisher.reset_average_current();
-            }
-            if recovery_event == FaultRecoveryEvent::Recovered {
-                data_polisher.reset_rate_limiter();
-            }
-            let info = data_polisher.polish_info(info);
-            (info, data_polisher.charger_flap_event())
-        };
 
         let timestamp_ns = *info.timestamp.get_or_insert_with(get_current_time);
 
@@ -1378,7 +1380,7 @@ impl BatteryManager {
             // from `current_ua`, which would emit synthetic transitions during startup ordering or
             // charger FIDL disconnects.
             let has_charger = cached.charger.is_some();
-            let info = fpower::BatteryInfo::from(cached);
+            let info = cached_to_battery_info(cached, self.full_soc_threshold_percent);
             let inspect_charge_source =
                 if has_charger { info.charge_source } else { Some(fpower::ChargeSource::Unknown) };
             (info, inspect_charge_source)
@@ -2412,8 +2414,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_process_battery_info_records_polished_vs_raw() {
-        use diagnostics_assertions::assert_data_tree;
-
         let (_dir, battery_manager) = create_manager();
 
         // Raw level 3.0 should be polished to 0.0 (by InitialScaler)
@@ -2469,8 +2469,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_start_watching_battery_info_driver_disconnected() -> Result<(), Error> {
-        use diagnostics_assertions::assert_data_tree;
-
         let (_dir, battery_manager) = create_manager();
 
         let (proxy, stream) =
@@ -4593,7 +4591,8 @@ mod tests {
     fn test_driver_telemetry_conversion_empty() {
         let telemetry =
             CachedStatus { battery: None, battery_spec: None, charger: None, charger_spec: None };
-        let info: fpower::BatteryInfo = telemetry.into();
+        let info =
+            cached_to_battery_info(telemetry, crate::config::DEFAULT_FULL_SOC_THRESHOLD_PERCENT);
         assert_eq!(info.status, Some(fpower::BatteryStatus::NotAvailable));
         assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Unknown));
         assert_eq!(info.charge_source, Some(fpower::ChargeSource::Unknown));
@@ -4621,7 +4620,8 @@ mod tests {
             charger: Some(&charger),
             charger_spec: None,
         };
-        let info: fpower::BatteryInfo = telemetry.into();
+        let info =
+            cached_to_battery_info(telemetry, crate::config::DEFAULT_FULL_SOC_THRESHOLD_PERCENT);
         assert_eq!(info.status, Some(fpower::BatteryStatus::Ok));
         assert_eq!(info.charge_source, Some(fpower::ChargeSource::Usb));
         assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Full));
@@ -4651,7 +4651,8 @@ mod tests {
             charger: Some(&charger),
             charger_spec: None,
         };
-        let info: fpower::BatteryInfo = telemetry.into();
+        let info =
+            cached_to_battery_info(telemetry, crate::config::DEFAULT_FULL_SOC_THRESHOLD_PERCENT);
         assert_eq!(info.charge_source, Some(fpower::ChargeSource::Usb));
         assert_eq!(info.charge_status, Some(fpower::ChargeStatus::NotCharging));
     }
@@ -4678,18 +4679,182 @@ mod tests {
             charger: Some(&charger),
             charger_spec: None,
         };
-        let info: fpower::BatteryInfo = telemetry.into();
+        let info =
+            cached_to_battery_info(telemetry, crate::config::DEFAULT_FULL_SOC_THRESHOLD_PERCENT);
         assert_eq!(info.status, Some(fpower::BatteryStatus::Ok));
         assert_eq!(info.charge_source, Some(fpower::ChargeSource::None));
         assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Discharging));
     }
 
+    /// Verifies that `BatteryManager` keeps reporting `Full` while the charger rests or tops the
+    /// battery back up after a full charge, and releases `Full` once the charger goes offline.
+    #[fuchsia::test]
+    async fn test_full_charge_latched_until_unplugged() {
+        const DEFAULT_THRESHOLD: f32 = crate::config::DEFAULT_FULL_SOC_THRESHOLD_PERCENT as f32;
+        const TAPER_LEVEL: f32 = 99.0;
+        const FULL_LEVEL: f32 = 100.0;
+        const DONE_DRIFT_LEVEL: f32 = DEFAULT_THRESHOLD - 0.4;
+        const RESTING_LEVEL: f32 = 96.0;
+        const RECHARGE_LEVEL: f32 = DEFAULT_THRESHOLD;
+
+        let (_dir, battery_manager) = create_manager();
+        let battery_status = |level_percent: f32| fbattery::Status {
+            present: Some(true),
+            level_percent: Some(level_percent),
+            ..Default::default()
+        };
+        let charger_status =
+            |mode: fcharger::OperatingMode, phase: fcharger::ChargePhase| fcharger::Status {
+                online: Some(true),
+                source_type: Some(fcharger::SourceType::Usb),
+                operating_mode: Some(mode),
+                charge_phase: Some(phase),
+                ..Default::default()
+            };
+
+        struct Step {
+            charger: fcharger::Status,
+            level: f32,
+            expected_status: fpower::ChargeStatus,
+            expected_ui_level: f32,
+        }
+
+        let steps = [
+            // Charging until the charger terminates a full charge.
+            Step {
+                charger: charger_status(
+                    fcharger::OperatingMode::Charging,
+                    fcharger::ChargePhase::Taper,
+                ),
+                level: TAPER_LEVEL,
+                expected_status: fpower::ChargeStatus::Charging,
+                expected_ui_level: TAPER_LEVEL,
+            },
+            Step {
+                charger: charger_status(
+                    fcharger::OperatingMode::Charging,
+                    fcharger::ChargePhase::Done,
+                ),
+                level: FULL_LEVEL,
+                expected_status: fpower::ChargeStatus::Full,
+                expected_ui_level: FULL_LEVEL,
+            },
+            // Drifting below 95% in `Done` before hardware recharge triggers keeps `Full` and
+            // 100% UI level without counting `premature_charge_done`, while raw status resolves
+            // to `NotCharging`.
+            Step {
+                charger: charger_status(
+                    fcharger::OperatingMode::Charging,
+                    fcharger::ChargePhase::Done,
+                ),
+                level: DONE_DRIFT_LEVEL,
+                expected_status: fpower::ChargeStatus::Full,
+                expected_ui_level: FULL_LEVEL,
+            },
+            // Resting in `Passthrough` and topping back up keep `Full` and 100% UI level.
+            Step {
+                charger: charger_status(
+                    fcharger::OperatingMode::Passthrough,
+                    fcharger::ChargePhase::None,
+                ),
+                level: RESTING_LEVEL,
+                expected_status: fpower::ChargeStatus::Full,
+                expected_ui_level: FULL_LEVEL,
+            },
+            Step {
+                charger: charger_status(
+                    fcharger::OperatingMode::Charging,
+                    fcharger::ChargePhase::Fast,
+                ),
+                level: RECHARGE_LEVEL,
+                expected_status: fpower::ChargeStatus::Full,
+                expected_ui_level: FULL_LEVEL,
+            },
+            // Unplugging releases the latch (the UI holds 100% across `ssoc_delta` on the
+            // discharge curve), so replugging reports `Charging`.
+            Step {
+                charger: fcharger::Status { online: Some(false), ..Default::default() },
+                level: RECHARGE_LEVEL,
+                expected_status: fpower::ChargeStatus::Discharging,
+                expected_ui_level: FULL_LEVEL,
+            },
+            Step {
+                charger: charger_status(
+                    fcharger::OperatingMode::Charging,
+                    fcharger::ChargePhase::Fast,
+                ),
+                level: RECHARGE_LEVEL,
+                expected_status: fpower::ChargeStatus::Charging,
+                expected_ui_level: FULL_LEVEL,
+            },
+        ];
+        connect_unread_battery_driver(&battery_manager);
+        let (charger_proxy, _) = fidl::endpoints::create_proxy::<fcharger::ChargerMarker>();
+        battery_manager.cache.charger_connected(
+            None,
+            Subscription::from_driver(None, None, None),
+            charger_proxy,
+        );
+        for Step { charger, level, expected_status, expected_ui_level } in steps {
+            battery_manager.cache.publish_battery(&battery_status(level), None);
+            assert!(
+                battery_manager
+                    .apply_update(DriverUpdate::ChargerStatus { status: charger, wake_lease: None })
+                    .await
+            );
+            let info = battery_manager.get_battery_info_copy();
+            assert_eq!(info.charge_status, Some(expected_status), "at {level}%");
+            assert_eq!(info.level_percent, Some(expected_ui_level), "at {level}%");
+        }
+        assert_data_tree!(inspect::component::inspector(), root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    premature_charge_done_count: 0u64,
+                },
+            },
+            power_observability_state_recorders: contains {
+                raw_charge_status: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    BatteryChargeStatus::Charging as u64,
+                                    BatteryChargeStatus::Full as u64,
+                                    BatteryChargeStatus::NotCharging as u64,
+                                    BatteryChargeStatus::Charging as u64,
+                                    BatteryChargeStatus::Discharging as u64,
+                                    BatteryChargeStatus::Charging as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+                charge_status: contains {
+                    history: contains {
+                        shards: contains {
+                            "0": contains {
+                                values: vec![
+                                    BatteryChargeStatus::Charging as u64,
+                                    BatteryChargeStatus::Full as u64,
+                                    BatteryChargeStatus::Discharging as u64,
+                                    BatteryChargeStatus::Charging as u64,
+                                ],
+                            }
+                        }
+                    }
+                },
+            },
+        });
+    }
+
     #[fuchsia::test]
     fn test_resolve_charger_state_modes() {
+        const THRESHOLD: u8 = crate::config::DEFAULT_FULL_SOC_THRESHOLD_PERCENT;
+
         // Offline -> Discharging, None
         let offline = fcharger::Status { online: Some(false), ..Default::default() };
         assert_eq!(
-            resolve_charger_state(&offline, None),
+            resolve_charger_state(&offline, None, THRESHOLD),
             (fpower::ChargeSource::None, fpower::ChargeStatus::Discharging)
         );
 
@@ -4701,7 +4866,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_charger_state(&discharging, None),
+            resolve_charger_state(&discharging, None, THRESHOLD),
             (fpower::ChargeSource::None, fpower::ChargeStatus::Discharging)
         );
 
@@ -4713,7 +4878,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_charger_state(&otg, None),
+            resolve_charger_state(&otg, None, THRESHOLD),
             (fpower::ChargeSource::None, fpower::ChargeStatus::Discharging)
         );
 
@@ -4725,7 +4890,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_charger_state(&passthrough_ac, None),
+            resolve_charger_state(&passthrough_ac, None, THRESHOLD),
             (fpower::ChargeSource::AcAdapter, fpower::ChargeStatus::NotCharging)
         );
 
@@ -4737,13 +4902,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_charger_state(&charging_usb, None),
+            resolve_charger_state(&charging_usb, None, THRESHOLD),
             (fpower::ChargeSource::Usb, fpower::ChargeStatus::Charging)
         );
 
         // Still charging at a full level -> Charging, Usb (only termination reports Full)
         assert_eq!(
-            resolve_charger_state(&charging_usb, Some(100.0)),
+            resolve_charger_state(&charging_usb, Some(100.0), THRESHOLD),
             (fpower::ChargeSource::Usb, fpower::ChargeStatus::Charging)
         );
 
@@ -4756,26 +4921,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_charger_state(&done_usb, Some(FULL_CHARGE_MIN_LEVEL_PERCENT)),
+            resolve_charger_state(&done_usb, Some(f32::from(THRESHOLD)), THRESHOLD),
             (fpower::ChargeSource::Usb, fpower::ChargeStatus::Full)
         );
 
         // Terminated with no level to compare against -> Full, Usb
         assert_eq!(
-            resolve_charger_state(&done_usb, None),
+            resolve_charger_state(&done_usb, None, THRESHOLD),
             (fpower::ChargeSource::Usb, fpower::ChargeStatus::Full)
         );
 
         // Terminated below the full level -> NotCharging, Usb
         assert_eq!(
-            resolve_charger_state(&done_usb, Some(88.5)),
+            resolve_charger_state(&done_usb, Some(88.5), THRESHOLD),
             (fpower::ChargeSource::Usb, fpower::ChargeStatus::NotCharging)
         );
 
         // Terminated but unplugged -> Discharging, None (Full requires external power)
         let done_offline = fcharger::Status { online: Some(false), ..done_usb.clone() };
         assert_eq!(
-            resolve_charger_state(&done_offline, Some(100.0)),
+            resolve_charger_state(&done_offline, Some(100.0), THRESHOLD),
             (fpower::ChargeSource::None, fpower::ChargeStatus::Discharging)
         );
 
@@ -4787,7 +4952,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_charger_state(&charging_unknown, None),
+            resolve_charger_state(&charging_unknown, None, THRESHOLD),
             (fpower::ChargeSource::Unknown, fpower::ChargeStatus::Charging)
         );
 
@@ -4800,15 +4965,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_charger_state(&online_phase_none, None),
+            resolve_charger_state(&online_phase_none, None, THRESHOLD),
             (fpower::ChargeSource::Usb, fpower::ChargeStatus::NotCharging)
         );
     }
 
     #[fuchsia::test]
     async fn test_battery_manager_inspect_diagnostics_end_to_end() {
-        use diagnostics_assertions::assert_data_tree;
-
         let (_dir, battery_manager) = create_manager();
 
         let battery_spec =
@@ -4851,6 +5014,12 @@ mod tests {
             health: Some(fbattery::HealthStatus::Good),
             ..Default::default()
         };
+        assert!(
+            battery_manager
+                .apply_update(battery_push(&battery_manager, battery_status.clone()))
+                .await
+        );
+        // Repeated updates while remaining in premature Done do not increment again (edge-triggered).
         assert!(battery_manager.apply_update(battery_push(&battery_manager, battery_status)).await);
 
         assert!(battery_manager.apply_update(DriverUpdate::ChargerGone).await);
@@ -5870,5 +6039,82 @@ mod tests {
             is_released(&baton_peer),
             "Charger wake-lease baton should be dropped once PowerSourceWaiter reply completes"
         );
+    }
+
+    /// Verifies that a custom `full_soc_threshold_percent` controls both `ChargeStatus::Full`
+    /// gating on `ChargePhase::Done` and the `premature_charge_done` Inspect anomaly reason.
+    #[fuchsia::test]
+    async fn test_custom_full_soc_threshold_gates_done_and_premature_anomaly() {
+        const CUSTOM_THRESHOLD: u8 = 90;
+        const BELOW_THRESHOLD_SOC: f32 = 89.0;
+        const AT_THRESHOLD_SOC: f32 = 90.0;
+
+        let (_dir, battery_manager) = create_manager_with_config(crate::BatteryManagerConfig {
+            shutdown_offset_percent: 0.0,
+            full_soc_threshold_percent: Some(CUSTOM_THRESHOLD),
+            ..Default::default()
+        });
+        connect_unread_battery_driver(&battery_manager);
+        let (charger_proxy, _) = fidl::endpoints::create_proxy::<fcharger::ChargerMarker>();
+        battery_manager.cache.charger_connected(
+            None,
+            Subscription::from_driver(None, None, None),
+            charger_proxy,
+        );
+
+        let charger_done = fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Usb),
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(fcharger::ChargePhase::Done),
+            ..Default::default()
+        };
+        battery_manager.cache.publish_charger(&charger_done, None);
+
+        // Termination below the custom 90% threshold reports NotCharging and records the anomaly.
+        let low_battery = fbattery::Status {
+            present: Some(true),
+            level_percent: Some(BELOW_THRESHOLD_SOC),
+            current_ua: Some(100),
+            health: Some(fbattery::HealthStatus::Good),
+            ..Default::default()
+        };
+        assert!(battery_manager.apply_update(battery_push(&battery_manager, low_battery)).await);
+        assert_eq!(
+            battery_manager.get_battery_info_copy().charge_status,
+            Some(fpower::ChargeStatus::NotCharging)
+        );
+        assert_data_tree!(inspect::component::inspector(), root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    premature_charge_done_count: 1u64,
+                    last_anomaly_reason: "premature_charge_done_below_90_percent",
+                },
+            },
+        });
+
+        // Termination at 90% (>= custom threshold) resolves to Full with 100% UI and no new anomaly.
+        let at_threshold_battery = fbattery::Status {
+            present: Some(true),
+            level_percent: Some(AT_THRESHOLD_SOC),
+            current_ua: Some(100),
+            health: Some(fbattery::HealthStatus::Good),
+            ..Default::default()
+        };
+        assert!(
+            battery_manager
+                .apply_update(battery_push(&battery_manager, at_threshold_battery))
+                .await
+        );
+        let full_info = battery_manager.get_battery_info_copy();
+        assert_eq!(full_info.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(full_info.level_percent, Some(100.0));
+        assert_data_tree!(inspect::component::inspector(), root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    premature_charge_done_count: 1u64,
+                },
+            },
+        });
     }
 }

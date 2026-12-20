@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
 
-use fidl::endpoints::ServerEnd;
+use fidl::endpoints::{ClientEnd, ServerEnd};
 #[allow(deprecated)]
 use fidl_fuchsia_sysmem as fsysmem;
 use fidl_fuchsia_sysmem2 as fsysmem2;
@@ -471,6 +471,26 @@ pub trait NodeOwner: Sized + 'static {
     fn log_client_info(&self, node_id: Option<NodeId>, msg: &str);
     fn log_client_error(&self, node_id: Option<NodeId>, msg: &str);
     fn log_constraints(&self, node_id: NodeId);
+
+    /// Attaches a speculative constraints oplock to token `node_id`.
+    fn attach_speculative_oplock(
+        &mut self,
+        node_id: NodeId,
+        oplock_request: ServerEnd<fsysmem2::ConstraintsOplockMarker>,
+    );
+
+    /// Opts `node_id` into any speculative constraints oplocks active on it or its ancestors.
+    fn opt_in_to_constraints_oplock(&mut self, node_id: NodeId, server_end: zx::EventPair);
+
+    /// Attaches a previously established cached constraints subtree (`ConstraintsOplock`) onto
+    /// `node_id` on this collection.
+    ///
+    /// Precondition: callers MUST NOT hold `owner.borrow_mut()` when calling this method.
+    fn attach_cached_subtree(
+        owner: &Rc<RefCell<Self>>,
+        node_id: NodeId,
+        oplock: ClientEnd<fsysmem2::ConstraintsOplockMarker>,
+    );
 }
 
 /// Outcome returned by a single FIDL request handler inside a node's stream loop.
@@ -1000,6 +1020,51 @@ pub fn handle_attach_node_tracking_v2<O: NodeOwner>(
             "AttachNodeTracking failed; too many server_end(s)",
         );
     }
+    RequestOutcome::Continue
+}
+
+/// Shared V2 `Node.OptInToConstraintsOplock` handler.
+pub fn handle_opt_in_to_constraints_oplock_v2<O: NodeOwner>(
+    owner: &mut O,
+    node_id: NodeId,
+    server_end: Option<zx::EventPair>,
+    control_handle: &impl fidl::endpoints::ControlHandle,
+) -> RequestOutcome {
+    if is_node_done(owner, node_id) {
+        return fail_sync(
+            owner,
+            node_id,
+            ConnectionVersion::Version2,
+            control_handle,
+            zx::Status::BAD_STATE,
+            "OptInToConstraintsOplock after Release",
+        );
+    }
+    let already_ready = owner
+        .tree()
+        .get(node_id)
+        .is_some_and(|p| p.node_state().ready_for_allocation(p.has_constraints()));
+    if already_ready {
+        return fail_sync(
+            owner,
+            node_id,
+            ConnectionVersion::Version2,
+            control_handle,
+            zx::Status::BAD_STATE,
+            "OptInToConstraintsOplock after ready for allocation",
+        );
+    }
+    let Some(server_end) = server_end else {
+        return fail_sync(
+            owner,
+            node_id,
+            ConnectionVersion::Version2,
+            control_handle,
+            zx::Status::INVALID_ARGS,
+            "OptInToConstraintsOplock requires server_end field set",
+        );
+    };
+    owner.opt_in_to_constraints_oplock(node_id, server_end);
     RequestOutcome::Continue
 }
 

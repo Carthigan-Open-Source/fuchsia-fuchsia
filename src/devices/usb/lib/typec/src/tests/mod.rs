@@ -2,13 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod actor;
 mod attach;
 mod boot_and_accessories;
 mod cc;
 mod concurrency;
 mod disconnect;
 mod enable;
-mod fixture;
+mod engine;
+pub(crate) mod fixture;
 mod inspect;
 mod source;
 mod source_failures;
@@ -19,18 +21,18 @@ mod vbus_discharge;
 mod vconn;
 
 pub(in crate::tests) use crate::port::{
-    DEFAULT_DETECTION_RETRY, DEFAULT_DISCHARGE_TIMEOUT, DEFAULT_T_CC_DEBOUNCE, DEFAULT_T_DRP_TRY,
-    DEFAULT_T_ERROR_RECOVERY, DEFAULT_T_PD_DEBOUNCE, DEFAULT_T_RP_VALUE_CHANGE,
-    DEFAULT_T_SRC_DISCONNECT, DEFAULT_T_TRY_CC_DEBOUNCE, DEFAULT_TRY_SNK_COOLDOWN,
-    DEFAULT_TRY_WAIT_SRC_DEBOUNCE, DEFAULT_VSAFE0V_DEBOUNCE,
+    DEFAULT_DISCHARGE_TIMEOUT, DEFAULT_T_CC_DEBOUNCE, DEFAULT_T_DRP_TRY, DEFAULT_T_ERROR_RECOVERY,
+    DEFAULT_T_PD_DEBOUNCE, DEFAULT_T_RP_VALUE_CHANGE, DEFAULT_T_SRC_DISCONNECT,
+    DEFAULT_T_TRY_CC_DEBOUNCE, DEFAULT_TRY_SNK_COOLDOWN, DEFAULT_TRY_WAIT_SRC_DEBOUNCE,
+    DEFAULT_VSAFE0V_DEBOUNCE,
 };
 pub(in crate::tests) use crate::power::PowerPathState;
 pub(in crate::tests) use crate::state::{HoldReason, Telemetry};
-pub(in crate::tests) use crate::testing::TypecTestExt;
+pub(in crate::tests) use crate::testing::PortTestExt;
 pub(in crate::tests) use crate::*;
 pub(in crate::tests) use anyhow::Result;
 pub(in crate::tests) use assert_matches::assert_matches;
-pub(in crate::tests) use diagnostics_assertions::{AnyProperty, assert_data_tree};
+pub(in crate::tests) use diagnostics_assertions::assert_data_tree;
 pub(in crate::tests) use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 pub(in crate::tests) use fixture::*;
 pub(in crate::tests) use fuchsia_async as fasync;

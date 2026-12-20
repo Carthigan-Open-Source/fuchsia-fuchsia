@@ -564,9 +564,10 @@ async fn run_direct_stop_with_buffered_rx_test() -> Result<()> {
 /// Verifies behavior when server-side Endpoint channels close while UsbFunction stays open:
 /// - Closing alt > 0 endpoints lets SetInterface(iface, 0) finish without hanging and rejects a
 ///   subsequent SetInterface(iface, alt) with PEER_CLOSED, rolling back any alt endpoints.
-/// - Closing all remaining endpoints lets SetConfigured(false) finish without hanging, rejects
-///   SetConfigured(true) with PEER_CLOSED or INTERNAL leaving zero endpoints configured, and lets
-///   realm.destroy() complete cleanly.
+/// - Closing all remaining driver-owned endpoints lets SetConfigured(false) finish without
+///   hanging, rejects SetConfigured(true) with PEER_CLOSED or INTERNAL leaving zero endpoints
+///   configured, and lets realm.destroy() complete cleanly. Drivers that defer endpoint binding to
+///   external clients have no driver-owned Endpoint channels to close and skip those checks.
 async fn run_endpoint_closure_test() -> Result<()> {
     let mock = Arc::new(MockUsbFunction::new());
     let realm = build_driver_realm(mock.clone()).await?;
@@ -602,32 +603,43 @@ async fn run_endpoint_closure_test() -> Result<()> {
     }
 
     let remaining: Vec<u8> = mock.state.lock().endpoints.keys().copied().collect();
-    for ep in remaining {
-        let _ = mock.close_endpoint(ep);
-    }
-    interface_proxy
-        .set_configured(false, fusb_descriptor::UsbSpeed::High)
-        .await?
-        .map_err(zx::Status::err_from_raw)?;
-    assert!(
-        mock.state.lock().configured_endpoints.is_empty(),
-        "Endpoints remained configured after SetConfigured(false) with closed endpoints"
-    );
-    let cfg_err = zx::Status::err_from_raw(
+    if parsed_config.is_adb() {
+        assert!(
+            remaining.is_empty(),
+            "Expected ADB function driver to defer endpoint binding to external clients"
+        );
+    } else {
+        assert!(
+            !remaining.is_empty(),
+            "Expected non-ADB function driver to have driver-owned endpoints to close"
+        );
+        for ep in remaining {
+            let _ = mock.close_endpoint(ep);
+        }
         interface_proxy
-            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .set_configured(false, fusb_descriptor::UsbSpeed::High)
             .await?
-            .expect_err("SetConfigured(true) succeeded after closing all endpoints"),
-    );
-    assert!(
-        matches!(cfg_err, zx::Status::PEER_CLOSED | zx::Status::INTERNAL),
-        "Unexpected SetConfigured(true) error after closing endpoints: {:?}",
-        cfg_err
-    );
-    assert!(
-        mock.state.lock().configured_endpoints.is_empty(),
-        "Endpoints left configured after failed SetConfigured(true) with closed endpoints"
-    );
+            .map_err(zx::Status::err_from_raw)?;
+        assert!(
+            mock.state.lock().configured_endpoints.is_empty(),
+            "Endpoints remained configured after SetConfigured(false) with closed endpoints"
+        );
+        let cfg_err = zx::Status::err_from_raw(
+            interface_proxy
+                .set_configured(true, fusb_descriptor::UsbSpeed::High)
+                .await?
+                .expect_err("SetConfigured(true) succeeded after closing all endpoints"),
+        );
+        assert!(
+            matches!(cfg_err, zx::Status::PEER_CLOSED | zx::Status::INTERNAL),
+            "Unexpected SetConfigured(true) error after closing endpoints: {:?}",
+            cfg_err
+        );
+        assert!(
+            mock.state.lock().configured_endpoints.is_empty(),
+            "Endpoints left configured after failed SetConfigured(true) with closed endpoints"
+        );
+    }
 
     realm.destroy().await?;
     Ok(())

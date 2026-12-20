@@ -26,6 +26,17 @@ SECTIONS {
   .ARM.exidx : { KEEP(*(.ARM.exidx)) }
 
   /*
+   * FatLTO objects carry a .llvm.lto bitcode section alongside native code.
+   * In a relocatable link, the linker treats it as an orphan section and
+   * concatenates all the inputs' bitcode into one invalid section.  Even if
+   * it were valid, it would not reflect the symbol localization and renaming
+   * done to the native code after the hermetic partial link.  So discard it:
+   * outer links (LTO or not) must use the hermetic native code.  This matches
+   * //build/config/lto/fatlto.relocatable.ld.
+   */
+  /DISCARD/ : { *(.llvm.lto) }
+
+  /*
    * All other sections get either GC or "orphan placement", which for -r
    * just means merging of same-named sections.
    */

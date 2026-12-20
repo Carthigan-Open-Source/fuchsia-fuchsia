@@ -165,7 +165,7 @@ enum TrySnkState {
 
 impl HoldReason {
     /// Inspect label.
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::UnsupportedAccessory => "unsupported_accessory",
             Self::AttachFailed => "attach_failed",
@@ -202,7 +202,7 @@ pub(crate) struct Machine {
     pub(crate) cc_status: CcStatus,
     /// Why the port is disabled (`Some` iff the port is `Disabled`), emitted as Inspect
     /// `disabled_reason`.
-    pub(crate) disabled_reason: Option<DisabledReasonLabel>,
+    disabled_reason: Option<DisabledReasonLabel>,
     /// Current connection lifecycle phase; [`Self::typec_state`] projects it onto [`TypecState`].
     phase: Phase,
     /// Whether an `Rp/Rp` Sink Debug Accessory (e.g. SuzyQ) may enter `Attached.SNK`.
@@ -297,7 +297,7 @@ impl Machine {
         }
     }
 
-    /// Returns the active session classification for `set_port_type` and `retry_pending_detection`:
+    /// Returns the active session classification for `set_port_type`:
     /// `None` in `Unattached` or `ErrorRecovery`, `Some(PowerRole::Sink)` for Sink sessions (which
     /// also remain valid on `PortType::Sink`), and `Some(PowerRole::Source)` for all DRP-only
     /// sessions (`AttachWait.SRC`, `Try.SNK`, `TryWait.SRC`, `Attached.SRC`) that `set_port_type`
@@ -381,17 +381,31 @@ impl Machine {
         else {
             return false;
         };
-        vbus_wait_deadline.is_none_or(|deadline| now < deadline)
-            && (cc.looking4connection
-                || (matches!(cc.cc1, CcPinState::Open) && matches!(cc.cc2, CcPinState::Open)))
+        vbus_wait_deadline.is_none_or(|deadline| now < deadline) && cc.is_open_or_searching()
     }
 
-    /// Inspect label for why a partner is held, or `none` if no partner is held.
-    pub(crate) const fn partner_held_reason(&self) -> &'static str {
-        match self.hold_reason() {
-            Some(reason) => reason.as_str(),
-            None => "none",
+    /// Inspect label describing why the port is disabled, if disabled.
+    pub(crate) const fn disabled_reason(&self) -> Option<DisabledReasonLabel> {
+        self.disabled_reason
+    }
+
+    /// Updates [`Self::disabled_reason`] for an already-disabled port.
+    pub(crate) fn relabel_disabled(&mut self, reason: DisabledReasonLabel) {
+        debug_assert!(self.is_disabled());
+        self.disabled_reason = Some(reason);
+    }
+
+    fn count_cancelled_debounce(&mut self) {
+        if self.uncommitted_debounce_direction().is_some() {
+            self.telemetry.debounce_cancelled_count += 1;
         }
+    }
+
+    fn reset_phase_to_unattached_snk(&mut self) {
+        self.cc_status = CcStatus::default();
+        self.consecutive_discharge_timeouts = 0;
+        self.try_snk_state = TrySnkState::Ready;
+        self.set_phase(Phase::Unattached(PowerRole::Sink));
     }
 
     /// Returns `true` when the port is in `Attached.SRC`, `TryWait.SRC` with `SRC.Rd` on one pin,
@@ -525,10 +539,10 @@ impl Machine {
             }
             _ => {}
         }
-        // Only `AttachWait.SNK` (or `record_attached` once `Attached.SNK` succeeds) clears the
-        // counter; keeping it across `Try.SNK` ensures two consecutive `TryWait.SRC` timeouts
-        // still hold an attachable partner (`HoldReason::DischargeTimeout`) if `AttachWait.SRC`
-        // passed at `vSafe0V`.
+        // Entering `AttachWait.SNK` (along with unattached/detach transitions and `record_attached`)
+        // clears the counter; keeping it across `Try.SNK` ensures two consecutive `TryWait.SRC`
+        // timeouts still hold an attachable partner (`HoldReason::DischargeTimeout`) if
+        // `AttachWait.SRC` passed at `vSafe0V`.
         if matches!(next_phase, Phase::AttachWait { role: PowerRole::Sink, .. }) {
             self.consecutive_discharge_timeouts = 0;
         }
@@ -663,9 +677,7 @@ impl Machine {
 
     /// Clears `cc_status` and enters [`Phase::ErrorRecovery`].
     pub(crate) fn enter_error_recovery(&mut self) {
-        if self.uncommitted_debounce_direction().is_some() {
-            self.telemetry.debounce_cancelled_count += 1;
-        }
+        self.count_cancelled_debounce();
         self.cc_status = CcStatus::default();
         self.set_phase(Phase::ErrorRecovery);
     }
@@ -683,9 +695,7 @@ impl Machine {
     /// Holds a Source partner in `AttachWait.SRC` after its session ended for `reason`; returns
     /// whether `Attached.SRC` had an uncommitted `tSRCDisconnect` in flight.
     pub(crate) fn hold_source_partner(&mut self, reason: HoldReason) -> bool {
-        if self.uncommitted_debounce_direction().is_some() {
-            self.telemetry.debounce_cancelled_count += 1;
-        }
+        self.count_cancelled_debounce();
         let (was_disconnecting, committed_cc) = match self.phase {
             Phase::AttachedSrc { cc_status, disconnecting, .. } => (disconnecting, Some(cc_status)),
             _ => (false, None),
@@ -714,10 +724,7 @@ impl Machine {
         else {
             return None;
         };
-        if self.is_disabled()
-            || self.classify(self.cc_status)
-                != Some(ClassifiedPartner { role: PowerRole::Source, attachable: true })
-        {
+        if self.is_disabled() || !self.has_attachable_source_cc() {
             return None;
         }
         self.consecutive_discharge_timeouts = 0;
@@ -773,9 +780,7 @@ impl Machine {
     /// }` or `SinkStage::DebouncingRp*` returns to steady attachment while keeping the committed
     /// `Rp` level; `Unattached` preserves its seed while `AttachWait` resets to `Unattached.SNK`).
     pub(crate) fn cancel_debounce(&mut self) {
-        if self.uncommitted_debounce_direction().is_some() {
-            self.telemetry.debounce_cancelled_count += 1;
-        }
+        self.count_cancelled_debounce();
         match self.phase {
             Phase::AttachedSrc { cc_status, vconn, .. } => {
                 self.cc_status = cc_status;
@@ -793,10 +798,7 @@ impl Machine {
                 self.cc_status = CcStatus::default();
             }
             Phase::AttachWait { .. } | Phase::TrySnk { .. } | Phase::TryWaitSrc { .. } => {
-                self.cc_status = CcStatus::default();
-                self.consecutive_discharge_timeouts = 0;
-                self.try_snk_state = TrySnkState::Ready;
-                self.set_phase(Phase::Unattached(PowerRole::Sink));
+                self.reset_phase_to_unattached_snk();
             }
         }
     }
@@ -834,13 +836,8 @@ impl Machine {
     /// Resets the port to disconnected (`disabled` flag preserved) and cancels any uncommitted
     /// debounce.
     pub(crate) fn reset_to_disconnected(&mut self) {
-        if self.uncommitted_debounce_direction().is_some() {
-            self.telemetry.debounce_cancelled_count += 1;
-        }
-        self.cc_status = CcStatus::default();
-        self.consecutive_discharge_timeouts = 0;
-        self.try_snk_state = TrySnkState::Ready;
-        self.set_phase(Phase::Unattached(PowerRole::Sink));
+        self.count_cancelled_debounce();
+        self.reset_phase_to_unattached_snk();
     }
 
     /// Advances the state machine on `event` by dispatching on the current [`Phase`], ending or
@@ -990,9 +987,7 @@ impl Machine {
                 | Event::DebounceExpired { cc, .. }
                 | Event::VbusChanged { cc, .. },
             ) => {
-                if self.uncommitted_debounce_direction().is_some() {
-                    self.telemetry.debounce_cancelled_count += 1;
-                }
+                self.count_cancelled_debounce();
                 self.enter_attach_wait(WaitOrigin::AttachWait(role), cc, now)
             }
         }
@@ -1094,14 +1089,6 @@ impl Machine {
             rp != prev_cc.rp_on_one_pin() || (rp && !prev_cc.shares_connected_cc_pin(cc));
         let next = |stage| Phase::TrySnk { probed_pin, vbus_wait_deadline, stage };
         match (stage, event) {
-            (TrySnkStage::WaitingDrpTry, Event::DebounceExpired { .. }) => {
-                self.set_phase(next(TrySnkStage::Debouncing { rp }));
-                self.sink_attach_base = None;
-                if rp {
-                    self.note_sink_attach_sample(PowerRole::Sink, cc, cc);
-                }
-                Step::Advanced(None)
-            }
             (
                 TrySnkStage::Debouncing { rp: debounced },
                 Event::DebounceExpired { vbus_ready, .. },
@@ -1112,19 +1099,13 @@ impl Machine {
                     self.set_phase(next(TrySnkStage::WaitingForVbus));
                     Step::Advanced(None)
                 }
-                (false, true)
-                    if cc.looking4connection
-                        || (cc.cc1 == CcPinState::Open && cc.cc2 == CcPinState::Open) =>
-                {
+                (false, true) if cc.is_open_or_searching() => {
                     self.poll_try_snk_vbus_wait(probed_pin, vbus_wait_deadline, now)
                 }
                 (false, _) => self.enter_try_wait_src(now),
             },
             (TrySnkStage::PollingVbusWait, Event::DebounceExpired { vbus_ready, .. }) if !rp => {
-                if vbus_ready
-                    && (cc.looking4connection
-                        || (cc.cc1 == CcPinState::Open && cc.cc2 == CcPinState::Open))
-                {
+                if vbus_ready && cc.is_open_or_searching() {
                     self.poll_try_snk_vbus_wait(probed_pin, vbus_wait_deadline, now)
                 } else {
                     self.enter_try_wait_src(now)
@@ -1144,8 +1125,9 @@ impl Machine {
             (TrySnkStage::WaitingForVbus, Event::VbusChanged { .. }) if rp && !rp_changed => {
                 self.commit_try_snk_sink(prev_cc, cc)
             }
-            // `SNK.Rp` changed: debounce the new sample for `tTryCCDebounce`.
-            (
+            // `tDRPTry` elapsed or `SNK.Rp` changed: (re)start `tTryCCDebounce`.
+            (TrySnkStage::WaitingDrpTry, Event::DebounceExpired { .. })
+            | (
                 TrySnkStage::Debouncing { .. }
                 | TrySnkStage::PollingVbusWait
                 | TrySnkStage::WaitingForVbus,
@@ -1173,6 +1155,14 @@ impl Machine {
         }
     }
 
+    fn restart_try_wait_src_debounce(&mut self, rd_seen: bool, deadline: zx::BootInstant) -> Step {
+        self.set_phase(Phase::TryWaitSrc {
+            stage: TryWaitSrcStage::Debouncing { rd_seen },
+            deadline,
+        });
+        Step::Advanced(None)
+    }
+
     /// `TryWait.SRC`: attaches as a Source once `SRC.Rd` has been on one pin for
     /// `try_wait_src_debounce` (`170ms` default, extending R2.5 §4.5.2.2.13.2's `tTryCCDebounce`
     /// to match `tCCDebounce` so toggling DRP peers are rejected) with VBUS at `vSafe0V` (waiting
@@ -1197,11 +1187,7 @@ impl Machine {
             rd != prev_cc.rd_on_one_pin() || (rd && !prev_cc.shares_connected_cc_pin(cc));
         match (stage, event) {
             (TryWaitSrcStage::Parked, Event::CcChanged(_)) if rd => {
-                self.set_phase(Phase::TryWaitSrc {
-                    stage: TryWaitSrcStage::Debouncing { rd_seen: true },
-                    deadline,
-                });
-                Step::Advanced(None)
+                self.restart_try_wait_src_debounce(true, deadline)
             }
             // `tDRPTry` has already passed, so losing `SRC.Rd` ends the state at once.
             (TryWaitSrcStage::Parked, Event::CcChanged(_)) if !cc.has_rd() => {
@@ -1217,50 +1203,30 @@ impl Machine {
             // `SRC.Rd` moved or disappeared while waiting for `vSafe0V`: resume debouncing
             // (or exit immediately if `tDRPTry` has already passed).
             (TryWaitSrcStage::WaitingForVbus, Event::CcChanged(_) | Event::VbusChanged { .. }) => {
-                self.set_phase(Phase::TryWaitSrc {
-                    stage: TryWaitSrcStage::Debouncing { rd_seen: rd },
-                    deadline,
-                });
-                Step::Advanced(None)
+                self.restart_try_wait_src_debounce(rd, deadline)
             }
             (TryWaitSrcStage::Debouncing { .. }, Event::CcChanged(_)) if !rd_changed => {
                 Step::Absorbed
             }
-            // A new or moved `SRC.Rd` must then stay for a full `try_wait_src_debounce` window.
-            (TryWaitSrcStage::Debouncing { .. }, Event::CcChanged(_)) if rd => {
-                self.set_phase(Phase::TryWaitSrc {
-                    stage: TryWaitSrcStage::Debouncing { rd_seen: true },
-                    deadline,
-                });
-                Step::Advanced(None)
-            }
-            // `SRC.Rd` went away: wait until `tDRPTry` or exit immediately if past `deadline`.
+            // A new, moved, or lost `SRC.Rd` restarts the debounce window until `tDRPTry` elapses.
             (TryWaitSrcStage::Debouncing { .. }, Event::CcChanged(_)) => {
-                self.set_phase(Phase::TryWaitSrc {
-                    stage: TryWaitSrcStage::Debouncing { rd_seen: false },
-                    deadline,
-                });
-                Step::Advanced(None)
+                self.restart_try_wait_src_debounce(rd, deadline)
             }
             (
                 TryWaitSrcStage::Debouncing { rd_seen },
                 Event::DebounceExpired { vbus_ready, .. },
-            ) => {
-                if rd && rd_seen && !rd_changed {
-                    if vbus_ready {
-                        return self.commit_attached(PowerRole::Source, cc);
-                    }
-                    self.set_phase(Phase::TryWaitSrc {
-                        stage: TryWaitSrcStage::WaitingForVbus,
-                        deadline,
-                    });
-                    return Step::Advanced(None);
+            ) if rd && rd_seen && !rd_changed => {
+                if vbus_ready {
+                    return self.commit_attached(PowerRole::Source, cc);
                 }
                 self.set_phase(Phase::TryWaitSrc {
-                    stage: TryWaitSrcStage::Debouncing { rd_seen: rd },
+                    stage: TryWaitSrcStage::WaitingForVbus,
                     deadline,
                 });
                 Step::Advanced(None)
+            }
+            (TryWaitSrcStage::Debouncing { .. }, Event::DebounceExpired { .. }) => {
+                self.restart_try_wait_src_debounce(rd, deadline)
             }
             // `ignores_event` already filters `VbusChanged` outside `WaitingForVbus` and
             // `DebounceExpired` in `WaitingForVbus` / `Parked`.
@@ -1622,14 +1588,6 @@ impl Machine {
                 ))
     }
 
-    /// Returns `true` when the current phase must not keep VBUS discharge armed and is not
-    /// debouncing a disconnect back to `Unattached`.
-    pub(crate) const fn should_retry_failed_disarm(&self) -> bool {
-        !self.is_disabled()
-            && !self.allows_vsafe0v_disarm()
-            && !matches!(self.uncommitted_debounce_direction(), Some(DebounceDirection::Disconnect))
-    }
-
     /// Returns `true` if the current phase permits invoking [`crate::Typec::on_vsafe0v`]
     /// (`Unattached`, including while `Disabled`).
     pub(crate) const fn allows_on_vsafe0v(&self) -> bool {
@@ -1736,14 +1694,6 @@ pub(crate) enum Step {
     Advanced(Option<Effect>),
 }
 
-impl Step {
-    /// Whether this step stayed in the current phase (or only updated Sink `Rp`) rather than
-    /// running `enter_attach_wait`, `attach_partner`, or `EnterUnattached`.
-    pub(crate) const fn is_settled_non_transition(self) -> bool {
-        matches!(self, Self::Absorbed | Self::Advanced(None | Some(Effect::NotifySinkRp(_))))
-    }
-}
-
 /// Runner entry or notification hook emitted by [`Step::Advanced`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
@@ -1783,7 +1733,7 @@ pub(crate) struct Telemetry {
     pub(crate) rp_change_count: u64,
     /// Sink attaches whose sink path or `on_partner_attached` failed, holding the partner.
     pub(crate) sink_attach_failure_count: u64,
-    /// DRP Sink attaches whose `ROLE_CONTROL` commit (`DRP = 0`) failed after retry.
+    /// Sink attaches whose `ROLE_CONTROL` commit (`DRP = 0`) failed.
     pub(crate) sink_role_commit_failure_count: u64,
     /// Source attaches whose `ROLE_CONTROL` commit, discharge disarm, sink path close, VBUS source
     /// enable, or `on_partner_attached` failed, holding the partner.
@@ -1803,8 +1753,7 @@ pub(crate) struct Telemetry {
     pub(crate) disable_failure_count: u64,
     /// Failed `set_enabled(true)` (stopping VBUS source or restoring `ROLE_CONTROL`), active
     /// `ROLE_CONTROL` / `Look4Connection` writes (including `Try.SNK` and `TryWait.SRC`),
-    /// `ErrorRecovery` exit or qualify-error recovery rewrites, reset-recovery rewrites, or
-    /// debounce-timer detection retries.
+    /// `ErrorRecovery` exit or qualify-error recovery rewrites, or reset-recovery rewrites.
     pub(crate) enable_failure_count: u64,
     /// Controller register resets recovered through `recover_from_reset` (incremented once
     /// `FORCE_OPEN` lands when `reset_error_recovery` is enabled, or once `Unattached` detection
@@ -1812,6 +1761,8 @@ pub(crate) struct Telemetry {
     pub(crate) reset_recovery_count: u64,
     /// Times `vSafe0V` did not arrive within the discharge timeout.
     pub(crate) discharge_timeout_count: u64,
+    /// Completed `vSafe0V` disarms that invoked `Typec::on_vsafe0v`.
+    pub(crate) vsafe0v_count: u64,
     /// Entries into `Try.SNK`.
     pub(crate) try_snk_count: u64,
     /// `Try.SNK` entries that ended in `Attached.SNK`.
@@ -1838,6 +1789,7 @@ impl Telemetry {
             enable_failure_count: 0,
             reset_recovery_count: 0,
             discharge_timeout_count: 0,
+            vsafe0v_count: 0,
             try_snk_count: 0,
             try_snk_sink_count: 0,
         }

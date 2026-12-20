@@ -18,6 +18,55 @@ use std::convert::Infallible;
 
 const RECONNECT_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
 
+/// Default top-level `full_soc_threshold_percent` (%) shared between `battery-manager` and
+/// charge governors when omitted from `/config/config.json`.
+pub const DEFAULT_FULL_SOC_THRESHOLD_PERCENT: u8 = 95;
+
+/// Minimum allowed `full_soc_threshold_percent` (%), strictly above `battery-manager`'s 15%
+/// unspoofed floor so its three-point UI curve stays strictly increasing.
+pub const MIN_FULL_SOC_THRESHOLD_PERCENT: u8 = 16;
+
+/// Maximum allowed `full_soc_threshold_percent` (%).
+pub const MAX_FULL_SOC_THRESHOLD_PERCENT: u8 = 100;
+
+const BOOTFS_CONFIG_PATH: &str = "/config/config.json";
+const PKG_CONFIG_PATH: &str = "/pkg/config/config.json";
+
+/// Loads and parses a governor configuration from `/config/config.json`, falling back to
+/// `/pkg/config/config.json` when the bootfs config file is absent.
+pub fn load_product_config<T>(parse: impl FnOnce(&str) -> Result<T>) -> Result<T> {
+    load_product_config_with(
+        BOOTFS_CONFIG_PATH,
+        PKG_CONFIG_PATH,
+        |path| std::fs::read_to_string(path),
+        parse,
+    )
+}
+
+fn load_product_config_with<T>(
+    bootfs_path: &str,
+    pkg_path: &str,
+    read: impl Fn(&str) -> std::io::Result<String>,
+    parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    let (path, content) = match read(bootfs_path) {
+        Ok(content) => (bootfs_path, content),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let content = read(pkg_path).with_context(|| {
+                format!("failed to read governor config from {bootfs_path} ({err}) or {pkg_path}")
+            })?;
+            (pkg_path, content)
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read governor config from {bootfs_path}"));
+        }
+    };
+    let config = parse(&content).with_context(|| format!("invalid governor config in {path}"))?;
+    info!("Loaded governor config from {path}");
+    Ok(config)
+}
+
 /// Combined hardware telemetry snapshot passed to [`Governor::evaluate`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Telemetry {
@@ -141,20 +190,29 @@ pub fn diff_controls(
     (to_set, to_clear)
 }
 
+/// Result of evaluating telemetry and applying any resulting charger control changes.
+#[derive(Debug)]
+struct TelemetryOutcome {
+    evaluation: Evaluation,
+    /// True when a control change was rejected with transient `Error::Io` and will be retried.
+    preserve_sampling: bool,
+}
+
 /// Evaluates `telemetry` and synchronizes the resulting vote with `controller`.
 ///
 /// Fields to set are sent before fields to clear, so that the vote never relaxes before it
 /// restricts. If `SetControl` is rejected, `ClearControl` is skipped so that no field is relaxed
 /// while a new restriction could not be applied. Rejected changes are logged and retried on the
-/// next evaluation, while the session and the votes `controller` holds are kept. `last_accepted`
-/// tracks the vote `controller` accepted. The evaluation is returned even if a change was
-/// rejected, so its sampling still takes effect. Returns `Err` only on FIDL transport failure.
+/// next evaluation, while the session and the votes `controller` holds are kept, and active
+/// sampling is not relaxed after transient `IO` errors until pending control changes succeed.
+/// `last_accepted` tracks the vote `controller` accepted. Returns `Err` only on FIDL transport
+/// failure.
 async fn process_telemetry_event<T: Governor>(
     governor: &mut T,
     telemetry: &Telemetry,
     last_accepted: &mut fcharger::ControlOptions,
     controller: &fcharger::ControllerProxy,
-) -> Result<Evaluation> {
+) -> Result<TelemetryOutcome> {
     let evaluation = governor.evaluate(telemetry);
     let unforwarded = unforwarded_fields(&evaluation.vote);
     if unforwarded != fcharger::ControlOptions::default() {
@@ -164,12 +222,14 @@ async fn process_telemetry_event<T: Governor>(
     }
     let (to_set, to_clear) = diff_controls(last_accepted, &evaluation.vote);
 
+    let mut preserve_sampling = false;
     if to_set != fcharger::ControlOptions::default() {
         match controller.set_control(&to_set).await.context("Controller.SetControl")? {
             Ok(()) => merge_vote(last_accepted, &to_set),
             Err(err) => {
                 warn!("Charger controller rejected SetControl ({to_set:?}): {err:?}");
-                return Ok(evaluation);
+                preserve_sampling = err == fcharger::Error::Io;
+                return Ok(TelemetryOutcome { evaluation, preserve_sampling });
             }
         }
     }
@@ -179,11 +239,12 @@ async fn process_telemetry_event<T: Governor>(
             Ok(()) => clear_vote_fields(last_accepted, &to_clear),
             Err(err) => {
                 warn!("Charger controller rejected ClearControl ({to_clear:?}): {err:?}");
+                preserve_sampling = err == fcharger::Error::Io;
             }
         }
     }
 
-    Ok(evaluation)
+    Ok(TelemetryOutcome { evaluation, preserve_sampling })
 }
 
 /// The periodic battery sampling a governor votes for.
@@ -193,6 +254,19 @@ struct Sampling {
     interval: Option<zx::BootDuration>,
     /// Whether samples wake the system from suspend. Only meaningful with an `interval`.
     wake: bool,
+}
+
+impl Sampling {
+    /// Returns a sampling policy at least as frequent and wake-capable as both `self` and `other`,
+    /// so a pending control retry never relaxes an active sampling schedule.
+    fn keep_at_least(self, other: Self) -> Self {
+        let interval = match (self.interval, other.interval) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let wake = interval.is_some() && (self.wake || other.wake);
+        Self { interval, wake }
+    }
 }
 
 impl From<&Evaluation> for Sampling {
@@ -305,9 +379,11 @@ fn charger_response(
 /// - **No charger**: once `Charger.GetStatus` fails with no charger status known, as on a board
 ///   without a charger driver, the charger is not read again until `Charger.Watch` reports it.
 /// - **Sampling**: `Evaluation::sample_interval` and `Evaluation::wake_for_samples` are voted
-///   through `Battery.ConfigureWatch` whenever they change. Only the battery is sampled: charger
-///   changes in the governor's interest are notified as they happen, whereas battery fields such
-///   as temperature and voltage are only observed by sampling.
+///   through `Battery.ConfigureWatch` whenever they change; while a control change rejected with
+///   transient `Error::Io` awaits retry, active sampling can tighten but is never relaxed
+///   (permanent rejections such as `NOT_SUPPORTED` or `INVALID_ARGS` still let sampling relax).
+///   Only the battery is sampled: charger changes in the governor's interest are notified as they
+///   happen, whereas battery fields such as temperature and voltage are only observed by sampling.
 /// - **Wake leases**: a response's lease is held while the update is handled, then passed to the
 ///   next `Watch` on that connection, which hands it back if it completes immediately and drops it
 ///   if it is parked.
@@ -384,13 +460,15 @@ async fn run_session<T: Governor>(governor: &mut T, session: &Session) -> Result
         if let Some(battery_status) = &latest_battery {
             let telemetry =
                 Telemetry { battery: battery_status.clone(), charger: latest_charger.clone() };
-            let evaluation =
+            let TelemetryOutcome { evaluation, preserve_sampling } =
                 process_telemetry_event(governor, &telemetry, &mut last_accepted, controller)
                     .await?;
             let requested = Sampling::from(&evaluation);
-            if requested != sampling {
-                configure_battery_watch(battery, &interest, requested).await?;
-                sampling = requested;
+            let next_sampling =
+                if preserve_sampling { sampling.keep_at_least(requested) } else { requested };
+            if next_sampling != sampling {
+                configure_battery_watch(battery, &interest, next_sampling).await?;
+                sampling = next_sampling;
             }
         }
 
@@ -815,7 +893,8 @@ mod tests {
         let eval1 =
             process_telemetry_event(&mut gov, &telemetry, &mut last_accepted, &controller_proxy)
                 .await
-                .unwrap();
+                .unwrap()
+                .evaluation;
         assert_eq!(eval1.sample_interval, Some(TEST_SAMPLE_INTERVAL));
         assert_eq!(
             std::mem::take(&mut *calls.lock().unwrap()),
@@ -838,7 +917,8 @@ mod tests {
         let eval3 =
             process_telemetry_event(&mut gov, &telemetry, &mut last_accepted, &controller_proxy)
                 .await
-                .unwrap();
+                .unwrap()
+                .evaluation;
         assert_eq!(eval3.sample_interval, None);
         assert_eq!(
             std::mem::take(&mut *calls.lock().unwrap()),
@@ -2174,5 +2254,260 @@ mod tests {
         assert!(executor.run_until_stalled(&mut run).is_pending());
         assert_eq!(*attempts.borrow(), 2);
         assert!(connected.borrow().is_some());
+    }
+
+    /// Verifies that a rejected `ClearControl` preserves active wake sampling until a retry
+    /// succeeds, then applies the relaxed `sample_interval` and clears wake sampling.
+    #[fuchsia::test]
+    fn test_loop_clear_rejection_preserves_wake_sampling_until_retry_succeeds() {
+        let passthrough_vote = fcharger::ControlOptions {
+            operating_mode: Some(fcharger::OperatingMode::Passthrough),
+            ..Default::default()
+        };
+        let mut h = LoopHarness::new(vec![
+            Evaluation {
+                vote: passthrough_vote.clone(),
+                sample_interval: Some(TEST_SAMPLE_INTERVAL),
+                wake_for_samples: true,
+            },
+            Evaluation::default(),
+        ]);
+        let _pending_charger_watch = h.expect_charger_watch();
+
+        // Step 1: accept Passthrough and arm wake sampling.
+        let watch = h.expect_battery_watch();
+        watch.send(Ok((&battery_status(TEST_VBAT_UV), None))).unwrap();
+        h.answer_no_charger();
+        assert_eq!(h.accept_set_control(), passthrough_vote);
+        let (options, responder) = h.expect_battery_configure_watch();
+        assert_eq!(
+            options,
+            fbattery::WatchOptions {
+                max_interval: Some(TEST_SAMPLE_INTERVAL.into_nanos()),
+                wake_on_max_interval: Some(true),
+                ..Default::default()
+            }
+        );
+        responder.send(Ok(&options)).unwrap();
+
+        // Step 2: ClearControl fails -> active wake sampling must NOT be relaxed.
+        let watch = h.expect_battery_watch();
+        watch.send(Ok((&battery_status(TEST_VBAT_UPDATED_UV), None))).unwrap();
+        let (_, clear_responder) = h.expect_clear_control();
+        clear_responder.send(Err(fcharger::Error::Io)).unwrap();
+        let watch = h.expect_battery_watch();
+        h.assert_no_controller_request();
+
+        // Step 3: retry succeeds -> Battery.ConfigureWatch now clears max_interval and wake.
+        watch.send(Ok((&battery_status(TEST_VBAT_UV), None))).unwrap();
+        let (_, clear_responder) = h.expect_clear_control();
+        clear_responder.send(Ok(())).unwrap();
+        h.accept_sample_interval(None);
+        let _pending_watch = h.expect_battery_watch();
+    }
+
+    /// Verifies that a rejected `SetControl` allows tightening the sampling policy while preventing
+    /// relaxation to a longer interval or non-wake sampling until the vote succeeds.
+    #[fuchsia::test]
+    fn test_loop_set_rejection_tightens_sampling_but_does_not_relax() {
+        let mut h = LoopHarness::new(vec![
+            Evaluation {
+                vote: fcc_vote(TEST_FCC_HIGH_UA),
+                sample_interval: Some(TEST_SAMPLE_INTERVAL),
+                wake_for_samples: true,
+            },
+            Evaluation {
+                vote: fcc_vote(TEST_FCC_LOW_UA),
+                sample_interval: Some(TEST_LONGER_SAMPLE_INTERVAL),
+                wake_for_samples: false,
+            },
+        ]);
+        let _pending_charger_watch = h.expect_charger_watch();
+
+        // Step 1: initial SetControl fails transiently with Error::Io, yet sampling tightens from
+        // None to 5s wake.
+        let watch = h.expect_battery_watch();
+        watch.send(Ok((&battery_status(TEST_VBAT_UV), None))).unwrap();
+        h.answer_no_charger();
+        let (_, set_responder) = h.expect_set_control();
+        set_responder.send(Err(fcharger::Error::Io)).unwrap();
+        let (options, cfg_responder) = h.expect_battery_configure_watch();
+        assert_eq!(
+            options,
+            fbattery::WatchOptions {
+                max_interval: Some(TEST_SAMPLE_INTERVAL.into_nanos()),
+                wake_on_max_interval: Some(true),
+                ..Default::default()
+            }
+        );
+        cfg_responder.send(Ok(&options)).unwrap();
+
+        // Step 2: SetControl to low FCC fails -> stricter 5s wake sampling stays active.
+        let watch = h.expect_battery_watch();
+        watch.send(Ok((&battery_status(TEST_VBAT_UPDATED_UV), None))).unwrap();
+        let (opts, set_responder) = h.expect_set_control();
+        assert_eq!(opts, fcc_vote(TEST_FCC_LOW_UA));
+        set_responder.send(Err(fcharger::Error::Io)).unwrap();
+        let watch = h.expect_battery_watch();
+
+        // Step 3: retry succeeds -> sampling relaxes to the 10s non-wake interval.
+        watch.send(Ok((&battery_status(TEST_VBAT_UV), None))).unwrap();
+        let (opts, set_responder) = h.expect_set_control();
+        assert_eq!(opts, fcc_vote(TEST_FCC_LOW_UA));
+        set_responder.send(Ok(())).unwrap();
+        h.accept_sample_interval(Some(TEST_LONGER_SAMPLE_INTERVAL));
+        let _pending_watch = h.expect_battery_watch();
+    }
+
+    /// Verifies that permanent control rejections (`NOT_SUPPORTED`, `INVALID_ARGS`) allow sampling
+    /// to relax immediately rather than locking wake sampling for the remainder of the session.
+    #[fuchsia::test]
+    fn test_loop_permanent_rejection_still_relaxes_sampling() {
+        let mut h = LoopHarness::new(vec![
+            Evaluation {
+                vote: fcc_vote(TEST_FCC_HIGH_UA),
+                sample_interval: Some(TEST_SAMPLE_INTERVAL),
+                wake_for_samples: true,
+            },
+            Evaluation {
+                vote: fcc_vote(TEST_FCC_LOW_UA),
+                sample_interval: None,
+                wake_for_samples: false,
+            },
+        ]);
+        let _pending_charger_watch = h.expect_charger_watch();
+
+        // Step 1: accept initial FCC vote and arm 5s wake sampling.
+        let watch = h.expect_battery_watch();
+        watch.send(Ok((&battery_status(TEST_VBAT_UV), None))).unwrap();
+        h.answer_no_charger();
+        assert_eq!(h.accept_set_control(), fcc_vote(TEST_FCC_HIGH_UA));
+        let (options, responder) = h.expect_battery_configure_watch();
+        assert_eq!(
+            options,
+            fbattery::WatchOptions {
+                max_interval: Some(TEST_SAMPLE_INTERVAL.into_nanos()),
+                wake_on_max_interval: Some(true),
+                ..Default::default()
+            }
+        );
+        responder.send(Ok(&options)).unwrap();
+
+        // Step 2: permanent NotSupported rejection still relaxes sampling to None immediately.
+        let watch = h.expect_battery_watch();
+        watch.send(Ok((&battery_status(TEST_VBAT_UPDATED_UV), None))).unwrap();
+        let (opts, set_responder) = h.expect_set_control();
+        assert_eq!(opts, fcc_vote(TEST_FCC_LOW_UA));
+        set_responder.send(Err(fcharger::Error::NotSupported)).unwrap();
+        h.accept_sample_interval(None);
+
+        // Step 3: repeated InvalidArgs retry leaves relaxed sampling unchanged without panicking.
+        let watch = h.expect_battery_watch();
+        watch.send(Ok((&battery_status(TEST_VBAT_UV), None))).unwrap();
+        let (opts, set_responder) = h.expect_set_control();
+        assert_eq!(opts, fcc_vote(TEST_FCC_LOW_UA));
+        set_responder.send(Err(fcharger::Error::InvalidArgs)).unwrap();
+        let _pending_watch = h.expect_battery_watch();
+        h.assert_no_battery_request();
+    }
+
+    /// Verifies that `Sampling::keep_at_least` preserves the tighter interval and wake flag across
+    /// active and requested sampling policies.
+    #[fuchsia::test]
+    fn test_sampling_keep_at_least() {
+        let short_wake = Sampling { interval: Some(TEST_SAMPLE_INTERVAL), wake: true };
+        let short_no_wake = Sampling { interval: Some(TEST_SAMPLE_INTERVAL), wake: false };
+        let long_wake = Sampling { interval: Some(TEST_LONGER_SAMPLE_INTERVAL), wake: true };
+        let long_no_wake = Sampling { interval: Some(TEST_LONGER_SAMPLE_INTERVAL), wake: false };
+        let none = Sampling::default();
+
+        assert_eq!(none.keep_at_least(short_wake), short_wake);
+        assert_eq!(short_wake.keep_at_least(none), short_wake);
+        assert_eq!(long_wake.keep_at_least(short_no_wake), short_wake);
+        assert_eq!(short_no_wake.keep_at_least(long_wake), short_wake);
+        assert_eq!(long_no_wake.keep_at_least(short_no_wake), short_no_wake);
+        assert_eq!(none.keep_at_least(none), none);
+    }
+
+    /// Verifies that `load_product_config_with` prefers the bootfs config path without reading
+    /// the package fallback, and falls back to the package path when bootfs is missing.
+    #[fuchsia::test]
+    fn test_load_product_config_prefers_bootfs_and_falls_back_to_pkg() {
+        const BOOTFS_PATH: &str = "/test/bootfs/config.json";
+        const PKG_PATH: &str = "/test/pkg/config.json";
+        const BOOTFS_BODY: &str = "bootfs_body";
+        const PKG_BODY: &str = "pkg_body";
+
+        let loaded = load_product_config_with(
+            BOOTFS_PATH,
+            PKG_PATH,
+            |path| match path {
+                BOOTFS_PATH => Ok(BOOTFS_BODY.to_string()),
+                other => panic!("unexpected read from {other}"),
+            },
+            |body| Ok(body.to_string()),
+        )
+        .expect("bootfs load should succeed");
+        assert_eq!(loaded, BOOTFS_BODY);
+
+        let fallback = load_product_config_with(
+            BOOTFS_PATH,
+            PKG_PATH,
+            |path| match path {
+                BOOTFS_PATH => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                PKG_PATH => Ok(PKG_BODY.to_string()),
+                other => panic!("unexpected read from {other}"),
+            },
+            |body| Ok(body.to_string()),
+        )
+        .expect("pkg fallback should succeed");
+        assert_eq!(fallback, PKG_BODY);
+    }
+
+    /// Verifies that `load_product_config_with` surfaces non-`NotFound` bootfs read errors without
+    /// falling back, names both paths when neither file exists, and wraps parse errors with path.
+    #[fuchsia::test(logging = false)]
+    fn test_load_product_config_errors() {
+        const BOOTFS_PATH: &str = "/test/bootfs/config.json";
+        const PKG_PATH: &str = "/test/pkg/config.json";
+        const PKG_BODY: &str = "bad_body";
+
+        let perm_err = load_product_config_with(
+            BOOTFS_PATH,
+            PKG_PATH,
+            |path| match path {
+                BOOTFS_PATH => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                other => panic!("unexpected fallback read from {other}"),
+            },
+            |_| Ok(()),
+        )
+        .expect_err("permission error should fail immediately");
+        assert!(format!("{perm_err:#}").contains(BOOTFS_PATH));
+
+        let missing_err = load_product_config_with(
+            BOOTFS_PATH,
+            PKG_PATH,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            |_| Ok(()),
+        )
+        .expect_err("missing both configs should fail");
+        let missing_msg = format!("{missing_err:#}");
+        assert!(missing_msg.contains(BOOTFS_PATH));
+        assert!(missing_msg.contains(PKG_PATH));
+
+        let parse_err = load_product_config_with(
+            BOOTFS_PATH,
+            PKG_PATH,
+            |path| match path {
+                BOOTFS_PATH => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                PKG_PATH => Ok(PKG_BODY.to_string()),
+                other => panic!("unexpected read from {other}"),
+            },
+            |_| Err::<(), _>(anyhow!("bad json")),
+        )
+        .expect_err("parse failure should propagate");
+        let parse_msg = format!("{parse_err:#}");
+        assert!(parse_msg.contains(&format!("invalid governor config in {PKG_PATH}")));
+        assert!(parse_msg.contains("bad json"));
     }
 }

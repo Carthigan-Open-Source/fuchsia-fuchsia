@@ -4124,6 +4124,7 @@ mod tests {
                 info.encryption_policy = Some(FscryptNodePolicy {
                     key_identifier: key_id,
                     flags: FscryptPolicyFlags::empty(),
+                    ..Default::default()
                 });
             });
 
@@ -4219,6 +4220,7 @@ mod tests {
                 info.encryption_policy = Some(FscryptNodePolicy {
                     key_identifier: key_id,
                     flags: FscryptPolicyFlags::empty(),
+                    ..Default::default()
                 });
             });
             // Looking up `app_node` under a different parent (`locked_dir2`) must not splice
@@ -6028,6 +6030,7 @@ mod tests {
                 info.encryption_policy = Some(FscryptNodePolicy {
                     key_identifier: key_id,
                     flags: FscryptPolicyFlags::empty(),
+                    ..Default::default()
                 });
             });
             miss(&enc, "absent");
@@ -6313,6 +6316,7 @@ mod tests {
                 info.encryption_policy = Some(FscryptNodePolicy {
                     key_identifier: key_id,
                     flags: FscryptPolicyFlags::empty(),
+                    ..Default::default()
                 });
             });
 
@@ -6395,6 +6399,7 @@ mod tests {
                 info.encryption_policy = Some(FscryptNodePolicy {
                     key_identifier: key_id,
                     flags: FscryptPolicyFlags::empty(),
+                    ..Default::default()
                 });
             });
 
@@ -6468,6 +6473,7 @@ mod tests {
                 info.encryption_policy = Some(FscryptNodePolicy {
                     key_identifier: key_id,
                     flags: FscryptPolicyFlags::empty(),
+                    ..Default::default()
                 });
             });
 
@@ -6601,6 +6607,7 @@ mod tests {
                 info.encryption_policy = Some(FscryptNodePolicy {
                     key_identifier: key_id,
                     flags: FscryptPolicyFlags::empty(),
+                    ..Default::default()
                 });
             });
 
@@ -6690,6 +6697,7 @@ mod tests {
                 info.encryption_policy = Some(FscryptNodePolicy {
                     key_identifier: key_id,
                     flags: FscryptPolicyFlags::empty(),
+                    ..Default::default()
                 });
             });
 

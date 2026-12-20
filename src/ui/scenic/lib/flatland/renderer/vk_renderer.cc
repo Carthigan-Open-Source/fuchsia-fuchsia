@@ -543,6 +543,12 @@ VkRenderer::CreateGpuCollection(GlobalBufferCollectionId collection_id,
     return fit::error(ImportImageError::kCollectionFailed);
   }
 
+  // Opt in to any speculative constraints oplock attached to this token before transferring it to
+  // Vulkan (sysmem validates size-independence before activating the oplock).
+  // TODO(https://fxbug.dev/597767836): Skip opt-in on post-allocation late weak tokens if a hint
+  // is plumbed from RegisterBufferCollection.
+  oplock_participant_.OptIn(token.borrow(), collection_id);
+
   auto vk_collection = SetConstraintsAndCreateVulkanBufferCollection(
       collection_id, std::move(token), BufferCollectionUsage::kClientImage, std::nullopt);
   if (!vk_collection) {

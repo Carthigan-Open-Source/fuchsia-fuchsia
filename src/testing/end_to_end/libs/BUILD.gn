@@ -72,6 +72,7 @@ if (is_host) {
       "//src/testing/end_to_end/mobly_base_tests/*",
       "//src/testing/end_to_end/mobly_controller/*",
       "//src/testing/end_to_end/mobly_driver/*",
+      "//src/testing/end_to_end/tests:*",
     ]
     enable_mypy = true
   }

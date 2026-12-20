@@ -17,7 +17,7 @@ use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, new_pipe_file};
 use crate::vfs::socket::{Socket, SocketFile, SocketHandle, ZxioBackedSocket};
 use crate::vfs::{
-    Anon, AppendLockWriteGuard, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirEntryOps,
+    self, Anon, AppendLockWriteGuard, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirEntryOps,
     DirectoryEntryType, DirentSink, FallocMode, FileHandle, FileObject, FileOps, FileSystem,
     FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeAttrFlags, FsNodeFlags,
     FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, LookupVec, MemoryRegularFile, PosixAcl,
@@ -1016,6 +1016,14 @@ impl<I: SyncIo> BaseNode<I> {
                 info.encryption_policy.map(|p| fio::FscryptPolicy {
                     key_identifier: Some(p.key_identifier),
                     flags: Some(fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits())),
+                    filenames_mode: Some(match p.filenames_mode {
+                        vfs::FscryptFilenamesMode::Aes256Cts => {
+                            fio::FscryptFilenamesMode::Aes256Cts
+                        }
+                        vfs::FscryptFilenamesMode::Aes256Hctr2 => {
+                            fio::FscryptFilenamesMode::Aes256Hctr2
+                        }
+                    }),
                     ..Default::default()
                 })
             } else {
@@ -1685,11 +1693,22 @@ fn update_info_from_fidl(
     if let Some(policy) = &mutable.encryption_policy
         && let Some(key_identifier) = policy.key_identifier
     {
+        let filenames_mode = match policy.filenames_mode {
+            Some(fio::FscryptFilenamesMode::Aes256Hctr2) => vfs::FscryptFilenamesMode::Aes256Hctr2,
+            None | Some(fio::FscryptFilenamesMode::Aes256Cts) => {
+                vfs::FscryptFilenamesMode::Aes256Cts
+            }
+            Some(other) => {
+                log_warn!("unknown fscrypt filenames mode {other:?}; treating as Aes256Cts");
+                vfs::FscryptFilenamesMode::Aes256Cts
+            }
+        };
         info.encryption_policy = Some(crate::vfs::FscryptNodePolicy {
             key_identifier,
             flags: crate::vfs::FscryptPolicyFlags::from_bits_retain(
                 policy.flags.unwrap_or_default().bits(),
             ),
+            filenames_mode,
         });
     }
 }

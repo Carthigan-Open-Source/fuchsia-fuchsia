@@ -22,6 +22,7 @@
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
+#include "src/ui/scenic/lib/flatland/image_import/oplock_participant.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 
 namespace flatland {
@@ -242,6 +243,10 @@ class VkRenderer final : public Renderer {
 
   uint32_t layout_transitions_for_testing_ = 0;
   std::optional<vk::ImageLayout> last_acquire_old_layout_for_testing_;
+
+  // Main-thread-only revocation token for sysmem constraints oplocks (lazily initialized on first
+  // `CreateGpuCollection()` opt-in; closed on `~VkRenderer()`).
+  OplockParticipant oplock_participant_;
 };
 
 }  // namespace flatland

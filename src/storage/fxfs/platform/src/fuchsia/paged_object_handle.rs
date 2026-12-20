@@ -1777,6 +1777,10 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             .await
             .inspect_err(|error| error!(error:?; "Failed to flush in allocate"))?;
 
+        // Reserve all the space the allocation needs before growing the stream size, so that if
+        // there isn't enough space, neither the file size nor its visible contents change.
+        let prepared = self.handle.prepare_allocate(range.clone()).await?;
+
         // Allocate extends the file if the range is beyond the current file size, so update the
         // stream size in that case as well. Unwrap safe as this can't fail if the vmo is in a valid
         // state.
@@ -1787,16 +1791,23 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             // same executor via the kernel. If all executor threads are busy, the reentrant call
             // will queue up behind the blocking set_stream_size() call and never complete.
             // It's worth noting that some of the pages marked dirty as part of this call will be
-            // COW when the request comes in, but will be overwrite after the `allocate()` call
-            // below.
+            // COW when the request comes in, but will be in overwrite mode after the `commit()`
+            // call below.
             self.in_stream_size_update.fetch_add(1, Ordering::Release);
             defer! {
                 self.in_stream_size_update.fetch_sub(1, Ordering::Release);
             }
+            // TODO(https://fxbug.dev/584882970): Use an atomic grow-only stream-size operation
+            // once Zircon provides one; a concurrent `zx::Stream` write between `get_stream_size`
+            // and `set_stream_size` can still be truncated back to `range.end`.
             unblock(move || vmo.set_stream_size(range.end)).await?;
         }
 
-        self.handle.allocate(range).await
+        // If `commit()` fails (e.g. a fatal journal/I/O error, or `NoSpace` if a concurrent writer
+        // bypassing the paged handle increased the work needed), the VMO stream size can be left
+        // ahead of disk. We don't roll it back because concurrent stream writes don't take
+        // `truncate_guard`, so shrinking back could clobber a racing write.
+        prepared.commit().await
     }
 
     /// Gives up the tracked dirty bytes back to the volume and the reservation to the allocator.
@@ -6618,6 +6629,196 @@ mod tests {
             );
             fsck_volume(&fixture.fs(), store_object_id, None).await.expect("fsck failed");
         }
+        fixture.close().await;
+    }
+
+    async fn remount_unencrypted(fixture: TestFixture) -> TestFixture {
+        let device = fixture.close().await;
+        TestFixture::open(
+            device,
+            TestFixtureOptions { encrypted: false, format: false, ..Default::default() },
+        )
+        .await
+    }
+
+    async fn content_size_on_disk(root: &fio::DirectoryProxy) -> u64 {
+        let file = open_file_checked(
+            root,
+            FILE_NAME,
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        let attrs = get_attributes_checked(&file, fio::NodeAttributesQuery::CONTENT_SIZE).await;
+        close_file_checked(file).await;
+        attrs.immutable_attributes.content_size.unwrap()
+    }
+
+    #[fuchsia::test]
+    async fn test_file_allocate_enospc_does_not_extend_size() {
+        let initial_size = 100;
+        let fixture = TestFixture::new_unencrypted().await;
+        let (file, _, _) = open_file_proxy_object_and_stream(&fixture).await;
+        file::write(&file, &vec![0xaa; initial_size as usize]).await.unwrap();
+        file.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+
+        let err = file
+            .allocate(0, 128 * 1024 * 1024, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect_err("allocate beyond disk capacity should fail");
+        assert_eq!(err, zx::Status::NO_SPACE);
+        assert_eq!(
+            get_attributes_checked(&file, fio::NodeAttributesQuery::CONTENT_SIZE)
+                .await
+                .immutable_attributes
+                .content_size
+                .unwrap(),
+            initial_size
+        );
+
+        // A later in-bounds write and sync must not persist an inflated size.
+        file.write_at(&[0xbb], 0).await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        file.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+        close_file_checked(file).await;
+
+        let fixture = remount_unencrypted(fixture).await;
+        assert_eq!(content_size_on_disk(fixture.root()).await, initial_size);
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_file_allocate_multi_batch_metadata_enospc_does_not_extend_size() {
+        let page_bytes = page_size().get();
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(4096, page_bytes as u32)),
+            TestFixtureOptions { encrypted: false, ..Default::default() },
+        )
+        .await;
+        let (target, _, stream) = open_file_proxy_object_and_stream(&fixture).await;
+
+        // Write 260 non-contiguous pages so allocating `0..520` pages requires 260 switches plus
+        // 260 1-page allocations (4 transaction batches total).
+        let holes = 260u64;
+        for i in 0..holes {
+            stream.write_at(zx::StreamWriteOptions::empty(), i * 2 * page_bytes, &[0x55]).unwrap();
+        }
+        drop(stream);
+        target.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+
+        let used_before = query_used_bytes(fixture.root()).await;
+        let initial_attrs = get_attributes_checked(
+            &target,
+            fio::NodeAttributesQuery::CONTENT_SIZE | fio::NodeAttributesQuery::STORAGE_SIZE,
+        )
+        .await;
+        let initial_size = initial_attrs.immutable_attributes.content_size.unwrap();
+        let initial_storage = initial_attrs.immutable_attributes.storage_size.unwrap();
+
+        // Leave space for all 260 allocated pages plus only 2 metadata batches (< 4 required) so
+        // `prepare_allocate()` carves all 260 preallocations and then fails on metadata without
+        // committing any partial batch, leaking space, or growing the file size.
+        let hold = fixture.fs().allocator().reserve_with(None, |limit| {
+            limit.checked_sub(holes * page_bytes + 2 * TRANSACTION_METADATA_MAX_AMOUNT).unwrap()
+        });
+        let err = target
+            .allocate(0, 2 * holes * page_bytes, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect_err("multi-batch allocate without metadata space should fail");
+        assert_eq!(err, zx::Status::NO_SPACE);
+        drop(hold);
+        assert!(query_used_bytes(fixture.root()).await <= used_before);
+
+        let after_fail = get_attributes_checked(
+            &target,
+            fio::NodeAttributesQuery::CONTENT_SIZE | fio::NodeAttributesQuery::STORAGE_SIZE,
+        )
+        .await;
+        assert_eq!(after_fail.immutable_attributes.content_size.unwrap(), initial_size);
+        assert_eq!(after_fail.immutable_attributes.storage_size.unwrap(), initial_storage);
+        close_file_checked(target).await;
+
+        let fixture = remount_unencrypted(fixture).await;
+        assert_eq!(content_size_on_disk(fixture.root()).await, initial_size);
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_file_allocate_unaligned_cow_tail_nearly_full_disk() {
+        let page_bytes = page_size().get();
+        let initial_size = 100u64;
+        let exact_needed = TRANSACTION_METADATA_MAX_AMOUNT
+            + page_bytes
+            + reservation_needed(1, page_size())
+            + SPARE_SIZE;
+
+        let fixture = TestFixture::new_unencrypted().await;
+        let (target, _, _) = open_file_proxy_object_and_stream(&fixture).await;
+        file::write(&target, &vec![0xaa; initial_size as usize]).await.unwrap();
+        target.sync().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
+
+        let initial_storage =
+            get_attributes_checked(&target, fio::NodeAttributesQuery::STORAGE_SIZE)
+                .await
+                .immutable_attributes
+                .storage_size
+                .unwrap();
+
+        // One byte short of the allocation plus dirtying the unaligned CoW tail page:
+        // `prepare_allocate` succeeds, `set_stream_size()` fails with `NO_SPACE`, and dropping
+        // `PreparedAllocation` leaves both size and storage unchanged.
+        let hold = fixture
+            .fs()
+            .allocator()
+            .reserve_with(None, |limit| limit.checked_sub(exact_needed - 1).unwrap());
+        let err = target
+            .allocate(page_bytes, page_bytes, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect_err("allocate without space for CoW tail reservation should fail");
+        assert_eq!(err, zx::Status::NO_SPACE);
+        drop(hold);
+
+        let attrs = get_attributes_checked(
+            &target,
+            fio::NodeAttributesQuery::CONTENT_SIZE | fio::NodeAttributesQuery::STORAGE_SIZE,
+        )
+        .await;
+        assert_eq!(attrs.immutable_attributes.content_size.unwrap(), initial_size);
+        assert_eq!(attrs.immutable_attributes.storage_size.unwrap(), initial_storage);
+
+        // Exact bytes required (zero spare bytes left during `commit()`): succeeds and preserves
+        // data across remount.
+        let hold = fixture
+            .fs()
+            .allocator()
+            .reserve_with(None, |limit| limit.checked_sub(exact_needed).unwrap());
+        target
+            .allocate(page_bytes, page_bytes, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("allocate with space for CoW tail reservation should succeed");
+        drop(hold);
+
+        let mut expected = vec![0u8; (2 * page_bytes) as usize];
+        expected[..initial_size as usize].fill(0xaa);
+        close_file_checked(target).await;
+
+        let fixture = remount_unencrypted(fixture).await;
+        let reopened = open_file_checked(
+            fixture.root(),
+            FILE_NAME,
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        assert_eq!(file::read(&reopened).await.unwrap(), expected);
+        close_file_checked(reopened).await;
         fixture.close().await;
     }
 }

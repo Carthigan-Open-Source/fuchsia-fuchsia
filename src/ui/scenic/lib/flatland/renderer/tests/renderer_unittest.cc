@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/test_base.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <lib/async-testing/test_loop.h>
 #include <lib/async/cpp/executor.h>
@@ -5977,6 +5978,182 @@ TEST(NullRendererGpuSlotTest, RenderSkipsReleasedGpuImageWithoutCounting) {
   EXPECT_THAT(null_counts, ::testing::Each(0u));
   EXPECT_TRUE(valid_image->gpu_image()->WasSampled());
   EXPECT_FALSE(released_while_ready->gpu_image()->WasSampled());
+}
+
+VK_TEST_F(VulkanRendererTest, CreateGpuCollectionOptsInToOplockAndRevokesOnDestroy) {
+  // Runs without a thread-default dispatcher (`async_get_default_dispatcher() == nullptr`),
+  // verifying that `VkRenderer::CreateGpuCollection()` does not require one for oplock opt-in.
+  ASSERT_EQ(async_get_default_dispatcher(), nullptr);
+
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  ASSERT_NE(renderer, nullptr);
+
+  class FakeOplockTokenServer final
+      : public fidl::testing::TestBase<fuchsia_sysmem2::BufferCollectionToken> {
+   public:
+    void NotImplemented_(const std::string& name, fidl::CompleterBase& /*completer*/) override {
+      ADD_FAILURE() << "Unexpected BufferCollectionToken method: " << name;
+    }
+    void handle_unknown_method(
+        fidl::UnknownMethodMetadata<fuchsia_sysmem2::BufferCollectionToken> metadata,
+        fidl::UnknownMethodCompleter::Sync& /*completer*/) override {
+      ADD_FAILURE() << "Unexpected unknown BufferCollectionToken ordinal: "
+                    << metadata.method_ordinal;
+    }
+
+    void OptInToConstraintsOplock(OptInToConstraintsOplockRequest& request,
+                                  OptInToConstraintsOplockCompleter::Sync& /*completer*/) override {
+      ++opt_in_count_;
+      if (auto& server_end = request.server_end();
+          server_end.has_value() && server_end->is_valid()) {
+        peer_ = std::move(*server_end);
+      }
+    }
+
+    size_t opt_in_count() const { return opt_in_count_; }
+    zx::eventpair TakePeer() { return std::move(peer_); }
+
+   private:
+    size_t opt_in_count_ = 0;
+    zx::eventpair peer_;
+  };
+
+  struct HookState {
+    zx::unowned_channel server_channel;
+    bool called = false;
+    bool opt_in_queued_before_vulkan = false;
+  };
+  static HookState* active_hook_state = nullptr;
+
+  struct ScopedCreateBufferCollectionHook {
+    vk::detail::DispatchLoaderDynamic& loader;
+    PFN_vkCreateBufferCollectionFUCHSIA original;
+    ScopedCreateBufferCollectionHook(vk::detail::DispatchLoaderDynamic& l,
+                                     PFN_vkCreateBufferCollectionFUCHSIA replacement)
+        : loader(l), original(l.vkCreateBufferCollectionFUCHSIA) {
+      loader.vkCreateBufferCollectionFUCHSIA = replacement;
+    }
+    ~ScopedCreateBufferCollectionHook() { loader.vkCreateBufferCollectionFUCHSIA = original; }
+  };
+
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  HookState hook_state{.server_channel = server_end.channel().borrow()};
+  {
+    active_hook_state = &hook_state;
+    auto clear_hook_state = fit::defer([] { active_hook_state = nullptr; });
+    auto& dispatch_loader =
+        const_cast<vk::detail::DispatchLoaderDynamic&>(escher->device()->dispatch_loader());
+    ScopedCreateBufferCollectionHook hook(
+        dispatch_loader,
+        [](VkDevice /*device*/, const VkBufferCollectionCreateInfoFUCHSIA* pCreateInfo,
+           const VkAllocationCallbacks* /*pAllocator*/,
+           VkBufferCollectionFUCHSIA* pCollection) -> VkResult {
+          if (active_hook_state != nullptr) {
+            active_hook_state->called = true;
+            active_hook_state->opt_in_queued_before_vulkan =
+                active_hook_state->server_channel->wait_one(
+                    ZX_CHANNEL_READABLE, zx::time::infinite_past(), nullptr) == ZX_OK;
+          }
+          if (pCreateInfo && pCreateInfo->collectionToken != ZX_HANDLE_INVALID) {
+            zx_handle_close(pCreateInfo->collectionToken);
+          }
+          if (pCollection) {
+            *pCollection = VK_NULL_HANDLE;
+          }
+          return VK_ERROR_INITIALIZATION_FAILED;
+        });
+
+    auto result = renderer->CreateGpuCollection(allocation::GenerateUniqueBufferCollectionId(),
+                                                std::move(client_end));
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.error_value(), ImportImageError::kCollectionFailed);
+  }
+
+  ASSERT_TRUE(hook_state.called);
+  EXPECT_TRUE(hook_state.opt_in_queued_before_vulkan);
+
+  async::Loop server_loop(&kAsyncLoopConfigNeverAttachToThread);
+  FakeOplockTokenServer token_server;
+  fidl::ServerBinding<fuchsia_sysmem2::BufferCollectionToken> binding(
+      server_loop.dispatcher(), std::move(server_end), &token_server, fidl::kIgnoreBindingClosure);
+  ASSERT_EQ(server_loop.RunUntilIdle(), ZX_OK);
+
+  EXPECT_EQ(token_server.opt_in_count(), 1u);
+  zx::eventpair peer = token_server.TakePeer();
+  ASSERT_TRUE(peer.is_valid());
+  zx_signals_t observed = 0;
+  EXPECT_EQ(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
+            ZX_ERR_TIMED_OUT);
+
+  // Destroying `VkRenderer` closes its revocation token, signaling `ZX_EVENTPAIR_PEER_CLOSED`.
+  renderer.reset();
+  EXPECT_EQ(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed), ZX_OK);
+  EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
+}
+
+VK_TEST_F(VulkanRendererTest, CreateGpuCollectionActivatesRealSysmemOplockAndRevokesOnDestroy) {
+  // TODO(https://fxbug.dev/598473589): Gate to VirtualGpu (Gfxstream) until sysmem's
+  // `has_extent_dependent_constraints()` supports Lavapipe (`min_bytes_per_row > 0`) and Turnip
+  // (`min_bytes_per_row > 0` + 32-aligned height), and hardware ICD constraints are validated.
+  if (!escher::test::GlobalEscherUsesVirtualGpu()) {
+    GTEST_SKIP() << "Real sysmem oplock activation with VkRenderer currently requires VirtualGpu "
+                    "(Gfxstream); see https://fxbug.dev/598473589.";
+  }
+
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  ASSERT_NE(renderer, nullptr);
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  auto tokens = flatland::SysmemTokens::Create(sysmem_allocator);
+  ASSERT_TRUE(tokens.local_token.is_valid());
+  ASSERT_TRUE(tokens.dup_token.is_valid());
+
+  auto [oplock_client, oplock_server] =
+      fidl::Endpoints<fuchsia_sysmem2::ConstraintsOplock>::Create();
+  {
+    fidl::Arena arena;
+    fidl::OneWayStatus attach_status =
+        fidl::WireCall(tokens.dup_token)
+            ->AttachSpeculativeOplock(
+                fuchsia_sysmem2::wire::BufferCollectionTokenAttachSpeculativeOplockRequest::Builder(
+                    arena)
+                    .oplock_request(std::move(oplock_server))
+                    .Build());
+    ASSERT_TRUE(attach_status.ok()) << attach_status.FormatDescription();
+  }
+
+  auto gpu_col = renderer->CreateGpuCollection(allocation::GenerateUniqueBufferCollectionId(),
+                                               std::move(tokens.dup_token));
+  ASSERT_TRUE(gpu_col.is_ok());
+
+  auto [buffer_usage, memory_constraints] = GetUsageAndMemoryConstraintsForCpuWriteOften();
+  auto collection_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+      sysmem_allocator, std::move(tokens.local_token), /*image_count=*/1, /*width=*/64,
+      /*height=*/64, std::move(buffer_usage), fuchsia_images2::PixelFormat::kR8G8B8A8,
+      std::make_optional(std::move(memory_constraints)),
+      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+  ASSERT_TRUE(collection_ptr.is_valid());
+
+  auto wait_result = collection_ptr->WaitForAllBuffersAllocated();
+  ASSERT_TRUE(wait_result.is_ok()) << wait_result.error_value().FormatDescription();
+
+  // Oplock stays open after allocation succeeds.
+  ASSERT_TRUE(fidl::WireCall(oplock_client)->Sync().ok());
+
+  // Destroying the GpuCollection alone must not revoke VkRenderer's oplock.
+  gpu_col.value().reset();
+  ASSERT_TRUE(fidl::WireCall(oplock_client)->Sync().ok());
+
+  // Destroying VkRenderer closes its revocation eventpair, causing sysmem to close the oplock.
+  renderer.reset();
+  zx_signals_t observed = 0;
+  EXPECT_EQ(
+      oplock_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed),
+      ZX_OK);
+  EXPECT_NE(observed & ZX_CHANNEL_PEER_CLOSED, 0u);
+
+  (void)collection_ptr->Release();
 }
 
 }  // namespace flatland

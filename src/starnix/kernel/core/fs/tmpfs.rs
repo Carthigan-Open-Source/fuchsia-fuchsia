@@ -904,26 +904,6 @@ mod test {
     }
 
     #[::fuchsia::test]
-    async fn test_noswap_rejects_value() {
-        spawn_kernel_and_run(async |current_task| {
-            // `noswap` is a flag-only mount option; passing a value must return EINVAL.
-            let err = match tmp_fs(
-                current_task,
-                FileSystemOptions {
-                    source: Default::default(),
-                    flags: FileSystemFlags::empty().into(),
-                    params: MountParams::parse(b"noswap=1".into()).expect("parsed noswap=1"),
-                },
-            ) {
-                Ok(_) => panic!("expected EINVAL for noswap=1"),
-                Err(e) => e,
-            };
-            assert_eq!(err, errno!(EINVAL));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     fn test_validate_size_option() {
         for valid in [
             "0",
@@ -984,48 +964,6 @@ mod test {
             );
         }
         assert_eq!(validate_size_option(b"\xff".into()), error!(EINVAL));
-    }
-
-    #[::fuchsia::test]
-    async fn test_size_mount_option() {
-        spawn_kernel_and_run(async |current_task| {
-            for valid in [
-                "size=9G",
-                "size=50%",
-                "size=0x1000",
-                "size=01000",
-                "size=G",
-                "size=%",
-                "size=10k%",
-                "size=16E",
-            ] {
-                let result = tmp_fs(
-                    current_task,
-                    FileSystemOptions {
-                        source: Default::default(),
-                        flags: FileSystemFlags::empty().into(),
-                        params: MountParams::parse(valid.into()).expect("parsed mount option"),
-                    },
-                );
-                assert!(result.is_ok(), "expected tmp_fs to accept {valid}");
-            }
-
-            for invalid in ["size", "size=invalid", "size=08", "size=0xk"] {
-                let err = match tmp_fs(
-                    current_task,
-                    FileSystemOptions {
-                        source: Default::default(),
-                        flags: FileSystemFlags::empty().into(),
-                        params: MountParams::parse(invalid.into()).expect("parsed mount option"),
-                    },
-                ) {
-                    Ok(_) => panic!("expected EINVAL for {invalid}"),
-                    Err(err) => err,
-                };
-                assert_eq!(err, errno!(EINVAL), "expected EINVAL for {invalid}");
-            }
-        })
-        .await;
     }
 
     fn sample_posix_acl_bytes() -> Vec<u8> {

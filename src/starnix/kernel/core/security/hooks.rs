@@ -2684,7 +2684,7 @@ mod tests {
         create_task, create_task_with_security_context, spawn_kernel_and_run,
         spawn_kernel_with_features_and_run, spawn_kernel_with_selinux_and_run,
     };
-    use crate::vfs::{FdNumber, Mount, MountInfo, WhatToMount};
+    use crate::vfs::{FdNumber, Mount, MountInfo};
     use linux_uapi::{XATTR_NAME_CAPS, XATTR_NAME_SELINUX};
     use selinux::InitialSid;
     use starnix_uapi::auth::{
@@ -3342,14 +3342,7 @@ mod tests {
             .expect("initial set_xattr(security.selinux)");
             assert_eq!(Some(expected_sid), selinux_hooks::get_cached_sid(node));
 
-            let ro_mount: MountInfo = {
-                let mounts_guard = current_task.kernel().mounts_lock();
-                Some(
-                    Mount::new(&mounts_guard, WhatToMount::Fs(node.fs()), MountpointFlags::RDONLY)
-                        .expect("create read-only mount"),
-                )
-                .into()
-            };
+            let ro_mount: MountInfo = Some(Mount::new(node.fs(), MountpointFlags::RDONLY)).into();
 
             // Privileged task cannot set or remove security.selinux on a read-only mount.
             assert_eq!(

@@ -5,14 +5,15 @@
 //! Source VBUS fault/supply-loss teardown, stuck-source self-disable, `AttachWait.SRC` /
 //! `TryWait.SRC` `vSafe0V` bounding, and `ErrorRecovery`.
 
-use crate::actor::{CcSampleMode, PortActor, TimerKind};
 use crate::cc::{PowerRole, RoleControl};
+use crate::engine::{CcSampleMode, PortTurn};
+use crate::error::{Error, Result};
 use crate::port::TypecState;
-use crate::power::{DesiredHw, RoleSync, RoleTarget, Target};
-use crate::runner::{DetectOpts, STUCK_VBUS_DISABLED_ERR};
+use crate::power::{DesiredHw, RoleTarget};
+use crate::runner::DetectOpts;
 use crate::state::{DebounceTimer, DisabledReasonLabel, HoldReason, Machine, VbusAction};
-use crate::typec::{DisableReason, Typec, TypecExt};
-use anyhow::Result;
+use crate::timer::TimerKind;
+use crate::typec::{DisableReason, PortController, Typec};
 use fuchsia_async as fasync;
 
 /// Snapshot of an active Source session moved into `AttachWait.SRC` (`Held`) for teardown.
@@ -41,12 +42,6 @@ impl StuckSourceDetach {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TeardownPlan {
-    DisabledStuckSource,
-    Active(HeldSourceSession),
-}
-
 /// Why a Source session ends while its partner may still be attached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceTeardown {
@@ -56,7 +51,7 @@ pub(crate) enum SourceTeardown {
     SupplyLost,
 }
 
-/// Why [`PortActor::enter_error_recovery`] was entered (controls log severity).
+/// Why [`PortTurn::enter_error_recovery`] was entered (controls log severity).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErrorRecoveryReason {
     /// VBUS failed to reach `vSafe0V` before `discharge_timeout` / `tBulkDischarge`.
@@ -65,13 +60,15 @@ pub(crate) enum ErrorRecoveryReason {
     PortTypeChange,
     /// Recovery from a controller register reset with `reset_error_recovery` enabled.
     RegisterReset,
+    /// Recovery from an aborted turn with `reset_error_recovery` enabled.
+    AbortedTurn,
 }
 
-impl<T: Typec> PortActor<'_, T> {
+impl<T: PortController + Typec> PortTurn<'_, T> {
     /// Cuts a stuck VBUS or VCONN source while the port is `Disabled`, clearing any remaining
     /// attached state and arming residual VBUS discharge + `vSafe0V` monitoring whenever VBUS was
     /// sourcing and stops (even if VCONN stays stuck).
-    pub(crate) async fn try_cut_stuck_sources_while_disabled(self, context: &str) -> bool {
+    pub(crate) async fn try_cut_stuck_sources_while_disabled(&mut self, context: &str) -> bool {
         debug_assert!(self.is_disabled());
         let had_vbus = self.is_vbus_source_enabled();
         let cut_ok = self.cut_sourced_power(context).await;
@@ -90,8 +87,8 @@ impl<T: Typec> PortActor<'_, T> {
     /// instead of entering `Connected_Invalid`, while a failing bus still drops `Rp`) before
     /// invoking `on_partner_detached`, closes the sink path, starts `vSafe0V` monitoring if needed,
     /// and reports `DisableReason::SourceStuck` through [`Typec::on_port_disabled`]. The port stays
-    /// disabled until [`crate::TypecExt::set_enabled`]`(true)`, alerts, or resets stop sourcing.
-    pub(crate) async fn disable_while_sourcing(self, detach: StuckSourceDetach) {
+    /// disabled until `set_enabled(true)`, alerts, or resets stop sourcing.
+    pub(crate) async fn disable_while_sourcing(&mut self, detach: StuckSourceDetach) {
         let (detached_partner, notify_detach) = match detach {
             StuckSourceDetach::NoPartner => (false, false),
             StuckSourceDetach::AlreadyDetached => (true, false),
@@ -99,10 +96,10 @@ impl<T: Typec> PortActor<'_, T> {
         };
         log::error!("VBUS or VCONN sourcing could not be stopped; disabling the port");
         {
-            let mut state = self.state();
+            let state = self.state();
             state.machine.telemetry.source_stuck_count += 1;
             state.enter_disabled(DisabledReasonLabel::SourceStuck);
-            state.machine.disabled_reason = Some(DisabledReasonLabel::SourceStuck);
+            state.machine.relabel_disabled(DisabledReasonLabel::SourceStuck);
             state.reset_connection();
             state.runner.disabled_at = Some(fasync::BootInstant::now());
         }
@@ -111,24 +108,30 @@ impl<T: Typec> PortActor<'_, T> {
             self.notify_detached().await;
         }
         self.maybe_start_vsafe0v_timer("while sourcing is stuck").await;
-        self.on_port_disabled(DisableReason::SourceStuck { detached_partner }, self.wake_lease)
-            .await;
+        let vbus_source_enabled = self.is_vbus_source_enabled();
+        let vconn_enabled = self.is_vconn_enabled();
+        self.notify_port_disabled(DisableReason::SourceStuck {
+            detached_partner,
+            vbus_source_enabled,
+            vconn_enabled,
+        })
+        .await;
     }
 
     /// Forces `ROLE_CONTROL` open (optionally closing the sink path) and, on failure, marks role
     /// state unsynchronized and increments `disable_failure_count`.
-    async fn force_open_role(self, close_sink: bool, context: &str) -> Result<()> {
+    async fn force_open_role(&mut self, close_sink: bool, context: &str) -> Result<()> {
         let outcome = self
             .reconcile_hw(DesiredHw {
-                role: Some(RoleTarget::BeforePower(Target::retry(RoleControl::FORCE_OPEN))),
-                sink: close_sink.then_some(Target::retry(false)),
+                role: Some(RoleTarget::BeforePower(RoleControl::FORCE_OPEN)),
+                sink: close_sink.then_some(false),
                 ..DesiredHw::default()
             })
             .await;
         if let Some(e) = outcome.role_err {
             log::error!("Failed to force CC open {context}: {e:?}");
-            let mut state = self.state();
-            state.runner.hw.role_sync = RoleSync::ResetUnsynced;
+            let state = self.state();
+            state.runner.hw.role_synced = false;
             state.runner.hw.role_control = None;
             state.machine.telemetry.disable_failure_count += 1;
             return Err(e);
@@ -139,16 +142,14 @@ impl<T: Typec> PortActor<'_, T> {
     /// Bounds an unheld `AttachWait.SRC` or `TryWait.SRC` whose VBUS rose above `vSafe0V` after
     /// entry once `tCCDebounce`, `try_wait_src_debounce`, or `retry_source_attach` sees VBUS not
     /// yet at `vSafe0V`.
-    pub(crate) async fn bound_late_source_wait_vbus(self) {
-        let (should_bound_late_vbus, in_try_wait_src) = {
+    pub(crate) async fn bound_late_source_wait_vbus(&mut self) {
+        let should_bound_late_vbus = {
             let state = self.state();
-            (
-                !state.runner.hw.vbus_discharge.is_enabled()
-                    && !state.runner.discharge_timer.is_active()
-                    && state.machine.needs_vsafe0v_bound(),
-                state.machine.typec_state() == TypecState::TryWaitSrc,
-            )
+            !state.runner.hw.vbus_discharge.is_enabled()
+                && !state.runner.discharge_timer.is_active()
+                && state.machine.needs_vsafe0v_bound()
         };
+        let in_try_wait_src = self.typec_state() == TypecState::TryWaitSrc;
         if !should_bound_late_vbus {
             return;
         }
@@ -162,10 +163,10 @@ impl<T: Typec> PortActor<'_, T> {
     /// Qualifies an unheld `AttachWait.SRC` or `TryWait.SRC` waiting on `vSafe0V` after
     /// `handle_discharge_timeout` observed `vSafe0V` directly and disarmed discharge, recovering to
     /// `Unattached` if a status read fails.
-    pub(crate) async fn qualify_source_at_discharge_timeout(self) {
+    pub(crate) async fn qualify_source_at_discharge_timeout(&mut self) {
         if let Err(e) = self.handle_vbus_change().await {
             let should_recover = {
-                let mut state = self.state();
+                let state = self.state();
                 let still_waiting =
                     state.machine.vbus_action() == VbusAction::QualifyAttach(PowerRole::Source);
                 if still_waiting {
@@ -188,9 +189,9 @@ impl<T: Typec> PortActor<'_, T> {
     /// or `TryWait.SRC`: exits through `ErrorRecovery` on the first consecutive timeout and holds a
     /// Sink partner (`HoldReason::DischargeTimeout`) until unplug on the second (falling back to
     /// `ErrorRecovery` if CC no longer shows an attachable Sink; R2.5 §4.5.2.2.8.2).
-    pub(crate) async fn on_source_wait_vsafe0v_timeout(self) {
-        let hold_partner = {
-            let mut state = self.state();
+    pub(crate) async fn on_source_wait_vsafe0v_timeout(&mut self) {
+        {
+            let state = self.state();
             if !state.machine.needs_vsafe0v_bound() {
                 return;
             }
@@ -198,39 +199,31 @@ impl<T: Typec> PortActor<'_, T> {
                 state.machine.reset_discharge_timeouts();
                 if state.machine.has_attachable_source_cc() {
                     let _ = state.hold_source_partner(HoldReason::DischargeTimeout);
-                    true
-                } else {
-                    false
+                    log::warn!(
+                        "VBUS stayed above vSafe0V after ErrorRecovery; holding partner until unplug"
+                    );
+                    return;
                 }
-            } else {
-                false
             }
-        };
-        if hold_partner {
-            log::warn!(
-                "VBUS stayed above vSafe0V after ErrorRecovery; holding partner until unplug"
-            );
-        } else {
-            let _ = self.enter_error_recovery(false, ErrorRecoveryReason::DischargeTimeout).await;
         }
+        let _ = self.enter_error_recovery(false, ErrorRecoveryReason::DischargeTimeout).await;
     }
 
     /// Starts `ErrorRecovery` (R2.5 §4.5.2.2.2): removes CC terminations and arms non-blocking
     /// [`TimerKind::ErrorRecovery`] for `tErrorRecovery` before entering `Unattached` (keeping any
     /// active residual VBUS discharge running).
     pub(crate) async fn enter_error_recovery(
-        self,
+        &mut self,
         resample: bool,
         reason: ErrorRecoveryReason,
     ) -> Result<()> {
         let error_recovery = {
-            let mut state = self.state();
+            let state = &mut self.port.state;
             if state.machine.is_disabled() {
                 return Ok(());
             }
-            let error_recovery = state.error_recovery_duration(&self.port().config);
+            let error_recovery = state.error_recovery_duration(&self.port.config);
             state.with_machine(Machine::enter_error_recovery);
-            state.clear_detection_pending();
             state.cancel_timer();
             state.clear_unarmed_discharge_timer();
             state.runner.error_recovery_resample = resample;
@@ -245,6 +238,9 @@ impl<T: Typec> PortActor<'_, T> {
             }
             ErrorRecoveryReason::RegisterReset => {
                 log::info!("Entering ErrorRecovery (register reset)");
+            }
+            ErrorRecoveryReason::AbortedTurn => {
+                log::info!("Entering ErrorRecovery (aborted turn)");
             }
         }
         debug_assert!(!self.state().runner.hw.is_any_source_enabled());
@@ -261,28 +257,24 @@ impl<T: Typec> PortActor<'_, T> {
 
     /// Completes `ErrorRecovery` once `tErrorRecovery` elapses: enters `Unattached`, restores
     /// terminations, invokes `on_unattached`, and starts connection detection.
-    pub(crate) async fn finish_error_recovery(self) -> Result<()> {
+    pub(crate) async fn finish_error_recovery(&mut self) -> Result<()> {
         let resample = {
-            let mut state = self.state();
+            let state = self.state();
             if !state.with_machine(Machine::exit_error_recovery) {
                 return Ok(());
             }
             state.clear_vconn_recovery_hold();
             std::mem::take(&mut state.runner.error_recovery_resample)
         };
-        let target = self.state().machine.unattached_role_control();
-        let outcome = self
-            .reconcile_hw(DesiredHw {
-                role: Some(RoleTarget::Unattached(Target::retry(target))),
-                ..DesiredHw::default()
-            })
-            .await;
-        if self.state().runner.hw.role_sync.is_role_synced() {
-            self.on_unattached().await;
+        let outcome = self.present_unattached_role(DesiredHw::default()).await;
+        if self.is_role_control_synced() {
+            self.notify_unattached().await;
+        } else {
+            self.state().runner.pending_unattached_notify = true;
         }
         let res = if let Some(e) = outcome.role_err {
             self.record_detection_failure(true);
-            self.arm_timer(TimerKind::Debounce { allow_recovery: true });
+            self.state().cancel_timer();
             Err(e)
         } else {
             let opts =
@@ -296,9 +288,9 @@ impl<T: Typec> PortActor<'_, T> {
     /// Tears down a Source session (`Attached.SRC`, or for a VBUS fault an active/waiting
     /// `AttachWait.SRC`) and holds the partner in `AttachWait.SRC`; outside one, only handles a
     /// stuck source while disabled.
-    pub(crate) async fn teardown_source_session(self, cause: SourceTeardown) -> Result<()> {
-        let plan = {
-            let mut state = self.state();
+    pub(crate) async fn teardown_source_session(&mut self, cause: SourceTeardown) -> Result<()> {
+        let HeldSourceSession { was_attached, was_disconnecting } = {
+            let state = self.state();
             if state.machine.is_disabled() {
                 if !state.runner.hw.is_source_enabled() {
                     return Ok(());
@@ -306,51 +298,42 @@ impl<T: Typec> PortActor<'_, T> {
                 if cause == SourceTeardown::VbusFault {
                     state.machine.telemetry.vbus_fault_count += 1;
                 }
-                TeardownPlan::DisabledStuckSource
-            } else {
-                let source_session = match cause {
-                    SourceTeardown::VbusFault => state.machine.has_faultable_source_session(),
-                    SourceTeardown::SupplyLost => {
-                        state.machine.typec_state() == TypecState::AttachedSrc
-                    }
-                };
-                if !source_session {
-                    debug_assert!(!state.runner.hw.is_any_source_enabled());
-                    return Ok(());
-                }
-                let telemetry = &mut state.machine.telemetry;
-                let reason = match cause {
-                    SourceTeardown::VbusFault => {
-                        telemetry.vbus_fault_count += 1;
-                        HoldReason::VbusFault
-                    }
-                    SourceTeardown::SupplyLost => {
-                        telemetry.source_supply_lost_count += 1;
-                        HoldReason::SupplyLost
-                    }
-                };
-                TeardownPlan::Active(state.hold_source_partner(reason))
-            }
-        };
-        let HeldSourceSession { was_attached, was_disconnecting } = match plan {
-            TeardownPlan::DisabledStuckSource => {
                 log::warn!("{cause:?} while disabled with sourcing stuck; retrying source cut");
                 if !self
                     .try_cut_stuck_sources_while_disabled("after stuck source cut while disabled")
                     .await
                 {
-                    return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
+                    return Err(Error::SourceStuck);
                 }
                 return Ok(());
             }
-            TeardownPlan::Active(session) => session,
+            let source_session = match cause {
+                SourceTeardown::VbusFault => state.machine.has_faultable_source_session(),
+                SourceTeardown::SupplyLost => state.machine.typec_state().is_sourcing_vbus(),
+            };
+            if !source_session {
+                debug_assert!(!state.runner.hw.is_any_source_enabled());
+                return Ok(());
+            }
+            let telemetry = &mut state.machine.telemetry;
+            let reason = match cause {
+                SourceTeardown::VbusFault => {
+                    telemetry.vbus_fault_count += 1;
+                    HoldReason::VbusFault
+                }
+                SourceTeardown::SupplyLost => {
+                    telemetry.source_supply_lost_count += 1;
+                    HoldReason::SupplyLost
+                }
+            };
+            state.hold_source_partner(reason)
         };
         log::warn!("{cause:?}; tearing down the Source session");
         // Cut VCONN and VBUS before detaching and clearing `AutoDischargeDisconnect`
         // (`EnableVconn = 0` -> `DisableSourceVbus` -> `AutoDischargeDisconnect = 0`, TCPCI Rev
         // 2.0 Ver 1.3 Figure 4-25 p.95).
         if !self.cut_source_and_detach_or_disable(was_attached, "after Source teardown").await {
-            return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
+            return Err(Error::SourceStuck);
         }
         // Best-effort: logs and leaves `needs_clear_attached` set so the next role write retries.
         let _ = self.ensure_attached_cleared().await;
@@ -374,9 +357,9 @@ impl<T: Typec> PortActor<'_, T> {
     /// Outside active or stuck VCONN sourcing, returns `Ok(())` without recording a fault. If
     /// stopping VCONN fails while enabled, cuts VBUS, detaches, self-disables via
     /// `DisableReason::SourceStuck`, and returns `Err`.
-    pub(crate) async fn handle_vconn_fault(self) -> Result<()> {
+    pub(crate) async fn handle_vconn_fault(&mut self) -> Result<()> {
         let was_disabled = {
-            let mut state = self.state();
+            let state = self.state();
             if !state.runner.hw.is_vconn_enabled() {
                 return Ok(());
             }
@@ -384,14 +367,14 @@ impl<T: Typec> PortActor<'_, T> {
             state.machine.is_disabled()
         };
         log::warn!("VCONN fault; stopping VCONN sourcing");
-        if let Err(e) = self.ensure_vconn_off().await {
+        if self.ensure_vconn_off().await.is_err() {
             if was_disabled {
-                return Err(e);
+                return Err(Error::SourceStuck);
             }
             let was_attached = self.state().detach_and_reset_connection();
             let _ = self.cut_sourced_vbus("after stuck VCONN fault").await;
             self.disable_while_sourcing(StuckSourceDetach::from_attached(was_attached)).await;
-            return Err(anyhow::anyhow!(STUCK_VBUS_DISABLED_ERR));
+            return Err(Error::SourceStuck);
         }
         self.state().with_machine(Machine::clear_attached_vconn);
         if was_disabled {
@@ -401,9 +384,9 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     /// Retries a Source attach held in `AttachWait.SRC` (`AttachFailed` or `SupplyLost`).
-    pub(crate) async fn retry_source_attach(self) -> Result<()> {
+    pub(crate) async fn retry_source_attach(&mut self) -> Result<()> {
         let Some(prev_reason) = ({
-            let mut state = self.state();
+            let state = self.state();
             let prev_reason = state.with_machine(Machine::retry_held_source_attach);
             if prev_reason.is_some() {
                 state.cancel_timer();
@@ -419,7 +402,7 @@ impl<T: Typec> PortActor<'_, T> {
         let res = self.handle_vbus_change().await;
         if res.is_err() {
             let arm_bulk_discharge = {
-                let mut state = self.state();
+                let state = self.state();
                 if state.with_machine(|m| m.rehold_waiting_source(prev_reason)) {
                     state.cancel_pending_timers();
                 }

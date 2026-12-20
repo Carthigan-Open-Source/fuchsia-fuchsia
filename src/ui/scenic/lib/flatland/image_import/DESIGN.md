@@ -96,6 +96,10 @@ The `:image_import` target provides `ImportedImage`, `ImportedCollection`, and
 the two client interfaces, so sessions, the compositor, and renderers depend on
 them without pulling in Escher or the importer's implementation. `:impl`
 provides `ImageImporterImpl`, which only `App` (and tests) name.
+`:oplock_participant` (visible only to `image_import` and `renderer`) provides
+`OplockParticipant`, a main-thread-only owner of a single sysmem
+constraints-oplock revocation eventpair shared by `ImageImporterImpl` and
+`VkRenderer`.
 
 - **`ImportedImage`** (one per client image, shared): owned jointly by the
   importer's registry until main-thread cleanup, the session, every published
@@ -138,7 +142,8 @@ and `ImportedImage` hold:
 - **`CreateGpuCollection()`** binds the sysmem token and sets Vulkan
   constraints. Currently main-thread only (matching `Allocator`), though nothing
   fundamental prevents moving collection creation/destruction off the main
-  thread if registration becomes a bottleneck.
+  thread if registration becomes a bottleneck; doing so would also require
+  synchronizing or moving `VkRenderer`'s main-thread-only `OplockParticipant`.
 - **`CreateGpuImage()`** (any thread, so GPU imports can run on workers) must
   not touch single-threaded Escher state (`EscherWeakPtr`,
   `ResourceRecycler`); an implementation copies what it needs from Escher on the
@@ -298,7 +303,8 @@ thread.
   pumping the reply loop inside a frame.
 - **`StopOnMain()`:** requires the reply loop to still be running, because it
   waits for in-flight display imports. It stops new work, joins workers,
-  drains display replies, and cleans up every image and collection, leaving
+  drains display replies, resets `ImageImporterImpl`'s `OplockParticipant`
+  (revokes opted-in oplocks), and cleans up every image and collection, leaving
   nothing that needs the Vulkan device or calls back into the importer.
 - **Off-main-thread GPU image destruction:** cleanup hands unsampled GPU slots
   (`#renderer-contract`) to the GPU workers, which destroy them only when no

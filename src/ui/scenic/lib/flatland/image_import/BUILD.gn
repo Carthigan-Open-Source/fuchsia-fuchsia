@@ -13,6 +13,7 @@ source_set("impl") {
 
   public_deps = [
     ":image_import",
+    ":oplock_participant",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/fit-promise",
@@ -99,6 +100,22 @@ if (is_fuchsia) {
       "//src/ui/scenic/lib/display:types",
       "//src/ui/scenic/lib/flatland/buffers",
       "//src/ui/scenic/lib/utils",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("oplock_participant") {
+    sources = [ "oplock_participant.cc" ]
+    public = [ "oplock_participant.h" ]
+    deps = [ "//zircon/system/ulib/trace" ]
+    visibility = [
+      ":*",
+      "//src/ui/scenic/lib/flatland/renderer:*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//src/ui/scenic/lib/allocation",
       "//zircon/system/ulib/zx",
     ]
   }

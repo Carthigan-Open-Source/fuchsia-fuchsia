@@ -17,3 +17,10 @@ declare_args() {
 
   # LINT.ThenChange(//build/bazel/BUILD.gn:lto)
 }
+
+# Whether FatLTO objects are actually enabled in the current toolchain context.
+# Currently, FatLTO requires Clang on non-kernel ELF targets (non-EFI Fuchsia
+# and Linux).
+# TODO(https://fxbug.dev/340553826): Add FatLTO support for Mach-O and COFF
+# file formats.
+use_fat_lto_objects = fat_lto_objects && !is_gcc && !is_kernel && is_elf

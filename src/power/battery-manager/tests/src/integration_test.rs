@@ -35,6 +35,8 @@ use test_util::assert_gt;
 const REFRESHED_CHARGING_CURRENT_UA: i32 = 1_500_000;
 const REFRESHED_DISCHARGING_CURRENT_UA: i32 = -400_000;
 const STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT: usize = 4;
+/// Fake-clock advance exceeding the default rate-limiter step window (1% requires 7.5s at 2%/15s).
+const RATE_LIMIT_STEP_DURATION: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
 
 /// Config bundled in the test package, used by battery-manager when `/config` is not routed.
 const PKG_TEST_CONFIG_PATH: &str = "/pkg/config/test_config.json";
@@ -932,6 +934,9 @@ async fn test_charger_phase_and_full_resolution() -> Result<()> {
     let fake_charger = FakeCharger::default_usb_charging();
     let (realm, _lease_events) =
         setup_realm_with_charger(FidlRouteMode::NewOnly, false, Some(fake_charger.clone())).await?;
+    let fake_clock_control =
+        realm.root.connect_to_protocol_at_exposed_dir::<ftesting::FakeClockControlProxy>()?;
+    fake_clock_control.pause().await?;
 
     let battery_mgr: fpower::BatteryManagerProxy =
         realm.root.connect_to_protocol_at_exposed_dir()?;
@@ -959,6 +964,8 @@ async fn test_charger_phase_and_full_resolution() -> Result<()> {
         other => panic!("Expected positive FullCharge time_remaining, got {:?}", other),
     }
 
+    sync_battery_watch(&control, &mut watcher_stream).await?;
+
     // Charger reports ChargePhase::None while online in Charging mode (e.g. fault/inhibit) ->
     // resolves to ChargeStatus::NotCharging and Indeterminate(0).
     fake_charger.set_status(fcharger::Status {
@@ -976,6 +983,13 @@ async fn test_charger_phase_and_full_resolution() -> Result<()> {
     assert_eq!(inhibited_info.charge_source, Some(fpower::ChargeSource::Usb));
     assert_eq!(inhibited_info.time_remaining, Some(fpower::TimeRemaining::Indeterminate(0)));
 
+    // Advance fake time past the rate-limiter step window (99% -> 100%) before Done so `Full`
+    // resolves immediately without waiting for the 47s periodic sample.
+    fake_clock_control
+        .advance(&ftesting::Increment::Determined(RATE_LIMIT_STEP_DURATION.into_nanos()))
+        .await?
+        .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {:?}", e))?;
+
     // Charger reports ChargePhase::Done at the default (full) level -> resolves to
     // ChargeStatus::Full and FullCharge(0).
     fake_charger.set_status(fcharger::Status {
@@ -992,6 +1006,13 @@ async fn test_charger_phase_and_full_resolution() -> Result<()> {
     .await?;
     assert_eq!(done_info.charge_source, Some(fpower::ChargeSource::Usb));
     assert_eq!(done_info.time_remaining, Some(fpower::TimeRemaining::FullCharge(0)));
+
+    // Advance fake time past the rate-limiter step window so 88.5% drops rounded UI below 100%
+    // immediately and releases the Full latch.
+    fake_clock_control
+        .advance(&ftesting::Increment::Determined(RATE_LIMIT_STEP_DURATION.into_nanos()))
+        .await?
+        .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {:?}", e))?;
 
     // Termination well below a full pack (e.g. a float voltage below the pack's full-charge
     // voltage) -> resolves to ChargeStatus::NotCharging rather than Full.
@@ -1295,6 +1316,207 @@ async fn test_charger_plug_resets_average_current() -> Result<()> {
     Ok(())
 }
 
+/// Drains any in-flight startup `Battery::Watch` push before a fake-clock advance so a delayed
+/// push cannot land at the advanced timestamp and reset the rate limiter's `delta_t` to zero.
+async fn sync_battery_watch(
+    control: &ftest_battery::ControlProxy,
+    watcher_stream: &mut fpower::BatteryInfoWatcherRequestStream,
+) -> Result<()> {
+    const SYNC_REMAINING_CAPACITY_UAH: u32 = ftest_battery::DEFAULT_REMAINING_CHARGE_UAH - 1;
+    control
+        .set_battery_status(&fbattery::Status {
+            level_percent: Some(ftest_battery::DEFAULT_LEVEL_PERCENT),
+            remaining_capacity_uah: Some(SYNC_REMAINING_CAPACITY_UAH),
+            ..Default::default()
+        })
+        .await?;
+    let _ = wait_for_matching_battery_info(watcher_stream, |info| {
+        info.remaining_charge_uah == Some(SYNC_REMAINING_CAPACITY_UAH)
+    })
+    .await?;
+    Ok(())
+}
+
+/// Updates fake charger status with a koid-tagged wake lease and waits until the matching watcher
+/// event arrives.
+async fn set_charger_and_wait_for_watcher(
+    fake_charger: &FakeCharger,
+    watcher_stream: &mut fpower::BatteryInfoWatcherRequestStream,
+    status: fcharger::Status,
+) -> Result<fpower::BatteryInfo> {
+    let (local_lease, remote_lease) = zx::EventPair::create();
+    let expected_koid = local_lease.basic_info()?.koid;
+    fake_charger.set_status_with_wake_lease(status, Some(remote_lease));
+    while let Some(Ok(fpower::BatteryInfoWatcherRequest::OnChangeBatteryInfo {
+        info,
+        wake_lease,
+        responder,
+    })) = watcher_stream.next().await
+    {
+        responder.send()?;
+        if wake_lease
+            .as_ref()
+            .and_then(|lease| lease.basic_info().ok())
+            .is_some_and(|basic| basic.related_koid == expected_koid)
+        {
+            return Ok(info);
+        }
+    }
+    Err(anyhow::anyhow!("Watcher stream ended before tagged charger update arrived"))
+}
+
+/// Verifies that after a full charge, `Full` stays latched for watchers across top-up (`Charging`)
+/// and passthrough rest (`NotCharging`) until unplugged, and that only startup wake leases are
+/// acquired and released.
+#[fuchsia::test]
+async fn test_full_latch_across_rest_and_recharge() -> Result<()> {
+    let fake_charger = FakeCharger::default_usb_charging();
+    let (realm, lease_events) =
+        setup_realm_with_charger(FidlRouteMode::NewOnly, true, Some(fake_charger.clone())).await?;
+    let fake_clock_control =
+        realm.root.connect_to_protocol_at_exposed_dir::<ftesting::FakeClockControlProxy>()?;
+    fake_clock_control.pause().await?;
+    let mut lease_events = without_sample_lease_events(lease_events);
+
+    let battery_mgr: fpower::BatteryManagerProxy =
+        realm.root.connect_to_protocol_at_exposed_dir()?;
+    let service = fuchsia_component::client::Service::open_from_dir(
+        realm.root.get_exposed_dir(),
+        ftest_battery::ServiceMarker,
+    )?;
+    let control = service.watch_for_any().await?.connect_to_control()?;
+
+    let (watcher_client, mut watcher_stream) =
+        fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+    battery_mgr.watch(watcher_client)?;
+
+    let (_initial_info, _) = wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.status == Some(fpower::BatteryStatus::Ok)
+            && info.charge_source == Some(fpower::ChargeSource::Usb)
+            && info.charge_status == Some(fpower::ChargeStatus::Charging)
+    })
+    .await?;
+
+    // Both battery and charger watch loops acquire and release their startup wake leases.
+    let startup_events =
+        collect_lease_events(&mut lease_events, STARTUP_WITH_CHARGER_LEASE_EVENT_COUNT).await?;
+    assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager".to_string())));
+    assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager".to_string())));
+    assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager_charger".to_string())));
+    assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager_charger".to_string())));
+
+    sync_battery_watch(&control, &mut watcher_stream).await?;
+
+    // Advance fake time past the rate-limiter step window (99% -> 100% requires > 3.75s with
+    // rl_max_delta_soc = 2.0 and rl_max_time_s = 15.0) before entering Full.
+    fake_clock_control
+        .advance(&ftesting::Increment::Determined(RATE_LIMIT_STEP_DURATION.into_nanos()))
+        .await?
+        .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {:?}", e))?;
+
+    // Step A: Charging/Fast -> Charging/Done latches Full at 100% UI.
+    let full_info = set_charger_and_wait_for_watcher(
+        &fake_charger,
+        &mut watcher_stream,
+        fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Usb),
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(fcharger::ChargePhase::Done),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(full_info.charge_source, Some(fpower::ChargeSource::Usb));
+    assert_eq!(full_info.charge_status, Some(fpower::ChargeStatus::Full));
+    assert_eq!(full_info.level_percent, Some(100.0));
+
+    // Step B: Charging/Done -> Charging/Fast top-up while plugged in keeps Full and 100% UI latched.
+    let topup_info = set_charger_and_wait_for_watcher(
+        &fake_charger,
+        &mut watcher_stream,
+        fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Usb),
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(fcharger::ChargePhase::Fast),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(topup_info.charge_source, Some(fpower::ChargeSource::Usb));
+    assert_eq!(topup_info.charge_status, Some(fpower::ChargeStatus::Full));
+    assert_eq!(topup_info.level_percent, Some(100.0));
+
+    // Step C: Charging/Fast -> Passthrough/None rest keeps Full and 100% UI latched for watchers.
+    let rest_info = set_charger_and_wait_for_watcher(
+        &fake_charger,
+        &mut watcher_stream,
+        fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Usb),
+            operating_mode: Some(fcharger::OperatingMode::Passthrough),
+            charge_phase: Some(fcharger::ChargePhase::None),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(rest_info.charge_source, Some(fpower::ChargeSource::Usb));
+    assert_eq!(rest_info.charge_status, Some(fpower::ChargeStatus::Full));
+    assert_eq!(rest_info.level_percent, Some(100.0));
+
+    // Step D: Passthrough/None -> Charging/Fast recharge while plugged in keeps Full and 100% UI
+    // latched.
+    let recharge_info = set_charger_and_wait_for_watcher(
+        &fake_charger,
+        &mut watcher_stream,
+        fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Usb),
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(fcharger::ChargePhase::Fast),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(recharge_info.charge_source, Some(fpower::ChargeSource::Usb));
+    assert_eq!(recharge_info.charge_status, Some(fpower::ChargeStatus::Full));
+    assert_eq!(recharge_info.level_percent, Some(100.0));
+
+    // Step E: Unplugging (Discharging) releases the Full latch.
+    let unplugged_info = set_charger_and_wait_for_watcher(
+        &fake_charger,
+        &mut watcher_stream,
+        fcharger::Status {
+            online: Some(false),
+            operating_mode: Some(fcharger::OperatingMode::Discharging),
+            charge_phase: Some(fcharger::ChargePhase::None),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(unplugged_info.charge_source, Some(fpower::ChargeSource::None));
+    assert_eq!(unplugged_info.charge_status, Some(fpower::ChargeStatus::Discharging));
+
+    // Step F: Replugging starts with the Full latch cleared (Charging).
+    let replugged_info = set_charger_and_wait_for_watcher(
+        &fake_charger,
+        &mut watcher_stream,
+        fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Usb),
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(fcharger::ChargePhase::Fast),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(replugged_info.charge_source, Some(fpower::ChargeSource::Usb));
+    assert_eq!(replugged_info.charge_status, Some(fpower::ChargeStatus::Charging));
+    assert!(futures::poll!(lease_events.next()).is_pending());
+
+    Ok(())
+}
 /// Verifies that unplugging while the reported level rounds to 100% holds 100% until the battery
 /// drops `ssoc_delta` below the unplug level.
 #[fuchsia::test]

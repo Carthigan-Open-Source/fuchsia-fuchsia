@@ -744,7 +744,8 @@ impl<'a> Drop for TrimmableExtents<'a> {
     }
 }
 
-/// A single contiguous device range preallocated in memory via [`Allocator::preallocate`].
+/// A single contiguous device range preallocated in memory via [`Allocator::preallocate`] or
+/// [`Allocator::preallocate_from_reservation`].
 ///
 /// The range is tracked in `temporary_allocations` and counted as uncommitted allocated bytes for
 /// `owner_object_id`, without writing anything to the journal.  Callers carve block-aligned chunks
@@ -1816,6 +1817,41 @@ impl Allocator {
 
         // `reservation`'s Drop returns any excess not consumed by `record_preallocation`.
         self.record_preallocation(&guard, owner_object_id, &reservation, result)
+    }
+
+    /// Preallocates a single contiguous extent of up to `len` bytes out of an existing owner
+    /// `reservation`, transferring the carved length from `reservation` to the returned
+    /// [`Preallocation`].  Unlike [`Self::preallocate`], this syncs or waits for trimming as
+    /// [`Self::allocate`] does, and fails with `FxfsError::NoSpace` if `len == 0` or `reservation`
+    /// does not have at least one block left.  The returned `Preallocation` may be shorter than
+    /// `len` due to fragmentation or `max_extent_size_bytes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len` is not block-aligned or if `reservation` is not attributed to an owner.
+    #[trace]
+    pub async fn preallocate_from_reservation(
+        self: &Arc<Self>,
+        reservation: &mut Reservation,
+        mut len: u64,
+    ) -> Result<Preallocation, Error> {
+        ensure!(self.allocations_allowed.load(Ordering::SeqCst), FxfsError::Unavailable);
+        assert!(self.block_size.is_aligned(len));
+        let owner_object_id = reservation
+            .owner_object_id()
+            .expect("preallocate_from_reservation requires an owner reservation");
+        debug_assert_ne!(owner_object_id, INVALID_OBJECT_ID);
+        len = std::cmp::min(len, self.max_extent_size_bytes);
+        len = std::cmp::min(len, self.block_size.align_down(reservation.amount()));
+        ensure!(len > 0, FxfsError::NoSpace);
+
+        let guard = self.wait_for_free_space(len).await?;
+        let Some(result) = self.allocate_from_strategy(&guard, len).await? else {
+            error!("Cannot find additional free space. Corruption?");
+            return Err(FxfsError::Inconsistent.into());
+        };
+
+        self.record_preallocation(&guard, owner_object_id, reservation, result)
     }
 
     /// Marks the given device range as allocated.  The main use case for this at this time is for

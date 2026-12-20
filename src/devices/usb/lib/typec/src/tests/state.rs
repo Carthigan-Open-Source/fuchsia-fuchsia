@@ -23,195 +23,158 @@ fn drp_machine() -> Machine {
 /// format labels and report state predicates.
 #[fuchsia::test]
 fn test_typec_state_predicates() {
-    assert!(!TypecState::UnattachedSnk.is_attached());
-    assert!(TypecState::UnattachedSnk.is_unattached());
-    assert!(!TypecState::UnattachedSrc.is_attached());
-    assert!(TypecState::UnattachedSrc.is_unattached());
-    assert!(!TypecState::AttachWaitSnk.is_attached());
-    assert!(TypecState::AttachedSnk.is_attached());
-    assert!(TypecState::DebugAccessorySnk.is_attached());
-    assert!(!TypecState::DebugAccessorySnk.is_unattached());
-    assert!(!TypecState::AttachWaitSrc.is_attached());
-    assert!(TypecState::AttachedSrc.is_attached());
-    assert!(!TypecState::Disabled.is_attached());
-
-    assert!(!TypecState::AttachedSnk.is_sourcing_vbus());
-    assert!(!TypecState::DebugAccessorySnk.is_sourcing_vbus());
-    assert!(TypecState::AttachedSrc.is_sourcing_vbus());
-    assert!(!TypecState::ErrorRecovery.is_attached());
-    assert!(!TypecState::ErrorRecovery.is_unattached());
-    assert!(!TypecState::ErrorRecovery.is_sourcing_vbus());
-    assert!(!TypecState::TrySnk.is_attached());
-    assert!(!TypecState::TrySnk.is_unattached());
-    assert!(!TypecState::TrySnk.is_sourcing_vbus());
-    assert!(!TypecState::TryWaitSrc.is_attached());
-    assert!(!TypecState::TryWaitSrc.is_unattached());
-    assert!(!TypecState::TryWaitSrc.is_sourcing_vbus());
-
-    assert_eq!(TypecState::AttachedSnk.power_role(), Some(PowerRole::Sink));
-    assert_eq!(TypecState::DebugAccessorySnk.power_role(), Some(PowerRole::Sink));
-    assert_eq!(TypecState::AttachedSrc.power_role(), Some(PowerRole::Source));
-    assert_eq!(TypecState::AttachWaitSnk.power_role(), None);
-    assert_eq!(TypecState::UnattachedSnk.power_role(), None);
-    assert_eq!(TypecState::UnattachedSrc.power_role(), None);
-    assert_eq!(TypecState::ErrorRecovery.power_role(), None);
-    assert_eq!(TypecState::TrySnk.power_role(), None);
-    assert_eq!(TypecState::TryWaitSrc.power_role(), None);
-
-    assert_eq!(TypecState::TrySnk.as_str(), "Try.SNK");
-    assert_eq!(TypecState::TryWaitSrc.as_str(), "TryWait.SRC");
-
-    assert_eq!(DebounceDirection::Attach.as_str(), "attach");
-    assert_eq!(DebounceDirection::Disconnect.as_str(), "disconnect");
-
-    assert_eq!(DebounceTimer::CcAttach.as_str(), "cc_attach");
-    assert_eq!(DebounceTimer::SnkExit.as_str(), "snk_exit");
-    assert_eq!(DebounceTimer::SrcDisconnect.as_str(), "disconnect");
-    assert_eq!(DebounceTimer::RpValueChange.as_str(), "rp_value_change");
-    assert_eq!(DebounceTimer::DrpTry.as_str(), "drp_try");
-    assert_eq!(DebounceTimer::TryCcDebounce { deadline: None }.as_str(), "try_cc_debounce");
-    assert_eq!(DebounceTimer::TryWaitSrcDebounce.as_str(), "try_wait_src_debounce");
-
     const VBUS_WAIT_DEADLINE: zx::BootInstant = zx::BootInstant::from_nanos(100_000_000);
     let cc = CcStatus::default();
-    assert_eq!(Phase::Unattached(PowerRole::Sink).debounce_timer(), None);
-    assert_eq!(
-        Phase::TrySnk {
-            probed_pin: Orientation::Normal,
-            vbus_wait_deadline: None,
-            stage: TrySnkStage::WaitingDrpTry,
-        }
-        .debounce_timer(),
-        Some(DebounceTimer::DrpTry)
-    );
-    assert_eq!(
-        Phase::TrySnk {
-            probed_pin: Orientation::Normal,
-            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
-            stage: TrySnkStage::Debouncing { rp: true },
-        }
-        .debounce_timer(),
-        Some(DebounceTimer::TryCcDebounce { deadline: None })
-    );
-    assert_eq!(
-        Phase::TrySnk {
-            probed_pin: Orientation::Normal,
-            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
-            stage: TrySnkStage::PollingVbusWait,
-        }
-        .debounce_timer(),
-        Some(DebounceTimer::TryCcDebounce { deadline: Some(VBUS_WAIT_DEADLINE) })
-    );
-    assert_eq!(
-        Phase::TrySnk {
-            probed_pin: Orientation::Normal,
-            vbus_wait_deadline: None,
-            stage: TrySnkStage::WaitingForVbus,
-        }
-        .debounce_timer(),
-        None
-    );
-    assert_eq!(
-        Phase::TryWaitSrc {
-            stage: TryWaitSrcStage::Debouncing { rd_seen: false },
-            deadline: DEADLINE,
-        }
-        .debounce_timer(),
-        Some(DebounceTimer::TryCcDebounce { deadline: Some(DEADLINE) })
-    );
-    assert_eq!(
-        Phase::TryWaitSrc {
-            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
-            deadline: DEADLINE,
-        }
-        .debounce_timer(),
-        Some(DebounceTimer::TryWaitSrcDebounce)
-    );
-    assert_eq!(
-        Phase::TryWaitSrc { stage: TryWaitSrcStage::WaitingForVbus, deadline: DEADLINE }
-            .debounce_timer(),
-        None
-    );
-    assert_eq!(
-        Phase::TryWaitSrc { stage: TryWaitSrcStage::Parked, deadline: DEADLINE }.debounce_timer(),
-        None
-    );
-    assert_eq!(
-        Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
-            .debounce_timer(),
-        Some(DebounceTimer::CcAttach)
-    );
-    assert_eq!(
-        Phase::AttachWait {
-            role: PowerRole::Source,
-            stage: AttachWaitStage::Held(HoldReason::SupplyLost),
-        }
-        .debounce_timer(),
-        Some(DebounceTimer::BulkDischarge)
-    );
-    assert_eq!(
-        Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::WaitingForVbus }
-            .debounce_timer(),
-        None
-    );
-    assert_eq!(
-        Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingSnkExit }
-            .debounce_timer(),
-        Some(DebounceTimer::SnkExit)
-    );
-    assert_eq!(
-        Phase::AttachWait {
-            role: PowerRole::Source,
-            stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
-        }
-        .debounce_timer(),
-        None
-    );
-    assert_eq!(
-        Phase::AttachedSrc { cc_status: cc, vconn: false, disconnecting: false }.debounce_timer(),
-        None
-    );
-    assert_eq!(Phase::ErrorRecovery.debounce_timer(), None);
-    assert_eq!(
-        Phase::AttachedSrc { cc_status: cc, vconn: false, disconnecting: true }.debounce_timer(),
-        Some(DebounceTimer::SrcDisconnect)
-    );
-    assert_eq!(
-        Phase::AttachedSnk { cc_status: cc, rp: RpValue::Default, stage: SinkStage::Steady }
-            .debounce_timer(),
-        None
-    );
-    assert_eq!(
-        Phase::AttachedSnk {
-            cc_status: cc,
-            rp: RpValue::Default,
-            stage: SinkStage::DebouncingRpRise { candidate: cc },
-        }
-        .debounce_timer(),
-        Some(DebounceTimer::RpValueChange)
-    );
-    assert_eq!(
-        Phase::AttachedSnk {
-            cc_status: cc,
-            rp: RpValue::Rp3_0A,
-            stage: SinkStage::DebouncingRpFall { floor: RpValue::Default },
-        }
-        .debounce_timer(),
-        Some(DebounceTimer::RpValueChange)
-    );
 
-    for (state, label) in [
-        (TypecState::UnattachedSnk, "Unattached.SNK"),
-        (TypecState::UnattachedSrc, "Unattached.SRC"),
-        (TypecState::AttachWaitSnk, "AttachWait.SNK"),
-        (TypecState::AttachWaitSrc, "AttachWait.SRC"),
-        (TypecState::AttachedSnk, "Attached.SNK"),
-        (TypecState::AttachedSrc, "Attached.SRC"),
-        (TypecState::DebugAccessorySnk, "DebugAccessory.SNK"),
-        (TypecState::ErrorRecovery, "ErrorRecovery"),
-        (TypecState::Disabled, "Disabled"),
+    for (state, attached, unattached, sourcing_vbus, power_role, label) in [
+        (TypecState::UnattachedSnk, false, true, false, None, "Unattached.SNK"),
+        (TypecState::UnattachedSrc, false, true, false, None, "Unattached.SRC"),
+        (TypecState::AttachWaitSnk, false, false, false, None, "AttachWait.SNK"),
+        (TypecState::AttachWaitSrc, false, false, false, None, "AttachWait.SRC"),
+        (TypecState::AttachedSnk, true, false, false, Some(PowerRole::Sink), "Attached.SNK"),
+        (
+            TypecState::DebugAccessorySnk,
+            true,
+            false,
+            false,
+            Some(PowerRole::Sink),
+            "DebugAccessory.SNK",
+        ),
+        (TypecState::AttachedSrc, true, false, true, Some(PowerRole::Source), "Attached.SRC"),
+        (TypecState::ErrorRecovery, false, false, false, None, "ErrorRecovery"),
+        (TypecState::TrySnk, false, false, false, None, "Try.SNK"),
+        (TypecState::TryWaitSrc, false, false, false, None, "TryWait.SRC"),
+        (TypecState::Disabled, false, false, false, None, "Disabled"),
     ] {
-        assert_eq!(state.as_str(), label);
+        assert_eq!(state.is_attached(), attached, "{state:?} is_attached");
+        assert_eq!(state.is_unattached(), unattached, "{state:?} is_unattached");
+        assert_eq!(state.is_sourcing_vbus(), sourcing_vbus, "{state:?} is_sourcing_vbus");
+        assert_eq!(state.power_role(), power_role, "{state:?} power_role");
+        assert_eq!(state.as_str(), label, "{state:?} as_str");
+    }
+
+    for (dir, label) in
+        [(DebounceDirection::Attach, "attach"), (DebounceDirection::Disconnect, "disconnect")]
+    {
+        assert_eq!(dir.as_str(), label, "{dir:?}");
+    }
+
+    for (timer, label) in [
+        (DebounceTimer::CcAttach, "cc_attach"),
+        (DebounceTimer::SnkExit, "snk_exit"),
+        (DebounceTimer::SrcDisconnect, "disconnect"),
+        (DebounceTimer::RpValueChange, "rp_value_change"),
+        (DebounceTimer::DrpTry, "drp_try"),
+        (DebounceTimer::TryCcDebounce { deadline: None }, "try_cc_debounce"),
+        (DebounceTimer::TryWaitSrcDebounce, "try_wait_src_debounce"),
+    ] {
+        assert_eq!(timer.as_str(), label, "{timer:?}");
+    }
+
+    for (phase, expected_timer) in [
+        (Phase::Unattached(PowerRole::Sink), None),
+        (
+            Phase::TrySnk {
+                probed_pin: Orientation::Normal,
+                vbus_wait_deadline: None,
+                stage: TrySnkStage::WaitingDrpTry,
+            },
+            Some(DebounceTimer::DrpTry),
+        ),
+        (
+            Phase::TrySnk {
+                probed_pin: Orientation::Normal,
+                vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+                stage: TrySnkStage::Debouncing { rp: true },
+            },
+            Some(DebounceTimer::TryCcDebounce { deadline: None }),
+        ),
+        (
+            Phase::TrySnk {
+                probed_pin: Orientation::Normal,
+                vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+                stage: TrySnkStage::PollingVbusWait,
+            },
+            Some(DebounceTimer::TryCcDebounce { deadline: Some(VBUS_WAIT_DEADLINE) }),
+        ),
+        (
+            Phase::TrySnk {
+                probed_pin: Orientation::Normal,
+                vbus_wait_deadline: None,
+                stage: TrySnkStage::WaitingForVbus,
+            },
+            None,
+        ),
+        (
+            Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+                deadline: DEADLINE,
+            },
+            Some(DebounceTimer::TryCcDebounce { deadline: Some(DEADLINE) }),
+        ),
+        (
+            Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+                deadline: DEADLINE,
+            },
+            Some(DebounceTimer::TryWaitSrcDebounce),
+        ),
+        (Phase::TryWaitSrc { stage: TryWaitSrcStage::WaitingForVbus, deadline: DEADLINE }, None),
+        (Phase::TryWaitSrc { stage: TryWaitSrcStage::Parked, deadline: DEADLINE }, None),
+        (
+            Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
+            Some(DebounceTimer::CcAttach),
+        ),
+        (
+            Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::SupplyLost),
+            },
+            Some(DebounceTimer::BulkDischarge),
+        ),
+        (
+            Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::WaitingForVbus },
+            None,
+        ),
+        (
+            Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingSnkExit },
+            Some(DebounceTimer::SnkExit),
+        ),
+        (
+            Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
+            None,
+        ),
+        (Phase::AttachedSrc { cc_status: cc, vconn: false, disconnecting: false }, None),
+        (Phase::ErrorRecovery, None),
+        (
+            Phase::AttachedSrc { cc_status: cc, vconn: false, disconnecting: true },
+            Some(DebounceTimer::SrcDisconnect),
+        ),
+        (
+            Phase::AttachedSnk { cc_status: cc, rp: RpValue::Default, stage: SinkStage::Steady },
+            None,
+        ),
+        (
+            Phase::AttachedSnk {
+                cc_status: cc,
+                rp: RpValue::Default,
+                stage: SinkStage::DebouncingRpRise { candidate: cc },
+            },
+            Some(DebounceTimer::RpValueChange),
+        ),
+        (
+            Phase::AttachedSnk {
+                cc_status: cc,
+                rp: RpValue::Rp3_0A,
+                stage: SinkStage::DebouncingRpFall { floor: RpValue::Default },
+            },
+            Some(DebounceTimer::RpValueChange),
+        ),
+    ] {
+        assert_eq!(phase.debounce_timer(), expected_timer, "{phase:?}");
     }
 }
 
@@ -369,7 +332,7 @@ fn test_machine_vbus_action() {
     assert_eq!(machine.vbus_action(), VbusAction::NoTransition);
 }
 
-/// Verifies every `(Phase, Event)` arm of `Machine::transition` in isolation via a transition
+/// Verifies that every `(Phase, Event)` arm of `Machine::transition` in isolation via a transition
 /// table, asserting resulting `Phase`, `Step`, and telemetry counter deltas.
 #[fuchsia::test]
 fn test_transition_table_arms() {
@@ -1208,17 +1171,31 @@ fn test_transition_table_arms() {
             _ => open,
         };
         machine.sink_debug_accessory_mode = case.sink_debug;
+        let init_phase = machine.phase;
         let step = machine.transition(case.event, NOW);
-        assert_eq!(step, case.step, "table case {idx} transition mismatch");
-        assert_eq!(machine.phase, case.next, "table case {idx} phase mismatch");
-        assert_eq!(machine.telemetry.attach_count, 0, "table case {idx} attach_count mismatch");
+        assert_eq!(
+            step, case.step,
+            "table case {idx} ({init_phase:?}, {:?}) transition mismatch",
+            case.event
+        );
+        assert_eq!(
+            machine.phase, case.next,
+            "table case {idx} ({init_phase:?}, {:?}) phase mismatch",
+            case.event
+        );
+        assert_eq!(
+            machine.telemetry.attach_count, 0,
+            "table case {idx} ({init_phase:?}, {:?}) attach_count mismatch",
+            case.event
+        );
         assert_eq!(
             Deltas {
                 disconnect: machine.telemetry.disconnect_count,
                 cancelled: machine.telemetry.debounce_cancelled_count,
             },
             case.deltas,
-            "table case {idx} telemetry delta mismatch"
+            "table case {idx} ({init_phase:?}, {:?}) telemetry delta mismatch",
+            case.event
         );
     }
 }
@@ -1279,42 +1256,6 @@ fn test_vbus_loss_and_commit_lifecycle() {
     );
     assert!(!machine.allows_vsafe0v_disarm());
     assert_eq!(machine.typec_state(), TypecState::AttachedSrc);
-}
-
-/// Verifies that `DebugAccessory.SNK` reports its state, stays attached across a CC change to
-/// `Open`, and detaches only on `VbusChanged`.
-#[fuchsia::test]
-fn test_debug_accessory_snk_exits_only_on_vbus_loss() {
-    let snk_dbg = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
-    let open = CcStatus::default();
-    let attached =
-        Phase::AttachedSnk { cc_status: snk_dbg, rp: RpValue::Rp3_0A, stage: SinkStage::Steady };
-
-    let mut machine = Machine::new();
-    machine.sink_debug_accessory_mode = true;
-    assert_eq!(
-        machine.transition(Event::CcChanged(snk_dbg), NOW),
-        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
-    );
-    assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: snk_dbg, vbus_ready: true }, NOW),
-        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
-    );
-    assert_eq!(machine.typec_state(), TypecState::DebugAccessorySnk);
-    assert_eq!(machine.accessory(), Some(Accessory::DebugAccessorySnk));
-
-    assert_eq!(machine.transition(Event::CcChanged(open), NOW), Step::Absorbed);
-    assert_eq!(machine.phase, attached);
-    assert_eq!(machine.typec_state(), TypecState::DebugAccessorySnk);
-
-    assert_eq!(
-        machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }, NOW),
-        Step::Advanced(Some(Effect::EnterUnattached {
-            detached_from: Some(PowerRole::Sink),
-            resample_cc: false,
-        }))
-    );
-    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
 }
 
 /// Verifies that an event the current phase ignores leaves `phase`, `cc_status`, and telemetry
@@ -1781,7 +1722,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     assert_eq!(machine.telemetry.debounce_cancelled_count, 1);
     assert_eq!(machine.cc_status, src_cc1);
     assert_eq!(machine.hold_reason(), Some(HoldReason::VbusFault));
-    assert_eq!(machine.partner_held_reason(), "vbus_fault");
+    assert_eq!(machine.hold_reason().map_or("none", HoldReason::as_str), "vbus_fault");
     assert!(!machine.has_faultable_source_session());
     assert!(!machine.needs_vsafe0v_bound());
     assert_eq!(machine.retry_held_source_attach(), None);
@@ -1793,7 +1734,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     machine.phase = Phase::AttachedSrc { cc_status: src_cc1, vconn: false, disconnecting: false };
     machine.cc_status = src_cc1;
     assert!(!machine.hold_source_partner(HoldReason::SupplyLost));
-    assert_eq!(machine.partner_held_reason(), "supply_lost");
+    assert_eq!(machine.hold_reason().map_or("none", HoldReason::as_str), "supply_lost");
     assert_ne!(machine.typec_state(), TypecState::AttachedSrc);
     assert!(machine.has_faultable_source_session());
     assert!(machine.allows_vsafe0v_disarm());
@@ -1817,7 +1758,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     disable_held.cc_status = src_cc1;
     disable_held.hold_detached_source();
     assert_eq!(disable_held.hold_reason(), Some(HoldReason::DisableFailed));
-    assert_eq!(disable_held.partner_held_reason(), "disable_failed");
+    assert_eq!(disable_held.hold_reason().map_or("none", HoldReason::as_str), "disable_failed");
     assert!(!disable_held.has_faultable_source_session());
     assert_eq!(disable_held.retry_held_source_attach(), None);
 
@@ -1857,7 +1798,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
         Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::WaitingForVbus };
     assert!(!dt_held.hold_source_partner(HoldReason::DischargeTimeout));
     assert_eq!(dt_held.hold_reason(), Some(HoldReason::DischargeTimeout));
-    assert_eq!(dt_held.partner_held_reason(), "discharge_timeout");
+    assert_eq!(dt_held.hold_reason().map_or("none", HoldReason::as_str), "discharge_timeout");
     assert!(!dt_held.has_faultable_source_session());
     assert_eq!(dt_held.retry_held_source_attach(), None);
     assert_eq!(dt_held.debounce_timer(), None);
@@ -1985,9 +1926,16 @@ fn test_parked_try_wait_src_exits_only_on_cc_change() {
         let mut machine = drp_machine();
         machine.cc_status = rd_rd;
         machine.set_phase(PARKED);
-        assert_eq!(machine.transition(event, NOW), step, "parked case {idx} step mismatch");
-        assert_eq!(machine.phase, next, "parked case {idx} phase mismatch");
-        assert_eq!(machine.cc_status, expected_cc, "parked case {idx} cc_status mismatch");
+        assert_eq!(
+            machine.transition(event, NOW),
+            step,
+            "parked case {idx} ({PARKED:?}, {event:?}) step mismatch"
+        );
+        assert_eq!(machine.phase, next, "parked case {idx} ({PARKED:?}, {event:?}) phase mismatch");
+        assert_eq!(
+            machine.cc_status, expected_cc,
+            "parked case {idx} ({PARKED:?}, {event:?}) cc_status mismatch"
+        );
     }
 }
 
@@ -2223,11 +2171,24 @@ fn test_try_snk_transition_table_arms() {
     for (idx, case) in cases.iter().enumerate() {
         let mut machine = drp_machine();
         machine.cc_status = case.prev_cc;
-        machine.set_phase(try_snk(case.vbus_wait_deadline, case.stage));
+        let init_phase = try_snk(case.vbus_wait_deadline, case.stage);
+        machine.set_phase(init_phase);
         let step = machine.transition(case.event, case.now);
-        assert_eq!(step, case.step, "Try.SNK case {idx} step mismatch");
-        assert_eq!(machine.phase, case.next, "Try.SNK case {idx} phase mismatch");
-        assert_eq!(machine.cc_status, case.expected_cc, "Try.SNK case {idx} cc_status mismatch");
+        assert_eq!(
+            step, case.step,
+            "Try.SNK case {idx} ({init_phase:?}, {:?}) step mismatch",
+            case.event
+        );
+        assert_eq!(
+            machine.phase, case.next,
+            "Try.SNK case {idx} ({init_phase:?}, {:?}) phase mismatch",
+            case.event
+        );
+        assert_eq!(
+            machine.cc_status, case.expected_cc,
+            "Try.SNK case {idx} ({init_phase:?}, {:?}) cc_status mismatch",
+            case.event
+        );
     }
 
     // Verify single-pin `Rd` probe role selection emits once per live-VBUS wait in `Try.SNK` for
@@ -2462,13 +2423,23 @@ fn test_try_wait_src_transition_table_arms() {
     for (idx, case) in cases.iter().enumerate() {
         let mut machine = drp_machine();
         machine.cc_status = case.prev_cc;
-        machine.set_phase(Phase::TryWaitSrc { stage: case.stage, deadline: TRY_DEADLINE });
+        let init_phase = Phase::TryWaitSrc { stage: case.stage, deadline: TRY_DEADLINE };
+        machine.set_phase(init_phase);
         let step = machine.transition(case.event, NOW);
-        assert_eq!(step, case.step, "TryWait.SRC case {idx} step mismatch");
-        assert_eq!(machine.phase, case.next, "TryWait.SRC case {idx} phase mismatch");
+        assert_eq!(
+            step, case.step,
+            "TryWait.SRC case {idx} ({init_phase:?}, {:?}) step mismatch",
+            case.event
+        );
+        assert_eq!(
+            machine.phase, case.next,
+            "TryWait.SRC case {idx} ({init_phase:?}, {:?}) phase mismatch",
+            case.event
+        );
         assert_eq!(
             machine.cc_status, case.expected_cc,
-            "TryWait.SRC case {idx} cc_status mismatch"
+            "TryWait.SRC case {idx} ({init_phase:?}, {:?}) cc_status mismatch",
+            case.event
         );
     }
 }
@@ -2478,7 +2449,7 @@ fn test_try_wait_src_transition_table_arms() {
 fn test_hold_reason_inspect_labels() {
     let mut machine = drp_machine();
     assert_eq!(machine.hold_reason(), None);
-    assert_eq!(machine.partner_held_reason(), "none");
+    assert_eq!(machine.hold_reason().map_or("none", HoldReason::as_str), "none");
 
     for (reason, label) in [
         (HoldReason::UnsupportedAccessory, "unsupported_accessory"),
@@ -2493,6 +2464,6 @@ fn test_hold_reason_inspect_labels() {
             stage: AttachWaitStage::Held(reason),
         });
         assert_eq!(machine.hold_reason(), Some(reason));
-        assert_eq!(machine.partner_held_reason(), label);
+        assert_eq!(machine.hold_reason().map_or("none", HoldReason::as_str), label);
     }
 }

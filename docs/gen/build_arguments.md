@@ -7112,8 +7112,8 @@ From //third_party/pigweed/src/pw_protobuf_compiler/toolchain.gni:43
 
 ### pw_protobuf_compiler_GENERATE_PYTHON_TYPE_HINTS
 
-Generate .pyi files for Python type hinting. This requires 'protoc-gen-mypy'
-to be available on the PATH.
+Generate .pyi files for Python type hinting using protoc's built-in
+--pyi_out support.
 
 **Current value for `target_cpu = "arm64"`:** `false`
 

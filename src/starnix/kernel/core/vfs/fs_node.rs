@@ -286,10 +286,29 @@ bitflags! {
     }
 }
 
+/// Filenames encryption mode for an fscrypt v2 policy
+/// (`fscrypt_policy_v2.filenames_encryption_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FscryptFilenamesMode {
+    #[default]
+    Aes256Cts,
+    Aes256Hctr2,
+}
+
+impl FscryptFilenamesMode {
+    pub const fn as_uapi_mode(self) -> u8 {
+        match self {
+            Self::Aes256Cts => uapi::FSCRYPT_MODE_AES_256_CTS as u8,
+            Self::Aes256Hctr2 => uapi::FSCRYPT_MODE_AES_256_HCTR2 as u8,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FscryptNodePolicy {
     pub key_identifier: [u8; 16],
     pub flags: FscryptPolicyFlags,
+    pub filenames_mode: FscryptFilenamesMode,
 }
 
 bitflags! {
@@ -4152,7 +4171,7 @@ mod tests {
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use crate::vfs::{
         CacheMode, FileSystemOps, FileSystemOptions, MemoryRegularNode, MemoryXattrStorage, Mount,
-        WhatToMount, new_memfd,
+        new_memfd,
     };
     use linux_uapi::{
         VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_SELINUX, vfs_cap_data,
@@ -4542,14 +4561,7 @@ mod tests {
                     .expect("initial set_xattr");
             }
 
-            let ro_mount: MountInfo = {
-                let mounts_guard = current_task.kernel().mounts_lock();
-                Some(
-                    Mount::new(&mounts_guard, WhatToMount::Fs(node.fs()), MountpointFlags::RDONLY)
-                        .expect("create read-only mount"),
-                )
-                .into()
-            };
+            let ro_mount: MountInfo = Some(Mount::new(node.fs(), MountpointFlags::RDONLY)).into();
 
             let all_attrs: [(&FsStr, &[u8]); 8] = [
                 ("user.test".into(), b"user_new"),
@@ -6037,18 +6049,8 @@ mod tests {
                 info.time_modify = initial_mtime;
             });
 
-            let ro_mount: MountInfo = {
-                let mounts_guard = current_task.kernel().mounts_lock();
-                Some(
-                    Mount::new(
-                        &mounts_guard,
-                        WhatToMount::Fs(root.entry.node.fs()),
-                        MountpointFlags::RDONLY,
-                    )
-                    .expect("create read-only mount"),
-                )
-                .into()
-            };
+            let ro_mount: MountInfo =
+                Some(Mount::new(root.entry.node.fs(), MountpointFlags::RDONLY)).into();
 
             let invalid_updates = [
                 FsNodeAttributesUpdate { owner: Some(u32::MAX), ..Default::default() },

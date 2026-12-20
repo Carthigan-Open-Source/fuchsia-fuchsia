@@ -169,6 +169,19 @@ impl NodeOwner for MockOwner {
     fn log_client_info(&self, _node_id: Option<NodeId>, _msg: &str) {}
     fn log_client_error(&self, _node_id: Option<NodeId>, _msg: &str) {}
     fn log_constraints(&self, _node_id: NodeId) {}
+    fn attach_speculative_oplock(
+        &mut self,
+        _node_id: NodeId,
+        _oplock_request: fidl::endpoints::ServerEnd<fsysmem2::ConstraintsOplockMarker>,
+    ) {
+    }
+    fn opt_in_to_constraints_oplock(&mut self, _node_id: NodeId, _server_end: zx::EventPair) {}
+    fn attach_cached_subtree(
+        _owner: &Rc<RefCell<Self>>,
+        _node_id: NodeId,
+        _oplock: fidl::endpoints::ClientEnd<fsysmem2::ConstraintsOplockMarker>,
+    ) {
+    }
 }
 
 #[fuchsia::test]
@@ -1164,4 +1177,157 @@ async fn token_fail_async_uses_collection_version_when_token_saw_no_message() {
         zx::Status::INTERNAL,
     )
     .await;
+}
+
+#[fuchsia::test]
+async fn oplock_fidl_ordering_and_missing_field_validation() {
+    // 1. BufferCollection: OptInToConstraintsOplock after SetConstraints fails deterministically.
+    {
+        let owner = MockOwner::new(920);
+        let root_id = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root_id, TokenServerEnd::V2(tok_s));
+        let (coll_c, coll_s) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
+        assert!(MockOwner::bind_shared_collection(
+            &owner,
+            tok_c.into_channel(),
+            CollectionServerEnd::V2(coll_s),
+            None,
+        ));
+        let coll = coll_c.into_proxy();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest::default()).unwrap();
+        let (_ep_c, ep_s) = zx::EventPair::create();
+        coll.opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+            server_end: Some(ep_s),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(coll.sync().await.is_err());
+    }
+
+    // 2. BufferCollection: AttachCachedSubtree after SetConstraints fails deterministically.
+    {
+        let owner = MockOwner::new(921);
+        let root_id = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root_id, TokenServerEnd::V2(tok_s));
+        let (coll_c, coll_s) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
+        assert!(MockOwner::bind_shared_collection(
+            &owner,
+            tok_c.into_channel(),
+            CollectionServerEnd::V2(coll_s),
+            None,
+        ));
+        let coll = coll_c.into_proxy();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest::default()).unwrap();
+        let (op_c, _op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+        coll.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest {
+            oplock: Some(op_c),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(coll.sync().await.is_err());
+    }
+
+    // 3. BufferCollection: AttachCachedSubtree with missing oplock field fails.
+    {
+        let owner = MockOwner::new(922);
+        let root_id = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root_id, TokenServerEnd::V2(tok_s));
+        let (coll_c, coll_s) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
+        assert!(MockOwner::bind_shared_collection(
+            &owner,
+            tok_c.into_channel(),
+            CollectionServerEnd::V2(coll_s),
+            None,
+        ));
+        let coll = coll_c.into_proxy();
+        coll.attach_cached_subtree(fsysmem2::BufferCollectionAttachCachedSubtreeRequest::default())
+            .unwrap();
+        assert!(coll.sync().await.is_err());
+    }
+
+    // 4. TokenGroup: OptInToConstraintsOplock after AllChildrenPresent fails deterministically.
+    {
+        let owner = MockOwner::new(923);
+        let root_id = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root_id, TokenServerEnd::V2(tok_s));
+        let tok = tok_c.into_proxy();
+        let (grp_c, grp_s) = create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+        tok.create_buffer_collection_token_group(
+            fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                group_request: Some(grp_s),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tok.sync().await.unwrap();
+        let grp = grp_c.into_proxy();
+        let (child_c, child_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        grp.create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+            token_request: Some(child_s),
+            ..Default::default()
+        })
+        .unwrap();
+        grp.all_children_present().unwrap();
+        grp.sync().await.unwrap();
+        let (_ep_c, ep_s) = zx::EventPair::create();
+        grp.opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+            server_end: Some(ep_s),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(grp.sync().await.is_err());
+        drop(child_c);
+    }
+
+    // 5. Token: AttachSpeculativeOplock & OptInToConstraintsOplock after Release or missing fields.
+    for case in 0..4 {
+        let owner = MockOwner::new(930 + case);
+        let root_id = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok_c, tok_s) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root_id, TokenServerEnd::V2(tok_s));
+        let tok = tok_c.into_proxy();
+        match case {
+            0 => {
+                // Missing oplock_request
+                tok.attach_speculative_oplock(
+                    fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest::default(),
+                )
+                .unwrap();
+            }
+            1 => {
+                // AttachSpeculativeOplock after Release
+                tok.release().unwrap();
+                let (_op_c, op_s) = create_endpoints::<fsysmem2::ConstraintsOplockMarker>();
+                tok.attach_speculative_oplock(
+                    fsysmem2::BufferCollectionTokenAttachSpeculativeOplockRequest {
+                        oplock_request: Some(op_s),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            2 => {
+                // Missing server_end
+                tok.opt_in_to_constraints_oplock(
+                    fsysmem2::NodeOptInToConstraintsOplockRequest::default(),
+                )
+                .unwrap();
+            }
+            _ => {
+                // OptInToConstraintsOplock after Release
+                tok.release().unwrap();
+                let (_ep_c, ep_s) = zx::EventPair::create();
+                tok.opt_in_to_constraints_oplock(fsysmem2::NodeOptInToConstraintsOplockRequest {
+                    server_end: Some(ep_s),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+        }
+        assert!(tok.sync().await.is_err(), "case {case} should fail");
+    }
 }

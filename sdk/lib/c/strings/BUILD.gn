@@ -14,6 +14,8 @@ llvm_libc_source_set("strings") {
     ":compat",
     ":ffs",
   ]
+
+  forward_variables_from(libc_optimize_speed_vars, "*")
 }
 
 # These are used in libc even when the rest of this directory is not.
@@ -24,6 +26,8 @@ llvm_libc_source_set("ffs") {
     "ffsl",
     "ffsll",
   ]
+
+  forward_variables_from(libc_optimize_speed_vars, "*")
 }
 
 llvm_libc_source_set("compat") {
@@ -36,6 +40,8 @@ llvm_libc_source_set("compat") {
   ]
 
   deps = [ ":swab" ]
+
+  forward_variables_from(libc_optimize_speed_vars, "*")
 }
 
 # This lives in libc/src/unistd upstream because it's declared in <unistd.h>
@@ -43,6 +49,8 @@ llvm_libc_source_set("compat") {
 llvm_libc_source_set("swab") {
   dir = "unistd"
   functions = [ "swab" ]
+
+  forward_variables_from(libc_optimize_speed_vars, "*")
 }
 
 # This provides an archive library of the universally safe string functions.

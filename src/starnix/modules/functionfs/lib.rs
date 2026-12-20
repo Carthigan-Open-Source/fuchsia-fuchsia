@@ -611,7 +611,7 @@ async fn start_adb_on_device(
         (adb_channel, bulk_out_channel, bulk_in_channel);
 
     let start_res = device_proxy
-        .start_adb(server_end, Some(bulk_out_server), Some(bulk_in_server))
+        .start_adb(server_end, bulk_out_server, bulk_in_server)
         .map(Some)
         .on_timeout(fasync::MonotonicInstant::after(ADB_CONTROL_RPC_TIMEOUT), || None)
         .await;
@@ -2430,8 +2430,8 @@ mod tests {
                     responder.send(Ok(())).expect("reply StartAdb");
                     (
                         interface.into_stream(),
-                        TestEndpoint::new(bulk_out.expect("bulk_out").into_stream()),
-                        TestEndpoint::new(bulk_in.expect("bulk_in").into_stream()),
+                        TestEndpoint::new(bulk_out.into_stream()),
+                        TestEndpoint::new(bulk_in.into_stream()),
                     )
                 }
                 other => panic!("Expected StartAdb request, got {other:?}"),
@@ -2479,8 +2479,8 @@ mod tests {
                             responder.send(Ok(())).expect("send StartAdb #1 Ok");
                             (
                                 interface.into_stream(),
-                                TestEndpoint::new(bulk_out.expect("bulk_out").into_stream()),
-                                TestEndpoint::new(bulk_in.expect("bulk_in").into_stream()),
+                                TestEndpoint::new(bulk_out.into_stream()),
+                                TestEndpoint::new(bulk_in.into_stream()),
                             )
                         }
                         other => panic!("Expected StartAdb #1, got {other:?}"),
@@ -4143,11 +4143,7 @@ mod tests {
                     responder,
                 }))) => {
                     responder.send(Ok(())).expect("send StartAdb #1 Ok");
-                    (
-                        interface.into_stream(),
-                        bulk_out.expect("bulk_out").into_stream(),
-                        bulk_in.expect("bulk_in").into_stream(),
-                    )
+                    (interface.into_stream(), bulk_out.into_stream(), bulk_in.into_stream())
                 }
                 other => panic!("Expected StartAdb #1, got {other:?}"),
             };

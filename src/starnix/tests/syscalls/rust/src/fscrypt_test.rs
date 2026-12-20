@@ -75,15 +75,16 @@ mod fscrypt_test {
         set_encryption_policy_with_flags(dir, identifier, FSCRYPT_POLICY_FLAGS_PAD_16 as u8)
     }
 
-    fn set_encryption_policy_with_flags(
+    fn set_encryption_policy_with_mode_and_flags(
         dir: &std::fs::File,
         identifier: [u8; 16],
+        filenames_mode: u8,
         flags: u8,
     ) -> i32 {
         let policy = fscrypt_policy_v2 {
             version: 2,
             contents_encryption_mode: FSCRYPT_MODE_AES_256_XTS as u8,
-            filenames_encryption_mode: FSCRYPT_MODE_AES_256_CTS as u8,
+            filenames_encryption_mode: filenames_mode,
             flags,
             master_key_identifier: identifier,
             ..Default::default()
@@ -92,25 +93,60 @@ mod fscrypt_test {
         // - `dir` is an open `File`, so `dir.as_raw_fd()` is a valid fd.
         // - `&policy` is a valid pointer to a correctly initialized `fscrypt_policy_v2`.
         // - The `ioctl` command accepts a pointer to a `fscrypt_policy_v2` struct.
-        let ret = unsafe {
+        unsafe {
             libc::ioctl(dir.as_raw_fd(), FS_IOC_SET_ENCRYPTION_POLICY.try_into().unwrap(), &policy)
-        };
-        ret
+        }
+    }
+
+    fn set_encryption_policy_with_flags(
+        dir: &std::fs::File,
+        identifier: [u8; 16],
+        flags: u8,
+    ) -> i32 {
+        set_encryption_policy_with_mode_and_flags(
+            dir,
+            identifier,
+            FSCRYPT_MODE_AES_256_CTS as u8,
+            flags,
+        )
     }
 
     fn set_encryption_policy_hctr2(dir: &std::fs::File, identifier: [u8; 16]) -> i32 {
+        set_encryption_policy_hctr2_with_flags(dir, identifier, FSCRYPT_POLICY_FLAGS_PAD_16 as u8)
+    }
+
+    fn set_encryption_policy_hctr2_with_flags(
+        dir: &std::fs::File,
+        identifier: [u8; 16],
+        flags: u8,
+    ) -> i32 {
+        set_encryption_policy_with_mode_and_flags(
+            dir,
+            identifier,
+            FSCRYPT_MODE_AES_256_HCTR2 as u8,
+            flags,
+        )
+    }
+
+    fn get_encryption_policy_v2(dir: &std::fs::File) -> fscrypt_policy_v2 {
+        let v2_size = std::mem::size_of::<fscrypt_policy_v2>() as u64;
+        let mut ex_arg = fscrypt_get_policy_ex_arg { policy_size: v2_size, ..Default::default() };
+        // SAFETY: `dir` is an open `File` and `&mut ex_arg` points to a valid
+        // `fscrypt_get_policy_ex_arg` whose `policy_size` matches `fscrypt_policy_v2`.
         let ret = unsafe {
-            let policy = fscrypt_policy_v2 {
-                version: 2,
-                contents_encryption_mode: FSCRYPT_MODE_AES_256_XTS as u8,
-                filenames_encryption_mode: FSCRYPT_MODE_AES_256_HCTR2 as u8,
-                flags: FSCRYPT_POLICY_FLAGS_PAD_16 as u8,
-                master_key_identifier: identifier,
-                ..Default::default()
-            };
-            libc::ioctl(dir.as_raw_fd(), FS_IOC_SET_ENCRYPTION_POLICY.try_into().unwrap(), &policy)
+            libc::ioctl(
+                dir.as_raw_fd(),
+                FS_IOC_GET_ENCRYPTION_POLICY_EX.try_into().unwrap(),
+                &mut ex_arg,
+            )
         };
-        ret
+        assert_eq!(ret, 0, "GET_ENCRYPTION_POLICY_EX failed");
+        assert_eq!(
+            ex_arg.policy_size, v2_size,
+            "unexpected policy_size from GET_ENCRYPTION_POLICY_EX"
+        );
+        // SAFETY: The ioctl succeeded with `v2_size` bytes on a v2-encrypted directory.
+        unsafe { ex_arg.policy.v2 }
     }
 
     fn remove_encryption_key(root_dir: &std::fs::File, identifier: [u8; 16]) -> i32 {
@@ -1755,6 +1791,87 @@ mod fscrypt_test {
         assert_eq!(returned_v2.master_key_identifier, identifier);
 
         std::fs::remove_dir_all(dir_path).expect("failed to remove policy_ex_dir");
+    }
+
+    #[test]
+    #[serial]
+    fn hctr2_lblk64_policy_and_operations() {
+        let Some(root_path) = get_root_path() else { return };
+
+        let root_dir = std::fs::File::open(&root_path).expect("open root_path failed");
+        let dir_path = PathBuf::from(&root_path).join("hctr2_lblk64_dir");
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir(&dir_path).expect("create_dir failed");
+        let dir = std::fs::File::open(&dir_path).expect("open dir failed");
+
+        let (ret, arg_vec) = add_encryption_key(&root_dir);
+        assert_eq!(ret, 0);
+        let (arg_struct, raw_key) = fscrypt_add_key_arg::read_from_prefix(&arg_vec).unwrap();
+        // SAFETY: `add_encryption_key` uses `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`, so the kernel
+        // populated `u.identifier` on success (`ret == 0`).
+        let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+
+        let expected_flags =
+            (FSCRYPT_POLICY_FLAGS_PAD_16 | FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64) as u8;
+        assert_eq!(
+            set_encryption_policy_hctr2_with_flags(&dir, identifier, expected_flags),
+            0,
+            "SET_ENCRYPTION_POLICY with HCTR2+LBLK64 failed"
+        );
+
+        // Re-setting the same policy succeeds; changing filenames_encryption_mode to CTS fails
+        // with EEXIST.
+        assert_eq!(
+            set_encryption_policy_hctr2_with_flags(&dir, identifier, expected_flags),
+            0,
+            "re-setting identical HCTR2+LBLK64 policy failed"
+        );
+
+        let ret = set_encryption_policy_with_flags(&dir, identifier, expected_flags);
+        assert_eq!(ret, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EEXIST));
+
+        // Create a file, subdirectory, nested file, and symlink under the HCTR2 directory.
+        std::fs::write(dir_path.join("hello.txt"), "hctr2-contents").expect("write file failed");
+        let subdir_path = dir_path.join("subdir");
+        std::fs::create_dir(&subdir_path).expect("create subdir failed");
+        std::fs::write(subdir_path.join("nested.txt"), "nested-contents")
+            .expect("write nested failed");
+        std::os::unix::fs::symlink("some/target/path", dir_path.join("link"))
+            .expect("create symlink failed");
+        drop(dir);
+
+        // Lock the directory and verify GET_ENCRYPTION_POLICY_EX still reports AES_256_HCTR2 on
+        // the locked parent directory.
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+        std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches failed");
+
+        let locked_dir = std::fs::File::open(&dir_path).expect("open locked dir failed");
+        let returned_v2 = get_encryption_policy_v2(&locked_dir);
+        assert_eq!(returned_v2.filenames_encryption_mode, FSCRYPT_MODE_AES_256_HCTR2 as u8);
+        assert_eq!(returned_v2.flags, expected_flags);
+        assert_eq!(returned_v2.master_key_identifier, identifier);
+        drop(locked_dir);
+
+        // Re-add the key and verify file, inherited subdir, and symlink all decrypt cleanly.
+        assert_eq!(add_encryption_key_with_key_bytes(&root_dir, raw_key).0, 0);
+        assert_eq!(std::fs::read_to_string(dir_path.join("hello.txt")).unwrap(), "hctr2-contents");
+        assert_eq!(
+            std::fs::read_to_string(subdir_path.join("nested.txt")).unwrap(),
+            "nested-contents"
+        );
+        assert_eq!(
+            std::fs::read_link(dir_path.join("link")).unwrap(),
+            PathBuf::from("some/target/path")
+        );
+        let child_dir = std::fs::File::open(&subdir_path).expect("open unlocked subdir failed");
+        let child_v2 = get_encryption_policy_v2(&child_dir);
+        assert_eq!(child_v2.filenames_encryption_mode, FSCRYPT_MODE_AES_256_HCTR2 as u8);
+        assert_eq!(child_v2.flags, expected_flags);
+        drop(child_dir);
+
+        std::fs::remove_dir_all(dir_path).expect("failed to remove hctr2_lblk64_dir");
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
     }
 
     #[test]

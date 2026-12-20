@@ -50,6 +50,58 @@ fn enter_try_wait_src(h: &mut FakeTimeHarness) {
     assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
 }
 
+/// Drives a `Try.SNK`-enabled port into `TryWait.SRC` with residual VBUS above `vSafe0V`.
+fn enter_try_wait_src_residual(h: &mut FakeTimeHarness, vbus_present: bool, expect_armed: bool) {
+    attach_sink_partner(h);
+    h.tcpc.set_cc(OPEN);
+    h.tcpc.set_vsafe0v(false);
+    if !vbus_present {
+        h.tcpc.set_vbus_present(false);
+    }
+    h.advance(DEFAULT_T_DRP_TRY);
+    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
+    assert_eq!(h.tcpc.is_vbus_discharge_armed(), expect_armed);
+}
+
+/// Drives a `Try.SNK`-enabled port through `AttachWait.SRC` into `Try.SNK` waiting for VBUS.
+fn enter_try_snk_waiting_for_vbus(h: &mut FakeTimeHarness) {
+    attach_sink_partner(h);
+    h.tcpc.set_vbus_present(false);
+    h.tcpc.set_cc(SNK_CC1);
+    h.advance(DEFAULT_T_DRP_TRY);
+    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+}
+
+/// Drives a `Try.SNK`-enabled port past the live-VBUS polling window into `TryWait.SRC`.
+fn poll_live_vbus_to_try_wait_src(h: &mut FakeTimeHarness) {
+    h.tcpc.set_vsafe0v(true);
+    attach_sink_partner(h);
+    h.tcpc.clear_discharge_writes();
+    h.tcpc.set_vbus_level(VbusLevel::Present);
+    h.tcpc.set_cc(OPEN);
+    h.advance(DEFAULT_T_DRP_TRY);
+    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+    for _ in 0..VBUS_WAIT_FULL_TICKS {
+        h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+    }
+    h.advance(FINAL_CLAMPED_TICK);
+    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
+}
+
+/// Completes a failed `Try.SNK` -> `TryWait.SRC` -> `Unattached.SNK` cycle to arm cooldown.
+fn enter_try_snk_cooldown(h: &mut FakeTimeHarness) {
+    h.cc_alert(SRC_CC1, None).unwrap();
+    h.advance(DEFAULT_T_CC_DEBOUNCE);
+    assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
+    h.tcpc.set_cc(OPEN);
+    h.advance(DEFAULT_T_DRP_TRY);
+    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
+    h.advance(DEFAULT_T_DRP_TRY);
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct TryTelemetry {
     entries: u64,
@@ -135,11 +187,7 @@ fn test_try_snk_drp_partner_becomes_source() {
 #[fuchsia::test]
 fn test_try_snk_rp_without_vbus_waits_and_attaches_on_vbus() {
     let mut h = try_snk_harness(TryRole::Sink, |port| port);
-    attach_sink_partner(&mut h);
-    h.tcpc.set_vbus_present(false);
-    h.tcpc.set_cc(SNK_CC1);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+    enter_try_snk_waiting_for_vbus(&mut h);
     h.advance(LONG_WAIT);
     assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
     assert!(!h.tcpc.is_busy());
@@ -155,11 +203,7 @@ fn test_try_snk_rp_without_vbus_waits_and_attaches_on_vbus() {
 #[fuchsia::test]
 fn test_try_snk_rp_loss_without_vbus_enters_try_wait_src() {
     let mut h = try_snk_harness(TryRole::Sink, |port| port);
-    attach_sink_partner(&mut h);
-    h.tcpc.set_vbus_present(false);
-    h.tcpc.set_cc(SNK_CC1);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+    enter_try_snk_waiting_for_vbus(&mut h);
     assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
 
     h.cc_alert(OPEN, None).unwrap();
@@ -227,19 +271,16 @@ fn test_try_wait_src_attach_failure_and_supply_loss() {
     assert_eq!(h.tcpc.hold_reason(), Some(HoldReason::AttachFailed));
 
     h.tcpc.hw().faults.source_enable = Fault::Ok;
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.retry_source_attach(None)).unwrap();
+    h.retry_source_attach(None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     // Initial boot-unknown cleanup `false`, failed `write_vbus_source(true)` cleanup `false`,
     // then `true` once retry succeeds.
     assert_eq!(h.tcpc.source_writes(), vec![false, false, true]);
 
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.handle_source_supply_lost(None)).unwrap();
+    h.source_supply_lost(None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert_eq!(h.tcpc.hold_reason(), Some(HoldReason::SupplyLost));
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.retry_source_attach(None)).unwrap();
+    h.retry_source_attach(None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     assert_eq!(h.tcpc.source_writes(), vec![false, false, true, false, true]);
     assert_eq!(try_telemetry(&h), TryTelemetry { entries: 1, sinks: 0 });
@@ -252,13 +293,7 @@ fn test_try_wait_src_attach_failure_and_supply_loss() {
 fn test_try_wait_src_without_vsafe0v_ends_through_error_recovery() {
     let mut h =
         try_snk_harness(TryRole::Sink, |port| port.with_discharge_timeout(DISCHARGE_TIMEOUT));
-    attach_sink_partner(&mut h);
-    h.tcpc.set_cc(OPEN);
-    h.tcpc.set_vsafe0v(false);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
-    assert!(h.tcpc.is_vbus_discharge_armed());
+    enter_try_wait_src_residual(&mut h, true, true);
 
     let (lease, lease_peer) = zx::EventPair::create();
     h.cc_alert(SRC_CC1, Some(lease)).unwrap();
@@ -319,15 +354,13 @@ fn test_try_snk_interrupted_by_disable() {
     h.tcpc.set_cc(OPEN);
     h.advance(DEFAULT_T_DRP_TRY);
     assert_eq!(h.tcpc.pending_timer(), "try_cc_debounce");
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.set_enabled(false, None)).unwrap();
+    h.set_enabled(false, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
     assert_eq!(h.tcpc.pending_timer(), "none");
     assert_eq!(h.tcpc.role_writes().last(), Some(&RoleControl::FORCE_OPEN));
 
     h.advance(DEFAULT_T_ERROR_RECOVERY);
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.set_enabled(true, None)).unwrap();
+    h.set_enabled(true, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
     attach_sink_partner(&mut h);
     assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
@@ -343,8 +376,7 @@ fn test_try_snk_interrupted_by_reset() {
     assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
     assert_eq!(h.tcpc.pending_timer(), "drp_try");
     h.tcpc.set_cc(OPEN);
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.recover_from_reset(None)).unwrap();
+    h.recover_from_reset(None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(h.tcpc.pending_timer(), "none");
     assert_eq!(h.tcpc.role_writes().last(), Some(&RoleControl::DRP_RD));
@@ -463,12 +495,7 @@ fn test_try_wait_src_rd_loss_past_drp_try_debouncing_exits_immediately() {
 #[fuchsia::test]
 fn test_try_wait_src_rd_loss_past_drp_try_waiting_for_vbus_exits_immediately() {
     let mut h = try_snk_harness(TryRole::Sink, |port| port);
-    attach_sink_partner(&mut h);
-    h.tcpc.set_cc(OPEN);
-    h.tcpc.set_vsafe0v(false);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
+    enter_try_wait_src_residual(&mut h, true, true);
 
     h.cc_alert(SRC_CC1, None).unwrap();
     h.advance(DEFAULT_TRY_WAIT_SRC_DEBOUNCE);
@@ -519,11 +546,7 @@ fn test_try_wait_src_failed_discharge_write_still_times_out() {
 #[fuchsia::test]
 fn test_try_snk_waiting_for_vbus_tolerates_brief_open() {
     let mut h = try_snk_harness(TryRole::Sink, |port| port);
-    attach_sink_partner(&mut h);
-    h.tcpc.set_vbus_present(false);
-    h.tcpc.set_cc(SNK_CC1);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+    enter_try_snk_waiting_for_vbus(&mut h);
     assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
 
     // Brief PD traffic pulse to `SNK.Open` shorter than `tTryCCDebounce`.
@@ -695,11 +718,7 @@ fn test_try_snk_rp_rise_during_try_cc_debounce_debounces_rp_value_change() {
 fn test_try_snk_rp_rise_while_waiting_for_vbus_debounces_rp_value_change() {
     let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
     let mut h = try_snk_harness(TryRole::Sink, |port| port);
-    attach_sink_partner(&mut h);
-    h.tcpc.set_vbus_present(false);
-    h.tcpc.set_cc(SNK_CC1);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
+    enter_try_snk_waiting_for_vbus(&mut h);
     assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
     assert_eq!(h.tcpc.pending_timer(), "none");
 
@@ -844,12 +863,7 @@ fn test_try_wait_src_waiting_for_vbus_attaches_on_vbus_change() {
     let mut h = try_snk_harness(TryRole::Sink, |port| {
         port.with_discharge_timeout(DEFAULT_DISCHARGE_TIMEOUT)
     });
-    attach_sink_partner(&mut h);
-    h.tcpc.set_cc(OPEN);
-    h.tcpc.set_vsafe0v(false);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
+    enter_try_wait_src_residual(&mut h, true, true);
 
     h.cc_alert(SRC_CC1, None).unwrap();
     h.advance(DEFAULT_TRY_WAIT_SRC_DEBOUNCE);
@@ -1054,8 +1068,7 @@ fn test_try_wait_src_stale_role_cache_blocks_5v_and_recovers_on_retry() {
     // verify `retry_source_attach` writes `RESOLVED_SRC` before enabling 5V VBUS.
     h.tcpc.hw().faults.role_write = Fault::Ok;
     h.tcpc.clear_role_writes();
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.retry_source_attach(None)).unwrap();
+    h.retry_source_attach(None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     assert_eq!(h.tcpc.role_writes(), vec![RESOLVED_SRC]);
     assert_eq!(h.tcpc.role_control(), Some(RESOLVED_SRC));
@@ -1114,17 +1127,10 @@ fn test_try_snk_rp_rp_falls_through_to_try_wait_src_and_unattached() {
 fn test_try_wait_src_port_type_change_cleans_deadline_and_discharge() {
     let mut h =
         try_snk_harness(TryRole::Sink, |port| port.with_discharge_timeout(DISCHARGE_TIMEOUT));
-    attach_sink_partner(&mut h);
-    h.tcpc.set_cc(OPEN);
-    h.tcpc.set_vsafe0v(false);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
-    assert!(h.tcpc.is_vbus_discharge_armed());
+    enter_try_wait_src_residual(&mut h, true, true);
     assert!(h.tcpc.try_deadline().is_some());
 
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.set_port_type(PortType::Sink, None)).unwrap();
+    h.set_port_type(PortType::Sink, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
     assert_eq!(h.tcpc.port_type(), PortType::Sink);
     assert_eq!(h.tcpc.role_writes().last(), Some(&RoleControl::FORCE_OPEN));
@@ -1155,12 +1161,7 @@ fn test_repeated_try_wait_src_discharge_timeout_via_try_snk_holds_and_recovers()
     let mut h = try_snk_harness(TryRole::Sink, |port| {
         port.with_discharge_timeout(DISCHARGE_TIMEOUT).with_error_recovery(zx::BootDuration::ZERO)
     });
-    attach_sink_partner(&mut h);
-    h.tcpc.set_cc(OPEN);
-    h.tcpc.set_vsafe0v(false);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
+    enter_try_wait_src_residual(&mut h, true, true);
     h.cc_alert(SRC_CC1, None).unwrap();
     h.advance(DISCHARGE_TIMEOUT);
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -1284,18 +1285,7 @@ fn test_try_wait_src_rogue_live_vbus_with_rd_trips_discharge_timeout_without_cla
         port.with_discharge_timeout(DISCHARGE_TIMEOUT).with_error_recovery(zx::BootDuration::ZERO)
     });
     for cycle in 1..=2 {
-        h.tcpc.set_vsafe0v(true);
-        attach_sink_partner(&mut h);
-        h.tcpc.clear_discharge_writes();
-        h.tcpc.set_vbus_level(VbusLevel::Present);
-        h.tcpc.set_cc(OPEN);
-        h.advance(DEFAULT_T_DRP_TRY);
-        h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-        for _ in 0..VBUS_WAIT_FULL_TICKS {
-            h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-        }
-        h.advance(FINAL_CLAMPED_TICK);
-        assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
+        poll_live_vbus_to_try_wait_src(&mut h);
         assert!(!h.tcpc.is_vbus_discharge_armed());
         assert!(!h.tcpc.discharge_writes().contains(&true));
         h.cc_alert(SRC_CC1, None).unwrap();
@@ -1434,7 +1424,7 @@ fn test_try_snk_and_try_wait_src_commit_when_role_cache_mismatches() {
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
 
-    h.tcpc.port.state.lock().runner.hw.role_control = Some(SINK_CC1_RD);
+    h.test_mutate(|s| s.runner.hw.role_control = Some(SINK_CC1_RD));
     h.tcpc.clear_role_writes();
     h.advance(JUST_BEFORE);
     assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
@@ -1442,7 +1432,7 @@ fn test_try_snk_and_try_wait_src_commit_when_role_cache_mismatches() {
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::STATIC_RD));
 
     h.tcpc.set_cc(OPEN);
-    h.tcpc.port.state.lock().runner.hw.role_control = Some(SINK_CC1_RD);
+    h.test_mutate(|s| s.runner.hw.role_control = Some(SINK_CC1_RD));
     h.tcpc.clear_role_writes();
     h.advance(DEFAULT_T_DRP_TRY);
     h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
@@ -1571,7 +1561,7 @@ fn test_try_wait_src_failed_role_write_skips_residual_discharge_but_bounds_partn
         try_snk_harness(TryRole::Sink, |port| port.with_discharge_timeout(DISCHARGE_TIMEOUT));
     enter_try_wait_src(&mut h);
     h.tcpc.hw().hw_role = Some(RoleControl::STATIC_RD);
-    h.tcpc.port.state.lock().runner.hw.role_control = Some(RoleControl::STATIC_RD);
+    h.test_mutate(|state| state.runner.hw.role_control = Some(RoleControl::STATIC_RD));
     h.tcpc.clear_discharge_writes();
     h.tcpc.set_vsafe0v(false);
     h.tcpc.set_vbus_present(false);
@@ -1627,17 +1617,7 @@ fn test_repeated_try_wait_src_timeout_without_rd_resets_via_error_recovery() {
         port.with_discharge_timeout(SHORT_TIMEOUT).with_error_recovery(DEFAULT_T_ERROR_RECOVERY)
     });
     for _ in 0..2 {
-        h.tcpc.set_vsafe0v(true);
-        attach_sink_partner(&mut h);
-        h.tcpc.set_cc(OPEN);
-        h.tcpc.set_vbus_level(VbusLevel::Present);
-        h.advance(DEFAULT_T_DRP_TRY);
-        h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-        for _ in 0..VBUS_WAIT_FULL_TICKS {
-            h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-        }
-        h.advance(FINAL_CLAMPED_TICK);
-        assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
+        poll_live_vbus_to_try_wait_src(&mut h);
         h.advance(SHORT_TIMEOUT);
         assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
         assert!(!h.tcpc.is_disabled());
@@ -1656,15 +1636,7 @@ fn test_try_snk_default_cooldown_skips_repeat_try_snk_on_reattach() {
     const REATTACH_WITHIN_COOLDOWN: zx::BootDuration = zx::BootDuration::from_millis(400);
 
     let mut h = try_snk_harness(TryRole::Sink, |port| port.with_cc_debounce(DEFAULT_T_CC_DEBOUNCE));
-    h.cc_alert(SRC_CC1, None).unwrap();
-    h.advance(DEFAULT_T_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
-    h.tcpc.set_cc(OPEN);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
-    h.advance(DEFAULT_T_DRP_TRY);
-    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    enter_try_snk_cooldown(&mut h);
     assert_eq!(try_telemetry(&h), TryTelemetry { entries: 1, sinks: 0 });
 
     // Re-enter `AttachWait.SRC` at 400ms (< 500ms cooldown), while `tCCDebounce` finishes at 570ms
@@ -1828,10 +1800,8 @@ fn test_set_port_type_drp_try_role_switch_preserves_session_and_clears_cooldown(
     h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
     assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
     // Toggling `TryRole` in `TryWait.SRC` preserves the in-progress session and suppression latch.
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.set_port_type(PortType::Drp(TryRole::None), None)).unwrap();
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.set_port_type(PortType::Drp(TryRole::Sink), None)).unwrap();
+    h.set_port_type(PortType::Drp(TryRole::None), None).unwrap();
+    h.set_port_type(PortType::Drp(TryRole::Sink), None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
 
     h.cc_alert(SRC_CC1, None).unwrap();
@@ -1839,8 +1809,7 @@ fn test_set_port_type_drp_try_role_switch_preserves_session_and_clears_cooldown(
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
 
     h.tcpc.clear_events();
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.set_port_type(PortType::Drp(TryRole::None), None)).unwrap();
+    h.set_port_type(PortType::Drp(TryRole::None), None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     assert_eq!(h.tcpc.port_type(), PortType::Drp(TryRole::None));
     assert!(h.tcpc.events().is_empty());
@@ -1854,15 +1823,7 @@ fn test_try_snk_cooldown_survives_aborted_attach_wait_src_bounce() {
     const BOUNCE_DURATION: zx::BootDuration = zx::BootDuration::from_millis(50);
 
     let mut h = try_snk_harness(TryRole::Sink, |port| port.with_cc_debounce(DEFAULT_T_CC_DEBOUNCE));
-    h.cc_alert(SRC_CC1, None).unwrap();
-    h.advance(DEFAULT_T_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
-    h.tcpc.set_cc(OPEN);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
-    h.advance(DEFAULT_T_DRP_TRY);
-    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    enter_try_snk_cooldown(&mut h);
 
     // An `SRC.Rd` glitch shorter than `tCCDebounce` returns to `Unattached.SNK` and preserves the
     // remaining cooldown window, so a second `SRC.Rd` within 500ms still commits `Attached.SRC`.
@@ -1895,25 +1856,15 @@ fn test_try_snk_cooldown_cleared_while_suppressed_in_attach_wait_src() {
     const BOUNCE_DURATION: zx::BootDuration = zx::BootDuration::from_millis(50);
 
     let mut h = try_snk_harness(TryRole::Sink, |port| port.with_cc_debounce(DEFAULT_T_CC_DEBOUNCE));
-    h.cc_alert(SRC_CC1, None).unwrap();
-    h.advance(DEFAULT_T_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
-    h.tcpc.set_cc(OPEN);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
-    h.advance(DEFAULT_T_DRP_TRY);
-    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    enter_try_snk_cooldown(&mut h);
 
     // Re-enter `AttachWait.SRC` within cooldown (`SuppressCurrent { restore_cooldown: Some(_) }`),
     // toggle `TryRole` to clear the saved cooldown, then abort back to `Unattached.SNK`.
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     h.advance(BOUNCE_DURATION);
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.set_port_type(PortType::Drp(TryRole::None), None)).unwrap();
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(tcpc.set_port_type(PortType::Drp(TryRole::Sink), None)).unwrap();
+    h.set_port_type(PortType::Drp(TryRole::None), None).unwrap();
+    h.set_port_type(PortType::Drp(TryRole::Sink), None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
 
     h.cc_alert(OPEN, None).unwrap();
@@ -1933,14 +1884,7 @@ fn test_try_snk_cooldown_cleared_while_suppressed_in_attach_wait_src() {
 fn test_try_wait_src_residual_discharge_disarms_on_live_vbus_exit_to_unattached() {
     let mut h =
         try_snk_harness(TryRole::Sink, |port| port.with_discharge_timeout(DISCHARGE_TIMEOUT));
-    attach_sink_partner(&mut h);
-    h.tcpc.set_cc(OPEN);
-    h.tcpc.set_vsafe0v(false);
-    h.tcpc.set_vbus_present(false);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
-    assert!(h.tcpc.is_vbus_discharge_armed());
+    enter_try_wait_src_residual(&mut h, false, true);
 
     h.tcpc.set_vbus_level(VbusLevel::Present);
     h.advance(DEFAULT_T_DRP_TRY);
@@ -1982,14 +1926,7 @@ fn test_try_wait_src_vsafe0v_bounce_to_live_vbus_disarms_and_rebounds_timeout() 
     let mut h = try_snk_harness(TryRole::Sink, |port| {
         port.with_vsafe0v_debounce(VSAFE0V_DEBOUNCE).with_discharge_timeout(DISCHARGE_TIMEOUT)
     });
-    attach_sink_partner(&mut h);
-    h.tcpc.set_cc(OPEN);
-    h.tcpc.set_vsafe0v(false);
-    h.tcpc.set_vbus_present(false);
-    h.advance(DEFAULT_T_DRP_TRY);
-    h.advance(DEFAULT_T_TRY_CC_DEBOUNCE);
-    assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
-    assert!(h.tcpc.is_vbus_discharge_armed());
+    enter_try_wait_src_residual(&mut h, false, true);
 
     // Brief `vSafe0V` dip starts `vsafe0v_timer`, then partner drives 5 V live VBUS before
     // `vsafe0v_debounce` expires: bounce handling disarms discharge and keeps `DischargeTimeout`.
@@ -2031,23 +1968,6 @@ fn test_try_snk_final_clamped_tick_skips_vbus_present_read() {
     h.advance(FINAL_CLAMPED_TICK);
     assert_eq!(h.tcpc.typec_state(), TypecState::TryWaitSrc);
     assert_eq!(h.tcpc.hw().vbus_present_read_count, 1);
-}
-
-/// Verifies that a single transient discharge disarm error on `EnterTrySnk` is retried once and
-/// succeeds without leaving discharge armed.
-#[fuchsia::test(logging = false)]
-fn test_try_snk_retries_transient_discharge_disarm_failure() {
-    let mut h = try_snk_harness(TryRole::Sink, |port| port);
-    h.tcpc.set_vsafe0v(false);
-    attach_sink_partner(&mut h);
-    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
-    assert!(h.tcpc.is_vbus_discharge_armed());
-
-    h.tcpc.set_vsafe0v(true);
-    h.tcpc.hw().faults.discharge = Fault::Once;
-    h.vbus_alert(None).unwrap();
-    assert_eq!(h.tcpc.typec_state(), TypecState::TrySnk);
-    assert!(!h.tcpc.is_vbus_discharge_armed());
 }
 
 /// Verifies that `Try.SNK` preserves `probed_single_pin` across `WaitingForVbus` (never writing

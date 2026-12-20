@@ -12,7 +12,7 @@ use crate::vfs::{
     CacheMode, CheckAccessReason, DirEntry, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
     FileSystemOptions, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeLinkBehavior, FsNodeOps,
     FsString, MemoryXattrStorage, Mount, MountInfo, Namespace, PosixAclEntry, PosixAclTag,
-    TimestampPolicy, WhatToMount, XattrStorage, fs_node_impl_not_dir, fs_node_impl_symlink,
+    TimestampPolicy, XattrStorage, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
 use starnix_sync::{LockGuarded, Mutex};
 use starnix_uapi::auth::{
@@ -3058,14 +3058,7 @@ async fn xattr_error_precedence_sgid_and_exec_seal() {
         let acl_fs = create_test_fs(&current_task, true);
         let non_acl_fs = create_test_fs(&current_task, false);
         let rw_mount = MountInfo::detached();
-        let ro_mount: MountInfo = {
-            let mounts_guard = current_task.kernel().mounts_lock();
-            Some(
-                Mount::new(&mounts_guard, WhatToMount::Fs(acl_fs.clone()), MountpointFlags::RDONLY)
-                    .expect("ro mount"),
-            )
-            .into()
-        };
+        let ro_mount: MountInfo = Some(Mount::new(acl_fs.clone(), MountpointFlags::RDONLY)).into();
         let access_name = PosixAclKind::Access.xattr_name();
         let default_name = PosixAclKind::Default.xattr_name();
         let valid_raw = sample_extended_acl().to_xattr();

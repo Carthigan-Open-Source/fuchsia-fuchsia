@@ -175,6 +175,7 @@ pub(crate) struct ChargerInspectSnapshot {
     pub(crate) input_current_ua: Option<i32>,
     pub(crate) premature_charge_done: bool,
     pub(crate) charge_source: Option<fpower::ChargeSource>,
+    pub(crate) raw_charge_status: Option<fpower::ChargeStatus>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -421,6 +422,10 @@ pub struct BatteryInfoRecorders {
     previous_charge_source_connected: Cell<Option<bool>>,
     charge_phase: RefCell<EnumStateRecorder<BatteryChargePhase>>,
     previous_charge_phase: RefCell<Option<BatteryChargePhase>>,
+    raw_charge_status: RefCell<EnumStateRecorder<BatteryChargeStatus>>,
+    previous_raw_charge_status: RefCell<Option<BatteryChargeStatus>>,
+    previous_premature_charge_done: Cell<bool>,
+    premature_charge_done_reason: String,
     fault_detector: Rc<FaultDetector>,
 
     // Diagnostics Inspect node for transport/FIDL reliability counters,
@@ -457,7 +462,7 @@ pub struct BatteryInfoRecorders {
 }
 
 impl BatteryInfoRecorders {
-    pub fn new(config: RecorderConfig) -> Self {
+    pub(crate) fn new(config: RecorderConfig, full_soc_threshold_percent: u8) -> Self {
         let mut raw_level_percent_opts = PersistenceOptions::new("raw_level_percent".to_string());
         let mut level_percent_opts = PersistenceOptions::new("level_percent".to_string());
         let mut present_voltage_opts = PersistenceOptions::new("present_voltage".to_string());
@@ -473,6 +478,7 @@ impl BatteryInfoRecorders {
         let mut health_opts = PersistenceOptions::new("health".to_string());
         let mut charge_status_opts = PersistenceOptions::new("charge_status".to_string());
         let mut charge_phase_opts = PersistenceOptions::new("charge_phase".to_string());
+        let mut raw_charge_status_opts = PersistenceOptions::new("raw_charge_status".to_string());
 
         // Apply overrides and create persistence directories before initializing any recorders
         if let Some(PersistenceDirs { storage_dir, volatile_dir }) = &config.persistence_dirs {
@@ -506,6 +512,8 @@ impl BatteryInfoRecorders {
                 charge_status_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
             charge_phase_opts =
                 charge_phase_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
+            raw_charge_status_opts =
+                raw_charge_status_opts.storage_dir(storage_dir).volatile_dir(volatile_dir);
         }
 
         let fault_detector = FaultDetector::new(STALE_DATA_TIMER, config.persistence_dirs);
@@ -588,6 +596,11 @@ impl BatteryInfoRecorders {
             MAX_CHARGE_PHASE_MEASUREMENTS,
             charge_phase_opts,
         );
+        let raw_charge_status_recorder = Self::create_enum_recorder(
+            "raw_charge_status",
+            MAX_CHARGE_STATUS_MEASUREMENTS,
+            raw_charge_status_opts,
+        );
 
         let diagnostics_root = inspect::component::inspector().root().create_child("diagnostics");
 
@@ -665,6 +678,12 @@ impl BatteryInfoRecorders {
             previous_charge_source_connected: Cell::new(None),
             charge_phase: RefCell::new(charge_phase_recorder),
             previous_charge_phase: RefCell::new(None),
+            raw_charge_status: RefCell::new(raw_charge_status_recorder),
+            previous_raw_charge_status: RefCell::new(None),
+            previous_premature_charge_done: Cell::new(false),
+            premature_charge_done_reason: format!(
+                "premature_charge_done_below_{full_soc_threshold_percent}_percent"
+            ),
             fault_detector,
             _diagnostics_root: diagnostics_root,
             _fidl_errors_node: fidl_errors_node,
@@ -821,14 +840,21 @@ impl BatteryInfoRecorders {
         }
     }
 
-    fn record_charge_status_on_change(&self, status: Option<fpower::ChargeStatus>) -> bool {
+    fn record_charge_status_if_changed(
+        recorder: &RefCell<EnumStateRecorder<BatteryChargeStatus>>,
+        previous: &RefCell<Option<BatteryChargeStatus>>,
+        latest_status: Option<&StringProperty>,
+        status: Option<fpower::ChargeStatus>,
+    ) -> bool {
         if let Some(status) = status {
             let battery_status = BatteryChargeStatus::from(status);
-            let mut previous_status = self.previous_charge_status.borrow_mut();
+            let mut previous_status = previous.borrow_mut();
             if Some(battery_status) != *previous_status {
                 *previous_status = Some(battery_status);
-                self.latest_charge_status.set(battery_status.into());
-                self.charge_status.borrow_mut().record(battery_status);
+                if let Some(latest_status) = latest_status {
+                    latest_status.set(battery_status.into());
+                }
+                recorder.borrow_mut().record(battery_status);
                 return true;
             }
         }
@@ -877,6 +903,24 @@ impl BatteryInfoRecorders {
         }
     }
 
+    fn record_charge_status_on_change(&self, status: Option<fpower::ChargeStatus>) -> bool {
+        Self::record_charge_status_if_changed(
+            &self.charge_status,
+            &self.previous_charge_status,
+            Some(&self.latest_charge_status),
+            status,
+        )
+    }
+
+    pub(crate) fn record_raw_charge_status_on_change(&self, status: Option<fpower::ChargeStatus>) {
+        let _ = Self::record_charge_status_if_changed(
+            &self.raw_charge_status,
+            &self.previous_raw_charge_status,
+            None,
+            status,
+        );
+    }
+
     /// Publishes polished battery telemetry to both the `state_recorder` time-series histories
     /// and the `diagnostics` Inspect node.
     ///
@@ -905,13 +949,15 @@ impl BatteryInfoRecorders {
         let timestamp_ns = info.timestamp.unwrap_or(0);
         self.last_update_timestamp_ns.set(timestamp_ns);
 
-        if charger.premature_charge_done {
+        let was_premature =
+            self.previous_premature_charge_done.replace(charger.premature_charge_done);
+        if charger.premature_charge_done && !was_premature {
             self.premature_charge_done_count.add(1);
             self.last_anomaly_timestamp_ns.set(timestamp_ns);
-            self.last_anomaly_reason.set("premature_charge_done_below_95_percent");
+            self.last_anomaly_reason.set(&self.premature_charge_done_reason);
         }
 
-        if info.charge_status == Some(fpower::ChargeStatus::Charging) {
+        if charger.raw_charge_status == Some(fpower::ChargeStatus::Charging) {
             if let Some(current_ua) = info.present_charging_current_ua {
                 if current_ua <= 0 {
                     self.charging_zero_or_negative_current_count.add(1);
@@ -1073,7 +1119,7 @@ mod tests {
                 volatile_dir: volatile_path.to_str().unwrap().to_string(),
             }),
         };
-        (dir, BatteryInfoRecorders::new(config))
+        (dir, BatteryInfoRecorders::new(config, crate::config::DEFAULT_FULL_SOC_THRESHOLD_PERCENT))
     }
 
     // Helper to check if the detector is currently in a fault state
@@ -1445,6 +1491,7 @@ mod tests {
                 input_current_ua: Some(INPUT_CURRENT_UA),
                 premature_charge_done: true,
                 charge_source: info.charge_source,
+                raw_charge_status: info.charge_status,
             },
         );
         recorders.record_update_latency_us(45);
@@ -2044,6 +2091,59 @@ mod tests {
                     charge_source: "Usb",
                     charge_source_connected_count: 1u64,
                     charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+    }
+
+    /// Verifies that non-positive current anomaly tracking follows `raw_charge_status` rather than
+    /// the polished `ChargeStatus::Charging` emitted while ramping up to 100% under passthrough.
+    #[fuchsia::test]
+    async fn test_non_positive_current_anomaly_uses_raw_charge_status() {
+        const PASSTHROUGH_CURRENT_UA: i32 = -50_000;
+        const RAMP_TS_NS: i64 = 100;
+        const RAW_CHARGING_TS_NS: i64 = 200;
+
+        let (_dir, recorders) = create_recorders();
+        let global_inspector = inspect::component::inspector();
+
+        // Polished Charging while raw status is NotCharging (e.g. passthrough rest ramp) is not
+        // counted as charging with non-positive current.
+        let ramp_info = fpower::BatteryInfo {
+            charge_status: Some(fpower::ChargeStatus::Charging),
+            present_charging_current_ua: Some(PASSTHROUGH_CURRENT_UA),
+            timestamp: Some(RAMP_TS_NS),
+            ..Default::default()
+        };
+        recorders.record_battery_update(
+            &ramp_info,
+            ChargerInspectSnapshot {
+                raw_charge_status: Some(fpower::ChargeStatus::NotCharging),
+                ..ChargerInspectSnapshot::default()
+            },
+        );
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    charging_zero_or_negative_current_count: 0u64,
+                },
+            },
+        });
+
+        // Raw Charging with non-positive current still increments the anomaly counter.
+        recorders.record_battery_update(
+            &fpower::BatteryInfo { timestamp: Some(RAW_CHARGING_TS_NS), ..ramp_info },
+            ChargerInspectSnapshot {
+                raw_charge_status: Some(fpower::ChargeStatus::Charging),
+                ..ChargerInspectSnapshot::default()
+            },
+        );
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    charging_zero_or_negative_current_count: 1u64,
+                    last_anomaly_timestamp_ns: RAW_CHARGING_TS_NS,
+                    last_anomaly_reason: "charging_with_non_positive_current",
                 },
             },
         });

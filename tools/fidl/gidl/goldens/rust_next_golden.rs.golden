@@ -686,9 +686,6 @@ HandleDef{
 },
 ]);
             let _handle_koids = handle_defs.iter().map(get_handle_koid).collect::<Vec<_>>();
-            #[allow(unused)]
-            let mut handle_infos = select_handle_infos(&handle_defs, &[
-0,]);
 
         let buffer = Buffer::from_raw_parts(
             Vec::from(chunks![
@@ -727,9 +724,6 @@ HandleDef{
 },
 ]);
             let _handle_koids = handle_defs.iter().map(get_handle_koid).collect::<Vec<_>>();
-            #[allow(unused)]
-            let mut handle_infos = select_handle_infos(&handle_defs, &[
-0,]);
 
         let buffer = Buffer::from_raw_parts(
             Vec::from(chunks![

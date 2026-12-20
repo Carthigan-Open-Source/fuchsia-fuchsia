@@ -3877,22 +3877,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_clone_parent_inherits_caller_pgid_and_session() {
-        spawn_kernel_and_run(async move |current_task| {
-            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
-            child.thread_group().setsid().expect("setsid should succeed");
-            assert_ne!(child.thread_group().pgid(), current_task.thread_group().pgid());
-
-            let grandchild = child.clone_task_for_test(CLONE_PARENT as u64, Some(SIGCHLD));
-            assert_eq!(grandchild.thread_group().read().get_ppid(), current_task.get_pid());
-            assert_eq!(grandchild.thread_group().pgid(), child.thread_group().pgid());
-            let child_session = child.thread_group().read().session.clone();
-            assert_eq!(grandchild.thread_group().read().session, child_session);
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_clone_inherits_seccomp_state() {
         spawn_kernel_and_run(async move |current_task| {
             current_task.write().enable_no_new_privs();

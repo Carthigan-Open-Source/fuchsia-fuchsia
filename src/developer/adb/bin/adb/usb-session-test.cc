@@ -101,14 +101,6 @@ class MinimalUsbAdbImplServer : public fidl::Server<fuchsia_hardware_adb::UsbAdb
     EXPECT_TRUE(fidl::WireSendEvent(*binding_)->OnStatusChanged(flags).ok());
   }
 
-  void QueueTx(QueueTxRequest&, QueueTxCompleter::Sync& completer) override {
-    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
-  }
-
-  void Receive(ReceiveCompleter::Sync& completer) override {
-    completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
-  }
-
  private:
   std::mutex mutex_;
   std::shared_ptr<libsync::Completion> unbound_ __TA_GUARDED(mutex_);

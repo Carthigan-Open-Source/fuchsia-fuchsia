@@ -762,6 +762,25 @@ impl MockUsbFunction {
         }
     }
 
+    pub async fn wait_for_held_disable_endpoint(&self, hold_start_idx: usize) {
+        let (tx, mut rx) = mpsc::unbounded();
+        let already_held = {
+            let mut state = self.state.lock();
+            state.held_disable_notifier = Some(tx);
+            state.hold_disable_endpoint
+                && state.events[hold_start_idx..]
+                    .iter()
+                    .any(|e| matches!(e, MockEvent::DisableEndpoint { .. }))
+        };
+
+        if !already_held {
+            let _ = rx.next().await;
+        }
+
+        let mut state = self.state.lock();
+        state.held_disable_notifier = None;
+    }
+
     /// Waits until a `DisableEndpoint` responder is held *after* at least one `ConfigureEndpoint`
     /// event has occurred since `start_idx`, replying `Ok(())` to any earlier pre-configure reset
     /// `DisableEndpoint` calls while keeping `hold_disable_endpoint` enabled.

@@ -171,6 +171,16 @@ class FakeSysmem final {
     uint32_t token_releases = 0;
     uint32_t root_syncs = 0;
     uint32_t display_syncs = 0;
+    uint32_t root_oplock_opt_ins = 0;
+    uint32_t root_dup_oplock_opt_ins = 0;
+    uint32_t group_oplock_opt_ins = 0;
+    uint32_t group_opt_in_before_all_children_present = 0;
+    uint32_t group_opt_in_before_release = 0;
+    uint32_t child0_oplock_opt_ins = 0;
+    uint32_t child0_dup_oplock_opt_ins = 0;
+    uint32_t empty_child_oplock_opt_ins = 0;
+    uint32_t empty_child_opt_in_before_release = 0;
+    uint32_t empty_child_releases = 0;
   };
 
   void SetFailSyncIndex(int index) {
@@ -201,6 +211,23 @@ class FakeSysmem final {
     return it->second->stats;
   }
 
+  void FlushServerThread() {
+    libsync::Completion done;
+    async::PostTask(dispatcher_, [&done] { done.Signal(); });
+    done.Wait();
+  }
+
+  std::vector<zx::eventpair> TakeOplockPeers(uint64_t index) {
+    std::scoped_lock lock(mutex_);
+    auto it = collections_.find(index);
+    if (it == collections_.end()) {
+      return {};
+    }
+    std::vector<zx::eventpair> peers = std::move(it->second->oplock_peers);
+    it->second->oplock_peers.clear();
+    return peers;
+  }
+
  private:
   struct TokenRoute {
     uint64_t index = 0;
@@ -217,6 +244,7 @@ class FakeSysmem final {
     CollectionSpec spec;
     Stats stats;
     std::vector<PendingWait> pending_waits;
+    std::vector<zx::eventpair> oplock_peers;
   };
 
   static fuchsia_sysmem2::BufferCollectionInfo BuildCollectionInfo(const CollectionSpec& spec) {
@@ -269,14 +297,44 @@ class FakeSysmem final {
 
   class TokenServer final : public fidl::testing::TestBase<fuchsia_sysmem2::BufferCollectionToken> {
    public:
-    TokenServer(FakeSysmem& parent, uint64_t index, TokenBranch branch)
-        : parent_(parent), index_(index), branch_(branch) {}
+    TokenServer(FakeSysmem& parent, uint64_t index, TokenBranch branch, bool is_duplicate)
+        : parent_(parent), index_(index), branch_(branch), is_duplicate_(is_duplicate) {}
 
     void NotImplemented_(const std::string& /*name*/, fidl::CompleterBase& /*completer*/) override {
     }
     void handle_unknown_method(
         fidl::UnknownMethodMetadata<fuchsia_sysmem2::BufferCollectionToken> /*metadata*/,
         fidl::UnknownMethodCompleter::Sync& /*completer*/) override {}
+
+    void OptInToConstraintsOplock(OptInToConstraintsOplockRequest& request,
+                                  OptInToConstraintsOplockCompleter::Sync& /*completer*/) override {
+      EXPECT_TRUE(request.server_end().has_value() && request.server_end()->is_valid());
+      std::scoped_lock lock(parent_.mutex_);
+      if (auto it = parent_.collections_.find(index_); it != parent_.collections_.end()) {
+        auto& stats = it->second->stats;
+        if (branch_ == TokenBranch::kRoot) {
+          if (is_duplicate_) {
+            ++stats.root_dup_oplock_opt_ins;
+          } else {
+            ++stats.root_oplock_opt_ins;
+          }
+        } else if (branch_ == TokenBranch::kGroupChild0) {
+          if (is_duplicate_) {
+            ++stats.child0_dup_oplock_opt_ins;
+          } else {
+            ++stats.child0_oplock_opt_ins;
+          }
+        } else if (branch_ == TokenBranch::kGroupChild1) {
+          ++stats.empty_child_oplock_opt_ins;
+          if (!saw_release_) {
+            ++stats.empty_child_opt_in_before_release;
+          }
+        }
+        if (request.server_end().has_value() && request.server_end()->is_valid()) {
+          it->second->oplock_peers.push_back(std::move(*request.server_end()));
+        }
+      }
+    }
 
     void Sync(SyncCompleter::Sync& completer) override {
       EXPECT_TRUE(saw_duplicate_);
@@ -311,10 +369,14 @@ class FakeSysmem final {
     }
 
     void Release(ReleaseCompleter::Sync& completer) override {
+      saw_release_ = true;
       {
         std::scoped_lock lock(parent_.mutex_);
         if (auto it = parent_.collections_.find(index_); it != parent_.collections_.end()) {
           ++it->second->stats.token_releases;
+          if (branch_ == TokenBranch::kGroupChild1) {
+            ++it->second->stats.empty_child_releases;
+          }
         }
       }
       completer.Close(ZX_OK);
@@ -335,7 +397,8 @@ class FakeSysmem final {
         std::scoped_lock lock(parent_.mutex_);
         parent_.token_routes_.emplace(server_koid, TokenRoute{.index = index_, .branch = branch_});
       }
-      parent_.BindTokenOnServerThread(index_, branch_, std::move(server_end));
+      parent_.BindTokenOnServerThread(index_, branch_, std::move(server_end),
+                                      /*is_duplicate=*/true);
     }
 
     void CreateBufferCollectionTokenGroup(
@@ -357,7 +420,9 @@ class FakeSysmem final {
     FakeSysmem& parent_;
     const uint64_t index_;
     const TokenBranch branch_;
+    const bool is_duplicate_;
     bool saw_duplicate_ = false;
+    bool saw_release_ = false;
   };
 
   class GroupServer final
@@ -371,9 +436,32 @@ class FakeSysmem final {
         fidl::UnknownMethodMetadata<fuchsia_sysmem2::BufferCollectionTokenGroup> /*metadata*/,
         fidl::UnknownMethodCompleter::Sync& /*completer*/) override {}
 
+    void OptInToConstraintsOplock(OptInToConstraintsOplockRequest& request,
+                                  OptInToConstraintsOplockCompleter::Sync& /*completer*/) override {
+      EXPECT_TRUE(request.server_end().has_value() && request.server_end()->is_valid());
+      std::scoped_lock lock(parent_.mutex_);
+      if (auto it = parent_.collections_.find(index_); it != parent_.collections_.end()) {
+        ++it->second->stats.group_oplock_opt_ins;
+        if (!saw_all_children_present_) {
+          ++it->second->stats.group_opt_in_before_all_children_present;
+        }
+        if (!saw_release_) {
+          ++it->second->stats.group_opt_in_before_release;
+        }
+        if (request.server_end().has_value() && request.server_end()->is_valid()) {
+          it->second->oplock_peers.push_back(std::move(*request.server_end()));
+        }
+      }
+    }
+
     void Sync(SyncCompleter::Sync& completer) override { completer.Reply(); }
-    void AllChildrenPresent(AllChildrenPresentCompleter::Sync& /*completer*/) override {}
-    void Release(ReleaseCompleter::Sync& completer) override { completer.Close(ZX_OK); }
+    void AllChildrenPresent(AllChildrenPresentCompleter::Sync& /*completer*/) override {
+      saw_all_children_present_ = true;
+    }
+    void Release(ReleaseCompleter::Sync& completer) override {
+      saw_release_ = true;
+      completer.Close(ZX_OK);
+    }
 
     void CreateChild(CreateChildRequest& request,
                      CreateChildCompleter::Sync& /*completer*/) override {
@@ -399,6 +487,8 @@ class FakeSysmem final {
     FakeSysmem& parent_;
     const uint64_t index_;
     size_t next_child_index_ = 0;
+    bool saw_all_children_present_ = false;
+    bool saw_release_ = false;
   };
 
   class CollectionServer final : public fidl::testing::TestBase<fuchsia_sysmem2::BufferCollection> {
@@ -499,8 +589,9 @@ class FakeSysmem final {
   };
 
   void BindTokenOnServerThread(uint64_t index, TokenBranch branch,
-                               fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken> server_end) {
-    auto impl = std::make_unique<TokenServer>(*this, index, branch);
+                               fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken> server_end,
+                               bool is_duplicate = false) {
+    auto impl = std::make_unique<TokenServer>(*this, index, branch, is_duplicate);
     auto* raw = impl.get();
     token_servers_.push_back(std::move(impl));
     token_bindings_.AddBinding(dispatcher_, std::move(server_end), raw,
@@ -5882,6 +5973,101 @@ TEST_F(ImageImporterImplTest, LazyFrameBlockedHistogramMatchesInspectExponential
     EXPECT_EQ(gpu_buckets[i].upper_limit, ref_buckets[i].upper_limit);
     EXPECT_EQ(gpu_buckets[i].count, ref_buckets[i].count);
   }
+}
+
+TEST_F(ImageImporterImplTest, OplockOptInDirectToDisplayAndStopOnMainRevocation) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = true;
+  CreateImporter(cfg);
+
+  {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    ASSERT_NE(node, nullptr);
+    EXPECT_FALSE(GetInspectBool(*node, "oplock_revocation_active"));
+  }
+
+  auto coll = RegisterCollection();
+  ASSERT_TRUE(coll.registered_ok);
+  // Wait for `empty_child`'s guaranteed `Release()` (ordered after its `OptInToConstraintsOplock()`
+  // on the same channel) before reading `stats`, since `GroupServer::CreateChild()` binds
+  // `empty_child` asynchronously. Keep `FlushServerThread()` only for `display_check_token`.
+  RunLoopUntil(
+      [&] { return fake_sysmem_->GetStats(coll.sysmem_index).empty_child_releases == 1u; });
+  fake_sysmem_->FlushServerThread();
+
+  const auto stats = fake_sysmem_->GetStats(coll.sysmem_index);
+  EXPECT_EQ(stats.root_oplock_opt_ins, 1u);
+  EXPECT_EQ(stats.root_dup_oplock_opt_ins, 0u);
+  EXPECT_EQ(stats.group_oplock_opt_ins, 1u);
+  EXPECT_EQ(stats.group_opt_in_before_all_children_present, 1u);
+  EXPECT_EQ(stats.group_opt_in_before_release, 1u);
+  EXPECT_EQ(stats.empty_child_oplock_opt_ins, 1u);
+  EXPECT_EQ(stats.empty_child_opt_in_before_release, 1u);
+  EXPECT_EQ(stats.child0_dup_oplock_opt_ins, 1u);
+  EXPECT_EQ(stats.child0_oplock_opt_ins, 0u);
+
+  const auto peers = fake_sysmem_->TakeOplockPeers(coll.sysmem_index);
+  ASSERT_EQ(peers.size(), 4u);
+  for (const auto& peer : peers) {
+    zx_signals_t observed = 0;
+    EXPECT_EQ(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
+              ZX_ERR_TIMED_OUT);
+  }
+
+  {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    ASSERT_NE(node, nullptr);
+    EXPECT_TRUE(GetInspectBool(*node, "oplock_revocation_active"));
+  }
+
+  importer_->StopOnMain();
+  for (const auto& peer : peers) {
+    zx_signals_t observed = 0;
+    EXPECT_EQ(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed), ZX_OK);
+    EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
+  }
+
+  {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    ASSERT_NE(node, nullptr);
+    EXPECT_FALSE(GetInspectBool(*node, "oplock_revocation_active"));
+  }
+
+  // Destroying `ImageImporterImpl` on a background thread after `StopOnMain()` must be safe.
+  auto importer = std::move(importer_);
+  std::thread([imp = std::move(importer)]() mutable { imp.reset(); }).join();
+}
+
+TEST_F(ImageImporterImplTest, OplockOptInGpuOnlyOptsInRootOnly) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  CreateImporter(cfg);
+
+  auto coll = RegisterCollection();
+  ASSERT_TRUE(coll.registered_ok);
+  fake_sysmem_->FlushServerThread();
+
+  const auto stats = fake_sysmem_->GetStats(coll.sysmem_index);
+  EXPECT_EQ(stats.root_oplock_opt_ins, 1u);
+  EXPECT_EQ(stats.root_dup_oplock_opt_ins, 0u);
+  EXPECT_EQ(stats.group_oplock_opt_ins, 0u);
+  EXPECT_EQ(stats.empty_child_oplock_opt_ins, 0u);
+  EXPECT_EQ(stats.child0_oplock_opt_ins, 0u);
+  EXPECT_EQ(stats.child0_dup_oplock_opt_ins, 0u);
+
+  const auto peers = fake_sysmem_->TakeOplockPeers(coll.sysmem_index);
+  ASSERT_EQ(peers.size(), 1u);
+  zx_signals_t observed = 0;
+  EXPECT_EQ(peers[0].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
+            ZX_ERR_TIMED_OUT);
+
+  importer_->StopOnMain();
+  EXPECT_EQ(peers[0].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
+            ZX_OK);
+  EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
 }
 
 }  // namespace
