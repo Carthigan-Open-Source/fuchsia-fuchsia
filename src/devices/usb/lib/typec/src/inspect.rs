@@ -32,7 +32,6 @@ const INSPECTOR_PROP_ROLE_CONTROL: &str = "role_control";
 const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
 const INSPECTOR_PROP_PARTNER_HELD: &str = "partner_held";
 const INSPECTOR_PROP_PARTNER_HELD_REASON: &str = "partner_held_reason";
-const INSPECTOR_PROP_DETECTION_PENDING: &str = "detection_pending";
 const INSPECTOR_PROP_TURN_ABORTED: &str = "turn_aborted";
 const INSPECTOR_PROP_RP_CHANGE_COUNT: &str = "rp_change_count";
 const INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT: &str = "sink_attach_failure_count";
@@ -98,9 +97,11 @@ pub(crate) fn record(snapshot: &PortSnapshot, node: &fuchsia_inspect::Node) {
         None => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, "unknown"),
     }
     node.record_string(INSPECTOR_PROP_PENDING_TIMER, snapshot.pending_timer);
-    node.record_bool(INSPECTOR_PROP_PARTNER_HELD, snapshot.partner_held);
-    node.record_string(INSPECTOR_PROP_PARTNER_HELD_REASON, snapshot.partner_held_reason);
-    node.record_bool(INSPECTOR_PROP_DETECTION_PENDING, status.detection_pending);
+    node.record_bool(INSPECTOR_PROP_PARTNER_HELD, snapshot.hold_reason.is_some());
+    node.record_string(
+        INSPECTOR_PROP_PARTNER_HELD_REASON,
+        snapshot.hold_reason.map_or("none", crate::state::HoldReason::as_str),
+    );
     node.record_bool(INSPECTOR_PROP_TURN_ABORTED, status.turn_aborted);
     let telemetry = &snapshot.telemetry;
     for (name, count) in [

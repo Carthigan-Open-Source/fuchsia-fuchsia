@@ -28,11 +28,11 @@ pub(in crate::tests) enum Fault {
     Ok,
     /// Fails the next check and automatically resets to [`Self::Ok`].
     Once,
-    /// Fails every check until overwritten, cleared by `reset_to_disconnected`, or cleared by the
-    /// matching register setter (`set_cc`, `set_vsafe0v`, `set_vbus_present`, `set_vbus_level` for
-    /// `cc_read`, `vsafe0v`, and `vbus_present`).
+    /// Fails every check until overwritten or cleared by the matching register setter (`set_cc`,
+    /// `set_vsafe0v`, `set_vbus_present`, `set_vbus_level` for `cc_read`, `vsafe0v`, and
+    /// `vbus_present`).
     Always,
-    /// Fails every check until cleared by `on_port_reset` or `reset_to_disconnected`.
+    /// Fails every check until cleared by `on_port_reset`.
     UntilReset,
 }
 
@@ -210,25 +210,6 @@ impl WriteLog {
     pub(super) fn clear_vconn_writes(&mut self) {
         self.vconn_since = self.entries.len();
     }
-
-    pub(super) fn clear_all(&mut self) {
-        let Self {
-            entries,
-            all_since,
-            role_since,
-            sink_since,
-            discharge_since,
-            source_since,
-            vconn_since,
-        } = self;
-        entries.clear();
-        *all_since = 0;
-        *role_since = 0;
-        *sink_since = 0;
-        *discharge_since = 0;
-        *source_since = 0;
-        *vconn_since = 0;
-    }
 }
 
 /// Optional synchronous overrides for uncommon hardware quirks in tests.
@@ -366,33 +347,6 @@ impl HwState {
         let partner_rp = has_partner_rp(self.raw_cc);
         self.vbus.level(partner_rp)
     }
-
-    pub(super) fn reset_hw(&mut self, role: RoleControl) {
-        self.reset_role = role;
-        self.presented_role = role;
-        self.toggling = role.drp;
-        self.vbus.local_sourced = false;
-        self.vbus.lingering_local_vbus = false;
-        self.vbus.override_level = None;
-        self.discharge_mode = PowerRailMode::Normal;
-        self.sink_mode = PowerRailMode::Normal;
-        self.faults = Faults::default();
-        self.hw_discharge = None;
-        self.hw_vconn = None;
-        self.hw_discharge_bleeding = false;
-        self.hw_attached_configured = false;
-        self.vbus_cut_failed = false;
-        self.vconn_cut_failed = false;
-        self.hw_sink = None;
-        self.hw_role = None;
-        self.writes.clear_all();
-        self.events.clear();
-        self.discharge_write_attempts = 0;
-        self.configure_attached_attempts = 0;
-        self.clear_attached_attempts = 0;
-        self.last_attach_info = None;
-        self.last_reset_disabled = None;
-    }
 }
 
 /// Shared hardware state and blocking gates for [`super::FakeTcpc`].
@@ -437,17 +391,11 @@ impl FakeTcpcHw {
     pub(in crate::tests) fn events(&self) -> Vec<CallbackEvent> {
         self.hw().events.clone()
     }
-
-    pub(in crate::tests) fn reset_hw(&self, role: RoleControl) {
-        self.hooks().clear();
-        self.hw().reset_hw(role);
-    }
 }
 
-/// Verifies that clearing one `WriteLog` projection does not erase other projections and that
-/// `clear_all` empties stored entries and resets all cursors.
+/// Verifies that clearing one `WriteLog` projection does not erase other projections.
 #[fuchsia::test]
-fn test_write_log_per_kind_cursors_and_clear_all() {
+fn test_write_log_per_kind_cursors() {
     let mut log = WriteLog::default();
     log.push(HwWrite::Role(RoleControl::STATIC_RD));
     log.push(HwWrite::Sink(true));
@@ -464,12 +412,4 @@ fn test_write_log_per_kind_cursors_and_clear_all() {
     log.clear_hw_writes();
     assert!(log.hw_writes().is_empty());
     assert_eq!(log.sink_writes(), vec![true]);
-
-    log.clear_all();
-    assert!(log.entries.is_empty());
-    assert!(log.hw_writes().is_empty());
-    assert!(log.role_writes().is_empty());
-    assert!(log.sink_writes().is_empty());
-    assert!(log.discharge_writes().is_empty());
-    assert!(log.source_writes().is_empty());
 }

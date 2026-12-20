@@ -4,23 +4,21 @@
 
 //! Async transition runner and port state synchronization for [`crate::state::Machine`].
 
-use crate::cc::{CcStatus, CcTermination, PowerRole, RoleControl};
+use crate::cc::{CcStatus, PowerRole, RoleControl};
 use crate::engine::{CcSampleMode, PortTurn};
 use crate::error::{Error, Result};
 use crate::port::{
-    AttachInfo, DebounceDirection, PortConfig, PortSnapshot, PortType, TypecConfig, TypecStatus,
+    AttachInfo, DebounceDirection, PortConfig, PortSnapshot, PortType, T_ERROR_RECOVERY_MIN,
+    T_ERROR_RECOVERY_VCONN_MIN, TypecConfig, TypecState, TypecStatus,
 };
 use crate::power::{
-    DesiredHw, HardwareState, RoleSync, RoleTarget, SourceState, Target, desired_attach_role,
+    DesiredHw, HardwareState, ReconcileOutcome, RoleTarget, SourceState, desired_attach_role,
 };
 use crate::source::{ErrorRecoveryReason, HeldSourceSession, StuckSourceDetach};
 use crate::state::{
     DebounceTimer, DisabledReasonLabel, Effect, Event, HoldReason, Machine, Step, VbusAction,
 };
-use crate::timer::{
-    DeadlineSlot, DetectionRetrySlot, DischargeTimeoutKind, EnableStatus, PendingTimer, TimerKind,
-    TimerOutcome,
-};
+use crate::timer::{DeadlineSlot, EnableStatus, PendingTimer, TimerKind, TimerOutcome};
 use crate::typec::{DisableReason, PortController, Typec};
 use fuchsia_async as fasync;
 
@@ -30,7 +28,7 @@ struct StepExec {
     /// Whether a bus read error after `tCCDebounce` triggers a recovery `CC_STATUS` resample.
     allow_recovery: bool,
     /// Whether an `Unattached` `ROLE_CONTROL` or `Look4Connection` error is returned to the
-    /// caller (`sync_initial_state`) rather than left to background `detection_pending` retries.
+    /// caller (`sync_initial_state`) rather than deferred until the next alert or enable.
     propagate_unattached_err: bool,
 }
 
@@ -50,53 +48,22 @@ enum DisabledSync {
     Full,
 }
 
-/// Outcome of [`PortTurn::sync_unattached_role_control`].
-#[derive(Clone, Copy)]
-struct RoleSyncOutcome {
-    was_unsynced: bool,
-    role_written: bool,
-}
-
-impl RoleSyncOutcome {
-    const fn needs_resample(self) -> bool {
-        self.was_unsynced || self.role_written
-    }
-}
-
-/// Pre-alert hardware fault flags captured before an alert turn runs so
-/// [`PortTurn::reconcile_settled_faults`] only retries faults that already existed before the
-/// alert when the turn settles without transitioning.
-#[derive(Clone, Copy)]
-struct PreAlertFaults {
-    uncommitted_sink_role: bool,
-    disarm_failed: bool,
-}
-
-impl PreAlertFaults {
-    fn capture(state: &PortState) -> Self {
-        Self {
-            uncommitted_sink_role: state.has_uncommitted_sink_role(),
-            disarm_failed: state.runner.hw.vbus_discharge.is_unconfirmed_enabled(),
-        }
-    }
-}
-
 /// Options controlling [`PortTurn::finish_unattached_detection`] and
-/// [`PortTurn::retry_pending_detection`].
+/// [`PortTurn::sync_unattached_detection`].
 #[derive(Clone, Copy)]
 pub(crate) struct DetectOpts {
     /// Re-sample `CC_STATUS` around `Look4Connection` to detect an already-present partner.
     resample: bool,
     /// Increment `enable_failure_count` if `ROLE_CONTROL` or `Look4Connection` fails.
     count_failure: bool,
-    /// Arm `TimerKind::Debounce { allow_recovery }` if the port stays in `Unattached`.
+    /// When sampling enters `AttachWait`, allow one `CC_STATUS` resample recovery if `tCCDebounce` fails.
     allow_recovery: bool,
 }
 
 impl DetectOpts {
     pub(crate) const LIFECYCLE: Self =
         Self { resample: true, count_failure: true, allow_recovery: true };
-    pub(crate) const BACKGROUND_RETRY: Self =
+    pub(crate) const ALERT_RETRY: Self =
         Self { resample: true, count_failure: false, allow_recovery: true };
     pub(crate) const AFTER_ERROR_RECOVERY: Self =
         Self { resample: false, count_failure: true, allow_recovery: false };
@@ -107,33 +74,26 @@ struct DisableSourceCut {
     vbus_cut: bool,
 }
 
-/// Runs `$op`, logging at `warn!` and retrying once if the first attempt fails. Implemented as a
-/// macro rather than a helper because `FnMut` closures cannot return futures borrowing `&mut self`.
-macro_rules! retry_once {
-    ($action:expr, $op:expr) => {
-        match $op.await {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                log::warn!("Failed to {}; retrying once: {err:?}", $action);
-                $op.await
-            }
-        }
-    };
+struct ResetSnapshot {
+    was_aborted: bool,
+    was_attached: bool,
+    source_confirmed_off_before_reset: bool,
+    vconn_confirmed_off_before_reset: bool,
+    was_sourcing_vconn_before_reset: bool,
+    was_sourcing_any: bool,
+    needs_residual_bleed: bool,
+    had_enable_hold: bool,
+    rescued_lease: Option<zx::EventPair>,
+    enable_lease: Option<zx::EventPair>,
 }
-
-pub(crate) use retry_once;
 
 impl<T: PortController + Typec> PortTurn<'_, T> {
     /// Cuts any startup-unknown VCONN or VBUS source, recording `SourceStuck` if stopping
     /// fails while `Disabled` (or self-disabling if enabled).
     async fn ensure_boot_sources_off(&mut self) -> Result<()> {
-        let (need_vconn, need_vbus) = {
-            let state = self.state();
-            (
-                state.runner.hw.vconn == SourceState::Unknown && state.machine.vconn_source,
-                state.runner.hw.vbus_source == SourceState::Unknown,
-            )
-        };
+        let need_vconn = self.state().runner.hw.vconn == SourceState::Unknown
+            && self.state().machine.vconn_source;
+        let need_vbus = self.state().runner.hw.vbus_source == SourceState::Unknown;
         if !need_vconn && !need_vbus {
             return Ok(());
         }
@@ -145,7 +105,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                 let state = self.state();
                 debug_assert!(!state.runner.enable_hold_timer.is_active());
                 state.machine.telemetry.source_stuck_count += 1;
-                state.machine.disabled_reason = Some(DisabledReasonLabel::SourceStuck);
+                state.machine.relabel_disabled(DisabledReasonLabel::SourceStuck);
             } else {
                 self.disable_while_sourcing(StuckSourceDetach::NoPartner).await;
             }
@@ -153,11 +113,26 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         res
     }
 
+    async fn sample_initial_vbus(&mut self, cc: CcStatus) -> (bool, Option<Error>) {
+        let role = self.state().machine.initial_vbus_role(cc);
+        match self.is_vbus_ready(role).await {
+            Ok(ready) => (ready, None),
+            // Fall back to `vbus_ready = false` so a static partner still enters `AttachWait`
+            // (`tCCDebounce`) instead of staying stranded in `Unattached`.
+            Err(e) => {
+                log::warn!(
+                    "Failed to read VBUS status during initial sync; debouncing attach: {e:?}"
+                );
+                (false, Some(e))
+            }
+        }
+    }
+
     pub(crate) async fn handle_cc_status(&mut self, mode: CcSampleMode) -> Result<()> {
         if mode == CcSampleMode::Alert {
             let state = self.state();
             if state.machine.is_disabled()
-                && state.runner.hw.role_sync.is_role_synced()
+                && state.runner.hw.role_synced
                 && !state.runner.hw.is_any_source_enabled()
                 && !state.runner.hw.needs_clear_attached
             {
@@ -169,83 +144,40 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         let was_disabled = self.is_disabled();
         let boot_source_res = self.ensure_boot_sources_off().await;
         if was_disabled {
-            if boot_source_res.is_ok() {
-                self.retry_stuck_sources("on disabled CC alert").await;
+            if boot_source_res.is_ok()
+                && (self.state().runner.hw.is_any_source_enabled()
+                    || self.state().runner.hw.needs_clear_attached)
+            {
+                let _ = self.try_cut_stuck_sources_while_disabled("on disabled CC alert").await;
             }
-            if !self.state().runner.hw.role_sync.is_role_synced() {
+            if !self.is_role_control_synced() {
                 self.reconcile_disabled_hw(DisabledSync::RoleOnly).await?;
             }
             return boot_source_res;
         }
         boot_source_res?;
-        let pre_faults = PreAlertFaults::capture(&self.state());
         debug_assert!(
             (!self.is_vbus_source_enabled()
                 || self.state().machine.typec_state().is_sourcing_vbus())
                 && (!self.is_vconn_enabled() || self.state().machine.should_source_vconn())
         );
-        if initial_sync {
-            self.state().runner.detection_retry.clear();
-        }
-        let retried_pending = match self.state().runner.hw.role_sync {
-            RoleSync::ResetUnsynced => true,
-            RoleSync::DetectionPending => !initial_sync,
-            RoleSync::Synced => false,
-        };
         // Synchronize `ROLE_CONTROL` before `read_cc_status()` so hardware stops decoding against
         // reset/stale terminations, while deferring `Look4Connection` until after `read_cc_status()`
         // so toggling does not wipe an already-resolved partner sample (TCPCI Figure 4-19).
-        let (sync_outcome, retry_res) = if retried_pending {
-            match self.sync_unattached_role_control(initial_sync).await {
-                Ok(outcome) => (outcome, Ok(())),
-                Err(e) => {
-                    if !self.state().runner.hw.role_sync.is_role_synced() {
-                        return Err(e);
-                    }
-                    (None, Err(e))
-                }
-            }
-        } else {
-            (None, Ok(()))
-        };
+        let synced_unattached = self.sync_unattached_role_control(initial_sync).await?;
 
-        if initial_sync && self.state().runner.hw.role_control.is_none() {
+        if initial_sync && self.role_control().is_none() {
             self.handle_refresh_role_control().await?;
         }
-        let cc = if initial_sync {
-            self.driver.read_cc_status().await.map_err(Error::Driver)?
-        } else {
-            retry_once!("read CC status", self.driver.read_cc_status()).map_err(Error::Driver)?
-        };
-        let (vbus_ready, vbus_err) = if initial_sync {
-            let role = self.state().machine.initial_vbus_role(cc);
-            match self.is_vbus_ready(role).await {
-                Ok(ready) => (ready, None),
-                // Fall back to `vbus_ready = false` so a static partner still enters `AttachWait`
-                // (`tCCDebounce`) instead of staying stranded in `Unattached`.
-                Err(e) => {
-                    log::warn!(
-                        "Failed to read VBUS status during initial sync; debouncing attach: {e:?}"
-                    );
-                    (false, Some(e))
-                }
-            }
-        } else {
-            (false, None)
-        };
+        let cc = self.driver.read_cc_status().await.map_err(Error::Driver)?;
+        let (vbus_ready, vbus_err) =
+            if initial_sync { self.sample_initial_vbus(cc).await } else { (false, None) };
 
         let now = fasync::BootInstant::now().into_zx();
         let (was_unattached, step) = {
             let state = self.state();
             let was_unattached = state.machine.typec_state().is_unattached();
-            let allow_immediate_sink_attach = match state.runner.hw.role_control {
-                // Only a port already autonomously toggling DRP (`DRP_RP` / `DRP_RD`), presenting
-                // static `Rd`, or lacking `read_role_control` could have started debouncing a
-                // Source partner's `Rp` before driver startup; static `FORCE_OPEN` or `Rp` must
-                // run full `tCCDebounce` (R2.5 §4.5.2.2.4.2).
-                Some(rc) => rc.drp || rc.cc1 == CcTermination::Rd || rc.cc2 == CcTermination::Rd,
-                None => true,
-            };
+            let allow_immediate_sink_attach = state.runner.hw.may_have_debounced_boot_sink();
             let step = if initial_sync {
                 state.transition_initial(cc, vbus_ready, allow_immediate_sink_attach, now)
             } else {
@@ -253,65 +185,34 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             };
             (was_unattached, step)
         };
-        let role_changed = sync_outcome.is_some_and(|s| s.needs_resample());
-        let res = if retry_res.is_err()
-            && was_unattached
+        let stayed_unattached = was_unattached
             && matches!(
                 step,
                 Step::Absorbed
                     | Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, .. }))
-            ) {
-            Ok(())
-        } else if retried_pending
-            && was_unattached
-            && matches!(
-                step,
-                Step::Absorbed
-                    | Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, .. }))
-            )
-        {
-            if initial_sync && sync_outcome.is_some_and(|s| s.was_unsynced) && !self.is_disabled() {
-                let (vbus, plan) = self.plan_unattached_power(None).await;
+            );
+        let res = if synced_unattached && stayed_unattached {
+            if initial_sync {
+                let vbus = self.classify_unattached_vbus(None).await;
                 let _ = self
                     .reconcile_hw(DesiredHw {
                         role: None,
-                        sink: plan.close_sink.then_some(Target::once(false)),
-                        discharge: Some(Target::once(plan.arm_discharge)),
+                        sink: vbus.closes_unattached_sink().then_some(false),
+                        discharge: Some(vbus.arms_discharge()),
                     })
                     .await;
-                self.finish_unattached_power_tracking(None, vbus, plan);
+                self.finish_unattached_power_tracking(None, vbus);
             }
-            let step_resample = matches!(
-                step,
-                Step::Advanced(Some(Effect::EnterUnattached { resample_cc: true, .. }))
-            );
-            let opts = DetectOpts {
-                resample: step_resample || role_changed,
-                count_failure: initial_sync,
-                allow_recovery: true,
-            };
+            let opts =
+                DetectOpts { resample: true, count_failure: initial_sync, allow_recovery: true };
             self.finish_unattached_detection(opts).await
         } else {
-            let step = if role_changed
-                && let Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, .. })) =
-                    step
-            {
-                Step::Advanced(Some(Effect::EnterUnattached {
-                    detached_from: None,
-                    resample_cc: true,
-                }))
-            } else {
-                step
-            };
             let exec = if initial_sync { StepExec::INITIAL_SYNC } else { StepExec::RUNTIME };
             self.execute_step(step, exec).await
         };
-        if step.is_settled_non_transition() {
-            self.reconcile_settled_faults(pre_faults).await;
-        }
         match vbus_err {
             Some(e) => Err(e),
-            None => res.and(retry_res),
+            None => res,
         }
     }
 
@@ -322,80 +223,29 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         if !was_disabled && boot_source_res.is_err() {
             return boot_source_res;
         }
-        let (pre_faults, action) = {
-            let state = self.state();
-            (PreAlertFaults::capture(&state), state.machine.vbus_action())
-        };
-        let (settled, res) = match action {
+        let action = self.state().machine.vbus_action();
+        let res = match action {
             VbusAction::QualifyAttach(role) => self.qualify_vbus_attach(role).await,
             VbusAction::CheckSinkDisconnect => self.check_sink_vbus_loss().await,
-            VbusAction::NoTransition => {
-                (true, self.poll_unattached_vbus(boot_source_res.is_ok()).await)
-            }
+            VbusAction::NoTransition => self.poll_unattached_vbus(boot_source_res.is_ok()).await,
         };
-        if settled {
-            self.reconcile_settled_faults(pre_faults).await;
-        }
         boot_source_res.and(res)
     }
 
-    /// Reconciles pre-alert Sink `DRP = 0` or unconfirmed-enabled discharge disarm faults when an
-    /// alert settles without entering a transition.
-    async fn reconcile_settled_faults(&mut self, pre_faults: PreAlertFaults) {
-        let desired = {
-            let state = self.state();
-            let role = (pre_faults.uncommitted_sink_role && state.has_uncommitted_sink_role())
-                .then(|| desired_attach_role(&state, PowerRole::Sink))
-                .flatten()
-                .map(|r| RoleTarget::BeforePower(Target::once(r)));
-            let discharge = (pre_faults.disarm_failed
-                && state.runner.hw.vbus_discharge.is_unconfirmed_enabled()
-                && state.machine.should_retry_failed_disarm())
-            .then_some(Target::once(false));
-            if role.is_none() && discharge.is_none() {
-                return;
-            }
-            DesiredHw { role, discharge, ..DesiredHw::default() }
-        };
-        let had_role_target = desired.role.is_some();
-        let outcome = self.reconcile_hw(desired).await;
-        if let Some(e) = outcome.role_err {
-            log::warn!("Failed to retry Sink ROLE_CONTROL commit: {e:?}");
-        } else if had_role_target
-            && let Some(orientation) = self.orientation()
-            && let Err(e) = self
-                .apply_configure_attached(
-                    "configure attached Sink controller state after deferred commit",
-                    PowerRole::Sink,
-                    orientation,
-                )
-                .await
-        {
-            log::warn!(
-                "Failed to configure attached state after deferred Sink ROLE_CONTROL commit: {e:?}"
-            );
-        }
-    }
-
-    /// Qualifies a pending `AttachWait.{SNK,SRC}` (`WaitingForVbus`) once its VBUS predicate holds,
-    /// returning whether downstream settled-fault retries should still run.
-    async fn qualify_vbus_attach(&mut self, role: PowerRole) -> (bool, Result<()>) {
-        let vbus_res = self.is_vbus_ready(Some(role)).await;
-        match vbus_res {
+    /// Qualifies a pending `AttachWait.{SNK,SRC}` (`WaitingForVbus`) once its VBUS predicate holds.
+    async fn qualify_vbus_attach(&mut self, role: PowerRole) -> Result<()> {
+        match self.is_vbus_ready(Some(role)).await {
             Ok(false) => {
                 if role == PowerRole::Source && self.state().cancel_vsafe0v_timer() {
                     self.rearm_vbus_discharge_after_bounce().await;
                 }
-                return (true, Ok(()));
+                return Ok(());
             }
-            Err(e) => return (true, Err(e)),
+            Err(e) => return Err(e),
             Ok(true) => {}
         }
 
-        let cc = match self.driver.read_cc_status().await {
-            Ok(cc) => cc,
-            Err(e) => return (true, Err(Error::Driver(e))),
-        };
+        let cc = self.driver.read_cc_status().await.map_err(Error::Driver)?;
         let now = fasync::BootInstant::now().into_zx();
         let (step, arm_vsafe0v) = {
             let state = self.state();
@@ -411,17 +261,15 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         if res.is_ok() && arm_vsafe0v {
             self.arm_timer(TimerKind::Vsafe0v);
         }
-        (step.is_settled_non_transition(), res)
+        res
     }
 
     /// Detaches an `Attached.SNK` or `DebugAccessory.SNK` session when VBUS falls below
-    /// `vSinkDisconnect` (USB Type-C R2.5 §4.5.2.2.5.2, §4.5.2.2.19.2), returning whether
-    /// settled-fault retries should still run.
-    async fn check_sink_vbus_loss(&mut self) -> (bool, Result<()>) {
-        let present_res = self.driver.is_vbus_present().await;
-        match present_res {
-            Ok(true) => return (true, Ok(())),
-            Err(e) => return (true, Err(Error::Driver(e))),
+    /// `vSinkDisconnect` (USB Type-C R2.5 §4.5.2.2.5.2, §4.5.2.2.19.2).
+    async fn check_sink_vbus_loss(&mut self) -> Result<()> {
+        match self.driver.is_vbus_present().await {
+            Ok(true) => return Ok(()),
+            Err(e) => return Err(Error::Driver(e)),
             Ok(false) => {}
         }
 
@@ -437,11 +285,10 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         let now = fasync::BootInstant::now().into_zx();
         let step = self.state().transition(Event::VbusChanged { cc, vbus_ready: false }, now);
         let res = self.execute_step(step, StepExec::RUNTIME).await;
-        let out = match cc_err {
+        match cc_err {
             Some(e) => Err(e),
             None => res,
-        };
-        (step.is_settled_non_transition(), out)
+        }
     }
 
     /// Re-synchronizes `ROLE_CONTROL` if a prior register reset failed to rewrite it, closes an
@@ -453,8 +300,12 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         let mut res = Ok(());
         let mut vbus_present = None;
         let mut vbus_present_failed = false;
-        if retry_stuck_source {
-            self.retry_stuck_sources("on VBUS alert").await;
+        if retry_stuck_source
+            && self.is_disabled()
+            && (self.state().runner.hw.is_any_source_enabled()
+                || self.state().runner.hw.needs_clear_attached)
+        {
+            let _ = self.try_cut_stuck_sources_while_disabled("on VBUS alert").await;
         }
         if self.state().has_unclosed_disabled_sink() {
             if let Err(e) = self.set_vbus_sink(false).await {
@@ -481,14 +332,14 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         }
 
         if self.is_disabled() {
-            if !self.state().runner.hw.role_sync.is_role_synced()
+            if !self.is_role_control_synced()
                 && let Err(e) = self.reconcile_disabled_hw(DisabledSync::RoleOnly).await
                 && res.is_ok()
             {
                 res = Err(e);
             }
-        } else if self.state().runner.hw.role_sync != RoleSync::Synced {
-            if let Err(e) = self.retry_pending_detection(DetectOpts::BACKGROUND_RETRY).await
+        } else if self.state().needs_unattached_sync() {
+            if let Err(e) = self.sync_unattached_detection(DetectOpts::ALERT_RETRY).await
                 && res.is_ok()
             {
                 res = Err(e);
@@ -497,7 +348,9 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             vbus_present_failed = false;
         }
 
-        let (clear_discharge_timeouts, can_disarm) = self.state().vsafe0v_poll_flags();
+        let clear_discharge_timeouts = self.typec_state().is_unattached()
+            && self.state().machine.has_pending_discharge_timeouts();
+        let can_disarm = self.state().can_disarm_vsafe0v();
         if !clear_discharge_timeouts && !can_disarm {
             return res;
         }
@@ -529,58 +382,30 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         res
     }
 
-    pub(crate) async fn handle_timer_expired(
-        &mut self,
-        kind: TimerKind,
-        debounce_timer: Option<DebounceTimer>,
-    ) -> Option<TimerOutcome> {
+    pub(crate) async fn handle_timer_expired(&mut self, kind: TimerKind) -> Option<TimerOutcome> {
         match kind {
-            TimerKind::Debounce { allow_recovery } => {
-                self.handle_debounce_expired(debounce_timer, allow_recovery).await;
-                None
-            }
             TimerKind::EnableHold => {
-                Some(TimerOutcome::EnableCompleted(self.finish_enable_port().await))
+                return Some(TimerOutcome::EnableCompleted(self.finish_enable_port().await));
+            }
+            TimerKind::Debounce { allow_recovery } => {
+                self.handle_debounce_expired(allow_recovery).await;
             }
             TimerKind::ErrorRecovery => {
                 let _ = self.finish_error_recovery().await;
-                None
             }
-            TimerKind::Vsafe0v => {
-                self.handle_vsafe0v_expired().await;
-                None
-            }
-            TimerKind::DischargeTimeout(kind) => {
-                self.handle_discharge_timeout(kind).await;
-                None
-            }
-            TimerKind::DetectionRetry { attempt } => {
-                self.handle_detection_retry(attempt).await;
-                None
-            }
+            TimerKind::Vsafe0v => self.handle_vsafe0v_expired().await,
+            TimerKind::DischargeTimeout => self.handle_discharge_timeout().await,
         }
+        None
     }
 
-    async fn handle_debounce_expired(
-        &mut self,
-        timer_kind: Option<DebounceTimer>,
-        allow_recovery: bool,
-    ) {
+    async fn handle_debounce_expired(&mut self, allow_recovery: bool) {
+        let timer_kind = self.state().machine.debounce_timer();
         if timer_kind == Some(DebounceTimer::BulkDischarge) {
-            if self.state().machine.debounce_timer() == Some(DebounceTimer::BulkDischarge)
-                && !self.is_disabled()
-            {
-                let _ =
-                    self.enter_error_recovery(false, ErrorRecoveryReason::DischargeTimeout).await;
-            }
+            let _ = self.enter_error_recovery(false, ErrorRecoveryReason::DischargeTimeout).await;
             return;
         }
-        let cc_res = if timer_kind == Some(DebounceTimer::RpValueChange) {
-            retry_once!("read CC status after Sink Rp debounce", self.driver.read_cc_status())
-        } else {
-            self.driver.read_cc_status().await
-        };
-        let cc = match cc_res {
+        let cc = match self.driver.read_cc_status().await {
             Ok(cc) => cc,
             Err(e)
                 if matches!(
@@ -598,7 +423,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                 return;
             }
             Err(e) if timer_kind == Some(DebounceTimer::RpValueChange) => {
-                log::warn!("Failed to read CC status after Sink Rp debounce retry: {e:?}");
+                log::warn!("Failed to read CC status after Sink Rp debounce: {e:?}");
                 let step = self.state().settle_rp_debounce_read_error();
                 // Settling a Sink `Rp` window only yields `Absorbed`, `Advanced(None)`, or
                 // `NotifySinkRp`.
@@ -670,11 +495,13 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         let outcome = self.apply_unattached_hw(Some(PowerRole::Source)).await;
         if outcome.role_err.is_some() {
             self.record_detection_failure(true);
-            self.arm_timer(TimerKind::Debounce { allow_recovery: true });
+            self.state().cancel_timer();
             return;
         }
-        if self.state().runner.hw.role_sync.is_role_synced() {
+        if self.is_role_control_synced() {
             self.notify_unattached().await;
+        } else {
+            self.state().runner.pending_unattached_notify = true;
         }
         let _ = self.finish_unattached_detection(DetectOpts::LIFECYCLE).await;
         self.maybe_start_vsafe0v_timer("after failed Source qualify").await;
@@ -693,19 +520,15 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         log::error!("Failed to check {what} status after attach debounce: {err:?}");
         self.state().cancel_debounce();
         // Single-shot recovery without follow-up resample recovery when `!allow_recovery`.
-        let target = self.state().machine.unattached_role_control();
-        let outcome = self
-            .reconcile_hw(DesiredHw {
-                role: Some(RoleTarget::Unattached(Target::retry(target))),
-                ..DesiredHw::default()
-            })
-            .await;
-        if self.state().runner.hw.role_sync.is_role_synced() {
+        let outcome = self.present_unattached_role(DesiredHw::default()).await;
+        if self.is_role_control_synced() {
             self.notify_unattached().await;
+        } else {
+            self.state().runner.pending_unattached_notify = true;
         }
         if outcome.role_err.is_some() {
             self.record_detection_failure(true);
-            self.arm_timer(TimerKind::Debounce { allow_recovery: false });
+            self.state().cancel_timer();
             return;
         }
         let opts =
@@ -754,7 +577,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     }
 
     /// Runs [`Self::run_unattached_detection`], advancing into `AttachWait` if a partner matched or
-    /// arming `TimerKind::Debounce` otherwise.
+    /// clearing the debounce deadline slot otherwise.
     pub(crate) async fn finish_unattached_detection(&mut self, opts: DetectOpts) -> Result<()> {
         match self.run_unattached_detection(opts.resample, opts.count_failure).await {
             Ok(Some(next)) => {
@@ -774,86 +597,46 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             }
             Ok(None) => {
                 self.state().clear_vconn_recovery_hold();
-                self.arm_timer(TimerKind::Debounce { allow_recovery: opts.allow_recovery });
+                self.state().cancel_timer();
                 Ok(())
             }
             Err(e) => {
-                self.arm_timer(TimerKind::Debounce { allow_recovery: opts.allow_recovery });
+                self.state().cancel_timer();
                 Err(e)
             }
         }
     }
 
-    /// Synchronizes `Unattached` `ROLE_CONTROL` when `role_sync` is not [`RoleSync::Synced`],
-    /// without issuing `Look4Connection`, returning `Ok(None)` when disabled, in a session, or
-    /// already synced.
-    async fn sync_unattached_role_control(
-        &mut self,
-        count_failure: bool,
-    ) -> Result<Option<RoleSyncOutcome>> {
-        let (was_unsynced, needs_write, target) = {
-            let state = self.state();
-            if state.machine.is_disabled()
-                || state.machine.session_role().is_some()
-                || state.machine.typec_state() == crate::port::TypecState::ErrorRecovery
-            {
-                debug_assert!(
-                    state.machine.is_disabled()
-                        || state.machine.typec_state() == crate::port::TypecState::ErrorRecovery
-                        || state.runner.hw.role_sync.is_role_synced()
-                );
-                return Ok(None);
-            }
-            if state.runner.hw.role_sync == RoleSync::Synced {
-                return Ok(None);
-            }
-            let target = state.machine.unattached_role_control();
-            let was_unsynced = !state.runner.hw.role_sync.is_role_synced();
-            let needs_write = was_unsynced || state.runner.hw.role_control != Some(target);
-            (was_unsynced, needs_write, target)
-        };
-        let role_target = if was_unsynced { Target::retry(target) } else { Target::once(target) };
-        let outcome = self
-            .reconcile_hw(DesiredHw {
-                role: Some(RoleTarget::Unattached(role_target)),
-                ..DesiredHw::default()
-            })
-            .await;
+    /// Synchronizes `Unattached` `ROLE_CONTROL` when `!role_synced`, without issuing
+    /// `Look4Connection`, returning `Ok(false)` when disabled, in a session, or already synced.
+    async fn sync_unattached_role_control(&mut self, count_failure: bool) -> Result<bool> {
+        if !self.state().needs_unattached_sync() {
+            return Ok(false);
+        }
+        let prev_role = self.role_control();
+        let target = self.state().machine.unattached_role_control();
+        let outcome = self.present_unattached_role(DesiredHw::default()).await;
         if let Some(e) = outcome.role_err {
             self.record_detection_failure(count_failure);
-            self.arm_timer(TimerKind::Debounce { allow_recovery: true });
+            self.state().cancel_timer();
             return Err(e);
         }
-        if was_unsynced {
+        if std::mem::take(&mut self.state().runner.pending_unattached_notify)
+            || prev_role != Some(target)
+        {
             self.notify_unattached().await;
         }
         self.state().clear_vconn_recovery_hold();
-        Ok(Some(RoleSyncOutcome { was_unsynced, role_written: needs_write }))
+        Ok(true)
     }
 
-    /// Retries presenting `Unattached` `ROLE_CONTROL` and `Look4Connection` when `role_sync` is
-    /// not [`RoleSync::Synced`], returning `Ok(())` if disabled, in a session, or already synced.
-    async fn retry_pending_detection(&mut self, opts: DetectOpts) -> Result<()> {
-        if self.sync_unattached_role_control(opts.count_failure).await?.is_none() {
+    /// Synchronizes pending `Unattached` `ROLE_CONTROL` and `Look4Connection` when `!role_synced`,
+    /// returning `Ok(())` if disabled, in a session, or already synced.
+    async fn sync_unattached_detection(&mut self, opts: DetectOpts) -> Result<()> {
+        if !self.sync_unattached_role_control(opts.count_failure).await? {
             return Ok(());
         }
         self.finish_unattached_detection(opts).await
-    }
-
-    pub(crate) fn is_detection_retry_exhausted(&self) -> bool {
-        self.port.is_detection_retry_exhausted()
-    }
-
-    /// Retries pending `Unattached` `ROLE_CONTROL` / `Look4Connection` on backoff expiry without
-    /// inflating `enable_failure_count`, logging once if the final attempt still fails.
-    async fn handle_detection_retry(&mut self, attempt: u8) {
-        debug_assert!(self.state().can_retry_detection());
-        let _ = self.retry_pending_detection(DetectOpts::BACKGROUND_RETRY).await;
-        if self.state().can_retry_detection() && self.is_detection_retry_exhausted() {
-            log::error!(
-                "Detection retry exhausted after {attempt} attempt(s); leaving detection_pending set"
-            );
-        }
     }
 
     /// Prepares `Unattached` hardware (`ROLE_CONTROL`, sink path, and discharge) after any forced
@@ -861,19 +644,17 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     pub(crate) async fn apply_unattached_hw(
         &mut self,
         detached_from: Option<PowerRole>,
-    ) -> crate::power::ReconcileOutcome {
+    ) -> ReconcileOutcome {
         debug_assert!(!self.state().runner.hw.is_any_source_enabled());
-        let (vbus, plan) = self.plan_unattached_power(detached_from).await;
-        let target = self.state().machine.unattached_role_control();
+        let vbus = self.classify_unattached_vbus(detached_from).await;
         let outcome = self
-            .reconcile_hw(DesiredHw {
-                role: Some(RoleTarget::Unattached(Target::retry(target))),
-                sink: plan.close_sink.then_some(Target::once(false)),
-                discharge: Some(Target::once(plan.arm_discharge)),
+            .present_unattached_role(DesiredHw {
+                sink: vbus.closes_unattached_sink().then_some(false),
+                discharge: Some(vbus.arms_discharge()),
                 ..DesiredHw::default()
             })
             .await;
-        self.finish_unattached_power_tracking(detached_from, vbus, plan);
+        self.finish_unattached_power_tracking(detached_from, vbus);
         if outcome.role_err.is_none() {
             self.state().clear_vconn_recovery_hold();
         }
@@ -888,7 +669,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         let (needs_role, needs_sink, needs_clear) = {
             let state = self.state();
             (
-                !state.runner.hw.role_sync.is_role_synced(),
+                !state.runner.hw.role_synced,
                 full && state.has_unclosed_disabled_sink(),
                 full && !state.runner.hw.is_any_source_enabled()
                     && state.runner.hw.needs_clear_attached,
@@ -902,15 +683,11 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         } else {
             None
         };
-        if !needs_role && !needs_sink {
-            return clear_err.map_or(Ok(()), Err);
-        }
         let outcome = self
             .reconcile_hw(DesiredHw {
-                role: needs_role
-                    .then_some(RoleTarget::Disabled(Target::retry(RoleControl::FORCE_OPEN))),
-                sink: needs_sink.then_some(Target::retry(false)),
-                ..DesiredHw::default()
+                role: needs_role.then_some(RoleTarget::Disabled(RoleControl::FORCE_OPEN)),
+                sink: needs_sink.then_some(false),
+                discharge: None,
             })
             .await;
         if let Some(e) = outcome.role_err {
@@ -927,12 +704,6 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             return Err(e);
         }
         Ok(())
-    }
-
-    /// Invokes [`Typec::on_partner_detached`] and clears `committed_callback`.
-    pub(crate) async fn notify_detached(&mut self) {
-        self.notify_partner_detached_cb().await;
-        self.state().runner.committed_callback = None;
     }
 
     /// Cuts any sourced VBUS/VCONN and, on success, runs [`Self::notify_detached`] when
@@ -971,7 +742,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             let same_role_kind = prev.is_drp() == port_type.is_drp();
             let unattached_synced = state.machine.is_disabled()
                 || !state.machine.typec_state().is_unattached()
-                || (state.runner.hw.role_sync == RoleSync::Synced
+                || (state.runner.hw.role_synced
                     && state.runner.hw.role_control
                         == Some(state.machine.unattached_role_control()));
             state.with_machine(|m| {
@@ -991,7 +762,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             if state.machine.is_disabled() {
                 return Ok(());
             }
-            if state.machine.typec_state() == crate::port::TypecState::ErrorRecovery {
+            if state.machine.typec_state() == TypecState::ErrorRecovery {
                 state.runner.error_recovery_resample = true;
                 let retained = state.runner.error_recovery_timer.retain_active(wake_lease);
                 debug_assert!(retained, "ErrorRecovery timer must be active when retaining");
@@ -1010,14 +781,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             PortTypeChange::DeferUntilUnattached => Ok(()),
             PortTypeChange::RepresentUnattached => {
                 debug_assert!(!self.state().runner.hw.is_any_source_enabled());
-                self.state().runner.detection_retry.clear();
-                let target = self.state().machine.unattached_role_control();
-                let outcome = self
-                    .reconcile_hw(DesiredHw {
-                        role: Some(RoleTarget::Unattached(Target::retry(target))),
-                        ..DesiredHw::default()
-                    })
-                    .await;
+                let outcome = self.present_unattached_role(DesiredHw::default()).await;
                 if let Some(e) = outcome.role_err {
                     self.record_detection_failure(true);
                     return Err(e);
@@ -1039,22 +803,13 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     /// and active or boot-unknown Source VBUS (via `ensure_vbus_source_off`, matching
     /// `ensure_boot_sources_off`) before `FORCE_OPEN`.
     async fn stop_sources_for_disable(&mut self) -> DisableSourceCut {
-        let (was_sourcing_session, was_sourcing_hw, vconn_unknown, vbus_unknown) = {
-            let state = self.state();
-            (
-                state.machine.typec_state().is_sourcing_vbus()
-                    || state.runner.hw.is_any_source_enabled(),
-                state.runner.hw.is_source_enabled(),
-                state.runner.hw.vconn == SourceState::Unknown && state.machine.vconn_source,
-                state.runner.hw.vbus_source == SourceState::Unknown,
-            )
-        };
-        if !was_sourcing_session && !vconn_unknown && !vbus_unknown {
-            return DisableSourceCut { all_off: true, vbus_cut: false };
-        }
+        let was_sourcing_hw = self.is_vbus_source_enabled();
         let vconn_off = self.ensure_vconn_off().await.is_ok();
         let vbus_off = self.ensure_vbus_source_off().await.is_ok();
-        DisableSourceCut { all_off: vconn_off && vbus_off, vbus_cut: was_sourcing_hw && vbus_off }
+        DisableSourceCut {
+            all_off: vconn_off && vbus_off,
+            vbus_cut: was_sourcing_hw && !self.is_vbus_source_enabled(),
+        }
     }
 
     async fn bleed_source_and_detach(&mut self, vbus_cut: bool, was_attached: bool, context: &str) {
@@ -1067,13 +822,8 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     }
 
     async fn handle_failed_force_open(&mut self, err: Error, vbus_cut: bool) -> Error {
-        enum FailedSourceDisable {
-            HoldPartner,
-            EnterUnattached,
-        }
-
         log::error!("Failed to disable the port: {err:?}");
-        let tear_down_source = {
+        let (was_attached, enter_unattached) = {
             let state = self.state();
             state.machine.telemetry.disable_failure_count += 1;
             if state.machine.typec_state().is_sourcing_vbus() {
@@ -1081,30 +831,27 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                     state.machine.debounce_timer() == Some(DebounceTimer::SrcDisconnect);
                 let was_attached = state.begin_forced_detach();
                 debug_assert!(was_attached);
-                Some(if disconnecting {
+                if disconnecting {
                     state.reset_connection();
-                    state.runner.hw.role_sync.mark_detection_pending();
-                    FailedSourceDisable::EnterUnattached
+                    state.runner.hw.role_synced = false;
                 } else {
                     state.hold_detached_source();
-                    FailedSourceDisable::HoldPartner
-                })
+                }
+                (true, disconnecting)
             } else {
-                None
+                (false, false)
             }
         };
-        let was_attached = tear_down_source.is_some();
         let context = if was_attached {
             "after failed Source port disable"
         } else {
             "after failed port disable"
         };
         self.bleed_source_and_detach(vbus_cut, was_attached, context).await;
-        if let Some(teardown) = tear_down_source {
-            if matches!(teardown, FailedSourceDisable::EnterUnattached) {
-                self.notify_unattached().await;
-            }
-        } else {
+        if enter_unattached {
+            self.notify_unattached().await;
+        }
+        if !was_attached {
             debug_assert!(!self.is_vbus_source_enabled() && !self.is_vconn_enabled());
         }
         self.maybe_start_vsafe0v_timer(context).await;
@@ -1121,7 +868,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     /// `AttachWait.SRC` (`Held`) or resets an already-disconnecting Source session to `Unattached`
     /// until CC changes or disable is retried.
     pub(crate) async fn disable_port(&mut self) -> Result<()> {
-        if self.state().machine.is_disabled() {
+        if self.is_disabled() {
             let try_cut = {
                 let state = self.state();
                 state.clear_enable_hold();
@@ -1130,11 +877,11 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             let res = if try_cut
                 && !self.try_cut_stuck_sources_while_disabled("after disabling the port").await
             {
-                self.state().machine.disabled_reason = Some(DisabledReasonLabel::SourceStuck);
+                self.state().machine.relabel_disabled(DisabledReasonLabel::SourceStuck);
                 let _ = self.reconcile_disabled_hw(DisabledSync::Full).await;
                 Err(Error::SourceStuck)
             } else {
-                self.state().machine.disabled_reason = Some(DisabledReasonLabel::Requested);
+                self.state().machine.relabel_disabled(DisabledReasonLabel::Requested);
                 self.reconcile_disabled_hw(DisabledSync::Full).await
             };
             return res;
@@ -1183,9 +930,8 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         // non-Source sessions only retry a stuck disarm fault without clamping live partner VBUS.
         let outcome = self
             .reconcile_hw(DesiredHw {
-                sink: Some(Target::retry(false)),
-                discharge: (!was_sourcing && disarm_failed_in_sink_session)
-                    .then_some(Target::once(false)),
+                sink: Some(false),
+                discharge: (!was_sourcing && disarm_failed_in_sink_session).then_some(false),
                 ..DesiredHw::default()
             })
             .await;
@@ -1209,7 +955,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         {
             let state = self.state();
             state.machine.telemetry.enable_failure_count += 1;
-            state.machine.disabled_reason = Some(DisabledReasonLabel::SourceStuck);
+            state.machine.relabel_disabled(DisabledReasonLabel::SourceStuck);
             return Err(Error::SourceStuck);
         }
         Ok(())
@@ -1221,12 +967,11 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     /// [`TimerKind::EnableHold`] timer so `disable_port`, `recover_from_reset`, VBUS alerts, and
     /// discharge timeouts run without waiting behind the hold.
     pub(crate) async fn enable_port(&mut self) -> Result<EnableStatus> {
-        if !self.state().machine.is_disabled() {
-            let res = if self.state().runner.hw.role_sync != RoleSync::Synced {
-                self.state().runner.detection_retry.clear();
+        if !self.is_disabled() {
+            let res = if self.state().needs_unattached_sync() {
                 let boot_res = self.ensure_boot_sources_off().await;
                 let res = match boot_res {
-                    Ok(()) => self.retry_pending_detection(DetectOpts::LIFECYCLE).await,
+                    Ok(()) => self.sync_unattached_detection(DetectOpts::LIFECYCLE).await,
                     Err(err) => {
                         self.state().machine.telemetry.enable_failure_count += 1;
                         Err(err)
@@ -1244,7 +989,6 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         // port shall not drive VBUS (R2.5 §4.5.2.2.1.1, p.179) or VCONN, whereas `tErrorRecovery`
         // gates only re-presenting CC terminations.
         self.stop_stuck_sources_for_enable().await?;
-
         let wake_lease = self.wake_lease;
         let rescued = {
             let config = &self.port.config;
@@ -1271,7 +1015,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     }
 
     async fn finish_enable_port(&mut self) -> Result<()> {
-        if !self.state().machine.is_disabled() {
+        if !self.is_disabled() {
             debug_assert!(
                 (!self.is_vbus_source_enabled()
                     || self.state().machine.typec_state().is_sourcing_vbus())
@@ -1288,7 +1032,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         let target = self.state().machine.unattached_role_control();
         let outcome = self
             .reconcile_hw(DesiredHw {
-                role: Some(RoleTarget::Unattached(Target::once(target))),
+                role: Some(RoleTarget::Unattached(target)),
                 ..DesiredHw::default()
             })
             .await;
@@ -1296,9 +1040,9 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             log::error!("Failed to enable the port: {e:?}");
             {
                 let state = self.state();
-                state.runner.hw.role_sync = RoleSync::ResetUnsynced;
+                state.runner.hw.role_synced = false;
                 state.machine.telemetry.enable_failure_count += 1;
-                state.machine.disabled_reason = Some(DisabledReasonLabel::EnableFailed);
+                state.machine.relabel_disabled(DisabledReasonLabel::EnableFailed);
             }
             self.maybe_start_vsafe0v_timer("after failed port enable").await;
             self.notify_port_disabled(DisableReason::EnableFailed).await;
@@ -1325,90 +1069,138 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         look_res
     }
 
+    fn confirm_sources_off_after_reset(&mut self, snap: &ResetSnapshot) -> (bool, bool) {
+        let mut vbus_off = self.state().runner.hw.is_source_confirmed_off();
+        if !vbus_off && snap.source_confirmed_off_before_reset {
+            log::warn!(
+                "Failed to confirm VBUS sourcing off after register reset; \
+                 keeping confirmed-off state"
+            );
+            self.state().runner.hw.vbus_source = SourceState::Off;
+            vbus_off = true;
+        }
+        let mut vconn_off =
+            !self.state().machine.vconn_source || self.state().runner.hw.is_vconn_confirmed_off();
+        if snap.vconn_confirmed_off_before_reset {
+            let state = self.state();
+            if !vconn_off {
+                log::warn!(
+                    "Failed to confirm VCONN sourcing off after register reset; \
+                     keeping confirmed-off state"
+                );
+                state.runner.hw.vconn = SourceState::Off;
+                vconn_off = true;
+            }
+            state.runner.was_sourcing_vconn = snap.was_sourcing_vconn_before_reset;
+        }
+        (vbus_off, vconn_off)
+    }
+
+    fn record_reset_recovery(&mut self, res: &Result<()>, was_aborted: bool, what: &str) {
+        match res {
+            Err(e) => log::error!("Failed to {what} after a register reset: {e:?}"),
+            Ok(()) if !was_aborted => self.state().machine.telemetry.reset_recovery_count += 1,
+            Ok(()) => {}
+        }
+    }
+
+    async fn restore_disabled_after_reset(
+        &mut self,
+        snap: &ResetSnapshot,
+        discharge: bool,
+        source_off: bool,
+    ) -> Result<()> {
+        debug_assert!(snap.was_aborted || !self.state().runner.hw.needs_clear_attached);
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role: Some(RoleTarget::Disabled(RoleControl::FORCE_OPEN)),
+                sink: Some(false),
+                discharge: Some(discharge),
+            })
+            .await;
+        if discharge {
+            self.state().runner.pending_residual_bleed = false;
+        }
+        {
+            let state = &mut self.port.state;
+            // The reset briefly presented the controller's power-on default terminations (TCPCI
+            // Table 4-17) even if rewriting `FORCE_OPEN` failed, so refresh the `tErrorRecovery`
+            // hold unconditionally while disabled.
+            state.runner.disabled_at = Some(fasync::BootInstant::now());
+            // `enable_port` cuts any stuck source before entering `EnableHold`, so
+            // `had_enable_hold` implies `source_off`.
+            debug_assert!(source_off || !snap.had_enable_hold);
+            if let Some(ref e) = outcome.role_err {
+                log::error!(
+                    "Failed to rewrite ROLE_CONTROL {:?} after a register reset: {e:?}",
+                    RoleControl::FORCE_OPEN
+                );
+                state.machine.telemetry.disable_failure_count += 1;
+            } else if source_off && !snap.was_aborted {
+                state.machine.telemetry.reset_recovery_count += 1;
+            }
+        }
+        if snap.had_enable_hold {
+            let turn_lease = self.wake_lease;
+            self.with_wake_lease(snap.enable_lease.as_ref().or(turn_lease))
+                .arm_timer(TimerKind::EnableHold);
+        }
+        outcome.role_err.or(outcome.sink_err).map_or(Ok(()), Err)
+    }
+
+    async fn restore_via_error_recovery(
+        &mut self,
+        was_aborted: bool,
+        discharge: bool,
+    ) -> Result<()> {
+        let _ = self
+            .reconcile_hw(DesiredHw { discharge: Some(discharge), ..DesiredHw::default() })
+            .await;
+        if discharge {
+            self.state().runner.pending_residual_bleed = false;
+        }
+        let reason = if was_aborted {
+            ErrorRecoveryReason::AbortedTurn
+        } else {
+            ErrorRecoveryReason::RegisterReset
+        };
+        let recovery_res = self.enter_error_recovery(true, reason).await;
+        self.record_reset_recovery(&recovery_res, was_aborted, "enter ErrorRecovery");
+        recovery_res
+    }
+
+    async fn restore_unattached_after_reset(
+        &mut self,
+        was_aborted: bool,
+        discharge: bool,
+    ) -> Result<()> {
+        let outcome = self
+            .present_unattached_role(DesiredHw {
+                discharge: Some(discharge),
+                ..DesiredHw::default()
+            })
+            .await;
+        if discharge {
+            self.state().runner.pending_residual_bleed = false;
+        }
+        if let Some(e) = outcome.role_err {
+            self.record_detection_failure(true);
+            self.state().cancel_timer();
+            log::error!("Failed to restore Unattached after a register reset: {e:?}");
+            return Err(e);
+        }
+        self.notify_unattached().await;
+        let recovery_res = self.finish_unattached_detection(DetectOpts::LIFECYCLE).await;
+        self.record_reset_recovery(&recovery_res, was_aborted, "restore Unattached");
+        recovery_res
+    }
+
     /// Restores the port after a controller register reset returned its registers to defaults.
     pub(crate) async fn recover_from_reset(&mut self) -> Result<()> {
         let orig_lease = self.wake_lease;
-        struct ResetSnapshot {
-            was_aborted: bool,
-            was_attached: bool,
-            source_confirmed_off_before_reset: bool,
-            vconn_confirmed_off_before_reset: bool,
-            was_sourcing_vconn_before_reset: bool,
-            was_sourcing_any: bool,
-            needs_residual_bleed: bool,
-            had_enable_hold: bool,
-            rescued_lease: Option<zx::EventPair>,
-            enable_lease: Option<zx::EventPair>,
-        }
-
-        let ResetSnapshot {
-            was_aborted,
-            was_attached,
-            source_confirmed_off_before_reset,
-            vconn_confirmed_off_before_reset,
-            was_sourcing_vconn_before_reset,
-            was_sourcing_any,
-            needs_residual_bleed,
-            had_enable_hold,
-            rescued_lease,
-            enable_lease,
-        } = {
-            let state = self.state();
-            let was_aborted = state.runner.turn_aborted;
-            state.runner.turn_aborted = false;
-            let debounce_lease = state.runner.timer.take_wake_lease_and_clear();
-            let vsafe0v_lease = state.take_vsafe0v_lease();
-            let err_rec_lease = state.runner.error_recovery_timer.take_wake_lease_and_clear();
-            let was_sourcing = state.machine.typec_state().is_sourcing_vbus()
-                || state.runner.hw.is_source_enabled();
-            let source_confirmed_off_before_reset = state.runner.hw.is_source_confirmed_off()
-                && !state.machine.typec_state().is_sourcing_vbus();
-            let vconn_confirmed_off_before_reset = !state.machine.vconn_source
-                || (state.runner.hw.is_vconn_confirmed_off()
-                    && !state.machine.should_source_vconn());
-            let was_sourcing_vconn_before_reset = state.runner.was_sourcing_vconn;
-            let was_sourcing_any = was_sourcing || state.runner.hw.is_vconn_enabled();
-            let was_discharging = state.can_disarm_vsafe0v();
-            if was_sourcing || was_discharging {
-                state.runner.pending_residual_bleed = true;
-            }
-            let needs_residual_bleed = state.runner.pending_residual_bleed;
-            let had_pending_detach = std::mem::take(&mut state.runner.detach_pending_after_abort);
-            let was_attached = state.detach_and_reset_connection() || had_pending_detach;
-            if had_pending_detach {
-                state.runner.committed_callback = Some(DebounceDirection::Disconnect);
-            }
-            // The reset restored hardware defaults that the recorded state no longer describes.
-            // Not closed with `DisableSinkVbus` on an enabled port, because that would also
-            // discharge the VBUS a partner may still supply (TCPCI Rev 2.0 Ver 1.3 Table 4-27); a
-            // new attach reopens the path.
-            state.runner.hw.invalidate_after_controller_reset();
-            if was_aborted {
-                // On an aborted-turn recovery the controller registers did not actually reset, so
-                // attached state must still be cleared before writing `ROLE_CONTROL` /
-                // `Look4Connection`.
-                state.runner.hw.needs_clear_attached = true;
-            }
-            let discharge_lease = state.runner.discharge_timer.take_wake_lease_and_clear();
-            let had_enable_hold = state.runner.enable_hold_timer.is_active();
-            let enable_lease = state.runner.enable_hold_timer.take_wake_lease_and_clear();
-            let rescued_lease =
-                vsafe0v_lease.or(discharge_lease).or(err_rec_lease).or(debounce_lease);
-            ResetSnapshot {
-                was_aborted,
-                was_attached,
-                source_confirmed_off_before_reset,
-                vconn_confirmed_off_before_reset,
-                was_sourcing_vconn_before_reset,
-                was_sourcing_any,
-                needs_residual_bleed,
-                had_enable_hold,
-                rescued_lease,
-                enable_lease,
-            }
-        };
-        let mut turn = self.with_wake_lease(orig_lease.or(rescued_lease.as_ref()));
-        if was_aborted {
+        let snap = self.state().begin_reset_recovery();
+        let mut turn = self.with_wake_lease(orig_lease.or(snap.rescued_lease.as_ref()));
+        if snap.was_aborted {
             log::warn!("Recovering from an aborted TypecPort turn");
         } else {
             log::warn!("Recovering from a port controller register reset");
@@ -1418,7 +1210,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         // `on_port_reset` if the cut depended on controller registers restored by the hook.
         let _ = turn.ensure_vconn_off().await;
         let _ = turn.ensure_vbus_source_off().await;
-        if was_attached {
+        if snap.was_attached {
             turn.notify_detached().await;
         }
         // Let the driver restore cleared controller configuration (such as fault clears or bus
@@ -1429,35 +1221,13 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         if !turn.state().runner.hw.is_source_confirmed_off() {
             let _ = turn.ensure_vbus_source_off().await;
         }
-        let mut vbus_off = turn.state().runner.hw.is_source_confirmed_off();
-        if !vbus_off && source_confirmed_off_before_reset {
-            log::warn!(
-                "Failed to confirm VBUS sourcing off after register reset; \
-                 keeping confirmed-off state"
-            );
-            turn.state().runner.hw.vbus_source = SourceState::Off;
-            vbus_off = true;
-        }
-        let mut vconn_off =
-            !turn.state().machine.vconn_source || turn.state().runner.hw.is_vconn_confirmed_off();
-        if vconn_confirmed_off_before_reset {
-            let state = turn.state();
-            if !vconn_off {
-                log::warn!(
-                    "Failed to confirm VCONN sourcing off after register reset; \
-                     keeping confirmed-off state"
-                );
-                state.runner.hw.vconn = SourceState::Off;
-                vconn_off = true;
-            }
-            state.runner.was_sourcing_vconn = was_sourcing_vconn_before_reset;
-        }
+        let (vbus_off, vconn_off) = turn.confirm_sources_off_after_reset(&snap);
         let source_off = vbus_off && vconn_off;
         if !source_off && !turn.is_disabled() {
-            if vbus_off && needs_residual_bleed {
+            if vbus_off && snap.needs_residual_bleed {
                 let _ = turn.arm_residual_vbus_discharge("after a register reset").await;
             }
-            turn.disable_while_sourcing(if was_attached {
+            turn.disable_while_sourcing(if snap.was_attached {
                 StuckSourceDetach::AlreadyDetached
             } else {
                 StuckSourceDetach::NoPartner
@@ -1467,117 +1237,26 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         }
         if !source_off && turn.is_disabled() {
             let state = turn.state();
-            if !was_sourcing_any {
+            if !snap.was_sourcing_any {
                 state.machine.telemetry.source_stuck_count += 1;
             }
-            state.machine.disabled_reason = Some(DisabledReasonLabel::SourceStuck);
+            state.machine.relabel_disabled(DisabledReasonLabel::SourceStuck);
         }
-        let rearm_discharge = vbus_off && needs_residual_bleed;
-        let bleed =
-            rearm_discharge && turn.should_bleed_residual_vbus("after a register reset").await;
+        let rearm_discharge = vbus_off && snap.needs_residual_bleed;
+        let bleed = rearm_discharge && !turn.sample_vbus_safe0v("after a register reset").await;
         if vbus_off && !bleed {
             turn.state().runner.pending_residual_bleed = false;
         }
-        let discharge = if bleed { Target::once(true) } else { Target::retry(false) };
         let res = if turn.is_disabled() {
             // Disabled forces `FORCE_OPEN` and closes the sink path before restoring/disarming
             // discharge; enabled updates discharge first and either pulses `ErrorRecovery` (when
             // `reset_error_recovery` is enabled) or writes `PortType`'s `ROLE_CONTROL` directly so
             // fixed-`Rd` and bus-powered ports can recover cleanly.
-            debug_assert!(was_aborted || !turn.state().runner.hw.needs_clear_attached);
-            let outcome = turn
-                .reconcile_hw(DesiredHw {
-                    role: Some(RoleTarget::Disabled(Target::retry(RoleControl::FORCE_OPEN))),
-                    sink: Some(Target::retry(false)),
-                    discharge: Some(discharge),
-                    ..DesiredHw::default()
-                })
-                .await;
-            {
-                let state = &mut turn.port.state;
-                if bleed {
-                    state.runner.pending_residual_bleed = false;
-                }
-                let now = fasync::BootInstant::now();
-                // The reset briefly presented the controller's power-on default terminations (TCPCI
-                // Table 4-17) even if rewriting `FORCE_OPEN` failed, so refresh the `tErrorRecovery`
-                // hold unconditionally while disabled.
-                state.runner.disabled_at = Some(now);
-                // `enable_port` cuts any stuck source before entering `EnableHold`, so
-                // `had_enable_hold` implies `source_off`.
-                debug_assert!(source_off || !had_enable_hold);
-                if let Some(ref e) = outcome.role_err {
-                    log::error!(
-                        "Failed to rewrite ROLE_CONTROL {:?} after a register reset: {e:?}",
-                        RoleControl::FORCE_OPEN
-                    );
-                    state.machine.telemetry.disable_failure_count += 1;
-                } else if source_off && !was_aborted {
-                    state.machine.telemetry.reset_recovery_count += 1;
-                }
-            }
-            if had_enable_hold {
-                let turn_lease = turn.wake_lease;
-                turn.with_wake_lease(enable_lease.as_ref().or(turn_lease))
-                    .arm_timer(TimerKind::EnableHold);
-            }
-            outcome.role_err.or(outcome.sink_err).map_or(Ok(()), Err)
+            turn.restore_disabled_after_reset(&snap, bleed, source_off).await
         } else if turn.port.config.reset_error_recovery {
-            let _ = turn
-                .reconcile_hw(DesiredHw { discharge: Some(discharge), ..DesiredHw::default() })
-                .await;
-            if bleed {
-                turn.state().runner.pending_residual_bleed = false;
-            }
-            let reason = if was_aborted {
-                ErrorRecoveryReason::AbortedTurn
-            } else {
-                ErrorRecoveryReason::RegisterReset
-            };
-            let recovery_res = turn.enter_error_recovery(true, reason).await;
-            match &recovery_res {
-                Err(e) => {
-                    log::error!("Failed to enter ErrorRecovery after a register reset: {e:?}");
-                }
-                Ok(()) => {
-                    if !was_aborted {
-                        turn.state().machine.telemetry.reset_recovery_count += 1;
-                    }
-                }
-            }
-            recovery_res
+            turn.restore_via_error_recovery(snap.was_aborted, bleed).await
         } else {
-            let target = turn.state().machine.unattached_role_control();
-            let outcome = turn
-                .reconcile_hw(DesiredHw {
-                    role: Some(RoleTarget::Unattached(Target::retry(target))),
-                    discharge: Some(discharge),
-                    ..DesiredHw::default()
-                })
-                .await;
-            if bleed {
-                turn.state().runner.pending_residual_bleed = false;
-            }
-            if let Some(e) = outcome.role_err {
-                turn.record_detection_failure(true);
-                turn.arm_timer(TimerKind::Debounce { allow_recovery: true });
-                log::error!("Failed to restore Unattached after a register reset: {e:?}");
-                Err(e)
-            } else {
-                turn.notify_unattached().await;
-                let recovery_res = turn.finish_unattached_detection(DetectOpts::LIFECYCLE).await;
-                match &recovery_res {
-                    Err(e) => {
-                        log::error!("Failed to restore Unattached after a register reset: {e:?}");
-                    }
-                    Ok(()) => {
-                        if !was_aborted {
-                            turn.state().machine.telemetry.reset_recovery_count += 1;
-                        }
-                    }
-                }
-                recovery_res
-            }
+            turn.restore_unattached_after_reset(snap.was_aborted, bleed).await
         };
         turn.maybe_start_vsafe0v_timer("after a register reset").await;
         if res.is_ok() && !source_off {
@@ -1605,45 +1284,16 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         }
     }
 
-    /// Logs a failed timeout disarm and, on the first window (`allow_retry`), re-arms
-    /// `discharge_timer` once (without holding a wake lease across the retry window, and without
-    /// looping indefinitely on a dead bus).
-    fn handle_discharge_timeout_disarm_error(
-        &mut self,
-        allow_retry: bool,
-        already_counted: bool,
-        what: &str,
-        err: Error,
-    ) {
-        if allow_retry {
-            log::warn!("Failed to {what}; re-arming discharge timeout once: {err:?}");
-            self.without_wake_lease().arm_timer(TimerKind::DischargeTimeout(
-                DischargeTimeoutKind::DisarmRetry { already_counted },
-            ));
-        } else {
-            log::error!("Failed to {what} after retry: {err:?}");
-        }
-    }
-
     /// Ends a VBUS discharge that has not reached `vSafe0V` within `discharge_timeout`; in
     /// `AttachWait.SRC` or `TryWait.SRC`, exits through `ErrorRecovery` once and holds a Sink
     /// partner (`HoldReason::DischargeTimeout`) on a second consecutive timeout (or resets via
     /// `ErrorRecovery` if no attachable Sink remains; R2.5 §4.5.2.2.8.2).
-    async fn handle_discharge_timeout(&mut self, kind: DischargeTimeoutKind) {
-        let (allow_retry, already_counted) = match kind {
-            DischargeTimeoutKind::Initial => (true, false),
-            DischargeTimeoutKind::DisarmRetry { already_counted } => (false, already_counted),
-        };
+    async fn handle_discharge_timeout(&mut self) {
         if !self.state().machine.allows_vsafe0v_disarm() {
             if self.state().runner.hw.vbus_discharge.is_enabled()
                 && let Err(e) = self.disarm_vbus_discharge().await
             {
-                self.handle_discharge_timeout_disarm_error(
-                    allow_retry,
-                    already_counted,
-                    "retry disarming VBUS discharge",
-                    e,
-                );
+                log::error!("Failed to stop VBUS discharge after leaving discharge wait: {e:?}");
             }
             return;
         }
@@ -1656,12 +1306,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                     match self.complete_vsafe0v_discharge().await {
                         Ok(()) => true,
                         Err(e) => {
-                            self.handle_discharge_timeout_disarm_error(
-                                allow_retry,
-                                already_counted,
-                                "disarm VBUS discharge at vSafe0V",
-                                e,
-                            );
+                            log::error!("Failed to disarm VBUS discharge at vSafe0V: {e:?}");
                             false
                         }
                     }
@@ -1697,12 +1342,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                 "VBUS did not reach vSafe0V within the discharge timeout; stopping VBUS discharge"
             );
             if let Err(e) = self.disarm_vbus_discharge().await {
-                self.handle_discharge_timeout_disarm_error(
-                    allow_retry,
-                    already_counted || needs_bound,
-                    "stop VBUS discharge after the discharge timeout",
-                    e,
-                );
+                log::error!("Failed to stop VBUS discharge after the discharge timeout: {e:?}");
                 if !needs_bound {
                     return;
                 }
@@ -1710,9 +1350,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         } else {
             log::warn!("VBUS did not reach vSafe0V within the discharge timeout");
         }
-        if !already_counted {
-            self.state().machine.telemetry.discharge_timeout_count += 1;
-        }
+        self.state().machine.telemetry.discharge_timeout_count += 1;
         if needs_bound {
             self.on_source_wait_vsafe0v_timeout().await;
         }
@@ -1764,27 +1402,22 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     async fn enter_attach_wait(&mut self, role: PowerRole) {
         debug_assert!(!self.state().runner.hw.is_any_source_enabled());
         let (sink, discharge, desired_role) = if role == PowerRole::Source {
-            self.state().runner.clear_disarm_retry();
             // Apply a discharge load when entering `AttachWait.SRC` above `vSafe0V` so residual
             // VBUS reaches `vSafe0V` within `tVsafe0V` (USB Type-C R2.5 §4.5.2.2.8.1).
-            let bleed = self.should_bleed_residual_vbus("on AttachWait.SRC").await;
+            let bleed = !self.sample_vbus_safe0v("on AttachWait.SRC").await;
             let state = self.state();
-            (
-                Some(Target::once(false)),
-                bleed.then_some(Target::once(true)),
-                state.runner.hw.attach_wait_role_fix(role),
-            )
+            (Some(false), bleed.then_some(true), state.runner.hw.attach_wait_role_fix(role))
         } else {
             // `AttachWait.SNK` skips `COMMAND.DisableSinkVbus` (`0x44`), which also discharges
             // VBUS to `vSafe0V` (TCPCI Rev 2.0 Ver 1.3 §4.4.8 Table 4-27), so re-detection never
             // discharges a still-present Source partner's VBUS, and disarms discharge so it never
             // clamps partner VBUS.
             let state = self.state();
-            (None, Some(Target::once(false)), state.runner.hw.attach_wait_role_fix(role))
+            (None, Some(false), state.runner.hw.attach_wait_role_fix(role))
         };
         let outcome = self
             .reconcile_hw(DesiredHw {
-                role: desired_role.map(|r| RoleTarget::BeforePower(Target::once(r))),
+                role: desired_role.map(RoleTarget::BeforePower),
                 sink,
                 discharge,
                 ..DesiredHw::default()
@@ -1816,9 +1449,9 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             match role {
                 PowerRole::Source => {
                     self.reconcile_hw_strict(DesiredHw {
-                        role: desired_role.map(|r| RoleTarget::BeforePower(Target::retry(r))),
-                        sink: Some(Target::retry(false)),
-                        discharge: Some(Target::retry(false)),
+                        role: desired_role.map(RoleTarget::BeforePower),
+                        sink: Some(false),
+                        discharge: Some(false),
                     })
                     .await?;
                     // Clear any cold-boot or previously failed `clear_attached` state even when
@@ -1830,26 +1463,21 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                         ))
                     })?;
                     configured_attached = true;
-                    self.apply_configure_attached(
-                        "configure attached Source controller state",
-                        PowerRole::Source,
-                        orientation,
-                    )
-                    .await?;
+                    self.apply_configure_attached(PowerRole::Source, orientation).await?;
                     // Enable VCONN before VBUS (R2.5 Table 4-32 Note 1, TCPCI Figure 4-24).
                     let vconn_orientation = self.state().machine.vconn_orientation();
                     if let Some(orientation) = vconn_orientation {
                         self.enable_vconn(orientation).await?;
                     }
-                    // Single attempt: `set_vbus_source(true)` runs a recovery cut on error.
-                    self.set_vbus_source(true).await?;
+                    // Single attempt: `enable_vbus_source()` runs a recovery cut on error.
+                    self.enable_vbus_source().await?;
                 }
                 PowerRole::Sink => {
                     let outcome = self
                         .reconcile_hw(DesiredHw {
-                            role: desired_role.map(|r| RoleTarget::BeforePower(Target::retry(r))),
-                            sink: Some(Target::retry(true)),
-                            discharge: Some(Target::retry(false)),
+                            role: desired_role.map(RoleTarget::BeforePower),
+                            sink: Some(true),
+                            discharge: Some(false),
                         })
                         .await;
                     if let Some(ref e) = outcome.role_err {
@@ -1859,29 +1487,8 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                     if let Some(e) = outcome.sink_err {
                         return Err(e);
                     }
-                    if outcome.role_err.is_none()
-                        && let Some(orientation) = self.orientation()
-                    {
-                        if self.ensure_attached_cleared().await.is_ok() {
-                            configured_attached = true;
-                            if let Err(e) = self
-                                .apply_configure_attached(
-                                    "configure attached Sink controller state",
-                                    PowerRole::Sink,
-                                    orientation,
-                                )
-                                .await
-                            {
-                                log::warn!(
-                                    "Failed to configure attached Sink controller state: {e:?}"
-                                );
-                            }
-                        } else {
-                            log::warn!(
-                                "Skipping attached Sink controller configuration after clear_attached failure"
-                            );
-                        }
-                    }
+                    configured_attached =
+                        outcome.role_err.is_none() && self.try_configure_sink_attached().await;
                 }
             }
             self.notify_partner_attached_cb(role).await
@@ -1903,7 +1510,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                 let had_vbus = self.is_vbus_source_enabled();
                 let cut_ok = self.cut_sourced_power("after failed Source attach").await;
                 // `cut_sourced_power` only bleeds when `vbus_source` was already `Enabled`
-                // (`had_vbus`), whereas `set_vbus_source(true)` failure rolls state back to `Off`
+                // (`had_vbus`), whereas `enable_vbus_source()` failure rolls state back to `Off`
                 // even if hardware briefly energized VBUS; bleed any residual voltage.
                 if !had_vbus {
                     let _ = self.arm_residual_vbus_discharge("after failed Source attach").await;
@@ -1924,6 +1531,55 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         Ok(())
     }
 
+    async fn try_configure_sink_attached(&mut self) -> bool {
+        let Some(orientation) = self.orientation() else {
+            return false;
+        };
+        if self.ensure_attached_cleared().await.is_err() {
+            log::warn!(
+                "Skipping attached Sink controller configuration after clear_attached failure"
+            );
+            return false;
+        }
+        if let Err(e) = self.apply_configure_attached(PowerRole::Sink, orientation).await {
+            log::warn!("Failed to configure attached Sink controller state: {e:?}");
+        }
+        true
+    }
+
+    /// Cuts sourced VBUS/VCONN, closes the sink path, and notifies `on_partner_detached`; returns
+    /// `false` if cutting failed and forced the port disabled.
+    async fn teardown_detached_partner(&mut self) -> bool {
+        // The partner is gone: cut and discharge sourced VBUS before tearing down the session
+        // (R2.5 §4.5.2.2.9.2).
+        if !self.cut_sourced_power("on Source detach").await && !self.is_disabled() {
+            // Neither `Unattached` nor a new `AttachWait` may follow while VBUS is still on;
+            // `disable_while_sourcing` enters `Disabled`, forces CC open, and invokes
+            // `on_partner_detached` then `on_port_disabled`.
+            self.disable_while_sourcing(StuckSourceDetach::DetachNow).await;
+            return false;
+        }
+        if let Err(e) = self.set_vbus_sink(false).await {
+            log::error!("Failed to close VBUS sink path on detach: {e:?}");
+        }
+        self.notify_detached().await;
+        true
+    }
+
+    async fn commit_try_role(&mut self, role: RoleControl, discharge: Option<bool>, what: &str) {
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role: Some(RoleTarget::BeforePower(role)),
+                discharge,
+                ..DesiredHw::default()
+            })
+            .await;
+        if let Some(e) = outcome.role_err {
+            self.record_detection_failure(true);
+            log::warn!("Failed to set {what}: {e:?}");
+        }
+    }
+
     /// Applies `step`: dispatches hardware callbacks and arms any debounce timer
     /// requested by [`crate::state::Machine::debounce_timer`].
     ///
@@ -1942,33 +1598,17 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                 match effect {
                     Effect::EnterAttachWait(role) => self.enter_attach_wait(role).await,
                     Effect::EnterUnattached { detached_from, resample_cc } => {
-                        if detached_from.is_some() {
-                            // The partner is gone: cut and discharge sourced VBUS before tearing
-                            // down the session (R2.5 §4.5.2.2.9.2).
-                            let cut_ok = self.cut_sourced_power("on Source detach").await;
-                            if !cut_ok && !self.is_disabled() {
-                                // Neither `Unattached` nor a new `AttachWait` may follow while VBUS
-                                // is still on; `disable_while_sourcing` enters `Disabled`, forces
-                                // CC open, and invokes `on_partner_detached` then
-                                // `on_port_disabled`.
-                                self.disable_while_sourcing(StuckSourceDetach::DetachNow).await;
-                                return attach_res;
-                            }
-                            if let Err(e) = self.set_vbus_sink(false).await {
-                                log::error!("Failed to close VBUS sink path on detach: {e:?}");
-                            }
-                            self.notify_detached().await;
+                        if detached_from.is_some() && !self.teardown_detached_partner().await {
+                            return attach_res;
                         }
                         if self.is_disabled() {
-                            self.arm_timer(TimerKind::Debounce {
-                                allow_recovery: exec.allow_recovery,
-                            });
+                            self.state().cancel_timer();
                             return attach_res;
                         }
                         // `Unattached` updates the sink path, VBUS discharge, and `ROLE_CONTROL`
                         // before `run_unattached_detection` re-samples static (`DRP = 0`) roles
                         // or starts connection detection (`Look4Connection`). Runtime transitions
-                        // remain best-effort (`detection_pending` triggers retry);
+                        // remain best-effort (`!role_synced` triggers retry on subsequent alerts);
                         // `sync_initial_state` propagates errors.
                         // Single-pin Sink attach (`Rd/Open` or `Open/Rd`) leaves the idle CC pin
                         // unmonitored until `reconcile_hw` restores dual-pin terminations, so
@@ -1981,8 +1621,10 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                                 .role_control
                                 .is_some_and(|rc| rc.cc1 != rc.cc2);
                         let outcome = self.apply_unattached_hw(detached_from).await;
-                        if self.state().runner.hw.role_sync.is_role_synced() {
+                        if self.is_role_control_synced() {
                             self.notify_unattached().await;
+                        } else {
+                            self.state().runner.pending_unattached_notify = true;
                         }
                         if let Some(e) = outcome.role_err {
                             self.record_detection_failure(true);
@@ -2024,34 +1666,18 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                         // (R2.5 §4.5.2.2.12.1); a failed `ROLE_CONTROL` write counts in
                         // `enable_failure_count` and falls through after `tDRPTry` +
                         // `tTryCCDebounce`.
-                        let outcome = self
-                            .reconcile_hw(DesiredHw {
-                                role: Some(RoleTarget::BeforePower(Target::retry(
-                                    RoleControl::STATIC_RD,
-                                ))),
-                                discharge: Some(Target::retry(false)),
-                                ..DesiredHw::default()
-                            })
-                            .await;
-                        if let Some(e) = outcome.role_err {
-                            self.record_detection_failure(true);
-                            log::warn!("Failed to set ROLE_CONTROL on Try.SNK: {e:?}");
-                        }
+                        self.commit_try_role(
+                            RoleControl::STATIC_RD,
+                            Some(false),
+                            "ROLE_CONTROL on Try.SNK",
+                        )
+                        .await;
                     }
                     Effect::ProbeTrySnkSinglePinRd(probe_role) => {
                         // Library extension deviating from R2.5 §4.5.2.2.12.1 (`Rd/Rd`): switch
                         // once to single-pin `Rd` during live-VBUS polling so a partner holding
                         // VBUS without exposing `Rp` under dual `Rd` can answer `SNK.Rp`.
-                        let outcome = self
-                            .reconcile_hw(DesiredHw {
-                                role: Some(RoleTarget::BeforePower(Target::retry(probe_role))),
-                                ..DesiredHw::default()
-                            })
-                            .await;
-                        if let Some(e) = outcome.role_err {
-                            self.record_detection_failure(true);
-                            log::warn!("Failed to set single-pin Rd on Try.SNK: {e:?}");
-                        }
+                        self.commit_try_role(probe_role, None, "single-pin Rd on Try.SNK").await;
                     }
                     Effect::EnterTryWaitSrc => {
                         // `TryWait.SRC` presents `Rp` like `Unattached.SRC` (R2.5 §4.5.2.2.13.1),
@@ -2067,16 +1693,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
                             .port_type
                             .role_control()
                             .resolved(PowerRole::Source, None);
-                        let role_outcome = self
-                            .reconcile_hw(DesiredHw {
-                                role: Some(RoleTarget::BeforePower(Target::retry(rp))),
-                                ..DesiredHw::default()
-                            })
-                            .await;
-                        if let Some(ref e) = role_outcome.role_err {
-                            self.record_detection_failure(true);
-                            log::warn!("Failed to set ROLE_CONTROL on TryWait.SRC: {e:?}");
-                        }
+                        self.commit_try_role(rp, None, "ROLE_CONTROL on TryWait.SRC").await;
                         self.reconcile_try_wait_src_vbus("on TryWait.SRC").await;
                     }
                 }
@@ -2102,9 +1719,6 @@ pub(crate) struct RunnerState {
     pub(crate) vsafe0v_timer: DeadlineSlot,
     /// Discharge timeout timer deadline, cleared when discharge stops.
     pub(crate) discharge_timer: DeadlineSlot,
-    /// Bounded exponential-backoff timer and attempt counter for failed `Unattached` detection
-    /// retries.
-    pub(crate) detection_retry: DetectionRetrySlot,
     /// Cached hardware power-path and `ROLE_CONTROL` sync state.
     pub(crate) hw: HardwareState,
     /// Whether this port recently sourced VCONN (enforces 240 ms `tErrorRecovery` minimum until a
@@ -2116,6 +1730,9 @@ pub(crate) struct RunnerState {
     /// Latches a stopped VBUS source or active discharge across an aborted turn until the next
     /// `recover_from_reset` evaluates or arms residual bleed (cleared on normal turn completion).
     pub(crate) pending_residual_bleed: bool,
+    /// Whether an `Unattached` transition skipped [`Typec::on_unattached`] because
+    /// `ROLE_CONTROL` / `clear_attached` was unsynced and must deliver it on the next resync.
+    pub(crate) pending_unattached_notify: bool,
     /// Direction of an in-flight committed `on_partner_attached` or `on_partner_detached` callback.
     pub(crate) committed_callback: Option<DebounceDirection>,
     /// Whether an aborted mutating turn left a committed `on_partner_detached` undelivered for the
@@ -2137,11 +1754,11 @@ impl RunnerState {
             error_recovery_resample: false,
             vsafe0v_timer: DeadlineSlot::new(),
             discharge_timer: DeadlineSlot::new(),
-            detection_retry: DetectionRetrySlot::new(),
             hw: HardwareState::new(),
             was_sourcing_vconn: false,
             disabled_at: None,
             pending_residual_bleed: false,
+            pending_unattached_notify: false,
             committed_callback: None,
             detach_pending_after_abort: false,
             turn_aborted: false,
@@ -2150,26 +1767,24 @@ impl RunnerState {
     }
 
     /// Returns all timer slots in fixed tie-breaking order (`EnableHold`, `ErrorRecovery`,
-    /// `Debounce`, `Vsafe0v`, `DischargeTimeout`, `DetectionRetry`) for equal deadlines.
-    pub(crate) fn slots(&self) -> [&DeadlineSlot; 6] {
+    /// `Debounce`, `Vsafe0v`, `DischargeTimeout`) for equal deadlines.
+    pub(crate) fn slots(&self) -> [&DeadlineSlot; 5] {
         [
             &self.enable_hold_timer,
             &self.error_recovery_timer,
             &self.timer,
             &self.vsafe0v_timer,
             &self.discharge_timer,
-            &self.detection_retry.timer,
         ]
     }
 
-    pub(crate) fn slots_mut(&mut self) -> [&mut DeadlineSlot; 6] {
+    pub(crate) fn slots_mut(&mut self) -> [&mut DeadlineSlot; 5] {
         [
             &mut self.enable_hold_timer,
             &mut self.error_recovery_timer,
             &mut self.timer,
             &mut self.vsafe0v_timer,
             &mut self.discharge_timer,
-            &mut self.detection_retry.timer,
         ]
     }
 
@@ -2178,14 +1793,6 @@ impl RunnerState {
             slot.clear();
         }
         self.error_recovery_resample = false;
-        self.detection_retry.clear();
-    }
-
-    /// Clears a pending `DischargeTimeout(DisarmRetry)` timer, leaving an `Initial` bound armed.
-    pub(crate) fn clear_disarm_retry(&mut self) {
-        self.discharge_timer.clear_if(|k| {
-            matches!(k, TimerKind::DischargeTimeout(DischargeTimeoutKind::DisarmRetry { .. }))
-        });
     }
 }
 
@@ -2197,7 +1804,7 @@ pub(crate) struct PortState {
 
 impl PortState {
     pub(crate) fn new(config: &TypecConfig) -> Self {
-        if config.timing.error_recovery < crate::port::T_ERROR_RECOVERY_MIN {
+        if config.timing.error_recovery < T_ERROR_RECOVERY_MIN {
             log::warn!(
                 "Configuring tErrorRecovery ({:?}) below USB Type-C R2.5 25ms minimum",
                 config.timing.error_recovery
@@ -2211,9 +1818,62 @@ impl PortState {
     /// 4-34).
     pub(crate) fn error_recovery_duration(&self, config: &PortConfig) -> zx::BootDuration {
         if config.error_recovery > zx::BootDuration::ZERO && self.runner.was_sourcing_vconn {
-            config.error_recovery.max(crate::port::T_ERROR_RECOVERY_VCONN_MIN)
+            config.error_recovery.max(T_ERROR_RECOVERY_VCONN_MIN)
         } else {
             config.error_recovery
+        }
+    }
+
+    fn begin_reset_recovery(&mut self) -> ResetSnapshot {
+        let was_aborted = self.runner.turn_aborted;
+        self.runner.turn_aborted = false;
+        let debounce_lease = self.runner.timer.take_wake_lease_and_clear();
+        let vsafe0v_lease = self.take_vsafe0v_lease();
+        let err_rec_lease = self.runner.error_recovery_timer.take_wake_lease_and_clear();
+        let was_sourcing =
+            self.machine.typec_state().is_sourcing_vbus() || self.runner.hw.is_source_enabled();
+        let source_confirmed_off_before_reset = self.runner.hw.is_source_confirmed_off()
+            && !self.machine.typec_state().is_sourcing_vbus();
+        let vconn_confirmed_off_before_reset = !self.machine.vconn_source
+            || (self.runner.hw.is_vconn_confirmed_off() && !self.machine.should_source_vconn());
+        let was_sourcing_vconn_before_reset = self.runner.was_sourcing_vconn;
+        let was_sourcing_any = was_sourcing || self.runner.hw.is_vconn_enabled();
+        let was_discharging = self.can_disarm_vsafe0v();
+        if was_sourcing || was_discharging {
+            self.runner.pending_residual_bleed = true;
+        }
+        let needs_residual_bleed = self.runner.pending_residual_bleed;
+        let had_pending_detach = std::mem::take(&mut self.runner.detach_pending_after_abort);
+        let was_attached = self.detach_and_reset_connection() || had_pending_detach;
+        if had_pending_detach {
+            self.runner.committed_callback = Some(DebounceDirection::Disconnect);
+        }
+        // The reset restored hardware defaults that the recorded state no longer describes. Not
+        // closed with `DisableSinkVbus` on an enabled port, because that would also discharge the
+        // VBUS a partner may still supply (TCPCI Rev 2.0 Ver 1.3 Table 4-27); a new attach reopens
+        // the path.
+        self.runner.hw.invalidate_after_controller_reset();
+        if was_aborted {
+            // On an aborted-turn recovery the controller registers did not actually reset, so
+            // attached state must still be cleared before writing `ROLE_CONTROL` /
+            // `Look4Connection`.
+            self.runner.hw.needs_clear_attached = true;
+        }
+        let discharge_lease = self.runner.discharge_timer.take_wake_lease_and_clear();
+        let had_enable_hold = self.runner.enable_hold_timer.is_active();
+        let enable_lease = self.runner.enable_hold_timer.take_wake_lease_and_clear();
+        let rescued_lease = vsafe0v_lease.or(discharge_lease).or(err_rec_lease).or(debounce_lease);
+        ResetSnapshot {
+            was_aborted,
+            was_attached,
+            source_confirmed_off_before_reset,
+            vconn_confirmed_off_before_reset,
+            was_sourcing_vconn_before_reset,
+            was_sourcing_any,
+            needs_residual_bleed,
+            had_enable_hold,
+            rescued_lease,
+            enable_lease,
         }
     }
 
@@ -2246,8 +1906,7 @@ impl PortState {
             vbus_source_enabled: self.runner.hw.is_source_enabled(),
             vconn_enabled: self.runner.hw.is_vconn_enabled(),
             vbus_discharge_armed: self.runner.hw.vbus_discharge.is_enabled(),
-            role_control_synced: self.runner.hw.role_sync.is_role_synced(),
-            detection_pending: self.is_detection_pending(),
+            role_control_synced: self.runner.hw.role_synced,
             active_debounce_direction: self.active_direction(),
             busy: self.is_busy(),
             turn_aborted: self.runner.turn_aborted,
@@ -2260,10 +1919,9 @@ impl PortState {
             status: self.status(),
             vbus_sink_enabled: self.runner.hw.vbus_sink.is_enabled(),
             needs_clear_attached: self.runner.hw.needs_clear_attached,
-            disabled_reason: self.machine.disabled_reason,
+            disabled_reason: self.machine.disabled_reason(),
             pending_timer: self.pending_timer(),
-            partner_held: self.machine.is_partner_held(),
-            partner_held_reason: self.machine.partner_held_reason(),
+            hold_reason: self.machine.hold_reason(),
             telemetry: self.machine.telemetry,
         }
     }
@@ -2290,7 +1948,7 @@ impl PortState {
 
     /// Names the sleeping timer, for Inspect: `tErrorRecovery` hold, an attach, `AttachWait.SNK`
     /// exit, disconnect, Sink `Rp` change, or `Try.SNK` / `TryWait.SRC` debounce, a `vSafe0V`
-    /// debounce, the discharge timeout, or detection retry backoff.
+    /// debounce, or the discharge timeout.
     pub(crate) fn pending_timer(&self) -> &'static str {
         if self.runner.error_recovery_timer.is_active() || self.runner.enable_hold_timer.is_active()
         {
@@ -2301,8 +1959,6 @@ impl PortState {
             "vsafe0v"
         } else if self.runner.discharge_timer.is_active() {
             "discharge_timeout"
-        } else if self.runner.detection_retry.timer.is_active() {
-            "detection_retry"
         } else {
             "none"
         }
@@ -2328,10 +1984,10 @@ impl PortState {
     /// Enters `Disabled` with `reason`, cancelling any uncommitted connection debounce timer
     /// (preserving any active `vSafe0V` discharge debounce and its wake lease).
     pub(crate) fn enter_disabled(&mut self, reason: DisabledReasonLabel) {
-        self.clear_detection_pending();
         if self.with_machine(|m| m.enter_disabled(reason)) {
             self.runner.error_recovery_timer.clear();
             self.runner.error_recovery_resample = false;
+            self.runner.pending_unattached_notify = false;
             self.cancel_timer();
         }
     }
@@ -2355,32 +2011,11 @@ impl PortState {
     /// Resets connection phase to `Unattached` (`disabled` flag, power-path state, and any active
     /// `vSafe0V` timer preserved) and cancels any pending connection debounce timer.
     pub(crate) fn reset_connection(&mut self) {
-        self.clear_detection_pending();
         self.with_machine(Machine::reset_to_disconnected);
         self.runner.error_recovery_timer.clear();
         self.runner.error_recovery_resample = false;
+        self.runner.pending_unattached_notify = false;
         self.cancel_timer();
-    }
-
-    /// Resets the port to disconnected (`disabled` flag preserved), clears tracked power-path and
-    /// `ROLE_CONTROL` sync state, and cancels any pending timers.
-    #[cfg(test)]
-    pub(crate) fn reset_to_disconnected(&mut self) {
-        self.reset_connection();
-        self.cancel_vsafe0v_timer();
-        self.runner.hw = HardwareState::new();
-        self.runner.hw.needs_clear_attached = false;
-        self.runner.was_sourcing_vconn = false;
-        self.runner.pending_residual_bleed = false;
-        self.runner.discharge_timer.clear();
-        self.runner.detection_retry.clear();
-        self.runner.turn_aborted = false;
-        if self.machine.is_disabled() {
-            self.machine.disabled_reason = Some(DisabledReasonLabel::Requested);
-        } else {
-            self.runner.disabled_at = None;
-        }
-        self.clear_enable_hold();
     }
 
     pub(crate) fn clear_enable_hold(&mut self) {
@@ -2403,16 +2038,6 @@ impl PortState {
         self.clear_unarmed_discharge_timer();
     }
 
-    /// Snapshots `(clear_discharge_timeouts, can_disarm)` while polling VBUS in `Unattached`,
-    /// `Disabled`, `AttachWait.SRC`, `ErrorRecovery`, or `TryWait.SRC`.
-    pub(crate) fn vsafe0v_poll_flags(&self) -> (bool, bool) {
-        (
-            self.machine.typec_state().is_unattached()
-                && self.machine.has_pending_discharge_timeouts(),
-            self.can_disarm_vsafe0v(),
-        )
-    }
-
     pub(crate) fn can_disarm_vsafe0v(&self) -> bool {
         self.runner.hw.vbus_discharge.is_enabled() && self.machine.allows_vsafe0v_disarm()
     }
@@ -2421,32 +2046,12 @@ impl PortState {
         self.can_disarm_vsafe0v() && self.machine.allows_on_vsafe0v()
     }
 
-    pub(crate) fn is_detection_pending(&self) -> bool {
+    /// Whether an enabled `Unattached` port has pending connection detection or `ROLE_CONTROL`
+    /// sync work.
+    pub(crate) fn needs_unattached_sync(&self) -> bool {
         !self.machine.is_disabled()
-            && self.machine.typec_state() != crate::port::TypecState::ErrorRecovery
-            && self.runner.hw.role_sync != RoleSync::Synced
-    }
-
-    /// Whether an enabled `Unattached` port has pending connection detection eligible for
-    /// timer-driven retry.
-    pub(crate) fn can_retry_detection(&self) -> bool {
-        self.is_detection_pending() && self.machine.typec_state().is_unattached()
-    }
-
-    /// Clears `RoleSync::DetectionPending` and any active or exhausted detection retry state.
-    pub(crate) fn clear_detection_pending(&mut self) {
-        self.runner.hw.role_sync.clear_detection_pending();
-        self.runner.detection_retry.clear();
-    }
-
-    pub(crate) fn has_uncommitted_sink_role(&self) -> bool {
-        !self.machine.is_disabled()
-            && self.machine.typec_state().power_role() == Some(PowerRole::Sink)
-            && self.runner.hw.needs_role_commit(
-                self.machine.port_type,
-                PowerRole::Sink,
-                self.machine.standard_sink_orientation(),
-            )
+            && self.machine.typec_state().is_unattached()
+            && !self.runner.hw.role_synced
     }
 
     fn has_unclosed_disabled_sink(&self) -> bool {
@@ -2465,9 +2070,7 @@ impl PortState {
 
     /// Cancels and drops any sleeping `vSafe0V` debounce timer, returning whether one was active.
     pub(crate) fn cancel_vsafe0v_timer(&mut self) -> bool {
-        let was_active = self.runner.vsafe0v_timer.is_active();
-        self.runner.vsafe0v_timer.clear();
-        was_active
+        self.runner.vsafe0v_timer.clear()
     }
 
     /// Cancels any sleeping `vSafe0V` debounce timer, returning any wake lease it held.
@@ -2475,13 +2078,9 @@ impl PortState {
         self.runner.vsafe0v_timer.take_wake_lease_and_clear()
     }
 
-    /// Clears an active timer slot whose `can_fire` predicate is no longer satisfied, running any
-    /// required abort cleanup (`DetectionRetry` clear).
+    /// Clears an active timer slot whose `can_fire` predicate is no longer satisfied.
     pub(crate) fn prune_stale_timer(&mut self, kind: TimerKind) {
-        match kind {
-            TimerKind::DetectionRetry { .. } => self.runner.detection_retry.clear(),
-            _ => kind.slot_mut(&mut self.runner).clear(),
-        }
+        kind.slot_mut(&mut self.runner).clear();
     }
 
     /// Evaluates active deadline timers, pruning any whose `can_fire` predicate is no longer met,
@@ -2546,7 +2145,6 @@ impl PortState {
         debug_assert!(self.runner.committed_callback.is_none());
         self.runner.turn_busy = false;
         self.runner.clear_timers();
-        self.clear_detection_pending();
         self.runner.pending_residual_bleed = false;
         self.runner.detach_pending_after_abort = false;
     }
@@ -2556,14 +2154,14 @@ impl PortState {
         if step == Step::Absorbed {
             return Step::Absorbed;
         }
+        if !self.machine.typec_state().is_unattached() {
+            self.runner.pending_unattached_notify = false;
+        }
         self.cancel_timer();
         if !self.machine.allows_vsafe0v_disarm() {
             self.cancel_vsafe0v_timer();
         }
         self.clear_unarmed_discharge_timer();
-        if !self.machine.typec_state().is_unattached() {
-            self.clear_detection_pending();
-        }
         match step {
             Step::Advanced(Some(Effect::EnterAttached(_))) => {
                 self.runner.committed_callback = Some(DebounceDirection::Attach);

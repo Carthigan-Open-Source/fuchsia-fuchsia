@@ -468,11 +468,12 @@ fn test_dropped_direct_source_attach_turn_poisons_until_recover_from_reset() {
         recovery_events.iter().filter(|e| matches!(e, CallbackEvent::Detached { .. })).count(),
         1
     );
-    let detached =
-        recovery_events.iter().position(|e| matches!(e, CallbackEvent::Detached { .. })).unwrap();
-    let reset =
-        recovery_events.iter().position(|e| matches!(e, CallbackEvent::PortReset { .. })).unwrap();
-    assert!(detached < reset, "expected Detached before PortReset: {recovery_events:?}");
+    assert_in_order_by(
+        &recovery_events,
+        &[&|e| matches!(e, CallbackEvent::Detached { .. }), &|e| {
+            matches!(e, CallbackEvent::PortReset { .. })
+        }],
+    );
     assert!(!hw.hw().vbus.local_sourced);
     assert!(!port.status().vbus_source_enabled);
     assert!(!port.status().turn_aborted);
@@ -489,12 +490,10 @@ fn test_dropped_direct_source_attach_turn_poisons_until_recover_from_reset() {
     );
     assert_eq!(port.status().state, TypecState::UnattachedSnk);
     assert!(hw.hw().toggle_count >= 1);
-    let source_off = recovery_writes.iter().position(|op| *op == HwWrite::Source(false)).unwrap();
-    let clear_attached =
-        recovery_writes.iter().position(|op| *op == HwWrite::ClearAttached).unwrap();
-    let role_reset =
-        recovery_writes.iter().position(|op| *op == HwWrite::Role(RoleControl::DRP_RD)).unwrap();
-    assert!(source_off < clear_attached && clear_attached < role_reset, "{recovery_writes:?}");
+    assert_in_order(
+        &recovery_writes,
+        &[HwWrite::Source(false), HwWrite::ClearAttached, HwWrite::Role(RoleControl::DRP_RD)],
+    );
 
     assert_matches!(
         exec.run_until_stalled(&mut pin!(port.handle_cc_status(&mut driver, None))),
@@ -616,10 +615,7 @@ fn test_dropped_direct_turn_while_disabled_cancels_enable_hold_and_recovers() {
         Poll::Ready(Ok(()))
     );
     let writes = hw.hw_writes();
-    let clear_attached = writes.iter().position(|op| *op == HwWrite::ClearAttached).unwrap();
-    let force_open =
-        writes.iter().position(|op| *op == HwWrite::Role(RoleControl::FORCE_OPEN)).unwrap();
-    assert!(clear_attached < force_open, "{writes:?}");
+    assert_in_order(&writes, &[HwWrite::ClearAttached, HwWrite::Role(RoleControl::FORCE_OPEN)]);
     assert!(port.status().is_disabled());
     assert!(!port.status().turn_aborted);
     assert!(!port.status().busy);
@@ -698,6 +694,31 @@ fn attach_direct_source_port(
     (port, hw, driver)
 }
 
+/// Aborts a direct `TypecPort` detach turn mid-`is_vbus_safe0v` read at the `vsafe0v_read` gate
+/// and returns the released gate holder.
+fn abort_detach_at_vsafe0v_gate<'a>(
+    exec: &mut fasync::TestExecutor,
+    port: &mut TypecPort,
+    driver: &mut FakeTcpcDriver,
+    hw: &'a FakeTcpcHw,
+) -> AsyncMutexGuard<'a, ()> {
+    let (vsafe0v_hold, mut vsafe0v_started) = arm_gate_now(exec, &hw.vsafe0v_read);
+    hw.hw().raw_cc = CcStatus::default();
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(port.handle_cc_status(driver, None))),
+        Poll::Ready(Ok(()))
+    );
+    let disconnect_timer =
+        port.next_due_timer(fasync::BootInstant::now()).expect("zero-delay tSRCDisconnect");
+    {
+        let mut detach_fut = pin!(port.run_timer(driver, disconnect_timer));
+        assert_matches!(exec.run_until_stalled(&mut detach_fut), Poll::Pending);
+        assert_matches!(vsafe0v_started.try_recv(), Ok(Some(())));
+    }
+    assert!(port.status().turn_aborted);
+    vsafe0v_hold
+}
+
 /// Verifies that dropping a detach turn after leaving `Attached.*` (while awaiting VBUS discharge
 /// readiness) latches the missed disconnect and delivers `on_partner_detached` strictly before
 /// `on_port_reset` during `recover_from_reset`.
@@ -707,20 +728,7 @@ fn test_dropped_detach_turn_delivers_on_partner_detached_on_recover_from_reset()
     let (mut port, hw, mut driver) = attach_direct_source_port(&mut exec);
     let events_before = hw.events().len();
 
-    let (vsafe0v_hold, mut vsafe0v_started) = arm_gate_now(&mut exec, &hw.vsafe0v_read);
-    hw.hw().raw_cc = CcStatus::default();
-    assert_matches!(
-        exec.run_until_stalled(&mut pin!(port.handle_cc_status(&mut driver, None))),
-        Poll::Ready(Ok(()))
-    );
-    let disconnect_timer =
-        port.next_due_timer(fasync::BootInstant::now()).expect("zero-delay tSRCDisconnect");
-    {
-        let mut detach_fut = pin!(port.run_timer(&mut driver, disconnect_timer));
-        assert_matches!(exec.run_until_stalled(&mut detach_fut), Poll::Pending);
-        assert_matches!(vsafe0v_started.try_recv(), Ok(Some(())));
-    }
-    assert!(port.status().turn_aborted);
+    let vsafe0v_hold = abort_detach_at_vsafe0v_gate(&mut exec, &mut port, &mut driver, &hw);
     assert!(!port.status().is_connected());
     assert!(!hw.hw().vbus.local_sourced);
     assert!(
@@ -737,9 +745,12 @@ fn test_dropped_detach_turn_delivers_on_partner_detached_on_recover_from_reset()
     let all_events = hw.events();
     let events = &all_events[events_before..];
     assert_eq!(events.iter().filter(|e| matches!(e, CallbackEvent::Detached { .. })).count(), 1);
-    let detached = events.iter().position(|e| matches!(e, CallbackEvent::Detached { .. })).unwrap();
-    let reset = events.iter().position(|e| matches!(e, CallbackEvent::PortReset { .. })).unwrap();
-    assert!(detached < reset, "expected Detached before PortReset: {events:?}");
+    assert_in_order_by(
+        events,
+        &[&|e| matches!(e, CallbackEvent::Detached { .. }), &|e| {
+            matches!(e, CallbackEvent::PortReset { .. })
+        }],
+    );
 }
 
 /// Verifies that dropping `recover_from_reset` itself mid-`on_partner_detached` re-poisons
@@ -751,19 +762,7 @@ fn test_dropped_recover_from_reset_repoisons_and_delivers_pending_detach() {
     let (mut port, hw, mut driver) = attach_direct_source_port(&mut exec);
     let events_before = hw.events().len();
 
-    let (vsafe0v_hold, mut vsafe0v_started) = arm_gate_now(&mut exec, &hw.vsafe0v_read);
-    hw.hw().raw_cc = CcStatus::default();
-    assert_matches!(
-        exec.run_until_stalled(&mut pin!(port.handle_cc_status(&mut driver, None))),
-        Poll::Ready(Ok(()))
-    );
-    let disconnect_timer =
-        port.next_due_timer(fasync::BootInstant::now()).expect("zero-delay tSRCDisconnect");
-    {
-        let mut detach_fut = pin!(port.run_timer(&mut driver, disconnect_timer));
-        assert_matches!(exec.run_until_stalled(&mut detach_fut), Poll::Pending);
-        assert_matches!(vsafe0v_started.try_recv(), Ok(Some(())));
-    }
+    let vsafe0v_hold = abort_detach_at_vsafe0v_gate(&mut exec, &mut port, &mut driver, &hw);
     drop(vsafe0v_hold);
 
     let (detach_hold, mut detach_started) = arm_gate_now(&mut exec, &hw.detach);
@@ -787,9 +786,12 @@ fn test_dropped_recover_from_reset_repoisons_and_delivers_pending_detach() {
     let all_events = hw.events();
     let events = &all_events[events_before..];
     assert_eq!(events.iter().filter(|e| matches!(e, CallbackEvent::Detached { .. })).count(), 1);
-    let detached = events.iter().position(|e| matches!(e, CallbackEvent::Detached { .. })).unwrap();
-    let reset = events.iter().position(|e| matches!(e, CallbackEvent::PortReset { .. })).unwrap();
-    assert!(detached < reset, "expected Detached before PortReset: {events:?}");
+    assert_in_order_by(
+        events,
+        &[&|e| matches!(e, CallbackEvent::Detached { .. }), &|e| {
+            matches!(e, CallbackEvent::PortReset { .. })
+        }],
+    );
 }
 
 /// Verifies that aborting a Source detach turn after stopping VBUS sourcing (before discharge is
@@ -840,47 +842,6 @@ fn test_dropped_detach_and_recover_with_residual_vbus_arms_discharge() {
     assert!(hw.hw_writes().contains(&HwWrite::Discharge(true)));
 }
 
-/// Verifies that a transient VBUS-source cut failure retrying from `SourceState::Unknown` inside
-/// an aborted `recover_from_reset` of a live Sink session does not latch `pending_residual_bleed`
-/// or discharge live partner VBUS on the completing recovery.
-#[fuchsia::test(logging = false)]
-fn test_aborted_sink_recover_retry_cut_does_not_bleed_live_vbus() {
-    let mut exec = fasync::TestExecutor::new();
-    let config = FakeTcpc::default_config();
-    let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
-    let hw = FakeTcpcHw::new(&config, snk_cc1);
-    let mut driver = FakeTcpcDriver(Arc::clone(&hw));
-    let mut port = TypecPort::new(config);
-
-    assert_matches!(
-        exec.run_until_stalled(&mut pin!(port.sync_initial_state(&mut driver, None))),
-        Poll::Ready(Ok(()))
-    );
-    assert_eq!(port.status().state, TypecState::AttachedSnk);
-
-    hw.hw().faults.source_disable = Fault::Once;
-    hw.clear_hw_writes();
-    let (detach_hold, mut detach_started) = arm_gate_now(&mut exec, &hw.detach);
-    {
-        let mut recover_fut = pin!(port.recover_from_reset(&mut driver, None));
-        assert_matches!(exec.run_until_stalled(&mut recover_fut), Poll::Pending);
-        assert_matches!(detach_started.try_recv(), Ok(Some(())));
-    }
-    assert!(port.status().turn_aborted);
-    assert!(matches!(hw.hw().faults.source_disable, Fault::Ok));
-    assert!(hw.hw_writes().contains(&HwWrite::Source(false)), "{:?}", hw.hw_writes());
-    drop(detach_hold);
-
-    hw.clear_hw_writes();
-    assert_matches!(
-        exec.run_until_stalled(&mut pin!(port.recover_from_reset(&mut driver, None))),
-        Poll::Ready(Ok(()))
-    );
-    assert!(!port.status().turn_aborted);
-    assert!(!port.status().vbus_discharge_armed);
-    assert!(!hw.hw_writes().contains(&HwWrite::Discharge(true)), "{:?}", hw.hw_writes());
-}
-
 /// Verifies that dropping a mutating [`TypecPort`] turn mid-`on_partner_attached(Sink)` rolls back
 /// the state machine while keeping the opened sink path active across enabled
 /// [`TypecPort::recover_from_reset`], delivers `on_partner_detached` strictly before
@@ -928,22 +889,22 @@ fn test_dropped_direct_sink_attach_turn_delivers_detach_and_keeps_sink_open_on_r
         !recovery_writes.contains(&HwWrite::Sink(false)),
         "enabled recovery must not close sink path on live VBUS: {recovery_writes:?}"
     );
-    let clear_attached =
-        recovery_writes.iter().position(|op| *op == HwWrite::ClearAttached).unwrap();
-    let role_reset =
-        recovery_writes.iter().position(|op| *op == HwWrite::Role(RoleControl::STATIC_RD)).unwrap();
-    assert!(clear_attached < role_reset, "{recovery_writes:?}");
+    assert_in_order(
+        &recovery_writes,
+        &[HwWrite::ClearAttached, HwWrite::Role(RoleControl::STATIC_RD)],
+    );
 
     let recovery_events = hw.events()[events_before_recovery..].to_vec();
     assert_eq!(
         recovery_events.iter().filter(|e| matches!(e, CallbackEvent::Detached { .. })).count(),
         1
     );
-    let detached =
-        recovery_events.iter().position(|e| matches!(e, CallbackEvent::Detached { .. })).unwrap();
-    let reset =
-        recovery_events.iter().position(|e| matches!(e, CallbackEvent::PortReset { .. })).unwrap();
-    assert!(detached < reset, "expected Detached before PortReset: {recovery_events:?}");
+    assert_in_order_by(
+        &recovery_events,
+        &[&|e| matches!(e, CallbackEvent::Detached { .. }), &|e| {
+            matches!(e, CallbackEvent::PortReset { .. })
+        }],
+    );
     assert!(!port.status().turn_aborted);
     assert_eq!(port.status().state, TypecState::AttachWaitSnk);
 
@@ -1039,10 +1000,7 @@ fn test_dropped_turn_with_reset_error_recovery_clears_attached_and_recovers() {
         Poll::Ready(None)
     );
     let exit_writes = hw.hw_writes()[writes_before_exit..].to_vec();
-    let clear_pos = exit_writes.iter().position(|op| *op == HwWrite::ClearAttached).unwrap();
-    let role_pos =
-        exit_writes.iter().position(|op| *op == HwWrite::Role(RoleControl::DRP_RD)).unwrap();
-    assert!(clear_pos < role_pos, "expected ClearAttached before DRP_RD: {exit_writes:?}");
+    assert_in_order(&exit_writes, &[HwWrite::ClearAttached, HwWrite::Role(RoleControl::DRP_RD)]);
     assert_eq!(port.status().state, TypecState::AttachWaitSnk);
 
     // 2. Abort a second attach turn with `clear_attached` succeeding and verify `ClearAttached`
@@ -1064,12 +1022,10 @@ fn test_dropped_turn_with_reset_error_recovery_clears_attached_and_recovers() {
     );
     assert_eq!(port.status().state, TypecState::ErrorRecovery);
     let recovery_writes = hw.hw_writes()[writes_before_recovery..].to_vec();
-    let clear_pos = recovery_writes.iter().position(|op| *op == HwWrite::ClearAttached).unwrap();
-    let role_pos = recovery_writes
-        .iter()
-        .position(|op| *op == HwWrite::Role(RoleControl::FORCE_OPEN))
-        .unwrap();
-    assert!(clear_pos < role_pos, "expected ClearAttached before FORCE_OPEN: {recovery_writes:?}");
+    assert_in_order(
+        &recovery_writes,
+        &[HwWrite::ClearAttached, HwWrite::Role(RoleControl::FORCE_OPEN)],
+    );
     let inspector = fuchsia_inspect::Inspector::default();
     port.record_typec_inspect(inspector.root());
     assert_matches!(

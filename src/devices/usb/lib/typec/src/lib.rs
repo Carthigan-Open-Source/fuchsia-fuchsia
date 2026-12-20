@@ -6,7 +6,7 @@
 //!
 //! | TCPC driver's role | Item |
 //! | :-- | :-- |
-//! | Configures | [`TypecConfig`]: timings, recovery backoff, [`PortType`], feature flags |
+//! | Configures | [`TypecConfig`]: timings, [`PortType`], feature flags |
 //! | Implements | [`PortController`]: port controller hardware operations (`&mut self`) |
 //! | Implements | [`Typec`]: partner callbacks (receiving [`AttachInfo`] on attach) |
 //! | Drives | [`TypecPort`]: single-owner `&mut self` engine, timers, and snapshots |
@@ -32,8 +32,8 @@ pub use engine::TypecPort;
 pub use error::{Error, Result};
 pub use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 pub use port::{
-    AttachInfo, DebounceDirection, PortType, RecoveryConfig, TryRole, TypecConfig,
-    TypecInspectSnapshot, TypecState, TypecStatus,
+    AttachInfo, DebounceDirection, PortType, TryRole, TypecConfig, TypecInspectSnapshot,
+    TypecState, TypecStatus,
 };
 pub use timer::{EnableStatus, PendingTimer, TimerOutcome};
 pub use typec::{DisableReason, PortController, Typec};

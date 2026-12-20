@@ -2,19 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Test-only [`PortHandle`] wrapper adding state inspection, mutation, and debounce gating.
+//! Test-only [`PortHandle`] wrapper adding private state inspection and mutation.
 
 use crate::power::PowerPathState;
 use crate::runner::PortState;
 use crate::state::{DebounceTimer, HoldReason, Telemetry};
-use crate::timer::{TimerKind, wait_timer};
-use crate::{PendingTimer, PortController, PortHandle, Typec, TypecConfig, TypecPort};
+use crate::{PortController, PortHandle, Typec, TypecConfig};
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
-use futures::FutureExt;
-use futures::lock::Mutex as AsyncMutex;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::tests) struct TestPortView {
@@ -59,93 +56,15 @@ impl TestPortView {
     }
 }
 
-/// Optional test-only gate holding `Debounce` and `Vsafe0v` timers on a [`TestPort`] actor.
-#[derive(Clone, Default)]
-pub(crate) struct TimerGate(Arc<OnceLock<Arc<AsyncMutex<()>>>>);
-
-impl TimerGate {
-    const fn uses_debounce_gate(kind: TimerKind) -> bool {
-        matches!(kind, TimerKind::Debounce { .. } | TimerKind::Vsafe0v)
-    }
-
-    pub(in crate::tests) fn lock_handle(&self) -> &Arc<AsyncMutex<()>> {
-        self.0.get_or_init(|| Arc::new(AsyncMutex::new(())))
-    }
-
-    pub(in crate::tests) fn get(&self) -> Option<&Arc<AsyncMutex<()>>> {
-        self.0.get()
-    }
-
-    pub(crate) fn next_due_timer(
-        &self,
-        typec: &mut TypecPort,
-        at: fasync::BootInstant,
-    ) -> Option<PendingTimer> {
-        if self.0.get().is_some_and(|gate| gate.try_lock().is_none()) {
-            if typec.state.runner.turn_aborted {
-                return None;
-            }
-            let at = at.min(fasync::BootInstant::now());
-            let (timer, pruned) = typec.state.next_valid_deadline_matching(|t| {
-                !Self::uses_debounce_gate(t.kind) && t.deadline <= at
-            });
-            if pruned {
-                typec.publish_snapshot();
-            }
-            return timer;
-        }
-        typec.next_due_timer(at)
-    }
-
-    pub(crate) async fn wait_next_timer(&self, typec: &mut TypecPort) -> PendingTimer {
-        if let Some(gate) = self.0.get().filter(|gate| gate.try_lock().is_none()).cloned() {
-            if typec.state.runner.turn_aborted {
-                return std::future::pending().await;
-            }
-            let (ungated, pruned_ungated) =
-                typec.state.next_valid_deadline_matching(|t| !Self::uses_debounce_gate(t.kind));
-            let (gated, pruned_gated) =
-                typec.state.next_valid_deadline_matching(|t| Self::uses_debounce_gate(t.kind));
-            if pruned_ungated || pruned_gated {
-                typec.publish_snapshot();
-            }
-            let wait_gated = async {
-                match gated {
-                    Some(t) => {
-                        wait_timer(t).await;
-                        drop(gate.lock().await);
-                        t
-                    }
-                    None => std::future::pending().await,
-                }
-            };
-            return futures::select_biased! {
-                t = match ungated {
-                    Some(t) => wait_timer(t).left_future(),
-                    None => std::future::pending().right_future(),
-                }.fuse() => t,
-                t = wait_gated.fuse() => t,
-            };
-        }
-        typec.wait_next_timer().await
-    }
-}
-
-/// Test handle wrapping [`PortHandle`] with private state inspection, direct state mutation, and
-/// optional debounce-timer gating.
+/// Test handle wrapping [`PortHandle`] with private state inspection and direct state mutation.
 pub(in crate::tests) struct TestPort<C> {
     handle: PortHandle<C>,
     test_state: Arc<Mutex<TestPortView>>,
-    pub(in crate::tests) debounce_gate: TimerGate,
 }
 
 impl<C> Clone for TestPort<C> {
     fn clone(&self) -> Self {
-        Self {
-            handle: self.handle.clone(),
-            test_state: Arc::clone(&self.test_state),
-            debounce_gate: self.debounce_gate.clone(),
-        }
+        Self { handle: self.handle.clone(), test_state: Arc::clone(&self.test_state) }
     }
 }
 
@@ -164,10 +83,6 @@ impl<C> std::ops::Deref for TestPort<C> {
 }
 
 impl<C: 'static> TestPort<C> {
-    pub(in crate::tests) fn debounce_gate(&self) -> &Arc<AsyncMutex<()>> {
-        self.debounce_gate.lock_handle()
-    }
-
     pub(in crate::tests) fn test_state(&self) -> TestPortView {
         *self.test_state.lock()
     }
@@ -185,24 +100,16 @@ pub(in crate::tests) fn spawn_test_port<C: PortController + Typec + 'static>(
     config: TypecConfig,
     controller: C,
 ) -> TestPort<C> {
-    let debounce_gate = TimerGate::default();
     let mut test_state = None;
-    let handle = crate::actor::spawn_test_port_actor(
-        scope,
-        config,
-        controller,
-        debounce_gate.clone(),
-        |state| {
-            let view = Arc::new(Mutex::new(TestPortView::from_state(state)));
-            test_state = Some(Arc::clone(&view));
-            Box::new(move |state| {
-                *view.lock() = TestPortView::from_state(state);
-            })
-        },
-    );
+    let handle = crate::actor::spawn_test_port_actor(scope, config, controller, |state| {
+        let view = Arc::new(Mutex::new(TestPortView::from_state(state)));
+        test_state = Some(Arc::clone(&view));
+        Box::new(move |state| {
+            *view.lock() = TestPortView::from_state(state);
+        })
+    });
     TestPort {
         handle,
         test_state: test_state.expect("spawn_test_port_actor must invoke make_observer"),
-        debounce_gate,
     }
 }

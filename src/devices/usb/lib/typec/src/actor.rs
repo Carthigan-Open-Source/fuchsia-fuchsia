@@ -92,7 +92,6 @@ fn spawn_actor_inner<C: PortController + Typec + 'static>(
     scope: &fasync::ScopeHandle,
     typec: TypecPort,
     controller: C,
-    #[cfg(test)] timer_gate: crate::tests::fixture::TimerGate,
 ) -> PortHandle<C> {
     let shared = Arc::new(Mutex::new(SharedState {
         inspect: typec.inspect_snapshot(),
@@ -115,8 +114,6 @@ fn spawn_actor_inner<C: PortController + Typec + 'static>(
         idle_waiters: Vec::new(),
         enable_waiters: Vec::new(),
         rx_closed: false,
-        #[cfg(test)]
-        timer_gate,
     };
     scope.spawn(actor.run());
 
@@ -143,13 +140,7 @@ pub fn spawn_port<C: PortController + Typec + 'static>(
     controller: C,
 ) -> PortHandle<C> {
     let typec = TypecPort::new(config);
-    spawn_actor_inner(
-        scope,
-        typec,
-        controller,
-        #[cfg(test)]
-        crate::tests::fixture::TimerGate::default(),
-    )
+    spawn_actor_inner(scope, typec, controller)
 }
 
 #[cfg(test)]
@@ -157,7 +148,6 @@ pub(crate) fn spawn_test_port_actor<C: PortController + Typec + 'static>(
     scope: &fasync::ScopeHandle,
     config: TypecConfig,
     controller: C,
-    timer_gate: crate::tests::fixture::TimerGate,
     make_observer: impl FnOnce(
         &crate::runner::PortState,
     ) -> Box<dyn FnMut(&crate::runner::PortState) + Send>,
@@ -165,7 +155,7 @@ pub(crate) fn spawn_test_port_actor<C: PortController + Typec + 'static>(
     let mut typec = TypecPort::new(config);
     let observer = make_observer(&typec.state);
     typec.set_test_observer(observer);
-    spawn_actor_inner(scope, typec, controller, timer_gate)
+    spawn_actor_inner(scope, typec, controller)
 }
 
 /// Handle to a single-task Type-C port actor started by [`spawn_port`].
@@ -403,8 +393,6 @@ struct PortActor<C> {
     idle_waiters: Vec<oneshot::Sender<()>>,
     enable_waiters: Vec<oneshot::Sender<Result<()>>>,
     rx_closed: bool,
-    #[cfg(test)]
-    timer_gate: crate::tests::fixture::TimerGate,
 }
 
 impl<C> Drop for PortActor<C> {
@@ -573,17 +561,6 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
         }
     }
 
-    fn next_due_timer(&mut self, at: fasync::BootInstant) -> Option<PendingTimer> {
-        #[cfg(test)]
-        {
-            self.timer_gate.next_due_timer(&mut self.typec, at)
-        }
-        #[cfg(not(test))]
-        {
-            self.typec.next_due_timer(at)
-        }
-    }
-
     async fn run(mut self) {
         loop {
             self.drain_channel();
@@ -593,14 +570,14 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
                 continue;
             }
             if let Some(cmd) = self.cmds.front() {
-                if let Some(timer) = self.next_due_timer(cmd.enqueued_at) {
+                if let Some(timer) = self.typec.next_due_timer(cmd.enqueued_at) {
                     self.run_timer(timer).await;
                 } else if let Some(cmd) = self.cmds.pop_front() {
                     self.run_command(cmd).await;
                 }
                 continue;
             }
-            if let Some(timer) = self.next_due_timer(fasync::BootInstant::now()) {
+            if let Some(timer) = self.typec.next_due_timer(fasync::BootInstant::now()) {
                 self.run_timer(timer).await;
                 continue;
             }
@@ -617,28 +594,10 @@ impl<C: PortController + Typec + 'static> PortActor<C> {
                     Some(msg) => self.push_message(msg),
                     None => self.rx_closed = true,
                 },
-                timer = wait_next_actor_timer(
-                    &mut self.typec,
-                    #[cfg(test)]
-                    &self.timer_gate,
-                ).fuse() => {
+                timer = self.typec.wait_next_timer().fuse() => {
                     self.run_timer(timer).await;
                 }
             }
         }
-    }
-}
-
-async fn wait_next_actor_timer(
-    typec: &mut TypecPort,
-    #[cfg(test)] timer_gate: &crate::tests::fixture::TimerGate,
-) -> PendingTimer {
-    #[cfg(test)]
-    {
-        timer_gate.wait_next_timer(typec).await
-    }
-    #[cfg(not(test))]
-    {
-        typec.wait_next_timer().await
     }
 }

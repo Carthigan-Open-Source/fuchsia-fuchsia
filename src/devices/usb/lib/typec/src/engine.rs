@@ -10,8 +10,9 @@ use crate::port::{
     PortConfig, PortType, TypecConfig, TypecInspectSnapshot, TypecState, TypecStatus,
 };
 use crate::runner::PortState;
+use crate::source::SourceTeardown;
 use crate::timer::{EnableStatus, PendingTimer, TimerKind, TimerOutcome, wait_timer};
-use crate::typec::{PortController, Typec};
+use crate::typec::{DisableReason, PortController, Typec};
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 use fuchsia_async as fasync;
 
@@ -78,11 +79,6 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
         self.port.finish_turn();
     }
 
-    pub(crate) fn finish_action(mut self) {
-        self.guard = TurnGuard::None;
-        self.port.finish_action_turn();
-    }
-
     pub(crate) fn state(&mut self) -> &mut PortState {
         &mut self.port.state
     }
@@ -104,7 +100,7 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
     }
 
     pub(crate) fn is_role_control_synced(&self) -> bool {
-        self.port.state.runner.hw.role_sync.is_role_synced()
+        self.port.state.runner.hw.role_synced
     }
 
     pub(crate) const fn typec_state(&self) -> TypecState {
@@ -141,6 +137,7 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
     }
 
     pub(crate) async fn notify_unattached(&mut self) {
+        self.state().runner.pending_unattached_notify = false;
         self.port.publish_snapshot();
         self.driver.on_unattached().await;
     }
@@ -156,9 +153,10 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
         self.driver.on_sink_rp_changed(rp, self.wake_lease).await;
     }
 
-    pub(crate) async fn notify_partner_detached_cb(&mut self) {
+    pub(crate) async fn notify_detached(&mut self) {
         self.port.publish_snapshot();
         self.driver.on_partner_detached(self.wake_lease).await;
+        self.state().runner.committed_callback = None;
     }
 
     pub(crate) async fn notify_vsafe0v(&mut self, wake_lease: Option<&zx::EventPair>) {
@@ -166,7 +164,7 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
         self.driver.on_vsafe0v(wake_lease).await;
     }
 
-    pub(crate) async fn notify_port_disabled(&mut self, reason: crate::typec::DisableReason) {
+    pub(crate) async fn notify_port_disabled(&mut self, reason: DisableReason) {
         self.port.publish_snapshot();
         self.driver.on_port_disabled(reason, self.wake_lease).await;
     }
@@ -188,12 +186,10 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
             UnitAction::VbusChange => self.handle_vbus_change().await,
             UnitAction::RefreshRoleControl => self.handle_refresh_role_control().await,
             UnitAction::SetPortType(pt) => self.handle_set_port_type(pt).await,
-            UnitAction::VbusFault => {
-                self.teardown_source_session(crate::source::SourceTeardown::VbusFault).await
-            }
+            UnitAction::VbusFault => self.teardown_source_session(SourceTeardown::VbusFault).await,
             UnitAction::VconnFault => self.handle_vconn_fault().await,
             UnitAction::SourceSupplyLost => {
-                self.teardown_source_session(crate::source::SourceTeardown::SupplyLost).await
+                self.teardown_source_session(SourceTeardown::SupplyLost).await
             }
             UnitAction::RetrySourceAttach => self.retry_source_attach().await,
             UnitAction::RecoverFromReset => self.recover_from_reset().await,
@@ -201,8 +197,7 @@ impl<'a, T: PortController + Typec> PortTurn<'a, T> {
     }
 
     async fn sample_attachable_role_on_hw(&mut self) -> Result<Option<PowerRole>> {
-        if self.state().machine.is_disabled() || !self.state().runner.hw.role_sync.is_role_synced()
-        {
+        if self.is_disabled() || !self.is_role_control_synced() {
             return Ok(None);
         }
         let cc_status = self.driver.read_cc_status().await.map_err(Error::Driver)?;
@@ -324,11 +319,8 @@ impl TypecPort {
         if let Some(observer) = &mut self.on_test_publish {
             observer(&self.state);
         }
-        if self.on_publish.is_some() {
-            let snapshot = self.inspect_snapshot();
-            if let Some(observer) = &mut self.on_publish {
-                observer(snapshot);
-            }
+        if let Some(observer) = &mut self.on_publish {
+            observer(TypecInspectSnapshot(self.state.snapshot()));
         }
     }
 
@@ -338,19 +330,12 @@ impl TypecPort {
         self.publish_snapshot();
     }
 
-    /// Marks the current turn finished, clears any per-turn residual-bleed latch, and publishes
-    /// updated snapshots.
+    /// Marks the current turn finished and publishes updated snapshots.
     pub(crate) fn finish_turn(&mut self) {
-        self.state.runner.committed_callback = None;
         self.state.runner.pending_residual_bleed = false;
+        self.state.runner.committed_callback = None;
         self.state.runner.turn_busy = false;
         self.publish_snapshot();
-    }
-
-    /// Arms any pending bounded backoff timer, then finishes the turn and publishes state.
-    pub(crate) fn finish_action_turn(&mut self) {
-        self.maybe_arm_detection_retry();
-        self.finish_turn();
     }
 
     /// Arms or clears `kind`'s [`crate::timer::DeadlineSlot`]: clears the slot when `kind` has no
@@ -371,25 +356,6 @@ impl TypecPort {
             return;
         }
         slot.replace(kind, deadline, wake_lease);
-    }
-
-    /// Arms the next bounded `detection_retry` timer when eligible and attempts remain, or clears
-    /// stale backoff state otherwise.
-    pub(crate) fn maybe_arm_detection_retry(&mut self) {
-        if !self.state.can_retry_detection() {
-            self.state.runner.detection_retry.clear();
-            return;
-        }
-        let Some(attempt) =
-            self.state.runner.detection_retry.next_attempt(self.config.detection_retry)
-        else {
-            return;
-        };
-        self.arm_timer_with_lease(TimerKind::DetectionRetry { attempt }, None);
-    }
-
-    pub(crate) fn is_detection_retry_exhausted(&self) -> bool {
-        self.state.runner.detection_retry.is_exhausted(self.config.detection_retry)
     }
 
     /// Returns the earliest valid armed timer whose deadline is at or before `at` (clamped to now
@@ -454,10 +420,9 @@ impl TypecPort {
             return None;
         }
         let wake_lease = timer.kind.slot_mut(&mut self.state.runner).take_if_id(timer.id)?;
-        let debounce_timer = self.state.machine.debounce_timer();
         let mut turn = PortTurn::new(self, driver, wake_lease.as_ref());
-        let outcome = turn.handle_timer_expired(timer.kind, debounce_timer).await;
-        turn.finish_action();
+        let outcome = turn.handle_timer_expired(timer.kind).await;
+        turn.finish();
         outcome
     }
 
@@ -477,11 +442,7 @@ impl TypecPort {
             PortTurn::new(self, driver, wake_lease)
         };
         let res = turn.run_unit_action(action).await;
-        if is_read_only {
-            turn.finish();
-        } else {
-            turn.finish_action();
-        }
+        turn.finish();
         res
     }
 
@@ -618,17 +579,8 @@ impl TypecPort {
     }
 
     /// Enables (`true`) or disables (`false`) port CC terminations on `driver`, returning
-    /// `Ok(EnableStatus::Holding)` if enabling must wait for the remaining `tErrorRecovery` hold.
-    ///
-    /// When `Ok(EnableStatus::Holding)` is returned, keep pumping [`Self::wait_next_timer`] /
-    /// [`Self::run_timer`] until the hold ends via one of:
-    /// 1. [`Self::run_timer`] returning [`Some(TimerOutcome::EnableCompleted)`] at expiry;
-    /// 2. [`Self::set_enabled`]`(false)` cancelling the hold inline;
-    /// 3. another [`Self::set_enabled`]`(true)` after the deadline finishing inline (making any
-    ///    earlier timer token return `None` from [`Self::run_timer`]);
-    /// 4. dropping a mutating turn mid-await, which clears the hold and sets
-    ///    [`TypecStatus::turn_aborted`] until [`Self::recover_from_reset`] (a non-aborted
-    ///    `recover_from_reset` refreshes the hold deadline without ending it).
+    /// `Ok(EnableStatus::Holding)` if enabling must wait for the remaining `tErrorRecovery` hold
+    /// (see [`EnableStatus::Holding`] for how an active hold completes).
     ///
     /// Not cancel-safe: await to completion.
     pub async fn set_enabled(
@@ -646,7 +598,7 @@ impl TypecPort {
         } else {
             turn.disable_port().await.map(|()| EnableStatus::Complete)
         };
-        turn.finish_action();
+        turn.finish();
         res
     }
 

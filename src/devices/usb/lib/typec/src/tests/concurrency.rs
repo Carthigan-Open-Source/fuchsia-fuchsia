@@ -16,96 +16,106 @@ const RANDOM_FAIL_POWER_WRITE_PERIOD: u64 = 13;
 const RANDOM_FAIL_SOURCE_DISABLE_PERIOD: u64 = 7;
 const RANDOM_SEED: u64 = 0x5eed_cafe_d00d_beef;
 
-/// Verifies that cancelling an active timer while an in-flight actor command cancels it clears
-/// the deadline slot before the actor services the timer.
+/// Verifies that cancelling an active attach or disconnect timer clears the deadline slot while
+/// an in-flight command is active, so a stale timer never attaches or detaches afterwards.
 #[fuchsia::test]
 fn test_cancelled_timer_is_discarded_by_actor() {
-    let mut exec = fasync::TestExecutor::new_with_fake_time();
-    let scope = fasync::Scope::new();
-    let open = CcStatus::default();
-    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
-    let tcpc = FakeTcpc::new(&scope, src_cc1);
+    const DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(10);
 
-    let (debounce_gate, cc_hold, cc_started_rx) = {
-        let mut setup_fut = pin!(async {
-            let debounce_gate = tcpc.debounce_gate().lock().await;
-            tcpc.handle_cc_status(None).await.unwrap();
-            assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
-
-            tcpc.set_cc(open);
-            let (cc_hold, cc_started_rx) = tcpc.cc_read_gate().arm().await;
-            (debounce_gate, cc_hold, cc_started_rx)
+    for is_disconnect in [false, true] {
+        let mut h = FakeTimeHarness::new(SRC_CC1, |p| {
+            p.with_cc_debounce(DEBOUNCE).with_src_disconnect(DEBOUNCE)
         });
-        let Poll::Ready(triple) = exec.run_until_stalled(&mut setup_fut) else {
-            panic!("setup should arm cc_read synchronously");
-        };
-        triple
-    };
-    let mut abort_fut = pin!(tcpc.handle_cc_status(None));
-    assert!(exec.run_until_stalled(&mut abort_fut).is_pending());
-    let mut rx_fut = pin!(cc_started_rx);
-    assert!(exec.run_until_stalled(&mut rx_fut).is_ready());
-    // Release `debounce_gate` while `abort_fut` is already in flight on the actor.
-    drop(debounce_gate);
-    let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
-    assert!(tcpc.test_state().turn_busy);
 
-    // Put `src_cc1` back on the wire before releasing `cc_hold`: `abort_fut` already sampled
-    // `open` and clears the deadline slot, so the timer branch must not re-read `src_cc1` or
-    // attach.
-    tcpc.set_cc(src_cc1);
-    drop(cc_hold);
-    assert_matches!(exec.run_until_stalled(&mut abort_fut), Poll::Ready(Ok(())));
-    let mut wait_fut = pin!(tcpc.wait_for_debounce());
-    assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
-    assert!(!tcpc.is_busy());
-    assert!(!tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+        let (cc_hold, cc_started_rx) = {
+            if is_disconnect {
+                h.cc_alert(SRC_CC1, None).unwrap();
+                h.advance_to_expiry(DEBOUNCE);
+                assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+                h.tcpc.clear_events();
+
+                h.cc_alert(OPEN, None).unwrap();
+                assert_eq!(h.tcpc.active_debounce_direction(), Some(DebounceDirection::Disconnect));
+                h.tcpc.set_cc(SRC_CC1);
+            } else {
+                h.cc_alert(SRC_CC1, None).unwrap();
+                assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+                h.tcpc.set_cc(OPEN);
+            }
+            arm_gate_now(&mut h.exec, h.tcpc.cc_read_gate())
+        };
+        let tcpc = Arc::clone(&h.tcpc);
+        let mut cancel_fut = pin!(tcpc.handle_cc_status(None));
+        assert!(h.exec.run_until_stalled(&mut cancel_fut).is_pending());
+        let mut rx_fut = pin!(cc_started_rx);
+        assert!(h.exec.run_until_stalled(&mut rx_fut).is_ready());
+        // Advance past `DEBOUNCE` while `cancel_fut` is in flight on the actor so the old timer
+        // has already expired and queues behind `cancel_fut`.
+        let delta = fasync::MonotonicDuration::from_nanos(DEBOUNCE.into_nanos());
+        h.exec.set_fake_time(h.exec.now() + delta);
+        let _ = h.exec.wake_expired_timers();
+        let _ = h.exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+        assert!(h.tcpc.test_state().turn_busy);
+
+        // Restore the pre-cancel CC on the wire before releasing `cc_hold` so any uncancelled
+        // stale timer expiry would mistakenly finish the old transition.
+        h.tcpc.set_cc(if is_disconnect { OPEN } else { SRC_CC1 });
+        drop(cc_hold);
+        assert_matches!(h.exec.run_until_stalled(&mut cancel_fut), Poll::Ready(Ok(())));
+        h.flush();
+        assert!(!h.tcpc.is_busy());
+        if is_disconnect {
+            assert!(h.tcpc.is_connected());
+            assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+            assert!(h.tcpc.events().is_empty(), "a cancelled disconnect timer must not detach");
+        } else {
+            assert!(!h.tcpc.is_connected());
+            assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+        }
+        h.cancel_scope();
+    }
 }
 
 /// Verifies that active cable `Ra -> Open` transitions after enabling `VCONN` keep `Attached.SRC`
 /// connected without a false disconnect debounce.
 #[fuchsia::test]
-async fn test_active_cable_ra_to_open_stays_attached_src() {
-    let scope = fasync::Scope::new();
+fn test_active_cable_ra_to_open_stays_attached_src() {
+    const DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(10);
+
     let open = CcStatus::default();
     let src_with_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRd);
     let src_after_vconn_enabled = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
 
-    let tcpc = FakeTcpc::new(&scope, open);
-    tcpc.set_vsafe0v(true);
+    let mut h =
+        FakeTimeHarness::new(open, |p| p.with_cc_debounce(DEBOUNCE).with_src_disconnect(DEBOUNCE));
+    h.tcpc.set_vsafe0v(true);
 
-    let gate = tcpc.debounce_gate().lock().await;
-    tcpc.set_cc(src_with_ra);
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
-    drop(gate);
-    tcpc.wait_for_debounce().await;
-    assert!(tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
-    assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Reverse));
+    h.cc_alert(src_with_ra, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    h.advance_to_expiry(DEBOUNCE);
+    assert!(h.tcpc.is_connected());
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+    assert_eq!(h.tcpc.orientation(), Some(fconnector::Orientation::Reverse));
 
     // When `EnableVconn = 1` disconnects the `CC1` (`Ra`) comparator (`CC1 = Open, CC2 = SrcRd`),
     // `shares_connected_cc_pin` keeps `Attached.SRC` connected without false disconnect debounce.
-    tcpc.set_cc(src_after_vconn_enabled);
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert!(tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    h.cc_alert(src_after_vconn_enabled, None).unwrap();
+    assert!(h.tcpc.is_connected());
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
 
     // Detaching returns to `Unattached.SNK`.
-    tcpc.set_cc(open);
-    tcpc.handle_cc_status(None).await.unwrap();
-    tcpc.wait_for_debounce().await;
-    assert!(!tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    h.cc_alert(open, None).unwrap();
+    h.advance_to_expiry(DEBOUNCE);
+    assert!(!h.tcpc.is_connected());
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    h.cancel_scope();
 }
 
 /// Verifies that state machine invariants hold across seeded randomized CC, `vSafe0V`, error,
 /// disable/enable, port-type, VBUS fault, supply-loss, failed VBUS cut, and register-reset
 /// sequences.
 #[fuchsia::test(logging = false)]
-async fn test_randomized_state_machine_invariants() {
-    let scope = fasync::Scope::new();
+fn test_randomized_state_machine_invariants() {
     let cc_samples = [
         CcStatus::default(),
         CcStatus::LOOKING4CONNECTION,
@@ -127,10 +137,21 @@ async fn test_randomized_state_machine_invariants() {
         rng ^= rng << 17;
         rng
     };
+    let drain_timers = |h: &mut FakeTimeHarness| {
+        h.flush();
+        while h.tcpc.is_busy() {
+            assert!(
+                h.advance(crate::port::APPLY_RC_SETTLE_FLOOR),
+                "expected pending timer to expire within APPLY_RC_SETTLE_FLOOR (state={:?}, pending_timer={})",
+                h.tcpc.typec_state(),
+                h.tcpc.pending_timer()
+            );
+        }
+    };
 
     for cfg_idx in 0..RANDOM_CONFIG_COMBINATIONS {
-        let config = FakeTcpc::default_config()
-            .with_port_type(if cfg_idx & 2 != 0 {
+        let mut h = FakeTimeHarness::new(CcStatus::LOOKING4CONNECTION, |p| {
+            p.with_port_type(if cfg_idx & 2 != 0 {
                 PortType::Drp(TryRole::Sink)
             } else {
                 PortType::Drp(TryRole::None)
@@ -143,60 +164,63 @@ async fn test_randomized_state_machine_invariants() {
                 zx::BootDuration::ZERO
             } else {
                 zx::BootDuration::INFINITE
-            });
-        let tcpc = FakeTcpc::new_with_config(&scope, config, CcStatus::LOOKING4CONNECTION);
-        tcpc.hw().yield_in_callbacks = true;
+            })
+        });
+        h.tcpc.hw().yield_in_callbacks = true;
 
         for step in 0..RANDOM_STEPS_PER_CONFIG {
             let choice = next_u64() % RANDOM_CHOICE_COUNT;
             let cc_choice = cc_samples[(next_u64() as usize) % cc_samples.len()];
             if next_u64() % RANDOM_CC_ERR_PERIOD == 0 {
-                tcpc.hw().faults.cc_read = Fault::Always;
+                h.tcpc.hw().faults.cc_read = Fault::Always;
             } else {
-                tcpc.set_cc(cc_choice);
+                h.tcpc.set_cc(cc_choice);
             }
             match next_u64() % RANDOM_VBUS_CHOICE_COUNT {
                 0 => {
-                    tcpc.set_vsafe0v(true);
-                    tcpc.set_vbus_present(true);
+                    h.tcpc.set_vsafe0v(true);
+                    h.tcpc.set_vbus_present(true);
                 }
-                1 => tcpc.set_vsafe0v(false),
-                2 => tcpc.set_vbus_present(false),
-                3 => tcpc.hw().faults.vsafe0v = Fault::Always,
-                _ => tcpc.hw().faults.vbus_present = Fault::Always,
+                1 => h.tcpc.set_vsafe0v(false),
+                2 => h.tcpc.set_vbus_present(false),
+                3 => h.tcpc.hw().faults.vsafe0v = Fault::Always,
+                _ => h.tcpc.hw().faults.vbus_present = Fault::Always,
             }
-            tcpc.hw().faults.attach = Fault::always_if(next_u64() % RANDOM_FAIL_ATTACH_PERIOD == 0);
-            tcpc.hw().faults.role_write =
+            h.tcpc.hw().faults.attach =
+                Fault::always_if(next_u64() % RANDOM_FAIL_ATTACH_PERIOD == 0);
+            h.tcpc.hw().faults.role_write =
                 Fault::always_if(next_u64() % RANDOM_FAIL_ROLE_PERIOD == 0);
-            tcpc.hw().faults.sink =
+            h.tcpc.hw().faults.sink =
                 Fault::always_if(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0);
-            tcpc.hw().faults.source_enable =
+            h.tcpc.hw().faults.source_enable =
                 Fault::always_if(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0);
-            tcpc.hw().faults.source_disable =
+            h.tcpc.hw().faults.source_disable =
                 Fault::always_if(next_u64() % RANDOM_FAIL_SOURCE_DISABLE_PERIOD == 0);
-            tcpc.hw().faults.discharge =
+            h.tcpc.hw().faults.discharge =
                 Fault::always_if(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0);
 
             match choice {
                 0..=3 => {
-                    let _ = tcpc.handle_cc_status(None).await;
+                    let tcpc = Arc::clone(&h.tcpc);
+                    let _ = h.run(async move { tcpc.handle_cc_status(None).await });
                 }
                 4..=5 => {
-                    let _ = tcpc.handle_vbus_change(None).await;
+                    let _ = h.vbus_alert(None);
                 }
                 6 => {
-                    if tcpc.typec_state().is_unattached() && !tcpc.is_busy() {
-                        let _ = tcpc.sync_initial_state(None).await;
+                    if h.tcpc.typec_state().is_unattached() && !h.tcpc.is_busy() {
+                        let _ = h.sync(None);
                     } else {
-                        let _ = tcpc.handle_cc_status(None).await;
+                        let tcpc = Arc::clone(&h.tcpc);
+                        let _ = h.run(async move { tcpc.handle_cc_status(None).await });
                     }
                 }
                 7 => {
-                    tcpc.wait_for_debounce().await;
-                    let _ = tcpc.sync_initial_state(None).await;
+                    drain_timers(&mut h);
+                    let _ = h.sync(None);
                 }
                 8 => {
-                    let _ = tcpc.set_enabled(next_u64() & 1 == 0, None).await;
+                    let _ = h.set_enabled(next_u64() & 1 == 0, None);
                 }
                 9 => {
                     let port_type = match next_u64() % 3 {
@@ -204,36 +228,39 @@ async fn test_randomized_state_machine_invariants() {
                         1 => PortType::Drp(TryRole::None),
                         _ => PortType::Drp(TryRole::Sink),
                     };
-                    let _ = tcpc.set_port_type(port_type, None).await;
+                    let _ = h.set_port_type(port_type, None);
                 }
                 10 => {
-                    let _ = tcpc.handle_vbus_fault(None).await;
+                    let tcpc = Arc::clone(&h.tcpc);
+                    let _ = h.run(async move { tcpc.handle_vbus_fault(None).await });
                 }
                 11 => {
-                    let _ = tcpc.handle_source_supply_lost(None).await;
+                    let tcpc = Arc::clone(&h.tcpc);
+                    let _ = h.run(async move { tcpc.handle_source_supply_lost(None).await });
                 }
                 12 => {
-                    let _ = tcpc.retry_source_attach(None).await;
+                    let tcpc = Arc::clone(&h.tcpc);
+                    let _ = h.run(async move { tcpc.retry_source_attach(None).await });
                 }
                 _ => {
-                    let _ = tcpc.recover_from_reset(None).await;
+                    let _ = h.recover_from_reset(None);
                 }
             }
 
-            tcpc.assert_tcpci_invariants();
-            let state = tcpc.typec_state();
-            if tcpc.is_connected() {
-                assert!(tcpc.attached_power_role().is_some());
-                assert!(tcpc.orientation().is_some());
+            h.tcpc.assert_tcpci_invariants();
+            let state = h.tcpc.typec_state();
+            if h.tcpc.is_connected() {
+                assert!(h.tcpc.attached_power_role().is_some());
+                assert!(h.tcpc.orientation().is_some());
             } else {
-                assert_eq!(tcpc.attached_power_role(), None);
+                assert_eq!(h.tcpc.attached_power_role(), None);
                 if state.is_unattached() || state == TypecState::Disabled {
-                    assert_eq!(tcpc.orientation(), None);
-                    assert_eq!(tcpc.accessory(), None);
+                    assert_eq!(h.tcpc.orientation(), None);
+                    assert_eq!(h.tcpc.accessory(), None);
                 }
             }
 
-            let check_power_invariants = || {
+            let check_power_invariants = |tcpc: &FakeTcpc| {
                 let state = tcpc.typec_state();
                 let sourcing = tcpc.is_vbus_source_enabled();
                 if sourcing {
@@ -262,29 +289,34 @@ async fn test_randomized_state_machine_invariants() {
                     assert_ne!(tcpc.cached_sink(), PowerPathState::Enabled { confirmed: true });
                 }
             };
-            if !tcpc.is_busy() {
-                check_power_invariants();
+            if !h.tcpc.is_busy() {
+                check_power_invariants(h.tcpc.as_ref());
             }
 
             if step % RANDOM_OVERLAP_WINDOW == RANDOM_OVERLAP_WINDOW - 1
                 || step == RANDOM_STEPS_PER_CONFIG - 1
             {
-                tcpc.wait_for_debounce().await;
-                assert!(!tcpc.is_busy());
-                assert_eq!(tcpc.active_debounce_direction(), None);
-                check_power_invariants();
+                drain_timers(&mut h);
+                assert!(!h.tcpc.is_busy());
+                assert_eq!(h.tcpc.active_debounce_direction(), None);
+                check_power_invariants(h.tcpc.as_ref());
             }
         }
 
-        tcpc.hw().faults.attach = Fault::Ok;
-        tcpc.hw().faults.role_write = Fault::Ok;
-        tcpc.hw().faults.sink = Fault::Ok;
-        tcpc.hw().faults.source_enable = Fault::Ok;
-        tcpc.hw().faults.source_disable = Fault::Ok;
-        tcpc.hw().faults.discharge = Fault::Ok;
-        if tcpc.is_disabled() && tcpc.is_vbus_source_enabled() {
-            tcpc.set_enabled(false, None).await.unwrap();
+        h.tcpc.hw().faults.attach = Fault::Ok;
+        h.tcpc.hw().faults.role_write = Fault::Ok;
+        h.tcpc.hw().faults.sink = Fault::Ok;
+        h.tcpc.hw().faults.source_enable = Fault::Ok;
+        h.tcpc.hw().faults.source_disable = Fault::Ok;
+        h.tcpc.hw().faults.discharge = Fault::Ok;
+        if h.tcpc.is_disabled() && h.tcpc.is_vbus_source_enabled() {
+            h.set_enabled(false, None).unwrap();
         }
-        assert_eq!(tcpc.is_vbus_source_enabled(), tcpc.typec_state() == TypecState::AttachedSrc);
+        assert_eq!(
+            h.tcpc.is_vbus_source_enabled(),
+            h.tcpc.typec_state() == TypecState::AttachedSrc
+        );
+        h.cancel_scope();
+        drop(h);
     }
 }

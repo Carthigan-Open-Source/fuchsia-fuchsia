@@ -18,7 +18,7 @@ pub(in crate::tests) async fn poll_until_oneshot<F: Future>(
 }
 
 /// Returns `true` once the peer handle of `observer` has closed.
-pub(in crate::tests) fn is_lease_closed(observer: &zx::EventPair) -> bool {
+pub(crate) fn is_lease_closed(observer: &zx::EventPair) -> bool {
     match observer
         .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
         .to_result()
@@ -28,6 +28,8 @@ pub(in crate::tests) fn is_lease_closed(observer: &zx::EventPair) -> bool {
         Err(status) => panic!("unexpected wait_one status: {status:?}"),
     }
 }
+
+type EnableFuture = Pin<Box<dyn Future<Output = crate::Result<()>>>>;
 
 /// Fake-time test harness driving [`FakeTcpc`] and its background `Scope` tasks deterministically.
 pub(in crate::tests) struct FakeTimeHarness {
@@ -66,11 +68,6 @@ impl FakeTimeHarness {
         let _ = self.exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
     }
 
-    pub(in crate::tests) fn reset_to_disconnected(&mut self) {
-        let tcpc = Arc::clone(&self.tcpc);
-        self.run(async move { tcpc.reset_to_disconnected().await });
-    }
-
     pub(in crate::tests) fn test_mutate(
         &mut self,
         f: impl FnOnce(&mut crate::runner::PortState) + Send + 'static,
@@ -100,6 +97,92 @@ impl FakeTimeHarness {
     ) -> crate::Result<()> {
         let tcpc = Arc::clone(&self.tcpc);
         self.run(async move { tcpc.handle_vbus_change(lease).await })
+    }
+
+    pub(in crate::tests) fn set_enabled(
+        &mut self,
+        enabled: bool,
+        lease: Option<zx::EventPair>,
+    ) -> crate::Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.set_enabled(enabled, lease).await })
+    }
+
+    pub(in crate::tests) fn recover_from_reset(
+        &mut self,
+        lease: Option<zx::EventPair>,
+    ) -> crate::Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.recover_from_reset(lease).await })
+    }
+
+    pub(in crate::tests) fn set_port_type(
+        &mut self,
+        port_type: PortType,
+        lease: Option<zx::EventPair>,
+    ) -> crate::Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.set_port_type(port_type, lease).await })
+    }
+
+    pub(in crate::tests) fn retry_source_attach(
+        &mut self,
+        lease: Option<zx::EventPair>,
+    ) -> crate::Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.retry_source_attach(lease).await })
+    }
+
+    pub(in crate::tests) fn vbus_fault(
+        &mut self,
+        lease: Option<zx::EventPair>,
+    ) -> crate::Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.handle_vbus_fault(lease).await })
+    }
+
+    pub(in crate::tests) fn source_supply_lost(
+        &mut self,
+        lease: Option<zx::EventPair>,
+    ) -> crate::Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.handle_source_supply_lost(lease).await })
+    }
+
+    pub(in crate::tests) fn vconn_fault(
+        &mut self,
+        lease: Option<zx::EventPair>,
+    ) -> crate::Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.handle_vconn_fault(lease).await })
+    }
+
+    #[track_caller]
+    pub(in crate::tests) fn start_enable(&mut self, lease: Option<zx::EventPair>) -> EnableFuture {
+        let tcpc = Arc::clone(&self.tcpc);
+        let mut fut: EnableFuture = Box::pin(async move { tcpc.set_enabled(true, lease).await });
+        assert!(self.exec.run_until_stalled(&mut fut).is_pending());
+        fut
+    }
+
+    #[track_caller]
+    pub(in crate::tests) fn finish_enable_at(
+        &mut self,
+        enable: &mut EnableFuture,
+        hold: zx::BootDuration,
+    ) {
+        self.advance_to_expiry(hold);
+        assert_matches!(self.exec.run_until_stalled(enable), Poll::Ready(Ok(())));
+    }
+
+    #[track_caller]
+    pub(in crate::tests) fn finish_enable_after(
+        &mut self,
+        enable: &mut EnableFuture,
+        elapsed: zx::BootDuration,
+    ) {
+        self.advance(elapsed);
+        assert_matches!(self.exec.run_until_stalled(enable), Poll::Ready(Ok(())));
     }
 
     /// Advances fake time by `duration`, returning whether any timer expired and flushing woken
@@ -168,10 +251,21 @@ pub(in crate::tests) fn arm_gate_now<'a>(
 
 pub(in crate::tests) const SNK_CC1: CcStatus =
     CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+pub(in crate::tests) const SNK_CC1_1A5: CcStatus =
+    CcStatus::new(CcPinState::SnkPower1_5, CcPinState::Open);
+pub(in crate::tests) const SNK_CC1_3A0: CcStatus =
+    CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
 pub(in crate::tests) const SNK_CC2: CcStatus =
     CcStatus::new(CcPinState::Open, CcPinState::SnkDefault);
+pub(in crate::tests) const SNK_DBG: CcStatus =
+    CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
 pub(in crate::tests) const SRC_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
 pub(in crate::tests) const SRC_CC2: CcStatus = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
+pub(in crate::tests) const SRC_RD_RA_CC1: CcStatus =
+    CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRa);
+pub(in crate::tests) const SRC_RD_RA_CC2: CcStatus =
+    CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRd);
+pub(in crate::tests) const SRC_DBG: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRd);
 pub(in crate::tests) const OPEN: CcStatus = CcStatus::new(CcPinState::Open, CcPinState::Open);
 pub(in crate::tests) const SRC_RA_RA: CcStatus =
     CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
@@ -221,4 +315,75 @@ pub(in crate::tests) async fn settle_cc(tcpc: &Arc<FakeTcpc>, cc: CcStatus) {
     tcpc.set_cc(cc);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
+}
+
+/// Creates a zero-debounce DRP [`FakeTcpc`] and settles `cc`, asserting it ends attached.
+pub(in crate::tests) async fn attached_drp(scope: &fasync::Scope, cc: CcStatus) -> Arc<FakeTcpc> {
+    let tcpc = unattached_drp(scope).await;
+    settle_cc(&tcpc, cc).await;
+    assert!(tcpc.is_connected(), "{cc:?} -> {:?}", tcpc.typec_state());
+    tcpc
+}
+
+#[track_caller]
+pub(in crate::tests) fn assert_in_order<T: PartialEq + std::fmt::Debug>(seen: &[T], want: &[T]) {
+    let mut iter = seen.iter();
+    for (step, expected) in want.iter().enumerate() {
+        assert!(
+            iter.any(|item| item == expected),
+            "missing step {step} {expected:?} in order: {seen:?}"
+        );
+    }
+}
+
+#[track_caller]
+pub(in crate::tests) fn assert_in_order_by<T: std::fmt::Debug>(
+    seen: &[T],
+    matchers: &[&dyn Fn(&T) -> bool],
+) {
+    let mut start = 0;
+    for (step, matches) in matchers.iter().enumerate() {
+        let rel_pos = seen[start..]
+            .iter()
+            .position(|item| matches(item))
+            .unwrap_or_else(|| panic!("missing step {step} after index {start}: {seen:?}"));
+        start += rel_pos + 1;
+    }
+}
+
+pub(in crate::tests) fn source_stuck(
+    detached_partner: bool,
+    vbus_source_enabled: bool,
+    vconn_enabled: bool,
+) -> impl Fn(&super::CallbackEvent) -> bool {
+    move |event| {
+        matches!(
+            *event,
+            super::CallbackEvent::PortDisabled {
+                reason: DisableReason::SourceStuck {
+                    detached_partner: d,
+                    vbus_source_enabled: v,
+                    vconn_enabled: c,
+                },
+                ..
+            } if (d, v, c) == (detached_partner, vbus_source_enabled, vconn_enabled)
+        )
+    }
+}
+
+pub(in crate::tests) fn inspect_snapshot<D: 'static>(
+    tcpc: &PortHandle<D>,
+) -> fuchsia_inspect::Inspector {
+    let inspector = fuchsia_inspect::Inspector::default();
+    tcpc.record_typec_inspect(inspector.root());
+    inspector
+}
+
+pub(in crate::tests) async fn assert_no_inspect_property<D: 'static>(
+    tcpc: &PortHandle<D>,
+    name: &str,
+) {
+    let inspector = inspect_snapshot(tcpc);
+    let hierarchy = fuchsia_inspect::reader::read(&inspector).await.expect("read Inspect");
+    assert!(hierarchy.get_property(name).is_none(), "unexpected Inspect property {name:?}");
 }

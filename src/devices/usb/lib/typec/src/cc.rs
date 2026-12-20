@@ -120,32 +120,23 @@ impl RoleControl {
     /// for Source at the same `rp_value`). Committed after `tCCDebounce` on attach (TCPCI Rev 2.0
     /// Ver 1.3 Figure 4-24).
     pub(crate) const fn resolved(self, role: PowerRole, sink_pin: Option<Orientation>) -> Self {
-        match (role, sink_pin) {
-            (PowerRole::Sink, Some(Orientation::Normal)) => Self {
-                drp: false,
-                rp_value: self.rp_value,
-                cc1: CcTermination::Rd,
-                cc2: CcTermination::Open,
-            },
-            (PowerRole::Sink, Some(Orientation::Reverse)) => Self {
-                drp: false,
-                rp_value: self.rp_value,
-                cc1: CcTermination::Open,
-                cc2: CcTermination::Rd,
-            },
-            (PowerRole::Sink, _) => Self {
-                drp: false,
-                rp_value: self.rp_value,
-                cc1: CcTermination::Rd,
-                cc2: CcTermination::Rd,
-            },
-            (PowerRole::Source, _) => Self {
-                drp: false,
-                rp_value: self.rp_value,
-                cc1: CcTermination::Rp,
-                cc2: CcTermination::Rp,
-            },
-        }
+        let (cc1, cc2) = match (role, sink_pin) {
+            (PowerRole::Sink, Some(Orientation::Normal)) => {
+                (CcTermination::Rd, CcTermination::Open)
+            }
+            (PowerRole::Sink, Some(Orientation::Reverse)) => {
+                (CcTermination::Open, CcTermination::Rd)
+            }
+            (PowerRole::Sink, _) => (CcTermination::Rd, CcTermination::Rd),
+            (PowerRole::Source, _) => (CcTermination::Rp, CcTermination::Rp),
+        };
+        Self { drp: false, rp_value: self.rp_value, cc1, cc2 }
+    }
+
+    /// Returns `true` if `self` presents `target`'s static (`DRP = 0`) terminations.
+    pub(crate) const fn presents_static(self, target: Self) -> bool {
+        !self.drp
+            && matches!((self.cc1, self.cc2), (c1, c2) if c1 as u8 == target.cc1 as u8 && c2 as u8 == target.cc2 as u8)
     }
 
     /// Returns `true` if `ROLE_CONTROL` presents static Source `Rp/Rp` (`DRP = 0`).
@@ -329,6 +320,12 @@ impl CcStatus {
         } else {
             self.power_role()
         }
+    }
+
+    /// Returns `true` if the port is still searching (`Looking4Connection == 1`) or both pins are `Open`.
+    pub(crate) const fn is_open_or_searching(self) -> bool {
+        self.looking4connection
+            || matches!((self.cc1, self.cc2), (CcPinState::Open, CcPinState::Open))
     }
 
     /// Returns `true` if both CC pins sense `SRC.Ra`, which enters `AttachWait.SRC` without a

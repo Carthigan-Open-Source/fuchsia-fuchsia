@@ -4,18 +4,10 @@
 
 //! Deadline timer slots and expiry calculation for [`crate::TypecPort`].
 
-use crate::port::{PortConfig, RecoveryConfig, TypecState};
+use crate::port::{APPLY_RC_SETTLE_FLOOR, PortConfig, TypecState};
 use crate::runner::{PortState, RunnerState};
 use crate::state::DebounceTimer;
 use fuchsia_async as fasync;
-
-/// Whether [`TimerKind::DischargeTimeout`] is an initial timeout window or a single disarm-retry
-/// fallback after `write_vbus_discharge(false)` failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DischargeTimeoutKind {
-    Initial,
-    DisarmRetry { already_counted: bool },
-}
 
 /// Timer category tracked in [`DeadlineSlot`]s inside [`crate::TypecPort`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,24 +24,16 @@ pub(crate) enum TimerKind {
     /// duplicate alerts.
     Vsafe0v,
     /// Safety bound on an armed VBUS discharge or `AttachWait.SRC` `vSafe0V` wait
-    /// (`discharge_timeout`), keeping an active deadline across bounces back to `Unattached` and
+    /// (`discharge_timeout`), keeping an active countdown across bounces back to `Unattached` and
     /// omitting [`PortState::is_busy`].
-    DischargeTimeout(DischargeTimeoutKind),
-    /// Bounded exponential backoff retrying failed `Unattached` detection.
-    DetectionRetry { attempt: u8 },
+    DischargeTimeout,
 }
 
 impl TimerKind {
     /// Whether arming `self` replaces an already-running timer (`true`) or preserves its countdown
     /// (`false`).
     pub(crate) const fn replaces_existing(self) -> bool {
-        matches!(
-            self,
-            Self::Debounce { .. }
-                | Self::EnableHold
-                | Self::ErrorRecovery
-                | Self::DetectionRetry { .. }
-        )
+        matches!(self, Self::Debounce { .. } | Self::EnableHold | Self::ErrorRecovery)
     }
 
     pub(crate) fn slot_mut(self, runner: &mut RunnerState) -> &mut DeadlineSlot {
@@ -58,8 +42,7 @@ impl TimerKind {
             Self::ErrorRecovery => &mut runner.error_recovery_timer,
             Self::Debounce { .. } => &mut runner.timer,
             Self::Vsafe0v => &mut runner.vsafe0v_timer,
-            Self::DischargeTimeout(..) => &mut runner.discharge_timer,
-            Self::DetectionRetry { .. } => &mut runner.detection_retry.timer,
+            Self::DischargeTimeout => &mut runner.discharge_timer,
         }
     }
 
@@ -72,12 +55,8 @@ impl TimerKind {
                     && state.machine.typec_state() == TypecState::ErrorRecovery
             }
             Self::Vsafe0v => state.can_disarm_vsafe0v(),
-            Self::DischargeTimeout(..) => {
+            Self::DischargeTimeout => {
                 state.runner.hw.vbus_discharge.is_enabled() || state.machine.needs_vsafe0v_bound()
-            }
-            Self::DetectionRetry { attempt } => {
-                debug_assert!(state.runner.detection_retry.matches(attempt));
-                state.can_retry_detection()
             }
         }
     }
@@ -115,7 +94,7 @@ impl TimerKind {
                 DebounceTimer::SnkExit => Some(config.pd_debounce),
                 DebounceTimer::SrcDisconnect => {
                     Some(if state.machine.cc_status.looking4connection {
-                        config.src_disconnect.max(crate::port::APPLY_RC_SETTLE_FLOOR)
+                        config.src_disconnect.max(APPLY_RC_SETTLE_FLOOR)
                     } else {
                         config.src_disconnect
                     })
@@ -136,9 +115,8 @@ impl TimerKind {
             Self::EnableHold => None,
             Self::ErrorRecovery => Some(state.error_recovery_duration(config)),
             Self::Vsafe0v => Some(config.vsafe0v_debounce),
-            Self::DischargeTimeout(..) => (config.discharge_timeout != zx::BootDuration::INFINITE)
+            Self::DischargeTimeout => (config.discharge_timeout != zx::BootDuration::INFINITE)
                 .then_some(config.discharge_timeout),
-            Self::DetectionRetry { attempt } => config.detection_retry.delay_for_attempt(attempt),
         }
     }
 }
@@ -184,14 +162,8 @@ impl DeadlineSlot {
         self.active.is_some()
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.active = None;
-    }
-
-    pub(crate) fn clear_if(&mut self, pred: impl FnOnce(TimerKind) -> bool) {
-        if self.active.as_ref().is_some_and(|h| pred(h.kind)) {
-            self.active = None;
-        }
+    pub(crate) fn clear(&mut self) -> bool {
+        self.active.take().is_some()
     }
 
     pub(crate) fn take_wake_lease_and_clear(&mut self) -> Option<zx::EventPair> {
@@ -240,41 +212,6 @@ impl DeadlineSlot {
 
     pub(crate) fn id(&self) -> Option<u64> {
         self.active.as_ref().map(|h| h.id)
-    }
-}
-
-/// Bounded exponential-backoff timer and attempt counter for failed `Unattached` detection
-/// retries.
-pub(crate) struct DetectionRetrySlot {
-    pub(crate) timer: DeadlineSlot,
-    attempts: u8,
-}
-
-impl DetectionRetrySlot {
-    pub(crate) const fn new() -> Self {
-        Self { timer: DeadlineSlot::new(), attempts: 0 }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.timer.clear();
-        self.attempts = 0;
-    }
-
-    pub(crate) const fn matches(&self, attempt: u8) -> bool {
-        self.attempts == attempt
-    }
-
-    pub(crate) fn is_exhausted(&self, cfg: RecoveryConfig) -> bool {
-        !cfg.is_enabled() || (!self.timer.is_active() && self.attempts >= cfg.max_attempts)
-    }
-
-    /// Advances `attempts` when a new retry timer may be armed.
-    pub(crate) fn next_attempt(&mut self, cfg: RecoveryConfig) -> Option<u8> {
-        if self.timer.is_active() || !cfg.is_enabled() || self.attempts >= cfg.max_attempts {
-            return None;
-        }
-        self.attempts += 1;
-        Some(self.attempts)
     }
 }
 
@@ -329,4 +266,50 @@ pub(crate) async fn wait_timer(timer: PendingTimer) -> PendingTimer {
         fasync::Timer::new(timer.deadline).await;
     }
     timer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::fixture::is_lease_closed;
+
+    /// Verifies that [`DeadlineSlot`] generation replacement, wake-lease retention across
+    /// `retain_active`, ID-checked `take_if_id`, and `clear` work as expected.
+    #[fuchsia::test(logging = false)]
+    fn test_deadline_slot_lifecycle() {
+        const DEADLINE_1: fasync::BootInstant = fasync::BootInstant::from_nanos(10);
+        const DEADLINE_2: fasync::BootInstant = fasync::BootInstant::from_nanos(20);
+
+        let mut slot = DeadlineSlot::new();
+        assert!(!slot.is_active());
+        assert!(slot.deadline_info().is_none());
+
+        let (lease, lease_peer) = zx::EventPair::create();
+        let id1 = slot.replace(TimerKind::Debounce { allow_recovery: false }, DEADLINE_1, None);
+        assert!(slot.is_active());
+        assert_eq!(
+            slot.deadline_info().map(|info| (info.id, info.deadline)),
+            Some((id1, DEADLINE_1))
+        );
+
+        assert!(slot.retain_active(Some(&lease)));
+        drop(lease);
+        assert!(!is_lease_closed(&lease_peer));
+        assert!(slot.take_if_id(id1.wrapping_add(1)).is_none());
+
+        let id2 = slot.replace(TimerKind::Debounce { allow_recovery: false }, DEADLINE_2, None);
+        assert_ne!(id1, id2);
+        assert!(is_lease_closed(&lease_peer));
+        assert_eq!(
+            slot.deadline_info().map(|info| (info.id, info.deadline)),
+            Some((id2, DEADLINE_2))
+        );
+        assert!(slot.take_if_id(id2).is_some());
+        assert!(!slot.is_active());
+
+        let _id3 = slot.replace(TimerKind::Debounce { allow_recovery: false }, DEADLINE_2, None);
+        assert!(slot.clear());
+        assert!(!slot.is_active());
+        assert!(slot.deadline_info().is_none());
+    }
 }

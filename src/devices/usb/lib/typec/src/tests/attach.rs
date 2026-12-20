@@ -4,25 +4,16 @@
 
 use super::*;
 
-const RETRY_ATTEMPTS: usize = 2;
-
 fn assert_write_order(writes: &[HwWrite], matchers: &[&dyn Fn(&HwWrite) -> bool]) {
-    let mut prev_pos = None;
-    for (step, matches) in matchers.iter().enumerate() {
-        let start = prev_pos.map_or(0, |p| p + 1);
-        let rel_pos = writes[start..]
-            .iter()
-            .position(|op| matches(op))
-            .unwrap_or_else(|| panic!("missing write step {step} after index {start}: {writes:?}"));
-        prev_pos = Some(start + rel_pos);
-    }
+    assert_in_order_by(writes, matchers);
 }
 
 /// Verifies that attach debounce handles cancellation, role/pin swaps during `tCCDebounce`, and
 /// `on_partner_attached` failure rollback.
 #[fuchsia::test(logging = false)]
-async fn test_attach_debounce_cancellation_and_pin_swap() {
-    let scope = fasync::Scope::new();
+fn test_attach_debounce_cancellation_and_pin_swap() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(10);
+
     let open_looking = CcStatus::LOOKING4CONNECTION;
     let open = CcStatus::default();
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
@@ -30,214 +21,203 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
     let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
     let src = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRd);
 
-    let tcpc = FakeTcpc::new(&scope, open_looking);
+    let mut h = FakeTimeHarness::new(open_looking, |p| p.with_cc_debounce(CC_DEB));
 
     // `Looking4Connection == 1` in `Unattached` is a no-op; `Looking4Connection == 0` invokes
     // `on_unattached()` to re-arm `COMMAND.Look4Connection`.
-    let before_ts = tcpc.telemetry().last_updated_time;
-    let before_unattached = tcpc.hw().unattached_count;
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.hw().unattached_count, before_unattached);
-    assert_eq!(tcpc.telemetry().last_updated_time, before_ts);
-    assert!(!tcpc.is_busy());
+    let before_ts = h.tcpc.telemetry().last_updated_time;
+    let before_unattached = h.tcpc.hw().unattached_count;
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.handle_cc_status(None).await }).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(h.tcpc.hw().unattached_count, before_unattached);
+    assert_eq!(h.tcpc.telemetry().last_updated_time, before_ts);
+    assert!(!h.tcpc.is_busy());
 
-    tcpc.hw().toggling = false;
-    tcpc.set_cc(open);
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.hw().unattached_count, before_unattached + 1);
-    assert!(tcpc.hw().toggling);
-    assert_eq!(tcpc.telemetry().last_updated_time, before_ts);
-    assert!(!tcpc.is_busy());
+    h.tcpc.hw().toggling = false;
+    h.cc_alert(open, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(h.tcpc.hw().unattached_count, before_unattached + 1);
+    assert!(h.tcpc.hw().toggling);
+    assert_eq!(h.tcpc.telemetry().last_updated_time, before_ts);
+    assert!(!h.tcpc.is_busy());
 
     // 1. Source attach debounce aborted via `Open` while in flight returns immediately to
     // `Unattached`, without extending handle strong counts across the sleeping timer.
-    let gate = tcpc.debounce_gate().lock().await;
-    tcpc.set_cc(src);
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
-    assert_eq!(Arc::strong_count(&tcpc), 1);
-    tcpc.set_cc(open);
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.cc_status(), CcStatus::default());
-    assert_eq!(tcpc.orientation(), None);
-    drop(gate);
-    tcpc.wait_for_debounce().await;
-    assert!(!tcpc.is_connected());
+    let before_unattached = h.tcpc.hw().unattached_count;
+    h.cc_alert(src, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert_eq!(Arc::strong_count(&h.tcpc), 1);
+    h.cc_alert(open, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(h.tcpc.cc_status(), CcStatus::default());
+    assert_eq!(h.tcpc.orientation(), None);
+    assert_eq!(h.tcpc.hw().unattached_count, before_unattached + 1);
+    assert!(!h.advance(CC_DEB));
+    assert!(!h.tcpc.is_connected());
 
     // 2. Attach debounce aborted when CC drops to Open during `tCCDebounce` without an IRQ.
-    let gate = tcpc.debounce_gate().lock().await;
-    tcpc.set_cc(snk_cc1);
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    tcpc.set_cc(open);
-    drop(gate);
-    tcpc.wait_for_debounce().await;
-    assert!(!tcpc.is_connected());
-    assert!(tcpc.typec_state().is_unattached());
+    let before_unattached = h.tcpc.hw().unattached_count;
+    h.cc_alert(snk_cc1, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+    h.tcpc.set_cc(open);
+    h.advance_to_expiry(CC_DEB);
+    assert!(!h.tcpc.is_connected());
+    assert!(h.tcpc.typec_state().is_unattached());
+    assert_eq!(h.tcpc.hw().unattached_count, before_unattached + 1);
 
     // 3. Active CC pin change (`CC1 -> CC2`) during `tCCDebounce` without an IRQ restarts
     // `AttachWait.SRC` in-place without going through `Unattached`.
-    tcpc.clear_events();
-    let before_unattached = tcpc.hw().unattached_count;
-    let gate = tcpc.debounce_gate().lock().await;
-    tcpc.set_cc(src_cc1);
-    tcpc.handle_cc_status(None).await.unwrap();
-    tcpc.set_cc(src);
-    drop(gate);
-    tcpc.wait_for_debounce().await;
-    assert_eq!(tcpc.hw().unattached_count, before_unattached);
-    assert!(tcpc.is_connected());
-    assert!(tcpc.typec_state().is_sourcing_vbus());
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    h.tcpc.clear_events();
+    let before_unattached = h.tcpc.hw().unattached_count;
+    h.cc_alert(src_cc1, None).unwrap();
+    h.tcpc.set_cc(src);
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.hw().unattached_count, before_unattached);
+    assert!(h.tcpc.is_connected());
+    assert!(h.tcpc.typec_state().is_sourcing_vbus());
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     assert_eq!(
-        tcpc.events(),
+        h.tcpc.events(),
         vec![CallbackEvent::Attached { role: PowerRole::Source, lease: false }]
     );
-    let inspector = fuchsia_inspect::Inspector::default();
-    tcpc.record_typec_inspect(inspector.root());
-    assert_data_tree!(inspector, root: contains {
-        is_connected: true,
-        last_updated_time_ns: AnyProperty,
-        cc1_state: "SRC.Ra",
-        cc2_state: "SRC.Rd",
-        typec_state: "Attached.SRC",
-        active_debounce_direction: "none",
-        attach_count: 1u64,
-        disconnect_count: 0u64,
-        debounce_cancelled_count: 3u64,
-        vbus_discharge_armed: false,
-        vbus_sink_enabled: false,
-        pending_timer: "none",
-        rp_change_count: 0u64,
-        sink_attach_failure_count: 0u64,
-        source_attach_failure_count: 0u64,
-        disable_failure_count: 0u64,
-        enable_failure_count: 0u64,
-        reset_recovery_count: 0u64,
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move {
+        assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+            is_connected: true,
+            cc1_state: "SRC.Ra",
+            cc2_state: "SRC.Rd",
+            typec_state: "Attached.SRC",
+            attach_count: 1u64,
+            disconnect_count: 0u64,
+            debounce_cancelled_count: 3u64,
+        });
     });
-    tcpc.reset_to_disconnected().await;
 
     // 4. Active CC pin swap (`CC1 -> CC2`) during `tCCDebounce` restarts `tCCDebounce` for the
     // new pin and attaches on `CC2`.
-    let gate = tcpc.debounce_gate().lock().await;
-    tcpc.set_cc(snk_cc1);
-    tcpc.handle_cc_status(None).await.unwrap();
-    tcpc.set_cc(snk_cc2);
-    drop(gate);
-    tcpc.wait_for_debounce().await;
-    assert!(tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Reverse));
-    tcpc.reset_to_disconnected().await;
+    h.cancel_scope();
+    drop(h);
+    let mut h = FakeTimeHarness::new(open, |p| p.with_cc_debounce(CC_DEB));
+    h.cc_alert(snk_cc1, None).unwrap();
+    h.tcpc.set_cc(snk_cc2);
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+    h.advance_to_expiry(CC_DEB);
+    assert!(h.tcpc.is_connected());
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(h.tcpc.orientation(), Some(fconnector::Orientation::Reverse));
 
     // 5. An `on_partner_attached` error holds the partner, whose `Rp` is still present, in
     // `AttachWait.SNK` (USB Type-C R2.5 §4.5.2.2.4.2) rather than retrying or returning to
     // `Unattached`.
-    tcpc.hw().faults.attach = Fault::Always;
-    let before_unattached = tcpc.hw().unattached_count;
-    tcpc.set_cc(snk_cc1);
-    tcpc.handle_cc_status(None).await.unwrap();
-    tcpc.wait_for_debounce().await;
-    assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert!(tcpc.hold_reason().is_some());
-    assert_eq!(tcpc.hw().unattached_count, before_unattached);
-    tcpc.hw().faults.attach = Fault::Ok;
-    tcpc.reset_to_disconnected().await;
+    h.cancel_scope();
+    drop(h);
+    let mut h = FakeTimeHarness::new(open, |p| p.with_cc_debounce(CC_DEB));
+    h.tcpc.hw().faults.attach = Fault::Always;
+    let before_unattached = h.tcpc.hw().unattached_count;
+    h.cc_alert(snk_cc1, None).unwrap();
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+    assert!(h.tcpc.hold_reason().is_some());
+    assert_eq!(h.tcpc.hw().unattached_count, before_unattached);
 
     // The superseded attach task releases its wake lease; the replacement task holds the new one.
-    let gate = tcpc.debounce_gate().lock().await;
+    h.cancel_scope();
+    drop(h);
+    let mut h = FakeTimeHarness::new(open, |p| p.with_cc_debounce(CC_DEB));
     let (lease1, lease1_peer) = zx::EventPair::create();
     let (lease2, lease2_peer) = zx::EventPair::create();
-    tcpc.set_cc(snk_cc1);
-    tcpc.handle_cc_status(Some(lease1)).await.unwrap();
-    tcpc.set_cc(snk_cc2);
-    tcpc.handle_cc_status(Some(lease2)).await.unwrap();
-    assert!(tcpc.events().is_empty());
-    fasync::OnSignals::new(&lease1_peer, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
-    assert_eq!(
-        lease2_peer
-            .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
-        zx::WaitResult::TimedOut(zx::Signals::empty())
-    );
-    drop(gate);
-    tcpc.wait_for_debounce().await;
-    assert!(tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Reverse));
-    tcpc.reset_to_disconnected().await;
+    h.cc_alert(snk_cc1, Some(lease1)).unwrap();
+    h.cc_alert(snk_cc2, Some(lease2)).unwrap();
+    assert!(h.tcpc.events().is_empty());
+    assert!(is_lease_closed(&lease1_peer));
+    assert!(!is_lease_closed(&lease2_peer));
+    h.advance_to_expiry(CC_DEB);
+    assert!(h.tcpc.is_connected());
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(h.tcpc.orientation(), Some(fconnector::Orientation::Reverse));
+    h.cancel_scope();
 }
 
 /// Verifies that `CC_STATUS` read errors propagate while enabled and recover via a follow-up
 /// `CC_STATUS` check on transient post-`tCCDebounce` failure.
 #[fuchsia::test(logging = false)]
-async fn test_cc_read_errors_propagate_and_recover() {
-    let scope = fasync::Scope::new();
+fn test_cc_read_errors_propagate_and_recover() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(10);
+
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
-    let tcpc = FakeTcpc::new(&scope, CcStatus::default());
+    let mut h = FakeTimeHarness::new(CcStatus::default(), |p| p.with_cc_debounce(CC_DEB));
 
-    tcpc.hw().faults.cc_read = Fault::Always;
-    assert!(tcpc.handle_cc_status(None).await.is_err());
-    assert!(tcpc.sample_attachable_role().await.is_err());
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    h.tcpc.hw().faults.cc_read = Fault::Always;
+    let tcpc = Arc::clone(&h.tcpc);
+    assert!(h.run(async move { tcpc.handle_cc_status(None).await }).is_err());
+    let tcpc = Arc::clone(&h.tcpc);
+    assert!(h.run(async move { tcpc.sample_attachable_role().await }).is_err());
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
 
-    // A single transient `CC_STATUS` read error during `handle_cc_status` is retried once.
-    tcpc.set_cc(CcStatus::default());
-    tcpc.hw().faults.cc_read = Fault::Once;
-    tcpc.handle_cc_status(None).await.unwrap();
+    // A single `CC_STATUS` read error during `handle_cc_status` propagates directly.
+    h.tcpc.set_cc(CcStatus::default());
+    h.tcpc.hw().faults.cc_read = Fault::Once;
+    let tcpc = Arc::clone(&h.tcpc);
+    assert!(h.run(async move { tcpc.handle_cc_status(None).await }).is_err());
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.handle_cc_status(None).await }).unwrap();
 
     // While disabled, `handle_cc_status` and `sample_attachable_role` return early without
     // reading `CC_STATUS` even when a read would return a partner or error.
-    tcpc.set_enabled(false, None).await.unwrap();
-    let cc_reads_before = tcpc.hw().cc_read_count;
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    h.set_enabled(false, None).unwrap();
+    let cc_reads_before = h.tcpc.hw().cc_read_count;
+    let tcpc = Arc::clone(&h.tcpc);
+    h.run(async move { tcpc.handle_cc_status(None).await }).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
 
-    tcpc.set_cc(snk_cc1);
-    assert_eq!(tcpc.sample_attachable_role().await.unwrap(), None);
+    h.tcpc.set_cc(snk_cc1);
+    let tcpc = Arc::clone(&h.tcpc);
+    assert_eq!(h.run(async move { tcpc.sample_attachable_role().await }).unwrap(), None);
 
-    tcpc.hw().faults.cc_read = Fault::Always;
-    assert_eq!(tcpc.sample_attachable_role().await.unwrap(), None);
-    assert_eq!(tcpc.hw().cc_read_count, cc_reads_before);
+    h.tcpc.hw().faults.cc_read = Fault::Always;
+    let tcpc = Arc::clone(&h.tcpc);
+    assert_eq!(h.run(async move { tcpc.sample_attachable_role().await }).unwrap(), None);
+    assert_eq!(h.tcpc.hw().cc_read_count, cc_reads_before);
 
     // Clear injected CC faults and partner terminations before re-enabling so `LIFECYCLE`
-    // detection cleanly returns to `Unattached.SNK` before arming `debounce_gate` below.
-    tcpc.hw().faults.cc_read = Fault::Ok;
-    tcpc.set_cc(CcStatus::default());
+    // detection cleanly returns to `Unattached.SNK` before debouncing `snk_cc1` below.
+    h.tcpc.hw().faults.cc_read = Fault::Ok;
+    h.tcpc.set_cc(CcStatus::default());
 
     // A transient post-`tCCDebounce` `CC_STATUS` read error runs `on_unattached` and schedules
     // a one-shot recovery `CC_STATUS` recheck preserving the caller's wake lease, so a static
     // partner still plugged in attaches with that wake lease without needing a new IRQ edge.
-    tcpc.set_enabled(true, None).await.unwrap();
-    tcpc.clear_events();
-    tcpc.set_cc(snk_cc1);
-    let gate = tcpc.debounce_gate().lock().await;
+    h.set_enabled(true, None).unwrap();
+    h.tcpc.clear_events();
     let (lease, _lease_peer) = zx::EventPair::create();
-    tcpc.handle_cc_status(Some(lease)).await.unwrap();
-    let before_unattached = tcpc.hw().unattached_count;
-    tcpc.hw().faults.cc_read = Fault::Once;
-    drop(gate);
-    tcpc.wait_for_debounce().await;
-    assert_eq!(tcpc.hw().unattached_count, before_unattached + 1);
-    assert!(tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.events(), vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: true }]);
-    tcpc.reset_to_disconnected().await;
+    h.cc_alert(snk_cc1, Some(lease)).unwrap();
+    let before_unattached = h.tcpc.hw().unattached_count;
+    h.tcpc.hw().faults.cc_read = Fault::Once;
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.hw().unattached_count, before_unattached + 1);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSnk);
+    h.advance_to_expiry(CC_DEB);
+    assert!(h.tcpc.is_connected());
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(h.tcpc.events(), vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: true }]);
 
     // A persistent `CC_STATUS` read error terminates cleanly in `Unattached` with `Open`
     // `cc_status` without looping.
-    let gate = tcpc.debounce_gate().lock().await;
-    tcpc.set_cc(snk_cc1);
-    tcpc.handle_cc_status(None).await.unwrap();
-    tcpc.hw().faults.cc_read = Fault::Always;
-    drop(gate);
-    tcpc.wait_for_debounce().await;
-    assert!(!tcpc.is_busy());
-    assert!(!tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.cc_status(), CcStatus::default());
+    h.cancel_scope();
+    drop(h);
+    let mut h = FakeTimeHarness::new(CcStatus::default(), |p| p.with_cc_debounce(CC_DEB));
+    h.cc_alert(snk_cc1, None).unwrap();
+    h.tcpc.hw().faults.cc_read = Fault::Always;
+    h.advance_to_expiry(CC_DEB);
+    assert!(!h.tcpc.is_busy());
+    assert!(!h.tcpc.is_connected());
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(h.tcpc.cc_status(), CcStatus::default());
+    h.cancel_scope();
 }
 
 /// Verifies that a brief `< tPDDebounce` `SNK.Open` glitch in `AttachWait.SNK` stays in
@@ -345,21 +325,20 @@ fn test_sink_open_glitch_restarts_cc_debounce() {
     }
 }
 
-/// Verifies that `clear_attached` retries once on transient errors and aborts `FORCE_OPEN`,
-/// `DRP = 1`, and `look_for_connection` until clearing succeeds.
+/// Verifies that `clear_attached` runs before `FORCE_OPEN`, `DRP = 1`, and `look_for_connection`,
+/// and that failures abort those writes until clearing succeeds.
 #[fuchsia::test(logging = false)]
-async fn test_clear_attached_retries_and_blocks_force_open_drp_and_look4connection() {
+async fn test_clear_attached_blocks_force_open_drp_and_look4connection() {
     let scope = fasync::Scope::new();
     let tcpc = unattached_drp(&scope).await;
     tcpc.set_vsafe0v(true);
 
-    // 1. Transient single failure on Sink detach retries once and clears before DRP / L4C.
+    // 1. Sink detach clears attached state before DRP / L4C.
     tcpc.set_vbus_present(true);
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert!(tcpc.hw().hw_attached_configured);
 
-    tcpc.hw().faults.clear_attached = Fault::Once;
     tcpc.hw().clear_attached_attempts = 0;
     tcpc.clear_hw_writes();
     let toggles_before = tcpc.hw().toggle_count;
@@ -368,9 +347,9 @@ async fn test_clear_attached_retries_and_blocks_force_open_drp_and_look4connecti
     tcpc.handle_vbus_change(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
     assert!(!tcpc.hw().hw_attached_configured);
-    assert_eq!(tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
     assert_eq!(tcpc.hw().toggle_count, toggles_before + 1);
-    assert!(!tcpc.is_detection_pending());
+    assert!(tcpc.is_role_control_synced());
     assert_write_order(
         &tcpc.hw_writes(),
         &[&|op| *op == HwWrite::Sink(false), &|op| *op == HwWrite::ClearAttached, &|op| {
@@ -388,7 +367,7 @@ async fn test_clear_attached_retries_and_blocks_force_open_drp_and_look4connecti
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert_eq!(tcpc.telemetry().disable_failure_count, 1);
-    assert_eq!(tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
     assert!(!tcpc.is_disabled());
     assert!(tcpc.hw().hw_attached_configured);
     assert_ne!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
@@ -423,83 +402,27 @@ async fn test_clear_attached_retries_and_blocks_force_open_drp_and_look4connecti
     tcpc.handle_vbus_change(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
     assert!(tcpc.hw().hw_attached_configured);
-    assert!(tcpc.is_detection_pending());
+    assert!(!tcpc.is_role_control_synced());
     assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
     assert_eq!(tcpc.hw().toggle_count, toggles_before);
 
     tcpc.hw().faults.clear_attached = Fault::Ok;
     tcpc.handle_cc_status(None).await.unwrap();
     assert!(!tcpc.hw().hw_attached_configured);
-    assert!(!tcpc.is_detection_pending());
+    assert!(tcpc.is_role_control_synced());
     assert_eq!(tcpc.hw().toggle_count, toggles_before + 1);
     assert_eq!(tcpc.hw().hw_role, Some(PortType::Drp(TryRole::None).role_control()));
 }
 
-/// Verifies that a DRP Sink attach skips `configure_attached` while `ROLE_CONTROL` remains at
-/// `DRP = 1` and completes it once `reconcile_settled_faults` commits static `Rd`.
-#[fuchsia::test(logging = false)]
-async fn test_sink_attach_skips_configure_attached_while_drp_until_role_commits() {
-    let scope = fasync::Scope::new();
-    let tcpc = unattached_drp(&scope).await;
-    tcpc.set_vsafe0v(true);
-
-    tcpc.hw().faults.role_write = Fault::Always;
-    tcpc.set_vbus_present(true);
-    settle_cc(&tcpc, SNK_CC1).await;
-
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.hw().hw_role, Some(PortType::Drp(TryRole::None).role_control()));
-    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
-    assert!(!tcpc.hw().hw_attached_configured);
-    assert_eq!(tcpc.telemetry().sink_role_commit_failure_count, 1);
-
-    tcpc.hw().faults.role_write = Fault::Ok;
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
-    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
-    assert!(tcpc.hw().hw_attached_configured);
-
-    tcpc.set_vbus_present(false);
-    tcpc.set_cc(OPEN);
-    tcpc.handle_vbus_change(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-
-    // 2. Persistent `configure_attached` failure during deferred commit still commits `Rd`, keeps
-    // `AttachedSnk`, and retains cleanup tracking for detach.
-    tcpc.hw().faults.role_write = Fault::Always;
-    tcpc.set_vbus_present(true);
-    settle_cc(&tcpc, SNK_CC1).await;
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert!(!tcpc.needs_clear_attached());
-
-    tcpc.hw().faults.role_write = Fault::Ok;
-    tcpc.hw().faults.configure_attached = Fault::Always;
-    tcpc.hw().configure_attached_attempts = 0;
-    tcpc.hw().clear_attached_attempts = 0;
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
-    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
-    assert!(tcpc.needs_clear_attached());
-
-    tcpc.set_vbus_present(false);
-    tcpc.set_cc(OPEN);
-    tcpc.handle_vbus_change(None).await.unwrap();
-    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
-    assert!(!tcpc.needs_clear_attached());
-}
-
 /// Verifies that Source attach configures attached controller state before enabling Source VBUS
-/// (TCPCI Figure 4-24), retries a transient `configure_attached` error once, and holds the partner
-/// without pulsing VBUS on persistent `configure_attached` failure.
+/// (TCPCI Figure 4-24) and holds the partner without pulsing VBUS on `configure_attached` error.
 #[fuchsia::test(logging = false)]
 async fn test_source_attach_configures_attached_before_vbus_and_avoids_pulse_on_error() {
     let scope = fasync::Scope::new();
     let tcpc = unattached_drp(&scope).await;
     tcpc.set_vsafe0v(true);
 
-    // 1. Transient `configure_attached` failure retries once and configures strictly before VBUS.
-    tcpc.hw().faults.configure_attached = Fault::Once;
+    // 1. Normal Source attach configures strictly before enabling Source VBUS.
     tcpc.hw().configure_attached_attempts = 0;
     tcpc.clear_hw_writes();
     settle_cc(&tcpc, SRC_CC1).await;
@@ -507,7 +430,7 @@ async fn test_source_attach_configures_attached_before_vbus_and_avoids_pulse_on_
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert!(tcpc.is_vbus_source_enabled());
     assert!(tcpc.hw().hw_attached_configured);
-    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
     assert_write_order(
         &tcpc.hw_writes(),
         &[&|op| matches!(op, HwWrite::ConfigureAttached(..)), &|op| *op == HwWrite::Source(true)],
@@ -516,7 +439,7 @@ async fn test_source_attach_configures_attached_before_vbus_and_avoids_pulse_on_
     settle_cc(&tcpc, OPEN).await;
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
-    // 2. Persistent `configure_attached` failure aborts before sourcing VBUS and clears state.
+    // 2. `configure_attached` failure aborts before sourcing VBUS and clears state.
     tcpc.hw().faults.configure_attached = Fault::Always;
     tcpc.hw().configure_attached_attempts = 0;
     tcpc.hw().clear_attached_attempts = 0;
@@ -526,7 +449,7 @@ async fn test_source_attach_configures_attached_before_vbus_and_avoids_pulse_on_
     assert!(tcpc.hold_reason().is_some());
     assert!(!tcpc.is_vbus_source_enabled());
     assert!(!tcpc.hw().hw_attached_configured);
-    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
     assert_eq!(tcpc.hw().clear_attached_attempts, 1);
     assert!(!tcpc.hw_writes().contains(&HwWrite::Source(true)));
 }
@@ -576,31 +499,14 @@ async fn test_source_detach_and_fault_cut_vbus_before_clear_attached() {
     );
 }
 
-/// Verifies that Sink `configure_attached` retries once on transient error and logs/continues on
-/// persistent error without blocking charging, while keeping cleanup tracking active for detach.
+/// Verifies that Sink `configure_attached` logs and continues on error without blocking charging,
+/// while keeping cleanup tracking active for detach.
 #[fuchsia::test(logging = false)]
-async fn test_sink_configure_attached_retries_and_warns_without_blocking_charge() {
+async fn test_sink_configure_attached_warns_without_blocking_charge() {
     let scope = fasync::Scope::new();
     let tcpc = unattached_drp(&scope).await;
     tcpc.set_vsafe0v(true);
 
-    // 1. Transient `configure_attached` failure retries once and completes Sink attach.
-    tcpc.hw().faults.configure_attached = Fault::Once;
-    tcpc.hw().configure_attached_attempts = 0;
-    tcpc.set_vbus_present(true);
-    settle_cc(&tcpc, SNK_CC1).await;
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert!(tcpc.hw().hw_attached_configured);
-    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
-
-    tcpc.set_vbus_present(false);
-    tcpc.set_cc(OPEN);
-    tcpc.handle_vbus_change(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert!(!tcpc.hw().hw_attached_configured);
-
-    // 2. Persistent `configure_attached` failure still enters `AttachedSnk`, invokes
-    // `on_partner_attached`, and still runs `clear_attached` on detach.
     tcpc.hw().faults.configure_attached = Fault::Always;
     tcpc.hw().configure_attached_attempts = 0;
     tcpc.hw().clear_attached_attempts = 0;
@@ -609,7 +515,7 @@ async fn test_sink_configure_attached_retries_and_warns_without_blocking_charge(
     settle_cc(&tcpc, SNK_CC1).await;
 
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.hw().configure_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
     assert_eq!(
         tcpc.events(),
         vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
@@ -679,21 +585,13 @@ async fn test_disable_from_attached_source_cuts_and_detaches_when_force_open_and
     assert!(tcpc.is_vbus_discharge_armed());
     assert!(tcpc.hw_writes().contains(&HwWrite::Source(false)));
     assert!(tcpc.hw_writes().contains(&HwWrite::Discharge(true)));
-    assert_eq!(
-        tcpc.events(),
-        vec![
-            CallbackEvent::Detached { lease: false },
-            CallbackEvent::PortDisabled {
-                reason: DisableReason::SourceStuck {
-                    detached_partner: true,
-                    vbus_source_enabled: false,
-                    vconn_enabled: true,
-                },
-                role: Some(RESOLVED_SRC),
-                lease: false,
-            },
-        ]
-    );
+    assert_eq!(tcpc.events().len(), 2, "{:?}", tcpc.events());
+    assert_eq!(tcpc.events()[0], CallbackEvent::Detached { lease: false });
+    assert!(source_stuck(true, false, true)(&tcpc.events()[1]));
+    assert!(matches!(
+        tcpc.events()[1],
+        CallbackEvent::PortDisabled { role: Some(RESOLVED_SRC), lease: false, .. }
+    ));
 }
 
 /// Verifies that cold-boot `sync_initial_state` and cold-boot `set_enabled(false)` both run
@@ -749,8 +647,7 @@ fn test_port_type_error_recovery_clears_attached_without_nested_retry() {
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
 
     h.tcpc.clear_hw_writes();
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(async move { tcpc.set_port_type(PortType::Sink, None).await }).unwrap();
+    h.set_port_type(PortType::Sink, None).unwrap();
     assert_write_order(
         &h.tcpc.hw_writes(),
         &[&|op| *op == HwWrite::Source(false), &|op| *op == HwWrite::ClearAttached, &|op| {
@@ -760,9 +657,8 @@ fn test_port_type_error_recovery_clears_attached_without_nested_retry() {
     assert!(!h.tcpc.hw().hw_attached_configured);
     h.advance_to_expiry(ERROR_RECOVERY);
 
-    // 2. From `Attached.SRC`, a persistent `clear_attached` error fails after 2 attempts (not 4).
-    let tcpc = Arc::clone(&h.tcpc);
-    h.run(async move { tcpc.set_port_type(PortType::Drp(TryRole::None), None).await }).unwrap();
+    // 2. From `Attached.SRC`, a persistent `clear_attached` error fails after 1 attempt.
+    h.set_port_type(PortType::Drp(TryRole::None), None).unwrap();
     h.cc_alert(SRC_CC1, None).unwrap();
     h.advance_to_expiry(CC_DEB);
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
@@ -770,9 +666,8 @@ fn test_port_type_error_recovery_clears_attached_without_nested_retry() {
 
     h.tcpc.hw().faults.clear_attached = Fault::Always;
     h.tcpc.hw().clear_attached_attempts = 0;
-    let tcpc = Arc::clone(&h.tcpc);
-    assert!(h.run(async move { tcpc.set_port_type(PortType::Sink, None).await }).is_err());
-    assert_eq!(h.tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert!(h.set_port_type(PortType::Sink, None).is_err());
+    assert_eq!(h.tcpc.hw().clear_attached_attempts, 1);
     assert!(h.tcpc.hw().hw_attached_configured);
     h.cancel_scope();
 }
@@ -820,18 +715,12 @@ async fn test_cold_boot_disable_stuck_vconn_and_force_open_failure_self_disables
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert!(tcpc.is_disabled());
     assert!(tcpc.is_vconn_enabled());
-    assert_eq!(
-        tcpc.events(),
-        vec![CallbackEvent::PortDisabled {
-            reason: DisableReason::SourceStuck {
-                detached_partner: false,
-                vbus_source_enabled: false,
-                vconn_enabled: true,
-            },
-            role: None,
-            lease: false,
-        }]
-    );
+    assert_eq!(tcpc.events().len(), 1);
+    assert!(source_stuck(false, false, true)(&tcpc.events()[0]));
+    assert!(matches!(
+        tcpc.events()[0],
+        CallbackEvent::PortDisabled { role: None, lease: false, .. }
+    ));
 }
 
 /// Verifies that when cold-boot `set_enabled(false)` fails to cut unknown Source VBUS, it
@@ -853,22 +742,16 @@ async fn test_cold_boot_disable_stuck_source_self_disables_and_recovers() {
     assert!(!tcpc.needs_clear_attached());
     assert!(!tcpc.hw().hw_attached_configured);
     assert_eq!(tcpc.hw().hw_role, Some(RoleControl::FORCE_OPEN));
-    assert_write_order(
+    assert_in_order_by(
         &tcpc.hw_writes(),
         &[&|op| *op == HwWrite::ClearAttached, &|op| *op == HwWrite::Role(RoleControl::FORCE_OPEN)],
     );
-    assert_eq!(
-        tcpc.events(),
-        vec![CallbackEvent::PortDisabled {
-            reason: DisableReason::SourceStuck {
-                detached_partner: false,
-                vbus_source_enabled: true,
-                vconn_enabled: false,
-            },
-            role: Some(RoleControl::FORCE_OPEN),
-            lease: false,
-        }]
-    );
+    assert_eq!(tcpc.events().len(), 1);
+    assert!(source_stuck(false, true, false)(&tcpc.events()[0]));
+    assert!(matches!(
+        tcpc.events()[0],
+        CallbackEvent::PortDisabled { role: Some(RoleControl::FORCE_OPEN), lease: false, .. }
+    ));
 
     tcpc.hw().faults.source_disable = Fault::Ok;
     tcpc.clear_hw_writes();
@@ -940,11 +823,11 @@ async fn test_recover_from_reset_clears_needs_clear_attached_without_clear_attac
     assert!(!tcpc.hw_writes().contains(&HwWrite::ClearAttached));
 }
 
-/// Verifies that cold-boot Sink attach still opens the Sink power path and defers
-/// `configure_attached` when `clear_attached` fails before committing static `Rd`, then completes
-/// role commit and `configure_attached` on the next alert.
+/// Verifies that cold-boot Sink attach still opens the Sink power path and skips
+/// `configure_attached` when `clear_attached` fails before committing static `Rd`, keeping
+/// `needs_clear_attached` set until detach.
 #[fuchsia::test(logging = false)]
-async fn test_cold_boot_sink_attach_clear_attached_failure_opens_sink_and_defers_config() {
+async fn test_cold_boot_sink_attach_clear_attached_failure_opens_sink_and_skips_config() {
     let scope = fasync::Scope::new();
     let tcpc = FakeTcpc::new(&scope, SNK_CC1);
     tcpc.set_vbus_present(true);
@@ -958,14 +841,15 @@ async fn test_cold_boot_sink_attach_clear_attached_failure_opens_sink_and_defers
     assert_eq!(tcpc.telemetry().sink_role_commit_failure_count, 1);
     assert_eq!(tcpc.hw().hw_sink, Some(true));
     assert_eq!(tcpc.hw().configure_attached_attempts, 0);
-    assert_eq!(tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
     assert!(tcpc.needs_clear_attached());
 
     tcpc.hw().faults.clear_attached = Fault::Ok;
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
-    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
-    assert!(tcpc.hw().hw_attached_configured);
+    tcpc.set_vbus_present(false);
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert!(!tcpc.needs_clear_attached());
 }
 
 /// Verifies that cold-boot Source attach aborts without invoking `configure_attached` or pulsing
@@ -1033,8 +917,7 @@ async fn test_stuck_source_force_open_clears_attached_best_effort() {
     // writing `FORCE_OPEN` when `clear_attached` succeeds, and recovers cleanly once sourcing
     // stops.
     let scope = fasync::Scope::new();
-    let tcpc = unattached_drp(&scope).await;
-    settle_cc(&tcpc, SRC_CC1).await;
+    let tcpc = attached_drp(&scope, SRC_CC1).await;
     assert!(tcpc.is_vbus_source_enabled());
     assert!(tcpc.hw().hw_attached_configured);
 
@@ -1067,8 +950,7 @@ async fn test_stuck_source_force_open_clears_attached_best_effort() {
     // 2. `handle_vbus_fault` -> `disable_while_sourcing` clears attached state before `FORCE_OPEN`
     // when `clear_attached` succeeds.
     let scope = fasync::Scope::new();
-    let tcpc = unattached_drp(&scope).await;
-    settle_cc(&tcpc, SRC_CC1).await;
+    let tcpc = attached_drp(&scope, SRC_CC1).await;
     tcpc.clear_hw_writes();
     tcpc.hw().faults.source_disable = Fault::Always;
     assert!(tcpc.handle_vbus_fault(None).await.is_err());
@@ -1262,51 +1144,6 @@ fn test_cold_boot_static_rp_source_attach_clears_attached_before_configure() {
     h.cancel_scope();
 }
 
-/// Verifies that a post-attach Sink `Rp` change skips `configure_attached` while `DRP = 1` remains
-/// uncommitted, then runs `configure_attached` once a subsequent alert commits `ROLE_CONTROL`.
-#[fuchsia::test(logging = false)]
-async fn test_sink_rp_change_skips_configure_until_role_commits() {
-    const SNK_CC1_MID: CcStatus = CcStatus::new(CcPinState::SnkPower1_5, CcPinState::Open);
-    const SNK_CC1_HIGH: CcStatus = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
-
-    let scope = fasync::Scope::new();
-    let tcpc = unattached_drp(&scope).await;
-    tcpc.set_vsafe0v(true);
-    tcpc.set_vbus_present(true);
-
-    tcpc.hw().faults.role_write = Fault::Always;
-    settle_cc(&tcpc, SNK_CC1).await;
-    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Normal));
-    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
-
-    tcpc.clear_hw_writes();
-    tcpc.clear_events();
-    settle_cc(&tcpc, SNK_CC1_MID).await;
-    assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Normal));
-    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
-    assert!(!tcpc.hw().hw_attached_configured);
-    assert_eq!(tcpc.events(), vec![CallbackEvent::SinkRp { rp: RpValue::Rp1_5A, lease: false }]);
-
-    // Once `role_write` succeeds before the next `Rp` change, `NotifySinkRp` commits `ROLE_CONTROL`
-    // and runs deferred `configure_attached`.
-    tcpc.hw().faults.role_write = Fault::Ok;
-    tcpc.clear_hw_writes();
-    tcpc.clear_events();
-    settle_cc(&tcpc, SNK_CC1_HIGH).await;
-    assert_eq!(tcpc.hw().hw_role, Some(SINK_CC1_RD));
-    assert_eq!(tcpc.hw().configure_attached_attempts, 1);
-    assert!(tcpc.hw().hw_attached_configured);
-    assert_eq!(
-        tcpc.hw_writes(),
-        vec![
-            HwWrite::Role(SINK_CC1_RD),
-            HwWrite::ConfigureAttached(PowerRole::Sink, fconnector::Orientation::Normal),
-        ]
-    );
-    assert_eq!(tcpc.events(), vec![CallbackEvent::SinkRp { rp: RpValue::Rp3_0A, lease: false }]);
-}
-
 /// Verifies that persistent `clear_attached` failure in `teardown_source_session` leaves
 /// `needs_clear_attached` set so the next `ROLE_CONTROL` write retries clearing first.
 #[fuchsia::test(logging = false)]
@@ -1323,7 +1160,7 @@ async fn test_source_teardown_clear_attached_failure_retries_before_next_role_wr
     tcpc.handle_vbus_fault(None).await.unwrap();
     assert!(tcpc.hold_reason().is_some());
     assert!(!tcpc.is_vbus_source_enabled());
-    assert_eq!(tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(tcpc.hw().clear_attached_attempts, 1);
     assert!(tcpc.needs_clear_attached());
     assert!(tcpc.hw().hw_attached_configured);
 
@@ -1411,26 +1248,7 @@ async fn test_unoriented_debug_accessory_snk_skips_configure_attached() {
     tcpc.handle_vbus_change(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
-    // 2. Deferred `ROLE_CONTROL` commit when unoriented also skips `configure_attached`.
-    tcpc.hw().faults.role_write = Fault::Always;
-    tcpc.set_vbus_present(true);
-    settle_cc(&tcpc, DAM_SNK_UNORIENTED).await;
-    assert_eq!(tcpc.typec_state(), TypecState::DebugAccessorySnk);
-    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
-
-    tcpc.hw().faults.role_write = Fault::Ok;
-    tcpc.handle_cc_status(None).await.unwrap();
-    assert_eq!(tcpc.hw().hw_role, Some(RoleControl::STATIC_RD));
-    assert_eq!(tcpc.hw().configure_attached_attempts, 0);
-    assert!(!tcpc.hw().hw_attached_configured);
-    assert!(!tcpc.needs_clear_attached());
-
-    tcpc.set_vbus_present(false);
-    tcpc.set_cc(OPEN);
-    tcpc.handle_vbus_change(None).await.unwrap();
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-
-    // 3. Oriented `DebugAccessory.SNK` invokes `configure_attached`.
+    // 2. Oriented `DebugAccessory.SNK` invokes `configure_attached`.
     tcpc.set_vbus_present(true);
     tcpc.clear_hw_writes();
     settle_cc(&tcpc, DAM_SNK_ORIENTED).await;
@@ -1504,7 +1322,7 @@ fn test_cold_boot_static_rd_sink_attach_clear_attached_failure_skips_configure()
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSnk);
     assert!(!h.tcpc.hw_writes().iter().any(|op| matches!(op, HwWrite::Role(..))));
     assert!(h.tcpc.hw_writes().contains(&HwWrite::Sink(true)));
-    assert_eq!(h.tcpc.hw().clear_attached_attempts, RETRY_ATTEMPTS);
+    assert_eq!(h.tcpc.hw().clear_attached_attempts, 1);
     assert_eq!(h.tcpc.hw().configure_attached_attempts, 0);
     assert!(h.tcpc.hw().hw_attached_configured);
     assert!(h.tcpc.needs_clear_attached());

@@ -18,9 +18,7 @@ use std::future::Future;
 ///
 /// [`crate::TypecPort`] drives these methods sequentially with exclusive `&mut self` access without
 /// holding any lock. Implementations should handle transport-level bus retries internally when their
-/// transport requires it, while [`crate::TypecPort`] performs a single high-level retry on selected
-/// transitions (for example, cutting VBUS or VCONN, clearing or configuring attached state, opening
-/// or closing VBUS paths, and committing `ROLE_CONTROL`).
+/// transport requires it.
 pub trait PortController: Send {
     /// Reads and decodes instantaneous `CC_STATUS`.
     ///
@@ -50,9 +48,10 @@ pub trait PortController: Send {
     /// `vSafe5V`. [`crate::TypecPort`] starts discharge with VBUS above `vSafe0V` on entering
     /// `Unattached`, `AttachWait.SRC` (which must load VBUS, USB Type-C R2.5 §4.5.2.2.8.1), or
     /// `TryWait.SRC` and right after cutting sourced VBUS, and stops it on `AttachWait.SNK`,
-    /// `Try.SNK`, attach, enable, reset recovery (which resynchronizes power-path state so drivers
-    /// must not reset controller power-path registers directly), and debounced `vSafe0V` (and
-    /// re-arms on a `vSafe0V` bounce). On edge-triggered hardware like TCPCI `POWER_CONTROL.ForceDischarge`
+    /// `Try.SNK`, attach, and debounced `vSafe0V` (while re-arming on a `vSafe0V` bounce,
+    /// preserving active bleed across `set_enabled(true)`, and re-evaluating residual VBUS during
+    /// reset recovery, so drivers must not reset controller power-path registers directly). On
+    /// edge-triggered hardware like TCPCI `POWER_CONTROL.ForceDischarge`
     /// (TCPCI Rev 2.0 Ver 1.3 §4.4.5.4.3, §4.4.18.2), implementations must always produce a
     /// `0 -> 1` edge when `armed = true` (clearing the bit first if already set). Defaults to
     /// `Ok(false)` for hardware that does not expose controllable VBUS discharge.
@@ -100,61 +99,43 @@ pub trait PortController: Send {
     /// TCPCI drivers (both [`PortType::Drp`] toggling and fixed-role restart per TCPCI Rev 2.0 Ver
     /// 1.3 §4.4.8 Table 4-27) **must** override this method; only non-TCPCI fixed-role controllers
     /// that restart detection directly on static terminations can inherit the `Ok(())` default.
-    /// [`crate::TypecPort`] calls this (retrying once on error) on entering `Unattached` after
-    /// presenting its terminations.
+    /// [`crate::TypecPort`] calls this on entering `Unattached` after presenting its terminations.
     fn look_for_connection(&mut self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
 
-    /// Opens or closes the path from VBUS to the system load (TCPCI `COMMAND.SinkVbus` /
-    /// `DisableSinkVbus`), returning whether a controller-managed sink path is now open
-    /// (`Ok(false)` when closed or when VBUS sinking is managed externally).
+    /// Opens or closes the VBUS sink path (`COMMAND.SinkVbus` / `DisableSinkVbus`), returning
+    /// `Ok(true)` if a controller-managed sink path is now open or `Ok(false)` when closed or
+    /// externally managed (default).
     ///
-    /// [`crate::TypecPort`] opens the path before [`Typec::on_partner_attached`] on `Attached.SNK`
-    /// and closes it on detach, `AttachWait.SRC`, `Unattached`, and unconditionally on
-    /// [`crate::TypecPort::set_enabled`]`(false)` (or [`crate::TypecPort::recover_from_reset`] while
-    /// disabled) so a disabled port stops drawing VBUS power. Controllers whose `SinkVbus` gates
-    /// power-path FETs must keep a hardware input-current ceiling `<= 500 mA` (Default USB Power,
-    /// USB Type-C R2.5 Table 4-20) until `on_partner_attached` configures the committed `Rp` limit.
-    /// Because `DisableSinkVbus` (`0x44`) may also discharge VBUS to `vSafe0V` (TCPCI Rev 2.0 Ver
-    /// 1.3 §4.4.8 Table 4-27), [`crate::TypecPort`] skips closing across `AttachWait.SNK`, held Sink
-    /// attaches, non-detach `Unattached` entries on live partner VBUS (until VBUS drops), and
-    /// enabled reset recovery. [`crate::TypecPort`] caches the last confirmed state (resynchronized
-    /// through [`crate::TypecPort::recover_from_reset`] after a controller register reset); defaults to
-    /// `Ok(false)` when managed externally.
+    /// - Opens before [`Typec::on_partner_attached`] on `Attached.SNK` and closes on detach or
+    ///   disable, keeping partner VBUS paths open across `AttachWait.SNK` / reset while live.
+    /// - Controllers whose `SinkVbus` gates power-path FETs must keep an input-current ceiling
+    ///   `<= 500 mA` (Default USB Power, R2.5 Table 4-20) until `on_partner_attached` applies `Rp`.
     fn write_vbus_sink(&mut self, _enable: bool) -> impl Future<Output = Result<bool>> + Send {
         async { Ok(false) }
     }
 
-    /// Enables or disables sourcing VBUS (`vSafe5V`) to the partner.
+    /// Enables or disables sourcing `vSafe5V` VBUS to the partner (defaults to refusing `true`).
     ///
-    /// Starts with [`crate::TypecStatus::vbus_source_enabled`]` == false` (and
-    /// [`crate::TypecPort::sync_initial_state`], cold-boot [`crate::TypecPort::set_enabled`]`(false)`,
-    /// and [`crate::TypecPort::recover_from_reset`] call `write_vbus_source(false)` before sampling
-    /// VBUS or forcing CC open so any bootloader- or reset-left supply is turned off), enables it
-    /// on entering `Attached.SRC` before [`Typec::on_partner_attached`], and disables it on
-    /// `AttachWait`, on detach before [`Typec::on_partner_detached`], on a failed Source attach, on
-    /// [`crate::TypecPort::handle_vbus_fault`], on [`crate::TypecPort::handle_source_supply_lost`],
-    /// on disable, on a port-type change, and on reset recovery. If a cut fails, the port disables
-    /// itself via [`DisableReason::SourceStuck`] and retries stopping sourcing on alerts, resets,
-    /// or [`crate::TypecPort::set_enabled`]. Defaults to refusing to source VBUS.
+    /// - `TypecPort` clears boot/reset sourcing via `write_vbus_source(false)` before sampling VBUS
+    ///   or forcing CC open, enables sourcing on `Attached.SRC` before [`Typec::on_partner_attached`],
+    ///   and disables it before detaching or tearing down a Source session.
+    /// - Failing to cut sourcing disables the port via [`DisableReason::SourceStuck`] and retries
+    ///   cutting on subsequent alerts, resets, or `set_enabled`.
     fn write_vbus_source(&mut self, enable: bool) -> impl Future<Output = Result<()>> + Send {
         async move {
             if enable { Err(anyhow::anyhow!("sourcing VBUS is not supported")) } else { Ok(()) }
         }
     }
 
-    /// Enables or disables sourcing VCONN (`5 V`, `POWER_CONTROL.EnableVconn`). Defaults to
-    /// refusing `Some(_)` (`with_vconn_source(true)` requires an implementation).
+    /// Enables or disables sourcing 5 V VCONN (`POWER_CONTROL.EnableVconn`); defaults to refusing
+    /// `Some(_)` (`with_vconn_source(true)` requires an implementation).
     ///
-    /// Applies `orientation` (`Some(Normal)` supplies VCONN on `CC2` while `CC1` is the active CC
-    /// wire, `Some(Reverse)` supplies VCONN on `CC1` while `CC2` is active, `None` turns VCONN off)
-    /// before [`Self::write_vbus_source`]`(true)` on `Attached.SRC` with `SRC.Ra` (R2.5 Table 4-32
-    /// Note 1; TCPCI Figure 4-24). Set `TCPC_CONTROL.PlugOrientation` to match `orientation`
-    /// (§4.4.5.1 Table 4-15) before `POWER_CONTROL.EnableVconn = 1` (§4.4.5.4 Table 4-19). Boot/reset
-    /// `write_vconn(None)` runs only when [`crate::TypecConfig::with_vconn_source`]`(true)` is
-    /// configured; [`crate::TypecPort`] owns VCONN across the attach lifecycle until a future USB
-    /// PD `VCONN_Swap` / `PR_Swap` layer.
+    /// - `Normal` supplies VCONN on `CC2` (`CC1` active); `Reverse` supplies VCONN on `CC1`.
+    /// - Applied before [`Self::write_vbus_source`]`(true)` on `Attached.SRC` with `SRC.Ra` (set
+    ///   `TCPC_CONTROL.PlugOrientation` before `EnableVconn = 1`; TCPCI §4.4.5.1, §4.4.5.4).
+    /// - Boot/reset `write_vconn(None)` runs only when `with_vconn_source(true)` is configured.
     fn write_vconn(
         &mut self,
         orientation: Option<fconnector::Orientation>,
@@ -171,39 +152,18 @@ pub trait PortController: Send {
         }
     }
 
-    /// Configures controller state tied to an attached partner (`TCPC_CONTROL.PlugOrientation`
-    /// before `POWER_CONTROL.AutoDischargeDisconnect` on TCPCI so `AutoDischargeDisconnect`
-    /// monitors the resolved pin; TCPCI Rev 2.0 Ver 1.3 §4.4.5.4.1 p.56, Figure 4-24 p.94)
-    /// before enabling Source VBUS/VCONN or invoking [`Typec::on_partner_attached`]. Sink attach
-    /// intentionally opens the sink path first (differing from Figure 4-24) so optional attach
-    /// configuration cannot block charging and initial inrush does not trip Sink disconnect
-    /// detection (§4.4.5.4.2 p.56).
+    /// Configures controller state tied to an attached partner (`PlugOrientation` before
+    /// `AutoDischargeDisconnect` on TCPCI; Figure 4-24) before sourcing VBUS/VCONN or invoking
+    /// [`Typec::on_partner_attached`].
     ///
-    /// With `AutoDischargeDisconnect = 1`, TCPCI autonomously disables Source VBUS on `SRC.Open`
-    /// after `tTCPCFilter` (Figure 4-25 p.95), usually before software handles `SRC.Open`. When an
-    /// external charger or regulator supplies Source VBUS instead of the TCPC,
-    /// `AutoDischargeDisconnect` cannot shut off that boost on `SRC.Open` and discharges against
-    /// it during `tSRCDisconnect`, so external-boost drivers should cut VBUS early or opt out of
-    /// `AutoDischargeDisconnect`. Otherwise drivers must let [`crate::TypecPort::handle_cc_status`]
-    /// drive disconnect rather than routing disconnect cutoffs into
-    /// [`crate::TypecPort::handle_source_supply_lost`]. See the crate `README.md` for interactions
-    /// with USB PD role/hard resets.
-    ///
-    /// Called only when plug orientation is known (`Attached.SRC`, `Attached.SNK`, and oriented
-    /// `DebugAccessory.SNK`); skipped for unoriented `DebugAccessory.SNK`, because
-    /// `TCPC_CONTROL.PlugOrientation` has no unoriented encoding and `AutoDischargeDisconnect`
-    /// monitors a resolved CC pin (TCPCI Rev 2.0 Ver 1.3 §4.4.5.1 Table 4-15, §4.4.5.4.1).
-    ///
-    /// On Sink attach, if committing `ROLE_CONTROL` (`DRP = 0`) fails, `configure_attached` is
-    /// deferred until a later alert commits non-DRP `Rd` (running after
-    /// [`Typec::on_partner_attached`]); on a cold-boot Sink attach with `ROLE_CONTROL` already
-    /// committed, a persistent `clear_attached` failure logs a warning and skips
-    /// `configure_attached` while keeping `clear_attached` pending for the next role write or
-    /// detach.
-    ///
-    /// [`crate::TypecPort`] retries a transient error once; persistent failures abort Source attach
-    /// without sourcing VBUS, while Sink attach failures log a warning and continue without further
-    /// retries.
+    /// - Called for `Attached.SRC`, `Attached.SNK`, and oriented `DebugAccessory.SNK` (skipped for
+    ///   unoriented `DebugAccessory.SNK`, if `clear_attached` fails, or if static `Rd` commit
+    ///   failed).
+    /// - Drivers using external Source VBUS with `AutoDischargeDisconnect = 1` must cut boost early
+    ///   or opt out of `AutoDischargeDisconnect`; otherwise let [`crate::TypecPort::handle_cc_status`]
+    ///   drive `SRC.Open` disconnect rather than [`crate::TypecPort::handle_source_supply_lost`].
+    /// - Transient bus retries belong in [`PortController`]: failure aborts Source attach without
+    ///   sourcing VBUS, whereas Sink attach logs a warning and continues.
     fn configure_attached(
         &mut self,
         _role: PowerRole,
@@ -212,22 +172,11 @@ pub trait PortController: Send {
         async { Ok(()) }
     }
 
-    /// Clears controller state tied to an attached partner (`POWER_CONTROL.AutoDischargeDisconnect`)
-    /// strictly before any `ROLE_CONTROL` write or `Look4Connection` restart (TCPCI Figure 4-25
-    /// p.95 and Figure 4-26 p.96), except when writing [`RoleControl::FORCE_OPEN`] while VBUS or
-    /// VCONN sourcing could not be stopped. In that stuck-source fallback, `clear_attached` is
-    /// attempted best-effort before `FORCE_OPEN` so a responding controller clears
-    /// `AutoDischargeDisconnect` and avoids entering `Connected_Invalid` (TCPCI Figure 4-19 p.89,
-    /// §4.6 p.88), while a controller whose `clear_attached` write fails still proceeds with
-    /// `FORCE_OPEN` to drop `Rp` promptly and retries `clear_attached` on later alerts, disables, or
-    /// enables. Implementations must be idempotent because `clear_attached` also runs at cold boot
-    /// and after a failed `configure_attached`. Runs once at cold boot before initial `Unattached` or
-    /// `Disabled` writes in case a prior boot stage left it armed, and is skipped after a
-    /// controller-reset [`crate::TypecPort::recover_from_reset`], which assumes register reset
-    /// returned `AutoDischargeDisconnect` to `0b` (TCPCI Table 4-19 p.55; aborted-turn recovery
-    /// still clears it). Source teardowns cut VCONN/VBUS
-    /// first, and detach or `Disabled` transitions close the sink path before returning to
-    /// `Unattached` or finishing `set_enabled(false)`.
+    /// Clears attached controller state (`AutoDischargeDisconnect` / `PlugOrientation`) before any
+    /// `ROLE_CONTROL` write or `Look4Connection` restart (TCPCI Figures 4-25, 4-26), except
+    /// best-effort before `FORCE_OPEN` on a stuck Source or after controller-reset recovery.
+    ///
+    /// Must be idempotent (also runs at cold boot and after a failed `configure_attached`).
     fn clear_attached(&mut self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
@@ -284,26 +233,14 @@ pub trait Typec: Send {
         async {}
     }
 
-    /// Invoked on transitioning to `Attached.SNK`, `DebugAccessory.SNK` (distinguished via
-    /// [`AttachInfo::accessory`]), or `Attached.SRC`: after `tCCDebounce`, or immediately for a
-    /// Source partner already attached with VBUS during [`crate::TypecPort::sync_initial_state`]. For
-    /// [`crate::PowerRole::Sink`], `partner.sink_rp_level` carries the initial committed `Rp`
-    /// advertisement; later changes arrive via [`Self::on_sink_rp_changed`]. For
-    /// [`crate::PowerRole::Source`], [`PortController::write_vbus_source`]`(true)` (and
-    /// [`PortController::write_vconn`]`(Some(..))` for `Attached.SRC` with `SRC.Ra` when
-    /// [`crate::TypecConfig::with_vconn_source`]`(true)` is configured, indicated by
-    /// `partner.vconn_enabled`) has already succeeded.
+    /// Invoked on attaching (`Attached.SNK`, `DebugAccessory.SNK`, or `Attached.SRC`).
     ///
-    /// On `Err`, the port cuts any VCONN and VBUS it began sourcing, holds the partner in
-    /// `AttachWait` until its CC terminations change (including across VBUS power cycles while `Rp`
-    /// stays asserted), and does not call [`Self::on_partner_detached`], so retry transient bus
-    /// errors internally and undo any partial setup before returning `Err` for an unrecoverable
-    /// fault. Likewise, if a turn future is dropped mid-callback, the attach is rolled back and
-    /// subsequent [`crate::TypecPort::recover_from_reset`] invokes [`Self::on_partner_detached`]
-    /// strictly before [`Self::on_port_reset`] so any partial attach setup can be undone. For
-    /// [`crate::PowerRole::Sink`], the sink path stays open while partner VBUS remains
-    /// present (closing once VBUS drops or the partner detaches), so keep a safe hardware
-    /// input-current ceiling.
+    /// - For Sink, `partner.sink_rp_level` holds the attached `Rp`; the sink path remains open across
+    ///   attach until VBUS drops or detach.
+    /// - For Source, VBUS (and VCONN if `partner.vconn_enabled`) is already enabled. Returning `Err`
+    ///   cuts VCONN/VBUS, holds the partner in `AttachWait` without calling `on_partner_detached`,
+    ///   and leaves partial peripheral state for the caller (or for `on_partner_detached` if a
+    ///   turn is dropped mid-callback before `recover_from_reset`).
     fn on_partner_attached(
         &mut self,
         _partner: AttachInfo,
@@ -381,16 +318,12 @@ pub trait Typec: Send {
         async {}
     }
 
-    /// Invoked by [`crate::TypecPort::recover_from_reset`] (including after an aborted mutating
-    /// [`crate::TypecPort`] turn) after attempting to stop VCONN and VBUS sourcing and finishing any
-    /// active partner teardown via [`Self::on_partner_detached`], **before** the port updates VBUS
-    /// discharge, closes a disabled sink path, or rewrites `ROLE_CONTROL` (`is_disabled` reflects
-    /// whether the port was disabled when the reset ran; a stuck source may still disable it
-    /// afterwards via [`Self::on_port_disabled`]). Drivers should restore cleared controller
-    /// configuration (fault clears, bus enables, alert masks) without re-enabling peripherals that
-    /// [`Self::on_port_disabled`] quiesced. When `is_disabled` is `true`, also idempotently ensure
-    /// those peripherals stay quiesced, since dropping a `set_enabled` turn mid-await can leave
-    /// the port disabled without delivering [`Self::on_port_disabled`].
+    /// Invoked by [`crate::TypecPort::recover_from_reset`] after stopping sourcing and detaching any
+    /// active partner, before restoring discharge, closing a disabled sink path, or writing `ROLE_CONTROL`.
+    ///
+    /// Restore cleared controller state (faults, alert masks) without re-enabling peripherals
+    /// quiesced by [`Self::on_port_disabled`]; when `is_disabled` is `true`, idempotently keep
+    /// them quiesced.
     fn on_port_reset(
         &mut self,
         _is_disabled: bool,

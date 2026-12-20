@@ -10,9 +10,9 @@ mod hw;
 mod test_port;
 mod vbus;
 
+pub(crate) use harness::is_lease_closed;
 pub(in crate::tests) use harness::*;
 pub(in crate::tests) use hw::*;
-pub(crate) use test_port::TimerGate;
 pub(in crate::tests) use test_port::{TestPort, spawn_test_port};
 pub(in crate::tests) use vbus::*;
 
@@ -102,16 +102,10 @@ impl FakeTcpc {
         self.handle.status().is_disabled()
     }
 
-    /// Returns `true` unless a failed reset recovery or `set_enabled(true)` left `ROLE_CONTROL`
-    /// unsynchronized.
+    /// Returns `true` unless a failed reset recovery, `set_enabled(true)`, or `Unattached`
+    /// `ROLE_CONTROL` / `Look4Connection` write left terminations or detection unsynchronized.
     pub(in crate::tests) fn is_role_control_synced(&self) -> bool {
         self.handle.status().role_control_synced
-    }
-
-    /// Returns `true` if an `Unattached` `ROLE_CONTROL` / `Look4Connection` write failed or
-    /// `role_control_synced` is `false` while enabled.
-    pub(in crate::tests) fn is_detection_pending(&self) -> bool {
-        self.handle.status().detection_pending
     }
 
     /// Returns `true` if a debounce timer or async operation is currently in flight.
@@ -134,7 +128,7 @@ impl FakeTcpc {
             .with_rp_value_change(zx::BootDuration::ZERO)
             .with_vsafe0v_debounce(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE)
-            .with_detection_retry(RecoveryConfig::DISABLED)
+            .with_bulk_discharge_timeout(zx::BootDuration::INFINITE)
             .with_sink_debug_accessory_mode(true)
     }
 
@@ -323,22 +317,6 @@ impl FakeTcpc {
 
     pub(in crate::tests) fn vsafe0v_read_gate(&self) -> &Gate {
         &self.shared.vsafe0v_read
-    }
-
-    pub(in crate::tests) async fn reset_to_disconnected(&self) {
-        assert!(
-            !self.is_busy(),
-            "reset_to_disconnected must not be called while the actor is running"
-        );
-        let (tx, rx) = oneshot::channel();
-        self.handle
-            .test_mutate(move |state| {
-                state.reset_to_disconnected();
-                let _ = tx.send(state.machine.port_type.role_control());
-            })
-            .await;
-        let role = rx.await.unwrap();
-        self.shared.reset_hw(role);
     }
 
     pub(in crate::tests) fn new(scope: &fasync::Scope, initial_cc: CcStatus) -> Arc<Self> {
