@@ -233,8 +233,8 @@ impl FsNodeOps for ErofsDirectory {
                 Node::File(file) if info.mode.is_reg() => {
                     Box::new(ErofsFile { node: file, memory: OnceLock::new() })
                 }
-                Node::File(file) if info.mode.is_special() => {
-                    Box::new(ErofsSpecialNode { node: file })
+                Node::Special(special) if info.mode.is_special() => {
+                    Box::new(ErofsSpecialNode { node: special })
                 }
                 Node::Symlink(symlink) if info.mode.is_lnk() => {
                     Box::new(ErofsSymlink { node: symlink, target: OnceLock::new() })
@@ -389,7 +389,7 @@ impl FsNodeOps for ErofsFile {
 /// `FsNodeOps` implementation for an EROFS special inode (FIFO, character/block device, or
 /// socket).
 struct ErofsSpecialNode {
-    node: FileNode,
+    node: erofs::SpecialNode,
 }
 
 impl FsNodeOps for ErofsSpecialNode {

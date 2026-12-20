@@ -544,16 +544,23 @@ impl<'a> DirBlock<'a> {
     }
 }
 
-/// A file node in the EROFS image.
-///
-/// Currently covers both regular files (`S_IFREG`) and POSIX special file types (`S_IFIFO`,
-/// `S_IFCHR`, `S_IFBLK`, `S_IFSOCK`), so callers must not assume `FileNode` is strictly
-/// `S_IFREG`.
-// TODO(https://fxbug.dev/597366501): Split special file types into Node::Special.
+/// A regular file node (`S_IFREG`) in the EROFS image.
 #[derive(Debug, Clone)]
 pub struct FileNode(NodeInner);
 
 impl std::ops::Deref for FileNode {
+    type Target = NodeInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// A POSIX special file node (`S_IFIFO`, `S_IFCHR`, `S_IFBLK`, or `S_IFSOCK`) in the EROFS
+/// image.
+#[derive(Debug, Clone)]
+pub struct SpecialNode(NodeInner);
+
+impl std::ops::Deref for SpecialNode {
     type Target = NodeInner;
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -577,23 +584,24 @@ pub enum Node {
     Directory(DirectoryNode),
     File(FileNode),
     Symlink(SymlinkNode),
+    Special(SpecialNode),
 }
 
 impl Node {
     /// Validates the inode's `S_IFMT` bits and wraps `inner` in the matching `Node` variant.
     ///
-    /// Special files (`S_IFIFO`, `S_IFCHR`, `S_IFBLK`, `S_IFSOCK`) currently share [`Node::File`]
-    /// with regular files, have their reported size forced to `0`, and return before reading any
-    /// compression header even when the on-disk layout is compressed.
+    /// Regular files (`S_IFREG`) map strictly to [`Node::File`], and POSIX special files
+    /// (`S_IFIFO`, `S_IFCHR`, `S_IFBLK`, `S_IFSOCK`) map to [`Node::Special`]. Special nodes have
+    /// their reported size forced to `0` and return before reading any compression header even
+    /// when the on-disk layout is compressed.
     fn new(mut inner: NodeInner, reader: &dyn Reader) -> Result<Self, ErofsError> {
         let construct: fn(NodeInner) -> Node = match inner.file_type_mode() {
             S_IFDIR => |node| Node::Directory(DirectoryNode(node)),
             S_IFLNK => |node| Node::Symlink(SymlinkNode(node)),
             S_IFREG => |node| Node::File(FileNode(node)),
-            // TODO(https://fxbug.dev/597366501): Split special file types into Node::Special.
             S_IFIFO | S_IFCHR | S_IFBLK | S_IFSOCK => {
                 inner.size = 0;
-                return Ok(Node::File(FileNode(inner)));
+                return Ok(Node::Special(SpecialNode(inner)));
             }
             _ => return Err(ParsingError::InvalidInodeMode(inner.mode).into()),
         };
@@ -710,6 +718,7 @@ impl std::ops::Deref for Node {
             Node::Directory(d) => d,
             Node::File(f) => f,
             Node::Symlink(s) => s,
+            Node::Special(s) => s,
         }
     }
 }
@@ -3093,16 +3102,17 @@ mod tests {
             Directory,
             Symlink,
             File,
+            Special,
         }
 
         let valid_cases = [
             (make_mode(S_IFDIR, 0o755), ExpectedKind::Directory),
             (make_mode(S_IFLNK, 0o777), ExpectedKind::Symlink),
             (make_mode(S_IFREG, 0o644), ExpectedKind::File),
-            (make_mode(S_IFIFO, 0o644), ExpectedKind::File),
-            (make_mode(S_IFCHR, 0o600), ExpectedKind::File),
-            (make_mode(S_IFBLK, 0o600), ExpectedKind::File),
-            (make_mode(S_IFSOCK, 0o755), ExpectedKind::File),
+            (make_mode(S_IFIFO, 0o644), ExpectedKind::Special),
+            (make_mode(S_IFCHR, 0o600), ExpectedKind::Special),
+            (make_mode(S_IFBLK, 0o600), ExpectedKind::Special),
+            (make_mode(S_IFSOCK, 0o755), ExpectedKind::Special),
         ];
 
         for (mode, expected_kind) in valid_cases {
@@ -3124,6 +3134,7 @@ mod tests {
                     Node::Directory(_) => ExpectedKind::Directory,
                     Node::Symlink(_) => ExpectedKind::Symlink,
                     Node::File(_) => ExpectedKind::File,
+                    Node::Special(_) => ExpectedKind::Special,
                 };
                 assert_eq!(
                     actual_kind, expected_kind,
@@ -3200,8 +3211,8 @@ mod tests {
         // Only the 2-byte format peek and the inode struct itself should be read.
         assert_eq!(reader.take_reads().len(), 2);
         assert_eq!(node.rdev(), expected_rdev);
-        let Node::File(special) = node else {
-            panic!("expected Node::File for mode 0x{mode:04X}");
+        let Node::Special(special) = node else {
+            panic!("expected Node::Special for mode 0x{mode:04X}");
         };
         assert_eq!(special.rdev(), expected_rdev);
         assert_eq!(special.size(), 0);

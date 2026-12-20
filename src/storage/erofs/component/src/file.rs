@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::volume::ErofsVolume;
-use erofs::FileNode;
+use erofs::{FileNode, NodeInner, SpecialNode};
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use vfs::ObjectRequestRef;
 use vfs::directory::entry::{DirectoryEntry, EntryInfo, GetEntryInfo, OpenRequest};
 use vfs::execution_scope::ExecutionScope;
 use vfs::file::connection::GetVmo;
-use vfs::file::{File, FileLike, FileOptions, SyncMode};
+use vfs::file::{FidlIoConnection, File, FileIo, FileLike, FileOptions, SyncMode};
 use vfs::node::Node;
 
 /// An implementation of an EROFS file backed by a Zircon Pager VMO.
@@ -94,55 +94,21 @@ impl Node for ErofsFile {
         requested_attributes: fio::NodeAttributesQuery,
     ) -> Result<fio::NodeAttributes2, zx::Status> {
         storage_trace::duration!("storage", "ErofsFile::get_attributes", "nid" => self.node.nid());
-        let mtime = self.node.mtime_ns();
-        let content_size = self.node.size();
-        let storage_size = self.node.storage_size(self.volume.fs().block_size());
-        let selinux_context = self
-            .volume
-            .fs()
-            .get_xattr(&self.node, fio::SELINUX_CONTEXT_NAME.as_bytes())
-            .ok()
-            .flatten()
-            .map(|val| {
-                if val.len() <= fio::MAX_SELINUX_CONTEXT_ATTRIBUTE_LEN as usize {
-                    fio::SelinuxContext::Data(val)
-                } else {
-                    fio::SelinuxContext::UseExtendedAttributes(fio::EmptyStruct {})
-                }
-            });
-        Ok(vfs::attributes!(
+        Ok(file_node_attributes(
+            &self.volume,
+            &self.node,
             requested_attributes,
-            Mutable {
-                mode: self.node.mode() as u32,
-                uid: self.node.uid(),
-                gid: self.node.gid(),
-                creation_time: mtime,
-                modification_time: mtime,
-                access_time: mtime,
-                selinux_context: selinux_context,
-            },
-            Immutable {
-                protocols: fio::NodeProtocolKinds::FILE,
-                abilities: fio::Operations::GET_ATTRIBUTES | fio::Operations::READ_BYTES,
-                content_size: content_size,
-                storage_size: storage_size,
-                id: self.node.nid(),
-                link_count: self.node.link_count() as u64,
-                change_time: mtime,
-            }
+            None,
+            fio::Operations::GET_ATTRIBUTES | fio::Operations::READ_BYTES,
         ))
     }
 
     async fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, zx::Status> {
-        self.volume.fs().list_xattrs(&self.node).map_err(|e| e.to_status())
+        list_node_xattrs(&self.volume, &self.node)
     }
 
     async fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, zx::Status> {
-        self.volume
-            .fs()
-            .get_xattr(&self.node, &name)
-            .map_err(|e| e.to_status())?
-            .ok_or(zx::Status::NOT_FOUND)
+        get_node_xattr(&self.volume, &self.node, &name)
     }
 }
 
@@ -252,6 +218,189 @@ impl FileLike for ErofsFile {
     }
 }
 
+/// An implementation of an EROFS POSIX special file (FIFO, character/block device, or socket).
+///
+/// Served via [`FidlIoConnection`] without allocating a pager VMO or `zx::Stream`, and rejects
+/// data and backing-memory operations with `NOT_SUPPORTED`.
+pub(crate) struct ErofsSpecialFile {
+    volume: Arc<ErofsVolume>,
+    node: SpecialNode,
+}
+
+impl ErofsSpecialFile {
+    /// Creates a new `ErofsSpecialFile` for `node`.
+    pub(crate) fn new(volume: Arc<ErofsVolume>, node: SpecialNode) -> Arc<Self> {
+        Arc::new(Self { volume, node })
+    }
+}
+
+impl GetEntryInfo for ErofsSpecialFile {
+    fn entry_info(&self) -> EntryInfo {
+        EntryInfo::new(self.node.nid(), fio::DirentType::File)
+    }
+}
+
+impl DirectoryEntry for ErofsSpecialFile {
+    fn open_entry(self: Arc<Self>, request: OpenRequest<'_>) -> Result<(), zx::Status> {
+        request.open_file(self)
+    }
+}
+
+impl Node for ErofsSpecialFile {
+    async fn get_attributes(
+        &self,
+        requested_attributes: fio::NodeAttributesQuery,
+    ) -> Result<fio::NodeAttributes2, zx::Status> {
+        storage_trace::duration!(
+            "storage",
+            "ErofsSpecialFile::get_attributes",
+            "nid" => self.node.nid()
+        );
+        Ok(file_node_attributes(
+            &self.volume,
+            &self.node,
+            requested_attributes,
+            Some(self.node.rdev()),
+            fio::Operations::GET_ATTRIBUTES,
+        ))
+    }
+
+    async fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, zx::Status> {
+        list_node_xattrs(&self.volume, &self.node)
+    }
+
+    async fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, zx::Status> {
+        get_node_xattr(&self.volume, &self.node, &name)
+    }
+}
+
+impl File for ErofsSpecialFile {
+    fn readable(&self) -> bool {
+        // Required both because Starnix's `RemoteFs::lookup` opens nodes with `PERM_READABLE` and
+        // because the Rust VFS gates `get_extended_attribute` and `list_extended_attributes` on
+        // `Operations::READ_BYTES` (which requires `readable() == true`).
+        true
+    }
+
+    fn writable(&self) -> bool {
+        false
+    }
+
+    fn executable(&self) -> bool {
+        false
+    }
+
+    async fn open_file(&self, _options: &FileOptions) -> Result<(), zx::Status> {
+        Ok(())
+    }
+
+    async fn truncate(&self, _length: u64) -> Result<(), zx::Status> {
+        Err(zx::Status::NOT_SUPPORTED)
+    }
+
+    async fn get_size(&self) -> Result<u64, zx::Status> {
+        Ok(0)
+    }
+
+    async fn update_attributes(
+        &self,
+        _attributes: fio::MutableNodeAttributes,
+    ) -> Result<(), zx::Status> {
+        Err(zx::Status::NOT_SUPPORTED)
+    }
+
+    async fn get_backing_memory(&self, _flags: fio::VmoFlags) -> Result<zx::Vmo, zx::Status> {
+        Err(zx::Status::NOT_SUPPORTED)
+    }
+
+    async fn sync(&self, _mode: SyncMode) -> Result<(), zx::Status> {
+        Ok(())
+    }
+}
+
+impl FileIo for ErofsSpecialFile {
+    async fn read_at(&self, _offset: u64, _buffer: &mut [u8]) -> Result<u64, zx::Status> {
+        Err(zx::Status::NOT_SUPPORTED)
+    }
+
+    async fn write_at(&self, _offset: u64, _content: &[u8]) -> Result<u64, zx::Status> {
+        Err(zx::Status::NOT_SUPPORTED)
+    }
+
+    async fn append(&self, _content: &[u8]) -> Result<(u64, u64), zx::Status> {
+        Err(zx::Status::NOT_SUPPORTED)
+    }
+}
+
+impl FileLike for ErofsSpecialFile {
+    fn open(
+        self: Arc<Self>,
+        scope: ExecutionScope,
+        options: FileOptions,
+        object_request: ObjectRequestRef<'_>,
+    ) -> Result<(), zx::Status> {
+        FidlIoConnection::create_sync(scope, self, options, object_request.take());
+        Ok(())
+    }
+}
+
+fn file_node_attributes(
+    volume: &ErofsVolume,
+    node: &NodeInner,
+    requested_attributes: fio::NodeAttributesQuery,
+    rdev: Option<u64>,
+    abilities: fio::Operations,
+) -> fio::NodeAttributes2 {
+    let mtime = node.mtime_ns();
+    let content_size = node.size();
+    let storage_size = node.storage_size(volume.fs().block_size());
+    vfs::attributes!(
+        requested_attributes,
+        Mutable {
+            mode: node.mode() as u32,
+            uid: node.uid(),
+            gid: node.gid(),
+            rdev: rdev,
+            creation_time: mtime,
+            modification_time: mtime,
+            access_time: mtime,
+            selinux_context: volume
+                .fs()
+                .get_xattr(node, fio::SELINUX_CONTEXT_NAME.as_bytes())
+                .ok()
+                .flatten()
+                .map(|val| {
+                    if val.len() <= fio::MAX_SELINUX_CONTEXT_ATTRIBUTE_LEN as usize {
+                        fio::SelinuxContext::Data(val)
+                    } else {
+                        fio::SelinuxContext::UseExtendedAttributes(fio::EmptyStruct {})
+                    }
+                }),
+        },
+        Immutable {
+            protocols: fio::NodeProtocolKinds::FILE,
+            abilities: abilities,
+            content_size: content_size,
+            storage_size: storage_size,
+            id: node.nid(),
+            link_count: node.link_count() as u64,
+            change_time: mtime,
+        }
+    )
+}
+
+fn list_node_xattrs(volume: &ErofsVolume, node: &NodeInner) -> Result<Vec<Vec<u8>>, zx::Status> {
+    volume.fs().list_xattrs(node).map_err(|e| e.to_status())
+}
+
+fn get_node_xattr(
+    volume: &ErofsVolume,
+    node: &NodeInner,
+    name: &[u8],
+) -> Result<Vec<u8>, zx::Status> {
+    volume.fs().get_xattr(node, name).map_err(|e| e.to_status())?.ok_or(zx::Status::NOT_FOUND)
+}
+
 /// Maps VMO flags to their respective rights.
 fn vmo_flags_to_rights(vmo_flags: fio::VmoFlags) -> zx::Rights {
     let mut rights = zx::Rights::NONE;
@@ -265,4 +414,74 @@ fn vmo_flags_to_rights(vmo_flags: fio::VmoFlags) -> zx::Rights {
         rights |= zx::Rights::EXECUTE;
     }
     rights
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pager::ErofsPager;
+    use erofs_serializer::{SerializerNode, SpecialNode, serialize};
+
+    #[fuchsia::test]
+    async fn test_special_file_rejects_writable_open() {
+        let image = serialize(&[SerializerNode::Special(
+            SpecialNode::char_dev("chr", 1, 3).permissions(0o660),
+        )]);
+        let backing_vmo = zx::Vmo::create(image.len() as u64).expect("create vmo");
+        backing_vmo.write(&image, 0).expect("write vmo");
+
+        let pager = Arc::new(ErofsPager::new().expect("ErofsPager::new"));
+        let (root_client, root_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        // Serve the root with PERM_WRITABLE so open("chr", PERM_WRITABLE) reaches
+        // `ErofsSpecialFile::writable()` rather than being rejected at the directory connection.
+        ErofsVolume::serve(
+            backing_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup vmo"),
+            pager.clone(),
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+            root_server,
+        )
+        .expect("ErofsVolume::serve");
+
+        let (file_proxy, file_server) = fidl::endpoints::create_proxy::<fio::FileMarker>();
+        root_client
+            .open(
+                "chr",
+                fio::Flags::PROTOCOL_FILE | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+                file_server.into_channel().into(),
+            )
+            .expect("open FIDL call");
+        match file_proxy.query().await {
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::ACCESS_DENIED)),
+                ..
+            }) => {}
+            other => panic!("expected ACCESS_DENIED from writable open, got {other:?}"),
+        }
+
+        // Also verify `ErofsSpecialFile::writable()` directly via `vfs::file::serve`.
+        let volume = Arc::new(ErofsVolume::new(backing_vmo, pager).expect("ErofsVolume::new"));
+        let root_node = volume.fs().root_node();
+        let erofs::Node::Special(special_node) =
+            volume.fs().lookup(&root_node, "chr").expect("lookup").expect("chr exists")
+        else {
+            panic!("expected Node::Special");
+        };
+        assert!(!ErofsSpecialFile::new(volume.clone(), special_node.clone()).writable());
+        let (direct_proxy, direct_server) = fidl::endpoints::create_proxy::<fio::FileMarker>();
+        let scope = ExecutionScope::new();
+        let flags = fio::Flags::PROTOCOL_FILE | fio::PERM_WRITABLE;
+        let object_request =
+            vfs::ObjectRequest::new(flags, &fio::Options::default(), direct_server.into_channel());
+        object_request.handle(|req| {
+            vfs::file::serve(ErofsSpecialFile::new(volume, special_node), scope, &flags, req)
+        });
+        match direct_proxy.query().await {
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::ACCESS_DENIED)),
+                ..
+            }) => {}
+            other => panic!("expected ACCESS_DENIED from direct vfs::file::serve, got {other:?}"),
+        }
+    }
 }
