@@ -47,6 +47,7 @@ core_common_fuzzer_base_packages = [
   "//src/storage/blobfs/test:blobfs-fuzzers_package",
   "//src/storage/f2fs_reader/fuzzers:f2fs_reader-fuzzers_package",
   "//src/storage/fuchsia-fatfs:fuchsia-fatfs-fuzzer_package",
+  "//src/storage/fvm/fuzzers:fvm-rust-fuzzers_package",
   "//src/storage/fuzzers:ftl-fuzzers_package",
   "//src/storage/fxfs:fxfs-fuzzers_package",
   "//src/storage/lib/vfs/cpp:fs-fuzzers_package",

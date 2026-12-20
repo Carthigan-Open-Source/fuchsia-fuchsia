@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_fuzzer(
+    name = "fvm_rust_fuzzer",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    proc_macro_deps = [
+        "//src/lib/fuzzing/rust:fuzz",
+    ],
+    rustfunction = "fvm_rust_fuzzer",
+    deps = [
+        "//src/storage/fvm:fvm_lib",
+        "//third_party/rust_crates/vendor:sha2",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+fuzzer_component(
+    name = "fvm_rust_fuzzer_component",
+    manifest = "meta/fvm_rust_fuzzer.cml",
+    deps = [":fvm_rust_fuzzer"],
+)
+
+# Stays private per bazel_test_visibility while GN dual-builds fvm-rust-fuzzers-gn via bazel2gn (see build/bazel/rules/fuzzing/README.md).
+fuzzer_package(
+    name = "fvm-rust-fuzzers",
+    rust_fuzzer_components = [":fvm_rust_fuzzer_component"],
+)
