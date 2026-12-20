@@ -40,6 +40,7 @@ rustc_library(
         "//src/storage/benchmarks/verity:__pkg__",
         "//src/storage/crypt/starnix:__pkg__",
         "//src/storage/erofs:__pkg__",
+        "//src/storage/erofs/serializer:__pkg__",
         "//vendor/google:__subpackages__",
     ],
     deps = [

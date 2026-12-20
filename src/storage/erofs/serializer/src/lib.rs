@@ -4,14 +4,187 @@
 
 //! A simple EROFS serializer for testing and benchmarks. Emits compact inodes using `FlatInline`
 //! when a file's tail fits within the metadata block and `FlatPlain` otherwise.
+//!
+//! [`SpecialNode`] adds POSIX special-node serialization. Inline extended attributes, ownership
+//! (`uid`/`gid`), extended inodes, and metadata overrides are currently supported on special nodes
+//! only; `Directory`, `File`, and `Symlink` remain unchanged to avoid caller churn.
 
-use erofs::{FileType, format};
+use erofs::{FileType, InodeDataLayout, format};
+use linux_uapi::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK};
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::{U16 as LEU16, U32 as LEU32, U64 as LEU64};
 
 const BLOCK_SIZE: usize = 4096;
 const INODE_SIZE: usize = format::INODE_SLOT_SIZE as usize;
+const EXTENDED_INODE_SIZE: usize = std::mem::size_of::<format::InodeExtended>();
 const MAX_INLINE_TAIL_LEN: usize = BLOCK_SIZE - INODE_SIZE;
+const DEFAULT_EPOCH_SECS: u64 = 1700000000;
+const PERMISSION_MASK: u16 = 0o7777;
+const DEFAULT_SPECIAL_PERMISSIONS: u16 = 0o644;
+
+/// Encodes a Linux device number (`major`, `minor`) using the 32-bit `new_encode_dev` layout.
+///
+/// `major` must fit in 12 bits (`0..=0xfff`) and `minor` must fit in 20 bits (`0..=0xfffff`).
+pub fn encode_rdev(major: u32, minor: u32) -> u32 {
+    assert!(major <= 0xfff, "device major {major:#x} exceeds 12-bit new_encode_dev limit");
+    assert!(minor <= 0xfffff, "device minor {minor:#x} exceeds 20-bit new_encode_dev limit");
+    (minor & 0xff) | (major << 8) | ((minor & 0xfff00) << 12)
+}
+
+/// Kind of POSIX special file node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecialNodeKind {
+    /// Character device (`S_IFCHR`).
+    CharDev,
+    /// Block device (`S_IFBLK`).
+    BlockDev,
+    /// Named pipe / FIFO (`S_IFIFO`).
+    Fifo,
+    /// Unix domain socket (`S_IFSOCK`).
+    Socket,
+}
+
+impl SpecialNodeKind {
+    fn mode_bits(self) -> u16 {
+        match self {
+            Self::CharDev => S_IFCHR as u16,
+            Self::BlockDev => S_IFBLK as u16,
+            Self::Fifo => S_IFIFO as u16,
+            Self::Socket => S_IFSOCK as u16,
+        }
+    }
+
+    fn file_type(self) -> FileType {
+        match self {
+            Self::CharDev => FileType::ChrDev,
+            Self::BlockDev => FileType::BlkDev,
+            Self::Fifo => FileType::Fifo,
+            Self::Socket => FileType::Sock,
+        }
+    }
+}
+
+/// A POSIX special file node to be serialized.
+///
+/// Defaults to a compact `FlatPlain` inode with permissions `0o644`, `uid = 0`, `gid = 0`, and
+/// `size = 0`.
+#[derive(Debug, Clone)]
+pub struct SpecialNode {
+    name: String,
+    kind: SpecialNodeKind,
+    permissions: u16,
+    i_u: u32,
+    uid: u32,
+    gid: u32,
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    extended: bool,
+    data_layout: InodeDataLayout,
+    size: u64,
+    trailing_bytes: Vec<u8>,
+}
+
+impl SpecialNode {
+    fn new(name: impl Into<String>, kind: SpecialNodeKind, i_u: u32) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            permissions: DEFAULT_SPECIAL_PERMISSIONS,
+            i_u,
+            uid: 0,
+            gid: 0,
+            xattrs: Vec::new(),
+            extended: false,
+            data_layout: InodeDataLayout::FlatPlain,
+            size: 0,
+            trailing_bytes: Vec::new(),
+        }
+    }
+
+    /// Creates a character device node with the given Linux `(major, minor)` device numbers.
+    pub fn char_dev(name: impl Into<String>, major: u32, minor: u32) -> Self {
+        Self::new(name, SpecialNodeKind::CharDev, encode_rdev(major, minor))
+    }
+
+    /// Creates a block device node with the given Linux `(major, minor)` device numbers.
+    pub fn block_dev(name: impl Into<String>, major: u32, minor: u32) -> Self {
+        Self::new(name, SpecialNodeKind::BlockDev, encode_rdev(major, minor))
+    }
+
+    /// Creates a FIFO (named pipe) node.
+    pub fn fifo(name: impl Into<String>) -> Self {
+        Self::new(name, SpecialNodeKind::Fifo, 0)
+    }
+
+    /// Creates a Unix domain socket node.
+    pub fn socket(name: impl Into<String>) -> Self {
+        Self::new(name, SpecialNodeKind::Socket, 0)
+    }
+
+    /// Returns the entry name of this node.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Sets the permission bits (lower 12 bits of the POSIX mode, `0..=0o7777`).
+    pub fn permissions(mut self, permissions: u16) -> Self {
+        assert_eq!(
+            permissions & !PERMISSION_MASK,
+            0,
+            "permissions {permissions:#o} must not include file type bits"
+        );
+        self.permissions = permissions;
+        self
+    }
+
+    /// Sets the owner UID. Values above `u16::MAX` require [`Self::extended`].
+    pub fn uid(mut self, uid: u32) -> Self {
+        self.uid = uid;
+        self
+    }
+
+    /// Sets the owner GID. Values above `u16::MAX` require [`Self::extended`].
+    pub fn gid(mut self, gid: u32) -> Self {
+        self.gid = gid;
+        self
+    }
+
+    /// Appends an inline extended attribute using a built-in EROFS namespace prefix (`user.`,
+    /// `system.posix_acl_access`, `system.posix_acl_default`, `trusted.`, or `security.`).
+    pub fn xattr(mut self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
+        self.xattrs.push((name.into(), value.into()));
+        self
+    }
+
+    /// Emits a 64-byte extended inode instead of a 32-byte compact inode.
+    pub fn extended(mut self) -> Self {
+        self.extended = true;
+        self
+    }
+
+    /// Overrides the on-disk inode data layout bits (for testing malformed or edge-case images).
+    pub fn data_layout(mut self, data_layout: InodeDataLayout) -> Self {
+        self.data_layout = data_layout;
+        self
+    }
+
+    /// Overrides the on-disk inode size field. Values above `u32::MAX` require [`Self::extended`].
+    pub fn size(mut self, size: u64) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Overrides the raw 32-bit `i_u` field directly.
+    pub fn raw_i_u(mut self, i_u: u32) -> Self {
+        self.i_u = i_u;
+        self
+    }
+
+    /// Appends raw bytes immediately after the inode and any inline extended attributes.
+    pub fn trailing_bytes(mut self, trailing_bytes: impl Into<Vec<u8>>) -> Self {
+        self.trailing_bytes = trailing_bytes.into();
+        self
+    }
+}
 
 /// A node in the tree to be serialized.
 #[derive(Debug, Clone)]
@@ -22,6 +195,8 @@ pub enum SerializerNode {
     File { name: String, data: Vec<u8> },
     /// A symlink pointing to a target.
     Symlink { name: String, target: Vec<u8> },
+    /// A POSIX special file (character device, block device, FIFO, or socket).
+    Special(SpecialNode),
 }
 
 impl SerializerNode {
@@ -30,22 +205,69 @@ impl SerializerNode {
             Self::Directory { name, .. } => name,
             Self::File { name, .. } => name,
             Self::Symlink { name, .. } => name,
+            Self::Special(special) => special.name(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NodeType {
-    Dir,
-    File,
-    Symlink,
+fn encode_data_layout(layout: InodeDataLayout) -> u16 {
+    match layout {
+        InodeDataLayout::FlatPlain => 0,
+        InodeDataLayout::CompressedFull => 1,
+        InodeDataLayout::FlatInline => 2,
+        InodeDataLayout::CompressedCompact => 3,
+    }
+}
+
+fn encode_inline_xattrs(xattrs: &[(Vec<u8>, Vec<u8>)]) -> (u16, Vec<u8>) {
+    if xattrs.is_empty() {
+        return (0, Vec::new());
+    }
+
+    let header = format::XattrInlineBodyHeader {
+        name_filter: LEU32::new(0),
+        shared_count: 0,
+        reserved: [0; 7],
+    };
+    let header_size = std::mem::size_of::<format::XattrInlineBodyHeader>();
+    let mut buf = header.as_bytes().to_vec();
+
+    for (name, value) in xattrs {
+        let (name_index, suffix) = if name == b"system.posix_acl_access" {
+            (2, b"".as_slice())
+        } else if name == b"system.posix_acl_default" {
+            (3, b"".as_slice())
+        } else if let Some(suffix) = name.strip_prefix(b"user.") {
+            (1, suffix)
+        } else if let Some(suffix) = name.strip_prefix(b"trusted.") {
+            (4, suffix)
+        } else if let Some(suffix) = name.strip_prefix(b"security.") {
+            (6, suffix)
+        } else {
+            panic!(
+                "unsupported xattr prefix in {:?}; expected a built-in EROFS prefix",
+                String::from_utf8_lossy(name)
+            );
+        };
+        let name_len = u8::try_from(suffix.len()).expect("xattr name suffix exceeds u8::MAX");
+        let value_size = u16::try_from(value.len()).expect("xattr value exceeds u16::MAX");
+        let entry = format::XattrEntry { name_len, name_index, value_size: LEU16::new(value_size) };
+        buf.extend_from_slice(entry.as_bytes());
+        buf.extend_from_slice(suffix);
+        buf.extend_from_slice(value);
+        buf.resize(buf.len().next_multiple_of(4), 0);
+    }
+
+    let xattr_icount = u16::try_from((buf.len() - header_size) / 4 + 1)
+        .expect("inline xattr region exceeds xattr_icount range");
+    (xattr_icount, buf)
 }
 
 struct FlatNode {
     nid: u64,
     inode_offset: usize,
     is_inline: bool,
-    node_type: NodeType,
+    file_type: FileType,
     contents: FlatNodeContents,
     data_block: u32,
     size: u64,
@@ -53,8 +275,8 @@ struct FlatNode {
 
 enum FlatNodeContents {
     Directory {
-        // (name, node_index, node_type)
-        entries: Vec<(String, usize, NodeType)>,
+        // (name, node_index, file_type)
+        entries: Vec<(String, usize, FileType)>,
         blocks: Vec<[u8; BLOCK_SIZE]>,
     },
     File {
@@ -62,6 +284,11 @@ enum FlatNodeContents {
     },
     Symlink {
         target: Vec<u8>,
+    },
+    Special {
+        spec: SpecialNode,
+        xattr_icount: u16,
+        xattr_bytes: Vec<u8>,
     },
 }
 
@@ -73,20 +300,20 @@ fn add_node(node: &SerializerNode, nodes: &mut Vec<FlatNode>, parent_idx: usize)
                 nid: 0,
                 inode_offset: 0,
                 is_inline: false,
-                node_type: NodeType::Dir,
+                file_type: FileType::Dir,
                 contents: FlatNodeContents::Directory { entries: Vec::new(), blocks: Vec::new() },
                 data_block: 0,
                 size: 0,
             });
 
             let mut child_entries = Vec::new();
-            child_entries.push((".".to_string(), idx, NodeType::Dir));
-            child_entries.push(("..".to_string(), parent_idx, NodeType::Dir));
+            child_entries.push((".".to_string(), idx, FileType::Dir));
+            child_entries.push(("..".to_string(), parent_idx, FileType::Dir));
 
             for child in entries {
                 let child_name = child.name().to_string();
                 let child_idx = add_node(child, nodes, idx);
-                let child_type = nodes[child_idx].node_type;
+                let child_type = nodes[child_idx].file_type;
                 child_entries.push((child_name, child_idx, child_type));
             }
 
@@ -99,7 +326,7 @@ fn add_node(node: &SerializerNode, nodes: &mut Vec<FlatNode>, parent_idx: usize)
                 nid: 0,
                 inode_offset: 0,
                 is_inline: false,
-                node_type: NodeType::File,
+                file_type: FileType::RegFile,
                 contents: FlatNodeContents::File { data: data.clone() },
                 data_block: 0,
                 size: 0,
@@ -110,10 +337,26 @@ fn add_node(node: &SerializerNode, nodes: &mut Vec<FlatNode>, parent_idx: usize)
                 nid: 0,
                 inode_offset: 0,
                 is_inline: false,
-                node_type: NodeType::Symlink,
+                file_type: FileType::Symlink,
                 contents: FlatNodeContents::Symlink { target: target.clone() },
                 data_block: 0,
                 size: 0,
+            });
+        }
+        SerializerNode::Special(spec) => {
+            let (xattr_icount, xattr_bytes) = encode_inline_xattrs(&spec.xattrs);
+            nodes.push(FlatNode {
+                nid: 0,
+                inode_offset: 0,
+                is_inline: false,
+                file_type: spec.kind.file_type(),
+                contents: FlatNodeContents::Special {
+                    spec: spec.clone(),
+                    xattr_icount,
+                    xattr_bytes,
+                },
+                data_block: 0,
+                size: spec.size,
             });
         }
     }
@@ -121,7 +364,7 @@ fn add_node(node: &SerializerNode, nodes: &mut Vec<FlatNode>, parent_idx: usize)
 }
 
 fn pack_directory_blocks(
-    entries: &[(String, usize, NodeType)],
+    entries: &[(String, usize, FileType)],
     nodes: &[FlatNode],
 ) -> Vec<[u8; BLOCK_SIZE]> {
     let mut blocks = Vec::new();
@@ -146,16 +389,11 @@ fn pack_directory_blocks(
         let mut dirents = Vec::with_capacity(slice.len());
         let mut name_bytes = Vec::with_capacity(names_len);
 
-        for (name, target_idx, node_type) in slice {
-            let file_type = match node_type {
-                NodeType::Dir => FileType::Dir as u8,
-                NodeType::File => FileType::RegFile as u8,
-                NodeType::Symlink => FileType::Symlink as u8,
-            };
+        for (name, target_idx, file_type) in slice {
             dirents.push(format::Dirent {
                 nid: LEU64::new(nodes[*target_idx].nid),
                 nameoff: LEU16::new(current_nameoff),
-                file_type,
+                file_type: *file_type as u8,
                 reserved: 0,
             });
             name_bytes.extend_from_slice(name.as_bytes());
@@ -172,8 +410,37 @@ fn pack_directory_blocks(
     blocks
 }
 
-/// Serialize a directory tree into an EROFS image using compact inodes (`FlatInline` for files
-/// with tails that fit within a metadata block, and `FlatPlain` otherwise).
+struct ResolvedInodeFields {
+    extended: bool,
+    data_layout: InodeDataLayout,
+    mode: u16,
+    link_count: u32,
+    i_u: u32,
+    uid: u32,
+    gid: u32,
+    xattr_icount: u16,
+}
+
+impl Default for ResolvedInodeFields {
+    fn default() -> Self {
+        Self {
+            extended: false,
+            data_layout: InodeDataLayout::FlatPlain,
+            mode: 0,
+            link_count: 1,
+            i_u: 0,
+            uid: 100,
+            gid: 200,
+            xattr_icount: 0,
+        }
+    }
+}
+
+/// Serialize a directory tree into an EROFS image.
+///
+/// Directories, files, and symlinks are emitted as compact inodes (`FlatInline` when a file's tail
+/// fits within a metadata block, and `FlatPlain` otherwise). [`SpecialNode`] entries can also emit
+/// extended inodes, inline extended attributes, ownership overrides, and metadata overrides.
 pub fn serialize(root_entries: &[SerializerNode]) -> Vec<u8> {
     let mut nodes = Vec::<FlatNode>::new();
 
@@ -182,20 +449,20 @@ pub fn serialize(root_entries: &[SerializerNode]) -> Vec<u8> {
         nid: 0,
         inode_offset: 0,
         is_inline: false,
-        node_type: NodeType::Dir,
+        file_type: FileType::Dir,
         contents: FlatNodeContents::Directory { entries: Vec::new(), blocks: Vec::new() },
         data_block: 0,
         size: 0,
     });
 
     let mut root_child_entries = Vec::new();
-    root_child_entries.push((".".to_string(), 0, NodeType::Dir));
-    root_child_entries.push(("..".to_string(), 0, NodeType::Dir));
+    root_child_entries.push((".".to_string(), 0, FileType::Dir));
+    root_child_entries.push(("..".to_string(), 0, FileType::Dir));
 
     for child in root_entries {
         let child_name = child.name().to_string();
         let child_idx = add_node(child, &mut nodes, 0);
-        let child_type = nodes[child_idx].node_type;
+        let child_type = nodes[child_idx].file_type;
         root_child_entries.push((child_name, child_idx, child_type));
     }
 
@@ -205,23 +472,31 @@ pub fn serialize(root_entries: &[SerializerNode]) -> Vec<u8> {
 
     // 1. Assign metadata offsets and NIDs in the metadata zone (starting at block 1 = byte 4096).
     // Files with a non-zero tail <= 4064 bytes use FlatInline so their tail sits immediately after
-    // their 32-byte InodeCompact within the same 4096-byte metadata block.
+    // their 32-byte InodeCompact within the same 4096-byte metadata block. Special nodes may also
+    // use 64-byte extended inodes, inline extended attributes, and trailing bytes.
     let meta_base = BLOCK_SIZE;
     let mut current_meta_offset = meta_base;
     for node in &mut nodes {
-        let inline_tail_len = match &node.contents {
+        let required_meta_bytes = match &node.contents {
             FlatNodeContents::File { data } => {
                 let tail_len = data.len() % BLOCK_SIZE;
                 if tail_len > 0 && tail_len <= MAX_INLINE_TAIL_LEN {
                     node.is_inline = true;
-                    tail_len
+                    INODE_SIZE + tail_len
                 } else {
-                    0
+                    INODE_SIZE
                 }
             }
-            _ => 0,
+            FlatNodeContents::Special { spec, xattr_bytes, .. } => {
+                let inode_bytes = if spec.extended { EXTENDED_INODE_SIZE } else { INODE_SIZE };
+                inode_bytes + xattr_bytes.len() + spec.trailing_bytes.len()
+            }
+            FlatNodeContents::Directory { .. } | FlatNodeContents::Symlink { .. } => INODE_SIZE,
         };
-        let required_meta_bytes = INODE_SIZE + inline_tail_len;
+        assert!(
+            required_meta_bytes <= BLOCK_SIZE,
+            "node metadata ({required_meta_bytes} bytes) exceeds {BLOCK_SIZE}-byte block size"
+        );
         if (current_meta_offset % BLOCK_SIZE) + required_meta_bytes > BLOCK_SIZE {
             current_meta_offset = current_meta_offset.next_multiple_of(BLOCK_SIZE);
         }
@@ -250,7 +525,7 @@ pub fn serialize(root_entries: &[SerializerNode]) -> Vec<u8> {
 
     for node in &mut nodes {
         match &node.contents {
-            FlatNodeContents::Directory { .. } => {}
+            FlatNodeContents::Directory { .. } | FlatNodeContents::Special { .. } => {}
             FlatNodeContents::File { data } => {
                 let len = data.len() as u64;
                 node.size = len;
@@ -292,7 +567,7 @@ pub fn serialize(root_entries: &[SerializerNode]) -> Vec<u8> {
         sb_ext_slots: 0,
         root_nid: LEU16::new(0),
         inode_count: LEU64::new(nodes.len() as u64),
-        epoch: LEU64::new(1700000000),
+        epoch: LEU64::new(DEFAULT_EPOCH_SECS),
         fixed_nsec: LEU32::new(0),
         blocks: LEU32::new(total_blocks),
         meta_block_addr: LEU32::new(1),
@@ -309,48 +584,103 @@ pub fn serialize(root_entries: &[SerializerNode]) -> Vec<u8> {
     image[sb_offset..sb_offset + std::mem::size_of::<format::SuperBlock>()]
         .copy_from_slice(sb.as_bytes());
 
-    // 4. Write Inodes (and inline tails) + Data Blocks
-    for i in 0..nodes.len() {
-        let mode = match nodes[i].node_type {
-            NodeType::Dir => 0o040000 | 0o755,     // S_IFDIR | rwxr-xr-x
-            NodeType::File => 0o100000 | 0o644,    // S_IFREG | rw-r--r--
-            NodeType::Symlink => 0o120000 | 0o777, // S_IFLNK | rwxrwxrwx
+    // 4. Write Inodes (and inline tails / xattrs / trailing bytes) + Data Blocks
+    for node in &nodes {
+        let fields = match &node.contents {
+            FlatNodeContents::Directory { .. } => ResolvedInodeFields {
+                mode: S_IFDIR as u16 | 0o755,
+                link_count: 2,
+                i_u: node.data_block,
+                ..Default::default()
+            },
+            FlatNodeContents::File { .. } => ResolvedInodeFields {
+                data_layout: if node.is_inline {
+                    InodeDataLayout::FlatInline
+                } else {
+                    InodeDataLayout::FlatPlain
+                },
+                mode: S_IFREG as u16 | 0o644,
+                i_u: node.data_block,
+                ..Default::default()
+            },
+            FlatNodeContents::Symlink { .. } => ResolvedInodeFields {
+                mode: S_IFLNK as u16 | 0o777,
+                i_u: node.data_block,
+                ..Default::default()
+            },
+            FlatNodeContents::Special { spec, xattr_icount, .. } => ResolvedInodeFields {
+                extended: spec.extended,
+                data_layout: spec.data_layout,
+                mode: spec.kind.mode_bits() | spec.permissions,
+                link_count: 1,
+                i_u: spec.i_u,
+                uid: spec.uid,
+                gid: spec.gid,
+                xattr_icount: *xattr_icount,
+            },
         };
 
-        let link_count = if nodes[i].node_type == NodeType::Dir { 2 } else { 1 };
-        let i_u = nodes[i].data_block.to_le_bytes();
-        // Compact (0) | FlatPlain (0 << 1 = 0) or FlatInline (2 << 1 = 4)
-        let inode_format = if nodes[i].is_inline { 4u16 } else { 0u16 };
-
-        let inode = format::InodeCompact {
-            format: LEU16::new(inode_format),
-            xattr_icount: LEU16::new(0),
-            mode: LEU16::new(mode),
-            link_count: LEU16::new(link_count),
-            size: LEU32::new(nodes[i].size as u32),
-            reserved_1: [0; 4],
-            i_u,
-            ino: LEU32::new(nodes[i].nid as u32),
-            uid: LEU16::new(100),
-            gid: LEU16::new(200),
-            reserved_2: [0; 4],
+        let inode_offset = node.inode_offset;
+        let format_bits =
+            u16::from(fields.extended) | (encode_data_layout(fields.data_layout) << 1);
+        let inode_bytes = if fields.extended {
+            let inode = format::InodeExtended {
+                format: LEU16::new(format_bits),
+                xattr_icount: LEU16::new(fields.xattr_icount),
+                mode: LEU16::new(fields.mode),
+                reserved_1: [0; 2],
+                size: LEU64::new(node.size),
+                i_u: fields.i_u.to_le_bytes(),
+                ino: LEU32::new(node.nid as u32),
+                uid: LEU32::new(fields.uid),
+                gid: LEU32::new(fields.gid),
+                mtime: LEU64::new(DEFAULT_EPOCH_SECS),
+                mtime_ns: LEU32::new(0),
+                link_count: LEU32::new(fields.link_count),
+                reserved_2: [0; 16],
+            };
+            image[inode_offset..inode_offset + EXTENDED_INODE_SIZE]
+                .copy_from_slice(inode.as_bytes());
+            EXTENDED_INODE_SIZE
+        } else {
+            let size = u32::try_from(node.size)
+                .expect("compact inode size exceeds u32::MAX; use SpecialNode::extended()");
+            let uid = u16::try_from(fields.uid)
+                .expect("compact inode uid exceeds u16::MAX; use SpecialNode::extended()");
+            let gid = u16::try_from(fields.gid)
+                .expect("compact inode gid exceeds u16::MAX; use SpecialNode::extended()");
+            let link_count =
+                u16::try_from(fields.link_count).expect("compact link_count exceeds u16::MAX");
+            let inode = format::InodeCompact {
+                format: LEU16::new(format_bits),
+                xattr_icount: LEU16::new(fields.xattr_icount),
+                mode: LEU16::new(fields.mode),
+                link_count: LEU16::new(link_count),
+                size: LEU32::new(size),
+                reserved_1: [0; 4],
+                i_u: fields.i_u.to_le_bytes(),
+                ino: LEU32::new(node.nid as u32),
+                uid: LEU16::new(uid),
+                gid: LEU16::new(gid),
+                reserved_2: [0; 4],
+            };
+            image[inode_offset..inode_offset + INODE_SIZE].copy_from_slice(inode.as_bytes());
+            INODE_SIZE
         };
-        let inode_offset = nodes[i].inode_offset;
-        image[inode_offset..inode_offset + INODE_SIZE].copy_from_slice(inode.as_bytes());
 
-        match &nodes[i].contents {
+        match &node.contents {
             FlatNodeContents::Directory { blocks, .. } => {
-                let offset = nodes[i].data_block as usize * BLOCK_SIZE;
+                let offset = node.data_block as usize * BLOCK_SIZE;
                 for (b_idx, block) in blocks.iter().enumerate() {
                     let block_offset = offset + b_idx * BLOCK_SIZE;
                     image[block_offset..block_offset + BLOCK_SIZE].copy_from_slice(block);
                 }
             }
             FlatNodeContents::File { data } => {
-                if nodes[i].is_inline {
+                if node.is_inline {
                     let full_blocks_len = (data.len() / BLOCK_SIZE) * BLOCK_SIZE;
                     if full_blocks_len > 0 {
-                        let offset = nodes[i].data_block as usize * BLOCK_SIZE;
+                        let offset = node.data_block as usize * BLOCK_SIZE;
                         image[offset..offset + full_blocks_len]
                             .copy_from_slice(&data[..full_blocks_len]);
                     }
@@ -358,14 +688,26 @@ pub fn serialize(root_entries: &[SerializerNode]) -> Vec<u8> {
                     image[inode_offset + INODE_SIZE..inode_offset + INODE_SIZE + tail.len()]
                         .copy_from_slice(tail);
                 } else if !data.is_empty() {
-                    let offset = nodes[i].data_block as usize * BLOCK_SIZE;
+                    let offset = node.data_block as usize * BLOCK_SIZE;
                     image[offset..offset + data.len()].copy_from_slice(data);
                 }
             }
             FlatNodeContents::Symlink { target } => {
                 if !target.is_empty() {
-                    let offset = nodes[i].data_block as usize * BLOCK_SIZE;
+                    let offset = node.data_block as usize * BLOCK_SIZE;
                     image[offset..offset + target.len()].copy_from_slice(target);
+                }
+            }
+            FlatNodeContents::Special { spec, xattr_bytes, .. } => {
+                let xattr_start = inode_offset + inode_bytes;
+                if !xattr_bytes.is_empty() {
+                    image[xattr_start..xattr_start + xattr_bytes.len()]
+                        .copy_from_slice(xattr_bytes);
+                }
+                let trailing_start = xattr_start + xattr_bytes.len();
+                if !spec.trailing_bytes.is_empty() {
+                    image[trailing_start..trailing_start + spec.trailing_bytes.len()]
+                        .copy_from_slice(&spec.trailing_bytes);
                 }
             }
         }
@@ -378,7 +720,7 @@ pub fn serialize(root_entries: &[SerializerNode]) -> Vec<u8> {
 mod tests {
     use super::*;
     use erofs::readers::VecReader;
-    use erofs::{ErofsFilesystem, InodeDataLayout, Node};
+    use erofs::{ErofsFilesystem, Node};
     use std::sync::Arc;
 
     fn patterned_bytes(seed: usize, len: usize) -> Vec<u8> {
@@ -453,6 +795,30 @@ mod tests {
                     assert_eq!(actual_child_symlink.size(), target.len() as u64);
                     let actual_target = fs.read_symlink(&actual_child_symlink).unwrap();
                     assert_eq!(&actual_target, target);
+                }
+                SerializerNode::Special(spec) => {
+                    assert_eq!(actual_entry.file_type, spec.kind.file_type());
+                    assert_eq!(child_node.mode(), spec.kind.mode_bits() | spec.permissions);
+                    assert_eq!(child_node.uid(), spec.uid);
+                    assert_eq!(child_node.gid(), spec.gid);
+                    assert_eq!(child_node.size(), 0);
+                    assert_eq!(child_node.storage_size(BLOCK_SIZE as u64), 0);
+                    assert_eq!(child_node.data_layout(), spec.data_layout);
+                    let expected_rdev = match spec.kind {
+                        SpecialNodeKind::CharDev | SpecialNodeKind::BlockDev => u64::from(spec.i_u),
+                        SpecialNodeKind::Fifo | SpecialNodeKind::Socket => 0,
+                    };
+                    assert_eq!(child_node.rdev(), expected_rdev);
+
+                    let mut actual_xattrs = fs.list_xattrs(&child_node).unwrap();
+                    actual_xattrs.sort();
+                    let mut expected_names: Vec<Vec<u8>> =
+                        spec.xattrs.iter().map(|(k, _)| k.clone()).collect();
+                    expected_names.sort();
+                    assert_eq!(actual_xattrs, expected_names);
+                    for (name, value) in &spec.xattrs {
+                        assert_eq!(fs.get_xattr(&child_node, name).unwrap().as_ref(), Some(value));
+                    }
                 }
             }
         }
@@ -655,5 +1021,227 @@ mod tests {
                 < first_file.blkaddr_offset(BLOCK_SIZE as u64, 0).unwrap(),
             "all directory blocks must be placed before file data blocks"
         );
+    }
+
+    #[fuchsia::test]
+    fn test_special_nodes_and_xattrs() {
+        let tree = vec![
+            SerializerNode::Special(
+                SpecialNode::char_dev("chr_compact", 0x105, 0x12345)
+                    .permissions(0o660)
+                    .uid(100)
+                    .gid(200)
+                    .size(4096)
+                    .xattr(b"user.tag", b"dev")
+                    .xattr(b"security.selinux", b"u:object_r:null_device:s0")
+                    .xattr(b"trusted.meta", b"v1")
+                    .xattr(b"system.posix_acl_access", b"acl-a")
+                    .xattr(b"system.posix_acl_default", b"acl-d"),
+            ),
+            SerializerNode::Special(
+                SpecialNode::block_dev("blk_extended", 8, 0x201)
+                    .permissions(0o600)
+                    .uid(100_000)
+                    .gid(200_000)
+                    .extended()
+                    .data_layout(InodeDataLayout::CompressedFull)
+                    .size(u64::MAX)
+                    .trailing_bytes(vec![0, 0, 0, 0, 0, 0, 0xff]),
+            ),
+            SerializerNode::Special(
+                SpecialNode::fifo("fifo_compact")
+                    .permissions(0o644)
+                    .raw_i_u(0xdead_beef)
+                    .data_layout(InodeDataLayout::CompressedCompact)
+                    .size(u32::MAX as u64),
+            ),
+            SerializerNode::Special(
+                SpecialNode::socket("sock_extended")
+                    .permissions(0o755)
+                    .extended()
+                    .raw_i_u(0xcafe_babe)
+                    .size(u64::MAX)
+                    .xattr(b"user.sock", b"ok"),
+            ),
+            SerializerNode::Special(SpecialNode::socket("sock_default")),
+        ];
+
+        let image = serialize(&tree);
+        let fs = ErofsFilesystem::new(Arc::new(VecReader::new(image.clone()))).unwrap();
+        let root = fs.root_node();
+        assert_dir_recursive(&fs, &tree, &root, root.nid());
+
+        // Verify compact and extended special nodes share the default epoch timestamp and decode
+        // concrete Linux `new_encode_dev` device numbers.
+        let chr = fs.lookup(&root, "chr_compact").unwrap().unwrap();
+        assert_eq!(chr.rdev(), 0x1231_0545);
+        assert_eq!(chr.mtime_ns(), DEFAULT_EPOCH_SECS * 1_000_000_000);
+
+        // Verify the extended block device's on-disk raw size, format, and trailing byte offset.
+        let blk = fs.lookup(&root, "blk_extended").unwrap().unwrap();
+        let blk_offset = BLOCK_SIZE + blk.nid() as usize * INODE_SIZE;
+        assert_eq!(image[blk_offset + EXTENDED_INODE_SIZE + 6], 0xff);
+        assert_eq!(
+            u64::from_le_bytes(image[blk_offset + 8..blk_offset + 16].try_into().unwrap()),
+            u64::MAX
+        );
+        assert_eq!(blk.rdev(), 0x0020_0801);
+        assert_eq!(blk.mtime_ns(), DEFAULT_EPOCH_SECS * 1_000_000_000);
+        assert!(blk.compression_header().is_none());
+
+        // Verify raw size and i_u were written on disk for the FIFO even though rdev() decodes to 0.
+        let fifo = fs.lookup(&root, "fifo_compact").unwrap().unwrap();
+        let fifo_offset = BLOCK_SIZE + fifo.nid() as usize * INODE_SIZE;
+        assert_eq!(
+            u32::from_le_bytes(image[fifo_offset + 8..fifo_offset + 12].try_into().unwrap()),
+            u32::MAX
+        );
+        assert_eq!(
+            u32::from_le_bytes(image[fifo_offset + 16..fifo_offset + 20].try_into().unwrap()),
+            0xdead_beef
+        );
+        assert_eq!(fifo.rdev(), 0);
+
+        // Verify a default socket without raw_i_u writes zero on disk.
+        let sock_default = fs.lookup(&root, "sock_default").unwrap().unwrap();
+        let sock_default_offset = BLOCK_SIZE + sock_default.nid() as usize * INODE_SIZE;
+        assert_eq!(
+            u32::from_le_bytes(
+                image[sock_default_offset + 16..sock_default_offset + 20].try_into().unwrap()
+            ),
+            0
+        );
+        assert_eq!(sock_default.rdev(), 0);
+    }
+
+    #[fuchsia::test]
+    fn test_special_node_metadata_block_rollover() {
+        // Fill most of the first metadata block with an extended special node and large trailing
+        // bytes so the next special node must advance to the second metadata block without
+        // straddling the 4096-byte boundary.
+        let big_trailing = vec![0xab; 2000];
+        let tree = vec![
+            SerializerNode::Special(
+                SpecialNode::char_dev("first", 1, 3).extended().trailing_bytes(big_trailing),
+            ),
+            SerializerNode::Special(
+                SpecialNode::char_dev("second", 1, 5)
+                    .extended()
+                    .xattr(b"user.pad", vec![b'z'; 2000]),
+            ),
+        ];
+
+        let image = serialize(&tree);
+        let fs = ErofsFilesystem::new(Arc::new(VecReader::new(image))).unwrap();
+        let root = fs.root_node();
+        assert_dir_recursive(&fs, &tree, &root, root.nid());
+
+        let first = fs.lookup(&root, "first").unwrap().unwrap();
+        let second = fs.lookup(&root, "second").unwrap().unwrap();
+        let second_offset = BLOCK_SIZE + second.nid() as usize * INODE_SIZE;
+        assert!(second.nid() > first.nid());
+        assert_eq!(second_offset % BLOCK_SIZE, 0);
+    }
+
+    #[fuchsia::test]
+    fn test_compact_special_node_xattrs_and_trailing_bytes() {
+        let xattrs = vec![
+            (b"user.tag".to_vec(), b"compact".to_vec()),
+            (b"security.selinux".to_vec(), b"u:object_r:null_device:s0".to_vec()),
+        ];
+        let trailing = b"\xde\xad\xbe\xef\x42".to_vec();
+        let (_, encoded_xattrs) = encode_inline_xattrs(&xattrs);
+
+        let tree = vec![SerializerNode::Special(
+            SpecialNode::char_dev("chr_xattr_trailing", 1, 3)
+                .xattr(b"user.tag", b"compact")
+                .xattr(b"security.selinux", b"u:object_r:null_device:s0")
+                .trailing_bytes(trailing.clone()),
+        )];
+
+        let image = serialize(&tree);
+        let fs = ErofsFilesystem::new(Arc::new(VecReader::new(image.clone()))).unwrap();
+        let root = fs.root_node();
+        assert_dir_recursive(&fs, &tree, &root, root.nid());
+
+        let node = fs.lookup(&root, "chr_xattr_trailing").unwrap().unwrap();
+        let mut actual_xattrs = fs.list_xattrs(&node).unwrap();
+        actual_xattrs.sort();
+        assert_eq!(actual_xattrs, vec![b"security.selinux".to_vec(), b"user.tag".to_vec()]);
+        assert_eq!(
+            fs.get_xattr(&node, b"user.tag").unwrap().as_deref(),
+            Some(b"compact".as_slice())
+        );
+        assert_eq!(
+            fs.get_xattr(&node, b"security.selinux").unwrap().as_deref(),
+            Some(b"u:object_r:null_device:s0".as_slice())
+        );
+
+        let compact_offset = BLOCK_SIZE + node.nid() as usize * INODE_SIZE;
+        let trailing_offset = compact_offset + INODE_SIZE + encoded_xattrs.len();
+        assert_eq!(&image[trailing_offset..trailing_offset + trailing.len()], trailing.as_slice());
+    }
+
+    #[test]
+    #[should_panic(expected = "compact inode size exceeds u32::MAX")]
+    fn test_compact_special_node_rejects_large_size() {
+        let _ = serialize(&[SerializerNode::Special(SpecialNode::fifo("f").size(u64::MAX))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "compact inode uid exceeds u16::MAX")]
+    fn test_compact_special_node_rejects_large_uid() {
+        let _ = serialize(&[SerializerNode::Special(SpecialNode::fifo("f").uid(u32::MAX))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "must not include file type bits")]
+    fn test_special_node_rejects_file_type_in_permissions() {
+        let _ = SpecialNode::fifo("f").permissions(S_IFIFO as u16 | 0o644);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported xattr prefix")]
+    fn test_special_node_rejects_unknown_xattr_prefix() {
+        let _ = serialize(&[SerializerNode::Special(
+            SpecialNode::fifo("f").xattr(b"custom.foo", b"bar"),
+        )]);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported xattr prefix")]
+    fn test_special_node_rejects_posix_acl_access_with_suffix() {
+        let _ = serialize(&[SerializerNode::Special(
+            SpecialNode::fifo("f").xattr(b"system.posix_acl_access_extra", b"bar"),
+        )]);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported xattr prefix")]
+    fn test_special_node_rejects_posix_acl_default_with_suffix() {
+        let _ = serialize(&[SerializerNode::Special(
+            SpecialNode::fifo("f").xattr(b"system.posix_acl_default_extra", b"bar"),
+        )]);
+    }
+
+    #[fuchsia::test]
+    fn test_encode_rdev() {
+        assert_eq!(encode_rdev(0, 0), 0);
+        assert_eq!(encode_rdev(1, 3), 0x0000_0103);
+        assert_eq!(encode_rdev(8, 0x201), 0x0020_0801);
+        assert_eq!(encode_rdev(0x105, 0x12345), 0x1231_0545);
+        assert_eq!(encode_rdev(0xfff, 0xfffff), 0xffff_ffff);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds 12-bit new_encode_dev limit")]
+    fn test_encode_rdev_rejects_large_major() {
+        let _ = encode_rdev(0x1000, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds 20-bit new_encode_dev limit")]
+    fn test_encode_rdev_rejects_large_minor() {
+        let _ = encode_rdev(0, 0x10_0000);
     }
 }
