@@ -137,7 +137,7 @@
      <!-- rust-analyzer, used for rust editor support -->
      <!-- mac platforms added to support CIPD tagging -->
      <package name="fuchsia/third_party/rust-analyzer/${platform}"
-              version="git_revision:271bcc0ad9d89541511fbd9288e8a613b53bafc5"
+              version="git_revision:5964147a21552c9ac2d67144e90ec8af8c068829"
               platforms="linux-amd64,mac-amd64"
               path="prebuilt/third_party/rust-analyzer"/>
 
