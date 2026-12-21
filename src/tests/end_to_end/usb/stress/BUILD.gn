@@ -743,7 +743,13 @@ if (is_host) {
 
 group("zero_function_stress_test") {
   testonly = true
-  public_deps = [ "zero_function:tests($host_toolchain)" ]
+  public_deps = [ "zero_function:zero_function_stress_test($host_toolchain)" ]
+}
+
+group("zero_function_interrupt_stress_test") {
+  testonly = true
+  public_deps =
+      [ "zero_function:zero_function_interrupt_stress_test($host_toolchain)" ]
 }
 
 group("soak_tests") {

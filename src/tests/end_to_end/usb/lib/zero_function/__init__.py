@@ -14,6 +14,7 @@ from .zero_function import (
     EndpointInfo,
     LoopbackDevice,
     ZeroFunctionBaseTest,
+    build_interrupt_sg_spec,
     find_zero_function_device_node,
     wait_for_zero_function,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "USB_ZERO_VID",
     "UsbTestController",
     "ZeroFunctionBaseTest",
+    "build_interrupt_sg_spec",
     "find_zero_function_device_node",
     "wait_for_zero_function",
 ]

@@ -847,6 +847,89 @@ class LoopbackDeviceInterruptTest(unittest.TestCase):
             self.assertEqual(dev.ep_intr_out.bEndpointAddress, 0x03)
             self.assertEqual(dev.ep_intr_in.bEndpointAddress, 0x83)
 
+    def test_build_interrupt_sg_spec(self) -> None:
+        out_regions, in_regions, lengths = zf_mod.build_interrupt_sg_spec(512)
+        self.assertEqual(sum(size for _off, size in out_regions), 1024)
+        self.assertEqual(sum(size for _off, size in in_regions), 1024)
+        self.assertEqual(lengths, (1024, 639, 256, 1))
+
+    def test_scatter_gather_session_success_and_reset_error(self) -> None:
+        backend = mock.MagicMock(spec=USBTestIoctlBackend)
+        dev = zf_mod.LoopbackDevice(
+            backend,
+            ep_out=0x01,
+            ep_in=0x81,
+            mps=512,
+            ep_intr_out=0x02,
+            ep_intr_in=0x82,
+            intr_mps=512,
+        )
+        out_r, in_r, _lengths = zf_mod.build_interrupt_sg_spec(512)
+        with (
+            mock.patch.object(dev, "configure_scatter_gather") as mock_cfg,
+            mock.patch.object(dev, "reset_scatter_gather") as mock_reset,
+        ):
+            with dev.scatter_gather_session(
+                out_r, in_r, in_short_zlp=True, interrupt=True
+            ):
+                pass
+            mock_cfg.assert_called_once_with(
+                out_r, in_r, in_short_zlp=True, interrupt=True
+            )
+            mock_reset.assert_called_once_with(interrupt=True)
+            backend._clear_halt.assert_not_called()
+
+        # On a passing body, a reset OSError must still propagate.
+        with (
+            mock.patch.object(dev, "configure_scatter_gather"),
+            mock.patch.object(
+                dev,
+                "reset_scatter_gather",
+                side_effect=OSError(errno.EIO, "reset failed"),
+            ),
+        ):
+            with self.assertRaises(OSError):
+                with dev.scatter_gather_session(out_r, in_r, interrupt=True):
+                    pass
+            backend._clear_halt.assert_not_called()
+
+    def test_scatter_gather_session_clears_halts_on_failure(self) -> None:
+        backend = mock.MagicMock(spec=USBTestIoctlBackend)
+        dev = zf_mod.LoopbackDevice(
+            backend,
+            ep_out=0x01,
+            ep_in=0x81,
+            mps=512,
+            ep_intr_out=0x02,
+            ep_intr_in=0x82,
+            intr_mps=512,
+        )
+        out_r, in_r, _lengths = zf_mod.build_interrupt_sg_spec(512)
+        with (
+            mock.patch.object(dev, "configure_scatter_gather"),
+            mock.patch.object(
+                dev,
+                "reset_scatter_gather",
+                side_effect=OSError(errno.EIO, "reset failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with dev.scatter_gather_session(out_r, in_r, interrupt=True):
+                    raise RuntimeError("boom")
+        self.assertEqual(
+            backend._clear_halt.call_args_list,
+            [mock.call(0x02), mock.call(0x82)],
+        )
+
+    def test_get_stress_duration_sec(self) -> None:
+        configs = mock.MagicMock()
+        configs.user_params = {}
+        test_instance = ZeroFunctionBaseTest(configs)
+        self.assertEqual(test_instance.get_stress_duration_sec(), 120.0)
+        self.assertEqual(test_instance.get_stress_duration_sec(45.0), 45.0)
+        test_instance.user_params = {"stress_duration_sec": "30"}
+        self.assertEqual(test_instance.get_stress_duration_sec(), 30.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,7 @@ USB_STRESS_TESTS=(
   cdc_stress_test
   usb_fastboot_loop_test
   zero_function_stress_test
+  zero_function_interrupt_stress_test
 )
 
 ADB_STRESS_TESTS=(
