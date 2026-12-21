@@ -100,6 +100,7 @@ host_go_test(
         "sanitizer_extra_options_test.go",
         "select_test.go",
         "sentinel_test.go",
+        "starnix_linux_executable_test.go",
         "tags_test.go",
         "transformers_test.go",
         "write_file_test.go",

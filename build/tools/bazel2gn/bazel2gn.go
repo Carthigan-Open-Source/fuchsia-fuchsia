@@ -1241,6 +1241,17 @@ func attrUnconditionallyInitializesGNVar(arg *syntax.BinaryExpr) bool {
 	return attrUnconditionallyInitializesGNVarWithConfig(arg, "", nil)
 }
 
+// defaultAttrAssignmentOp returns the GN assignment operator defined for the
+// Bazel attribute `attr` of `bazelRule` by `attrAssignmentOpsByRules` or
+// `bazelAttrToGNAssignmentOps`, and whether one is defined.
+func defaultAttrAssignmentOp(attr, bazelRule string) (string, bool) {
+	if op, ok := attrAssignmentOpsByRules[bazelRule][attr]; ok {
+		return op, true
+	}
+	op, ok := bazelAttrToGNAssignmentOps[attr]
+	return op, ok
+}
+
 func attrUnconditionallyInitializesGNVarWithConfig(arg *syntax.BinaryExpr, bazelRule string, cfg *Config) bool {
 	lhs := arg.X.(*syntax.Ident)
 	if idkFuchsiaSpecificAttrs[lhs.Name] || idkNonFuchsiaSpecificAttrs[lhs.Name] {
@@ -1252,10 +1263,10 @@ func attrUnconditionallyInitializesGNVarWithConfig(arg *syntax.BinaryExpr, bazel
 				return false
 			}
 			// Explicit "=" in rule config overrides default bazelAttrToGNAssignmentOps.
-		} else if op, ok := bazelAttrToGNAssignmentOps[lhs.Name]; ok && op != "=" {
+		} else if op, ok := defaultAttrAssignmentOp(lhs.Name, bazelRule); ok && op != "=" {
 			return false
 		}
-	} else if op, ok := bazelAttrToGNAssignmentOps[lhs.Name]; ok && op != "=" {
+	} else if op, ok := defaultAttrAssignmentOp(lhs.Name, bazelRule); ok && op != "=" {
 		return false
 	}
 	if _, ok := overwrittenRaw(arg); ok {
@@ -1337,7 +1348,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		op, opFound = ruleCfg.AttrAssignmentOps[lhs.Name]
 	}
 	if !opFound {
-		op, opFound = bazelAttrToGNAssignmentOps[lhs.Name]
+		op, opFound = defaultAttrAssignmentOp(lhs.Name, bazelRule)
 	}
 	if !opFound {
 		op = "="
@@ -1417,7 +1428,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		switch attrName {
 		case "visibility":
 			transformers = append(transformers, bazelVisibilityToGN)
-		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "extra_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs", "expect_includes_deps":
+		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "extra_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs", "remove_configs", "expect_includes_deps":
 			transformers = append(transformers, bazelDepToGN)
 		case "files":
 			if bazelRule == "resource_group" || bazelRule == "fuchsia_package_resource_group" {

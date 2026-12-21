@@ -740,6 +740,46 @@ linux_resource("hello_starnix_bin") {
 }
 ```
 
+`starnix_linux_executable()` (from
+`//src/starnix/build:starnix_linux_executable.bzl`) defines both targets of this
+pattern for a C++ executable in one macro. It syncs to GN's
+`starnix_linux_executable()` template (from
+`//src/starnix/build/starnix_linux_executable.gni`), which also defines the
+Linux executable and its `data/tests/<output_name>` resource:
+
+*   It uses the same attribute mappings as `fx_cc_binary()` (such as
+    `build_flags` to `configs +=`), except that `output_name` passes through
+    unchanged and `disable_build_flags` maps to the GN template's
+    `remove_configs`. The GN template is also evaluated in the Fuchsia
+    toolchain, whose default configs lack Linux-only configs (such as
+    `//build/config/linux:default-pie`), so it removes them only from its Linux
+    executable. Like the Bazel macro, the GN template always excludes the
+    `"instrumented"` toolchain tag, so `exclude_toolchain_tags` and
+    `disable_instrumentation` are rejected.
+*   `target_compatible_with` is rejected, because the GN template must be
+    defined in both the Fuchsia and Linux toolchains. Annotate Bazel-only
+    constraints with `# @bazel2gn:skip`. The Bazel macro already excludes
+    riscv64 by itself.
+
+```bzl
+starnix_linux_executable(
+    name = "hello_linux",
+    srcs = ["hello_linux.cc"],
+    disable_build_flags = ["//build/config/linux:default-pie"],
+    output_name = "hello",
+)
+```
+
+is synced to:
+
+```gn
+starnix_linux_executable("hello_linux") {
+  sources = [ "hello_linux.cc" ]
+  remove_configs = [ "//build/config/linux:default-pie" ]
+  output_name = "hello"
+}
+```
+
 #### Tests
 
 While a library is used in both build systems, its tests run in both (see
