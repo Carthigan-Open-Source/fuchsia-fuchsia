@@ -3,22 +3,24 @@ name: update-fuchsia-rust-deps
 description: >
   Audits and updates third-party Rust crate dependencies in
   //third_party/rust_crates with fx rust-3p-outdated and fx update-rustc-
-  third-party, including mandatory default supply-chain security audits,
-  Buganizer tracking bugs, gn.package/Bazel/license metadata updates, OSRB
-  dependency checks, clippy and fx build verification, and multi-repository
-  migrations. Use when upgrading outdated Rust crates or vendoring updated
-  //third_party/rust_crates versions. Don't use for reviewing existing Gerrit
-  dependency CLs (use review-fuchsia-rust-dep-updates) or splitting a finished
-  commit in isolation (use split-fuchsia-rust-dep-updates).
+  third-party, including mandatory default supply-chain security, safety, and
+  temporal/concurrency-bug audits, Buganizer tracking bugs, gn.package/Bazel/
+  license metadata updates, OSRB dependency checks, clippy and fx build
+  verification, and multi-repository migrations. Use when upgrading outdated
+  Rust crates or vendoring updated //third_party/rust_crates versions. Don't
+  use for reviewing existing Gerrit dependency CLs (use review-fuchsia-rust-
+  dep-updates) or splitting a finished commit in isolation (use split-fuchsia-
+  rust-dep-updates).
 ---
 
 # Updating Fuchsia Rust Dependencies
 
 This top-level skill describes the end-to-end workflow for upgrading third-party
 Rust crate dependencies under `third_party/rust_crates/`, auditing every crate
-diff by default for supply-chain security risks, verifying that the tree
-compiles and lints cleanly, gracefully handling out-of-tree or multi-repository
-dependents, and structuring commits for Gerrit code review.
+diff by default for supply-chain security, memory-safety, and temporal or
+concurrency risks, verifying that the tree compiles and lints cleanly,
+gracefully handling out-of-tree or multi-repository dependents, and structuring
+commits for Gerrit code review.
 
 **Note**: Do **not** spawn parallel subagents to update multiple crates or
 switch branches concurrently in a single Fuchsia checkout, and never run more
@@ -234,17 +236,17 @@ Record the returned `<bug_id>` for the commit message `Fixed: <bug_id>` footer.
       `forks/<crate>*` entries in
       `tools/check-licenses/assets/configs/policy_exceptions/` before Step 5.
 
-#### Step 4: Audit crate diffs for supply-chain security risks (Mandatory)
+#### Step 4: Audit crate diffs for supply-chain, safety, and temporal bugs (Mandatory)
 
 You **must** audit and review every added or updated crate for supply-chain
-security implications **by default** on every update; do not wait for the user
-to ask. Perform this audit **right after `cargo update` (Step 3) and before
-running `fx update-rustc-third-party` (Step 5), `fx clippy`, or `fx build`**,
-because `cargo-gnaw`, procedural macros, and Bazel's `cargo_build_script`
-targets execute crate/build-script code on the host.
+security, memory-safety, and temporal or concurrency implications **by default**
+on every update; do not wait for the user to ask. Perform this audit **right
+after `cargo update` (Step 3) and before running `fx update-rustc-third-party`
+(Step 5), `fx clippy`, or `fx build`**, because `cargo-gnaw`, procedural macros,
+and Bazel's `cargo_build_script` targets execute crate/build-script code on the
+host.
 
-Read and follow [supply-chain audit reference](references/supply_chain_audit.md)
-to:
+Read and follow [audit reference](references/supply_chain_audit.md) to:
 
 1.  Fetch `.crate` archives with `cargo fetch` (without compiling), diff each
     added or updated crate from `git diff third_party/rust_crates/Cargo.lock`
@@ -255,18 +257,22 @@ to:
     `/owners` and `trustpub_data` if `repository` or the upstream org changed).
 3.  Review 100% of changed lines in `proc-macro` crates and `build.rs` scripts,
     plus all production source changes (using `rustfmt`-normalized diffs for
-    reformatting commits) for unexplained capabilities/payloads or unsound
-    `unsafe` changes.
-4.  Include a concise per-crate audit summary in your final report, and **stop
-    immediately** before running `fx update-rustc-third-party`, building, or
-    uploading if anything suspicious appears.
+    reformatting commits) for unexplained capabilities/payloads, unsound
+    `unsafe` changes, and newly introduced temporal or concurrency bugs
+    (deadlocks, livelocks, TOCTOU/atomicity races, weakened memory ordering, or
+    async polling/cancellation regressions).
+4.  Include a concise per-crate audit summary in your final report. **Stop
+    immediately** before running `fx update-rustc-third-party`, `fx clippy`, `fx
+    build`, or uploading if anything suspicious appears **or** if you uncover a
+    concrete temporal, concurrency, or soundness regression in the new upstream
+    release (hold off, reset the checkout with `git reset --hard JIRI_HEAD`, and
+    report the finding instead of vendoring or uploading).
 
 #### Step 5: Regenerate vendored crates and build files
 
-Once the Step 4 supply-chain audit passes, run `fx update-rustc-third-party` (if
-an existing crate already on `main` in `Cargo.toml` was published within the
-last 14 days, pass `--no-min-publish-age` so `cargo-gnaw` does not reject the
-existing crate):
+Once the Step 4 audit passes, run `fx update-rustc-third-party` (if an existing
+crate already on `main` in `Cargo.toml` was published within the last 14 days,
+pass `--no-min-publish-age` so `cargo-gnaw` does not reject the existing crate):
 
 ```posix-terminal
 ./scripts/fx update-rustc-third-party --no-min-publish-age
@@ -431,8 +437,8 @@ to
 
 ### Uploading & Rebasing When Multiple CLs Are in Flight
 
-1.  **Upload to Gerrit (only after the Step 4 supply-chain audit passed and any
-    new OSRB dependency or license change has received OSRB approval):**
+1.  **Upload to Gerrit (only after the Step 4 audit passed and any new OSRB
+    dependency or license change has received OSRB approval):**
 
     ```posix-terminal
     git push origin HEAD:refs/for/main%l=Commit-Queue+1

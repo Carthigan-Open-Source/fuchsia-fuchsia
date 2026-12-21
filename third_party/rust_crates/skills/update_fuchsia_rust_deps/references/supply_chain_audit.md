@@ -1,4 +1,4 @@
-# Pre-execution supply-chain security audit reference
+# Pre-execution supply-chain, safety, and temporal-bug audit reference
 
 Use this reference from Step 4 of [`update-fuchsia-rust-deps`](../SKILL.md)
 **right after `cargo update` (Step 3) and before running `fx
@@ -121,9 +121,50 @@ Audit **all** changed and added crates in the update against this checklist:
     - **Memory-safety changes:** New or expanded `unsafe` blocks, inline
       assembly (`asm!`, `global_asm!`), `mem::transmute`, or raw pointer
       arithmetic, confirming safety invariants remain sound.
-4.  **Default reporting & stop-on-suspicion:** Always include a concise
-    per-crate supply-chain audit summary when reporting update results to the
-    user. If anything suspicious, obfuscated, or unexplainable appears, **stop
-    immediately** (do **not** run `fx update-rustc-third-party`, `fx clippy`,
-    `fx build`, or upload to Gerrit) and report the exact file and lines to the
-    user.
+    - **Temporal, concurrency, and state-machine bugs:** Review modified
+      synchronization, locking, atomic, filesystem, and async state-machine
+      code for newly introduced regressions, including:
+      - *Deadlocks and livelocks:* changed lock-acquisition ordering, holding
+        locks across `.await` points or re-entrant callbacks/destructors,
+        busy-wait or CAS loops without guaranteed progress, and missed wakeups
+        or lost notifications (for example, `Waker` registration racing with
+        state checks or `Condvar`/event waits).
+      - *TOCTOU and atomicity/ordering races:* check-then-act sequences on
+        filesystem paths, descriptors, or shared state across lock releases;
+        weakened atomic `Ordering` (`SeqCst`/`AcqRel`/`Acquire`/`Release`
+        relaxed to `Relaxed`); or split read-modify-write transitions that can
+        drop concurrent updates.
+      - *Async polling, termination, and cancellation regressions:*
+        `Future::poll` or `Stream::poll_next` returning `Poll::Ready(None)`
+        prematurely while a sibling stream is still `Poll::Pending`, polling
+        inner futures/streams after completion, dropping or failing to register
+        wakers when returning `Poll::Pending`, non-cancel-safe state
+        transitions across `.await`, or unwind/panic cleanup paths that leak or
+        double-drop task state.
+4.  **Default reporting, stop-on-suspicion, and hold-off on regressions:**
+    Always include a concise per-crate audit summary (covering provenance,
+    security/safety, and any concurrency or temporal review) when reporting
+    update results to the user.
+    - **Supply-chain red flags:** If anything suspicious, obfuscated, or
+      unexplainable appears, **stop immediately** (do **not** run `fx
+      update-rustc-third-party`, `fx clippy`, `fx build`, or upload to Gerrit)
+      and report the exact file and lines to the user.
+    - **Non-malicious temporal, concurrency, or soundness regressions:** If the
+      diff introduces a concrete deadlock, livelock, TOCTOU/ordering race,
+      async/state-machine regression, or unsound `unsafe` / memory-safety
+      regression, **stop immediately before Step 5** (do **not** run `fx
+      update-rustc-third-party`, `fx clippy`, or `fx build`). Check whether
+      upstream already tracks a fix and assess exposure **statically** (via
+      `Cargo.toml`, `Cargo.lock`, and `git grep` across `//` and
+      `//vendor/google`, without vendoring or building). Whenever the affected
+      code is compiled under Fuchsia's enabled features or target platforms
+      (even if no current in-tree caller invokes the broken API yet), **hold
+      off by default** unless the user explicitly chooses to proceed: reset the
+      checkout with `git reset --hard JIRI_HEAD` (plus `git clean -fd` if any
+      untracked files or `vendor/<crate>-<new_version>/` directories were
+      created) rather than vendoring a known-broken release or adding an
+      unnecessary `forks/` patch, document the finding on the tracking bug, and
+      report the exact lines and impact to the user. If the regression is
+      strictly isolated to code excluded from Fuchsia's build (for example,
+      disabled Cargo features or unused platforms), document it in the audit
+      summary before proceeding.
