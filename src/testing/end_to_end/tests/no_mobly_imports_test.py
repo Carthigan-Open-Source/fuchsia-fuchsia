@@ -27,10 +27,10 @@ _PACKAGES = ("driver_stress_lib", "honeydew", "libs")
 #   `user_params` into library code (keep those in `mobly_controller` or test
 #   cases).
 # - Reserve `_MOBLY_IMPORT_ALLOWLIST` strictly for unavoidable integration
-#   points (such as propagating `mobly.signals.TestSignal` in core retry
-#   helpers so test aborts/timeouts are not swallowed, or adapting a
-#   Mobly-coupled third-party snippet client like `snippet_uiautomator`).
-# TODO(https://fxbug.dev/588605323): Empty the Honeydew entries.
+#   points (such as adapting a Mobly-coupled third-party snippet client like
+#   `snippet_uiautomator`). To stop Honeydew's retry helpers on Mobly signals,
+#   register them with `honeydew.errors.register_non_retriable_errors()` from
+#   `mobly_controller` instead.
 _MOBLY_IMPORT_ALLOWLIST = types.MappingProxyType(
     {
         "honeydew.affordances.ui_navigation.ui_navigation": frozenset(
@@ -40,8 +40,6 @@ _MOBLY_IMPORT_ALLOWLIST = types.MappingProxyType(
                 "mobly.utils",
             }
         ),
-        "honeydew.utils.common": frozenset({"mobly.signals"}),
-        "honeydew.utils.control_flows": frozenset({"mobly.signals"}),
     }
 )
 

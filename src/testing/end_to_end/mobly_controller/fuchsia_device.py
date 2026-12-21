@@ -10,13 +10,19 @@ from copy import deepcopy
 from typing import Any
 
 import honeydew
+from honeydew import errors as honeydew_errors
 from honeydew.fuchsia_device.fuchsia_device import FuchsiaDevice
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.typing import custom_types
+from mobly import signals
 
 MOBLY_CONTROLLER_CONFIG_NAME = "FuchsiaDevice"
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+# Mobly signals (e.g. `TestAbortAll` on test timeout) must stop the test, so
+# make Honeydew's retry helpers propagate them instead of retrying.
+honeydew_errors.register_non_retriable_errors(signals.TestSignal)
 
 _FFX_CONFIG_OBJ: ffx_config.FfxConfig = ffx_config.FfxConfig()
 

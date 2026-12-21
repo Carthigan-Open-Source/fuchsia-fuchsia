@@ -50,6 +50,43 @@ def _custom_test_name_func(
 class CommonUtilsTests(unittest.IsolatedAsyncioTestCase):
     """Unit tests for honeydew.utils.common.py."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        # Register Mobly signals like mobly_controller does.
+        self.enterContext(
+            mock.patch.object(
+                errors, "_non_retriable_errors", (signals.TestSignal,)
+            )
+        )
+
+    def test_register_non_retriable_errors(self) -> None:
+        """Test case for errors.register_non_retriable_errors() adding each
+        type once."""
+        errors.register_non_retriable_errors(KeyError, signals.TestSignal)
+        self.assertEqual(
+            errors.non_retriable_errors(), (signals.TestSignal, KeyError)
+        )
+
+    @mock.patch("asyncio.sleep", autospec=True)
+    @mock.patch("time.time", side_effect=[0, 1, 2, 3, 4, 5], autospec=True)
+    async def test_wait_for_state_retries_unregistered_signals(
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test case for common.wait_for_state() retrying Mobly signals when
+        they are not registered as non-retriable."""
+
+        def _state_fn() -> bool:
+            raise signals.TestAbortAll("abort")
+
+        with mock.patch.object(errors, "_non_retriable_errors", ()):
+            with self.assertRaises(errors.HoneydewTimeoutError):
+                await common.wait_for_state(
+                    state_fn=_state_fn, expected_state=False, timeout=5
+                )
+
+        mock_time.assert_called()
+        mock_sleep.assert_called()
+
     async def test_wait_for_state_success(self) -> None:
         """Test case for common.wait_for_state() success case."""
         await common.wait_for_state(
