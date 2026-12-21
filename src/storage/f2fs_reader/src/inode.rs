@@ -8,7 +8,7 @@ use crate::superblock::{BLOCK_SIZE, FEATURE_FLEXIBLE_INLINE_XATTR};
 use crate::xattr::{DEFAULT_INLINE_XATTR_SIZE, XattrEntry, XattrHeader, decode_xattr};
 use anyhow::{Error, anyhow, ensure};
 use bitflags::bitflags;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use storage_device::buffer::Buffer;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Ref, Unaligned};
@@ -233,9 +233,22 @@ impl Debug for Inode {
     }
 }
 
+fn is_allocated_nid(nid: u32) -> bool {
+    nid != NULL_ADDR && nid != NEW_ADDR
+}
+
 impl Inode {
     /// Attempt to load (and validate) an inode at a given nid.
     pub(super) async fn try_load(f2fs: &impl Reader, ino: u32) -> Result<Box<Inode>, Error> {
+        ensure!(is_allocated_nid(ino), "Invalid inode number {ino}");
+        let max_node_blocks = f2fs.max_node_blocks();
+        let mut visited_nids = HashSet::new();
+        visited_nids.insert(ino);
+        ensure!(
+            visited_nids.len() <= max_node_blocks,
+            "Inode {ino} exceeds maximum valid node count ({max_node_blocks})"
+        );
+
         let mut block_addrs = vec![];
         let mut raw_xattr = vec![];
         let mut this = {
@@ -251,7 +264,12 @@ impl Inode {
             //   InodeFooter
             let (header, rest): (Ref<_, InodeHeader>, _) = Ref::from_prefix(&data[..]).unwrap();
             let (rest, footer): (_, Ref<_, InodeFooter>) = Ref::from_suffix(rest).unwrap();
-            ensure!(footer.ino == ino, "Footer ino doesn't match.");
+            let footer_ino = footer.ino;
+            let footer_nid = footer.nid;
+            ensure!(
+                footer_ino == ino && footer_nid == ino,
+                "Footer ino/nid doesn't match: expected {ino}, got ino={footer_ino}, nid={footer_nid}"
+            );
 
             // nids are additional nodes pointing to data blocks. index has a specific meaning:
             //  - 0..2 => nid of nodes that contain addresses to data blocks.
@@ -324,12 +342,20 @@ impl Inode {
             let mut i_addrs: Vec<u32> = Vec::new();
 
             if header.inline_flags.contains(InlineFlags::Data) {
+                ensure!(
+                    nids.iter().all(|&nid| nid == NULL_ADDR),
+                    "Inline data inode must not have external node pointers"
+                );
                 // Inline data skips the first address slot then repurposes the remainder as data.
                 ensure!(rest.len() >= 4, "Invalid inline data (insufficient remaining space)");
                 let data = &rest[4..];
                 ensure!(header.size <= data.len() as u64, "Invalid or corrupt inode.");
                 inline_data = Some(data[..header.size as usize].to_vec().into_boxed_slice());
             } else if header.inline_flags.contains(InlineFlags::Dentry) {
+                ensure!(
+                    nids.iter().all(|&nid| nid == NULL_ADDR),
+                    "Inline dentry inode must not have external node pointers"
+                );
                 // Repurposes i_addr to store a set of directory entry records.
                 inline_dentry = Some(InlineDentry::try_from_bytes(rest)?);
             } else {
@@ -357,61 +383,77 @@ impl Inode {
 
         // Note that this call is done outside the above block to reduce the size of the future
         // that '.await' produces by ensuring any unnecessary local variables are out of scope.
-        if this.header.xattr_nid != 0 {
-            let node_block = f2fs.read_node(this.header.xattr_nid).await?;
-            raw_xattr.extend_from_slice(&node_block.to_vec());
-            this.block_addrs.push(f2fs.get_nat_entry(this.header.xattr_nid).await?.block_addr);
+        let xattr_nid = this.header.xattr_nid;
+        if is_allocated_nid(xattr_nid) {
+            ensure!(
+                visited_nids.insert(xattr_nid),
+                "Duplicate or self-referential xattr_nid {xattr_nid} in inode {ino}"
+            );
+            ensure!(
+                visited_nids.len() <= max_node_blocks,
+                "Inode {ino} exceeds maximum valid node count ({max_node_blocks})"
+            );
+            {
+                let node_block = f2fs.read_node(xattr_nid).await?;
+                let node_bytes = node_block.to_vec();
+                let (xattr_payload, xattr_footer): (_, Ref<_, InodeFooter>) =
+                    Ref::from_suffix(&node_bytes[..])
+                        .map_err(|_| anyhow!("Xattr node block too small"))?;
+                let footer_ino = xattr_footer.ino;
+                let footer_nid = xattr_footer.nid;
+                ensure!(
+                    footer_ino == ino && footer_nid == xattr_nid,
+                    "Xattr node footer mismatch: expected ino={ino}, nid={xattr_nid}, \
+                     got ino={footer_ino}, nid={footer_nid}"
+                );
+                raw_xattr.extend_from_slice(xattr_payload);
+            }
+            this.block_addrs.push(f2fs.get_nat_entry(xattr_nid).await?.block_addr);
         }
         this.xattr = decode_xattr(&raw_xattr)?;
 
         this.context = crypto::try_read_context_from_xattr(&this.xattr)?;
 
         // The set of blocks making up the file begin with i_addrs. If more blocks are required
-        // nids[0..5] are used. Zero pages (nid == NULL_ADDR) can be omitted at any level.
-        for (i, nid) in this.nids.into_iter().enumerate() {
-            if nid == NULL_ADDR {
-                continue;
+        // nids[0..5] are used. Zero/unallocated pages (NULL_ADDR or NEW_ADDR) are omitted.
+        // Push in reverse so LIFO pop() traverses sequentially allocated nodes in forward order,
+        // preserving read_raw_block's forward readahead.
+        let mut worklist: Vec<(u32, u8)> = Vec::new();
+        for (i, nid) in this.nids.into_iter().enumerate().rev() {
+            if is_allocated_nid(nid) {
+                let depth = match i {
+                    0..2 => 0,
+                    2..4 => 1,
+                    4 => 2,
+                    _ => unreachable!(),
+                };
+                worklist.push((nid, depth));
             }
-            match i {
-                0..2 => {
-                    this.nid_pages.insert(nid, f2fs.read_node(nid).await?.try_into()?);
-                    this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                }
-                2..4 => {
-                    let indirect = Box::<RawAddrBlock>::try_from(f2fs.read_node(nid).await?)?;
-                    this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                    for nid in indirect.addrs {
-                        if nid != NULL_ADDR {
-                            this.nid_pages.insert(nid, f2fs.read_node(nid).await?.try_into()?);
-                            this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                        }
+        }
+        while let Some((nid, depth)) = worklist.pop() {
+            ensure!(visited_nids.insert(nid), "Duplicate or cyclic nid {nid} in inode {ino}");
+            ensure!(
+                visited_nids.len() <= max_node_blocks,
+                "Inode {ino} exceeds maximum valid node count ({max_node_blocks})"
+            );
+            let block = Box::<RawAddrBlock>::try_from(f2fs.read_node(nid).await?)?;
+            let footer_ino = block.footer.ino;
+            let footer_nid = block.footer.nid;
+            ensure!(
+                footer_ino == ino && footer_nid == nid,
+                "Node block footer mismatch: expected ino={ino}, nid={nid}, \
+                 got ino={footer_ino}, nid={footer_nid}"
+            );
+            this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
+            if depth > 0 {
+                let addrs = block.addrs;
+                for child_nid in addrs.into_iter().rev() {
+                    if is_allocated_nid(child_nid) {
+                        worklist.push((child_nid, depth - 1));
                     }
-                    this.nid_pages.insert(nid, indirect);
                 }
-                4 => {
-                    let double_indirect =
-                        Box::<RawAddrBlock>::try_from(f2fs.read_node(nid).await?)?;
-                    this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                    for nid in double_indirect.addrs {
-                        if nid != NULL_ADDR {
-                            let indirect =
-                                Box::<RawAddrBlock>::try_from(f2fs.read_node(nid).await?)?;
-                            this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                            for nid in indirect.addrs {
-                                if nid != NULL_ADDR {
-                                    this.nid_pages
-                                        .insert(nid, f2fs.read_node(nid).await?.try_into()?);
-                                    this.block_addrs
-                                        .push(f2fs.get_nat_entry(nid).await?.block_addr);
-                                }
-                            }
-                            this.nid_pages.insert(nid, indirect);
-                        }
-                    }
-                    this.nid_pages.insert(nid, double_indirect);
-                }
-                _ => unreachable!(),
             }
+            this.nid_pages.insert(nid, block);
         }
 
         Ok(this)
@@ -671,7 +713,23 @@ mod test {
         data: HashMap<u32, Box<[u8; 4096]>>,
         nids: HashMap<u32, Box<[u8; 4096]>>,
         features: u32,
+        max_node_blocks: usize,
         allocator: BufferAllocator,
+    }
+
+    impl FakeReader {
+        fn new(nids: HashMap<u32, Box<[u8; 4096]>>, features: u32) -> Self {
+            Self {
+                data: HashMap::new(),
+                nids,
+                features,
+                max_node_blocks: usize::MAX,
+                allocator: BufferAllocator::new(
+                    const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+                    BufferSource::new(BLOCK_SIZE * 10),
+                ),
+            }
+        }
     }
 
     #[async_trait]
@@ -706,6 +764,10 @@ mod test {
             self.features
         }
 
+        fn max_node_blocks(&self) -> usize {
+            self.max_node_blocks
+        }
+
         async fn get_nat_entry(&self, nid: u32) -> Result<RawNatEntry, Error> {
             Ok(RawNatEntry { ino: nid, block_addr: 0, ..Default::default() })
         }
@@ -723,6 +785,7 @@ mod test {
         header.inline_flags.set(InlineFlags::ExtraAttr, true);
         header.inline_flags.set(InlineFlags::Xattr, true);
         footer.ino = ino;
+        footer.nid = ino;
 
         let mut out = [0u8; BLOCK_SIZE];
         out[..std::mem::size_of::<InodeHeader>()].copy_from_slice(&header.as_bytes());
@@ -733,6 +796,23 @@ mod test {
         Box::new(out)
     }
 
+    fn build_addr_block(ino: u32, nid: u32, addrs: &[u32]) -> Box<[u8; BLOCK_SIZE]> {
+        let mut node = RawAddrBlock::new_zeroed();
+        for (i, &addr) in addrs.iter().enumerate() {
+            node.addrs[i] = addr;
+        }
+        node.footer.ino = ino;
+        node.footer.nid = nid;
+        let mut out = Box::new([0u8; BLOCK_SIZE]);
+        out.copy_from_slice(node.as_bytes());
+        out
+    }
+
+    fn set_inode_nids(block: &mut [u8; BLOCK_SIZE], nids: [u32; 5]) {
+        let nids_offset = std::mem::size_of::<InodeHeader>() + INODE_BLOCK_MAX_ADDR * 4;
+        block[nids_offset..nids_offset + 20].copy_from_slice(nids.as_bytes());
+    }
+
     fn update_inode_header(block: &mut [u8; BLOCK_SIZE], update: impl FnOnce(&mut InodeHeader)) {
         let (header, _) = Ref::<_, InodeHeader>::from_prefix(&mut block[..]).unwrap();
         update(Ref::into_mut(header));
@@ -740,15 +820,10 @@ mod test {
 
     #[fuchsia::test]
     async fn test_xattr_bounds() {
-        let mut reader = FakeReader {
-            data: [].into(),
-            nids: [(1, build_inode(1)), (2, [0u8; 4096].into()), (3, [0u8; 4096].into())].into(),
-            features: 0,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let mut reader = FakeReader::new(
+            [(1, build_inode(1)), (2, [0u8; 4096].into()), (3, [0u8; 4096].into())].into(),
+            0,
+        );
         assert!(Inode::try_load(&reader, 1).await.is_ok());
 
         let header_len = std::mem::size_of::<InodeHeader>();
@@ -819,15 +894,10 @@ mod test {
         let nids_offset = header_len + INODE_BLOCK_MAX_ADDR * 4;
         inode_block[nids_offset..nids_offset + 4].copy_from_slice(&10u32.to_le_bytes());
 
-        let mut reader = FakeReader {
-            data: [].into(),
-            nids: [(1, inode_block.clone()), (10, direct_block.clone())].into(),
-            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let mut reader = FakeReader::new(
+            [(1, inode_block.clone()), (10, direct_block.clone())].into(),
+            FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+        );
 
         let inode = Inode::try_load(&reader, 1).await.expect("flexible inline xattr inode loads");
         assert_eq!(inode.i_addrs.len(), expected_addrs);
@@ -844,10 +914,13 @@ mod test {
         update_inode_header(&mut no_xattr_block, |header| {
             header.inline_flags.set(InlineFlags::Xattr, false);
         });
+        no_xattr_block[nids_offset..nids_offset + 4].copy_from_slice(&11u32.to_le_bytes());
+        reader.nids.insert(11, build_addr_block(2, 11, &[9001]));
         reader.nids.insert(2, no_xattr_block);
         let footer_offset = BLOCK_SIZE - std::mem::size_of::<InodeFooter>();
         let mut footer = InodeFooter::new_zeroed();
         footer.ino = 2;
+        footer.nid = 2;
         reader.nids.get_mut(&2).unwrap()[footer_offset..].copy_from_slice(footer.as_bytes());
 
         let inode_no_xattr =
@@ -863,6 +936,7 @@ mod test {
         bad_xattr_block[header_len..header_len + extra_len].copy_from_slice(extra.as_bytes());
         reader.nids.insert(3, bad_xattr_block);
         footer.ino = 3;
+        footer.nid = 3;
         reader.nids.get_mut(&3).unwrap()[footer_offset..].copy_from_slice(footer.as_bytes());
         assert!(Inode::try_load(&reader, 3).await.is_err());
     }
@@ -900,15 +974,10 @@ mod test {
             header.inline_flags.set(InlineFlags::Dentry, true);
         });
 
-        let reader = FakeReader {
-            data: [].into(),
-            nids: [(1, xattr_block), (2, dentry_block)].into(),
-            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let reader = FakeReader::new(
+            [(1, xattr_block), (2, dentry_block)].into(),
+            FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+        );
 
         let xattr_inode = Inode::try_load(&reader, 1)
             .await
@@ -939,15 +1008,10 @@ mod test {
         inode_block[header_len + 2..header_len + 4].copy_from_slice(&0u16.to_le_bytes());
         inode_block[header_len + 4..header_len + 8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
 
-        let reader = FakeReader {
-            data: [].into(),
-            nids: [(1, inode_block)].into(),
-            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let reader = FakeReader::new(
+            [(1, inode_block)].into(),
+            FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+        );
         let inode = Inode::try_load(&reader, 1).await.expect("short extra_size inode loads");
         let extra = inode.extra.expect("extra attrs present");
         assert_eq!({ extra.extra_size }, 4);
@@ -965,20 +1029,126 @@ mod test {
             header.inline_flags.set(InlineFlags::Dentry, true);
         });
 
-        let reader = FakeReader {
-            data: [].into(),
-            nids: [(1, inode_block)].into(),
-            features: 0,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let reader = FakeReader::new([(1, inode_block)].into(), 0);
         let inode = Inode::try_load(&reader, 1).await.expect("legacy inline dentry loads");
         let dentry = inode.inline_dentry.expect("inline_dentry parsed");
         // (923 * 4 - 200 - 4) = 3488 bytes -> 8 * 3488 / (8 * 19 + 1) = 182 entries
         // (without the 200-byte reservation, this would be 192 entries).
         assert_eq!(dentry.dentry.len(), 182);
+    }
+
+    #[fuchsia::test]
+    async fn test_rejects_cyclic_and_duplicate_nids() {
+        // Self-referential double-indirect node (nid 2 -> [2; 1018]) must be rejected immediately.
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [0, 0, 0, 0, 2]);
+        let self_ref = build_addr_block(1, 2, &[2; ADDR_BLOCK_NUM_ADDR as usize]);
+        let reader = FakeReader::new([(1, inode_block), (2, self_ref)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Direct node pointing back to inode itself (`nids[0] == ino`).
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [1, 0, 0, 0, 0]);
+        let reader = FakeReader::new([(1, inode_block)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Duplicate direct node across `nids[0]` and `nids[1]`.
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [10, 10, 0, 0, 0]);
+        let reader =
+            FakeReader::new([(1, inode_block), (10, build_addr_block(1, 10, &[500]))].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // xattr_nid colliding with inode or direct node.
+        let mut inode_block = build_inode(1);
+        update_inode_header(&mut inode_block, |h| h.xattr_nid = 1);
+        let reader = FakeReader::new([(1, inode_block)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        let mut inode_block = build_inode(1);
+        update_inode_header(&mut inode_block, |h| h.xattr_nid = 10);
+        set_inode_nids(&mut inode_block, [10, 0, 0, 0, 0]);
+        let reader =
+            FakeReader::new([(1, inode_block), (10, build_addr_block(1, 10, &[500]))].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_rejects_mismatched_node_footer() {
+        // Wrong footer.nid on the inode block itself (footer.ino == 1, footer.nid != 1).
+        let mut bad_inode_block = build_inode(1);
+        let footer_offset = BLOCK_SIZE - std::mem::size_of::<InodeFooter>();
+        let mut footer = InodeFooter::read_from_bytes(&bad_inode_block[footer_offset..]).unwrap();
+        footer.nid = 2;
+        bad_inode_block[footer_offset..].copy_from_slice(footer.as_bytes());
+        let reader = FakeReader::new([(1, bad_inode_block)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Wrong footer.ino on direct node block.
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [10, 0, 0, 0, 0]);
+        let reader = FakeReader::new(
+            [(1, inode_block.clone()), (10, build_addr_block(99, 10, &[500]))].into(),
+            0,
+        );
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Wrong footer.nid on direct node block.
+        let reader =
+            FakeReader::new([(1, inode_block), (10, build_addr_block(1, 11, &[500]))].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Wrong footer on xattr node block.
+        let mut inode_block = build_inode(1);
+        update_inode_header(&mut inode_block, |h| h.xattr_nid = 20);
+        let bad_xattr = build_addr_block(99, 20, &[]);
+        let reader = FakeReader::new([(1, inode_block), (20, bad_xattr)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_inline_inode_rejects_nids_and_new_addr_is_skipped() {
+        // Inline data and inline dentry inodes with non-null nids[0] must be rejected.
+        for flag in [InlineFlags::Data, InlineFlags::Dentry] {
+            let mut inline_block = build_inode(1);
+            update_inode_header(&mut inline_block, |h| {
+                h.inline_flags.set(flag, true);
+            });
+            set_inode_nids(&mut inline_block, [10, 0, 0, 0, 0]);
+            let reader = FakeReader::new(
+                [(1, inline_block), (10, build_addr_block(1, 10, &[500]))].into(),
+                0,
+            );
+            assert!(Inode::try_load(&reader, 1).await.is_err());
+        }
+
+        // NEW_ADDR entries in nids[0..5] and indirect blocks are treated as unallocated.
+        let mut regular_block = build_inode(1);
+        set_inode_nids(&mut regular_block, [NEW_ADDR, NEW_ADDR, 10, NEW_ADDR, NEW_ADDR]);
+        let indirect = build_addr_block(1, 10, &[NEW_ADDR, NULL_ADDR]);
+        let reader = FakeReader::new([(1, regular_block), (10, indirect)].into(), 0);
+        let inode = Inode::try_load(&reader, 1).await.expect("NEW_ADDR nids should be skipped");
+        assert_eq!(inode.data_blocks().count(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn test_rejects_inode_exceeding_max_node_blocks() {
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [10, 11, 0, 0, 0]);
+        let mut reader = FakeReader::new(
+            [
+                (1, inode_block),
+                (10, build_addr_block(1, 10, &[500])),
+                (11, build_addr_block(1, 11, &[501])),
+            ]
+            .into(),
+            0,
+        );
+        reader.max_node_blocks = 2; // Only room for inode + 1 direct node, not 2.
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        reader.max_node_blocks = 3;
+        assert!(Inode::try_load(&reader, 1).await.is_ok());
     }
 }
 

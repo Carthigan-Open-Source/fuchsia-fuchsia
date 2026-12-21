@@ -8,8 +8,8 @@ use crate::dir::{DentryBlock, DirEntry};
 use crate::inode::{self, Inode};
 use crate::nat::{Nat, NatJournal, RawNatEntry, SummaryBlock};
 use crate::superblock::{
-    BLOCK_SIZE, BLOCKS_PER_SEGMENT, F2FS_MAGIC, SEGMENT_SIZE, SUPERBLOCK_BACKUP_OFFSET,
-    SUPERBLOCK_OFFSET, SuperBlock, f2fs_crc32,
+    BLOCK_SIZE, BLOCKS_PER_SEGMENT, F2FS_MAGIC, SUPERBLOCK_BACKUP_OFFSET, SUPERBLOCK_OFFSET,
+    SuperBlock, f2fs_crc32,
 };
 use anyhow::{Error, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -48,6 +48,11 @@ pub(super) trait Reader {
     /// Returns the superblock feature flags (`SuperBlock::feature`).
     fn superblock_features(&self) -> u32 {
         0
+    }
+
+    /// Returns the maximum number of node blocks a single inode may load.
+    fn max_node_blocks(&self) -> usize {
+        usize::MAX
     }
 
     /// Attempt to obtain a decryptor for a given crypto context.
@@ -113,7 +118,7 @@ impl F2fsReader {
                 superblock,
                 checkpoint,
                 cp_start_block,
-                nat: Nat::new(0, vec![], HashMap::new()),
+                nat: Nat::new(0, 0, vec![], HashMap::new()),
                 orphan_inodes: HashSet::new(),
                 keys: HashMap::with_capacity(16),
                 cache: BlockCache::new(1024, BLOCK_SIZE),
@@ -139,6 +144,7 @@ impl F2fsReader {
                     this.orphan_inodes = orphans;
                     this.nat = Nat::new(
                         this.superblock.nat_blkaddr,
+                        this.superblock.segment_count_nat,
                         this.checkpoint.nat_bitmap.clone(),
                         nat_journal,
                     );
@@ -168,7 +174,10 @@ impl F2fsReader {
         let superblock = SuperBlock::read_from_device(device, superblock_offset).await?;
         let checkpoint_addr = superblock.cp_blkaddr;
         let checkpoint_a_offset = BLOCK_SIZE as u64 * checkpoint_addr as u64;
-        let checkpoint_b_offset = checkpoint_a_offset + SEGMENT_SIZE as u64;
+        let checkpoint_b_addr = checkpoint_addr
+            .checked_add(BLOCKS_PER_SEGMENT as u32)
+            .ok_or_else(|| anyhow!("Checkpoint B block address overflow"))?;
+        let checkpoint_b_offset = BLOCK_SIZE as u64 * checkpoint_b_addr as u64;
 
         let mut checkpoints = Vec::new();
 
@@ -183,7 +192,7 @@ impl F2fsReader {
             CheckpointPack::read_from_device(device, checkpoint_b_offset, superblock.cp_payload)
                 .await
         {
-            checkpoints.push((cp, checkpoint_addr + BLOCKS_PER_SEGMENT as u32));
+            checkpoints.push((cp, checkpoint_b_addr));
         }
 
         if checkpoints.is_empty() {
@@ -290,7 +299,11 @@ impl F2fsReader {
     async fn read_orphan_inodes(&mut self) -> Result<HashSet<u32>, Error> {
         let mut orphans = HashSet::new();
         if self.checkpoint.header.ckpt_flags & CP_ORPHAN_PRESENT_FLAG != 0 {
-            let start_blk = self.checkpoint_start_addr() + 1 + self.superblock.cp_payload;
+            let start_blk = self
+                .checkpoint_start_addr()
+                .checked_add(1)
+                .and_then(|v| v.checked_add(self.superblock.cp_payload))
+                .ok_or_else(|| anyhow!("Orphan block start address overflow"))?;
             let end_blk = self.summary_block_addr();
             ensure!(start_blk < end_blk, "CP_ORPHAN_PRESENT_FLAG set with zero orphan blocks");
             let total_orphan_blocks = (end_blk - start_blk) as u16;
@@ -384,13 +397,33 @@ impl F2fsReader {
             let mut entries = Vec::new();
 
             // Entries are stored in a series of increasingly larger hash tables.
-            // The number of these that exist are based on inode.dir_depth.
-            // Thankfully, we don't need to worry about this as the total number of blocks is
-            // bound to inode.header.size and we can just skip NULL blocks.
-            for mut extent in inode.data_blocks() {
-                for _ in 0..extent.length {
+            // Bound iteration to `inode.header.size` so extents past EOF are not walked as
+            // directory blocks.
+            let dir_size = inode.header.size;
+            ensure!(
+                dir_size <= BLOCK_SIZE as u64 * u32::MAX as u64,
+                "Directory size {dir_size} exceeds maximum supported size"
+            );
+            let dir_blocks = dir_size.div_ceil(BLOCK_SIZE as u64);
+            let mut visited_blocks = HashSet::new();
+            for extent in inode.data_blocks() {
+                if extent.logical_block_num as u64 >= dir_blocks {
+                    break;
+                }
+                let end_logical =
+                    (extent.logical_block_num as u64 + extent.length as u64).min(dir_blocks);
+                let count = (end_logical - extent.logical_block_num as u64) as u32;
+                for i in 0..count {
+                    let block_addr = extent
+                        .physical_block_num
+                        .checked_add(i)
+                        .ok_or_else(|| anyhow!("Directory block address overflow"))?;
+                    ensure!(
+                        visited_blocks.insert(block_addr),
+                        "Duplicate directory block address {block_addr} in inode {ino}"
+                    );
                     let dentry_block = self
-                        .read_raw_block(extent.physical_block_num)
+                        .read_raw_block(block_addr)
                         .await?
                         .as_ptr_slice()
                         .read::<DentryBlock>()
@@ -401,7 +434,6 @@ impl F2fsReader {
                         flags.contains(inode::Flags::Casefold),
                         &decryptor,
                     )?);
-                    extent.physical_block_num += 1;
                 }
             }
             Ok(entries)
@@ -483,12 +515,18 @@ impl F2fsReader {
 impl Reader for F2fsReader {
     /// `block_addr` is the physical block offset on the device.
     async fn read_raw_block(&self, block_addr: u32) -> Result<Buffer<'_>, Error> {
+        let device_blocks = self.device.size() / BLOCK_SIZE as u64;
+        ensure!(
+            (block_addr as u64) < device_blocks,
+            "Block address {block_addr} out of bounds (device has {device_blocks} blocks)"
+        );
         if let Some(block) = self.cache.get_buffer(block_addr, self.device.as_ref()).await {
             return Ok(block);
         }
 
         const READAHEAD: u64 = 16;
-        let end = std::cmp::min(block_addr as u64 + READAHEAD, self.device.block_count());
+        let max_end = std::cmp::min(device_blocks, u32::MAX as u64 + 1);
+        let end = std::cmp::min(block_addr as u64 + READAHEAD, max_end);
         let count = end.saturating_sub(block_addr as u64).max(1) as usize;
 
         let mut buffer = self.device.allocate_buffer(count * BLOCK_SIZE).await;
@@ -506,7 +544,21 @@ impl Reader for F2fsReader {
 
     async fn read_node(&self, nid: u32) -> Result<Buffer<'_>, Error> {
         let nat_entry = self.get_nat_entry(nid).await?;
-        self.read_raw_block(nat_entry.block_addr).await
+        let block_addr = nat_entry.block_addr;
+        let entry_ino = nat_entry.ino;
+        let main_start = self.superblock.main_blkaddr;
+        let main_end = self.superblock.main_end_blkaddr()?;
+        ensure!(
+            entry_ino != NULL_ADDR && entry_ino != NEW_ADDR,
+            "Invalid NAT ino {entry_ino} for nid {nid}"
+        );
+        ensure!(
+            block_addr != NULL_ADDR
+                && block_addr != NEW_ADDR
+                && (main_start..main_end).contains(&block_addr),
+            "Invalid node block address {block_addr} for nid {nid}"
+        );
+        self.read_raw_block(block_addr).await
     }
 
     fn get_key(&self, identifier: &[u8; 16]) -> Option<&[u8; 64]> {
@@ -519,6 +571,13 @@ impl Reader for F2fsReader {
 
     fn superblock_features(&self) -> u32 {
         self.superblock.feature
+    }
+
+    fn max_node_blocks(&self) -> usize {
+        let valid_nodes = self.checkpoint.header.valid_node_count as usize;
+        let main_blocks =
+            (self.superblock.segment_count_main as usize).saturating_mul(BLOCKS_PER_SEGMENT);
+        valid_nodes.min(main_blocks)
     }
 
     async fn get_nat_entry(&self, nid: u32) -> Result<RawNatEntry, Error> {
@@ -1075,5 +1134,123 @@ mod test {
             .expect("write invalid summary block");
         drop(block);
         assert!(F2fsReader::open_device(device).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_read_node_and_raw_block_bounds() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+        let block_count = device.block_count();
+        let mut f2fs = F2fsReader::open_device(device).await.expect("open ok");
+        let main_start = f2fs.superblock().main_blkaddr;
+        let main_end = f2fs.superblock().main_end_blkaddr().expect("main_end");
+
+        // Out-of-bounds physical block read must fail.
+        assert!(f2fs.read_raw_block(block_count as u32).await.is_err());
+
+        // Node NAT entries with NULL_ADDR, NEW_ADDR, metadata-region, or out-of-range block
+        // addresses, or zero ino, must be rejected by read_node.
+        const TEST_NID: u32 = 9999;
+        for bad_entry in [
+            RawNatEntry { version: 0, ino: TEST_NID, block_addr: NULL_ADDR },
+            RawNatEntry { version: 0, ino: TEST_NID, block_addr: NEW_ADDR },
+            RawNatEntry { version: 0, ino: TEST_NID, block_addr: main_start - 1 },
+            RawNatEntry { version: 0, ino: TEST_NID, block_addr: main_end },
+            RawNatEntry { version: 0, ino: NULL_ADDR, block_addr: main_start },
+        ] {
+            f2fs.nat.nat_journal.insert(TEST_NID, bad_entry);
+            assert!(
+                f2fs.read_node(TEST_NID).await.is_err(),
+                "read_node should reject {bad_entry:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_readdir_bounded_by_inode_size_while_verity_preserves_past_eof() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+        let f2fs = F2fsReader::open_device(device.clone()).await.expect("open ok");
+
+        // fs-verity files store Merkle/descriptor blocks past `header.size`, so `data_blocks()`
+        // must still yield extents past EOF.
+        let verity_ino =
+            resolve_inode_path(&f2fs, "/verity/merkle_layers.dat").await.expect("resolve verity");
+        let verity_inode = f2fs.read_inode(verity_ino).await.expect("load verity inode");
+        let verity_eof_block = verity_inode.header.size.div_ceil(BLOCK_SIZE as u64) as u32;
+        assert!(
+            verity_inode.data_blocks().any(|e| e.logical_block_num >= verity_eof_block),
+            "fs-verity inode should yield Merkle/descriptor extents past i_size"
+        );
+
+        // Shrink `/large_dir`'s `header.size` to 0 on disk while leaving its data blocks intact;
+        // `readdir` must bound iteration to `header.size` and return no entries.
+        let large_dir_ino =
+            resolve_inode_path(&f2fs, "/large_dir").await.expect("resolve large_dir");
+        let large_dir_inode = f2fs.read_inode(large_dir_ino).await.expect("load large_dir");
+        assert!(large_dir_inode.data_blocks().next().is_some());
+        let inode_blkaddr = large_dir_inode.block_addrs[0];
+        drop(f2fs);
+
+        let mut block = device.allocate_buffer(BLOCK_SIZE).await;
+        let offset = inode_blkaddr as u64 * BLOCK_SIZE as u64;
+        device.read(offset, block.as_mut()).await.expect("read dir inode");
+        let mut data = block.to_vec();
+        let size_offset = std::mem::offset_of!(inode::InodeHeader, size);
+        data[size_offset..size_offset + std::mem::size_of::<u64>()]
+            .copy_from_slice(&0u64.to_le_bytes());
+        block.copy_from_slice(&data);
+        device.write(offset, block.as_ref()).await.expect("write patched dir inode");
+        drop(block);
+
+        let f2fs = F2fsReader::open_device(device).await.expect("reopen ok");
+        let patched_dir = f2fs.read_inode(large_dir_ino).await.expect("reload large_dir");
+        assert!(patched_dir.data_blocks().next().is_some());
+        assert!(f2fs.readdir(large_dir_ino).await.expect("readdir ok").is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_readdir_rejects_duplicate_dentry_block_address() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+        let f2fs = F2fsReader::open_device(device.clone()).await.expect("open ok");
+        let large_dir_ino =
+            resolve_inode_path(&f2fs, "/large_dir").await.expect("resolve large_dir");
+        let large_dir_inode = f2fs.read_inode(large_dir_ino).await.expect("load large_dir");
+        let first_addr = large_dir_inode.data_block_addr(0);
+        assert_ne!(first_addr, NULL_ADDR);
+        assert_ne!(first_addr, NEW_ADDR);
+        let inode_blkaddr = large_dir_inode.block_addrs[0];
+        let extra_size = large_dir_inode.extra.as_ref().map_or(0, |e| { e.extra_size } as usize);
+        let addrs_offset = std::mem::size_of::<inode::InodeHeader>() + extra_size;
+        drop(f2fs);
+
+        let mut block = device.allocate_buffer(BLOCK_SIZE).await;
+        let offset = inode_blkaddr as u64 * BLOCK_SIZE as u64;
+        device.read(offset, block.as_mut()).await.expect("read dir inode");
+        let mut data = block.to_vec();
+        assert_eq!(
+            u32::from_le_bytes(data[addrs_offset..addrs_offset + 4].try_into().unwrap()),
+            first_addr
+        );
+        // Point logical block 1 to the same physical DentryBlock as logical block 0, and ensure
+        // header.size spans at least 2 blocks.
+        data[addrs_offset + 4..addrs_offset + 8].copy_from_slice(&first_addr.to_le_bytes());
+        let size_offset = std::mem::offset_of!(inode::InodeHeader, size);
+        let min_size = (2 * BLOCK_SIZE) as u64;
+        let cur_size = u64::from_le_bytes(data[size_offset..size_offset + 8].try_into().unwrap());
+        if cur_size < min_size {
+            data[size_offset..size_offset + 8].copy_from_slice(&min_size.to_le_bytes());
+        }
+        block.copy_from_slice(&data);
+        device.write(offset, block.as_ref()).await.expect("write patched dir inode");
+        drop(block);
+
+        let f2fs = F2fsReader::open_device(device).await.expect("reopen ok");
+        let err = f2fs
+            .readdir(large_dir_ino)
+            .await
+            .expect_err("duplicate directory block address must fail");
+        assert!(
+            err.to_string().contains("Duplicate directory block address"),
+            "unexpected error: {err}"
+        );
     }
 }
