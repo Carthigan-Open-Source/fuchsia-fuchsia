@@ -2,7 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import typing
 import unittest
+from typing import Any
 
 import fidl_test_constants as test_constants
 
@@ -63,7 +65,7 @@ class ConstTestsuite(unittest.TestCase):
 
     def test_struct_defaults_not_supported_at_runtime(self) -> None:
         with self.assertRaises(NotImplementedError) as e:
-            test_constants.Struct(_unsupported=None)  # type: ignore[arg-type]
+            typing.cast(Any, test_constants.Struct)(_unsupported=None)
         exception_message = e.exception.args[0]
         self.assertIn("int64_with_default", exception_message)
         self.assertIn("string_with_default", exception_message)
@@ -73,11 +75,11 @@ class ConstTestsuite(unittest.TestCase):
 
     def test_struct_defaults_not_supported_at_compile_time(self) -> None:
         with self.assertRaises(TypeError) as e:
-            test_constants.Struct()  # type: ignore[call-arg]
+            typing.cast(Any, test_constants.Struct)()
         exception_message_no_args = e.exception.args[0]
         self.assertIn("unsupported", exception_message_no_args)
 
         with self.assertRaises(TypeError):
-            test_constants.Struct(None)  # type: ignore[arg-type, call-arg]
+            typing.cast(Any, test_constants.Struct)(None)
         exception_message_args = e.exception.args[0]
         self.assertIn("unsupported", exception_message_args)

@@ -23,9 +23,6 @@ host_py_test(
     testonly = True,
     srcs = ["test_const.py"],
     main = "test_const.py",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # test_const.py (mypy-specific type: ignore comments) and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = ["//tools/fidl/fidlc/testdata:test.constants_python"],
 )
 
@@ -34,10 +31,6 @@ host_py_test(
     testonly = True,
     srcs = ["test_client.py"],
     main = "test_client.py",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # test_client.py (override param names, implicit-any, mypy type: ignore) and
-    # remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = [
         "//src/developer/fuchsia-controller:fidl_bindings",
         "//src/developer/fuchsia-controller:fuchsia_controller_py",
@@ -50,10 +43,6 @@ host_py_test(
     testonly = True,
     srcs = ["test_server_and_event_handler.py"],
     main = "test_server_and_event_handler.py",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # test_server_and_event_handler.py (bad-instantiation, bad-override-param-name,
-    # mypy type: ignore) and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_python",
         "//src/developer/fuchsia-controller:fidl_bindings",
