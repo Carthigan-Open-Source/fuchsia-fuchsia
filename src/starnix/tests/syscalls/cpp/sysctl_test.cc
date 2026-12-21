@@ -17,6 +17,10 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <initializer_list>
+#include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -341,10 +345,107 @@ TEST_F(SysctlTest, Swappiness) {
     EXPECT_EQ(to_read, to_write);
   }
 
-  for (const char *value : {"201", "-1", "invalid"}) {
+  for (const char *value : {"201", "-1", "+0", "+60", " +1\n", "invalid"}) {
     EXPECT_FALSE(files::WriteFile(kSwappiness, value)) << value;
     EXPECT_EQ(errno, EINVAL) << value;
   }
+}
+
+// Linux `/proc/sys` integer sysctl handlers reject a leading `'+'` with EINVAL without modifying
+// the stored value, while still accepting valid signed and whitespace-padded values.
+TEST_F(SysctlTest, RejectsLeadingPlusOnIntegerSysctls) {
+  SKIP_UNLESS_PRIVILEGED(geteuid() == 0);
+  SKIP_UNLESS_PRIVILEGED(
+      test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_RESOURCE, CAP_NET_ADMIN}));
+
+  constexpr const char *kRequiredSysctls[] = {
+      "/proc/sys/vm/swappiness",
+      "/proc/sys/kernel/perf_event_paranoid",
+      "/proc/sys/fs/pipe-max-size",
+      "/proc/sys/fs/suid_dumpable",
+      "/proc/sys/fs/protected_hardlinks",
+      "/proc/sys/net/core/rmem_max",
+      "/proc/sys/net/core/wmem_max",
+      "/proc/sys/net/core/somaxconn",
+      "/proc/sys/fs/inotify/max_queued_events",
+      "/proc/sys/fs/inotify/max_user_instances",
+      "/proc/sys/fs/inotify/max_user_watches",
+  };
+  constexpr const char *kOptionalSysctls[] = {
+      "/proc/sys/kernel/io_uring_disabled",
+      "/proc/sys/kernel/io_uring_group",
+  };
+
+  auto check_rejects_payloads = [](const char *path,
+                                   std::initializer_list<std::string_view> payloads) {
+    auto restore = test_helper::ScopedSysctl::Create(path);
+    ASSERT_THAT(restore, SyscallResultIsOk()) << path;
+
+    std::string before;
+    ASSERT_TRUE(files::ReadFileToString(path, &before)) << path << ": " << strerror(errno);
+
+    for (std::string_view invalid : payloads) {
+      fbl::unique_fd fd(open(path, O_WRONLY));
+      ASSERT_THAT(fd.get(), SyscallSucceeds()) << path;
+      EXPECT_THAT(write(fd.get(), invalid.data(), invalid.size()), SyscallFailsWithErrno(EINVAL))
+          << path << " with payload " << invalid;
+
+      std::string after;
+      ASSERT_TRUE(files::ReadFileToString(path, &after)) << path << ": " << strerror(errno);
+      EXPECT_EQ(after, before) << path << " changed after rejected payload " << invalid;
+    }
+  };
+
+  const std::initializer_list<std::string_view> kSingleIntPayloads = {
+      "+0", "+1", "+60", "+4096", "+262144", " +1\n", " +262144\n",
+  };
+
+  for (const char *path : kRequiredSysctls) {
+    ASSERT_NO_FATAL_FAILURE(check_rejects_payloads(path, kSingleIntPayloads));
+  }
+  for (const char *path : kOptionalSysctls) {
+    if (test_helper::IsStarnix() || access(path, F_OK) == 0) {
+      ASSERT_NO_FATAL_FAILURE(check_rejects_payloads(path, kSingleIntPayloads));
+    }
+  }
+
+  // Multi-token net sysctls reject a leading `'+'` in any field with EINVAL.
+  constexpr const char *kPingGroupRange = "/proc/sys/net/ipv4/ping_group_range";
+  if (test_helper::IsStarnix() || access(kPingGroupRange, F_OK) == 0) {
+    ASSERT_NO_FATAL_FAILURE(
+        check_rejects_payloads(kPingGroupRange, {"+0", "+0 1000", "0 +1000", " +0 1000\n"}));
+  }
+
+  for (const char *path : {"/proc/sys/net/ipv4/tcp_rmem", "/proc/sys/net/ipv4/tcp_wmem"}) {
+    std::string before;
+    ASSERT_TRUE(files::ReadFileToString(path, &before)) << path << ": " << strerror(errno);
+    std::istringstream iss(before);
+    std::string v0;
+    std::string v1;
+    std::string v2;
+    std::string extra;
+    ASSERT_TRUE((iss >> v0 >> v1 >> v2) && !(iss >> extra)) << path << ": " << before;
+
+    const std::string plus_first = std::format("+{} {} {}", v0, v1, v2);
+    const std::string plus_second = std::format("{} +{} {}", v0, v1, v2);
+    const std::string plus_third = std::format("{} {} +{}", v0, v1, v2);
+    const std::string padded_plus = std::format(" +{} {} {}\n", v0, v1, v2);
+    ASSERT_NO_FATAL_FAILURE(
+        check_rejects_payloads(path, {plus_first, plus_second, plus_third, padded_plus}));
+  }
+
+  // Signed sysctls still accept negative and whitespace-padded values.
+  constexpr const char *kPerfEventParanoid = "/proc/sys/kernel/perf_event_paranoid";
+  auto restore_perf = test_helper::ScopedSysctl::Create(kPerfEventParanoid);
+  ASSERT_THAT(restore_perf, SyscallResultIsOk());
+  ASSERT_TRUE(files::WriteFile(kPerfEventParanoid, "-1\n")) << strerror(errno);
+  std::string perf_value;
+  ASSERT_TRUE(files::ReadFileToString(kPerfEventParanoid, &perf_value)) << strerror(errno);
+  EXPECT_EQ(perf_value, "-1\n");
+
+  ASSERT_TRUE(files::WriteFile(kPerfEventParanoid, " 2\n")) << strerror(errno);
+  ASSERT_TRUE(files::ReadFileToString(kPerfEventParanoid, &perf_value)) << strerror(errno);
+  EXPECT_EQ(perf_value, "2\n");
 }
 
 TEST_F(SysctlTest, NetCoreMemMaxRejectsInvalidAndOutOfRange) {

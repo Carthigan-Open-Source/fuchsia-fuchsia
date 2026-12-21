@@ -16,8 +16,8 @@ use starnix_core::vfs::pseudo::simple_file::{
 };
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
-    FileObject, FileOps, FileSystemHandle, FsNodeHandle, FsNodeOps, FsString, InputBuffer,
-    OutputBuffer, SeekTarget, default_seek, fileops_impl_noop_sync,
+    FileObject, FileOps, FileSystemHandle, FsNodeHandle, FsNodeOps, InputBuffer, OutputBuffer,
+    SeekTarget, default_seek, fileops_impl_noop_sync,
 };
 use starnix_logging::{bug_ref, track_stub};
 use starnix_uapi::auth::{CAP_LAST_CAP, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, Capabilities};
@@ -539,6 +539,18 @@ impl BytesFileOps for DmesgRestrict {
     }
 }
 
+/// Parses a numeric sysctl payload after trimming ASCII whitespace.
+///
+/// Linux `/proc/sys` integer handlers reject a leading `'+'` with `EINVAL` for both signed and
+/// unsigned values, unlike `FromStr` for Rust integer types.
+pub(crate) fn parse_sysctl_int<T: std::str::FromStr>(data: &[u8]) -> Result<T, Errno> {
+    let trimmed = data.trim_ascii();
+    if trimmed.is_empty() || trimmed.starts_with(b"+") {
+        return error!(EINVAL);
+    }
+    std::str::from_utf8(trimmed).map_err(|_| errno!(EINVAL))?.parse().map_err(|_| errno!(EINVAL))
+}
+
 const MAX_KPTR_RESTRICT: u8 = 2;
 
 #[derive(Debug, Default)]
@@ -568,14 +580,7 @@ impl BytesFileOps for KptrRestrictFile {
         if data.is_empty() {
             return Ok(());
         }
-        let trimmed = data.trim_ascii();
-        if trimmed.is_empty() || trimmed.starts_with(b"+") {
-            return error!(EINVAL);
-        }
-        let setting: u8 = std::str::from_utf8(trimmed)
-            .map_err(|_| errno!(EINVAL))?
-            .parse()
-            .map_err(|_| errno!(EINVAL))?;
+        let setting: u8 = parse_sysctl_int(&data)?;
         if setting > MAX_KPTR_RESTRICT {
             return error!(EINVAL);
         }
@@ -624,7 +629,7 @@ impl PerfEventParanoid {
 impl BytesFileOps for PerfEventParanoid {
     fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
-        let value: i32 = fs_args::parse(FsString::from(data).as_ref())?;
+        let value: i32 = parse_sysctl_int(&data)?;
         current_task.kernel().perf_event_paranoid.store(value, Ordering::Relaxed);
         Ok(())
     }
@@ -666,22 +671,16 @@ struct SystemLimitFile<T: AtomicLimit + Send + Sync + 'static> {
     marker: std::marker::PhantomData<T>,
 }
 
-impl<T: AtomicLimit + Send + Sync + 'static> SystemLimitFile<T>
-where
-    <T::ValueType as std::str::FromStr>::Err: std::fmt::Debug,
-{
+impl<T: AtomicLimit + Send + Sync + 'static> SystemLimitFile<T> {
     pub fn new_node() -> impl FsNodeOps {
         BytesFile::new_node(Self { marker: Default::default() })
     }
 }
 
-impl<T: AtomicLimit + Send + Sync + 'static> BytesFileOps for SystemLimitFile<T>
-where
-    <T::ValueType as std::str::FromStr>::Err: std::fmt::Debug,
-{
+impl<T: AtomicLimit + Send + Sync + 'static> BytesFileOps for SystemLimitFile<T> {
     fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         security::check_task_capable(current_task, T::WRITE_CAP)?;
-        let value = fs_args::parse(FsString::from(data).as_ref())?;
+        let value = parse_sysctl_int(&data)?;
         T::store(current_task, value)?;
         Ok(())
     }
@@ -950,7 +949,7 @@ impl SwappinessFile {
 
 impl BytesFileOps for SwappinessFile {
     fn write(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let value: u32 = fs_args::parse(FsString::from(data).as_ref())?;
+        let value: u32 = parse_sysctl_int(&data)?;
         if value > Self::MAX {
             return error!(EINVAL);
         }
@@ -965,7 +964,8 @@ impl BytesFileOps for SwappinessFile {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::spawn_kernel_with_procfs;
+    use super::parse_sysctl_int;
+    use crate::testing::{read_sysctl, spawn_kernel_with_procfs, write_sysctl};
     use starnix_core::task::{CurrentTask, KernelFeatures};
     use starnix_core::vfs::{
         CacheConfig, CacheMode, DirEntry, FileObject, FileOps, FileSystem, FileSystemOps,
@@ -1150,6 +1150,66 @@ mod tests {
             current_task.trigger_delayed_releaser();
             assert_eq!(weak_fs.strong_count(), 0);
             assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_parse_sysctl_int() {
+        assert_eq!(parse_sysctl_int::<i32>(b"0"), Ok(0));
+        assert_eq!(parse_sysctl_int::<i32>(b" 42\n"), Ok(42));
+        assert_eq!(parse_sysctl_int::<i32>(b"-1"), Ok(-1));
+        assert_eq!(parse_sysctl_int::<i32>(b"\t-2\r\n"), Ok(-2));
+        assert_eq!(parse_sysctl_int::<u32>(b" 60\n"), Ok(60));
+        assert_eq!(parse_sysctl_int::<usize>(b"65536\n"), Ok(65536));
+        assert_eq!(parse_sysctl_int::<u8>(b"2\n"), Ok(2));
+
+        for invalid in [
+            &b""[..],
+            &b" \t\n"[..],
+            &b"+0"[..],
+            &b"+1"[..],
+            &b"+60"[..],
+            &b" +1\n"[..],
+            &b"\t+1\r\n"[..],
+            &b"\xc2\xa01"[..],
+            &b"\xff"[..],
+            &b"abc"[..],
+        ] {
+            assert_eq!(parse_sysctl_int::<i32>(invalid), error!(EINVAL), "{invalid:?}");
+            assert_eq!(parse_sysctl_int::<u32>(invalid), error!(EINVAL), "{invalid:?}");
+            assert_eq!(parse_sysctl_int::<usize>(invalid), error!(EINVAL), "{invalid:?}");
+            assert_eq!(parse_sysctl_int::<u8>(invalid), error!(EINVAL), "{invalid:?}");
+        }
+
+        assert_eq!(parse_sysctl_int::<u32>(b"-1"), error!(EINVAL));
+        assert_eq!(parse_sysctl_int::<usize>(b"-1"), error!(EINVAL));
+        assert_eq!(parse_sysctl_int::<u8>(b"-1"), error!(EINVAL));
+    }
+
+    #[::fuchsia::test]
+    async fn test_kptr_restrict_rejects_leading_plus() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let path = "/proc/sys/kernel/kptr_restrict";
+            assert_eq!(write_sysctl(current_task, path, b" 1\n"), Ok(3));
+            assert_eq!(read_sysctl(current_task, path), "1\n");
+
+            for invalid in [&b"+0"[..], &b"+1"[..], &b"+60"[..], &b" +1\n"[..]] {
+                assert_eq!(
+                    write_sysctl(current_task, path, invalid),
+                    error!(EINVAL),
+                    "{path} should reject {invalid:?}"
+                );
+                assert_eq!(
+                    read_sysctl(current_task, path),
+                    "1\n",
+                    "{path} should remain unchanged after rejected {invalid:?}"
+                );
+            }
+
+            // Preserve zero-length write no-op behavior on kptr_restrict.
+            assert_eq!(write_sysctl(current_task, path, b""), Ok(0));
+            assert_eq!(read_sysctl(current_task, path), "1\n");
         })
         .await;
     }
