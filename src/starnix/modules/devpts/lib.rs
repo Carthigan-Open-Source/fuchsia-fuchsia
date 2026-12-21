@@ -69,13 +69,9 @@ pub fn dev_pts_fs(
 }
 
 pub fn new_pts_fs(kernel: &Kernel, options: FileSystemOptions) -> Result<FileSystemHandle, Errno> {
-    let state = if options.params.get(b"newinstance").is_some() {
-        Arc::new(TtyState::default())
-    } else {
-        kernel.expando.get::<TtyState>()
-    };
-
-    new_pts_fs_with_state(kernel, options, state)
+    // Since Linux 4.7, every devpts mount creates an isolated instance; the `newinstance` mount
+    // option is accepted for compatibility and has no effect.
+    new_pts_fs_with_state(kernel, options, Arc::new(TtyState::default()))
 }
 
 pub fn new_pts_fs_with_state(
@@ -1250,6 +1246,33 @@ mod tests {
             assert_eq!(pts_stats.st_mode & FileMode::PERMISSIONS.bits(), 0o600);
             assert_eq!(pts_stats.st_uid, 22);
             // TODO(qsr): Check that gid is tty.
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_secondary_non_newinstance_mount_is_isolated() {
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let fs1 = new_pts_fs(kernel);
+            let fs2 = new_pts_fs(kernel);
+            let mount = MountInfo::detached();
+
+            let _ptmx = open_ptmx_and_unlock(task, &fs1).expect("ptmx");
+            {
+                let pts = lookup_node(task, &fs1, "0".into()).expect("lookup replica");
+                pts.entry.node.chmod(task, &mount, FileMode::from_bits(0o640)).expect("chmod");
+                pts.entry.node.chown(task, &mount, Some(1000), Some(2001)).expect("chown");
+            }
+
+            assert_eq!(lookup_node(task, &fs2, "0".into()).map(|_| ()), error!(ENOENT));
+
+            let pts = lookup_node(task, &fs1, "0".into()).expect("re-lookup replica");
+            let stats = pts.entry.node.stat(task).expect("stat");
+            assert_eq!(stats.st_mode & FileMode::PERMISSIONS.bits(), 0o640);
+            assert_eq!(stats.st_uid, 1000);
+            assert_eq!(stats.st_gid, 2001);
         })
         .await;
     }

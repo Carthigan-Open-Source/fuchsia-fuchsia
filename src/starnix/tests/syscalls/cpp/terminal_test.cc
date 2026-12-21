@@ -19,6 +19,7 @@
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
+#include <linux/capability.h>
 
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -856,6 +857,52 @@ TEST_F(DevPtsCredsTest, ReplicaOwnerUsesSetfsuidWhenRoot) {
     EXPECT_EQ(st.st_gid, 2001u);
   });
   ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that mounting a second devpts instance without `newinstance` stays
+// isolated: it allocates PTY index 0 independently with default metadata, does
+// not expose an existing replica with reset metadata, and closing its PTY
+// leaves the primary mount's replica intact.
+TEST_F(DevPtsCredsTest, SecondaryMountDoesNotResetReplicaPermissions) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  MountedDevPts pts1;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts1, "ptmxmode=0666"));
+  MountedDevPts pts2;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts2, "ptmxmode=0666"));
+
+  fbl::unique_fd main_fd;
+  std::string replica_name;
+  struct stat st = {};
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts1.fd(), &main_fd, &replica_name, &st));
+  ASSERT_EQ(replica_name, "0");
+
+  ASSERT_THAT(fchmodat(pts1.fd(), replica_name.c_str(), 0640, 0), SyscallSucceeds());
+  ASSERT_THAT(fchownat(pts1.fd(), replica_name.c_str(), 1000, 2001, 0), SyscallSucceeds());
+
+  struct stat secondary_st = {};
+  EXPECT_THAT(fstatat(pts2.fd(), replica_name.c_str(), &secondary_st, 0),
+              SyscallFailsWithErrno(ENOENT));
+
+  {
+    fbl::unique_fd secondary_main_fd;
+    std::string secondary_name;
+    struct stat secondary_new_st = {};
+    ASSERT_NO_FATAL_FAILURE(
+        OpenMainAndStatReplica(pts2.fd(), &secondary_main_fd, &secondary_name, &secondary_new_st));
+    EXPECT_EQ(secondary_name, "0");
+    EXPECT_TRUE(S_ISCHR(secondary_new_st.st_mode));
+    EXPECT_EQ(secondary_new_st.st_mode & 07777u, st.st_mode & 07777u);
+    EXPECT_EQ(secondary_new_st.st_uid, st.st_uid);
+    EXPECT_EQ(secondary_new_st.st_gid, st.st_gid);
+  }
+  EXPECT_THAT(fstatat(pts2.fd(), replica_name.c_str(), &secondary_st, 0),
+              SyscallFailsWithErrno(ENOENT));
+
+  struct stat primary_st = {};
+  ASSERT_THAT(fstatat(pts1.fd(), replica_name.c_str(), &primary_st, 0), SyscallSucceeds());
+  EXPECT_EQ(primary_st.st_mode & 07777u, 0640u);
+  EXPECT_EQ(primary_st.st_uid, 1000u);
+  EXPECT_EQ(primary_st.st_gid, 2001u);
 }
 
 TEST_F(Pty, SessionLeaderExitSendsSighup) {
