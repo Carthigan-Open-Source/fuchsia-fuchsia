@@ -30,9 +30,10 @@ pub trait FxfsBlobMetadataExt: Sized {
         blob_object: &StoreObjectHandle<S>,
     ) -> impl std::future::Future<Output = Result<(Self, Option<u64>), Error>> + Send;
 
-    /// Writes the metadata to the `AttributeId::BLOB_METADATA` attribute on `blob_object`,
-    /// recording `uncompressed_size` inline on the attribute record. If the metadata is equal to
-    /// `BlobMetadata::empty()` then the attribute isn't written.
+    /// Writes the metadata to a new `AttributeId::BLOB_METADATA` attribute on `blob_object`
+    /// (which must not already exist), recording `uncompressed_size` inline on the attribute
+    /// record. If the metadata is equal to `BlobMetadata::empty()` then the attribute isn't
+    /// written.
     fn write_to<S: LocalHandleOwner>(
         &self,
         blob_object: &DataObjectHandle<S>,
@@ -107,7 +108,7 @@ impl FxfsBlobMetadataExt for BlobMetadata {
             let mut buf = Vec::new();
             self.serialize_with_version(&mut buf)?;
             blob_object
-                .write_blob_metadata_attr(&buf, uncompressed_size)
+                .write_new_blob_metadata_attr(&buf, uncompressed_size)
                 .await
                 .context("Failed to write blob metadata attribute.")
         }
@@ -188,6 +189,7 @@ mod tests {
     };
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, OpenFxFilesystem};
+    use crate::fsck::fsck;
     use crate::object_handle::{ObjectHandle as _, WriteObjectHandle as _};
     use crate::object_store::transaction::{LockKey, Options, lock_keys};
     use crate::object_store::{
@@ -204,15 +206,15 @@ mod tests {
     const TEST_DEVICE_BLOCK_COUNT: u64 = 16 * 1024;
     const TEST_OBJECT_NAME: &str = "foo";
 
-    async fn test_filesystem() -> OpenFxFilesystem {
-        let device =
-            DeviceHolder::new(FakeDevice::new(TEST_DEVICE_BLOCK_COUNT, TEST_DEVICE_BLOCK_SIZE));
+    async fn test_filesystem_with_block_count(block_count: u64) -> OpenFxFilesystem {
+        let device = DeviceHolder::new(FakeDevice::new(block_count, TEST_DEVICE_BLOCK_SIZE));
         FxFilesystem::new_empty(device).await.expect("new_empty failed")
     }
 
-    async fn test_filesystem_and_empty_object() -> (OpenFxFilesystem, DataObjectHandle<ObjectStore>)
-    {
-        let fs = test_filesystem().await;
+    async fn test_filesystem_and_empty_object_with_block_count(
+        block_count: u64,
+    ) -> (OpenFxFilesystem, DataObjectHandle<ObjectStore>) {
+        let fs = test_filesystem_with_block_count(block_count).await;
         let store = fs.root_store();
 
         let mut transaction = fs
@@ -242,6 +244,11 @@ mod tests {
         transaction.commit().await.expect("commit failed");
 
         (fs, object)
+    }
+
+    async fn test_filesystem_and_empty_object() -> (OpenFxFilesystem, DataObjectHandle<ObjectStore>)
+    {
+        test_filesystem_and_empty_object_with_block_count(TEST_DEVICE_BLOCK_COUNT).await
     }
 
     #[fuchsia::test(threads = 3)]
@@ -572,6 +579,48 @@ mod tests {
         let (_root, leaves) =
             MerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()).complete(&data);
         assert_eq!(leaves.len(), 2);
+    }
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_write_and_read_large_blob_metadata() {
+        // 32 MiB fake device to comfortably hold an ~8.5 MiB serialized `BlobMetadata` attribute
+        // (corresponding to a compressed 2 GiB blob) alongside journal overhead.
+        let (fs, object) = test_filesystem_and_empty_object_with_block_count(64 * 1024).await;
+
+        let uncompressed_size = 2u64 * 1024 * 1024 * 1024;
+        let merkle_leaves: Vec<[u8; 32]> = (0..262_144u32)
+            .map(|i| {
+                let mut leaf = [0u8; 32];
+                leaf[..4].copy_from_slice(&i.to_le_bytes());
+                leaf
+            })
+            .collect();
+        let compressed_offsets: Vec<u64> = (0..65_536u64).map(|i| i * 16 * 1024).collect();
+        let metadata = BlobMetadata {
+            merkle_leaves,
+            format: BlobFormat::ChunkedZstd { chunk_size: 32 * 1024, compressed_offsets },
+        };
+
+        let serialized_size = metadata.serialized_size().expect("serialized_size failed");
+        assert!(
+            serialized_size > 8 * 1024 * 1024,
+            "expected serialized BlobMetadata ({serialized_size} bytes) to exceed 8 MiB"
+        );
+
+        metadata
+            .write_to(&object, uncompressed_size)
+            .await
+            .expect("failed to write large metadata");
+        assert_eq!(object.store().graveyard_count(), 0);
+
+        let (read_metadata, read_size) = BlobMetadata::read_with_uncompressed_size(&object)
+            .await
+            .expect("failed to read large metadata");
+        assert_eq!(read_metadata, metadata);
+        assert_eq!(read_size, Some(uncompressed_size));
+
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
     }
 
     #[fuchsia::test]

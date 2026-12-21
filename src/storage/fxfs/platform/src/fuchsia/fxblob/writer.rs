@@ -1070,7 +1070,9 @@ impl RingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuchsia::fxblob::testing::{BlobFixture, new_blob_fixture, open_blob_fixture};
+    use crate::fuchsia::fxblob::testing::{
+        BlobFixture, new_blob_fixture, open_blob_fixture, overwrite_blob_metadata_attr,
+    };
     use crate::fuchsia::testing::{TestFixture, TestFixtureOptions};
     use core::ops::Range;
     use delivery_blob::{CompressionMode, Type1Blob, Type2Blob, Type3Blob};
@@ -1078,6 +1080,7 @@ mod tests {
     use fidl_fuchsia_io::UnlinkOptions;
     use fuchsia_async::{self as fasync, TimeoutExt as _};
     use fuchsia_component_client::connect_to_protocol_at_dir_svc;
+    use fxfs::serialized_types::VersionedLatest as _;
     use fxfs_make_blob_image::{CompressionAlgorithm, FxBlobBuilder};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -1871,10 +1874,9 @@ mod tests {
                     panic!("Expected Zstd")
                 }
             }
-            metadata
-                .write_to(&blob_object, BLOB_SIZE as u64)
-                .await
-                .expect("Failed to write blob metadata");
+            let mut buf = Vec::new();
+            metadata.serialize_with_version(&mut buf).expect("Failed to serialize blob metadata");
+            overwrite_blob_metadata_attr(&blob_object, &buf, BLOB_SIZE as u64).await;
         };
         // Hold a VMO from the original blob so overwrite updates the active mapping in place.
         let old_blob_vmo = fixture.get_blob_vmo(hash).await;

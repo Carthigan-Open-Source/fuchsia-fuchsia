@@ -6657,9 +6657,9 @@ async fn test_blob_metadata_attribute_valid() {
             .expect("create_child_file failed");
         transaction.commit().await.expect("commit failed");
         handle
-            .write_blob_metadata_attr(b"metadata", 16384)
+            .write_new_blob_metadata_attr(b"metadata", 16384)
             .await
-            .expect("write_blob_metadata_attr failed");
+            .expect("write_new_blob_metadata_attr failed");
     }
     test.remount().await.expect("remount failed");
     test.run(TestOptions::default()).await.expect("fsck should succeed");
