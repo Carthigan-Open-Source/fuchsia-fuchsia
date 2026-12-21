@@ -982,7 +982,7 @@ impl DirEntry {
         }
 
         if !was_already_dead {
-            child_to_unlink.finish_destroy(&current_task.kernel().mounts);
+            child_to_unlink.finish_destroy(Some(&current_task.kernel().mounts));
         }
 
         Ok(())
@@ -1046,18 +1046,22 @@ impl DirEntry {
     }
 
     /// Completes destruction of a directory entry after transitioning it to `IS_DEAD`, evicting it
-    /// from filesystem caches, detaching mounts, and emitting deletion notifications.
+    /// from filesystem caches, optionally detaching mounts when `mounts` is `Some`, and emitting
+    /// deletion notifications.
     ///
     /// Callers must not hold any `DirEntry::children` locks.
-    fn finish_destroy(self: DirEntryHandle, mounts: &Mounts) {
-        self.evict_from_cache(Some(mounts));
+    fn finish_destroy(self: DirEntryHandle, mounts: Option<&Mounts>) {
+        self.evict_from_cache(mounts);
         self.notify_deletion();
     }
 
     /// Destroy this directory entry.
     ///
+    /// If `mounts` is `Some`, detaches any mounts on this entry; if `None`, leaves attached mounts
+    /// on the `IS_DEAD` entry until their parent mount is detached.
+    ///
     /// Notice that this method takes `self` by value to destroy this reference.
-    fn destroy(self: DirEntryHandle, mounts: &Mounts) {
+    fn destroy(self: DirEntryHandle, mounts: Option<&Mounts>) {
         if self.mark_dead() {
             return;
         }
@@ -1644,7 +1648,7 @@ impl DirEntry {
                 if is_case_only_rename {
                     fs.will_destroy_dir_entry(&replaced);
                 } else if !replaced_was_already_dead {
-                    replaced.finish_destroy(&current_task.kernel().mounts);
+                    replaced.finish_destroy(Some(&current_task.kernel().mounts));
                 }
             }
         }
@@ -1691,18 +1695,23 @@ impl DirEntry {
         }
     }
 
-    /// Remove the child with the given name from the children cache.  The child must not have any
-    /// mounts.
-    pub fn remove_child(&self, name: &FsStr, mounts: &Mounts) {
+    /// Removes the child with the given name from the children cache and marks it `IS_DEAD`.
+    ///
+    /// If `mounts` is `Some`, detaches any mounts on the removed child; if `None`, leaves
+    /// attached mounts on the `IS_DEAD` child until their parent mount is detached.
+    pub fn remove_child(&self, name: &FsStr, mounts: Option<&Mounts>) {
         self.remove_child_if(name, mounts, |_| true);
     }
 
     /// Removes the child with the given name from the children cache if `predicate` returns `true`
-    /// while holding the children write lock. The child must not have any mounts.
+    /// while holding the children write lock, and marks the removed child `IS_DEAD`.
+    ///
+    /// If `mounts` is `Some`, detaches any mounts on the removed child; if `None`, leaves
+    /// attached mounts on the `IS_DEAD` child until their parent mount is detached.
     pub fn remove_child_if(
         &self,
         name: &FsStr,
-        mounts: &Mounts,
+        mounts: Option<&Mounts>,
         predicate: impl FnOnce(&DirEntryHandle) -> bool,
     ) {
         // Declare `child` before `children` so any last reference drops after releasing the lock.
@@ -1835,7 +1844,7 @@ impl DirEntry {
                         // The cached child is no longer valid. Destroy it so that `create_fn`
                         // provides a fresh node.
                         if self.remove_matching_child(name, &child) {
-                            child.destroy(&current_task.kernel().mounts);
+                            child.destroy(Some(&current_task.kernel().mounts));
                         }
                     }
                 }
@@ -2893,6 +2902,7 @@ mod tests {
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::unmount_flags::UnmountFlags;
     use starnix_uapi::vfs::ResolveFlags;
     use starnix_uapi::{errno, ino_t, off_t, statfs};
     use std::sync::atomic::AtomicUsize;
@@ -3190,7 +3200,7 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let fs = TmpFs::new_fs(current_task.kernel());
             let root = fs.root();
-            let mounts = &current_task.kernel().mounts;
+            let mounts = Some(&current_task.kernel().mounts);
 
             // Missing entry does not invoke the predicate.
             root.remove_child_if("missing".into(), mounts, |_| {
@@ -3243,6 +3253,53 @@ mod tests {
                 false
             });
             assert!(root.read_children().get("uncached_entry".into()).is_none());
+
+            // Passing `Some(mounts)` detaches mounts on the removed child; passing `None` leaves
+            // them attached on the `IS_DEAD` entry until the parent mount is detached.
+            let ns = Namespace::new(fs.clone());
+            let target = ns
+                .root()
+                .create_node(current_task, "target".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create target");
+            let mnt_fs = TmpFs::new_fs(current_task.kernel());
+            let mnt_point = ns
+                .root()
+                .create_node(current_task, "mnt".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create mnt");
+            mnt_point
+                .mount(WhatToMount::Fs(mnt_fs.clone()), MountpointFlags::empty())
+                .expect("mount mnt_fs");
+            let mnt_root = ns
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "mnt".into())
+                .expect("lookup mnt");
+
+            let detach_dir = mnt_root
+                .create_node(current_task, "detach_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create detach_dir");
+            detach_dir
+                .mount(WhatToMount::Bind(target.clone()), MountpointFlags::empty())
+                .expect("bind mount on detach_dir");
+            assert!(detach_dir.entry.has_mounts());
+            mnt_fs.root().remove_child("detach_dir".into(), mounts);
+            assert!(detach_dir.entry.is_dead());
+            assert!(!detach_dir.entry.has_mounts());
+
+            let keep_dir = mnt_root
+                .create_node(current_task, "keep_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create keep_dir");
+            keep_dir
+                .mount(WhatToMount::Bind(target), MountpointFlags::empty())
+                .expect("bind mount on keep_dir");
+            assert!(keep_dir.entry.has_mounts());
+            mnt_fs.root().remove_child("keep_dir".into(), None);
+            assert!(keep_dir.entry.is_dead());
+            assert!(keep_dir.entry.has_mounts());
+            let keep_entry = Arc::clone(&keep_dir.entry);
+            std::mem::drop(keep_dir);
+            std::mem::drop(detach_dir);
+            mnt_root.unmount(UnmountFlags::DETACH).expect("detach mnt_fs");
+            assert!(!keep_entry.has_mounts());
         })
         .await;
     }
@@ -4301,8 +4358,8 @@ mod tests {
             create_file(&locked, "locked_file");
             set_locked(&setup_sub, true);
             drop(setup_sub);
-            locked.entry.remove_child("nokey_sub".into(), &current_task.kernel().mounts);
-            locked.entry.remove_child("locked_file".into(), &current_task.kernel().mounts);
+            locked.entry.remove_child("nokey_sub".into(), Some(&current_task.kernel().mounts));
+            locked.entry.remove_child("locked_file".into(), Some(&current_task.kernel().mounts));
             set_locked(&locked, true);
 
             // 1. A child resolved under a locked directory is marked `NO_KEY` and not cached in
@@ -4378,7 +4435,7 @@ mod tests {
             create_dir(&pipelined_enc, "nokey_sub");
             set_locked(&pipelined_enc, true);
             drop(pipelined_enc);
-            root.entry.remove_child("pipelined_enc".into(), &current_task.kernel().mounts);
+            root.entry.remove_child("pipelined_enc".into(), Some(&current_task.kernel().mounts));
 
             let pipelined = root.entry.get_children_pipelined(
                 &current_task,
@@ -4457,7 +4514,7 @@ mod tests {
             create_file(&setup_ephemeral, "ephemeral_leaf");
             set_locked(&setup_ephemeral, true);
             drop(setup_ephemeral);
-            locked.entry.remove_child("ephemeral_sub".into(), &current_task.kernel().mounts);
+            locked.entry.remove_child("ephemeral_sub".into(), Some(&current_task.kernel().mounts));
             set_locked(&locked, true);
 
             let ephemeral_sub = lookup(&locked, "ephemeral_sub").expect("lookup ephemeral_sub");
@@ -5495,7 +5552,7 @@ mod tests {
             dir_entries(&locked.entry.node)
                 .lock()
                 .insert("cipher_sub".into(), sub.entry.node.clone());
-            locked.entry.remove_child("plain_sub".into(), &current_task.kernel().mounts);
+            locked.entry.remove_child("plain_sub".into(), Some(&current_task.kernel().mounts));
             drop(sub);
 
             // Lock `locked` and trigger unlock mid-source-lookup so `renamed` ("cipher_sub") is
@@ -5920,7 +5977,7 @@ mod tests {
 
             // Drop `sub` from `root.children` so pipelining runs at `root` and prefetches `missing`.
             drop(sub);
-            root.entry.remove_child("sub".into(), &current_task.kernel().mounts);
+            root.entry.remove_child("sub".into(), Some(&current_task.kernel().mounts));
             let res = root.entry.get_children_pipelined(
                 &current_task,
                 &root.mount,
@@ -5952,7 +6009,7 @@ mod tests {
             assert_eq!(lookups.load(Ordering::SeqCst), n);
 
             // `remove_child` invalidates the cached negative.
-            sub.entry.remove_child("missing".into(), &current_task.kernel().mounts);
+            sub.entry.remove_child("missing".into(), Some(&current_task.kernel().mounts));
             assert_eq!(
                 sub.lookup_child(&current_task, &mut LookupContext::default(), "missing".into())
                     .unwrap_err(),
@@ -6228,7 +6285,9 @@ mod tests {
                 .create_node(current_task, "existing".into(), mode!(IFREG, 0o644), DeviceId::NONE)
                 .expect("create existing");
             drop(existing_child);
-            destroyed_dir.entry.remove_child("existing".into(), &current_task.kernel().mounts);
+            destroyed_dir
+                .entry
+                .remove_child("existing".into(), Some(&current_task.kernel().mounts));
 
             *counting_fs(&fs).revalidate_result.lock() = Some(RevalidateResult::Destroy);
             let fresh = root
@@ -6327,7 +6386,7 @@ mod tests {
                 .expect("create secret");
             let secret_ino = secret.entry.node.ino;
             drop(secret);
-            enc.entry.remove_child("secret".into(), &current_task.kernel().mounts);
+            enc.entry.remove_child("secret".into(), Some(&current_task.kernel().mounts));
 
             // Simulate the ABA race: the directory starts unlocked, the key is removed before the
             // backing lookup sees it (so the backing filesystem returns ENOENT for the plaintext
@@ -6410,7 +6469,7 @@ mod tests {
                 .create_node(&current_task, nokey_name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
                 .expect("create target");
             drop(locked_target);
-            enc.entry.remove_child(nokey_name.into(), &current_task.kernel().mounts);
+            enc.entry.remove_child(nokey_name.into(), Some(&current_task.kernel().mounts));
 
             let plaintext_node = fs.create_node_and_allocate_node_id(
                 CountingFileNode,
@@ -6578,7 +6637,8 @@ mod tests {
                     errno!(ENOENT)
                 );
                 assert_eq!(lookups.load(Ordering::SeqCst), n + 2);
-                root.entry.remove_child("transient_err".into(), &current_task.kernel().mounts);
+                root.entry
+                    .remove_child("transient_err".into(), Some(&current_task.kernel().mounts));
             }
         })
         .await;
@@ -6706,7 +6766,7 @@ mod tests {
                 .expect("create target");
             let target_ino = target.entry.node.ino;
             drop(target);
-            enc.entry.remove_child("target".into(), &current_task.kernel().mounts);
+            enc.entry.remove_child("target".into(), Some(&current_task.kernel().mounts));
 
             // 1. Positive hit while an unrelated key is added and removed in flight: the entry
             // must stay unlocked (`!NO_KEY`) and cached, and `unlink` must still succeed.

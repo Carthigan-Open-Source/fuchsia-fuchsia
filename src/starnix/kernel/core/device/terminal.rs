@@ -145,7 +145,7 @@ impl Terminal {
         // Remove the entry in the file system.
         let id = FsString::from(self.id.to_string());
         // The child is not a directory, the mount doesn't matter.
-        self.dev_pts_root.remove_child(id.as_ref(), &Mounts::new());
+        self.dev_pts_root.remove_child(id.as_ref(), Some(&Mounts::new()));
         self.write().main_close();
     }
 
