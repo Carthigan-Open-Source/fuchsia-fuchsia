@@ -43,6 +43,7 @@ impl MountParams {
         self.options.get(&key.into())
     }
 
+    /// Parses the value for `key` using [`parse`].
     pub fn get_as<T: std::str::FromStr>(&self, key: &[u8]) -> Result<Option<T>, Errno>
     where
         <T as std::str::FromStr>::Err: std::fmt::Debug,
@@ -119,7 +120,13 @@ impl Display for MountParams {
 
 /// Parses `data` slice into another type.
 ///
-/// This relies on str::parse so expects `data` to be utf8.
+/// This delegates to [`parse_with`], which requires valid UTF-8 and trims leading and trailing
+/// whitespace via `.trim()` (unlike Linux `mount(2)`) before calling `str::parse`. For integer
+/// types, `str::parse` intentionally accepts a single leading `'+'`, matching modern Linux
+/// `mount(2)` options (such as `tmpfs` `uid`/`gid`, `proc` `gid`, and `fuse` `fd`). Note that
+/// options such as `devpts` `uid`/`gid`/`mode` and `tmpfs` `size=` reject a leading `'+'` on
+/// Linux 6.6; callers parsing interfaces that reject leading `'+'` (such as `/proc/sys` sysctls)
+/// should use a dedicated parser instead.
 pub fn parse<F: std::str::FromStr>(data: &FsStr) -> Result<F, Errno>
 where
     <F as std::str::FromStr>::Err: std::fmt::Debug,
@@ -129,7 +136,8 @@ where
 
 /// Parses `data` slice into another type.
 ///
-/// This relies on str::parse so expects `data` to be utf8.
+/// This requires valid UTF-8 and trims leading and trailing whitespace via `.trim()` before
+/// invoking `parser`.
 pub fn parse_with<F, E: std::fmt::Debug>(
     data: &FsStr,
     parser: impl FnOnce(&str) -> Result<F, E>,
@@ -204,6 +212,7 @@ mod tests {
     use flyweights::FlyByteStr;
     use maplit::hashmap;
     use starnix_types::string::FsStr;
+    use starnix_uapi::error;
     use starnix_uapi::mount_flags::MountFlags;
     use std::collections::HashSet;
 
@@ -307,6 +316,30 @@ mod tests {
     #[::fuchsia::test]
     fn parse_data() {
         assert_eq!(parse::<usize>("42".into()), Ok(42));
+    }
+
+    #[::fuchsia::test]
+    fn parse_integer_leading_plus() {
+        assert_eq!(parse::<u32>("+0".into()), Ok(0));
+        assert_eq!(parse::<u32>("+42".into()), Ok(42));
+        assert_eq!(parse::<i32>("+7".into()), Ok(7));
+        assert_eq!(parse::<u32>(" +42 ".into()), Ok(42));
+        assert_eq!(parse::<u32>("\t+0\n".into()), Ok(0));
+        assert_eq!(parse::<i32>(" +7 ".into()), Ok(7));
+        assert_eq!(parse::<i32>(" -7\n".into()), Ok(-7));
+        assert_eq!(parse::<u32>("++42".into()), error!(EINVAL));
+        assert_eq!(parse::<u32>("-1".into()), error!(EINVAL));
+        assert_eq!(parse::<u32>("+".into()), error!(EINVAL));
+        assert_eq!(parse::<i32>("+-7".into()), error!(EINVAL));
+        assert_eq!(parse::<i32>("-+7".into()), error!(EINVAL));
+        assert_eq!(parse::<i32>("++7".into()), error!(EINVAL));
+
+        let params = MountParams::parse(b"uid=+0,gid=+1000,bad_double=++1,bad_neg=-1".into())
+            .expect("parse mount options");
+        assert_eq!(params.get_as::<u32>(b"uid"), Ok(Some(0)));
+        assert_eq!(params.get_as::<u32>(b"gid"), Ok(Some(1000)));
+        assert_eq!(params.get_as::<u32>(b"bad_double"), error!(EINVAL));
+        assert_eq!(params.get_as::<u32>(b"bad_neg"), error!(EINVAL));
     }
 
     #[::fuchsia::test]

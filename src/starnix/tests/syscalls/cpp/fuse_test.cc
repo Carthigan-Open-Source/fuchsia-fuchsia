@@ -1706,6 +1706,56 @@ TEST_F(FuseTest, Rmdir) {
   ASSERT_NE(rmdir(dir.c_str()), 0);
 }
 
+// Linux FUSE `fd=` mount option accepts a single leading `'+'` and rejects double `'+'` with
+// EINVAL.
+TEST_F(FuseServerTest, MountAcceptsLeadingPlusFd) {
+  test_helper::ScopedTempDir temp_dir;
+  std::string mount_dir = temp_dir.path() + "/mnt";
+  ASSERT_THAT(mkdir(mount_dir.c_str(), 0700), SyscallSucceeds());
+
+  fbl::unique_fd fuse_fd(open("/dev/fuse", O_RDWR | O_CLOEXEC));
+  if (!test_helper::IsStarnix() && !fuse_fd.is_valid() && (errno == ENOENT || errno == ENODEV)) {
+    GTEST_SKIP() << "/dev/fuse is not available";
+  }
+  ASSERT_TRUE(fuse_fd.is_valid()) << strerror(errno);
+
+  struct stat stat_buffer = {};
+  ASSERT_THAT(stat(mount_dir.c_str(), &stat_buffer), SyscallSucceeds());
+
+  std::string invalid_options =
+      fxl::StringPrintf("fd=++%i,rootmode=%o,user_id=%u,group_id=%u", fuse_fd.get(),
+                        stat_buffer.st_mode & S_IFMT, getuid(), getgid());
+  ASSERT_THAT(mount("fuse", mount_dir.c_str(), "fuse", 0, invalid_options.c_str()),
+              SyscallFailsWithErrno(EINVAL));
+
+  std::string valid_options =
+      fxl::StringPrintf("fd=+%i,rootmode=%o,user_id=%u,group_id=%u", fuse_fd.get(),
+                        stat_buffer.st_mode & S_IFMT, getuid(), getgid());
+  ASSERT_THAT(mount("fuse", mount_dir.c_str(), "fuse", 0, valid_options.c_str()),
+              SyscallSucceeds());
+  auto cleanup = fit::defer([&] { umount2(mount_dir.c_str(), MNT_DETACH); });
+
+  std::thread trigger_thread([&] {
+    struct stat st = {};
+    stat((mount_dir + "/probe").c_str(), &st);
+  });
+  auto join_trigger = fit::defer([&] {
+    fuse_fd.reset();
+    if (trigger_thread.joinable()) {
+      trigger_thread.join();
+    }
+  });
+
+  std::vector<uint8_t> req_buf(FUSE_MIN_READ_BUFFER * 2);
+  ssize_t read_len = HANDLE_EINTR(read(fuse_fd.get(), req_buf.data(), req_buf.size()));
+  ASSERT_THAT(read_len, SyscallSucceeds());
+  ASSERT_GE(read_len, static_cast<ssize_t>(sizeof(fuse_in_header) + sizeof(fuse_init_in)));
+
+  fuse_in_header in_header = {};
+  memcpy(&in_header, req_buf.data(), sizeof(in_header));
+  EXPECT_EQ(in_header.opcode, static_cast<uint32_t>(FUSE_INIT));
+}
+
 TEST_F(FuseServerTest, ShortReadAndMalformedWriteErrorPreserveQueue) {
   test_helper::ScopedTempDir temp_dir;
   std::string mount_dir = temp_dir.path() + "/mnt";

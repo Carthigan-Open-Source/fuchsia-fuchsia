@@ -2595,6 +2595,54 @@ TEST_F(ProcMountsTest, FilesystemMountOptions) {
   temp_dir.reset();
 }
 
+// Linux procfs `gid=` mount option accepts a single leading `'+'` and rejects double `'+'` or
+// negative values with EINVAL.
+TEST_F(ProcMountsTest, ProcMountAcceptsLeadingPlusGid) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
+
+  test_helper::ScopedTempDir temp_dir;
+  auto expect_gid_option = [&](std::optional<std::string_view> expected_gid) {
+    std::string opts = MountOptionsFor(temp_dir.path());
+    std::optional<test_helper::MountInfo> mount_info =
+        test_helper::ReadMountInfoLine(temp_dir.path());
+    ASSERT_TRUE(mount_info.has_value());
+
+    if (expected_gid.has_value()) {
+      EXPECT_TRUE(cpp23::contains(opts, *expected_gid)) << "opts: " << opts;
+      EXPECT_TRUE(cpp23::contains(mount_info->super_options, *expected_gid))
+          << "super_options: " << mount_info->super_options;
+    } else {
+      EXPECT_FALSE(opts.empty());
+      EXPECT_FALSE(cpp23::contains(opts, "gid=")) << "opts: " << opts;
+      EXPECT_FALSE(cpp23::contains(mount_info->super_options, "gid="))
+          << "super_options: " << mount_info->super_options;
+    }
+  };
+
+  {
+    auto proc_mount = test_helper::ScopedMount::Mount("none", temp_dir.path(), "proc", 0, "gid=+0");
+    ASSERT_THAT(proc_mount, SyscallResultIsOk());
+    ASSERT_NO_FATAL_FAILURE(expect_gid_option(std::nullopt));
+  }
+
+  {
+    auto proc_mount =
+        test_helper::ScopedMount::Mount("none", temp_dir.path(), "proc", 0, "gid=+3009");
+    ASSERT_THAT(proc_mount, SyscallResultIsOk());
+    ASSERT_NO_FATAL_FAILURE(expect_gid_option("gid=3009"));
+
+    ASSERT_THAT(mount("none", temp_dir.path().c_str(), "proc", MS_REMOUNT, "gid=+0"),
+                SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(expect_gid_option(std::nullopt));
+  }
+
+  for (const char *invalid : {"gid=++0", "gid=-1"}) {
+    EXPECT_THAT(test_helper::ScopedMount::Mount("none", temp_dir.path(), "proc", 0, invalid),
+                SyscallResultIsErrno(EINVAL))
+        << "option: " << invalid;
+  }
+}
+
 TEST_F(ProcMountsTest, RemountBindReadOnlyFlagInheritance) {
   SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 

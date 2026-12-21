@@ -265,6 +265,39 @@ TEST(TmpfsTest, SizeMountOptionValidation) {
   }
 }
 
+// Linux tmpfs `uid=` and `gid=` mount options accept a single leading `'+'` and reject double
+// `'+'` or negative values with EINVAL.
+TEST(TmpfsTest, UidAndGidAcceptLeadingPlus) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin()) << "need CAP_SYS_ADMIN to mount tmpfs";
+
+  test_helper::ScopedTempDir temp_dir;
+
+  struct ValidCase {
+    const char* options;
+    uid_t expected_uid;
+    gid_t expected_gid;
+  };
+  constexpr ValidCase kValidCases[] = {
+      {.options = "uid=+0,gid=+0", .expected_uid = 0, .expected_gid = 0},
+      {.options = "uid=+1082,gid=+1083", .expected_uid = 1082, .expected_gid = 1083},
+  };
+  for (const auto& test_case : kValidCases) {
+    auto mount_result =
+        test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, test_case.options);
+    ASSERT_THAT(mount_result, SyscallResultIsOk()) << "options: " << test_case.options;
+    struct stat stat_buf = {};
+    ASSERT_THAT(stat(temp_dir.path().c_str(), &stat_buf), SyscallSucceeds());
+    EXPECT_EQ(stat_buf.st_uid, test_case.expected_uid) << "options: " << test_case.options;
+    EXPECT_EQ(stat_buf.st_gid, test_case.expected_gid) << "options: " << test_case.options;
+  }
+
+  for (const char* invalid : {"uid=++0", "gid=++0", "uid=-1", "gid=-1"}) {
+    EXPECT_THAT(test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, invalid),
+                SyscallResultIsErrno(EINVAL))
+        << "option: " << invalid;
+  }
+}
+
 TEST(TmpfsTest, OpenTmpfileInRemovedDirSucceedsAndLinksIntoLiveDir) {
   if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
     GTEST_SKIP() << "need CAP_SYS_ADMIN to mount tmpfs";
