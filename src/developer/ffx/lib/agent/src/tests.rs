@@ -337,3 +337,112 @@ fn test_error_display_quotes_cli_commands() {
          Please try communicating with the owning agent, or ask the user to run `ffx agent release 'id:$(id)'`."
     );
 }
+
+fn build_agent_ownership_env(lock_dir: &Path, session_id: Option<&str>) -> TestEnv {
+    let mut builder = test_env()
+        .runtime_config(AGENT_TARGET_OWNERSHIP, true)
+        .runtime_config(AGENT_LOCK_DIR, lock_dir.to_str().unwrap())
+        .env_var("ANTIGRAVITY_AGENT", "1");
+    if let Some(id) = session_id {
+        builder = builder.env_var("ANTIGRAVITY_CONVERSATION_ID", id);
+    }
+    builder.build().unwrap()
+}
+
+#[fuchsia::test]
+fn test_target_serial_required_formatting_and_command_error() {
+    for target in [None, Some(String::new())] {
+        let msg = AgentLockError::TargetSerialRequired { target }.to_string();
+        assert!(msg.contains("the target has no verifiable serial number"), "{msg}");
+        assert!(msg.contains("-t id:<serial>"), "{msg}");
+    }
+
+    let named_msg =
+        AgentLockError::TargetSerialRequired { target: Some("127.0.0.1:22".to_string()) }
+            .to_string();
+    assert!(named_msg.contains(r#"target "127.0.0.1:22""#), "{named_msg}");
+
+    let escaped_msg = AgentLockError::TargetSerialRequired {
+        target: Some("café\x1b[31m\r\n\x7f\u{009b}".to_string()),
+    }
+    .to_string();
+    assert!(
+        !escaped_msg.contains('\x1b')
+            && !escaped_msg.contains('\r')
+            && !escaped_msg.contains('\n')
+            && !escaped_msg.contains('\x7f')
+            && !escaped_msg.contains('\u{009b}'),
+        "{escaped_msg}"
+    );
+    assert!(escaped_msg.contains("café"), "{escaped_msg}");
+
+    for variant in [
+        AgentLockError::MissingSessionId,
+        AgentLockError::InvalidTarget("bad/serial".to_string()),
+        AgentLockError::NotClaimed("SER123".to_string()),
+        AgentLockError::ClaimedByOther {
+            serial: "SER123".to_string(),
+            owner: "other-session".to_string(),
+        },
+        AgentLockError::TargetSerialRequired { target: None },
+    ] {
+        let cmd_err: ffx_command_error::Error = variant.into();
+        assert!(matches!(cmd_err, ffx_command_error::Error::User(_)), "{cmd_err:?}");
+    }
+
+    let io_err: ffx_command_error::Error =
+        AgentLockError::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+            .into();
+    assert!(matches!(io_err, ffx_command_error::Error::Unexpected(_)), "{io_err:?}");
+}
+
+#[fuchsia::test]
+fn test_enforce_target_serial_ownership() {
+    let lock_dir = tempdir().unwrap();
+    let agent_flag_off = test_env()
+        .runtime_config(AGENT_LOCK_DIR, lock_dir.path().to_str().unwrap())
+        .env_var("ANTIGRAVITY_AGENT", "1")
+        .env_var("ANTIGRAVITY_CONVERSATION_ID", "session-a")
+        .build()
+        .unwrap();
+    let human_flag_on = test_lock_env(lock_dir.path());
+
+    for env in [&agent_flag_off, &human_flag_on] {
+        enforce_target_serial_ownership(&env.context, None, None).unwrap();
+        enforce_target_serial_ownership(&env.context, Some("UNCLAIMED"), Some("node")).unwrap();
+    }
+
+    let env_a = build_agent_ownership_env(lock_dir.path(), Some("session-a"));
+    let env_b = build_agent_ownership_env(lock_dir.path(), Some("session-b"));
+    let env_no_session = build_agent_ownership_env(lock_dir.path(), None);
+
+    assert_matches!(
+        enforce_target_serial_ownership(&env_a.context, None, Some("127.0.0.1:22")),
+        Err(AgentLockError::TargetSerialRequired { target: Some(ref t) }) if t == "127.0.0.1:22"
+    );
+    assert_matches!(
+        enforce_target_serial_ownership(&env_a.context, Some(""), Some("")),
+        Err(AgentLockError::TargetSerialRequired { target: None })
+    );
+    assert_matches!(
+        enforce_target_serial_ownership(&env_no_session.context, Some("SER123"), None),
+        Err(AgentLockError::MissingSessionId)
+    );
+    assert_matches!(
+        enforce_target_serial_ownership(&env_a.context, Some("bad/serial"), None),
+        Err(AgentLockError::InvalidTarget(ref s)) if s == "bad/serial"
+    );
+    assert_matches!(
+        enforce_target_serial_ownership(&env_a.context, Some("SER123"), Some("node-a")),
+        Err(AgentLockError::NotClaimed(ref s)) if s == "SER123"
+    );
+
+    claim_target(&env_a.context, "SER123", "session-a").unwrap();
+    enforce_target_serial_ownership(&env_a.context, Some("SER123"), Some("node-a")).unwrap();
+
+    assert_matches!(
+        enforce_target_serial_ownership(&env_b.context, Some("SER123"), Some("node-a")),
+        Err(AgentLockError::ClaimedByOther { ref serial, ref owner })
+            if serial == "SER123" && owner == "session-a"
+    );
+}
