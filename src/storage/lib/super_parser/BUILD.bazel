@@ -22,7 +22,10 @@ rustc_library(
     ],
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = [
+        "//src/storage/lib/super_parser:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
     deps = [
         "//src/storage/lib/storage_device",
         "//third_party/rust_crates/vendor:anyhow",
@@ -40,6 +43,7 @@ rustc_test(
     link_deps = ["//third_party/zstd"],
     deps = [
         "//src/lib/fuchsia",
+        "//src/storage/lib/units",
         "//third_party/rust_crates/vendor:rand",
         "//third_party/rust_crates/vendor:zstd",
     ],
@@ -58,6 +62,9 @@ rustc_binary(
     ],
 )
 
+# Kept in BUILD.gn above the sentinel because bazel2gn does not translate
+# resource() targets.
+# @bazel2gn:skip
 resource(
     name = "test_images",
     src = "testdata/simple_super.img.zstd",

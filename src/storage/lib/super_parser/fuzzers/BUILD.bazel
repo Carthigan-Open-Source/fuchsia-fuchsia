@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_fuzzer(
+    name = "super_parser_fuzzer",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    proc_macro_deps = [
+        "//src/lib/fuzzing/rust:fuzz",
+    ],
+    rustfunction = "super_parser_fuzzer",
+    deps = [
+        "//src/storage/lib/storage_device",
+        "//src/storage/lib/super_parser",
+        "//src/storage/lib/units",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:sha2",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+fuzzer_component(
+    name = "super_parser_fuzzer_component",
+    manifest = "meta/super_parser_fuzzer.cml",
+    deps = [":super_parser_fuzzer"],
+)
+
+# Stays private per bazel_test_visibility while GN dual-builds super_parser-fuzzers-gn via bazel2gn (see build/bazel/rules/fuzzing/README.md).
+fuzzer_package(
+    name = "super_parser-fuzzers",
+    rust_fuzzer_components = [":super_parser_fuzzer_component"],
+)

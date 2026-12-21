@@ -37,12 +37,16 @@ impl SuperParser {
             let aligned_size = round_up_to_alignment(size, device.block_size() as u64)?;
 
             let primary_offset = super_metadata.geometry.get_primary_metadata_offset(i as u32)?;
-            metadata_used_regions
-                .insert(SuperDeviceRange(primary_offset..primary_offset + aligned_size));
+            let primary_end = primary_offset
+                .checked_add(aligned_size)
+                .ok_or_else(|| anyhow!("primary metadata region end overflow"))?;
+            metadata_used_regions.insert(SuperDeviceRange(primary_offset..primary_end));
 
             let backup_offset = super_metadata.geometry.get_backup_metadata_offset(i as u32)?;
-            metadata_used_regions
-                .insert(SuperDeviceRange(backup_offset..backup_offset + aligned_size));
+            let backup_end = backup_offset
+                .checked_add(aligned_size)
+                .ok_or_else(|| anyhow!("backup metadata region end overflow"))?;
+            metadata_used_regions.insert(SuperDeviceRange(backup_offset..backup_end));
         }
 
         Ok(Self {
@@ -80,11 +84,17 @@ impl SuperParser {
         name: &str,
         slot_index: usize,
     ) -> Result<SuperPartitionDevice, Error> {
-        let metadata_slot = &self.super_metadata.metadata_slots[slot_index];
+        let metadata_slot = self
+            .super_metadata
+            .metadata_slots
+            .get(slot_index)
+            .ok_or_else(|| anyhow!("Invalid metadata slot index {slot_index}"))?;
         let extents = metadata_slot.extents_for_partition(name)?;
-        assert!(
+        ensure!(
             self.block_size() % self.device.block_size() == 0,
-            "block size must be a multiple of device block size."
+            "block size ({}) must be a multiple of device block size ({}).",
+            self.block_size(),
+            self.device.block_size(),
         );
         SuperPartitionDevice::from_metadata_extents(self.device.clone(), extents)
     }
@@ -1173,7 +1183,11 @@ mod tests {
 
         // An inverted physical range must return an error rather than underflow.
         assert!(
-            SuperPartitionDevice::new(device.clone(), vec![SuperDeviceRange(2000..1000)]).is_err()
+            SuperPartitionDevice::new(
+                device.clone(),
+                vec![SuperDeviceRange(std::ops::Range { start: 2000, end: 1000 })]
+            )
+            .is_err()
         );
     }
 
@@ -1335,5 +1349,47 @@ mod tests {
         zeros_only
             .get_extents_for_range(0..block_size)
             .expect_err("zeros_only range should fail as sparse");
+    }
+
+    #[fuchsia::test]
+    async fn test_get_sub_partition_rejects_unaligned_logical_block_size_and_bad_slot() {
+        let device = Arc::new(FakeDevice::new(512, BLOCK_SIZE));
+        let mut geometry = create_geometry();
+        geometry.metadata_slot_count = 1;
+        geometry.logical_block_size = SECTOR_SIZE;
+        geometry.checksum = geometry.compute_checksum();
+        {
+            let mut geom_buf = device.allocate_buffer(BLOCK_SIZE as usize).await;
+            geom_buf.as_mut_ptr_slice().write(geometry);
+            device
+                .write(PARTITION_RESERVED_BYTES as u64, geom_buf.as_ref())
+                .await
+                .expect("failed to write geometry");
+        }
+
+        let first_logical_sector =
+            (RESERVED_AND_GEOMETRIES_SIZE + (METADATA_MAX_SIZE * 2) as u64) / SECTOR_SIZE as u64;
+        let mut builder = MetadataBuilder::new();
+        builder.add_block_device("super", device.size(), first_logical_sector);
+        builder.add_group("default", 0);
+        builder.add_partition("system_a", PartitionAttributes::READONLY, 0);
+        builder.add_extent(8, first_logical_sector, 0);
+        write_metadata_to_device(device.as_ref(), &geometry, builder, 0).await;
+
+        let super_parser = SuperParser::new(device).await.expect("SuperParser::new failed");
+        let err = super_parser
+            .get_sub_partition("system_a", 0)
+            .err()
+            .expect("logical_block_size not a multiple of device block_size must return Err");
+        assert!(
+            err.to_string().contains("must be a multiple of device block size"),
+            "got: {err:#}"
+        );
+
+        let slot_err = super_parser
+            .get_sub_partition("system_a", 1)
+            .err()
+            .expect("out-of-range slot_index must return Err");
+        assert!(slot_err.to_string().contains("Invalid metadata slot index"), "got: {slot_err:#}");
     }
 }

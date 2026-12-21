@@ -68,8 +68,14 @@ pub(crate) fn round_up_to_alignment(x: u64, alignment: u64) -> Result<u64, Error
         .ok_or_else(|| anyhow!("overflow occurred when rounding up to nearest alignment"))
 }
 
+const MAX_TRANSFER_BYTES: usize = 512 * 1024;
+/// Upper bound on a single metadata slot (`header_size + tables_size`) read from a block device
+/// before `tables_checksum` verification. Android `super` metadata slots are typically 64 KiB.
+const MAX_METADATA_SLOT_SIZE: u32 = 1024 * 1024;
+
 /// Reads `len` bytes from `device` starting at arbitrary byte `offset`, aligning the underlying
-/// block-device transfer to `device.block_size()`.
+/// block-device transfers to `device.block_size()` and chunking reads to at most
+/// `MAX_TRANSFER_BYTES` (or one device block if larger).
 async fn read_device_bytes(device: &dyn Device, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
     if len == 0 {
         return Ok(Vec::new());
@@ -94,15 +100,38 @@ async fn read_device_bytes(device: &dyn Device, offset: u64, len: usize) -> Resu
         "aligned device read [{aligned_start}..{aligned_end}) exceeds device size {}",
         device.size()
     );
-    let aligned_len = usize::try_from(aligned_end - aligned_start)
-        .map_err(|_| anyhow!("aligned device read length exceeds usize"))?;
-    let mut buffer = device.allocate_buffer(aligned_len).await;
-    device.read(aligned_start, buffer.as_mut()).await?;
-    let head = (offset - aligned_start) as usize;
-    Ok(buffer.subslice(head..head + len).to_vec())
-}
 
-// TODO(https://fxbug.dev/404952286): Add fuzzer to check for arithmetic overflows.
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|err| anyhow!("failed to allocate {len} bytes for device read: {err}"))?;
+    out.resize(len, 0);
+
+    let max_chunk_bytes = (MAX_TRANSFER_BYTES as u64 / block_size)
+        .max(1)
+        .checked_mul(block_size)
+        .ok_or_else(|| anyhow!("device read chunk size overflow"))?;
+    let chunk_buf_len = usize::try_from((aligned_end - aligned_start).min(max_chunk_bytes))
+        .map_err(|_| anyhow!("aligned device read chunk length exceeds usize"))?;
+    let mut buffer = device.allocate_buffer(chunk_buf_len).await;
+
+    let mut pos = aligned_start;
+    let mut out_offset = 0;
+    while pos < aligned_end {
+        let read_len = usize::try_from((aligned_end - pos).min(chunk_buf_len as u64))
+            .map_err(|_| anyhow!("device read chunk length exceeds usize"))?;
+        device.read(pos, buffer.subslice_mut(..read_len)).await?;
+        let copy_start = offset.saturating_sub(pos) as usize;
+        let copy_end = (end - pos).min(read_len as u64) as usize;
+        let copy_len = copy_end - copy_start;
+        buffer
+            .subslice(copy_start..copy_end)
+            .copy_to_slice(&mut out[out_offset..out_offset + copy_len]);
+        out_offset += copy_len;
+        pos += read_len as u64;
+    }
+    debug_assert_eq!(out_offset, len);
+    Ok(out)
+}
 
 /// Struct to help interpret the deserialized "super" metadata region. "metadata" is an overloaded
 /// term. The metadata region of "super" looks like the following:
@@ -308,6 +337,11 @@ impl Metadata {
             { geometry.metadata_max_size }
         );
         ensure!(
+            header_and_tables_size <= MAX_METADATA_SLOT_SIZE,
+            "Metadata slot size ({header_and_tables_size}) exceeds maximum supported size \
+             ({MAX_METADATA_SLOT_SIZE})."
+        );
+        ensure!(
             bytes.len() >= header_and_tables_size as usize,
             "Metadata buffer too small ({} < {header_and_tables_size}).",
             bytes.len()
@@ -449,6 +483,11 @@ impl Metadata {
             "Metadata slot size ({header_and_tables_size}) exceeds metadata_max_size ({}).",
             { geometry.metadata_max_size }
         );
+        ensure!(
+            header_and_tables_size <= MAX_METADATA_SLOT_SIZE,
+            "Metadata slot size ({header_and_tables_size}) exceeds maximum supported size \
+             ({MAX_METADATA_SLOT_SIZE})."
+        );
 
         let data = read_device_bytes(device, offset, header_and_tables_size.try_into()?).await?;
         let metadata = Self::from_bytes(&data, geometry)?;
@@ -537,7 +576,9 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_device::fake_device::{FakeDevice, Op};
+    use storage_units::BlockSize;
     use zerocopy::IntoBytes;
 
     const BLOCK_SIZE: u32 = 4096;
@@ -1168,5 +1209,81 @@ mod tests {
             .await
             .expect_err("slot_number >= metadata_slot_count must fail");
         assert!(err.to_string().contains("Invalid slot number"), "got: {err:#}");
+    }
+
+    #[fuchsia::test]
+    async fn test_read_device_bytes_chunked_and_oversized_slot_rejected() {
+        // Use a transfer allocator strictly smaller than the slot being read to prove
+        // `read_device_bytes` chunks transfers instead of panicking in `BufferAllocator`.
+        let allocator = Arc::new(BufferAllocator::new(
+            BlockSize::new(512).unwrap(),
+            BufferSource::new(MAX_TRANSFER_BYTES),
+        ));
+        let dev = FakeDevice::with_allocator(8 * 1024 * 1024 / 4096, 4096, allocator);
+
+        // Multi-chunk unaligned read spanning more than `MAX_TRANSFER_BYTES`.
+        let payload_len = MAX_TRANSFER_BYTES + 12345;
+        let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let unaligned_offset = 500u64;
+        dev.write_bytes(unaligned_offset, &payload);
+        let read_back = read_device_bytes(&dev, unaligned_offset, payload_len)
+            .await
+            .expect("chunked unaligned read should succeed");
+        assert_eq!(read_back, payload);
+
+        // A metadata slot claiming `header_size + tables_size > MAX_METADATA_SLOT_SIZE` must be
+        // rejected cleanly before reading/allocating the oversized slot.
+        let oversized_max = MAX_METADATA_SLOT_SIZE + 1024 * 1024;
+        let mut geom = MetadataGeometry {
+            magic: METADATA_GEOMETRY_MAGIC,
+            struct_size: std::mem::size_of::<MetadataGeometry>() as u32,
+            checksum: [0; 32],
+            metadata_max_size: oversized_max,
+            metadata_slot_count: 1,
+            logical_block_size: 4096,
+        };
+        geom.checksum = geom.compute_checksum();
+
+        let mut hdr = MetadataHeader {
+            magic: METADATA_HEADER_MAGIC,
+            major_version: METADATA_MAJOR_VERSION,
+            minor_version: METADATA_VERSION_FOR_EXPANDED_HEADER_MIN,
+            header_size: std::mem::size_of::<MetadataHeader>() as u32,
+            header_checksum: [0; 32],
+            tables_size: MAX_METADATA_SLOT_SIZE,
+            tables_checksum: [0; 32],
+            partitions: MetadataTableDescriptor {
+                offset: 0,
+                num_entries: 0,
+                entry_size: std::mem::size_of::<MetadataPartition>() as u32,
+            },
+            extents: MetadataTableDescriptor {
+                offset: 0,
+                num_entries: 0,
+                entry_size: std::mem::size_of::<MetadataExtent>() as u32,
+            },
+            groups: MetadataTableDescriptor {
+                offset: 0,
+                num_entries: 0,
+                entry_size: std::mem::size_of::<MetadataPartitionGroup>() as u32,
+            },
+            block_devices: MetadataTableDescriptor {
+                offset: 0,
+                num_entries: 0,
+                entry_size: std::mem::size_of::<MetadataBlockDevice>() as u32,
+            },
+            flags: MetadataHeaderFlags::empty(),
+            reserved: [0; 124],
+        };
+        hdr.header_checksum = hdr.compute_checksum();
+
+        dev.write_bytes(PARTITION_RESERVED_BYTES as u64, geom.as_bytes());
+        let slot0_off = geom.get_primary_metadata_offset(0).unwrap();
+        dev.write_bytes(slot0_off, hdr.as_bytes());
+
+        let err = SuperMetadata::load_from_device(&dev)
+            .await
+            .expect_err("oversized metadata slot must be rejected");
+        assert!(err.to_string().contains("exceeds maximum supported size"), "got: {err:#}");
     }
 }
