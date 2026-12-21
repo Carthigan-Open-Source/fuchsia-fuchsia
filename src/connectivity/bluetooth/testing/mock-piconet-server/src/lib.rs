@@ -9,7 +9,7 @@ use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_bredr_test as bredr_test;
 use fidl_fuchsia_component_test as ftest;
 use fidl_fuchsia_logger::LogSinkMarker;
-use fuchsia_async::{self as fasync, DurationExt, TimeoutExt};
+use fuchsia_async as fasync;
 use fuchsia_bluetooth::types as bt_types;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::{
@@ -22,20 +22,6 @@ use log::info;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use zx::{self as zx, MonotonicDuration};
-
-/// Timeout for updates over the PeerObserver of a MockPeer.
-///
-/// This time is expected to be:
-///   a) sufficient to avoid flakes due to infra or resource contention
-///   b) short enough to still provide useful feedback in those cases where asynchronous operations
-///      fail
-///   c) short enough to fail before the overall infra-imposed test timeout (currently 5 minutes)
-const TIMEOUT_SECONDS: i64 = 2 * 60;
-
-pub fn peer_observer_timeout() -> MonotonicDuration {
-    MonotonicDuration::from_seconds(TIMEOUT_SECONDS)
-}
 
 static MOCK_PICONET_SERVER_URL: &str = "#meta/mock-piconet-server.cm";
 static PROFILE_INTERPOSER_PREFIX: &str = "profile-interposer";
@@ -269,14 +255,7 @@ impl BtProfileComponent {
     pub async fn expect_observer_request(
         &mut self,
     ) -> Result<bredr_test::PeerObserverRequest, Error> {
-        // The Future is gated by a timeout so that tests consistently terminate.
-        self.observer_stream
-            .select_next_some()
-            .map_err(|e| format_err!("{:?}", e))
-            .on_timeout(peer_observer_timeout().after_now(), move || {
-                Err(format_err!("observer timed out"))
-            })
-            .await
+        self.observer_stream.select_next_some().map_err(|e| format_err!("{:?}", e)).await
     }
 
     /// Expects a connection request between the profile under test and the `other` peer.
@@ -379,11 +358,7 @@ impl AudioOffloadObserver {
     }
 
     async fn expect_event(&mut self) -> Result<AudioOffloadEvent, Error> {
-        self.events
-            .next()
-            .on_timeout(peer_observer_timeout().after_now(), || None)
-            .await
-            .ok_or_else(|| format_err!("audio offload observer closed or timed out"))
+        self.events.next().await.ok_or_else(|| format_err!("audio offload observer closed"))
     }
 
     async fn expect_started(
