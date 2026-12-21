@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "screen_capture",
+    srcs = [
+        "screen_capture.cc",
+        "screen_capture_buffer_collection_importer.cc",
+        "screen_capture_manager.cc",
+    ],
+    hdrs = [
+        "screen_capture.h",
+        "screen_capture_buffer_collection_importer.h",
+        "screen_capture_manager.h",
+    ],
+    # TODO(https://fxbug.dev/570694755): In GN, -Wno-unused-variable is
+    # inherited from //src/ui/lib/escher:vk_mem_alloc public_configs.
+    # @bazel2gn:skip
+    copts = ["-Wno-unused-variable"],
+    implementation_deps = ["@rapidjson"],
+    visibility = ["//src/ui/scenic:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/lib/fit",
+        "//src/lib/fsl",
+        "//src/ui/lib/escher",
+        "//src/ui/scenic/lib/allocation",
+        "//src/ui/scenic/lib/flatland/buffers",
+        "//src/ui/scenic/lib/flatland/engine",
+    ],
+    alwayslink = True,
+)
