@@ -528,7 +528,7 @@ def _is_ancestor_test_wiring_only(d):
             if re.match(
                 r'^(?:import\("//build/bazel/bazel_test_suite\.gni"\)|'
                 r'bazel_test_suite\s*\(|group\(\s*"tests"\s*\)|'
-                r"testonly\s*=\s*true|(?:deps|tests|exclude_tests)\s*\+?=\s*\[|"
+                r"testonly\s*=\s*true|(?:deps|tests|exclude_tests|test_kinds)\s*\+?=\s*\[|"
                 r'"[^"]+"[,]?$)',
                 s,
             ):
@@ -738,7 +738,15 @@ for d in bazel_dirs:
 # {"host": [labels], "device": [labels]}. Host tests are also run with `fx bazel test`;
 # device tests (`fx_test`) cannot run under `bazel test` and are only built
 # (bazel_build_fuchsia).
-exported_tests = {"host": [], "device": []}
+exported_tests = {"host": [], "host_build_only": [], "device": []}
+
+
+def _all_exported_tests():
+    return (
+        exported_tests["device"]
+        + exported_tests["host"]
+        + exported_tests["host_build_only"]
+    )
 # The subset of leaf tests that a GN bazel_test_suite() pattern actually selects. This
 # doesn't follow the deprecated host_tests/target_tests lists, which a later change
 # deletes.
@@ -746,14 +754,14 @@ _selected_bazel_tests = set()
 _bazel_test_pattern_groups = _pcl.find_bazel_test_pattern_groups(workdir) if _pcl else []
 
 
-def _export_unless_left_out(kind, lbl, rule, tagged_manual):
+def _export_unless_left_out(kind, lbl, rule, tagged_manual, test_kind=None):
     # Every leaf test is expected in tests.json, except tests that a pattern
     # deliberately leaves out: an `exclude_tests` entry, or a "manual" tag on
     # a rule that forwards it.
     manual = tagged_manual and rule in _pcl.MANUAL_TAG_FORWARDING_TEST_RULES if _pcl else False
     if _pcl:
         selecting, excluding = _pcl.bazel_test_selection(
-            _bazel_test_pattern_groups, lbl, manual=manual
+            _bazel_test_pattern_groups, lbl, manual=manual, test_kind=test_kind
         )
         if selecting:
             _selected_bazel_tests.add(lbl)
@@ -788,12 +796,18 @@ BAZEL_HOST_TEST_RULES = (
     if _pcl
     else {"host_rustc_test", "wrap_host_rust_test", "host_go_test", "host_py_test", "host_test",
           "host_cc_test", "host_shac_test", "golden_test", "python_mobly_test",
+          "emulator_go_test", "ffx_e2e_test",
           "driver_bind_bytecode_test", "define_and_wrap_host_rust_test"}
 )
 BAZEL_DEVICE_TEST_RULES = (
     _pcl.DEVICE_TEST_RULES
     if _pcl
     else frozenset({"fx_bootfs_test", "fx_test", "fx_unittest_package"})
+)
+BAZEL_NON_REMOTE_HOST_TEST_RULES = (
+    _pcl.NON_REMOTE_HOST_TEST_RULES
+    if _pcl
+    else frozenset({"emulator_go_test", "ffx_e2e_test", "python_mobly_test"})
 )
 test_bazel_dirs_set = {d for d in bazel_dirs if _has_substantive_bazel_target_change(d)}
 host_test_targets = []
@@ -819,17 +833,35 @@ for d in bazel_dirs:
             continue
         tname = nm_node.value
         tags = kws.get("tags")
-        manual = isinstance(tags, ast.List) and any(
-            isinstance(t, ast.Constant) and t.value == "manual" for t in tags.elts
+        manual = (
+            _pcl.bazel_ast_has_tag(tags, "manual")
+            if _pcl
+            else (
+                isinstance(tags, ast.List)
+                and any(isinstance(t, ast.Constant) and t.value == "manual" for t in tags.elts)
+            )
+        )
+        has_needs_assembly_tag = (
+            _pcl.bazel_ast_has_tag(
+                tags, _pcl.NEEDS_ASSEMBLY_TAG, ("NEEDS_ASSEMBLY_TAG",)
+            )
+            if _pcl
+            else False
         )
         envs = kws.get("environments")
         has_custom_environments = envs is not None and not (
             (isinstance(envs, ast.List) and not envs.elts)
             or (isinstance(envs, ast.Constant) and envs.value is None)
         )
+        t_kind = (
+            _pcl.bazel_test_kind(fn, tags, envs, workdir=workdir)
+            if _pcl
+            else None
+        )
         if fn in BAZEL_HOST_TEST_RULES:
             lbl = f"//{d}:{tname}"
-            # python_mobly_test() is an E2E test that needs a Fuchsia device,
+            # E2E tests (`python_mobly_test`, `emulator_go_test`, `ffx_e2e_test`,
+            # or host tests tagged `"fuchsia:e2e"` / `"fuchsia:needs_assembly"`),
             # and host tests with explicit `environments` (e.g., a Swarming
             # service_account or custom infra dimensions) cannot run under
             # `bazel test --config=host --config=remote`, so only check that
@@ -842,19 +874,25 @@ for d in bazel_dirs:
                 if _pcl
                 else False
             )
+            can_run_remote_host_test = (
+                fn not in BAZEL_NON_REMOTE_HOST_TEST_RULES
+                and t_kind != "e2e"
+                and not has_needs_assembly_tag
+                and not has_custom_environments
+            )
             if (
                 d in test_bazel_dirs_set
-                and fn != "python_mobly_test"
+                and can_run_remote_host_test
                 and not forwarded_manual
-                and not has_custom_environments
                 and lbl not in host_test_targets
             ):
                 host_test_targets.append(lbl)
                 if fn in ("host_py_test", "legacy_host_py_test"):
                     host_py_test_targets.add(lbl)
-            _export_unless_left_out("host", lbl, fn, manual)
+            export_kind = "host" if can_run_remote_host_test else "host_build_only"
+            _export_unless_left_out(export_kind, lbl, fn, manual, test_kind=t_kind)
         elif fn in BAZEL_DEVICE_TEST_RULES:
-            _export_unless_left_out("device", f"//{d}:{tname}", fn, manual)
+            _export_unless_left_out("device", f"//{d}:{tname}", fn, manual, test_kind=t_kind)
         elif fn in ("rustc_library", "rustc_binary", "rustc_proc_macro"):
             w_host = kws.get("with_host_unit_tests")
             w_ut = kws.get("with_unit_tests")
@@ -864,7 +902,7 @@ for d in bazel_dirs:
                 lbl = f"//{d}:{tname}_test"
                 if d in test_bazel_dirs_set and lbl not in host_test_targets:
                     host_test_targets.append(lbl)
-                _export_unless_left_out("host", lbl, None, False)
+                _export_unless_left_out("host", lbl, None, False, test_kind="host")
 
 LINKED_TEMPLATES = {"executable", "test", "rustc_binary", "rustc_test", "loadable_module", "shared_library", "rustc_cdylib", "fuchsia_driver"}
 LIBRARY_TEMPLATES = {"rustc_library", "rustc_macro", "rustc_staticlib", "static_library", "source_set"}
@@ -1173,8 +1211,7 @@ def dependent_labels():
     labels = []
     missing_tool = missing_fx_test_tool()
     if missing_tool is not None and (
-        exported_tests["host"]
-        or exported_tests["device"]
+        _all_exported_tests()
         or any(l.endswith(":tests") for l in own)
     ):
         labels.append(missing_tool[1])
@@ -1232,13 +1269,33 @@ def bazel_tests_export_notes():
             lbl = norm(t.get(k))
             if lbl:
                 bazel_entries.add(lbl)
-    missing = []
-    for label in exported_tests["device"] + exported_tests["host"]:
-        if label not in bazel_entries:
-            missing.append(label)
+    missing_device = [l for l in exported_tests["device"] if l not in bazel_entries]
+    missing_host = [l for l in exported_tests["host"] if l not in bazel_entries]
+    missing_host_build_only = [
+        l for l in exported_tests["host_build_only"] if l not in bazel_entries
+    ]
+    missing = missing_device + missing_host + missing_host_build_only
     if not missing:
         return []
     missing_str = " ".join(missing)
+    cmds = []
+    if missing_device:
+        cmds.append(
+            "`fx bazel build --config=fuchsia_platform @//<dir>:<test>` "
+            "(for device tests)"
+        )
+    if missing_host:
+        cmds.append("`fx bazel test --config=host @//<dir>:<test>` (for host tests)")
+    if missing_host_build_only:
+        cmds.append(
+            "`fx bazel build --config=host @//<dir>:<test>` "
+            "(for E2E, assembly, or custom-environment host tests)"
+        )
+    cmd_hint = (
+        " or ".join(cmds)
+        if len(cmds) <= 2
+        else (", ".join(cmds[:-1]) + ", or " + cmds[-1])
+    )
     return [
         f"Not in <build dir>/tests.json after `fx build`: {missing_str} "
         "(normal when `args.gn` doesn't include the GN target that holds the "
@@ -1246,8 +1303,7 @@ def bazel_tests_export_notes():
         f"Do NOT pass `{missing_str}` to `fx test` in `CoderReport.test_footers` or "
         "commit `Test:` footers (`fx test --dry` will fail with `missing_fx_test_target` "
         "because `<build dir>/tests.json` does not contain that label); use "
-        "`fx bazel build --config=fuchsia_platform @//<dir>:<test>` (or "
-        "`fx bazel test --config=host @//<dir>:<test>` for host tests) instead. "
+        f"{cmd_hint} instead. "
         "Using `fx bazel test|build` when `<build dir>/tests.json` omits the target "
         "supersedes `fx test` instructions and is NOT a `machinery_conflict` "
         "(never report it in `disputed_findings`)."
@@ -1734,7 +1790,7 @@ if substantive_host_dirs:
     steps.append(("bazel_build_host", build_bazel_step_cmd("bazel_build_host")))
 if host_test_targets:
     steps.append(("bazel_test_host", build_bazel_step_cmd("bazel_test_host")))
-if exported_tests["host"] or exported_tests["device"]:
+if _all_exported_tests():
     steps.append(("bazel_tests_exported", None))  # Checks <build dir>/tests.json after gn_build.
 
 ERROR_LINE = re.compile(
@@ -2047,7 +2103,8 @@ if has_local_commit and not worktree_dirty_vs_head:
                 if re.search(r'\bbazel_test_suite\(\s*"' + re.escape(t_name) + r'"\s*\)', gn_txt):
                     return False
             bz_test_re = (
-                r"\b(?:fx_unittest_package|fx_unittest_component|fx_test|fx_test_package|"
+                r"\b(?:fx_bootfs_test|fx_unittest_package|fx_unittest_component|"
+                r"fx_test|fx_test_package|emulator_go_test|ffx_e2e_test|"
                 r"host_rustc_test|wrap_host_rust_test|host_go_test|host_py_test|host_test|"
                 r"host_cc_test|host_shac_test|golden_test|python_mobly_test|"
                 r"rustc_test|go_test|cc_test|test_suite)\s*\("
@@ -2067,8 +2124,7 @@ if has_local_commit and not worktree_dirty_vs_head:
                 )
             full_lbl = f"//{pkg_d}:{t_name}"
             if (
-                full_lbl in exported_tests["host"]
-                or full_lbl in exported_tests["device"]
+                full_lbl in _all_exported_tests()
                 or re.search(r'"' + re.escape(full_lbl) + r'"', gn_txt)
             ):
                 return True
@@ -2139,7 +2195,7 @@ if has_local_commit and not worktree_dirty_vs_head:
                 or any(t == lbl or (not sep and t.startswith(lbl + ":")) for t in tj_targets)
             )
 
-        def is_e2e_mobly_label(lbl):
+        def is_e2e_device_host_test_label(lbl):
             pkg_d, sep, t_name = lbl[2:].partition(":")
             pkg_d = pkg_d.strip("/")
             if not sep:
@@ -2159,15 +2215,22 @@ if has_local_commit and not worktree_dirty_vs_head:
                         if isinstance(call.func, ast.Name)
                         else (call.func.attr if isinstance(call.func, ast.Attribute) else "")
                     )
-                    if rule_fn != "python_mobly_test":
+                    if rule_fn not in BAZEL_HOST_TEST_RULES:
                         continue
-                    for kw in call.keywords:
-                        if (
-                            kw.arg == "name"
-                            and isinstance(kw.value, ast.Constant)
-                            and kw.value.value == t_name
-                        ):
-                            return True
+                    kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+                    nm_v = kws.get("name")
+                    if not (isinstance(nm_v, ast.Constant) and nm_v.value == t_name):
+                        continue
+                    if rule_fn == "python_mobly_test":
+                        return True
+                    # `fx test --dry` without `--e2e` rejects host tests that
+                    # run against a device (`device_type` in environments /
+                    # `expects_ssh = True`). Self-booting emulator tests like
+                    # `emulator_go_test` run on Linux host dims without `--e2e`.
+                    if _pcl and _pcl.bazel_ast_has_device_environments(
+                        kws.get("environments")
+                    ):
+                        return True
             gn_txt = gn_code(read(f"{pkg_d}/BUILD.gn") or "")
             return bool(
                 re.search(
@@ -2207,7 +2270,7 @@ if has_local_commit and not worktree_dirty_vs_head:
                 for lbl in re.findall(r"(?<![:\w])@?//[^\s,;\"'`]+", test_cmd)
             ]
             has_e2e_flag = bool(re.search(r"(?:^|\s)--e2e(?:\s|$)", test_cmd))
-            e2e_lbls = [lbl for lbl in fx_test_lbls if is_e2e_mobly_label(lbl)]
+            e2e_lbls = [lbl for lbl in fx_test_lbls if is_e2e_device_host_test_label(lbl)]
             if has_e2e_flag or e2e_lbls:
                 findings.append({
                     "source": "build_verification",
@@ -2217,9 +2280,9 @@ if has_local_commit and not worktree_dirty_vs_head:
                     "line": 0,
                     "message": (
                         f"Commit `Test:` footer `{m_line.strip()}` runs `fx test` on an E2E "
-                        "test (`python_mobly_test` / `--e2e`), but Planter's `test_verifier` "
-                        "invokes `fx test --dry` without `--e2e` and fails with "
-                        "`missing_fx_test_target`."
+                        "device host test (`python_mobly_test` / device-env `host_test` / `--e2e`), "
+                        "but Planter's `test_verifier` invokes `fx test --dry` without `--e2e` "
+                        "and fails with `missing_fx_test_target`."
                     ),
                     "remediation": (
                         "Remove `Test: fx test ...` from the commit message and "
@@ -2968,7 +3031,7 @@ if reused is not None:
         if isinstance(rf, dict) and rf.get("category") in ("bazel_tests_note", "bazel_tests_exported"):
             continue
         findings.append(rf)
-    if exported_tests["host"] or exported_tests["device"]:
+    if _all_exported_tests():
         for n in bazel_tests_export_notes():
             findings.append({
                 "source": "build_verification",
@@ -2995,7 +3058,7 @@ if reused is not None:
     sys.exit(0)
 
 if skip_build and not dry_run:
-    if exported_tests["host"] or exported_tests["device"]:
+    if _all_exported_tests():
         for n in bazel_tests_export_notes():
             findings.append({
                 "source": "build_verification",
@@ -5445,7 +5508,7 @@ for name, cmd in steps:
                 "category": "build_dry_run",
                 "severity": "INFO",
                 "message": "PLANTER_BUILD_DRY_RUN: bazel_tests_exported would check <build dir>/tests.json for "
-                           + " ".join(exported_tests["device"] + exported_tests["host"]),
+                           + " ".join(_all_exported_tests()),
             })
             continue
         if "gn_build" in failed or gn_gen_skewed:

@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -4421,6 +4422,97 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
         )
         kept = vtp._partial_migration_kept_test_packages(wrapped_gn)
         self.assertEqual(kept, {"kept-pkg", "kept-custom"})
+
+    def test_33_python_mobly_test_discovered_as_host_gn_test(self) -> None:
+        gn_txt = (
+            'python_mobly_test("foo_e2e_test") {\n'
+            '  main_source = "foo.py"\n'
+            "}\n"
+        )
+        targets = vtp.extract_gn_test_targets(
+            gn_txt, "src/testing/end_to_end/foo"
+        )
+        self.assertEqual(
+            targets,
+            [
+                {
+                    "label": "//src/testing/end_to_end/foo:foo_e2e_test",
+                    "name": "foo_e2e_test",
+                    "template": "python_mobly_test",
+                    "is_host": True,
+                }
+            ],
+        )
+        self.assertIn("python_mobly_test", vtp.GN_DIRECT_TEST_TEMPLATES)
+        self.assertIn("python_mobly_test", vtp.GN_HOST_ONLY_TEST_TEMPLATES)
+
+    def test_34_tests_json_parity_ancestor_wiring_allows_test_kinds(
+        self,
+    ) -> None:
+        sh_txt = (_CHECKS_DIR / "tests_json_parity.sh").read_text(
+            encoding="utf-8"
+        )
+        m = re.search(
+            r"def _is_ancestor_test_wiring_dir\(.*?\n(?=\n\n# Check whether)",
+            sh_txt,
+            re.S,
+        )
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "t@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test"], cwd=repo, check=True
+            )
+            (repo / "src" / "area" / "sub").mkdir(parents=True)
+            (repo / "src" / "area" / "BUILD.gn").write_text(
+                'group("tests") {\n  testonly = true\n  deps = []\n}\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+            (repo / "src" / "area" / "BUILD.gn").write_text(
+                'import("//build/bazel/bazel_test_suite.gni")\n'
+                'group("tests") {\n  testonly = true\n  deps = [ ":e2e_tests" ]\n}\n'
+                'bazel_test_suite("e2e_tests") {\n'
+                '  tests = [ "//src/area/sub:my_e2e_test" ]\n'
+                "  test_kinds = [\n"
+                '    "e2e",\n'
+                "  ]\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            ns = {
+                "os": os,
+                "re": re,
+                "subprocess": subprocess,
+                "paths": [
+                    "src/area/BUILD.gn",
+                    "src/area/sub/BUILD.bazel",
+                ],
+                "target_dirs": ["src/area/sub"],
+                "change_base": base_sha,
+                "git": lambda args: subprocess.check_output(
+                    ["git", *args], cwd=repo, text=True
+                ),
+            }
+            exec(m.group(0), ns)
+            self.assertTrue(
+                ns["_is_ancestor_test_wiring_dir"](
+                    "src/area",
+                    {"src/area/BUILD.gn", "src/area/sub/BUILD.bazel"},
+                )
+            )
 
 
 def main() -> None:

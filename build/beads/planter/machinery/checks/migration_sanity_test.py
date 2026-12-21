@@ -7,6 +7,7 @@
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -3989,6 +3990,51 @@ class MigrationSanityManualIftttAndKernelSentinelTest(unittest.TestCase):
             )
             cats = [f["category"] for f in findings]
             self.assertIn("missing_bazel2gn_sentinel", cats, findings)
+
+    def test_gn_host_test_e2e_blocker_allows_device_envs_blocks_package_deps(
+        self,
+    ) -> None:
+        script_txt = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "migration_sanity.sh",
+        )
+        with open(script_txt, encoding="utf-8") as fh:
+            src = fh.read()
+        m = re.search(
+            r"def _gn_host_test_e2e_blocker_reason\(.*?\n(?=\n\n# Scan all target blocks)",
+            src,
+            re.S,
+        )
+        self.assertIsNotNone(m)
+        ns = {
+            "re": re,
+            "find_closing_delim": lambda s, i, o="[", c="]": s.find(c, i),
+        }
+        exec(m.group(0), ns)
+        fn = ns["_gn_host_test_e2e_blocker_reason"]
+        env_body = "environments = [ emu_env ]\n"
+        pkg_deps_body = (
+            'environments = [ emu_env ]\npackage_deps = [ "//src/foo:pkg" ]\n'
+        )
+        for tmpl in ("go_test", "python_host_test", "host_test"):
+            self.assertIsNone(
+                fn("src/foo", "my_e2e", tmpl, env_body, "", {}), tmpl
+            )
+            reason = fn("src/foo", "my_e2e", tmpl, pkg_deps_body, "", {})
+            self.assertIsNotNone(reason, tmpl)
+            self.assertIn("package_deps", reason)
+        # Host rustc_test with device environments remains blocked until
+        # host_rustc_test() supports `environments`.
+        rust_reason = fn(
+            "src/foo",
+            "my_rust_e2e",
+            "rustc_test",
+            env_body,
+            "if (is_host) {}\n",
+            {},
+        )
+        self.assertIsNotNone(rust_reason)
+        self.assertIn("device environments", rust_reason)
 
 
 if __name__ == "__main__":

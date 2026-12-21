@@ -30,6 +30,8 @@ EXCLUDED_GLOBAL_DIRS = {
 BAZEL_TEST_RULES = {
     "cc_test",
     "driver_bind_bytecode_test",
+    "emulator_go_test",
+    "ffx_e2e_test",
     "fuzzer_package",
     "fx_bootfs_test",
     "fx_cc_test_binary",
@@ -46,20 +48,39 @@ BAZEL_TEST_RULES = {
     "host_shac_test",
     "host_test",
     "host_test_data_files",
+    "python_mobly_test",
     "rust_test",
     "rustc_test",
     "wrap_host_rust_test",
 }
 
+# Bazel test tags and `bazel_test_suite(test_kinds = ...)` values matching
+# //build/bazel/rules/host_tests/test_tags.bzl, //build/bazel/bazel_test_suite.gni,
+# and //build/bazel/scripts/bazel_tests_utils.py.
+E2E_TAG = "fuchsia:e2e"
+NEEDS_ASSEMBLY_TAG = "fuchsia:needs_assembly"
+DEFAULT_BAZEL_TEST_KINDS = ("bootfs", "device", "host")
+VALID_BAZEL_TEST_KINDS = frozenset({"bootfs", "device", "host", "e2e"})
+
 # Rules and macros that produce the `fx_test`, `fx_bootfs_test`, and
 # `host_test` rule kinds, which `fx gen` discovers from `bazel_test_suite()`
 # patterns.
+BOOTFS_TEST_RULES = frozenset({"fx_bootfs_test"})
 DEVICE_TEST_RULES = frozenset(
     {"fuzzer_package", "fx_bootfs_test", "fx_test", "fx_unittest_package"}
+)
+# Host test macros that unconditionally attach E2E_TAG ("fuchsia:e2e") in-tree.
+E2E_TEST_RULES = frozenset({"emulator_go_test", "python_mobly_test"})
+# Host test macros that require a device or assembly/emulator runtime and
+# therefore cannot execute under `fx bazel test --config=host --config=remote`.
+NON_REMOTE_HOST_TEST_RULES = frozenset(
+    {"emulator_go_test", "ffx_e2e_test", "python_mobly_test"}
 )
 HOST_TEST_RULES = {
     "define_and_wrap_host_rust_test",
     "driver_bind_bytecode_test",
+    "emulator_go_test",
+    "ffx_e2e_test",
     "golden_test",
     "host_cc_test",
     "host_go_test",
@@ -76,6 +97,8 @@ HOST_TEST_RULES = {
 MANUAL_TAG_FORWARDING_TEST_RULES = {
     "define_and_wrap_host_rust_test",
     "driver_bind_bytecode_test",
+    "emulator_go_test",
+    "ffx_e2e_test",
     "fuzzer_package",
     "fx_bootfs_test",
     "fx_test",
@@ -2501,11 +2524,137 @@ def external_repo_blocked_test_remediation(
     )
 
 
+_HOST_ONLY_ENV_NAMES = frozenset(
+    {
+        "basic_envs",
+        "host_env",
+        "linux_arm64_env",
+        "linux_env",
+        "linux_x64_env",
+        "mac_env",
+    }
+)
+_DEVICE_ENV_NAME_RE = re.compile(
+    r"(?:^|_)(?:aemu|emu|qemu|crosvm|astro|sherlock|nelson|vim3|nuc\d*|iris|"
+    r"sorrel|hickory|luis|kola|lilac|kudzu|maple|fuchsia_envs|all_fuchsia_envs|"
+    r"ap)(?:_|$)"
+)
+_ffx_e2e_tag_cache = {}
+
+
+def _ffx_e2e_test_attaches_e2e_tag(workdir):
+    """Returns whether `ffx_e2e_test.bzl` in `workdir` attaches `E2E_TAG`."""
+    if not workdir:
+        return False
+    wdir = os.path.abspath(workdir)
+    if wdir in _ffx_e2e_tag_cache:
+        return _ffx_e2e_tag_cache[wdir]
+    bzl_path = os.path.join(
+        wdir, "src/developer/ffx/lib/e2e_emu/ffx_e2e_test.bzl"
+    )
+    attaches = False
+    try:
+        with open(bzl_path, encoding="utf-8", errors="replace") as f:
+            code = blank_comments(f.read())
+        attaches = bool(
+            re.search(r"\bE2E_TAG\b", code) or f'"{E2E_TAG}"' in code
+        )
+    except OSError:
+        attaches = False
+    _ffx_e2e_tag_cache[wdir] = attaches
+    return attaches
+
+
+def _iter_bazel_ast_tokens(node):
+    """Yields `(raw_str_or_name, is_label_literal)` tokens from a Starlark list/select AST expr."""
+    if node is None:
+        return
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield node.value, True
+    elif isinstance(node, ast.Name):
+        if node.id != "None":
+            yield node.id, False
+    elif isinstance(node, (ast.List, ast.Tuple)):
+        for elt in node.elts:
+            yield from _iter_bazel_ast_tokens(elt)
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        yield from _iter_bazel_ast_tokens(node.left)
+        yield from _iter_bazel_ast_tokens(node.right)
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "select"
+        and node.args
+        and isinstance(node.args[0], ast.Dict)
+    ):
+        for val in node.args[0].values:
+            yield from _iter_bazel_ast_tokens(val)
+
+
+def bazel_ast_has_tag(tags_node, tag_literal, tag_symbols=()):
+    """Returns True if a Starlark `tags` AST expr statically contains `tag_literal` or a symbol."""
+    return any(
+        (is_lit and val == tag_literal) or (not is_lit and val in tag_symbols)
+        for val, is_lit in _iter_bazel_ast_tokens(tags_node)
+    )
+
+
+def bazel_ast_has_e2e_tag(tags_node):
+    """Returns True if a Starlark `tags` AST expr contains `E2E_TAG` / `"fuchsia:e2e"`."""
+    return bazel_ast_has_tag(tags_node, E2E_TAG, ("E2E_TAG",))
+
+
+def bazel_ast_has_device_environments(envs_node):
+    """Returns True if a `host_test`-family `environments` AST expr targets a device environment."""
+    for raw, is_lit in _iter_bazel_ast_tokens(envs_node):
+        if is_lit:
+            norm = re.sub(r"^@@?//", "//", raw.strip())
+            if norm.startswith("//build/testing/environments:"):
+                if norm.split(":", 1)[1] not in _HOST_ONLY_ENV_NAMES:
+                    return True
+                continue
+            env_name = norm.rsplit(":", 1)[-1].rsplit("/", 1)[-1]
+        else:
+            env_name = raw
+        if env_name not in _HOST_ONLY_ENV_NAMES and _DEVICE_ENV_NAME_RE.search(
+            env_name
+        ):
+            return True
+    return False
+
+
+def bazel_test_kind(rule, tags_node=None, envs_node=None, workdir=None):
+    """Returns the GN `bazel_test_suite(test_kinds = ...)` kind for a Bazel test call.
+
+    Returns one of `"bootfs"`, `"device"`, `"e2e"`, `"host"`, or `None` when
+    `rule` is not a recognized discoverable test rule. Mirrors
+    `//build/bazel/scripts/bazel_tests_utils.py`, classifying `host_test`-family
+    targets as `"e2e"` strictly by `"fuchsia:e2e"` (`E2E_TAG`) rather than
+    `environments`.
+    """
+    _ = envs_node
+    if rule in BOOTFS_TEST_RULES:
+        return "bootfs"
+    if rule in DEVICE_TEST_RULES:
+        return "device"
+    if rule in E2E_TEST_RULES:
+        return "e2e"
+    if rule in HOST_TEST_RULES:
+        if bazel_ast_has_e2e_tag(tags_node) or (
+            rule == "ffx_e2e_test" and _ffx_e2e_test_attaches_e2e_tag(workdir)
+        ):
+            return "e2e"
+        return "host"
+    return None
+
+
 @dataclasses.dataclass(frozen=True)
 class BazelTestPatternGroup:
-    """One `bazel_test_suite(tests = ..., exclude_tests = ...)` in GN.
+    """One `bazel_test_suite(tests = ..., exclude_tests = ..., test_kinds = ...)` in GN.
 
-    `tests` and `exclude_tests` hold the literal `//...` strings of those lists.
+    `tests` and `exclude_tests` hold the literal `//...` strings of those lists,
+    and `test_kinds` holds the selected kind strings (defaulting to
+    `("bootfs", "device", "host")` when omitted).
     """
 
     gn_file: str
@@ -2513,6 +2662,7 @@ class BazelTestPatternGroup:
     name: str
     tests: tuple[str, ...]
     exclude_tests: tuple[str, ...]
+    test_kinds: tuple[str, ...] = DEFAULT_BAZEL_TEST_KINDS
 
     @property
     def gn_dir(self):
@@ -2525,6 +2675,9 @@ class BazelTestPatternGroup:
 
 _BAZEL_TEST_PATTERN_TARGET_RE = re.compile(
     r'\bbazel_test_suite\(\s*"([^"]+)"\s*\)\s*\{'
+)
+_TEST_KINDS_SCAN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|([{}])|\btest_kinds\s*([+-]?=)\s*\['
 )
 _bazel_test_pattern_groups_cache = {}
 
@@ -2561,6 +2714,57 @@ def _gn_string_list(body, attr):
     return out
 
 
+def _parse_gn_test_kinds(body):
+    """Parses `test_kinds` from a comment-blanked GN `bazel_test_suite` block body.
+
+    Mirrors `//scripts/shac/bazel_lint/checks/no_undiscovered_test_targets.py`:
+    defaults to `DEFAULT_BAZEL_TEST_KINDS` when omitted, applies unconditional
+    `=`, `+=`, and `-=` in order, and unions conditional-only assignments with
+    `DEFAULT_BAZEL_TEST_KINDS`.
+    """
+    kinds = []
+    has_uncond_assign = False
+    depth = 0
+    pos = 0
+    while True:
+        m = _TEST_KINDS_SCAN_RE.search(body, pos)
+        if not m:
+            break
+        brace, op = m.group(1), m.group(2)
+        if brace == "{":
+            depth += 1
+            pos = m.end()
+            continue
+        if brace == "}":
+            depth = max(0, depth - 1)
+            pos = m.end()
+            continue
+        if not op:
+            pos = m.end()
+            continue
+        end = find_closing_delim(body, m.end() - 1, "[", "]")
+        vals = [
+            v
+            for v in re.findall(r'"([^"]*)"', body[m.end() : end])
+            if v in VALID_BAZEL_TEST_KINDS
+        ]
+        conditional = depth > 0
+        if op == "=" and not conditional:
+            has_uncond_assign = True
+            kinds = list(dict.fromkeys(vals))
+        elif op in ("=", "+="):
+            kinds = list(dict.fromkeys([*kinds, *vals]))
+        elif op == "-=" and not conditional:
+            drop = set(vals)
+            kinds = [k for k in kinds if k not in drop]
+        pos = end + 1
+    if has_uncond_assign:
+        return tuple(kinds)
+    if kinds:
+        return tuple(dict.fromkeys((*DEFAULT_BAZEL_TEST_KINDS, *kinds)))
+    return DEFAULT_BAZEL_TEST_KINDS
+
+
 def parse_bazel_test_pattern_groups(gn_text, gn_file):
     """Returns the `BazelTestPatternGroup`s defined in one GN file's text.
 
@@ -2581,6 +2785,7 @@ def parse_bazel_test_pattern_groups(gn_text, gn_file):
                 name=name,
                 tests=tuple(tests),
                 exclude_tests=tuple(_gn_string_list(body, "exclude_tests")),
+                test_kinds=_parse_gn_test_kinds(body),
             )
         )
     return groups
@@ -2669,16 +2874,19 @@ def find_bazel_test_pattern_groups(workdir):
     return groups
 
 
-def bazel_test_selection(groups, label, manual=False):
+def bazel_test_selection(groups, label, manual=False, test_kind=None):
     """Returns `(selecting, excluding)` lists of groups for one Bazel test.
 
-    A group selects the test when one of its `tests` entries matches and none
-    of its exclusions do. Like `bazel test`, recursive patterns skip tests
-    tagged "manual", so those are only selected when listed by label.
+    A group selects the test when its `test_kinds` includes `test_kind` (when
+    provided), one of its `tests` entries matches, and none of its exclusions
+    do. Like `bazel test`, recursive patterns skip tests tagged "manual", so
+    those are only selected when listed by label.
     """
     label = normalize_bazel_test_label(label)
     selecting, excluding = [], []
     for g in groups:
+        if test_kind is not None and test_kind not in g.test_kinds:
+            continue
         if any(bazel_test_pattern_matches(p, label) for p in g.exclude_tests):
             excluding.append(g)
             continue
@@ -2691,18 +2899,22 @@ def bazel_test_selection(groups, label, manual=False):
     return selecting, excluding
 
 
-def nearest_bazel_test_suite_for_package(groups, pkg):
+def nearest_bazel_test_suite_for_package(groups, pkg, test_kind=None):
     """Returns the area `bazel_test_suite` for `pkg`.
 
     That's the deepest suite in `pkg` or an ancestor whose patterns cover
-    `pkg`, else the deepest ancestor suite, or `None` when no ancestor has one.
-    A deeper suite that doesn't cover `pkg` (e.g. one listing a few labels)
-    shouldn't win over an area suite that does.
+    `pkg` (and whose `test_kinds` includes `test_kind`, when provided), else
+    the deepest matching ancestor suite (except for `test_kind == "e2e"`, where
+    non-covering product/specific suites are skipped), or `None` when no
+    matching ancestor exists. A deeper suite that doesn't cover `pkg` (e.g.
+    one listing a few labels) shouldn't win over an area suite that does.
     """
     pkg = pkg.strip("/")
     probe = f"//{pkg}:_"
     best, best_key = None, None
     for g in groups:
+        if test_kind is not None and test_kind not in g.test_kinds:
+            continue
         d = g.gn_dir
         if d and pkg != d and not pkg.startswith(d + "/"):
             continue
@@ -2711,6 +2923,8 @@ def nearest_bazel_test_suite_for_package(groups, pkg):
         ) and not any(
             bazel_test_pattern_matches(p, probe) for p in g.exclude_tests
         )
+        if test_kind == "e2e" and not covers:
+            continue
         key = (covers, len(d.split("/")) if d else 0)
         if best_key is None or key > best_key:
             best, best_key = g, key

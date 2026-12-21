@@ -65,6 +65,7 @@ GN_DIRECT_TEST_TEMPLATES = frozenset(
         "rustc_test",
         "go_test",
         "python_host_test",
+        "python_mobly_test",
         "host_test",
         "bootfs_test",
         "fuchsia_unittest_package",
@@ -82,6 +83,7 @@ GN_RUST_UNIT_TEST_TEMPLATES = frozenset(
 GN_HOST_ONLY_TEST_TEMPLATES = frozenset(
     {
         "python_host_test",
+        "python_mobly_test",
         "host_test",
     }
 )
@@ -89,16 +91,18 @@ GN_HOST_ONLY_TEST_TEMPLATES = frozenset(
 REMEDIATION = (
     "Keep every test that ran before the migration. Each Bazel test reaches "
     "tests.json when a GN `bazel_test_suite(tests = [...])` pattern (usually "
-    'the area\'s `"//<area>/..."`) matches it and no `exclude_tests` entry '
-    "does; tests need no package `test_suite()` and no `visibility` for this. "
-    "Make sure the Bazel test isn't listed in any `exclude_tests` and isn't "
-    'tagged `"manual"` (recursive patterns skip manual tests), never add a '
-    "per-package `bazel_test_suite()` in an individual package's `BUILD.gn`, "
-    'keep dual-build GN test copies wired into `group("tests")`, and preserve '
-    "device package names, component names, `environments`, "
-    "`log_settings.max_severity`, and `build_only`. If no area "
-    "`bazel_test_suite()` pattern covers the package, report the resulting "
-    "`cq_reachability/unexported_bazel_test` and "
+    'the area\'s `"//<area>/..."`) matches it, its `test_kinds` includes the '
+    'test\'s kind (default `["bootfs", "device", "host"]`; E2E tests '
+    'tagged `"fuchsia:e2e"` require `test_kinds = [ "e2e" ]`), and no '
+    "`exclude_tests` entry excludes it; tests need no package `test_suite()` "
+    "and no `visibility` for this. Make sure the Bazel test isn't listed in "
+    'any `exclude_tests` and isn\'t tagged `"manual"` (recursive patterns skip '
+    "manual tests), never add a per-package `bazel_test_suite()` in an "
+    "individual package's `BUILD.gn`, keep dual-build GN test copies wired "
+    'into `group("tests")`, and preserve device package names, component '
+    "names, `environments`, `log_settings.max_severity`, and `build_only`. If "
+    "no area `bazel_test_suite()` pattern covers the package, report the "
+    "resulting `cq_reachability/unexported_bazel_test` and "
     "`tests_json_parity/test_dropped_from_tests_json` (or "
     "`tests_json_parity/dual_build_bazel_variant_missing` in Case 2) findings in "
     "`CoderReport.disputed_findings` and `summary`, asking the reviewer which "

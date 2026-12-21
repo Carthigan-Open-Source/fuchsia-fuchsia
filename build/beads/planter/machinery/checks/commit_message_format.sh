@@ -1559,6 +1559,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             except OSError:
                 bz_txt = ""
             manual = False
+            test_kind = None
             try:
                 for node in ast.walk(ast.parse(bz_txt)):
                     if not isinstance(node, ast.Call):
@@ -1568,13 +1569,13 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     if isinstance(nm, ast.Constant) and nm.value == t_name:
                         rule = getattr(node.func, "id", getattr(node.func, "attr", ""))
                         tags = kws.get("tags")
+                        envs = kws.get("environments")
                         manual = (
                             rule in pcl.MANUAL_TAG_FORWARDING_TEST_RULES
-                            and isinstance(tags, ast.List)
-                            and any(
-                                isinstance(t, ast.Constant) and t.value == "manual"
-                                for t in tags.elts
-                            )
+                            and pcl.bazel_ast_has_tag(tags, "manual")
+                        )
+                        test_kind = pcl.bazel_test_kind(
+                            rule, tags, envs, workdir=workdir
                         )
                         break
             except (SyntaxError, ValueError):
@@ -1583,6 +1584,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 pcl.find_bazel_test_pattern_groups(workdir),
                 lbl,
                 manual=manual,
+                test_kind=test_kind,
             )
             if selecting:
                 return False
@@ -1917,7 +1919,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             continue
         if not re.search(
             r'with_host_unit_tests\s*=\s*True|with_unit_tests\s*=\s*"(host|both|fuchsia)"'
-            r"|^\s*(host_\w*test|rustc_test|fx_cc_test_binary|fx_bootfs_test|fx_test|fx_unittest_package|test_suite)\(",
+            r"|^\s*(host_\w*test|emulator_go_test|ffx_e2e_test|python_mobly_test|rustc_test|fx_cc_test_binary|fx_bootfs_test|fx_test|fx_unittest_package|test_suite)\(",
             own,
             re.M,
         ):
@@ -2054,6 +2056,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         "host_test",
         "host_test_data",
         "python_host_test",
+        "python_mobly_test",
         "bootfs_test",
     }
     gn_test_data_helper_rules = {
@@ -2065,6 +2068,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     }
     bz_test_or_data_re = re.compile(
         r"^\s*(?:host_test_data_\w+|wrap_host_rust_test|host_\w*test|"
+        r"emulator_go_test|ffx_e2e_test|python_mobly_test|"
         r"rustc_test|cc_test|go_test|fx_bootfs_test|fx_unittest_package|fx_test)\s*\(",
         re.M,
     )
