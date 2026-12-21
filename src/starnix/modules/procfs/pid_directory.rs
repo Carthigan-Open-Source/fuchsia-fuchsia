@@ -2116,6 +2116,25 @@ impl DynamicFileSource for StatmFile {
     }
 }
 
+/// Writes `comm` to `sink`, escaping newlines as `\n` and backslashes as `\\` while leaving all
+/// other bytes verbatim (including tabs and non-UTF-8 bytes), matching Linux's `/proc/<pid>/status`
+/// `Name:` field output.
+fn write_escaped_comm(sink: &mut DynamicFileBuf, comm: &[u8]) {
+    if !comm.iter().any(|b| matches!(*b, b'\n' | b'\\')) {
+        sink.write(comm);
+        return;
+    }
+    sink.write_iter(
+        comm.iter()
+            .flat_map(|b| match *b {
+                b'\n' => &b"\\n"[..],
+                b'\\' => &b"\\\\"[..],
+                _ => std::slice::from_ref(b),
+            })
+            .copied(),
+    );
+}
+
 #[derive(Clone)]
 pub struct StatusFile {
     target: TaskContainer,
@@ -2136,7 +2155,7 @@ impl DynamicFileSource for StatusFile {
         sink.reserve(1024);
 
         sink.write(b"Name:\t");
-        sink.write(task.persistent_info.command_guard().comm_name());
+        write_escaped_comm(sink, task.persistent_info.command_guard().comm_name());
         sink.write(b"\n");
 
         if let Ok(fs) = task.fs() {
@@ -2570,6 +2589,96 @@ mod tests {
                 // Like Linux, an exiting task keeps reporting its run state until it has exited.
                 target_task.write().set_exiting(ExitStatus::Exit(0));
                 assert!(has_line("State:\tR (running)"));
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_status_file_escapes_comm() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let target_task = create_task(current_task.kernel(), "status_escape_target");
+                let status_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatusFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let comm_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(CommFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let stat_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                let read_all = |file: &FileHandle| -> Vec<u8> {
+                    let mut buf = VecOutputBuffer::new(2048);
+                    let n = file.read_at(current_task, 0, &mut buf).expect("read proc file");
+                    buf.data()[..n].to_vec()
+                };
+
+                let fifteen_newlines = [b'\n'; 15];
+                let fifteen_newlines_escaped = b"\\n".repeat(15);
+                let fifteen_backslashes = [b'\\'; 15];
+                let fifteen_backslashes_escaped = b"\\\\".repeat(15);
+                let alternating_16 = b"\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\";
+                let mut alternating_15_escaped = b"\\n\\\\".repeat(7);
+                alternating_15_escaped.extend_from_slice(b"\\n");
+
+                let cases: &[(&[u8], &[u8], &[u8])] = &[
+                    (b"", b"", b""),
+                    (b"plain_comm", b"plain_comm", b"plain_comm"),
+                    (b"a\nGroups:\t1007", b"a\nGroups:\t1007", b"a\\nGroups:\t1007"),
+                    (b"a\\nb", b"a\\nb", b"a\\\\nb"),
+                    (b"a\tb", b"a\tb", b"a\tb"),
+                    (&fifteen_newlines, &fifteen_newlines, &fifteen_newlines_escaped),
+                    (&fifteen_backslashes, &fifteen_backslashes, &fifteen_backslashes_escaped),
+                    (alternating_16, &alternating_16[..15], &alternating_15_escaped),
+                    (b"x\xff\n\xfe\\y", b"x\xff\n\xfe\\y", b"x\xff\\n\xfe\\\\y"),
+                ];
+
+                for &(input, expected_raw, expected_escaped) in cases {
+                    target_task.set_command_name(TaskCommand::new(input));
+
+                    let status = read_all(&status_file);
+                    let mut lines = status.split(|&b| b == b'\n');
+                    let first_line = lines.next().expect("status has Name line");
+                    let mut expected_name_line = b"Name:\t".to_vec();
+                    expected_name_line.extend_from_slice(expected_escaped);
+                    assert_eq!(first_line, expected_name_line.as_slice());
+                    assert_eq!(
+                        status.split(|&b| b == b'\n').filter(|l| l.starts_with(b"Name:\t")).count(),
+                        1
+                    );
+                    assert_eq!(
+                        status
+                            .split(|&b| b == b'\n')
+                            .filter(|l| l.starts_with(b"Groups:\t"))
+                            .count(),
+                        1
+                    );
+
+                    // `/proc/<pid>/comm` and `/proc/<pid>/stat` must remain unescaped.
+                    let mut expected_comm = expected_raw.to_vec();
+                    expected_comm.push(b'\n');
+                    assert_eq!(read_all(&comm_file), expected_comm);
+
+                    let stat = read_all(&stat_file);
+                    let open = stat.iter().position(|&b| b == b'(').expect("stat '('");
+                    let close = stat.iter().rposition(|&b| b == b')').expect("stat ')'");
+                    assert_eq!(&stat[open + 1..close], expected_raw);
+                }
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )

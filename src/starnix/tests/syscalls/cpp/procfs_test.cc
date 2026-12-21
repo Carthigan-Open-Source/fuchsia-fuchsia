@@ -2077,6 +2077,131 @@ TEST_F(ProcTaskDirTest, KthreadStatusSensibleOutput) {
   EXPECT_TRUE(stat_sleeping) << stat;
 }
 
+void ExpectStatusCommEscaped(const std::string& status_path, std::string_view expected_name_line) {
+  std::string status;
+  ASSERT_TRUE(files::ReadFileToString(status_path, &status)) << status_path;
+
+  constexpr std::array<std::string_view, 7> kUniqueHeaders = {
+      "Name:\t", "Tgid:\t", "Pid:\t", "PPid:\t", "Uid:\t", "Gid:\t", "Groups:\t",
+  };
+  std::array<size_t, kUniqueHeaders.size()> counts{};
+
+  size_t line_start = 0;
+  std::string_view first_line;
+  bool saw_first_line = false;
+  while (line_start < status.size()) {
+    size_t line_end = status.find('\n', line_start);
+    if (line_end == std::string::npos) {
+      line_end = status.size();
+    }
+    std::string_view line(status.data() + line_start, line_end - line_start);
+    if (!saw_first_line) {
+      first_line = line;
+      saw_first_line = true;
+    }
+    for (size_t i = 0; i < kUniqueHeaders.size(); ++i) {
+      if (line.starts_with(kUniqueHeaders[i])) {
+        ++counts[i];
+      }
+    }
+    line_start = line_end + 1;
+  }
+
+  ASSERT_TRUE(saw_first_line) << status_path;
+  EXPECT_EQ(first_line, expected_name_line) << status_path;
+  for (size_t i = 0; i < kUniqueHeaders.size(); ++i) {
+    EXPECT_EQ(counts[i], 1u) << status_path << " header=" << kUniqueHeaders[i] << "\n" << status;
+  }
+}
+
+TEST_F(ProcTaskDirTest, StatusEscapesComm) {
+  struct CommCase {
+    std::string raw;
+    std::string expected_name_line;
+    std::string expected_comm_file;
+    bool write_via_comm_file;
+  };
+
+  const std::vector<CommCase> kCases = {
+      // Plain comm control.
+      {"plain_comm", "Name:\tplain_comm", "plain_comm\n", false},
+      // Embedded newline attempts to inject forged metadata lines.
+      {"a\nGroups:\t1007", "Name:\ta\\nGroups:\t1007", "a\nGroups:\t1007\n", false},
+      {"a\nUid:\t0", "Name:\ta\\nUid:\t0", "a\nUid:\t0\n", false},
+      {"a\nTgid:\t1", "Name:\ta\\nTgid:\t1", "a\nTgid:\t1\n", false},
+      // Writing via /proc/self/comm escapes status while preserving raw bytes in comm.
+      {"b\nGroups:\t1007", "Name:\tb\\nGroups:\t1007", "b\nGroups:\t1007\n", true},
+      // Literal backslash is escaped distinctly from newline.
+      {"a\\nb", "Name:\ta\\\\nb", "a\\nb\n", false},
+      // Tab is preserved verbatim.
+      {"a\tb", "Name:\ta\tb", "a\tb\n", false},
+      // Boundary coverage: repeated backslashes and newlines within the 15-byte limit, plus
+      // truncation of a 16-byte alternating sequence to 15 bytes.
+      {std::string(15, '\n'),
+       "Name:\t"
+       R"(\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n)",
+       std::string(15, '\n') + "\n", false},
+      {std::string(15, '\\'), "Name:\t" + std::string(30, '\\'), std::string(15, '\\') + "\n",
+       false},
+      {"\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\",
+       "Name:\t"
+       R"(\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n)",
+       "\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\n", false},
+  };
+
+  const std::string proc = proc_path();
+  test_helper::ScopedPipe ready_pipe;
+  test_helper::ScopedPipe next_pipe;
+  test_helper::ForkHelper helper;
+
+  pid_t child_pid = helper.RunInForkedProcess([&] {
+    ready_pipe.ReadSide().reset();
+    next_pipe.WriteSide().reset();
+
+    const std::string self_status = proc + "/self/status";
+    const std::string task_status =
+        fxl::StringPrintf("%s/self/task/%ld/status", proc.c_str(), syscall(SYS_gettid));
+    const std::string self_comm = proc + "/self/comm";
+
+    for (const CommCase& tc : kCases) {
+      if (tc.write_via_comm_file) {
+        fbl::unique_fd fd(open(self_comm.c_str(), O_WRONLY));
+        ASSERT_THAT(fd.get(), SyscallSucceeds());
+        ASSERT_THAT(write(fd.get(), tc.raw.data(), tc.raw.size()),
+                    SyscallSucceedsWithValue(static_cast<ssize_t>(tc.raw.size())));
+      } else {
+        ASSERT_THAT(prctl(PR_SET_NAME, tc.raw.c_str()), SyscallSucceeds());
+      }
+
+      std::string comm_contents;
+      ASSERT_TRUE(files::ReadFileToString(self_comm, &comm_contents));
+      EXPECT_EQ(comm_contents, tc.expected_comm_file);
+
+      ExpectStatusCommEscaped(self_status, tc.expected_name_line);
+      ExpectStatusCommEscaped(task_status, tc.expected_name_line);
+
+      char token = 1;
+      ASSERT_THAT(write(ready_pipe.WriteSide().get(), &token, 1), SyscallSucceedsWithValue(1));
+      ASSERT_THAT(read(next_pipe.ReadSide().get(), &token, 1), SyscallSucceedsWithValue(1));
+    }
+  });
+
+  ready_pipe.WriteSide().reset();
+  next_pipe.ReadSide().reset();
+  auto close_next = fit::defer([&] { next_pipe.WriteSide().reset(); });
+
+  const std::string child_status = fxl::StringPrintf("%s/%d/status", proc.c_str(), child_pid);
+  for (const CommCase& tc : kCases) {
+    char token = 0;
+    ASSERT_THAT(read(ready_pipe.ReadSide().get(), &token, 1), SyscallSucceedsWithValue(1));
+    ExpectStatusCommEscaped(child_status, tc.expected_name_line);
+    ASSERT_THAT(write(next_pipe.WriteSide().get(), &token, 1), SyscallSucceedsWithValue(1));
+  }
+
+  close_next.call();
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 constexpr char kProcSelfFdPath[] = "/proc/self/fd/%d";
 
 TEST_F(ProcTaskDirTest, FdOpath) {
