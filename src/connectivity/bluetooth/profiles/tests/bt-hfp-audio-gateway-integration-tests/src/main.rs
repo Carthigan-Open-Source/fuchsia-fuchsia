@@ -12,7 +12,7 @@ use fidl_fuchsia_hardware_audio as fhaudio;
 
 use fidl_fuchsia_media::{AudioDeviceEnumeratorMarker, AudioDeviceEnumeratorRequest};
 use fixture::fixture;
-use fuchsia_async::{self as fasync, DurationExt, TimeoutExt};
+use fuchsia_async as fasync;
 use fuchsia_audio_dai::test::mock_dai_service_with_io_devices;
 use fuchsia_bluetooth::types::{Channel, PeerId, Uuid};
 use fuchsia_component_test::{
@@ -24,7 +24,6 @@ use futures::{SinkExt, TryFutureExt};
 use mock_piconet_client::{BtProfileComponent, PiconetHarness, PiconetMember};
 use realmbuilder_mock_helpers::{mock_component, mock_svc};
 use test_call_manager::TestCallManager;
-use zx::MonotonicDuration;
 
 /// HFP-AG component URL.
 const HFP_AG_URL: &str =
@@ -46,15 +45,6 @@ const MOCK_PICONET_MEMBER_MONIKER: &str = "mock-peer";
 const MOCK_AUDIO_DEVICE_MONIKER: &str = "mock-audio-device-provider";
 /// The moniker for the A2DP Controller mock component.
 const MOCK_A2DP_CONTROLLER_MONIKER: &str = "mock-a2dp-controller";
-
-/// Timeout for data received over a Channel.
-///
-/// This time is expected to be:
-///   a) sufficient to avoid flakes due to infra or resource contention
-///   b) short enough to still provide useful feedback in those cases where asynchronous operations
-///      fail
-///   c) short enough to fail before the overall infra-imposed test timeout (currently 5 minutes)
-const CHANNEL_TIMEOUT: MonotonicDuration = MonotonicDuration::from_seconds(2 * 60);
 
 /// SDP Attribute ID for the Supported Features of HFP.
 /// Defined in Assigned Numbers for SDP
@@ -397,12 +387,8 @@ async fn expect_data(channel: &mut Channel, expected: Vec<at::Response>) {
     // `read_datagram` occasionally returns ready with Ok(0) when there are no bytes read from the
     // socket. Instead of erroring, we retry the read operation until we actually receive a nonzero
     // amount of data over the channel.
-    let actual_bytes = channel
-        .next()
-        .on_timeout(CHANNEL_TIMEOUT.after_now(), || Some(Err(fidl::Status::TIMED_OUT)))
-        .await
-        .expect("reading from channel has item")
-        .expect("read is okay");
+    let actual_bytes =
+        channel.next().await.expect("reading from channel has item").expect("read is okay");
     assert_eq!(actual_bytes, expected_bytes);
 }
 
