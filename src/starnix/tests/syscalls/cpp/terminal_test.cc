@@ -14,8 +14,18 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -1602,6 +1612,184 @@ TEST(JobControl, OrphanedMultiProcessGroupSignalsBothStoppedAndRunning) {
 
     ASSERT_TRUE(helper.WaitForChildren());
   });
+}
+
+// Verifies that concurrently opening `/dev/pts` while opening and closing `/dev/ptmx` batches
+// across threads does not deadlock devpts terminal tracking.
+TEST_F(Pty, ConcurrentDevPtsOpenAndPtmxClose) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([] {
+    constexpr int kPtmxThreads = 2;
+    constexpr int kPtsThreads = 2;
+    constexpr int kTotalThreads = kPtmxThreads + kPtsThreads;
+    constexpr int kPtmxBatchSize = 8;
+    constexpr int kPtmxIterationsPerThread = 200;
+    constexpr auto kStallTimeout = std::chrono::seconds(5);
+    constexpr auto kPollInterval = std::chrono::milliseconds(10);
+    constexpr int kPtsOpenFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+
+    std::mutex start_mutex;
+    std::condition_variable start_cv;
+    int ready_threads = 0;
+    bool go = false;
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ptmx_finished{0};
+    std::atomic<int> pts_finished{0};
+    std::atomic<uint64_t> ptmx_progress{0};
+    std::atomic<uint64_t> pts_progress{0};
+    std::atomic<int> worker_error{0};
+
+    auto record_error = [&](int err) {
+      int expected = 0;
+      worker_error.compare_exchange_strong(expected, err, std::memory_order_acq_rel);
+      stop.store(true, std::memory_order_release);
+    };
+
+    auto wait_for_start = [&] {
+      std::unique_lock<std::mutex> lock(start_mutex);
+      ++ready_threads;
+      if (ready_threads == kTotalThreads) {
+        start_cv.notify_all();
+      }
+      start_cv.wait(lock, [&] { return go; });
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(kTotalThreads);
+
+    for (int i = 0; i < kPtmxThreads; ++i) {
+      threads.emplace_back([&] {
+        wait_for_start();
+        for (int iter = 0; iter < kPtmxIterationsPerThread && !stop.load(std::memory_order_acquire);
+             ++iter) {
+          std::array<fbl::unique_fd, kPtmxBatchSize> fds;
+          for (fbl::unique_fd& fd : fds) {
+            fd.reset(open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC));
+            if (!fd.is_valid()) {
+              record_error(errno);
+              break;
+            }
+          }
+          for (fbl::unique_fd& fd : fds) {
+            fd.reset();
+          }
+          ptmx_progress.fetch_add(1, std::memory_order_release);
+        }
+        ptmx_finished.fetch_add(1, std::memory_order_release);
+      });
+    }
+
+    for (int i = 0; i < kPtsThreads; ++i) {
+      threads.emplace_back([&] {
+        wait_for_start();
+        do {
+          fbl::unique_fd pts_fd(open("/dev/pts", kPtsOpenFlags));
+          if (!pts_fd.is_valid()) {
+            record_error(errno);
+            break;
+          }
+          pts_progress.fetch_add(1, std::memory_order_release);
+        } while (!stop.load(std::memory_order_acquire));
+        pts_finished.fetch_add(1, std::memory_order_release);
+      });
+    }
+
+    {
+      std::unique_lock<std::mutex> lock(start_mutex);
+      start_cv.wait(lock, [&] { return ready_threads == kTotalThreads; });
+      go = true;
+      start_cv.notify_all();
+    }
+
+    bool stalled = false;
+    uint64_t last_ptmx = ptmx_progress.load(std::memory_order_acquire);
+    uint64_t last_pts = pts_progress.load(std::memory_order_acquire);
+    auto last_ptmx_time = std::chrono::steady_clock::now();
+    auto last_pts_time = last_ptmx_time;
+
+    while (ptmx_finished.load(std::memory_order_acquire) < kPtmxThreads) {
+      std::this_thread::sleep_for(kPollInterval);
+      const auto now = std::chrono::steady_clock::now();
+      const uint64_t cur_ptmx = ptmx_progress.load(std::memory_order_acquire);
+      const uint64_t cur_pts = pts_progress.load(std::memory_order_acquire);
+
+      if (cur_ptmx != last_ptmx) {
+        last_ptmx = cur_ptmx;
+        last_ptmx_time = now;
+      }
+      if (cur_pts != last_pts) {
+        last_pts = cur_pts;
+        last_pts_time = now;
+      }
+      if (now - last_ptmx_time > kStallTimeout || now - last_pts_time > kStallTimeout) {
+        stop.store(true, std::memory_order_release);
+        stalled = true;
+        break;
+      }
+    }
+
+    stop.store(true, std::memory_order_release);
+    if (!stalled) {
+      const auto drain_deadline = std::chrono::steady_clock::now() + kStallTimeout;
+      while (pts_finished.load(std::memory_order_acquire) < kPtsThreads &&
+             std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::sleep_for(kPollInterval);
+      }
+      if (pts_finished.load(std::memory_order_acquire) < kPtsThreads) {
+        stalled = true;
+      }
+    }
+
+    if (stalled) {
+      ADD_FAILURE() << "Concurrent /dev/pts open and /dev/ptmx close stalled (ptmx_progress="
+                    << ptmx_progress.load(std::memory_order_acquire)
+                    << ", pts_progress=" << pts_progress.load(std::memory_order_acquire)
+                    << ", ptmx_finished=" << ptmx_finished.load(std::memory_order_acquire)
+                    << ", pts_finished=" << pts_finished.load(std::memory_order_acquire) << ")";
+      fflush(nullptr);
+      _exit(1);
+    }
+
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+
+    const int err = worker_error.load(std::memory_order_acquire);
+    ASSERT_EQ(err, 0) << "Worker syscall failed: " << strerror(err) << " (" << err << ")";
+    EXPECT_GT(pts_progress.load(std::memory_order_acquire), 0u);
+
+    // Probe `/dev/ptmx` open responsiveness afterward with a bounded timeout so a post-race
+    // deadlock fails cleanly instead of hanging indefinitely.
+    std::atomic<bool> probe_done{false};
+    std::atomic<int> probe_err{0};
+    std::thread probe_thread([&] {
+      fbl::unique_fd ptmx_fd(open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC));
+      if (!ptmx_fd.is_valid()) {
+        probe_err.store(errno, std::memory_order_release);
+      }
+      probe_done.store(true, std::memory_order_release);
+    });
+
+    const auto probe_deadline = std::chrono::steady_clock::now() + kStallTimeout;
+    while (!probe_done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < probe_deadline) {
+      std::this_thread::sleep_for(kPollInterval);
+    }
+    if (!probe_done.load(std::memory_order_acquire)) {
+      ADD_FAILURE() << "Post-race open(/dev/ptmx) probe timed out";
+      fflush(nullptr);
+      _exit(1);
+    }
+    probe_thread.join();
+
+    const int post_err = probe_err.load(std::memory_order_acquire);
+    ASSERT_EQ(post_err, 0) << "Post-race open(/dev/ptmx) failed: " << strerror(post_err) << " ("
+                           << post_err << ")";
+  });
+
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

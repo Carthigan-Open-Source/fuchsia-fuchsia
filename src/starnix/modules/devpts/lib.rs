@@ -203,15 +203,23 @@ impl FsNodeOps for DevPtsRootDir {
             name: "ptmx".into(),
             inode: Some(PTMX_NODE_ID),
         });
-        for (id, terminal) in self.state.terminals.read().iter() {
-            if let Some(terminal) = terminal.upgrade() {
-                if !terminal.read().is_main_closed() {
-                    result.push(VecDirectoryEntry {
-                        entry_type: DirectoryEntryType::CHR,
-                        name: format!("{id}").into(),
-                        inode: Some((*id as ino_t) + FIRST_PTS_NODE_ID),
-                    });
-                }
+        // Collect upgraded terminal references in a scoped statement so the `terminals` read lock
+        // is dropped before reading terminal state or dropping any `Arc<Terminal>` (dropping the
+        // last reference acquires `terminals` for writing in `Terminal::drop`).
+        let terminals: Vec<(u32, Arc<Terminal>)> = self
+            .state
+            .terminals
+            .read()
+            .iter()
+            .filter_map(|(&id, terminal)| terminal.upgrade().map(|terminal| (id, terminal)))
+            .collect();
+        for (id, terminal) in terminals {
+            if !terminal.read().is_main_closed() {
+                result.push(VecDirectoryEntry {
+                    entry_type: DirectoryEntryType::CHR,
+                    name: format!("{id}").into(),
+                    inode: Some((id as ino_t) + FIRST_PTS_NODE_ID),
+                });
             }
         }
         Ok(VecDirectory::new_file(result))
@@ -973,7 +981,8 @@ mod tests {
     use starnix_uapi::signals::{
         SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTOU, SigSet,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     fn new_pts_fs(kernel: &Kernel) -> FileSystemHandle {
         let mut options = FileSystemOptions::default();
@@ -1940,6 +1949,218 @@ mod tests {
                 .join()
                 .expect("task exit and DelayedReleaser::finalize should not panic");
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_devpts_root_open_releases_terminals_lock_before_terminal_drop() {
+        const DETERMINISTIC_ITERATIONS: usize = 4;
+        const EXTRA_TERMINAL_COUNT: usize = 8;
+        const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+        spawn_kernel_and_run(async |init| {
+            let kernel = init.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+
+            let state = Arc::new(TtyState::default());
+            let mut options = FileSystemOptions::default();
+            options.params = MountParams::parse("ptmxmode=666".into()).expect("parse option");
+            let fs = new_pts_fs_with_state(kernel, options, Arc::clone(&state))
+                .expect("create new_pts_fs_with_state");
+
+            for _ in 0..DETERMINISTIC_ITERATIONS {
+                let mut terminals = Vec::with_capacity(EXTRA_TERMINAL_COUNT + 1);
+                for expected_id in 0..=(EXTRA_TERMINAL_COUNT as u32) {
+                    let ptmx = open_file_with_flags(init, &fs, "ptmx".into(), OpenFlags::RDWR)
+                        .expect("open ptmx");
+                    let terminal = state
+                        .terminals
+                        .read()
+                        .get(&expected_id)
+                        .and_then(Weak::upgrade)
+                        .expect("terminal registered in TtyState");
+                    std::mem::drop(ptmx);
+                    init.trigger_delayed_releaser();
+                    assert_eq!(Arc::strong_count(&terminal), 1);
+                    terminals.push(terminal);
+                }
+
+                let blocked_terminal = terminals.remove(0);
+                let mut extra_terminals = terminals;
+
+                let blocker_locked = Arc::new(AtomicBool::new(false));
+                let release_blocker = Arc::new(AtomicBool::new(false));
+                let blocker_terminal = Arc::clone(&blocked_terminal);
+                let blocker_locked_clone = Arc::clone(&blocker_locked);
+                let release_blocker_clone = Arc::clone(&release_blocker);
+                let blocker_thread = std::thread::spawn(move || {
+                    let guard = blocker_terminal.write();
+                    blocker_locked_clone.store(true, Ordering::Release);
+                    while !release_blocker_clone.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    std::mem::drop(guard);
+                });
+
+                while !blocker_locked.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+
+                let reader_kernel = Arc::clone(kernel);
+                let reader_fs = Arc::clone(&fs);
+                let reader_thread = std::thread::spawn(move || {
+                    let reader_task = create_task(&reader_kernel, "devpts-root-reader");
+                    let root = NamespaceNode::new_anonymous(reader_fs.root().clone());
+                    let dir = root
+                        .open(&reader_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                        .expect("open devpts root");
+                    std::mem::drop(dir);
+                    reader_task.trigger_delayed_releaser();
+                    std::mem::drop(reader_task);
+                    DelayedReleaser::finalize();
+                });
+
+                // Wait until `create_file_ops` has upgraded `blocked_terminal` (strong count:
+                // main + blocker + reader) and blocked on `blocked_terminal.read()`.
+                let upgrade_deadline = Instant::now() + LOCK_RELEASE_TIMEOUT;
+                while Arc::strong_count(&blocked_terminal) < 3
+                    && !reader_thread.is_finished()
+                    && Instant::now() < upgrade_deadline
+                {
+                    std::thread::yield_now();
+                }
+                let reader_upgraded_terminal = Arc::strong_count(&blocked_terminal) >= 3;
+
+                let mut released_terminals_lock = false;
+                if reader_upgraded_terminal {
+                    let deadline = Instant::now() + LOCK_RELEASE_TIMEOUT;
+                    while Instant::now() < deadline {
+                        if state.terminals.try_write().is_some() {
+                            released_terminals_lock = true;
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+
+                // Drop any extra terminals currently held by `create_file_ops` so the reader
+                // thread drops their last `Arc<Terminal>` after unblocking.
+                extra_terminals.retain(|terminal| Arc::strong_count(terminal) < 2);
+
+                release_blocker.store(true, Ordering::Release);
+                blocker_thread.join().expect("blocker_thread join");
+                std::mem::drop(blocked_terminal);
+                std::mem::drop(extra_terminals);
+                reader_thread.join().expect("reader_thread join");
+
+                assert!(
+                    reader_upgraded_terminal,
+                    "reader_thread did not upgrade blocked_terminal before timeout"
+                );
+                assert!(
+                    released_terminals_lock,
+                    "DevPtsRootDir::create_file_ops held TtyState::terminals read lock across Terminal::read"
+                );
+                assert!(state.terminals.read().is_empty());
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_concurrent_devpts_root_open_and_ptmx_close() {
+        const PTMX_THREADS: usize = 2;
+        const READER_THREADS: usize = 2;
+        const PTMX_BATCH_SIZE: usize = 8;
+        const PTMX_ITERATIONS_PER_THREAD: usize = 100;
+
+        spawn_kernel_and_run(async |init| {
+            let kernel = init.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+
+            let state = Arc::new(TtyState::default());
+            let mut options = FileSystemOptions::default();
+            options.params = MountParams::parse("ptmxmode=666".into()).expect("parse option");
+            let fs = new_pts_fs_with_state(kernel, options, Arc::clone(&state))
+                .expect("create new_pts_fs_with_state");
+
+            let running = Arc::new(AtomicBool::new(true));
+            let root_opens = Arc::new(AtomicUsize::new(0));
+
+            let mut reader_threads = Vec::with_capacity(READER_THREADS);
+            for _ in 0..READER_THREADS {
+                let reader_kernel = Arc::clone(kernel);
+                let reader_fs = Arc::clone(&fs);
+                let reader_running = Arc::clone(&running);
+                let reader_opens = Arc::clone(&root_opens);
+                reader_threads.push(std::thread::spawn(move || {
+                    let task = create_task(&reader_kernel, "devpts-root-opener");
+                    let root = NamespaceNode::new_anonymous(reader_fs.root().clone());
+                    loop {
+                        let dir = root
+                            .open(&task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                            .expect("open devpts root");
+                        std::mem::drop(dir);
+                        task.trigger_delayed_releaser();
+                        reader_opens.fetch_add(1, Ordering::Release);
+                        if !reader_running.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    std::mem::drop(task);
+                    DelayedReleaser::finalize();
+                }));
+            }
+
+            let mut ptmx_threads = Vec::with_capacity(PTMX_THREADS);
+            for _ in 0..PTMX_THREADS {
+                let ptmx_kernel = Arc::clone(kernel);
+                let ptmx_fs = Arc::clone(&fs);
+                ptmx_threads.push(std::thread::spawn(move || {
+                    let task = create_task(&ptmx_kernel, "devpts-ptmx-churn");
+                    for _ in 0..PTMX_ITERATIONS_PER_THREAD {
+                        let mut handles = Vec::with_capacity(PTMX_BATCH_SIZE);
+                        for _ in 0..PTMX_BATCH_SIZE {
+                            handles.push(
+                                open_file_with_flags(
+                                    &task,
+                                    &ptmx_fs,
+                                    "ptmx".into(),
+                                    OpenFlags::RDWR,
+                                )
+                                .expect("open ptmx"),
+                            );
+                        }
+                        std::mem::drop(handles);
+                        task.trigger_delayed_releaser();
+                    }
+                    std::mem::drop(task);
+                    DelayedReleaser::finalize();
+                }));
+            }
+
+            for handle in ptmx_threads {
+                handle.join().expect("ptmx thread join");
+            }
+            running.store(false, Ordering::Release);
+            for handle in reader_threads {
+                handle.join().expect("reader thread join");
+            }
+
+            assert!(root_opens.load(Ordering::Acquire) > 0);
+            assert!(state.terminals.read().is_empty());
+
+            // Verify devpts remains usable after concurrent churn.
+            let ptmx = open_ptmx_and_unlock(init, &fs).expect("post-race open ptmx");
+            let root = NamespaceNode::new_anonymous(fs.root().clone());
+            let dir = root
+                .open(init, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("post-race open devpts root");
+            std::mem::drop(dir);
+            std::mem::drop(ptmx);
+            init.trigger_delayed_releaser();
+            assert!(state.terminals.read().is_empty());
         })
         .await;
     }
