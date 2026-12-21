@@ -349,7 +349,7 @@ unicode-normalization = "0.1"
 vk-sys = "0.7.0"
 x509-cert = "0.3.1"
 x509-cert-0_2_5 = { package = "x509-cert", version = "0.2.5" }
-zeroize = "1.9.1"
+zeroize = { version = "1.9.1", features = ["derive"] }
 # keep-sorted end
 
 # Host-side only dependencies

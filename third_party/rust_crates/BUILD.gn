@@ -26292,11 +26292,9 @@ rustc_library("zeroize-v1_9_1") {
     "-Cextra-filename=-a3f2a999fe8fcc97",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
+    "--cfg=feature=\"derive\"",
     "--cfg=feature=\"zeroize_derive\"",
   ]
-  if (!(current_os == "fuchsia")) {
-    rustflags += [ "--cfg=feature=\"derive\"" ]
-  }
 
   visibility = [ ":*" ]
 
