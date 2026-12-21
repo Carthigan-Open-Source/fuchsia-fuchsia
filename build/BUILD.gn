@@ -401,7 +401,6 @@ group("non_hermetic_deps") {
     "//build/bazel/rules/tests/*",
     "//build/tools/json_validator:*",
     "//examples/assembly/*",
-    "//sdk/lib/driver/devicetree/*",
     "//src:*",
     "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/*",
     "//src/devices/rtc/drivers/nxp/pcf8563:*",

@@ -340,28 +340,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "sdk/lib/driver/devicetree/examples/example-board/BUILD.bazel",
-            "targets": [
-                "example-board",
-                "example-board-test-package"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "sdk/lib/driver/devicetree/examples/example-visitor/BUILD.bazel",
-            "targets": [
-                "example-visitor"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "sdk/lib/driver/devicetree/examples/example-visitor2/BUILD.bazel",
-            "targets": [
-                "example-visitor2"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "sdk/lib/file-lock/BUILD.bazel",
             "targets": [
                 "cpp"

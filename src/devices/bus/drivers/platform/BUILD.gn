@@ -2,19 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/drivers.gni")
 
 fuchsia_driver_package("package") {
   package_name = "platform-bus"
   export_to_bazel = true
   driver_components = [ ":platform-bus" ]
-}
-
-# Define Bazel input resource so it can be used
-export_fuchsia_package_to_bazel("platform-bus-package-bazel") {
-  package = ":package"
-  package_name = "platform-bus"
 }
 
 group("tests") {
