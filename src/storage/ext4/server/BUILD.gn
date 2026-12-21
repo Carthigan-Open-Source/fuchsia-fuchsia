@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/dist/resource.gni")
 
 # Kept in GN while GN subpackages callers remain and `:bin` links the
 # dual-built `rustc_dylib` `//src/storage/lib/vfs/rust:vfs`.
@@ -17,40 +16,9 @@ fuchsia_package("ext4_readonly_pkg") {
   deps = [ ":ext4_readonly_comp" ]
 }
 
-fuchsia_unittest_component("ext4_server_integration_test_component") {
-  component_name = "ext4_server_integration_test"
-  deps = [ ":ext4_server_integration_test" ]
-}
-
-# TODO(https://fxbug.dev/570694755): bazel2gn does not yet support
-# fuchsia_package_resource_group() or resources on fx_package(), so the GN copy
-# of this test package is defined by hand in BUILD.gn.
-# LINT.IfChange(test_data)
-resource("ext4_server_integration_test_data") {
-  testonly = true
-  sources = [
-    "../test_files/1file.img",
-    "../test_files/extents.img",
-    "../test_files/nest.img",
-  ]
-  outputs = [ "data/{{source_file_part}}" ]
-}
-
-# LINT.ThenChange(BUILD.bazel:test_data)
-
-fuchsia_test_package("ext4_server_integration_tests") {
-  package_name = "ext4_server_integration_tests-gn"
-  test_components = [ ":ext4_server_integration_test_component" ]
-  deps = [
-    ":ext4_readonly_comp",
-    ":ext4_server_comp",
-    ":ext4_server_integration_test_data",
-  ]
-}
-
 group("tests") {
   testonly = true
-  deps = [ ":ext4_server_integration_tests" ]
+  deps = [ ":ext4_server_integration_tests_package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -144,4 +112,30 @@ if (is_fuchsia) {
       "//third_party/rust_crates:test-case",
     ]
   }
+}
+
+fuchsia_unittest_component("ext4_server_integration_test_component") {
+  deps = [ ":ext4_server_integration_test" ]
+  component_name = "ext4_server_integration_test"
+}
+
+resource("ext4_server_integration_test_data_bazel") {
+  testonly = true
+  sources = [
+    "//src/storage/ext4/test_files/1file.img",
+    "//src/storage/ext4/test_files/extents.img",
+    "//src/storage/ext4/test_files/nest.img",
+  ]
+  outputs = [ "data/{{source_file_part}}" ]
+}
+
+fuchsia_test_package("ext4_server_integration_tests_package") {
+  package_name = "ext4_server_integration_tests-gn"
+  test_components = [ ":ext4_server_integration_test_component" ]
+  deps = [
+    ":ext4_readonly_comp",
+    ":ext4_server_comp",
+    ":ext4_server_integration_test_data_bazel",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+  ]
 }

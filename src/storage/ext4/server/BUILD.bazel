@@ -117,11 +117,6 @@ fx_unittest_component(
     component_name = "ext4_server_integration_test",
 )
 
-# TODO(https://fxbug.dev/570694755): bazel2gn does not yet support
-# fuchsia_package_resource_group() or resources on fx_package(), so the GN copy
-# of this test package is defined by hand in BUILD.gn.
-# LINT.IfChange(test_data)
-# @bazel2gn:skip
 fuchsia_package_resource_group(
     name = "ext4_server_integration_test_data_bazel",
     testonly = True,
@@ -133,9 +128,7 @@ fuchsia_package_resource_group(
     basename_only = True,
     dest = "data",
 )
-# LINT.ThenChange(BUILD.gn:test_data)
 
-# @bazel2gn:skip
 fx_package(
     name = "ext4_server_integration_tests_package",
     package_name = "ext4_server_integration_tests",
