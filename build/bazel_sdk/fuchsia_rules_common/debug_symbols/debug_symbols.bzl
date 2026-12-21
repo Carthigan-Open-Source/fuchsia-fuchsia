@@ -77,7 +77,6 @@ def strip_resources(ctx, resources, build_id_path = None, source_search_root = _
       corresponding ".build-id" directory that contains a single
       (source_search_root, build_dirs_depset) pair.
     """
-    elf_strip_tool = ctx.executable._elf_strip_tool
     generate_symbols_dir_tool = ctx.executable._generate_symbols_dir_tool
 
     build_id_path = build_id_path or (ctx.label.name + "/.build-id")
@@ -91,23 +90,44 @@ def strip_resources(ctx, resources, build_id_path = None, source_search_root = _
     all_maybe_elf_files = []
     all_ids_txt = []
 
-    # Other targets in the same package may strip the same files, e.g. a test
-    # package and a production package that both contain the same shared
-    # library. Without a per-target directory they'd declare the same output
-    # files, so one target's build could delete or replace the copy that the
-    # other target's package manifest points to (https://fxbug.dev/576327980).
-    output_dir = ctx.label.name + "/"
+    if resources:
+        elf_strip_tool = ctx.executable._elf_strip_tool
+        cc_toolchain = find_cc_toolchain(ctx)
 
-    # We need to make sure we have a unique set of inputs. If we have duplicate
-    # resources, the `ctx.actions.declare_file` below will fail because it
-    # will try to declare the same file twice. We only need to strip the resource
-    # once so there is no need to attempt to strip duplicates.
-    for r in depset(resources).to_list():
-        ids_txt = ctx.actions.declare_file(output_dir + r.src.path + ".ids_txt")
-        stripped = ctx.actions.declare_file(output_dir + r.src.path + "_stripped")
-        all_ids_txt.append(ids_txt)
-        all_maybe_elf_files.append(r.src)
-        stripped_resources.append(_maybe_process_elf(ctx, r, stripped, ids_txt, elf_strip_tool))
+        # elf_strip only invokes objcopy; avoid pulling the full C++ toolchain and
+        # sysroot into every strip action. CcToolchainInfo has no public
+        # objcopy_files field, so read the private _objcopy_files attribute and
+        # fall back to all_files when it is missing, None, or an empty depset
+        # (depset() is always truthy in Starlark; all_files is never flattened).
+        objcopy_files = getattr(cc_toolchain, "_objcopy_files", None)
+        objcopy_tools = objcopy_files if (objcopy_files and objcopy_files.to_list()) else cc_toolchain.all_files
+        objcopy_executable = cc_toolchain.objcopy_executable
+
+        # Other targets in the same package may strip the same files, e.g. a test
+        # package and a production package that both contain the same shared
+        # library. Without a per-target directory they'd declare the same output
+        # files, so one target's build could delete or replace the copy that the
+        # other target's package manifest points to (https://fxbug.dev/576327980).
+        output_dir = ctx.label.name + "/"
+
+        # We need to make sure we have a unique set of inputs. If we have duplicate
+        # resources, the `ctx.actions.declare_file` below will fail because it
+        # will try to declare the same file twice. We only need to strip the resource
+        # once so there is no need to attempt to strip duplicates.
+        for r in depset(resources).to_list():
+            ids_txt = ctx.actions.declare_file(output_dir + r.src.path + ".ids_txt")
+            stripped = ctx.actions.declare_file(output_dir + r.src.path + "_stripped")
+            all_ids_txt.append(ids_txt)
+            all_maybe_elf_files.append(r.src)
+            stripped_resources.append(_maybe_process_elf(
+                ctx,
+                r,
+                stripped,
+                ids_txt,
+                elf_strip_tool,
+                objcopy_executable,
+                objcopy_tools,
+            ))
 
     ctx.actions.run(
         executable = generate_symbols_dir_tool,
@@ -125,18 +145,16 @@ def strip_resources(ctx, resources, build_id_path = None, source_search_root = _
         source_search_root: depset([build_id_dir]),
     })
 
-def _maybe_process_elf(ctx, r, stripped, ids_txt, elf_strip_tool):
-    cc_toolchain = find_cc_toolchain(ctx)
-
+def _maybe_process_elf(ctx, r, stripped, ids_txt, elf_strip_tool, objcopy_executable, objcopy_tools):
     ctx.actions.run(
         outputs = [stripped, ids_txt],
         inputs = [r.src],
-        tools = cc_toolchain.all_files,
+        tools = objcopy_tools,
         executable = elf_strip_tool,
         progress_message = "Extracting debug symbols from %s" % r.src,
         mnemonic = "ExtractDebugFromELF",
         arguments = [
-            cc_toolchain.objcopy_executable,
+            objcopy_executable,
             r.src.path,
             stripped.path,
             ids_txt.path,
