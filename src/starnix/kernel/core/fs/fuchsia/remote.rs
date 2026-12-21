@@ -163,7 +163,7 @@ pub fn new_remote_fs(
     options: FileSystemOptions,
 ) -> Result<FileSystemHandle, Errno> {
     parse_casefold_option(&options)?;
-    let read_only = options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY);
+    let read_only = options.flags.contains(FileSystemFlags::RDONLY);
     parse_attr_overrides(&options, !read_only)?;
     let uncached = parse_uncached_option(&options)?;
     if uncached && !read_only {
@@ -875,7 +875,7 @@ impl RemoteFs<RemoteIo> {
     fn new_fs_with_name_and_lease(
         kernel: &Kernel,
         root: zx::Channel,
-        options: FileSystemOptions,
+        mut options: FileSystemOptions,
         rights: fio::Flags,
         name: &'static str,
         ns_lease: Option<NsMountLease>,
@@ -892,7 +892,7 @@ impl RemoteFs<RemoteIo> {
         remotefs._ns_lease = ns_lease;
 
         if !rights.contains(fio::PERM_WRITABLE) {
-            options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
+            options.flags |= FileSystemFlags::RDONLY;
         }
         let use_remote_ids = remotefs.use_remote_ids;
         let cache_mode = if remotefs.uncached {
@@ -2615,8 +2615,7 @@ impl RemoteMemoryCache {
         });
         if let Some(start_time) = start_time {
             let fs = std::str::from_utf8(file.fs.name()).unwrap_or("<non-utf8>");
-            let source =
-                std::str::from_utf8(file.fs.options.source_for_display()).unwrap_or("<non-utf8>");
+            let source = std::str::from_utf8(file.fs.source_for_display()).unwrap_or("<non-utf8>");
             fuchsia_trace::complete_duration(
                 CATEGORY_STARNIX_MM,
                 "RemoteFileGetVmo",
@@ -5117,11 +5116,7 @@ mod test {
                 let fs = RemoteFs::new_fs(
                     &kernel,
                     client,
-                    FileSystemOptions {
-                        source: FlyByteStr::new(b"/"),
-                        flags: FileSystemFlags::empty().into(),
-                        ..Default::default()
-                    },
+                    FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
                     fio::PERM_READABLE | fio::PERM_WRITABLE,
                 )
                 .expect("new_fs failed");
@@ -5170,11 +5165,7 @@ mod test {
             let fs = RemoteFs::new_fs(
                 &kernel,
                 client2,
-                FileSystemOptions {
-                    source: FlyByteStr::new(b"/"),
-                    flags: FileSystemFlags::empty().into(),
-                    ..Default::default()
-                },
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
                 fio::PERM_READABLE | fio::PERM_WRITABLE,
             )
             .expect("new_fs failed");
@@ -9816,9 +9807,8 @@ mod test {
             ] {
                 let options = FileSystemOptions {
                     source: FlyByteStr::new(b"/nonexistent"),
-                    flags: flags.into(),
+                    flags,
                     params: MountParams::parse(raw.into()).expect("parse params"),
-                    ..Default::default()
                 };
                 assert_eq!(new_remote_fs(current_task, options).unwrap_err(), errno!(EINVAL));
             }
@@ -10088,9 +10078,8 @@ mod test {
             ] {
                 let options = FileSystemOptions {
                     source: FlyByteStr::new(b"/nonexistent"),
-                    flags: flags.into(),
+                    flags,
                     params: MountParams::parse(bad_param.into()).expect("parse params"),
-                    ..Default::default()
                 };
                 assert_eq!(new_remote_fs(current_task, options).unwrap_err(), errno!(EINVAL));
             }
@@ -10148,7 +10137,7 @@ mod test {
                 true,
             )
             .expect("uncached read-only mount failed");
-            assert!(fs.options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY));
+            assert!(fs.flags().contains(FileSystemFlags::RDONLY));
             assert!(
                 !fs.downcast_ops::<RemoteFs<RemoteIo>>().unwrap().can_cache_negative_dentries()
             );
@@ -10185,10 +10174,10 @@ mod test {
             // `uncached` on an already-uncached mount succeeds while preserving RDONLY.
             fs.reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default())
                 .expect("reconfigure");
-            assert!(fs.options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY));
+            assert!(fs.flags().contains(FileSystemFlags::RDONLY));
             fs.reconfigure(current_task, FileSystemFlags::empty(), &uncached_param)
                 .expect("reconfigure with uncached on uncached mount");
-            assert!(fs.options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY));
+            assert!(fs.flags().contains(FileSystemFlags::RDONLY));
 
             assert_root_backing_has_no_write_rights(&fs);
             let ns = Namespace::new(fs);

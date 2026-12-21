@@ -33,7 +33,7 @@ use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::{Access, FileMode};
 use starnix_uapi::inotify_mask::InotifyMask;
-use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags, MountpointFlags};
+use starnix_uapi::mount_flags::{MountFlags, MountpointFlags};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::unmount_flags::UnmountFlags;
 use starnix_uapi::vfs::{FdEvents, ResolveFlags};
@@ -1160,17 +1160,12 @@ impl Mount {
     /// Returns the effective flags for the `Mount`, calculated as the union of the mount flags
     /// associated with the `FileSystem`, and with the `Mount` itself.
     fn flags(&self) -> MountFlags {
-        MountFlags::from(self.mount_flags()) | self.fs_flags().into()
+        MountFlags::from(self.mount_flags()) | self.fs.flags().into()
     }
 
     /// Returns the mount flags stored unique to this `Mount`.
     fn mount_flags(&self) -> MountpointFlags {
         MountpointFlags::from_bits_truncate(self.flags.load(Ordering::Acquire))
-    }
-
-    /// Returns the mount flags for the `FileSystem` of this `Mount`.
-    fn fs_flags(&self) -> FileSystemFlags {
-        self.fs.options.flags.load(Ordering::Acquire)
     }
 
     /// Acquires a [`MountWriteGuard`] on both this mount's [`FileSystem`] and this [`Mount`].
@@ -1675,7 +1670,7 @@ impl DynamicFileSource for ProcMountsFileSource {
         // Also has the benefit of correct (i.e. chronological) ordering. But then we have to do
         // extra work to maintain it.
         for_each_visible_mount(&self.root, &self.namespace, &mut |mount, _parent, path| {
-            let source = mount.fs.options.source_for_display();
+            let source = mount.fs.source_for_display();
             let options = mount.fs.format_options(current_task.kernel())?;
             write_escaped_proc_mount_field(sink, source.as_ref(), ProcMountFieldKind::SourceOrType);
             sink.write(b" ");
@@ -1770,7 +1765,7 @@ impl DynamicFileSource for ProcMountinfoFile {
         // extra work to maintain it.
         for_each_visible_mount(&self.root, &self.namespace, &mut |mount, parent, path| {
             let fs_root = path_from_fs_root(&mount.root);
-            let source = mount.fs.options.source_for_display();
+            let source = mount.fs.source_for_display();
             let options = mount.fs.format_options(current_task.kernel())?;
             write!(sink, "{} {} {} ", mount.id, parent.id, mount.root.node.fs().dev_id)?;
             write_escaped_proc_mount_field(
@@ -1793,7 +1788,7 @@ impl DynamicFileSource for ProcMountinfoFile {
             write_escaped_proc_mount_field(sink, source.as_ref(), ProcMountFieldKind::SourceOrType);
             // Options (including LSM options) are associated with the FileSystem rather than
             // the Mount.
-            write!(sink, " {}", mount.fs_flags())?;
+            write!(sink, " {}", mount.fs.flags())?;
             write_escaped_proc_mount_field(
                 sink,
                 options.as_ref(),
@@ -4469,7 +4464,7 @@ mod test {
                 kernel,
                 CacheMode::Uncached,
                 CountingAtimeFs,
-                FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() },
+                FileSystemOptions { flags: FileSystemFlags::RDONLY, ..Default::default() },
             )
             .expect("create readonly counting fs");
             ro_fs.create_root(ro_fs.allocate_ino(), CountingAtimeDir { calls: calls.clone() });

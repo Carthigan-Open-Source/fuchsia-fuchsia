@@ -131,13 +131,13 @@ impl<I: SyncIo> RemoteVolume<I> {
         root_io: I,
         root_rights: fio::Flags,
         volume: MountedVolume,
-        mount: RemoteVolumeMount,
+        mut mount: RemoteVolumeMount,
     ) -> Result<FileSystemHandle, Errno> {
         let (remotefs, root_node, info, node_id) =
             RemoteFs::new_with_io(root_io, root_rights, &mount.options, "remotevol")?;
 
         if !root_rights.contains(fio::PERM_WRITABLE) {
-            mount.options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
+            mount.options.flags |= FileSystemFlags::RDONLY;
         }
 
         let use_remote_ids = remotefs.use_remote_ids();
@@ -831,25 +831,22 @@ mod test {
         spawn_kernel_and_run(async move |current_task| {
             let ro_fs =
                 new_test_remote_volume_with_rights(&current_task, ro_client, fio::PERM_READABLE);
-            assert_eq!(ro_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::RDONLY);
+            assert_eq!(ro_fs.flags(), FileSystemFlags::RDONLY);
             ro_fs
                 .reconfigure(&current_task, FileSystemFlags::LAZYTIME, &MountParams::default())
                 .expect("reconfigure failed");
-            assert_eq!(
-                ro_fs.options.flags.load(Ordering::Relaxed),
-                FileSystemFlags::LAZYTIME | FileSystemFlags::RDONLY
-            );
+            assert_eq!(ro_fs.flags(), FileSystemFlags::LAZYTIME | FileSystemFlags::RDONLY);
 
             let rw_fs = new_test_remote_volume(&current_task, rw_client);
             rw_fs
                 .reconfigure(&current_task, FileSystemFlags::RDONLY, &MountParams::default())
                 .expect("reconfigure failed");
-            assert_eq!(rw_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::RDONLY);
+            assert_eq!(rw_fs.flags(), FileSystemFlags::RDONLY);
 
             rw_fs
                 .reconfigure(&current_task, FileSystemFlags::empty(), &MountParams::default())
                 .expect("reconfigure failed");
-            assert_eq!(rw_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::empty());
+            assert_eq!(rw_fs.flags(), FileSystemFlags::empty());
         })
         .await;
         fixture.close().await;
@@ -869,7 +866,7 @@ mod test {
                 b"fmode",
             ] {
                 let options = FileSystemOptions {
-                    flags: FileSystemFlags::RDONLY.into(),
+                    flags: FileSystemFlags::RDONLY,
                     params: MountParams::parse(raw.into()).expect("parse params"),
                     ..Default::default()
                 };
@@ -890,7 +887,7 @@ mod test {
                 (FileSystemFlags::empty(), b"uncached"),
             ] {
                 let options = FileSystemOptions {
-                    flags: flags.into(),
+                    flags,
                     params: MountParams::parse(bad_param.into()).expect("parse params"),
                     ..Default::default()
                 };

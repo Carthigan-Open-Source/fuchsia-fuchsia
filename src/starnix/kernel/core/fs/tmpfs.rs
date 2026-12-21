@@ -592,7 +592,6 @@ mod test {
     use starnix_logging::track_stub_lazy_node_callback;
     use starnix_uapi::errno;
     use starnix_uapi::file_mode::Access;
-    use starnix_uapi::mount_flags::FileSystemFlags;
     use starnix_uapi::vfs::ResolveFlags;
     use zerocopy::IntoBytes;
 
@@ -817,10 +816,9 @@ mod test {
             let fs = TmpFs::new_fs_with_options(
                 &kernel,
                 FileSystemOptions {
-                    source: Default::default(),
-                    flags: FileSystemFlags::empty().into(),
                     params: MountParams::parse(b"mode=0123,uid=42,gid=84".into())
                         .expect("parsed correctly"),
+                    ..Default::default()
                 },
             )
             .expect("new_fs");
@@ -866,9 +864,8 @@ mod test {
             let noswap_fs = tmp_fs(
                 current_task,
                 FileSystemOptions {
-                    source: Default::default(),
-                    flags: FileSystemFlags::empty().into(),
                     params: MountParams::parse(b"noswap".into()).expect("parsed noswap"),
+                    ..Default::default()
                 },
             )
             .expect("tmp_fs with noswap");
@@ -1022,9 +1019,8 @@ mod test {
             let fs = tmp_fs(
                 current_task,
                 FileSystemOptions {
-                    source: Default::default(),
-                    flags: FileSystemFlags::empty().into(),
                     params: MountParams::parse(b"".into()).expect("parse empty mount option"),
+                    ..Default::default()
                 },
             )
             .expect("tmp_fs should accept default mount options");
@@ -1060,9 +1056,8 @@ mod test {
                 let err = match tmp_fs(
                     current_task,
                     FileSystemOptions {
-                        source: Default::default(),
-                        flags: FileSystemFlags::empty().into(),
                         params: MountParams::parse(invalid.into()).expect("parse invalid option"),
+                        ..Default::default()
                     },
                 ) {
                     Ok(_) => panic!("expected EINVAL for {invalid}"),
@@ -1109,9 +1104,8 @@ mod test {
                 let ramfs_with_opt = TmpFs::new_fs_with_options_and_name(
                     &kernel,
                     FileSystemOptions {
-                        source: Default::default(),
-                        flags: FileSystemFlags::empty().into(),
                         params: MountParams::parse(opt.into()).expect("parse ramfs option"),
+                        ..Default::default()
                     },
                     "ramfs".into(),
                 )

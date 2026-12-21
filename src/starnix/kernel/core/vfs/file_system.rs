@@ -20,7 +20,7 @@ use starnix_crypt::CryptService;
 use starnix_logging::{log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepMutex, FileSystemEntriesLock, FileSystemPermanentLock, FileSystemReconfigureLock,
-    FsRename, FsRenameRecursive, FuseFsRenameLevel, LockDepGuard, LockDepMutex,
+    FsRename, FsRenameRecursive, FuseFsRenameLevel, LockDepGuard, LockDepMutex, LockGuarded,
 };
 use starnix_uapi::arc_key::ArcKey;
 use starnix_uapi::as_any::AsAny;
@@ -109,12 +109,17 @@ impl WriteCounter {
     }
 }
 
+/// Marker state for `FileSystem::reconfigure_lock`, serializing `MS_REMOUNT` superblock
+/// reconfiguration and updates to `FileSystem::flags`.
+#[derive(Default)]
+struct FileSystemReconfigureLockState;
+
 /// Guard returned by [`FileSystem::reconfigure_locked`], holding `reconfigure_lock` across
 /// follow-up per-mount flag updates and unsealing filesystem writers on drop when remounting
 /// writable.
 pub(super) struct ReconfigureGuard<'a> {
     fs: &'a FileSystem,
-    _lock: LockDepGuard<'a, ()>,
+    _lock: LockDepGuard<'a, FileSystemReconfigureLockState>,
     clear_readonly_on_drop: bool,
 }
 
@@ -168,12 +173,19 @@ pub struct FileSystem {
     root: OnceLock<DirEntryHandle>,
     ops: Box<dyn FileSystemOps>,
 
-    /// The options specified when mounting the filesystem. Saved here for display in
-    /// /proc/[pid]/mountinfo.
-    pub options: FileSystemOptions,
+    /// The source string passed as the first argument to mount(), e.g. a block device. Saved here
+    /// for display in /proc/[pid]/mountinfo.
+    pub source: FlyByteStr,
 
-    /// Serializes `MS_REMOUNT` superblock reconfiguration and updates to `options.flags`.
-    reconfigure_lock: LockDepMutex<(), FileSystemReconfigureLock>,
+    /// Filesystem options passed as the last argument to mount(). Saved here for display in
+    /// /proc/[pid]/mountinfo.
+    params: MountParams,
+
+    /// Flags kept per-superblock, updated under `reconfigure_lock` and read lock-free.
+    flags: LockGuarded<AtomicFileSystemFlags, FileSystemReconfigureLockState>,
+
+    /// Serializes `MS_REMOUNT` superblock reconfiguration and updates to `flags`.
+    reconfigure_lock: LockDepMutex<FileSystemReconfigureLockState, FileSystemReconfigureLock>,
 
     /// Active writers on this filesystem, packed with a read-only seal bit.
     pub(super) writers: WriteCounter,
@@ -231,33 +243,14 @@ impl std::fmt::Debug for FileSystem {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FileSystemOptions {
     /// The source string passed as the first argument to mount(), e.g. a block device.
     pub source: FlyByteStr,
-    /// Flags kept per-superblock.
-    pub flags: AtomicFileSystemFlags,
+    /// Initial per-superblock flags.
+    pub flags: FileSystemFlags,
     /// Filesystem options passed as the last argument to mount().
     pub params: MountParams,
-}
-
-impl Clone for FileSystemOptions {
-    fn clone(&self) -> Self {
-        Self {
-            source: self.source.clone(),
-            flags: self.flags.load(Ordering::Relaxed).into(),
-            params: self.params.clone(),
-        }
-    }
-}
-
-impl FileSystemOptions {
-    pub fn source_for_display(&self) -> &FsStr {
-        if self.source.is_empty() {
-            return "none".into();
-        }
-        self.source.as_ref()
-    }
 }
 
 /// A bounded cache holding strong references to the entries that were used most recently.
@@ -329,7 +322,7 @@ impl FileSystem {
 
         let mount_options = security::sb_eat_lsm_opts(&kernel, &mut options.params)?;
         let security_state = security::file_system_init_security(&mount_options, &ops)?;
-        let read_only = options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY);
+        let read_only = options.flags.contains(FileSystemFlags::RDONLY);
 
         let dev_id = kernel.device_registry.next_anonymous_dev_id();
         let bdi_device =
@@ -339,7 +332,9 @@ impl FileSystem {
             kernel: kernel.weak_self.clone(),
             root: OnceLock::new(),
             ops: Box::new(ops),
-            options,
+            source: options.source,
+            params: options.params,
+            flags: LockGuarded::new(AtomicFileSystemFlags::new(options.flags)),
             reconfigure_lock: Default::default(),
             writers: WriteCounter::new(read_only),
             dev_id,
@@ -383,6 +378,20 @@ impl FileSystem {
             self.root.set(root_dir).is_ok(),
             "FileSystem::set_root can't be called more than once"
         );
+    }
+
+    /// Returns the superblock flags without acquiring `reconfigure_lock`.
+    pub fn flags(&self) -> FileSystemFlags {
+        self.flags.load(Ordering::Acquire)
+    }
+
+    /// Returns the filesystem source string formatted for `/proc/mounts` and
+    /// `/proc/[pid]/mountinfo`.
+    pub fn source_for_display(&self) -> &FsStr {
+        if self.source.is_empty() {
+            return "none".into();
+        }
+        self.source.as_ref()
     }
 
     pub fn has_permanent_entries(&self) -> bool {
@@ -794,7 +803,7 @@ impl FileSystem {
             // writable.
             true
         };
-        self.options.flags.store(effective_flags, Ordering::Release);
+        self.flags.write(&lock).store(effective_flags, Ordering::Release);
         Ok((ReconfigureGuard { fs: self, _lock: lock, clear_readonly_on_drop }, effective_flags))
     }
 
@@ -920,7 +929,7 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Returns filesystem-specific mount options to display in `/proc/mounts` and
     /// `/proc/[pid]/mountinfo` (each preceded by a leading comma, e.g. `",gid=3009,hidepid=invisible"`).
     fn show_options(&self, fs: &FileSystem) -> Result<FsString, Errno> {
-        Ok(fs.options.params.format_options())
+        Ok(fs.params.format_options())
     }
 
     fn name(&self) -> &'static FsStr;
@@ -1183,7 +1192,7 @@ mod test {
             assert!(!fs.writers.is_readonly());
             assert_eq!(fs.writers.try_acquire(), Ok(()));
             fs.writers.release();
-            assert!(!fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+            assert!(!fs.flags().contains(FileSystemFlags::RDONLY));
 
             // Transition to read-only, then verify a failing read-only remount keeps the seal.
             mode.store(MODE_PASSTHROUGH, Ordering::Relaxed);
@@ -1213,7 +1222,7 @@ mod test {
                 fs.reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default()),
                 Err(errno!(EBUSY))
             );
-            assert!(!fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+            assert!(!fs.flags().contains(FileSystemFlags::RDONLY));
             fs.writers.release();
 
             assert_eq!(
@@ -1222,7 +1231,7 @@ mod test {
             );
             assert!(fs.writers.is_readonly());
             assert_eq!(fs.writers.try_acquire(), Err(errno!(EROFS)));
-            assert!(fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+            assert!(fs.flags().contains(FileSystemFlags::RDONLY));
         })
         .await;
     }

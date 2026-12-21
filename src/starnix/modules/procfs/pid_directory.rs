@@ -4257,8 +4257,7 @@ mod tests {
         .await;
 
         let path_ro = path.to_string();
-        let ro_options =
-            FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() };
+        let ro_options = FileSystemOptions { flags: FileSystemFlags::RDONLY, ..Default::default() };
         spawn_kernel_with_procfs_and_options(
             KernelFeatures::default(),
             ro_options,

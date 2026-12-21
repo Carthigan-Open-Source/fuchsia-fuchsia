@@ -90,7 +90,7 @@ impl RemoteBundle {
     fn new_fs_in_base_with_lease(
         kernel: &Kernel,
         base: &fio::DirectorySynchronousProxy,
-        options: FileSystemOptions,
+        mut options: FileSystemOptions,
         rights: fio::Flags,
         ns_lease: Option<NsMountLease>,
     ) -> Result<FileSystemHandle, Error> {
@@ -128,7 +128,7 @@ impl RemoteBundle {
             to_fs_node_info(root_node).map_err(|_| anyhow!("Root node is not a directory"))?;
 
         if !rights.contains(fio::PERM_WRITABLE) {
-            options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
+            options.flags |= FileSystemFlags::RDONLY;
         }
 
         let fs = FileSystem::new(
