@@ -27,7 +27,10 @@
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-_SRCS = [ "src/lib.rs" ]
+_SRCS = [
+  "src/lib.rs",
+  "src/sparse_device.rs",
+]
 
 # To avoid "Assignment had no effect" from GN.
 # It's possible this variable is only used in if conditions (e.g. is_host).
@@ -46,7 +49,6 @@ _DEPS = [
   "//third_party/rust_crates:rayon",
   "//third_party/rust_crates:serde",
   "//third_party/rust_crates:serde_json",
-  "//third_party/rust_crates:tempfile",
 ]
 
 # To avoid "Assignment had no effect" from GN.
@@ -57,6 +59,7 @@ rustc_library("make-blob-image") {
   sources = _SRCS
   crate_name = "fxfs_make_blob_image"
   edition = "2024"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   visibility = [
     ":*",
     "//src/lib/assembly/fxfs:*",
@@ -70,6 +73,7 @@ rustc_test("make-blob-image_test") {
   sources = _SRCS
   output_name = "fxfs_make_blob_image_lib_test"
   edition = "2024"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   visibility = [
     ":*",
     "//src/storage/fxfs/*",
@@ -77,5 +81,6 @@ rustc_test("make-blob-image_test") {
   deps = _DEPS + [
            "//src/lib/fuchsia",
            "//third_party/rust_crates:assert_matches",
+           "//third_party/rust_crates:tempfile",
          ]
 }

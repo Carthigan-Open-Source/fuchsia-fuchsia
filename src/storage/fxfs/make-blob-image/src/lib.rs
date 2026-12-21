@@ -4,7 +4,9 @@
 
 #![recursion_limit = "256"]
 
-use anyhow::{Context, Error, anyhow};
+mod sparse_device;
+
+use anyhow::{Context, Error, anyhow, ensure};
 pub use delivery_blob::compression::CompressionAlgorithm;
 use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveOptions};
 use delivery_blob::{MAX_BLOB_SIZE, Type1Blob};
@@ -27,7 +29,7 @@ use fxfs::object_store::{
 };
 use rayon::ThreadPoolBuilder;
 use serde::{Deserialize, Serialize};
-use sparse::unsparse;
+use sparse_device::SparseFileDevice;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufWriter, Read, Write};
@@ -518,17 +520,18 @@ pub async fn extract_blobs(image: PathBuf, out_dir: PathBuf) -> anyhow::Result<(
     }
     fs::create_dir_all(&out_dir)?;
 
-    // TODO (https://fxbug.dev/483735826):
-    // Update the fxfs crate so that you can hand it a sparse image and
-    // it will be able to parse that and iterate over the contents
     let mut source = fs::File::open(&image)?;
-    let mut non_sparse_image = tempfile::NamedTempFile::new_in(&out_dir)?;
-    unsparse(&mut source, non_sparse_image.as_file_mut()).map_err(anyhow::Error::from)?;
-
-    let device = DeviceHolder::new(FileBackedDevice::new(
-        non_sparse_image.reopen()?,
-        BLOCK_SIZE.get() as u32,
-    ));
+    let device = if sparse::is_sparse_image(&mut source) {
+        DeviceHolder::new(SparseFileDevice::new(source, BLOCK_SIZE.get() as u32)?)
+    } else {
+        let len = source.metadata()?.len();
+        ensure!(
+            len >= BLOCK_SIZE.get(),
+            "Image file {} is too small ({len} bytes)",
+            image.display()
+        );
+        DeviceHolder::new(FileBackedDevice::new(source, BLOCK_SIZE.get() as u32))
+    };
     let fs = FxFilesystemBuilder::new().read_only(true).open(device).await?;
     let vol =
         root_volume(fs.clone()).await?.volume(BLOB_VOLUME_NAME, StoreOptions::default()).await?;
@@ -713,6 +716,57 @@ mod tests {
         let extracted_data = std::fs::read(&extracted_blob_path).unwrap();
 
         assert_eq!(extracted_data, data, "Decompressed data does not match original data");
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_extract_blobs_sparse_and_raw_images() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+
+        let small_data = b"short uncompressed blob".to_vec();
+        let large_data: Vec<u8> = (0..128 * 1024).map(|i| ((i / 64) % 251) as u8).collect();
+        let small_path = dir.join("small.bin");
+        let large_path = dir.join("large.bin");
+        std::fs::write(&small_path, &small_data).unwrap();
+        std::fs::write(&large_path, &large_data).unwrap();
+
+        let small_hash = fuchsia_merkle::root_from_slice(&small_data);
+        let large_hash = fuchsia_merkle::root_from_slice(&large_data);
+
+        let image_path = dir.join("fxfs.blk");
+        let sparse_path = dir.join("fxfs.sparse.blk");
+        make_blob_image(
+            image_path.to_str().unwrap(),
+            Some(sparse_path.to_str().unwrap()),
+            vec![(small_hash, small_path), (large_hash, large_path)],
+            dir.join("blobs.json").to_str().unwrap(),
+            // Use a larger target_size so the sparse image includes a trailing DontCare chunk.
+            Some(64 * 1024 * 1024),
+            Some(CompressionAlgorithm::Zstd),
+        )
+        .await
+        .expect("make_blob_image failed");
+
+        for (label, input_image) in [("sparse", sparse_path), ("raw", image_path)] {
+            let out_dir = dir.join(format!("extracted_{label}"));
+            extract_blobs(input_image, out_dir.clone())
+                .await
+                .unwrap_or_else(|e| panic!("extract_blobs failed for {label} image: {e:?}"));
+
+            let entries: Vec<_> = std::fs::read_dir(&out_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(entries.len(), 2, "unexpected files in {label} output: {entries:?}");
+            assert_eq!(std::fs::read(out_dir.join(small_hash.to_string())).unwrap(), small_data);
+            assert_eq!(std::fs::read(out_dir.join(large_hash.to_string())).unwrap(), large_data);
+        }
+
+        let empty_path = dir.join("empty.blk");
+        std::fs::write(&empty_path, []).unwrap();
+        extract_blobs(empty_path, dir.join("extracted_empty"))
+            .await
+            .expect_err("extract_blobs should reject empty image");
     }
 
     #[fuchsia::test(threads = 10)]
