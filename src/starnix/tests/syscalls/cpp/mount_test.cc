@@ -1496,6 +1496,92 @@ TEST_F(MountTest, BusyWithMmap) {
   ASSERT_THAT(umount(dir.c_str()), SyscallSucceeds());
 }
 
+// Verifies that closing the main ptmx descriptor unlinks a devpts replica
+// entry even when a single-file bind mount is attached to it so the old bind
+// mount cannot shadow a subsequently reused replica index, while keeping the
+// bind mount attached to the unlinked entry until the devpts mount is detached
+// with MNT_DETACH.
+TEST_F(MountTest, DevPtsReplicaBindMountPreservedUntilDetach) {
+  ASSERT_SUCCESS(MakeDir("dev"));
+  const std::string dev_dir = TestPath("dev");
+  ASSERT_THAT(mount("tmpfs", dev_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_dev = fit::defer([&] { umount2(dev_dir.c_str(), MNT_DETACH); });
+
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  const std::string pts_dir = TestPath("dev/pts");
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+  auto cleanup_pts = fit::defer([&] { umount2(pts_dir.c_str(), MNT_DETACH); });
+
+  const std::string backing_path = TestPath("dev/backing");
+  {
+    fbl::unique_fd backing_fd = MakeFile("dev/backing");
+    ASSERT_THAT(backing_fd.get(), SyscallSucceeds());
+  }
+  struct stat backing_st = {};
+  ASSERT_THAT(stat(backing_path.c_str(), &backing_st), SyscallSucceeds());
+
+  fbl::unique_fd ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(ptmx.get(), SyscallSucceeds());
+  int pty_id = -1;
+  ASSERT_THAT(ioctl(ptmx.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+  const std::string replica_path = pts_dir + "/" + std::to_string(pty_id);
+
+  ASSERT_THAT(mount(backing_path.c_str(), replica_path.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+
+  const std::string deleted_path = replica_path + "\\040(deleted)";
+  auto expect_mountinfo_replica = [&](bool expected) {
+    auto mounts = test_helper::ReadMountInfo();
+    ASSERT_THAT(mounts, SyscallResultIsOk());
+    bool found_exact = false;
+    bool found_deleted = false;
+    for (const auto &entry : mounts.value()) {
+      if (entry.mount_point == replica_path) {
+        found_exact = true;
+      }
+      if (entry.mount_point == deleted_path) {
+        found_deleted = true;
+      }
+    }
+    EXPECT_EQ(found_exact, expected);
+    // On Linux, /proc/<pid>/mountinfo omits the "(deleted)" suffix even after
+    // the underlying devpts entry is unlinked.
+    EXPECT_FALSE(found_deleted);
+  };
+
+  struct stat mounted_st = {};
+  ASSERT_THAT(stat(replica_path.c_str(), &mounted_st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISREG(mounted_st.st_mode));
+  EXPECT_EQ(mounted_st.st_dev, backing_st.st_dev);
+  EXPECT_EQ(mounted_st.st_ino, backing_st.st_ino);
+  ASSERT_NO_FATAL_FAILURE(expect_mountinfo_replica(true));
+
+  ptmx.reset();
+
+  struct stat after_close_st = {};
+  EXPECT_THAT(stat(replica_path.c_str(), &after_close_st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(umount2(replica_path.c_str(), 0), SyscallFailsWithErrno(ENOENT));
+
+  {
+    fbl::unique_fd reused_ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(reused_ptmx.get(), SyscallSucceeds());
+    int reused_id = -1;
+    ASSERT_THAT(ioctl(reused_ptmx.get(), TIOCGPTN, &reused_id), SyscallSucceeds());
+    EXPECT_EQ(reused_id, pty_id);
+    struct stat reused_st = {};
+    ASSERT_THAT(stat(replica_path.c_str(), &reused_st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISCHR(reused_st.st_mode));
+  }
+  EXPECT_THAT(stat(replica_path.c_str(), &after_close_st), SyscallFailsWithErrno(ENOENT));
+
+  ASSERT_NO_FATAL_FAILURE(expect_mountinfo_replica(true));
+  EXPECT_THAT(umount2(pts_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  ASSERT_THAT(umount2(pts_dir.c_str(), MNT_DETACH), SyscallSucceeds());
+  cleanup_pts.cancel();
+  ASSERT_NO_FATAL_FAILURE(expect_mountinfo_replica(false));
+}
+
 TEST_F(MountTest, DevPtsUnmountWithOpenPtmx) {
   ASSERT_SUCCESS(MakeDir("dev"));
   auto dev_dir = TestPath("dev");

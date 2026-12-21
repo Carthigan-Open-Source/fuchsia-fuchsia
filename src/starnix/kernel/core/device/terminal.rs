@@ -5,7 +5,7 @@
 use crate::mutable_state::{state_accessor, state_implementation};
 use crate::task::{EventHandler, Pid, WaitCanceler, WaitQueue, Waiter};
 use crate::vfs::buffers::{InputBuffer, InputBufferExt as _, OutputBuffer};
-use crate::vfs::{DirEntryHandle, FsString, Mounts};
+use crate::vfs::{DirEntryHandle, FsString};
 use derivative::Derivative;
 pub use line_discipline::TerminalSide;
 use line_discipline::{LineDiscipline, PendingSignals};
@@ -142,11 +142,14 @@ impl Terminal {
 
     /// `close` implementation of the main side of the terminal.
     pub fn main_close(&self) {
-        // Remove the entry in the file system.
-        let id = FsString::from(self.id.to_string());
-        // The child is not a directory, the mount doesn't matter.
-        self.dev_pts_root.remove_child(id.as_ref(), Some(&Mounts::new()));
         self.write().main_close();
+        if let Some(_fs) = self.dev_pts_root.node.try_fs() {
+            // Remove the entry from the devpts root while keeping `fs` alive across dcache
+            // eviction, leaving any single-file bind mounts attached until the devpts mount is
+            // detached (matching Linux).
+            let id = FsString::from(self.id.to_string());
+            self.dev_pts_root.remove_child(id.as_ref(), None);
+        }
     }
 
     /// Called when a new reference to the main side of this terminal is made.

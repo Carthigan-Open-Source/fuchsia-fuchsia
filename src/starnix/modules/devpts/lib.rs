@@ -970,17 +970,20 @@ mod tests {
     use super::*;
     use crate::tty_device_init;
     use fs_args::MountParams;
+    use starnix_core::fs::devtmpfs::DevTmpFs;
     use starnix_core::fs::tmpfs::TmpFs;
     use starnix_core::task::{DelayedReleaser, ExitStatus, KernelFeatures};
     use starnix_core::testing::*;
     use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use starnix_core::vfs::{MountInfo, NamespaceNode, OpenAccessCheck};
+    use starnix_core::vfs::{MountInfo, Namespace, NamespaceNode, OpenAccessCheck, WhatToMount};
     use starnix_types::ownership::Releasable;
     use starnix_uapi::auth::Credentials;
     use starnix_uapi::file_mode::FileMode;
+    use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::signals::{
         SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTOU, SigSet,
     };
+    use starnix_uapi::unmount_flags::UnmountFlags;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1282,6 +1285,145 @@ mod tests {
             assert_eq!(stats.st_mode & FileMode::PERMISSIONS.bits(), 0o640);
             assert_eq!(stats.st_uid, 1000);
             assert_eq!(stats.st_gid, 2001);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_main_close_after_fs_dropped_does_not_panic() {
+        spawn_kernel_with_features_and_run(
+            async |task| {
+                let kernel = task.kernel();
+                tty_device_init(kernel).expect("tty_device_init");
+                let fs = new_pts_fs(kernel);
+                let weak_fs = Arc::downgrade(&fs);
+                let root_entry = Arc::clone(fs.root());
+                let devfs = DevTmpFs::from_kernel(kernel);
+
+                let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
+                set_controlling_terminal(task, &ptmx, false).expect("set_controlling_terminal");
+                let terminal = task
+                    .thread_group()
+                    .controlling_terminal()
+                    .expect("controlling_terminal")
+                    .terminal;
+                let tty =
+                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).expect("tty");
+
+                // Flush `ptmx` first (which removes `"0"` from the cache), then re-look up and
+                // retain an anonymous replica handle (which does not pin `FileSystem`) before
+                // dropping `fs` so `"0"` is cached under `dev_pts_root` when `tty` closes.
+                std::mem::drop(ptmx);
+                task.trigger_delayed_releaser();
+                let replica = lookup_node(task, &fs, "0".into()).expect("re-lookup replica");
+
+                std::mem::drop(fs);
+                task.trigger_delayed_releaser();
+                assert!(weak_fs.upgrade().is_none());
+                assert!(root_entry.lookup_cached_child("0".into()).is_some());
+                assert!(!terminal.read().is_main_closed());
+
+                // Closing `tty` without a live `FileSystem` must still close the line discipline
+                // and skip removal without panicking.
+                std::mem::drop(tty);
+                task.trigger_delayed_releaser();
+                assert!(terminal.read().is_main_closed());
+
+                std::mem::drop(replica);
+                std::mem::drop(root_entry);
+                task.trigger_delayed_releaser();
+            },
+            KernelFeatures { devtmpfs: true, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_bind_mount_on_replica_preserved_until_detach() {
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+
+            let root_fs = TmpFs::new_fs(kernel);
+            let backing_entry = root_fs
+                .root()
+                .create_entry(task, &MountInfo::detached(), "backing".into(), |dir, mount, name| {
+                    dir.create_node(task, mount, name, mode!(IFREG, 0o644), DeviceId::NONE)
+                })
+                .expect("create backing file");
+            root_fs.root().create_dir_for_testing(task, "pts".into()).expect("mkdir pts");
+
+            let pts_fs = new_pts_fs(kernel);
+            let ns = Namespace::new(root_fs);
+            let backing_node = ns
+                .root()
+                .lookup_child(task, &mut Default::default(), "backing".into())
+                .expect("lookup backing");
+            ns.root()
+                .lookup_child(task, &mut Default::default(), "pts".into())
+                .expect("lookup pts mountpoint")
+                .mount(WhatToMount::Fs(pts_fs.clone()), MountpointFlags::empty())
+                .expect("mount devpts");
+            let pts_root = ns
+                .root()
+                .lookup_child(task, &mut Default::default(), "pts".into())
+                .expect("lookup mounted pts");
+
+            let ptmx = open_ptmx_and_unlock(task, &pts_fs).expect("ptmx");
+            let replica_node = pts_root
+                .lookup_child(task, &mut Default::default(), "0".into())
+                .expect("lookup replica");
+            let replica_entry = Arc::clone(&replica_node.entry);
+            replica_node
+                .mount(WhatToMount::Bind(backing_node), MountpointFlags::empty())
+                .expect("bind mount onto replica");
+            assert!(replica_entry.has_mounts());
+            {
+                let mounted = pts_root
+                    .lookup_child(task, &mut Default::default(), "0".into())
+                    .expect("lookup bind-mounted replica");
+                assert!(Arc::ptr_eq(&mounted.entry, &backing_entry));
+            }
+            std::mem::drop(replica_node);
+
+            std::mem::drop(ptmx);
+            task.trigger_delayed_releaser();
+
+            // Closing the main PTY unlinks and marks the replica `IS_DEAD` while keeping the
+            // single-file bind mount attached until the devpts mount is detached (matching Linux).
+            assert!(replica_entry.is_dead());
+            assert!(replica_entry.has_mounts());
+            assert_eq!(
+                pts_root.lookup_child(task, &mut Default::default(), "0".into()).map(|_| ()),
+                error!(ENOENT)
+            );
+            {
+                let reused_ptmx = open_ptmx_and_unlock(task, &pts_fs).expect("reused ptmx");
+                let reused_replica = pts_root
+                    .lookup_child(task, &mut Default::default(), "0".into())
+                    .expect("lookup reused replica");
+                assert!(!Arc::ptr_eq(&reused_replica.entry, &backing_entry));
+                assert!(reused_replica.entry.node.info().mode.is_chr());
+                std::mem::drop(reused_replica);
+                std::mem::drop(reused_ptmx);
+                task.trigger_delayed_releaser();
+            }
+
+            // Drop `pts_root` so non-lazy unmount fails solely due to the preserved bind mount.
+            std::mem::drop(pts_root);
+            assert_eq!(
+                ns.root()
+                    .lookup_child(task, &mut Default::default(), "pts".into())
+                    .expect("lookup pts for non-lazy unmount")
+                    .unmount(UnmountFlags::empty()),
+                error!(EBUSY)
+            );
+            ns.root()
+                .lookup_child(task, &mut Default::default(), "pts".into())
+                .expect("lookup pts for detach")
+                .unmount(UnmountFlags::DETACH)
+                .expect("detach devpts mount");
+            assert!(!replica_entry.has_mounts());
         })
         .await;
     }
