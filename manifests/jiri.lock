@@ -76,12 +76,12 @@
     },
     {
         "package": "fuchsia/infra/casfs-tree/linux-amd64",
-        "version": "git_revision:ec5f30444c93cfbffd15f58666239d388fa638b1",
-        "instance_id": "OjwOTAjxtpwsPbzzYp9iuEEFvisDU9lV4Wu8QQWHPrgC"
+        "version": "git_revision:de5399b007edeb5e9845346ca9d6b8d0e3bbfe99",
+        "instance_id": "qL3Lyv-5sa0VJPLcMXyRAUIiM5DYbAoFz3ve3MfsRUgC"
     },
     {
         "package": "fuchsia/infra/casfs-tree/linux-arm64",
-        "version": "git_revision:ec5f30444c93cfbffd15f58666239d388fa638b1",
+        "version": "git_revision:de5399b007edeb5e9845346ca9d6b8d0e3bbfe99",
         "instance_id": "au4_sbp5dE3gwG91qeM7Y8QoI-HrkrvGXiGqP5avFBcC"
     },
     {
