@@ -175,9 +175,7 @@ void InitMemory(const void* dtb, ktl::optional<EarlyBootZbi> zbi, AddressSpace* 
     ranges = ktl::span{range_storage}.subspan(0, written);
   }
 
-  // This instance of |BootOptions| is not meant to be wired anywhere, its sole purpose is to select
-  // the proper uart from the cmdline if its present.
-  static BootOptions boot_options;
+  BootOptions& boot_options = BootOptions::GetMut();
 
   // If the chosen matcher did not find a serial console setting, keep whatever
   // current setting was in place before calling InitMemory. That's often the
