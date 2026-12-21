@@ -6665,16 +6665,38 @@ mod tests {
             );
         }
     }
+
+    #[fuchsia::test]
+    async fn test_fuzz_superblock_modes() {
+        use super::fuzz_helpers::superblock;
+        // Empty input, raw superblock mutation, magic-preserved + Fletcher64-patched mutation,
+        // and base-image metadata block overlay mutation must all run cleanly without panicking.
+        superblock::run(&[]).await;
+        superblock::run(&[0x00, 1, 2, 3, 4]).await;
+        let mut patched = vec![superblock::FLAG_PRESERVE_MAGIC | superblock::FLAG_FIX_CHECKSUM];
+        patched.extend_from_slice(&[0x55u8; 256]);
+        superblock::run(&patched).await;
+        let mut overlay = vec![superblock::FLAG_OVERLAY_MODE | superblock::FLAG_FIX_CHECKSUM];
+        overlay.extend_from_slice(&[0, 16, 0, 8, 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4]);
+        superblock::run(&overlay).await;
+    }
 }
 
-#[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
+#[cfg(any(
+    test,
+    fuzz_target = "fuzz_journal_bytes",
+    fuzz_target = "fuzz_journal",
+    fuzz_target = "fuzz_superblock"
+))]
 mod fuzz_helpers {
-    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes"))]
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_superblock"))]
     use super::Checksum;
+    use super::FxFilesystem;
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
     use super::{
-        BLOCK_SIZE, FxFilesystem, JournalCheckpoint, JournalRecord, JournalWriter,
-        ReadObjectHandle, Versioned,
+        BLOCK_SIZE, JournalCheckpoint, JournalRecord, JournalWriter, ReadObjectHandle, Versioned,
     };
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
     use crate::object_store::data_object_handle::FileExtent;
     use anyhow::{Error, anyhow, ensure};
     use async_trait::async_trait;
@@ -6705,11 +6727,17 @@ mod fuzz_helpers {
 
     struct BaseJournalImage {
         blocks: HashMap<u64, Box<[u8; PAGE_SIZE]>>,
+        #[cfg(any(test, fuzz_target = "fuzz_superblock"))]
+        sorted_pages: Vec<u64>,
+        #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
         journal_extents: Vec<FileExtent>,
+        #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
         journal_max_offset: u64,
+        #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
         checkpoint: JournalCheckpoint,
     }
 
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
     impl BaseJournalImage {
         fn map_journal_offset(&self, file_offset: u64) -> Option<u64> {
             for extent in &self.journal_extents {
@@ -6724,17 +6752,30 @@ mod fuzz_helpers {
         }
     }
 
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
     static BASE_IMAGE: OnceLock<BaseJournalImage> = OnceLock::new();
 
-    async fn build_base_image() -> BaseJournalImage {
+    async fn build_base_image(compact: bool) -> BaseJournalImage {
         let device = DeviceHolder::new(FakeDevice::new(DEVICE_BLOCK_COUNT, DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let journal_handle = fs.journal().handle.get().unwrap();
-        let journal_max_offset = journal_handle.get_size();
-        let journal_extents = journal_handle.device_extents().await.expect("device_extents failed");
+        if compact {
+            fs.journal().force_compact().await.expect("force_compact failed");
+        }
+        #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
+        let (journal_max_offset, journal_extents) = {
+            let journal_handle = fs.journal().handle.get().unwrap();
+            (
+                journal_handle.get_size(),
+                journal_handle.device_extents().await.expect("device_extents failed"),
+            )
+        };
         fs.close().await.expect("close failed");
-        let checkpoint = fs.journal().inner.lock().writer.journal_file_checkpoint();
-        assert!(BLOCK_SIZE.is_aligned(checkpoint.file_offset));
+        #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
+        let checkpoint = {
+            let checkpoint = fs.journal().inner.lock().writer.journal_file_checkpoint();
+            assert!(BLOCK_SIZE.is_aligned(checkpoint.file_offset));
+            checkpoint
+        };
 
         let device = fs.take_device().await;
         device.reopen(false);
@@ -6749,15 +6790,32 @@ mod fuzz_helpers {
                 blocks.insert(page, Box::new(raw));
             }
         }
+        #[cfg(any(test, fuzz_target = "fuzz_superblock"))]
+        let sorted_pages = {
+            let mut pages: Vec<u64> = blocks.keys().copied().collect();
+            pages.sort_unstable();
+            pages
+        };
 
-        BaseJournalImage { blocks, journal_extents, journal_max_offset, checkpoint }
+        BaseJournalImage {
+            blocks,
+            #[cfg(any(test, fuzz_target = "fuzz_superblock"))]
+            sorted_pages,
+            #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
+            journal_extents,
+            #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
+            journal_max_offset,
+            #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
+            checkpoint,
+        }
     }
 
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
     async fn base_image() -> &'static BaseJournalImage {
         if let Some(base) = BASE_IMAGE.get() {
             return base;
         }
-        let built = build_base_image().await;
+        let built = build_base_image(false).await;
         BASE_IMAGE.get_or_init(|| built)
     }
 
@@ -6905,6 +6963,7 @@ mod fuzz_helpers {
         }
     }
 
+    #[cfg(any(test, fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
     async fn run_fuzz_journal_with(write_journal: impl FnOnce(&mut JournalWriter, u64)) {
         let base = base_image().await;
         let mut writer = JournalWriter::new(BLOCK_SIZE, 0);
@@ -6985,9 +7044,127 @@ mod fuzz_helpers {
         })
         .await;
     }
+
+    #[cfg(any(test, fuzz_target = "fuzz_superblock"))]
+    pub mod superblock {
+        use super::{
+            BaseJournalImage, Checksum, DeviceHolder, FuzzDevice, FxFilesystem, HashMap, OnceLock,
+            PAGE_SIZE, build_base_image,
+        };
+        use crate::checksum::fletcher64;
+        use crate::fsck::fsck;
+        use crate::object_store::journal::super_block::{SUPER_BLOCK_MAGIC, SuperBlockInstance};
+
+        pub const FLAG_OVERLAY_MODE: u8 = 0x01;
+        pub const FLAG_PRESERVE_MAGIC: u8 = 0x10;
+        pub const FLAG_FIX_CHECKSUM: u8 = 0x20;
+
+        static COMPACTED_BASE_IMAGE: OnceLock<BaseJournalImage> = OnceLock::new();
+
+        async fn compacted_base_image() -> &'static BaseJournalImage {
+            if let Some(base) = COMPACTED_BASE_IMAGE.get() {
+                return base;
+            }
+            let built = build_base_image(true).await;
+            COMPACTED_BASE_IMAGE.get_or_init(|| built)
+        }
+
+        pub async fn run(input: &[u8]) {
+            const FLAG_TARGET_SHIFT: u8 = 1;
+            const FLAG_TARGET_MASK: u8 = 0x03;
+            const FLAG_ZERO_BASE: u8 = 0x08;
+            const MAX_OVERLAYS: usize = 8;
+            const OVERLAY_HEADER_LEN: usize = 4;
+
+            let Some((&flags, payload)) = input.split_first() else {
+                return;
+            };
+            let base = compacted_base_image().await;
+            let mut dirty: HashMap<u64, Box<[u8; PAGE_SIZE]>> = HashMap::default();
+            let sb_a_page = SuperBlockInstance::A.first_extent().start / PAGE_SIZE as u64;
+            let sb_b_page = SuperBlockInstance::B.first_extent().start / PAGE_SIZE as u64;
+            let checksum_size = std::mem::size_of::<Checksum>();
+            let fix_checksum = |page: &mut [u8; PAGE_SIZE]| {
+                let sum = fletcher64(&page[..PAGE_SIZE - checksum_size], 0);
+                page[PAGE_SIZE - checksum_size..].copy_from_slice(&sum.to_le_bytes());
+            };
+
+            if (flags & FLAG_OVERLAY_MODE) == 0 {
+                // Mode 0: mutate superblock A and/or B directly, optionally preserving the magic
+                // prefix and recomputing the block's Fletcher64 checksum trailer.
+                let target_pages: &[u64] = match (flags >> FLAG_TARGET_SHIFT) & FLAG_TARGET_MASK {
+                    0 => &[sb_a_page],
+                    1 => &[sb_b_page],
+                    _ => &[sb_a_page, sb_b_page],
+                };
+                let magic_len = SUPER_BLOCK_MAGIC.len();
+                let start_off = if (flags & FLAG_PRESERVE_MAGIC) != 0 { magic_len } else { 0 };
+                for &page_idx in target_pages {
+                    let mut page = if (flags & FLAG_ZERO_BASE) != 0 {
+                        Box::new([0u8; PAGE_SIZE])
+                    } else {
+                        base.blocks
+                            .get(&page_idx)
+                            .cloned()
+                            .unwrap_or_else(|| Box::new([0u8; PAGE_SIZE]))
+                    };
+                    if start_off == magic_len {
+                        page[..magic_len].copy_from_slice(SUPER_BLOCK_MAGIC);
+                    }
+                    let max_len = (PAGE_SIZE - checksum_size) - start_off;
+                    let copy_len = payload.len().min(max_len);
+                    page[start_off..start_off + copy_len].copy_from_slice(&payload[..copy_len]);
+                    if (flags & FLAG_FIX_CHECKSUM) != 0 {
+                        fix_checksum(&mut page);
+                    }
+                    dirty.insert(page_idx, page);
+                }
+            } else if !base.sorted_pages.is_empty() {
+                // Mode 1: apply up to MAX_OVERLAYS small overlays to existing non-zero
+                // metadata pages (superblocks, root/allocator layers, and journal blocks).
+                let mut rest = payload;
+                for _ in 0..MAX_OVERLAYS {
+                    if rest.len() < OVERLAY_HEADER_LEN {
+                        break;
+                    }
+                    let page_sel = rest[0] as usize % base.sorted_pages.len();
+                    let page_idx = base.sorted_pages[page_sel];
+                    let off = u16::from_le_bytes([rest[1], rest[2]]) as usize % PAGE_SIZE;
+                    let patch_len = (rest[3] as usize)
+                        .min(PAGE_SIZE - off)
+                        .min(rest.len() - OVERLAY_HEADER_LEN);
+                    let patch_bytes = &rest[OVERLAY_HEADER_LEN..OVERLAY_HEADER_LEN + patch_len];
+                    rest = &rest[OVERLAY_HEADER_LEN + patch_len..];
+
+                    let entry = dirty.entry(page_idx).or_insert_with(|| {
+                        base.blocks
+                            .get(&page_idx)
+                            .cloned()
+                            .unwrap_or_else(|| Box::new([0u8; PAGE_SIZE]))
+                    });
+                    entry[off..off + patch_len].copy_from_slice(patch_bytes);
+                    if (flags & FLAG_FIX_CHECKSUM) != 0
+                        && (page_idx == sb_a_page || page_idx == sb_b_page)
+                    {
+                        fix_checksum(entry);
+                    }
+                }
+            }
+
+            let device = DeviceHolder::new(FuzzDevice::new(base, dirty));
+            if let Ok(fs) = FxFilesystem::open(device).await {
+                let _ = fsck(fs.clone()).await;
+                let _ = fs.close().await;
+            }
+        }
+    }
 }
 
-#[cfg(any(fuzz_target = "fuzz_journal_bytes", fuzz_target = "fuzz_journal"))]
+#[cfg(any(
+    fuzz_target = "fuzz_journal_bytes",
+    fuzz_target = "fuzz_journal",
+    fuzz_target = "fuzz_superblock"
+))]
 mod fuzz {
     use fuzz::fuzz;
 
@@ -7003,5 +7180,10 @@ mod fuzz {
     #[fuzz]
     fn fuzz_journal(input: Vec<super::JournalRecord>) {
         run_on_local_executor(super::fuzz_helpers::run_fuzz_journal(&input));
+    }
+
+    #[fuzz]
+    fn fuzz_superblock(input: &[u8]) {
+        run_on_local_executor(super::fuzz_helpers::superblock::run(input));
     }
 }

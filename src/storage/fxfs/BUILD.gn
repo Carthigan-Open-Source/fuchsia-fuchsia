@@ -992,6 +992,18 @@ fuchsia_fuzzer_component("fuzz_journal_bytes_component") {
   deps = [ ":fuzz_journal_bytes" ]
 }
 
+rustc_fuzzer("fuzz_superblock") {
+  sources = _FUZZER_SRCS
+  edition = "2024"
+  proc_macro_deps = _FUZZER_PROC_MACRO_DEPS
+  deps = _FUZZER_DEPS
+}
+
+fuchsia_fuzzer_component("fuzz_superblock_component") {
+  manifest = "meta/fuzz_superblock.cml"
+  deps = [ ":fuzz_superblock" ]
+}
+
 rustc_fuzzer("fuzz_object_key_compare") {
   sources = _FUZZER_SRCS
   edition = "2024"
@@ -1023,6 +1035,7 @@ fuchsia_fuzzer_package("fxfs-fuzzers") {
     ":fuzz_lsm_tree_actions_component",
     ":fuzz_journal_component",
     ":fuzz_journal_bytes_component",
+    ":fuzz_superblock_component",
     ":fuzz_object_key_compare_component",
     ":fuzz_allocator_key_compare_component",
   ]
