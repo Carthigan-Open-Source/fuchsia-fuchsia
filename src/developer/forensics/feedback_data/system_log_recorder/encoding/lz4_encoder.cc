@@ -18,6 +18,8 @@ Lz4Encoder::Lz4Encoder() : ring_(kEncoderRingBufferSize) { stream_ = LZ4_createS
 
 Lz4Encoder::~Lz4Encoder() { LZ4_freeStream(stream_); }
 
+std::optional<size_t> Lz4Encoder::MaxEncodeSize() const { return kMaxEncodeSize; }
+
 std::string Lz4Encoder::Encode(const std::string& msg) {
   if (msg.size() == 0) {
     return "";

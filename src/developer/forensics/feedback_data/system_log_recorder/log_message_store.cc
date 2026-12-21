@@ -7,9 +7,10 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
 
+#include <utility>
+
 #include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/utils/log_format.h"
-#include "src/lib/fxl/strings/join_strings.h"
 #include "src/lib/fxl/strings/string_printf.h"
 
 namespace forensics {
@@ -46,11 +47,35 @@ LogMessageStore::LogMessageStore(StorageSize max_block_capacity, StorageSize max
   FX_CHECK(max_block_capacity >= max_buffer_capacity);
 }
 
-void LogMessageStore::AddToBuffer(const std::string& str) {
-  const std::string encoded = encoder_->Encode(str);
-  buffer_.push_back(encoded);
+void LogMessageStore::FlushPending() {
+  if (pending_.empty()) {
+    return;
+  }
+
+  const std::string encoded = encoder_->Encode(pending_);
+  pending_.clear();
+  buffer_.append(encoded);
   block_stats_.Use(StorageSize::Bytes(encoded.size()));
   buffer_stats_.Use(StorageSize::Bytes(encoded.size()));
+}
+
+void LogMessageStore::AddToBuffer(const std::string& str) {
+  const std::optional<size_t> max_encode_size = encoder_->MaxEncodeSize();
+  if (max_encode_size.has_value()) {
+    if (!pending_.empty() && str.size() > *max_encode_size - pending_.size()) {
+      FlushPending();
+    }
+
+    if (str.size() >= *max_encode_size) {
+      const std::string encoded = encoder_->Encode(str);
+      buffer_.append(encoded);
+      block_stats_.Use(StorageSize::Bytes(encoded.size()));
+      buffer_stats_.Use(StorageSize::Bytes(encoded.size()));
+      return;
+    }
+  }
+
+  pending_.append(str);
 }
 
 void LogMessageStore::ResetLastPushedMessage() {
@@ -110,6 +135,15 @@ bool LogMessageStore::Add(LogSink::MessageOr message) {
       (message.is_ok()) ? Format(message.value()) : FormatError(message.error());
 
   // 5. Push the incoming message if below the limit or there is no rate limit; otherwise drop it.
+  if (buffer_rate_limit_) {
+    const std::optional<size_t> max_encode_size = encoder_->MaxEncodeSize();
+    const bool exceeds_max_encode_size =
+        max_encode_size.has_value() && str.size() > *max_encode_size - pending_.size();
+    if (exceeds_max_encode_size || !buffer_stats_.CanUse(StorageSize::Bytes(pending_.size()) +
+                                                         StorageSize::Bytes(str.size()))) {
+      FlushPending();
+    }
+  }
   if (!buffer_rate_limit_ || buffer_stats_.CanUse(StorageSize::Bytes(str.size()))) {
     AddToBuffer(str);
     last_pushed_message_ = log_msg;
@@ -151,9 +185,14 @@ LogMessageStore::ConsumeResult LogMessageStore::Consume() {
     ResetLastPushedMessage();
   }
 
+  // Encode all queued lines, including any trailing repeated, dropped, or appended messages added
+  // above, so |buffer_| is complete and |block_stats_| reflects the final encoded size before
+  // checking whether the block is full.
+  FlushPending();
+
   // We assume all messages end with a newline character.
   ConsumeResult result{
-      .log = fxl::JoinStrings(buffer_),
+      .log = std::move(buffer_),
       .end_of_block = false,
   };
 
@@ -177,6 +216,7 @@ LogMessageStore::ConsumeResult LogMessageStore::Consume() {
 }
 
 void LogMessageStore::Reset() {
+  pending_.clear();
   buffer_.clear();
   buffer_stats_.Reset();
   block_stats_.Reset();

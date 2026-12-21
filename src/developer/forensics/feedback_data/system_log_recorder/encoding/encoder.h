@@ -5,6 +5,8 @@
 #ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_DATA_SYSTEM_LOG_RECORDER_ENCODING_ENCODER_H_
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_DATA_SYSTEM_LOG_RECORDER_ENCODING_ENCODER_H_
 
+#include <cstddef>
+#include <optional>
 #include <string>
 
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/version.h"
@@ -16,9 +18,13 @@ namespace system_log_recorder {
 // Encodes data, taking into account what it has already encoded so far until it gets reset.
 class Encoder {
  public:
-  virtual ~Encoder(){}
+  virtual ~Encoder() = default;
 
   virtual EncodingVersion GetEncodingVersion() const = 0;
+
+  // Maximum input size accepted by a single Encode() call without truncation, or std::nullopt if
+  // the encoder has no per-call limit.
+  virtual std::optional<size_t> MaxEncodeSize() const = 0;
 
   virtual std::string Encode(const std::string& msg) = 0;
 
