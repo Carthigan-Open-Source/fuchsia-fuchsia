@@ -10,9 +10,9 @@ pub mod client;
 /// OBEX Server functionality should use this module.
 pub mod server;
 
-/// The error type used throughout this library.
+/// The error types used throughout this library.
 mod error;
-pub use error::Error as ObexError;
+pub use error::{Error as ObexError, PacketError};
 
 /// Definitions of the OBEX packet Header types.
 pub mod header;

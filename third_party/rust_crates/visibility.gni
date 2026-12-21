@@ -24,6 +24,7 @@ md5_visibility = [
   # use this if it's implementing legacy protocols that require MD-5; it should
   # never be used for new cryptographic development.
 
+  "//src/connectivity/bluetooth/lib/bt-obex:*",
   "//src/connectivity/wlan/lib/rsn:*",
 ]
 

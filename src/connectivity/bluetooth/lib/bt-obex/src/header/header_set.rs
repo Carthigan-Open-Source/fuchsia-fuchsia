@@ -256,8 +256,8 @@ impl Decodable for HeaderSet {
         let mut headers = Self::new();
         let mut start_idx = 0;
         while start_idx < buf.len() {
-            let header = Header::decode(&buf[start_idx..])?;
-            start_idx += header.encoded_len();
+            let (header, decoded_len) = Header::decode_with_len(&buf[start_idx..])?;
+            start_idx += decoded_len;
             headers.add(header).map_err(|e| PacketError::data(format!("{e:?}")))?;
         }
         Ok(headers)
@@ -290,6 +290,8 @@ mod tests {
     use chrono::NaiveDate;
 
     use crate::header::Iso8601Time;
+
+    use crate::header::{AuthenticationChallenge, NONCE_LEN};
 
     #[fuchsia::test]
     fn add_duplicate_header_is_ok() {
@@ -654,5 +656,26 @@ mod tests {
         headers.add(local).expect("duplicate local time header is no-op");
         // Adding a UTC header with the same digits is a distinct value and must fail.
         assert_matches!(headers.add(utc), Err(Error::AlreadyExists(HeaderIdentifier::TimeIso8601)));
+    }
+
+    #[fuchsia::test]
+    fn decode_header_set_with_unknown_auth_tlv_tag() {
+        let nonce = [0xab; NONCE_LEN];
+        // AuthenticationChallenge header (0x4D): total length 3 + 18 (nonce) + 4 (unknown tag 0x7f) = 25.
+        let mut buf = vec![0x4d, 0x00, 0x19, 0x00, 0x10];
+        buf.extend_from_slice(&nonce);
+        buf.extend_from_slice(&[0x7f, 0x02, 0xde, 0xad]);
+        // Immediately followed by a ConnectionId header.
+        buf.extend_from_slice(&[0xcb, 0x00, 0x00, 0x00, 0x07]);
+
+        let headers = HeaderSet::decode(&buf).expect("can decode header set");
+        assert_eq!(
+            headers.get(&HeaderIdentifier::AuthenticationChallenge),
+            Some(&Header::AuthenticationChallenge(AuthenticationChallenge::new(nonce)))
+        );
+        assert_eq!(
+            headers.get(&HeaderIdentifier::ConnectionId),
+            Some(&Header::ConnectionId(ConnectionIdentifier(7)))
+        );
     }
 }

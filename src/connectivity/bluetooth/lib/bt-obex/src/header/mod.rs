@@ -7,11 +7,17 @@ use log::{trace, warn};
 use packet_encoding::{Decodable, Encodable, decodable_enum};
 use uuid::Uuid;
 
+pub use self::auth::{
+    AuthenticationChallenge, AuthenticationResponse, ChallengeOptions, DIGEST_LEN,
+    MAX_REALM_DATA_LEN, MAX_USER_ID_LEN, NONCE_LEN, Realm, RealmCharset,
+};
 pub use self::header_set::HeaderSet;
 use self::obex_string::ObexString;
 use crate::error::{Error, PacketError};
 use crate::operation::OpCode;
 
+/// Typed OBEX authentication headers and digest helpers.
+mod auth;
 /// A collection of Headers sent & received in an OBEX packet.
 pub mod header_set;
 /// Definition of an OBEX-specific String type used in Headers.
@@ -778,8 +784,8 @@ pub enum Header {
     Who(Vec<u8>),
     ConnectionId(ConnectionIdentifier),
     ApplicationParameters(TagLengthValue),
-    AuthenticationChallenge(Vec<u8>),
-    AuthenticationResponse(Vec<u8>),
+    AuthenticationChallenge(AuthenticationChallenge),
+    AuthenticationResponse(AuthenticationResponse),
     CreatorId(u32),
     /// 16-byte UUID identifying the network client. See OBEX 1.5 Section 2.2.16.
     WanUuid(Uuid),
@@ -853,15 +859,10 @@ impl Header {
             | Time4Byte(_) => 4,
             Name(option_str) => option_str.as_ref().map_or(0, |s| s.len()),
             Description(s) | DestName(s) => s.len(),
-            Target(b)
-            | Http(b)
-            | Body(b)
-            | EndOfBody(b)
-            | Who(b)
-            | AuthenticationChallenge(b)
-            | AuthenticationResponse(b)
-            | ObjectClass(b)
+            Target(b) | Http(b) | Body(b) | EndOfBody(b) | Who(b) | ObjectClass(b)
             | SessionParameters(b) => b.len(),
+            AuthenticationChallenge(challenge) => challenge.encoded_len(),
+            AuthenticationResponse(response) => response.encoded_len(),
             ApplicationParameters(params) => params.0.iter().fold(0, |acc, param| {
                 acc + TagLengthValue::MIN_TRIPLET_LENGTH_BYTES + param.1.len()
             }),
@@ -934,13 +935,17 @@ impl Encodable for Header {
             | Body(src)
             | EndOfBody(src)
             | Who(src)
-            | AuthenticationChallenge(src)
-            | AuthenticationResponse(src)
             | ObjectClass(src)
             | SessionParameters(src) => {
                 // Encode all byte buffer headers.
                 let n = src.len();
                 buf[start_index..start_index + n].copy_from_slice(&src[..]);
+            }
+            AuthenticationChallenge(challenge) => {
+                challenge.encode(&mut buf[start_index..])?;
+            }
+            AuthenticationResponse(response) => {
+                response.encode(&mut buf[start_index..])?;
             }
             ApplicationParameters(params) => {
                 params.encode(&mut buf[start_index..])?;
@@ -983,10 +988,10 @@ impl Encodable for Header {
     }
 }
 
-impl Decodable for Header {
-    type Error = PacketError;
-
-    fn decode(buf: &[u8]) -> Result<Self, Self::Error> {
+impl Header {
+    /// Decodes a single `Header` from the start of `buf`, returning the decoded header and the
+    /// number of raw wire bytes consumed.
+    pub(crate) fn decode_with_len(buf: &[u8]) -> Result<(Self, usize), PacketError> {
         // The buffer should contain at least the Header Identifier.
         if buf.len() < Self::MIN_HEADER_LENGTH_BYTES {
             return Err(PacketError::BufferTooSmall);
@@ -1017,13 +1022,14 @@ impl Decodable for Header {
         };
         trace!(id:?, data_length:%; "Parsed OBEX packet");
 
-        if buf.len() < start_idx + data_length {
+        let decoded_len = start_idx + data_length;
+        if buf.len() < decoded_len {
             return Err(PacketError::BufferTooSmall);
         }
 
-        let data = &buf[start_idx..start_idx + data_length];
+        let data = &buf[start_idx..decoded_len];
         let mut out_buf = vec![0; data_length];
-        match id {
+        let header: Result<Self, PacketError> = match id {
             HeaderIdentifier::Count => {
                 Ok(Header::Count(u32::from_be_bytes(data[..].try_into().unwrap())))
             }
@@ -1073,12 +1079,10 @@ impl Decodable for Header {
                 Ok(Header::ApplicationParameters(TagLengthValue::try_from(&data[..])?))
             }
             HeaderIdentifier::AuthenticationChallenge => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::AuthenticationChallenge(out_buf))
+                Ok(Header::AuthenticationChallenge(AuthenticationChallenge::try_from(data)?))
             }
             HeaderIdentifier::AuthenticationResponse => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::AuthenticationResponse(out_buf))
+                Ok(Header::AuthenticationResponse(AuthenticationResponse::try_from(data)?))
             }
             HeaderIdentifier::CreatorId => {
                 Ok(Header::CreatorId(u32::from_be_bytes(data[..].try_into().unwrap())))
@@ -1116,7 +1120,16 @@ impl Decodable for Header {
                 out_buf.copy_from_slice(&data[..]);
                 Ok(Header::User(UserDefinedHeader { identifier, value: out_buf }))
             }
-        }
+        };
+        Ok((header?, decoded_len))
+    }
+}
+
+impl Decodable for Header {
+    type Error = PacketError;
+
+    fn decode(buf: &[u8]) -> Result<Self, Self::Error> {
+        Self::decode_with_len(buf).map(|(header, _len)| header)
     }
 }
 
@@ -1870,14 +1883,14 @@ mod tests {
         assert_eq!(buf, expected_buf);
 
         // Encoding a Bytes Header should succeed.
-        let auth_response = Header::AuthenticationResponse(vec![0x11, 0x22]);
-        assert_eq!(auth_response.encoded_len(), 5);
-        let mut buf = vec![0; auth_response.encoded_len()];
-        auth_response.encode(&mut buf).expect("can encode");
+        let target = Header::Target(vec![0x11, 0x22]);
+        assert_eq!(target.encoded_len(), 5);
+        let mut buf = vec![0; target.encoded_len()];
+        target.encode(&mut buf).expect("can encode");
         let expected_buf = [
-            0x4e, // Header ID = Authentication Response
+            0x46, // Header ID = Target
             0x00, 0x05, // Total Length = 5 bytes
-            0x11, 0x22, // Response = [0x11, 0x22]
+            0x11, 0x22, // Target = [0x11, 0x22]
         ];
         assert_eq!(buf, expected_buf);
     }
@@ -2160,5 +2173,52 @@ mod tests {
             Err(Error::OperationError { operation: OpCode::Put, .. })
         );
         assert_eq!(initial, SrmpState::Initial);
+    }
+
+    #[fuchsia::test]
+    fn encode_decode_auth_challenge_header_success() {
+        let nonce = [0x42; NONCE_LEN];
+        let challenge = AuthenticationChallenge::new(nonce)
+            .with_options(ChallengeOptions::USER_ID_REQUIRED)
+            .with_realm(Realm::from_ascii("obex").expect("valid realm"));
+        let header = Header::AuthenticationChallenge(challenge.clone());
+        // 3 (HI + 2-byte length) + 18 (nonce TLV) + 3 (options TLV) + 7 (realm TLV) = 31 bytes.
+        assert_eq!(header.encoded_len(), 31);
+        let mut buf = vec![0; header.encoded_len()];
+        header.encode(&mut buf).expect("can encode challenge header");
+        assert_eq!(buf[0], 0x4D);
+        assert_eq!(&buf[1..3], &[0x00, 0x1f]);
+        let decoded = Header::decode(&buf).expect("can decode challenge header");
+        assert_eq!(decoded, Header::AuthenticationChallenge(challenge));
+    }
+
+    #[fuchsia::test]
+    fn encode_decode_auth_response_header_success() {
+        let digest = [0x99; DIGEST_LEN];
+        let nonce = [0x11; NONCE_LEN];
+        let response = AuthenticationResponse::new(digest)
+            .with_user_id(b"alice".to_vec())
+            .expect("valid user id")
+            .with_nonce(nonce);
+        let header = Header::AuthenticationResponse(response.clone());
+        // 3 (HI + 2-byte length) + 18 (digest) + 7 (user id) + 18 (nonce) = 46 bytes.
+        assert_eq!(header.encoded_len(), 46);
+        let mut buf = vec![0; header.encoded_len()];
+        header.encode(&mut buf).expect("can encode response header");
+        assert_eq!(buf[0], 0x4E);
+        assert_eq!(&buf[1..3], &[0x00, 0x2e]);
+        let decoded = Header::decode(&buf).expect("can decode response header");
+        assert_eq!(decoded, Header::AuthenticationResponse(response));
+    }
+
+    #[fuchsia::test]
+    fn decode_invalid_auth_headers_fail() {
+        // Empty challenge body (missing mandatory nonce).
+        let buf = [0x4D, 0x00, 0x03];
+        assert_matches!(Header::decode(&buf), Err(PacketError::Data(_)));
+
+        // Truncated response body.
+        let buf = [0x4E, 0x00, 0x05, 0x11, 0x22];
+        assert_matches!(Header::decode(&buf), Err(PacketError::DataLength));
     }
 }

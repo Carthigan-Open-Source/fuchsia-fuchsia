@@ -24,6 +24,7 @@ exports_files([
 package_group(
     name = "md5_visibility",
     packages = [
+        "//src/connectivity/bluetooth/lib/bt-obex",
         "//src/connectivity/wlan/lib/rsn",
     ],
 )
