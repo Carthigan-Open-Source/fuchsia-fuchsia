@@ -1118,14 +1118,9 @@ async fn io_pushback() {
         }
     });
 
-    // Read one response and verify the FIFO becomes writable again.
-    OnSignals::new(&fifo, Signals::FIFO_READABLE).await.expect("fifo readable");
-    let mut resp = [BlockFifoResponse::default()];
-    assert_eq!(fifo.read(&mut resp).expect("fifo read").get(), 1);
-    assert_eq!(zx_ok(resp[0].status), Ok(()));
-    num_requests -= 1;
-
-    OnSignals::new(&fifo, Signals::FIFO_WRITABLE).await.expect("fifo writable");
+    // Drain responses as needed until the FIFO becomes writable again (response-queue backpressure
+    // pauses reading new requests once `MAX_REQUESTS` responses are queued), then submit one more
+    // request.
     let extra_req = BlockFifoRequest {
         command: BlockFifoCommand {
             opcode: fblock::BlockOpcode::Read.into_primitive(),
@@ -1138,16 +1133,44 @@ async fn io_pushback() {
         dev_offset: 0,
         ..Default::default()
     };
-    assert_eq!(fifo.write(&[extra_req]).expect("write extra req").get(), 1);
-    num_requests += 1;
+    let mut resp = [BlockFifoResponse::default()];
+    loop {
+        match fifo.write(&[extra_req]) {
+            Ok(n) => {
+                assert_eq!(n.get(), 1);
+                num_requests += 1;
+                break;
+            }
+            Err(Status::SHOULD_WAIT) => {
+                let signals =
+                    OnSignals::new(&fifo, Signals::FIFO_WRITABLE | Signals::FIFO_READABLE)
+                        .await
+                        .expect("fifo writable or readable");
+                if signals.contains(Signals::FIFO_READABLE)
+                    && !signals.contains(Signals::FIFO_WRITABLE)
+                {
+                    let count = fifo.read(&mut resp).expect("fifo read").get();
+                    assert_eq!(count, 1);
+                    assert_eq!(zx_ok(resp[0].status), Ok(()));
+                    num_requests -= 1;
+                }
+            }
+            Err(other) => panic!("Unexpected FIFO write error for extra req: {other}"),
+        }
+    }
 
+    let mut saw_extra_req = false;
     while num_requests > 0 {
         OnSignals::new(&fifo, Signals::FIFO_READABLE).await.expect("fifo readable");
         let count = fifo.read(&mut resp).expect("fifo read").get();
         assert_eq!(count, 1);
         assert_eq!(zx_ok(resp[0].status), Ok(()));
+        if resp[0].reqid == extra_req.reqid {
+            saw_extra_req = true;
+        }
         num_requests -= 1;
     }
+    assert!(saw_extra_req, "never observed completion for extra_req");
 
     // Detach VMO cleanly via CloseVmo.
     let close_req = BlockFifoRequest {
