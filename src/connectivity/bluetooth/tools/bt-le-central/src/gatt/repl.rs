@@ -122,12 +122,12 @@ where
 mod tests {
     use super::*;
     use bt_gatt::Central as _;
+    use core::task::Poll;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_le as fidl_le;
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::types::PeerId;
     use futures::StreamExt as _;
-    use futures::task::Poll;
 
     #[fuchsia::test]
     async fn gatt_handler_dispatches_commands() {

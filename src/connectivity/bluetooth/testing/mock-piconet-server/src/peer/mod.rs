@@ -337,11 +337,11 @@ mod tests {
     use assert_matches::assert_matches;
     use bt_rfcomm::ServerChannel;
     use bt_rfcomm::profile::{is_rfcomm_protocol, server_channel_from_protocol};
+    use core::task::Poll;
     use fidl::endpoints::{RequestStream, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth as fidl_bt;
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::profile::{GOEP_L2CAP_PSM_ATTRIBUTE, ProtocolDescriptor};
-    use futures::task::Poll;
     use std::pin::pin;
 
     use crate::profile::tests::{

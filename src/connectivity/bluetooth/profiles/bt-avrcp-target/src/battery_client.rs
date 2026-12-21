@@ -98,12 +98,12 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
+    use core::task::Poll;
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use fuchsia_inspect::Inspector;
     use fuchsia_inspect_derive::WithInspect;
     use futures::channel::mpsc;
-    use futures::task::Poll;
     use std::pin::pin;
 
     #[fuchsia::test]
