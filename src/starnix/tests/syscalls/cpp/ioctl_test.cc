@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -103,6 +104,18 @@ INSTANTIATE_TEST_SUITE_P(IoctlInvalidTest, IoctlInvalidTest,
                                  // this buffer.
                                  .name = "",
                                  .if_index = -1,
+                                 .expected_errno = ENODEV,
+                             },
+                             IoctlInvalidTestCase{
+                                 .req = SIOCGIFNAME,
+                                 .name = "",
+                                 .if_index = 0,
+                                 .expected_errno = ENODEV,
+                             },
+                             IoctlInvalidTestCase{
+                                 .req = SIOCGIFNAME,
+                                 .name = "",
+                                 .if_index = std::numeric_limits<int>::min(),
                                  .expected_errno = ENODEV,
                              },
                              IoctlInvalidTestCase{
