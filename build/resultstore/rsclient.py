@@ -25,6 +25,10 @@ ENV_FX_INTERNAL_BAZEL_BESPROXY = "FX_INTERNAL_BAZEL_BESPROXY"
 # active FIFO pipe used to stream build events to rsproxy.
 ENV_RSPROXY_FIFO = "RSPROXY_FIFO"
 
+# Environment variable exported by upstream buildminder-wrap.sh / buildminder
+# pointing to the local JobStatus gRPC socket (e.g. unix:///tmp/.../jobstatus.sock).
+ENV_JOBSTATUS_ADDR = "JOBSTATUS_ADDR"
+
 
 def bin_dir(fuchsia_dir: pathlib.Path, host_tag: str) -> pathlib.Path:
     """Returns the prebuilt rsclient bin directory for the given host platform-arch tag.

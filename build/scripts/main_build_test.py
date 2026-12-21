@@ -2854,6 +2854,50 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
                 prefix = invocation.top_build_command_prefix()
                 self.assertIn("--use-machine-credentials", prefix)
 
+    def test_summarize_failures_with_resultstore_none_and_machine_rbe(
+        self,
+    ) -> None:
+        """Verifies rsproxy bridge uses --auth-type none without machine creds when resultstore=none."""
+        context = self.create_context(rbe=True, resultstore="none")
+        context.config.summarize_failures = True
+        with mock.patch.multiple(
+            main_build.FuchsiaBuildContext,
+            rbe_auth_type=mock.PropertyMock(
+                return_value=auth_env.AuthType.MACHINE
+            ),
+            resultstore_auth_type=mock.PropertyMock(
+                return_value=auth_env.AuthType.NONE
+            ),
+            get_reproxy_configs=mock.MagicMock(return_value=[]),
+        ):
+            with self.mock_invocation_context():
+                invocation = main_build.BuildInvocation(context)
+                config = invocation.top_build_wrap_config()
+                self.assertFalse(config.enable_resultstore)
+                self.assertTrue(config.summarize_failures)
+                self.assertTrue(config.use_machine_credentials)
+                self.assertIsNotNone(invocation.wrap_context.tui)
+                self.assertIsNotNone(invocation.wrap_context.rbe)
+                self.assertIsNotNone(invocation.wrap_context.resultstore)
+                assert invocation.wrap_context.rbe is not None
+                assert invocation.wrap_context.resultstore is not None
+                self.assertIn(
+                    "--use-machine-credentials",
+                    invocation.wrap_context.rbe.prefix,
+                )
+                self.assertIn(
+                    "--auth-type",
+                    invocation.wrap_context.resultstore.prefix,
+                )
+                self.assertIn(
+                    "none",
+                    invocation.wrap_context.resultstore.prefix,
+                )
+                self.assertNotIn(
+                    "--use-machine-credentials",
+                    invocation.wrap_context.resultstore.prefix,
+                )
+
 
 class InjectNinjaArgsTest(MainBuildTestBase):
     def test_injection(self) -> None:

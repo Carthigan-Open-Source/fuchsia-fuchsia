@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from unittest import mock
 
-from build.resultstore import rsclient
+from build.resultstore import rs_profile, rsclient, rsproxy_wrap
 from build.scripts import python_subprocess, top_build_wrap
 from build.tui import build_tui_wrap
 
@@ -279,6 +279,107 @@ class TopBuildWrapTest(unittest.TestCase):
             context.tui.artifacts["failure_summary"],
             expected_summary,
         )
+
+    def test_summarize_failures_without_resultstore_omits_machine_credentials(
+        self,
+    ) -> None:
+        context = self.make_context(
+            needs_reproxy_rbe=True,
+            rbe_auth_type="machine",
+            resultstore_auth_type="none",
+            use_machine_credentials=True,
+            enable_resultstore=False,
+            summarize_failures=True,
+        )
+        assert context.rbe is not None
+        assert context.resultstore is not None
+        self.assertIn("--use-machine-credentials", context.rbe.prefix)
+        self.assertIn("--auth-type", context.resultstore.prefix)
+        self.assertIn("none", context.resultstore.prefix)
+        self.assertNotIn(
+            "--use-machine-credentials", context.resultstore.prefix
+        )
+
+    def test_resultstore_enabled_passes_machine_credentials(self) -> None:
+        context = self.make_context(
+            resultstore_auth_type="machine",
+            use_machine_credentials=True,
+            enable_resultstore=True,
+        )
+        assert context.resultstore is not None
+        self.assertIn("--use-machine-credentials", context.resultstore.prefix)
+        self.assertNotIn(
+            rs_profile.ENV_RESULTSTORE_NINJA, context.resultstore.env
+        )
+
+    def test_config_needs_buildminder_and_rsproxy_mode(self) -> None:
+        disabled = top_build_wrap.Config(build_dir=self.build_dir)
+        self.assertFalse(disabled.needs_buildminder)
+        self.assertIs(disabled.rsproxy_mode, rsproxy_wrap.RsproxyMode.DISABLED)
+
+        for tui, summarize_failures in (
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            local = top_build_wrap.Config(
+                build_dir=self.build_dir,
+                tui=tui,
+                summarize_failures=summarize_failures,
+            )
+            self.assertTrue(local.needs_buildminder)
+            self.assertIs(
+                local.rsproxy_mode, rsproxy_wrap.RsproxyMode.LOCAL_JOBSTATUS
+            )
+
+        cloud_only = top_build_wrap.Config(
+            build_dir=self.build_dir, enable_resultstore=True
+        )
+        self.assertFalse(cloud_only.needs_buildminder)
+        self.assertIs(
+            cloud_only.rsproxy_mode, rsproxy_wrap.RsproxyMode.RESULTSTORE
+        )
+
+        cloud_with_bm = top_build_wrap.Config(
+            build_dir=self.build_dir,
+            enable_resultstore=True,
+            summarize_failures=True,
+        )
+        self.assertTrue(cloud_with_bm.needs_buildminder)
+        self.assertIs(
+            cloud_with_bm.rsproxy_mode, rsproxy_wrap.RsproxyMode.RESULTSTORE
+        )
+
+    def test_local_jobstatus_mode_disables_ninja_resultstore_in_env(
+        self,
+    ) -> None:
+        # Even when top_build_wrap.py is run standalone with an ambient
+        # RS_rs_service and no FX_INTERNAL_RESULTSTORE_NINJA, the resultstore
+        # layer must export FX_INTERNAL_RESULTSTORE_NINJA=0 so rsproxy_wrap.py
+        # stays in local JobStatus bridge mode instead of uploading to cloud.
+        ambient_env = {"RS_rs_service": "resultstore.googleapis.com:443"}
+        for tui, summarize_failures in ((False, True), (True, False)):
+            context = self.make_context(
+                environ=ambient_env,
+                enable_resultstore=False,
+                tui=tui,
+                summarize_failures=summarize_failures,
+            )
+            assert context.resultstore is not None
+            self.assertEqual(
+                context.resultstore.env[rs_profile.ENV_RESULTSTORE_NINJA], "0"
+            )
+            exec_env = context.execution_env()
+            self.assertEqual(exec_env[rs_profile.ENV_RESULTSTORE_NINJA], "0")
+            self.assertIs(
+                rsproxy_wrap.resolve_mode(
+                    exec_env
+                    | {
+                        rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock"
+                    }
+                ),
+                rsproxy_wrap.RsproxyMode.LOCAL_JOBSTATUS,
+            )
 
     def test_profile_enabled(self) -> None:
         cache_file = self.build_dir / "hardware_profile.cache.json"

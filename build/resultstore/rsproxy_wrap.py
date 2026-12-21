@@ -30,6 +30,7 @@ WARNING_LOG_NAME: str = "rsproxy.WARNING"
 # These names are defined by the upstream rsclient project and directly
 # configure rsproxy daemon behavior and endpoints.
 _ENV_LOG_DIR = "RS_log_dir"
+_ENV_RSPROXY_CFG = "RSPROXY_CFG"
 _ENV_RS_INSTANCE = "RS_rs_instance"
 _ENV_CAS_INSTANCE = "RS_cas_instance"
 _ENV_RS_SERVICE = "RS_rs_service"
@@ -77,6 +78,28 @@ def _is_resultstore_enabled(env: Mapping[str, str]) -> bool:
     if rs_profile.ENV_RESULTSTORE_NINJA in env:
         return env[rs_profile.ENV_RESULTSTORE_NINJA] == "1"
     return bool(env.get(_ENV_RS_SERVICE))
+
+
+def _is_jobstatus_enabled(env: Mapping[str, str]) -> bool:
+    """Returns True if Buildminder JobStatus egress is active in `env`."""
+    return bool(env.get(rsclient.ENV_JOBSTATUS_ADDR, "").strip())
+
+
+class RsproxyMode(enum.Enum):
+    """Execution mode for rsproxy_wrap."""
+
+    DISABLED = "disabled"
+    LOCAL_JOBSTATUS = "local_jobstatus"
+    RESULTSTORE = "resultstore"
+
+
+def resolve_mode(env: Mapping[str, str]) -> RsproxyMode:
+    """Resolves whether rsproxy is disabled, local-only JobStatus, or ResultStore."""
+    if _is_resultstore_enabled(env):
+        return RsproxyMode.RESULTSTORE
+    if _is_jobstatus_enabled(env):
+        return RsproxyMode.LOCAL_JOBSTATUS
+    return RsproxyMode.DISABLED
 
 
 def _extract_subbuild_base(command: Sequence[str]) -> str:
@@ -263,6 +286,104 @@ def _is_service_no_security(
     return env.get(_ENV_SERVICE_NO_SECURITY, "").lower() == "true"
 
 
+def _format_rsproxy_prefix(
+    fuchsia_dir: Path,
+    *,
+    rsproxy_options: Sequence[str],
+    log_dir: Path | None = None,
+    host_tag: str | None = None,
+) -> Iterable[str]:
+    """Yields rsproxy-wrap.sh command tokens for the given rsproxy options."""
+    tag = host_tag or _get_host_tag()
+    bin_dir = rsclient.bin_dir(fuchsia_dir, tag)
+    proxy_wrap = bin_dir / rsclient.RSPROXY_WRAP_SH
+    rsproxy_bin = bin_dir / rsclient.RSPROXY_BIN
+
+    yield str(proxy_wrap)
+    yield "--rsproxy"
+    yield str(rsproxy_bin)
+
+    if log_dir is not None:
+        yield "--log-dir"
+        yield str(log_dir)
+
+    yield "--rsproxy_options"
+    yield from rsproxy_options
+    yield "--"
+
+
+def _tls_sni_options(
+    profile: rs_profile.RsProfile | None,
+    env: Mapping[str, str],
+    cli_flags: _CliProxyFlags,
+) -> list[str]:
+    """Returns TLS SNI override flags for rsproxy endpoints when needed."""
+    overrides = _resolve_endpoint_overrides(profile, env, cli_flags)
+    if _is_service_no_security(profile, env, overrides):
+        return []
+
+    # Pass explicit SNI overrides or target hostnames for unix:// proxies
+    # so certificate verification matches the remote service, skipping any
+    # endpoint whose service address or SNI was explicitly overridden.
+    sni_targets = (
+        (
+            overrides.rs_is_unix,
+            overrides.rs_overridden,
+            cli_flags.rs_tls_server_name is not None,
+            "--rs_tls_server_name",
+            profile.rs_endpoint
+            if profile is not None
+            else rs_profile.DEFAULT_RS_ENDPOINT,
+        ),
+        (
+            overrides.cas_is_unix,
+            overrides.cas_overridden,
+            cli_flags.cas_tls_server_name is not None,
+            "--cas_tls_server_name",
+            profile.cas_endpoint
+            if profile is not None
+            else rs_profile.DEFAULT_CAS_ENDPOINT,
+        ),
+    )
+    options: list[str] = []
+    for is_unix, is_overridden, cli_sni_set, flag, endpoint in sni_targets:
+        if is_overridden or cli_sni_set:
+            continue
+        if endpoint.tls_server_name is not None or is_unix:
+            options.append(f"{flag}={endpoint.effective_tls_server_name}")
+    return options
+
+
+def _local_jobstatus_prefix(
+    fuchsia_dir: Path,
+    env: Mapping[str, str],
+    *,
+    log_dir: Path | None = None,
+    override_proxy_options: Sequence[str] = (),
+    host_tag: str | None = None,
+) -> Iterable[str]:
+    """Yields rsproxy prefix tokens for local-only Buildminder JobStatus bridging.
+
+    Omits cloud auth, TLS SNI, and artifact upload flags, and appends
+    `--service_no_auth=true` after `override_proxy_options` so rsproxy acts
+    purely as a local JobStatus bridge without leaking `RS_*` auth variables
+    into the wrapped build's environment.
+    """
+    lineage = related_invocations.ParentLineage.from_environ(env)
+    rsproxy_options = [
+        "--project_id=fuchsia",
+        *lineage.to_proxy_cli_options(),
+        *override_proxy_options,
+        "--service_no_auth=true",
+    ]
+    return _format_rsproxy_prefix(
+        fuchsia_dir,
+        rsproxy_options=rsproxy_options,
+        log_dir=log_dir,
+        host_tag=host_tag,
+    )
+
+
 def _generate_rsproxy_prefix(
     fuchsia_dir: Path,
     env: Mapping[str, str],
@@ -300,18 +421,6 @@ def _generate_rsproxy_prefix(
         `--`, ready to prepend to the wrapped command.
     """
     tag = host_tag or _get_host_tag()
-    bin_dir = rsclient.bin_dir(fuchsia_dir, tag)
-    proxy_wrap = bin_dir / rsclient.RSPROXY_WRAP_SH
-    rsproxy_bin = bin_dir / rsclient.RSPROXY_BIN
-
-    yield str(proxy_wrap)
-    yield "--rsproxy"
-    yield str(rsproxy_bin)
-
-    if log_dir is not None:
-        yield "--log-dir"
-        yield str(log_dir)
-
     rsproxy_options = ["--project_id=fuchsia"]
 
     if resolved_auth == auth_env.AuthType.LOAS:
@@ -330,39 +439,7 @@ def _generate_rsproxy_prefix(
         if cli_flags is not None
         else _parse_proxy_cli_flags(override_proxy_options)
     )
-    overrides = _resolve_endpoint_overrides(profile, env, effective_cli_flags)
-
-    if not _is_service_no_security(profile, env, overrides):
-        # Pass explicit SNI overrides or target hostnames for unix:// proxies
-        # so certificate verification matches the remote service, skipping any
-        # endpoint whose service address or SNI was explicitly overridden.
-        sni_targets = (
-            (
-                overrides.rs_is_unix,
-                overrides.rs_overridden,
-                effective_cli_flags.rs_tls_server_name is not None,
-                "--rs_tls_server_name",
-                profile.rs_endpoint
-                if profile is not None
-                else rs_profile.DEFAULT_RS_ENDPOINT,
-            ),
-            (
-                overrides.cas_is_unix,
-                overrides.cas_overridden,
-                effective_cli_flags.cas_tls_server_name is not None,
-                "--cas_tls_server_name",
-                profile.cas_endpoint
-                if profile is not None
-                else rs_profile.DEFAULT_CAS_ENDPOINT,
-            ),
-        )
-        for is_unix, is_overridden, cli_sni_set, flag, endpoint in sni_targets:
-            if is_overridden or cli_sni_set:
-                continue
-            if endpoint.tls_server_name is not None or is_unix:
-                rsproxy_options.append(
-                    f"{flag}={endpoint.effective_tls_server_name}"
-                )
+    rsproxy_options.extend(_tls_sni_options(profile, env, effective_cli_flags))
 
     for upload in pre_build_uploads:
         rsproxy_options.extend(["--pre_build_uploads", str(upload)])
@@ -372,11 +449,14 @@ def _generate_rsproxy_prefix(
     # Lineage options: Forward parent build and action lineage for Buildminder.
     lineage = related_invocations.ParentLineage.from_environ(env)
     rsproxy_options.extend(lineage.to_proxy_cli_options())
+    rsproxy_options.extend(override_proxy_options)
 
-    yield "--rsproxy_options"
-    yield from rsproxy_options
-    yield from override_proxy_options
-    yield "--"
+    return _format_rsproxy_prefix(
+        fuchsia_dir,
+        rsproxy_options=rsproxy_options,
+        log_dir=log_dir,
+        host_tag=tag,
+    )
 
 
 def _clear_serialized_endpoint_env(
@@ -532,6 +612,58 @@ def _rsproxy_env(
     return env
 
 
+def _local_jobstatus_env(
+    base_env: Mapping[str, str],
+    log_dir: Path | None,
+) -> dict[str, str]:
+    """Curates environment variables for local-only rsproxy JobStatus bridging.
+
+    Blanks out ResultStore and CAS service endpoints and pops RSPROXY_CFG and
+    RS_* auth/TLS overrides so rsproxy only forwards Ninja events to
+    Buildminder via JOBSTATUS_ADDR without running config credential
+    resolution or overriding besproxy's CLI auth flags in child Bazel
+    invocations. Preserves serialized RsProfile metadata (RS_rs_instance,
+    RS_cas_instance, RS_results_url, FX_BUILD_INTERNAL_RS_*) when ResultStore
+    is enabled for Bazel only.
+    """
+    env = dict(base_env)
+    env[_ENV_RS_SERVICE] = ""
+    env[_ENV_CAS_SERVICE] = ""
+    # Default RS_results_url to "" when unset so rsninja.py neither loads
+    # RsProfile from disk nor raises while RSPROXY_FIFO is active. In
+    # resultstore=bazel builds, preserve the serialized RS_results_url so child
+    # Bazel invocations still reconstruct RsProfile (trading off a
+    # RESULTSTORE_PARENT_BUILD_LINK pointing to an un-uploaded Ninja invocation
+    # from rsninja.py so Buildminder retains RESULTSTORE_PARENT_BUILD_ID for
+    # failure folding).
+    env.setdefault(related_invocations.ENV_RESULTS_URL, "")
+    # Pop RSPROXY_CFG (which upstream rsproxy-wrap.sh injects via --cfg when
+    # non-empty) and RS_* auth/TLS overrides so ambient config files or auth
+    # settings do not trigger credential resolution/validation in rsproxy or
+    # override besproxy CLI auth flags in child Bazel invocations.
+    for var in (
+        _ENV_RSPROXY_CFG,
+        _ENV_SERVICE_NO_AUTH,
+        _ENV_USE_APPLICATION_DEFAULT_CREDENTIALS,
+        _ENV_USE_GCE_CREDENTIALS,
+        _ENV_CREDENTIALS_HELPER,
+        _ENV_EXPERIMENTAL_CREDENTIALS_HELPER,
+        _ENV_SERVICE_NO_SECURITY,
+        _ENV_TLS_CA_CERT,
+    ):
+        env.pop(var, None)
+
+    if log_dir is not None:
+        env[_ENV_LOG_DIR] = str(log_dir)
+
+    # Ensure python3 bindir is in PATH for mkfifo and sleep in rsproxy-wrap.sh.
+    py_bindir = str(Path(sys.executable).parent)
+    current_path = env.get("PATH", "")
+    env["PATH"] = f"{py_bindir}:{current_path}" if current_path else py_bindir
+
+    return env
+
+
 def _compose_rsproxy_command(
     command: Sequence[str],
     fuchsia_dir: Path,
@@ -545,9 +677,37 @@ def _compose_rsproxy_command(
     host_tag: str | None = None,
 ) -> _WrappedCommand:
     """Composes the rsproxy wrapper command line and environment."""
-    # If ResultStore is disabled, run the original command directly without rsproxy.
-    if not _is_resultstore_enabled(env):
+    mode = resolve_mode(env)
+
+    # If neither ResultStore uploads nor Buildminder JobStatus egress is active,
+    # run the original command directly without rsproxy.
+    if mode is RsproxyMode.DISABLED:
         return _WrappedCommand(command=list(command), env=dict(env))
+
+    # Setup log dir and subbuild nesting if needed.
+    subbuild_base = _extract_subbuild_base(command)
+    effective_log_dir = log_dir
+    if effective_log_dir is None and _ENV_LOG_DIR in env:
+        effective_log_dir = Path(env[_ENV_LOG_DIR]) / subbuild_base
+
+    if effective_log_dir is not None:
+        effective_log_dir.mkdir(parents=True, exist_ok=True)
+
+    if mode is RsproxyMode.LOCAL_JOBSTATUS:
+        prefix = list(
+            _local_jobstatus_prefix(
+                fuchsia_dir=fuchsia_dir,
+                env=env,
+                log_dir=effective_log_dir,
+                override_proxy_options=override_proxy_options,
+                host_tag=host_tag,
+            )
+        )
+        curated_env = _local_jobstatus_env(
+            base_env=env,
+            log_dir=effective_log_dir,
+        )
+        return _WrappedCommand(command=prefix + list(command), env=curated_env)
 
     profile = rs_profile.load_if_present(fuchsia_dir, env)
     resolved_auth = _resolve_auth_type(
@@ -558,15 +718,6 @@ def _compose_rsproxy_command(
         profile=profile,
     )
     cli_flags = _parse_proxy_cli_flags(override_proxy_options)
-
-    # Setup log dir and subbuild nesting if needed.
-    subbuild_base = _extract_subbuild_base(command)
-    effective_log_dir = log_dir
-    if effective_log_dir is None and _ENV_LOG_DIR in env:
-        effective_log_dir = Path(env[_ENV_LOG_DIR]) / subbuild_base
-
-    if effective_log_dir is not None:
-        effective_log_dir.mkdir(parents=True, exist_ok=True)
 
     prefix = list(
         _generate_rsproxy_prefix(

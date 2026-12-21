@@ -25,7 +25,7 @@ from typing import TextIO
 
 from build.profile import profile_wrap
 from build.rbe import reproxy_wrap
-from build.resultstore import rsproxy_wrap
+from build.resultstore import rs_profile, rsproxy_wrap
 from build.scripts import python_subprocess
 from build.scripts.python_forkserver import forkserver_wrap
 from build.tui import build_tui_wrap
@@ -110,6 +110,20 @@ class Config:
     summarize_failures: bool = False
     verbose: bool = False
     dry_run: bool = False
+
+    @property
+    def needs_buildminder(self) -> bool:
+        """Returns True if buildminder is required (TUI or failure summary)."""
+        return self.tui or self.summarize_failures
+
+    @property
+    def rsproxy_mode(self) -> rsproxy_wrap.RsproxyMode:
+        """Returns the rsproxy execution mode required by this configuration."""
+        if self.enable_resultstore:
+            return rsproxy_wrap.RsproxyMode.RESULTSTORE
+        if self.needs_buildminder:
+            return rsproxy_wrap.RsproxyMode.LOCAL_JOBSTATUS
+        return rsproxy_wrap.RsproxyMode.DISABLED
 
 
 @dataclasses.dataclass(frozen=True)
@@ -236,7 +250,7 @@ class WrapContext:
     @functools.cached_property
     def tui(self) -> FeatureLayer | None:
         """Composes the TUI / buildminder wrapper feature layer."""
-        if not (self.config.tui or self.config.summarize_failures):
+        if not self.config.needs_buildminder:
             return None
 
         tui_log_dir = self.log_dir / _TUI_LOGS_DIR
@@ -385,31 +399,34 @@ class WrapContext:
     @functools.cached_property
     def resultstore(self) -> FeatureLayer | None:
         """Composes the ResultStore rsproxy wrapper feature layer."""
-        # The ResultStore proxy (rsproxy) is required in two scenarios:
-        # 1. Cloud metadata and log uploads are enabled (enable_resultstore=True).
-        # 2. Buildminder is active (via interactive TUI or failure summarization),
-        #    where rsproxy acts as the local event bridge translating ResultStore/Ninja
-        #    events into JobStatus gRPC updates. In this mode, if cloud uploads are
-        #    not requested, we pass --auth-type none to run rsproxy purely locally.
-        if not (
-            self.config.enable_resultstore
-            or self.config.tui
-            or self.config.summarize_failures
-        ):
+        # The ResultStore proxy (rsproxy) runs in two active modes:
+        # 1. RESULTSTORE: Cloud metadata and log uploads are enabled
+        #    (enable_resultstore=True).
+        # 2. LOCAL_JOBSTATUS: Buildminder is active (via interactive TUI or
+        #    failure summarization) without cloud uploads, where rsproxy acts
+        #    as the local event bridge translating Ninja events into JobStatus
+        #    gRPC updates over JOBSTATUS_ADDR. We pass --auth-type none
+        #    (without machine credentials) and export
+        #    FX_INTERNAL_RESULTSTORE_NINJA=0 so ambient RS_rs_service values
+        #    in standalone runs cannot trigger cloud uploads.
+        mode = self.config.rsproxy_mode
+        if mode is rsproxy_wrap.RsproxyMode.DISABLED:
             return None
 
         rsproxy_log_dir = self.log_dir / _RSPROXY_LOGS_DIR
         cmd = python_subprocess.cmd(
             self.source_dir, self.source_dir / _RSPROXY_WRAPPER
         )
-        if self.config.enable_resultstore:
+        rsproxy_env: dict[str, str] = {}
+        if mode is rsproxy_wrap.RsproxyMode.RESULTSTORE:
             if self.config.resultstore_auth_type:
                 cmd.extend(["--auth-type", self.config.resultstore_auth_type])
+            if self.config.use_machine_credentials:
+                cmd.append("--use-machine-credentials")
         else:
             cmd.extend(["--auth-type", "none"])
+            rsproxy_env[rs_profile.ENV_RESULTSTORE_NINJA] = "0"
 
-        if self.config.use_machine_credentials:
-            cmd.append("--use-machine-credentials")
         if self.config.verbose:
             cmd.append("--verbose")
         cmd.extend(["--log-dir", str(rsproxy_log_dir)])
@@ -424,7 +441,7 @@ class WrapContext:
                 self.python_forkserver.post_build_uploads
             )
 
-        if self.config.enable_resultstore:
+        if mode is rsproxy_wrap.RsproxyMode.RESULTSTORE:
             for f in self.config.pre_build_uploads:
                 cmd.extend(["--pre_build_uploads", str(f)])
             for f in all_post_build_uploads:
@@ -435,6 +452,7 @@ class WrapContext:
             name="resultstore",
             prefix=cmd,
             log_dir=rsproxy_log_dir,
+            env=rsproxy_env,
             artifacts=rsproxy_wrap.rsproxy_artifacts(rsproxy_log_dir),
             post_build_uploads=all_post_build_uploads,
         )
