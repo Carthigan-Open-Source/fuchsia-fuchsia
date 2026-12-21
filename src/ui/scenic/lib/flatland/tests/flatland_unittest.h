@@ -905,6 +905,71 @@ class Flatland2Test : public FlatlandTest {
     CullLayersInPlace(&resolved_layers, display_width, display_height);
     return resolved_layers;
   }
+
+  struct SingleLayerTwoImageSession {
+    std::shared_ptr<Flatland> flatland;
+    std::shared_ptr<allocation::Allocator> allocator;
+    TransformId kRoot{1};
+    LayerStackId kStack{1};
+    LayerId kLayer{1};
+    ImageId kImage1{1};
+    ImageId kImage2{2};
+    LayerHandle layer_handle;
+  };
+
+  SingleLayerTwoImageSession CreateSingleLayerTwoImageSession(
+      FlatlandConfig config = FlatlandConfig{}, std::optional<std::string>* error_log = nullptr) {
+    SingleLayerTwoImageSession s;
+    s.flatland = CreateFlatland2(config, error_log);
+    s.allocator = CreateAllocator();
+
+    auto ref_pair = allocation::cpp::BufferCollectionImportExportTokens::New();
+    RegisterBufferCollection(s.allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+    EXPECT_CALL(*mock_image_importer_, ImportImageMock(::testing::_, ::testing::_))
+        .WillRepeatedly([](const auto&, auto) { return fpromise::make_ok_promise(); });
+
+    s.flatland->CreateTransform(s.kRoot);
+    s.flatland->SetRootTransform(s.kRoot);
+    s.flatland->CreateLayerStack(s.kStack);
+    s.flatland->CreateLayer(s.kLayer);
+    s.flatland->SetStackLayers(s.kStack, {s.kLayer});
+    s.flatland->SetTransformContent(s.kRoot, s.kStack);
+
+    fidl::Arena arena;
+    auto img_props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                         .size(fuchsia_math::wire::SizeU{100, 100})
+                         .Build();
+    s.flatland->CreateImage2(s.kImage1, ToWire(ref_pair.DuplicateImportToken()), 0, img_props);
+    s.flatland->CreateImage2(s.kImage2, ToWire(ref_pair.DuplicateImportToken()), 1, img_props);
+    RunLoopUntilIdle();
+
+    s.layer_handle = s.flatland->GetLayerHandleForTest(s.kLayer);
+    return s;
+  }
+
+  template <typename Fn>
+  void ExpectImageLayerInUberStruct(Flatland* flatland, LayerHandle layer_handle,
+                                    bool check_arena_resource, Fn&& check) {
+    auto uber = GetUberStruct(flatland);
+    ASSERT_NE(uber, nullptr);
+    ASSERT_TRUE(uber->layers.contains(layer_handle));
+    ASSERT_TRUE(std::holds_alternative<UberStructLayer::ImageModeProperties>(
+        uber->layers.at(layer_handle).content));
+    const auto& img =
+        std::get<UberStructLayer::ImageModeProperties>(uber->layers.at(layer_handle).content);
+    if (check_arena_resource) {
+      EXPECT_EQ(img.hint_damage_rects.get_allocator().resource(),
+                uber->layers.get_allocator().resource());
+    }
+    check(img);
+  }
+
+  template <typename Fn>
+  void ExpectImageLayerInUberStruct(Flatland* flatland, LayerHandle layer_handle, Fn&& check) {
+    ExpectImageLayerInUberStruct(flatland, layer_handle, /*check_arena_resource=*/false,
+                                 std::forward<Fn>(check));
+  }
 };
 
 }  // namespace flatland

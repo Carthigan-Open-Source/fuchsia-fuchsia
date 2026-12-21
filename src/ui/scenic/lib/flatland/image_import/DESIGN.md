@@ -112,9 +112,16 @@ constraints-oplock revocation eventpair shared by `ImageImporterImpl` and
   `UberStruct`'s no-external-resources rule. The engine reads only atomics and
   once-written results through it, and the frame's `UberStruct` snapshot keeps
   the image alive, so resolved layers borrow raw `ImportedImage*` for the
-  frame. Resolved layers that outlive their snapshot, as in screen capture,
-  stay valid only until the caller yields the main loop, because image cleanup
-  runs only in main-loop tasks.
+  frame. When a resolved layer outlives its `UberStruct` snapshot (as in screen
+  capture), its borrowed `ImportedImage*` pointer stays valid only until the
+  caller yields the main loop, because image cleanup runs only in main-loop
+  tasks. By contrast, after adding per-layer damage hints on
+  `ResolvedLayer::ImageContent`, `hint_damage_rects` spans borrow directly from
+  the live `UberStruct` arena (`UberStruct::resource_`) and have a stricter
+  snapshot lifetime: they are invalidated immediately when the snapshot's
+  `UberStruct` is dropped or replaced synchronously by
+  `UberStructSystem::UpdateInstances()`, `ForceUpdateAllSessions()`, or
+  `RemoveSession()`.
 - **`ImportedCollection`** (one per client buffer collection, shared by the
   importer and each live image of it): the renderer's collection slot, the
   sysmem allocation result, and a count of live images.

@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <memory_resource>
+#include <sstream>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -1324,9 +1325,24 @@ TEST(ResolvedLayerTest, EqualityComparesAllFields) {
   layer2.content = ResolvedLayer::SolidColorContent{.color = {1.f, 1.f, 1.f, 1.f}};
   EXPECT_NE(layer1, layer2);
 
-  // 5. content inner fields (ImageContent image_id and image)
+  // 5. content inner fields (ImageContent: image_id, width, height, image, content_serial,
+  //    hint_damage_rects)
   layer2 = layer1;
   layer2.content = ResolvedLayer::ImageContent{.image_id = display::ImageId(2)};
+  EXPECT_NE(layer1, layer2);
+
+  layer2 = layer1;
+  layer2.content = ResolvedLayer::ImageContent{
+      .image_id = display::ImageId(1),
+      .width = 64,
+  };
+  EXPECT_NE(layer1, layer2);
+
+  layer2 = layer1;
+  layer2.content = ResolvedLayer::ImageContent{
+      .image_id = display::ImageId(1),
+      .height = 64,
+  };
   EXPECT_NE(layer1, layer2);
 
   layer2 = layer1;
@@ -1336,10 +1352,105 @@ TEST(ResolvedLayerTest, EqualityComparesAllFields) {
   };
   EXPECT_NE(layer1, layer2);
 
+  layer2 = layer1;
+  layer2.content = ResolvedLayer::ImageContent{
+      .image_id = display::ImageId(1),
+      .content_serial = 5u,
+  };
+  EXPECT_NE(layer1, layer2);
+
+  const std::array<Rectangle, 1> kDamageA = {
+      Rectangle({.x = 1, .y = 2, .width = 3, .height = 4}),
+  };
+  const std::array<Rectangle, 1> kDamageAEqual = {
+      Rectangle({.x = 1, .y = 2, .width = 3, .height = 4}),
+  };
+  const std::array<Rectangle, 1> kDamageB = {
+      Rectangle({.x = 5, .y = 6, .width = 7, .height = 8}),
+  };
+  const std::array<Rectangle, 2> kDamageLonger = {
+      Rectangle({.x = 1, .y = 2, .width = 3, .height = 4}),
+      Rectangle({.x = 5, .y = 6, .width = 7, .height = 8}),
+  };
+
+  // Different length (empty vs non-empty).
+  layer2 = layer1;
+  layer2.content = ResolvedLayer::ImageContent{
+      .image_id = display::ImageId(1),
+      .hint_damage_rects = kDamageA,
+  };
+  EXPECT_NE(layer1, layer2);
+
+  // Distinct backing arrays with equal elements compare equal; different values or lengths do not.
+  ResolvedLayer layer_with_damage = layer1;
+  layer_with_damage.content = ResolvedLayer::ImageContent{
+      .image_id = display::ImageId(1),
+      .hint_damage_rects = kDamageA,
+  };
+  layer2 = layer_with_damage;
+  layer2.content = ResolvedLayer::ImageContent{
+      .image_id = display::ImageId(1),
+      .hint_damage_rects = kDamageAEqual,
+  };
+  EXPECT_EQ(layer_with_damage, layer2);
+
+  layer2 = layer_with_damage;
+  layer2.content = ResolvedLayer::ImageContent{
+      .image_id = display::ImageId(1),
+      .hint_damage_rects = kDamageB,
+  };
+  EXPECT_NE(layer_with_damage, layer2);
+
+  layer2 = layer_with_damage;
+  layer2.content = ResolvedLayer::ImageContent{
+      .image_id = display::ImageId(1),
+      .hint_damage_rects = kDamageLonger,
+  };
+  EXPECT_NE(layer_with_damage, layer2);
+
   // 6. topology_index
   layer2 = layer1;
   layer2.topology_index = 42;
   EXPECT_NE(layer1, layer2);
+
+  // 7. layer_handle
+  layer2 = layer1;
+  layer2.layer_handle = LayerHandle(1, 2);
+  EXPECT_NE(layer1, layer2);
+}
+
+TEST(ResolvedLayerTest, ImageContentPrintsSerialDamageAndHandle) {
+  ResolvedLayer layer{
+      .content = ResolvedLayer::ImageContent{
+          .image_id = display::ImageId(1),
+          .width = 10,
+          .height = 20,
+          .content_serial = 4u,
+      },
+      .layer_handle = LayerHandle(2, 5),
+  };
+  {
+    std::ostringstream str;
+    str << layer;
+    EXPECT_THAT(str.str(), ::testing::HasSubstr("serial:4"));
+    EXPECT_THAT(str.str(), ::testing::HasSubstr("layer_handle:(L:2:5)"));
+    EXPECT_THAT(str.str(), ::testing::Not(::testing::HasSubstr("hint_damage_rects")));
+  }
+
+  const std::array<Rectangle, 2> kDamage = {
+      Rectangle({.x = 1, .y = 2, .width = 3, .height = 4}),
+      Rectangle({.x = 5, .y = 6, .width = 7, .height = 8}),
+  };
+  std::get<ResolvedLayer::ImageContent>(layer.content).hint_damage_rects = kDamage;
+  {
+    std::ostringstream str;
+    str << layer;
+    EXPECT_THAT(
+        str.str(),
+        ::testing::HasSubstr(
+            "hint_damage_rects:[{x=1, y=2, width=3, height=4}, {x=5, y=6, width=7, height=8}]"));
+    EXPECT_THAT(str.str(), ::testing::HasSubstr("layer_handle:(L:2:5)"));
+  }
 }
 
 // The layer stage reads transform state only from its `ResolvedLayerStack` entries
@@ -2075,6 +2186,64 @@ TEST(GlobalResolvedLayersTest, PropagatesImportedImagePointer) {
   ASSERT_EQ(layers.size(), 1u);
   ASSERT_TRUE(std::holds_alternative<ResolvedLayer::ImageContent>(layers[0].content));
   EXPECT_EQ(std::get<ResolvedLayer::ImageContent>(layers[0].content).image, imported.get());
+}
+
+TEST(GlobalResolvedLayersTest, PropagatesContentSerialDamageRectsAndLayerHandle) {
+  const TransformHandle kRoot = {1, 0};
+  GlobalTopologyData topology;
+  topology.topology_vector = {kRoot};
+  topology.parent_indices = {0};
+
+  auto uber_struct = std::make_shared<UberStruct>();
+  uber_struct->local_topology = {{kRoot, 0}};
+  const LayerHandle kImageLayer(1, 10);
+  const LayerHandle kSolidLayer(1, 20);
+  uber_struct->layer_stacks[kRoot].push_back(kImageLayer);
+  uber_struct->layer_stacks[kRoot].push_back(kSolidLayer);
+
+  const Rectangle kDamage1({.x = 4, .y = 8, .width = 16, .height = 24});
+  const Rectangle kDamage2({.x = 32, .y = 40, .width = 12, .height = 12});
+  std::pmr::vector<Rectangle> damage_rects({kDamage1, kDamage2}, uber_struct->resource());
+
+  uber_struct->layers.emplace(
+      kImageLayer,
+      UberStructLayer{
+          .content = UberStructLayer::ImageModeProperties{
+              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 64.f, .height = 64.f}),
+              .transform = RotateFlip::kIdentity(),
+              .image_id = display::ImageId(42),
+              .image_width = 64,
+              .image_height = 64,
+              .content_serial = 7u,
+              .hint_damage_rects = std::move(damage_rects),
+          },
+          .common = {
+              .display_rect = Rectangle({.x = 0, .y = 0, .width = 64, .height = 64}),
+          },
+      });
+  uber_struct->layers.emplace(
+      kSolidLayer, UberStructLayer{
+                       .content = UberStructLayer::SolidColorModeProperties{
+                           .color = {0.25f, 0.5f, 0.75f, 1.f},
+                       },
+                       .common = {
+                           .display_rect = Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+                       },
+                   });
+  UberStruct::InstanceMap snapshot{{1, uber_struct}};
+
+  const auto layers =
+      ComputeGlobalResolvedLayers(topology, snapshot, {glm::mat3(1.f)}, {kUnclippedRegion});
+  ASSERT_EQ(layers.size(), 2u);
+
+  EXPECT_EQ(layers[0].layer_handle, kImageLayer);
+  ASSERT_TRUE(std::holds_alternative<ResolvedLayer::ImageContent>(layers[0].content));
+  const auto& image = std::get<ResolvedLayer::ImageContent>(layers[0].content);
+  EXPECT_EQ(image.content_serial, 7u);
+  EXPECT_THAT(image.hint_damage_rects, ::testing::ElementsAre(kDamage1, kDamage2));
+
+  EXPECT_EQ(layers[1].layer_handle, kSolidLayer);
+  EXPECT_TRUE(std::holds_alternative<ResolvedLayer::SolidColorContent>(layers[1].content));
 }
 
 TEST(GlobalResolvedLayersTest, FailedOrReleasedImageLayerDoesNotCullUnderlyingLayer) {

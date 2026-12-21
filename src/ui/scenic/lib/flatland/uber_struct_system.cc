@@ -177,8 +177,19 @@ std::ostream& operator<<(std::ostream& out, const Indenter& indenter) {
 }  // namespace
 
 std::ostream& operator<<(std::ostream& out, const UberStructLayer::ImageModeProperties& image) {
-  return out << "image: id=" << image.image_id << " sample_rect=" << image.sample_rect
-             << " transform=" << image.transform;
+  out << "image: id=" << image.image_id << " sample_rect=" << image.sample_rect
+      << " transform=" << image.transform << " content_serial=" << image.content_serial;
+  if (!image.hint_damage_rects.empty()) {
+    out << " hint_damage_rects=[";
+    for (size_t i = 0; i < image.hint_damage_rects.size(); ++i) {
+      if (i > 0) {
+        out << ", ";
+      }
+      out << image.hint_damage_rects[i];
+    }
+    out << "]";
+  }
+  return out;
 }
 
 std::ostream& operator<<(std::ostream& out,

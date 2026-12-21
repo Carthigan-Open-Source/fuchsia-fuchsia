@@ -8,8 +8,10 @@
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <array>
 #include <optional>
+#include <span>
 #include <variant>
 
 #include "src/ui/scenic/lib/allocation/id.h"
@@ -134,6 +136,11 @@ class HitRegion {
       fuchsia_ui_composition::HitTestInteraction::kDefault;
 };
 
+// Returns true iff `rects` is the Flatland2 no-damage sentinel `[{0, 0, 0, 0}]`.
+inline bool IsNoDamageSentinel(std::span<const types::Rectangle> rects) {
+  return rects.size() == 1 && rects[0] == types::Rectangle();
+}
+
 // Layer instance resolved from the global Flatland scene graph.
 struct ResolvedLayer {
   // Reference to a sysmem image bound to a layer.
@@ -145,7 +152,23 @@ struct ResolvedLayer {
     // frame; null only when `DisplayCompositor` synthesizes a `ResolvedLayer`
     // for its GPU render target (image_import/DESIGN.md#ownership).
     ImportedImage* image = nullptr;
-    bool operator==(const ImageContent&) const = default;
+    // Monotonic counter scoped per `LayerObject` / `LayerHandle` (not globally unique).
+    // Consumer contract: unchanged `content_serial` means static regardless of
+    // `hint_damage_rects`; `content_serial == prev + 1` means apply `hint_damage_rects`;
+    // `content_serial > prev + 1` (e.g., skipped or squashed frames) means `hint_damage_rects`
+    // covers only the last update and consumers must fall back to full damage.
+    uint64_t content_serial = 0;
+    // Borrowed directly from the originating `UberStruct` snapshot and valid only while that
+    // snapshot stays alive (stricter than `image`, which outlives a dropped snapshot until the
+    // main loop yields). Rectangles are in untransformed, unclipped source-image (texel)
+    // coordinates; empty means full `geometry.src` damaged, and single `{0, 0, 0, 0}` means
+    // unchanged.
+    std::span<const types::Rectangle> hint_damage_rects;
+    bool operator==(const ImageContent& other) const {
+      return image_id == other.image_id && width == other.width && height == other.height &&
+             image == other.image && content_serial == other.content_serial &&
+             std::ranges::equal(hint_damage_rects, other.hint_damage_rects);
+    }
   };
 
   // A solid-color fill.  `color` is premultiplied, unlike the straight RGBA
@@ -175,8 +198,14 @@ struct ResolvedLayer {
   static constexpr int32_t kInvalidTopologyIndex = -1;
 
   // Index of the Transform node in the global topology vector that produced this layer.
-  // Used for debug dumps and (eventually, maybe) cross-frame layer identity tracking.
+  // Used for debug dumps.
   int32_t topology_index = kInvalidTopologyIndex;
+
+  // Identifies the originating `UberStructLayer` across frames. Not unique within a single frame
+  // when a layer, stack, or viewport appears multiple times in the global topology, so consumers
+  // must handle duplicate handles and must not mutate per-handle serial state mid-pass. Default
+  // `LayerHandle()` (`0:0`) denotes an unset or synthesized layer.
+  LayerHandle layer_handle;
 
   bool operator==(const ResolvedLayer&) const = default;
 };
