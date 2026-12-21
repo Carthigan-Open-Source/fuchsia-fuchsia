@@ -875,48 +875,51 @@ void AllDriversElement::CompleteSuspend(const std::shared_ptr<ModifyDependencies
   if (state->final_result.is_ok()) {
     if (auto it = suspended_sessions_.find(target_node.get()); it != suspended_sessions_.end()) {
       auto& session = it->second;
-      session->wait = std::make_unique<async::WaitOnce>(
-          session->token.get(), ZX_EVENTPAIR_PEER_CLOSED | ZX_EVENTPAIR_SIGNALED);
-      async::WaitOnce* wait_ptr = session->wait.get();
+      zx_status_t status = ZX_ERR_BAD_HANDLE;
+      if (session->token.is_valid()) {
+        session->wait = std::make_unique<async::WaitOnce>(
+            session->token.get(), ZX_EVENTPAIR_PEER_CLOSED | ZX_EVENTPAIR_SIGNALED);
+        async::WaitOnce* wait_ptr = session->wait.get();
 
-      zx_status_t status = wait_ptr->Begin(
-          dispatcher_, [weak_self = weak_from_this(), weak_target_node = state->target_node](
-                           async_dispatcher_t* dispatcher, async::WaitOnce* wait,
-                           zx_status_t status, const zx_packet_signal_t* signal) {
-            // If the wait completed with an error status (typically ZX_ERR_CANCELED), do not
-            // resume the driver subtree. ZX_ERR_CANCELED occurs when:
-            // 1. Driver Manager or the async dispatcher is shutting down / being destroyed.
-            //    Initiating new asynchronous Power Broker FIDL calls during shutdown can hang
-            //    or interfere with clean system teardown, and power elements will be torn down
-            //    regardless.
-            // 2. The node is unbinding or being stopped while suspended (e.g. in
-            //    OnNodeUnbinding()), which erased the session and destroyed the wait.
-            //    Attempting to resume here would improperly re-add power dependencies
-            //    to an unbinding driver.
-            if (status != ZX_OK) {
-              if (auto target = weak_target_node.lock()) {
-                fdf_log::error("Wait on suspend token failed for node '{}': {}", target->name(),
-                               zx_status_get_string(status));
+        status = wait_ptr->Begin(
+            dispatcher_, [weak_self = weak_from_this(), weak_target_node = state->target_node](
+                             async_dispatcher_t* dispatcher, async::WaitOnce* wait,
+                             zx_status_t status, const zx_packet_signal_t* signal) {
+              // If the wait completed with an error status (typically ZX_ERR_CANCELED), do not
+              // resume the driver subtree. ZX_ERR_CANCELED occurs when:
+              // 1. Driver Manager or the async dispatcher is shutting down / being destroyed.
+              //    Initiating new asynchronous Power Broker FIDL calls during shutdown can hang
+              //    or interfere with clean system teardown, and power elements will be torn down
+              //    regardless.
+              // 2. The node is unbinding or being stopped while suspended (e.g. in
+              //    OnNodeUnbinding()), which erased the session and destroyed the wait.
+              //    Attempting to resume here would improperly re-add power dependencies
+              //    to an unbinding driver.
+              if (status != ZX_OK) {
+                if (auto target = weak_target_node.lock()) {
+                  fdf_log::error("Wait on suspend token failed for node '{}': {}", target->name(),
+                                 zx_status_get_string(status));
+                }
+                return;
               }
-              return;
-            }
-            auto self = weak_self.lock();
-            if (!self) {
-              if (auto target = weak_target_node.lock()) {
-                fdf_log::error(
-                    "AllDriversElement destroyed while waiting on suspend token for node '{}'",
-                    target->name());
+              auto self = weak_self.lock();
+              if (!self) {
+                if (auto target = weak_target_node.lock()) {
+                  fdf_log::error(
+                      "AllDriversElement destroyed while waiting on suspend token for node '{}'",
+                      target->name());
+                }
+                return;
               }
-              return;
-            }
-            auto target = weak_target_node.lock();
-            if (!target) {
-              return;
-            }
-            fdf_log::info("Suspend token dropped for node '{}'; resuming driver subtree",
-                          target->name());
-            self->Resume(target);
-          });
+              auto target = weak_target_node.lock();
+              if (!target) {
+                return;
+              }
+              fdf_log::info("Suspend token dropped for node '{}'; resuming driver subtree",
+                            target->name());
+              self->Resume(target);
+            });
+      }
       if (status == ZX_OK) {
         state->cb(zx::ok());
         return;

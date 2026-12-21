@@ -19,6 +19,8 @@
 #include <lib/fidl/cpp/wire/transaction.h>
 #include <lib/svc/dir.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/zx/vmo.h>
+#include <zircon/rights.h>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <ddktl/device.h>
@@ -33,6 +35,8 @@ using namespace fuchsia_driver_framework;
 }
 namespace fio = fuchsia_io;
 namespace frunner = fuchsia_component_runner;
+
+namespace {
 
 class DeviceTest : public ::testing::Test {
  public:
@@ -828,16 +832,21 @@ TEST_F(DeviceTest, AddDeviceFailureDoesNotRelease) {
       },
   };
 
-  // Add a child device but make it fail by passing an invalid inspect VMO.
-  // We use a non-zero invalid handle to trigger `duplicate()` failure.
+  // Add a child device but make it fail by passing an inspect VMO without
+  // ZX_RIGHT_DUPLICATE so `PublishInspect()` fails `duplicate()` cleanly.
+  zx::vmo inspect_vmo;
+  ASSERT_EQ(ZX_OK, zx::vmo::create(zx_system_get_page_size(), 0, &inspect_vmo));
+  zx::vmo non_duplicable_vmo;
+  ASSERT_EQ(ZX_OK, inspect_vmo.replace(ZX_RIGHT_READ, &non_duplicable_vmo));
+
   device_add_args_t args{
       .name = "child",
       .ctx = &context,
       .ops = &child_ops,
-      .inspect_vmo = 0xDEADBEEF,  // Invalid handle, but not ZX_HANDLE_INVALID
+      .inspect_vmo = non_duplicable_vmo.release(),
   };
   zx_device_t* child = nullptr;
-  ASSERT_NE(ZX_OK, parent.Add(&args, &child));
+  ASSERT_EQ(ZX_ERR_ACCESS_DENIED, parent.Add(&args, &child));
   EXPECT_EQ(nullptr, child);
 
   // Run loop to ensure any pending tasks are run.
@@ -846,3 +855,12 @@ TEST_F(DeviceTest, AddDeviceFailureDoesNotRelease) {
   // Release should NOT have been called because `Device::Add()` failed.
   EXPECT_FALSE(context.release_called);
 }
+
+TEST_F(DeviceTest, PublishInspectInvalidVmo) {
+  zx_protocol_device_t ops{};
+  compat::Device device(compat::kDefaultDevice, &ops, nullptr, std::nullopt, logger(),
+                        dispatcher());
+  EXPECT_EQ(ZX_ERR_BAD_HANDLE, device.PublishInspect(zx::vmo()));
+}
+
+}  // namespace
