@@ -181,9 +181,9 @@ impl FileSystemOps for DevPtsFs {
 
 impl DevPtsFs {
     fn pty_creds_for(&self, current_task: &CurrentTask) -> FsCred {
-        let creds = current_task.current_creds();
-        let uid = self.uid.unwrap_or_else(|| creds.uid);
-        let gid = self.gid.unwrap_or_else(|| creds.gid);
+        let creds = current_task.current_fscred();
+        let uid = self.uid.unwrap_or(creds.uid);
+        let gid = self.gid.unwrap_or(creds.gid);
         FsCred { uid, gid }
     }
 }

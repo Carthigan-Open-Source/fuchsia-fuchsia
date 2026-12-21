@@ -5,16 +5,22 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <termios.h>
+#include <unistd.h>
 
 #include <string>
+#include <utility>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -684,6 +690,172 @@ TEST_F(Pty, NewInstance) {
 
     ASSERT_EQ(0, stat(pts2_0_path.c_str(), &stat_buf));
   });
+}
+
+class DevPtsCredsTest : public testing::Test {
+ protected:
+  struct MountedDevPts {
+    // Declared so destruction closes dir_fd before unmounting, and unmounts
+    // before removing mount_point.
+    test_helper::ScopedTempDir mount_point;
+    test_helper::ScopedMount mount;
+    fbl::unique_fd dir_fd;
+
+    const std::string& path() const { return mount_point.path(); }
+    int fd() const { return dir_fd.get(); }
+  };
+
+  void SetUp() override {
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin());
+    SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids());
+  }
+
+  static void MountDevPts(MountedDevPts* out, const char* options = "newinstance,ptmxmode=0666") {
+    ASSERT_NE(out, nullptr);
+    out->mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount("devpts", out->mount_point.path(), "devpts", 0, options));
+    out->dir_fd.reset(open(out->mount_point.path().c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(out->dir_fd.get(), SyscallSucceeds());
+  }
+
+  static void OpenMainAndStatReplica(int dir_fd, fbl::unique_fd* main_fd_out,
+                                     std::string* replica_name_out, struct stat* stat_out) {
+    fbl::unique_fd main_fd(openat(dir_fd, "ptmx", O_RDWR | O_NOCTTY));
+    ASSERT_THAT(main_fd.get(), SyscallSucceeds());
+
+    int pty_id = -1;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+    std::string replica_name = std::to_string(pty_id);
+    ASSERT_THAT(fstatat(dir_fd, replica_name.c_str(), stat_out, 0), SyscallSucceeds());
+
+    *main_fd_out = std::move(main_fd);
+    *replica_name_out = std::move(replica_name);
+  }
+
+  static void StatNewReplica(int dir_fd, struct stat* stat_out) {
+    fbl::unique_fd main_fd;
+    std::string replica_name;
+    OpenMainAndStatReplica(dir_fd, &main_fd, &replica_name, stat_out);
+  }
+};
+
+// Verifies that a root caller creates a 0:0, mode 0600 replica.
+TEST_F(DevPtsCredsTest, RootCreatesRootOwnedReplica) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_TRUE(S_ISCHR(st.st_mode));
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 0u);
+    EXPECT_EQ(st.st_mode & 07777u, 0600u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that explicit uid= and gid= mount options override task fsuid and
+// fsgid, while unset options fall back to fsuid or fsgid.
+TEST_F(DevPtsCredsTest, ExplicitUidGidMountOptionsOverrideCreds) {
+  constexpr uid_t kFsUid = 2000;
+  constexpr gid_t kFsGid = 2001;
+  constexpr uid_t kMountUid = 1234;
+  constexpr gid_t kMountGid = 5678;
+  struct MountCase {
+    const char* options;
+    uid_t expected_uid;
+    gid_t expected_gid;
+  };
+  constexpr MountCase kCases[] = {
+      {
+          .options = "newinstance,ptmxmode=0666,uid=1234,gid=5678",
+          .expected_uid = kMountUid,
+          .expected_gid = kMountGid,
+      },
+      {
+          .options = "newinstance,ptmxmode=0666,uid=1234",
+          .expected_uid = kMountUid,
+          .expected_gid = kFsGid,
+      },
+      {
+          .options = "newinstance,ptmxmode=0666,gid=5678",
+          .expected_uid = kFsUid,
+          .expected_gid = kMountGid,
+      },
+  };
+
+  for (const auto& tc : kCases) {
+    SCOPED_TRACE(tc.options);
+    MountedDevPts pts;
+    ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts, tc.options));
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+      ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+      ASSERT_EQ(setfsgid(kFsGid), 0);
+      ASSERT_EQ(setfsgid(-1), static_cast<int>(kFsGid));
+      ASSERT_EQ(setfsuid(kFsUid), 0);
+      ASSERT_EQ(setfsuid(-1), static_cast<int>(kFsUid));
+
+      struct stat st = {};
+      ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+      EXPECT_EQ(st.st_uid, tc.expected_uid);
+      EXPECT_EQ(st.st_gid, tc.expected_gid);
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+// Verifies that a privileged caller with non-root real IDs and root filesystem
+// IDs creates a replica owned by fsuid:fsgid (0:0), not ruid:rgid (1000:1001).
+TEST_F(DevPtsCredsTest, ReplicaOwnerUsesFsuidNotRuidWhenPrivileged) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(1001, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(1000, 0, 0), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResGid(1001, 0, 0));
+    ASSERT_TRUE(test_helper::CheckResUid(1000, 0, 0));
+    ASSERT_EQ(setfsgid(-1), 0);
+    ASSERT_EQ(setfsuid(-1), 0);
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 0u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that a root caller with non-root fsuid/fsgid creates a replica owned
+// by fsuid:fsgid (2000:2001), not 0:0.
+TEST_F(DevPtsCredsTest, ReplicaOwnerUsesSetfsuidWhenRoot) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+    ASSERT_EQ(setfsgid(2001), 0);
+    ASSERT_EQ(setfsgid(-1), 2001);
+    ASSERT_EQ(setfsuid(2000), 0);
+    ASSERT_EQ(setfsuid(-1), 2000);
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_EQ(st.st_uid, 2000u);
+    EXPECT_EQ(st.st_gid, 2001u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_F(Pty, SessionLeaderExitSendsSighup) {
