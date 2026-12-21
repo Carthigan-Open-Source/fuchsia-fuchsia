@@ -34,7 +34,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("fastrpc") {
   sources = [
-    "dma_heap.rs",
     "fastrpc.rs",
     "lib.rs",
   ]
@@ -52,6 +51,7 @@ rustc_library("fastrpc") {
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-component",
     "//src/starnix/kernel/core",
+    "//src/starnix/kernel/dma_heap",
     "//src/starnix/lib/linux_uapi",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_sync",
@@ -65,7 +65,6 @@ rustc_library("fastrpc") {
 
 rustc_test("fastrpc_test") {
   sources = [
-    "dma_heap.rs",
     "fastrpc.rs",
     "lib.rs",
   ]
@@ -77,6 +76,7 @@ rustc_test("fastrpc_test") {
            "//src/lib/fidl/rust/fidl",
            "//src/lib/fuchsia-component",
            "//src/starnix/kernel/core",
+           "//src/starnix/kernel/dma_heap",
            "//src/starnix/lib/linux_uapi",
            "//src/starnix/lib/starnix_logging",
            "//src/starnix/lib/starnix_sync",
@@ -85,7 +85,12 @@ rustc_test("fastrpc_test") {
            "//src/starnix/lib/starnix_uapi",
            "//third_party/rust_crates:bitfield",
            "//third_party/rust_crates:bstr",
-         ] + [ "//src/lib/fuchsia" ]
+         ] +
+         [
+           "//src/lib/fuchsia",
+           "//src/lib/fuchsia-async",
+           "//third_party/rust_crates:futures",
+         ]
   output_name = "starnix_modules_fastrpc_lib_test"
   exclude_toolchain_tags = [
     "asan",
