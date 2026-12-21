@@ -1018,6 +1018,43 @@ mod tests {
     #[test_case(Transport::Socket ; "socket")]
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
+    fn get_request_bodyless_ok_with_srm_enabled_success(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ true);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let req_headers = HeaderSet::from_headers(vec![
+            Header::name("listing"),
+            SingleResponseMode::Enable.into(),
+        ])
+        .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_get_final(req_headers));
+
+        let response_headers = HeaderSet::from_header(Header::Count(42));
+        test_app.set_get_response(GetResponse::headers_only(response_headers));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let expectation = |response: ResponsePacket| {
+            assert_eq!(*response.code(), ResponseCode::Ok);
+            let headers = response.headers();
+            assert_eq!(
+                headers.get(&HeaderIdentifier::SingleResponseMode),
+                Some(&Header::SingleResponseMode(SingleResponseMode::Enable))
+            );
+            assert_eq!(headers.get(&HeaderIdentifier::Count), Some(&Header::Count(42)));
+            assert!(!headers.contains_header(&HeaderIdentifier::Body));
+            assert!(!headers.contains_header(&HeaderIdentifier::EndOfBody));
+        };
+        expect_response(&mut exec, &mut remote, expectation, OpCode::GetFinal);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
     fn get_request_rejected_by_app_success(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
         let (mut obex_server, _test_app, mut remote) =
