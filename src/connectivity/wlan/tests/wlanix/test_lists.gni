@@ -44,8 +44,10 @@ wlanix_tests_for_postsubmit =
 # FYI don't cause any alerting if they break, so having the test here doesn't
 # provide much of a safety net. Consider moving it to one of the blocking groups
 # above.
-wlanix_tests_for_fyi =
-    [ "//src/connectivity/wlan/tests/wlanix:sched_scan_test" ]
+wlanix_tests_for_fyi = [
+  "//src/connectivity/wlan/tests/wlanix:sched_scan_test",
+  "//src/connectivity/wlan/tests/wlanix:wake_on_wlan_test",
+]
 
 # These tests don't cause alerting if they break, and are configured to
 # upload performance data to fuchsiaperf via Catapult.
