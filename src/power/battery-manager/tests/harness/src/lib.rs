@@ -23,4 +23,7 @@ pub use realm::{
     setup_realm_with_charger_and_wake_alarms, setup_realm_with_config,
     setup_realm_with_wake_alarms,
 };
-pub use wait::{wait_for_battery_info, wait_for_inspect_match, wait_for_matching_battery_info};
+pub use wait::{
+    expect_no_lease_event, wait_for_battery_info, wait_for_inspect_match,
+    wait_for_matching_battery_info,
+};

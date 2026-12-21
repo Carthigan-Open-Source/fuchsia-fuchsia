@@ -2,16 +2,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Helpers that wait for battery-manager's `BatteryInfo` updates and Inspect data.
+//! Helpers that wait for battery-manager's `BatteryInfo` updates, Inspect data and wake lease
+//! events.
 
+use crate::fake_sag::LeaseEvent;
 use anyhow::{Result, anyhow};
 use diagnostics_assertions::TreeAssertion;
 use diagnostics_reader::ArchiveReader;
 use fidl_fuchsia_power_battery as fpower;
 use fuchsia_async as fasync;
-use futures::StreamExt as _;
+use futures::future::Either;
+use futures::{Stream, StreamExt as _};
 
 const INSPECT_POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(100);
+/// How long [`expect_no_lease_event`] waits for a wake lease event that should not come.
+const NO_LEASE_EVENT_WAIT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(500);
 /// Polls between logs of the latest Inspect mismatch, so that a hung test shows why.
 const INSPECT_POLLS_PER_LOG: usize = 50;
 
@@ -70,5 +75,25 @@ pub async fn wait_for_inspect_match(moniker: &str, assertion: &TreeAssertion) ->
         // Inspect has no change notification, so poll.
         let next_poll = fasync::MonotonicInstant::after(INSPECT_POLL_INTERVAL);
         fasync::Timer::new(next_poll).await; // allow-test-timer
+    }
+}
+
+/// Asserts that `lease_events` yields no wake lease event for `NO_LEASE_EVENT_WAIT` of real
+/// time, and panics with the event if it yields one.
+///
+/// Use it where battery-manager must not act on something, such as on a timer that is paused: an
+/// action that is not taken leaves nothing to wait for, so the test has to give battery-manager
+/// time to take it. The assertion cannot fail while no wake lease is taken or dropped. It misses
+/// an event that comes later than the wait.
+///
+/// Also panics if `lease_events` has ended. The fake System Activity Governor that reports the
+/// events is then gone, so a wait without events would show nothing.
+pub async fn expect_no_lease_event(lease_events: &mut (impl Stream<Item = LeaseEvent> + Unpin)) {
+    let deadline = fasync::MonotonicInstant::after(NO_LEASE_EVENT_WAIT);
+    let wait = std::pin::pin!(fasync::Timer::new(deadline)); // allow-test-timer
+    match futures::future::select(lease_events.next(), wait).await {
+        Either::Left((Some(event), _)) => panic!("Unexpected wake lease event: {event:?}"),
+        Either::Left((None, _)) => panic!("Wake lease event stream ended unexpectedly"),
+        Either::Right(_) => {}
     }
 }

@@ -1382,11 +1382,17 @@ impl Cache {
 
     /// Pauses battery-manager's internal sample timer while the system is suspended. Only the
     /// battery topic has one.
+    ///
+    /// The timer runs on the boot clock, so it comes due during a suspend that lasts longer than
+    /// its interval. Unpaused, it would fire when the system resumes, next to the poll that
+    /// battery-manager makes on resume: two reads of the battery at the same moment, each
+    /// under its own wake lease.
     pub(crate) fn before_suspend(&self) {
         self.battery.borrow_mut().set_suspended(true);
     }
 
-    /// Resumes battery-manager's internal sample timer after the system resumes.
+    /// Resumes battery-manager's internal sample timer after the system resumes. The interval
+    /// starts again from the resume, which is when the resume poll reads the battery.
     pub(crate) fn after_resume(&self) {
         self.battery.borrow_mut().set_suspended(false);
     }

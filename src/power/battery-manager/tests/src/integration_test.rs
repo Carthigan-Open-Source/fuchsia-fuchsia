@@ -8,8 +8,8 @@ mod fake_telemetry_governor_votes;
 use anyhow::Result;
 use battery_manager_test_harness::{
     DEFAULT_CHARGER_MAX_CURRENT_UA, DEFAULT_CHARGER_MAX_VOLTAGE_UV, FakeCharger, FidlRouteMode,
-    LeaseEvent, battery_manager_moniker, setup_realm, setup_realm_with_charger,
-    setup_realm_with_charger_and_wake_alarms, setup_realm_with_config,
+    LeaseEvent, battery_manager_moniker, expect_no_lease_event, setup_realm,
+    setup_realm_with_charger, setup_realm_with_charger_and_wake_alarms, setup_realm_with_config,
     setup_realm_with_wake_alarms, wait_for_battery_info, wait_for_inspect_match,
     wait_for_matching_battery_info,
 };
@@ -1996,6 +1996,10 @@ async fn cached_battery_info(
 /// battery on `SuspendBlocker::AfterResume` while holding a `"battery_manager_resume"` wake lease
 /// (dropping it when nothing user-visible changed and forwarding it to `BatteryInfoWatcher` when
 /// a user-visible field changed).
+///
+/// The pause is tested because the timer comes due during a suspend that lasts longer than its
+/// interval. Without the pause it would fire on resume next to the resume poll, and the battery
+/// would be read twice at the same moment.
 #[fuchsia::test]
 async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
     let (alarm_tx, mut alarm_rx) = mpsc::unbounded();
@@ -2120,7 +2124,11 @@ async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
     assert_eq!(lease_events.next().await, Some(LeaseEvent::Dropped(SAMPLE_LEASE_NAME.to_string())));
 
     // 3. Suspend the system (`BeforeSuspend`). Advancing the clock by 100s (> 47s) while
-    //    suspended must NOT trigger a software timer poll.
+    //    suspended must NOT trigger a software timer poll. A poll would take a
+    //    `"battery_manager_sample"` wake lease and then store the new voltage, so no wake lease
+    //    event may follow the advance, and the stored voltage must be the old one. The wake
+    //    lease is checked first: a poll that has started has not stored the voltage yet, so the
+    //    voltage check alone passes even if the timer wrongly runs.
     suspend_blocker.before_suspend().await?;
     const RESUMED_VOLTAGE_MV: u32 = 3400;
     control
@@ -2135,6 +2143,7 @@ async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
         ))
         .await?
         .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
+    expect_no_lease_event(&mut lease_events).await;
     assert_eq!(
         cached_battery_info(&battery_mgr).await?.present_voltage_mv,
         Some(SAMPLED_VOLTAGE_MV),
