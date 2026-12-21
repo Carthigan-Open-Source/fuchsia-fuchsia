@@ -9,6 +9,8 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
 
+#include <limits>
+
 #include <fbl/alloc_checker.h>
 #include <fbl/ref_ptr.h>
 
@@ -127,7 +129,10 @@ zx::result<std::unique_ptr<BcacheMapper>> CreateBcacheMapper(
 
 Bcache::Bcache(std::unique_ptr<block_client::BlockDevice> device, uint64_t max_blocks,
                block_t block_size)
-    : max_blocks_(max_blocks), block_size_(block_size), device_(std::move(device)) {
+    : max_blocks_(max_blocks),
+      max_volume_blocks_(max_blocks),
+      block_size_(block_size),
+      device_(std::move(device)) {
   fuchsia_storage_block::wire::VolumeManagerInfo manager_info;
   fuchsia_storage_block::wire::VolumeInfo volume_info;
   use_fvm_ = device_->VolumeGetInfo(&manager_info, &volume_info) == ZX_OK;
@@ -135,10 +140,21 @@ Bcache::Bcache(std::unique_ptr<block_client::BlockDevice> device, uint64_t max_b
     size_t free = manager_info.slice_count - manager_info.assigned_slice_count;
     max_slice_count_ =
         std::min(free + volume_info.partition_slice_count, manager_info.maximum_slice_count);
+    size_t volume_slice_ceiling = manager_info.maximum_slice_count;
     if (volume_info.slice_limit) {
       max_slice_count_ = std::min(volume_info.slice_limit, max_slice_count_);
+      volume_slice_ceiling = std::min(volume_info.slice_limit, volume_slice_ceiling);
     }
     slice_size_ = manager_info.slice_size;
+    if (slice_size_ >= kBlockSize && slice_size_ % kBlockSize == 0) {
+      const uint64_t ceiling =
+          safemath::CheckMul<uint64_t>(volume_slice_ceiling, slice_size_ / kBlockSize)
+              .ValueOrDefault(std::numeric_limits<uint64_t>::max());
+      max_volume_blocks_ = std::max(max_blocks_, ceiling);
+    } else if (slice_size_ > 0 && kBlockSize % slice_size_ == 0) {
+      max_volume_blocks_ =
+          std::max(max_blocks_, uint64_t{volume_slice_ceiling} / (kBlockSize / slice_size_));
+    }
     current_slice_count_ = volume_info.partition_slice_count;
     FX_LOGS(INFO) << "bcache has been created: " << max_blocks_ << " blocks(" << block_size_
                   << "B), " << current_slice_count_ << "/" << max_slice_count_ << " slices("
