@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
@@ -24,16 +25,24 @@ pub(crate) struct InspectOffloadWorker {
 impl InspectOffloadWorker {
     /// Runs `f` as a job and returns its result.
     ///
-    /// If the returned future is dropped while the job is queued, the job does not run `f`. A job
-    /// that has started `f` finishes it.
+    /// Dropping the returned future cancels a job that has not started yet. The canceled job
+    /// never runs `f`. Instead, `f` and everything it captured are freed right away, on the
+    /// thread that dropped the future. The job itself stays in the queue as an empty entry until
+    /// the worker's thread reaches it. A job that has started `f` finishes it.
     async fn run<T, F>(&self, f: F) -> T
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
         let (sender, receiver) = oneshot::channel();
+        // The future owns the slot with `f`, and the job has a weak reference to it, from which
+        // it takes `f` when it starts. Dropping the future therefore drops `f`, and what `f`
+        // captured, while the job is still queued.
+        let slot = Arc::new(Mutex::new(Some(f)));
+        let job_slot = Arc::downgrade(&slot);
         let job: OffloadJob = Box::new(move || {
-            if !sender.is_canceled() {
+            let f = job_slot.upgrade().and_then(|slot| slot.lock().take());
+            if let Some(f) = f {
                 let _ = sender.send(f());
             }
         });
@@ -131,7 +140,7 @@ pub(crate) mod tests {
     }
 
     #[fuchsia::test]
-    fn job_does_not_run_when_caller_is_dropped() {
+    fn closure_is_dropped_and_does_not_run_when_caller_is_dropped() {
         let mut executor = fasync::TestExecutor::new();
         let (worker, jobs) = InspectOffloadWorker::manual();
         let ran = Arc::new(AtomicBool::new(false));
@@ -142,7 +151,10 @@ pub(crate) mod tests {
         assert!(executor.run_until_stalled(&mut caller).is_pending());
         let job = jobs.try_recv().expect("job queued");
 
+        // When the caller is dropped it takes `f` with it, and with `f` the clone of `ran` that
+        // `f` captured. The job, which has not started, is left with nothing to run.
         drop(caller);
+        assert_eq!(Arc::strong_count(&ran), 1);
         job();
         assert!(!ran.load(Ordering::Relaxed));
     }
