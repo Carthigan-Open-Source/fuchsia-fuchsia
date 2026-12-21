@@ -26,6 +26,8 @@ rustc_binary(
     deps = [
         "//src/developer/fuchsia-criterion",
         "//src/lib/diagnostics/inspect/ringbuffer/rust",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:rand_xorshift",
     ],
 )
 

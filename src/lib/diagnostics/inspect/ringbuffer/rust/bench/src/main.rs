@@ -14,6 +14,8 @@ use fuchsia_criterion::FuchsiaCriterion;
 use fuchsia_criterion::criterion::{self, Criterion};
 use inspect_ringbuffer::__bench::{CircularSlice, decode_varint, encode_varint};
 use inspect_ringbuffer::MAX_RECORD_SIZE;
+use rand::{RngExt as _, SeedableRng as _};
+use rand_xorshift::XorShiftRng;
 use std::hint::black_box;
 use std::mem;
 use std::time::Duration;
@@ -32,39 +34,25 @@ const WRAPPED_BUFFER_CAPACITY: usize = 16;
 /// Builds a deterministic batch of `BATCH_SIZE` record lengths biased toward small records
 /// (~75% 1-byte, ~20% 2-byte, ~4% 3-byte, ~1% 4-byte) to exercise branch prediction across widths.
 ///
-/// Uses a seeded xorshift32 PRNG rather than a random crate so inputs stay identical across runs
-/// without extra dependencies. Each LEB128 byte carries 7 payload bits (1 bit is reserved for the
-/// continuation flag), so canonical widths break at powers of `2^7` (`128`, `16_384`, `2_097_152`,
-/// and `MAX_RECORD_SIZE + 1 = 2^28`). Minor modulo bias and correlation from reusing `state` for
-/// both bucket selection and value picking are acceptable here because we only need varied,
-/// repeatable values within each width bucket.
+/// Uses a seeded [`XorShiftRng`] so inputs stay identical across benchmark runs. Each LEB128 byte
+/// carries 7 payload bits (1 bit is reserved for the continuation flag), so canonical widths break
+/// at powers of `2^7` (`128`, `16_384`, `2_097_152`, and `MAX_RECORD_SIZE + 1 = 2^28`).
 fn make_mixed_values() -> Vec<u32> {
     let max_record_size = MAX_RECORD_SIZE as u32;
-    // Arbitrary non-zero seed; xorshift32 stays stuck at 0 if seeded with 0.
-    let mut state: u32 = 0x1234_5678;
+    let mut rng = XorShiftRng::seed_from_u64(0x1234_5678);
     let mut values = Vec::with_capacity(BATCH_SIZE);
     for _ in 0..BATCH_SIZE {
-        // Advance with Marsaglia's standard (13, 17, 5) xorshift32 step.
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-
-        // Split 0..100 into cumulative buckets (75% / 20% / 4% / 1%) and map `state` into the
-        // corresponding inclusive canonical LEB128 value range.
-        let bucket = state % 100;
-        let value = if bucket < 75 {
-            // 1-byte varint: 0..=127 (low 7 bits, 0..=2^7 - 1).
-            state & 0x7F
-        } else if bucket < 95 {
+        // Split 0..100 into cumulative buckets (75% / 20% / 4% / 1%) and sample uniformly within
+        // the corresponding inclusive canonical LEB128 value range.
+        let value = match rng.random_range(0u32..100) {
+            // 1-byte varint: 0..=127 (0..=2^7 - 1).
+            0..75 => rng.random_range(0..=127),
             // 2-byte varint: 128..=16_383 (2^7..=2^14 - 1).
-            128 + (state % (16_384 - 128))
-        } else if bucket < 99 {
+            75..95 => rng.random_range(128..=16_383),
             // 3-byte varint: 16_384..=2_097_151 (2^14..=2^21 - 1).
-            16_384 + (state % (2_097_152 - 16_384))
-        } else {
-            // 4-byte varint: 2_097_152..=MAX_RECORD_SIZE (2^21..=2^28 - 1); `+ 1` includes the
-            // upper bound.
-            2_097_152 + (state % (max_record_size - 2_097_152 + 1))
+            95..99 => rng.random_range(16_384..=2_097_151),
+            // 4-byte varint: 2_097_152..=MAX_RECORD_SIZE (2^21..=2^28 - 1).
+            _ => rng.random_range(2_097_152..=max_record_size),
         };
         values.push(value);
     }
