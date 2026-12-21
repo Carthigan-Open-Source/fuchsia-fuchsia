@@ -19,7 +19,7 @@ pub fn build_l2cap_descriptor(psm: Psm) -> Vec<bredr::ProtocolDescriptor> {
     }]
 }
 
-fn is_obex_service(definition: &ServiceDefinition) -> bool {
+pub(crate) fn is_obex_service(definition: &ServiceDefinition) -> bool {
     let has_obex = |protocol: &[ProtocolDescriptor]| {
         protocol.iter().any(|desc| desc.protocol == bredr::ProtocolIdentifier::Obex)
     };
@@ -27,10 +27,9 @@ fn is_obex_service(definition: &ServiceDefinition) -> bool {
         || definition.additional_protocol_descriptor_lists.iter().any(|p| has_obex(p))
 }
 
-fn parse_service_definition(
-    def: &bredr::ServiceDefinition,
+pub(crate) fn parse_local_service_definition(
+    definition: &ServiceDefinition,
 ) -> Result<ServiceRecord, anyhow::Error> {
-    let definition: ServiceDefinition = def.try_into()?;
     // Parse the service class UUIDs into ServiceClassProfileIdentifiers.
     let svc_ids = {
         let uuids_vec = definition
@@ -57,7 +56,7 @@ fn parse_service_definition(
     // Section 6.2. Attribute 0x0200 is profile-defined in SDP (e.g., SpecificationID in Device ID),
     // so only interpret it as GoepL2capPsm when the service uses OBEX.
     let mut additional_psms = definition.additional_psms();
-    if is_obex_service(&definition)
+    if is_obex_service(definition)
         && let Some(psm) = definition.goep_l2cap_psm()
     {
         let _ = additional_psms.insert(psm);
@@ -67,22 +66,23 @@ fn parse_service_definition(
         svc_ids,
         primary_protocol,
         additional_psms,
-        definition.profile_descriptors,
-        definition.additional_attributes,
+        definition.profile_descriptors.clone(),
+        definition.additional_attributes.clone(),
     ))
 }
 
+pub(crate) fn parse_local_service_definitions(
+    defs: &[ServiceDefinition],
+) -> Result<Vec<ServiceRecord>, anyhow::Error> {
+    defs.iter().map(parse_local_service_definition).collect()
+}
+
+#[cfg(test)]
 pub fn parse_service_definitions(
     svc_defs: Vec<bredr::ServiceDefinition>,
 ) -> Result<Vec<ServiceRecord>, anyhow::Error> {
-    let mut parsed_svc_defs = vec![];
-
-    for def in &svc_defs {
-        let parsed_def = parse_service_definition(def)?;
-        parsed_svc_defs.push(parsed_def);
-    }
-
-    Ok(parsed_svc_defs)
+    let defs = ServiceDefinition::try_from_fidl(&svc_defs)?;
+    parse_local_service_definitions(&defs)
 }
 
 #[cfg(test)]
