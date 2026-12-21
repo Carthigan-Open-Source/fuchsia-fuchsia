@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/idk:idk_ffx_tool.bzl", "idk_ffx_tool")
+load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
+
+package(default_applicable_licenses = ["//:license"])
+
+ffx_plugin(
+    name = "ffx_profile",
+    args_deps = [
+        "//src/developer/ffx/core:lib",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+    args_srcs = ["src/args.rs"],
+    edition = "2024",
+    plugin_deps = [
+        "//src/developer/ffx/plugins/profile/cpu:ffx_profile_cpu",
+        "//src/developer/ffx/plugins/profile/gpu:ffx_profile_gpu",
+        "//src/developer/ffx/plugins/profile/heapdump:ffx_profile_heapdump",
+        "//src/developer/ffx/plugins/profile/memory:ffx_profile_memory",
+        "//src/developer/ffx/plugins/profile/network:ffx_profile_network",
+        "//src/developer/ffx/plugins/profile/power:ffx_profile_power",
+        "//src/developer/ffx/plugins/profile/stacktrack:ffx_profile_stacktrack",
+        "//src/developer/ffx/plugins/profile/temperature:ffx_profile_temperature",
+    ],
+    sdk_category = "not-yet-specified",
+    version = "0.1.0",
+)
+
+# LINT.IfChange
+idk_ffx_tool(
+    name = "ffx_profile_tool",
+    srcs = ["src/main.rs"],
+    category = "partner",
+    description = "Profile run-time information from various subsystems",
+    edition = "2024",
+    idk_name = "ffx-profile",
+    deps = [
+        ":ffx_profile_suite",
+        "//src/lib/fuchsia-async",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)
