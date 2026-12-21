@@ -193,35 +193,54 @@ func testToResultSink(test *runtests.TestDetails, tags []*resultpb.StringPair, r
 	var r []*sinkpb.TestResult
 	var exonerations []*sinkpb.TestExoneration
 	var ts []string
+	target := DetermineSubInvocationTarget(test)
+	var scheme string
 
 	if len(test.Cases) > 0 {
-		r, exonerations, ts = testCaseToResultSink(test.Cases, tags, test, rootPath)
+		scheme = DetermineScheme(test)
+		r, exonerations, ts = testCaseToResultSink(test.Cases, tags, test, target, scheme, rootPath)
 	}
 	// TODO(b/502613208): If a top-level test passes but has a nested test case that
 	// is exonerated, it currently reports both a "PASS" status and an exoneration.
 	// This is redundant since ResultDB generally ignores exonerations for passing tests.
-	if testResult, testExoneration, testSkipped, err := testDetailsToResultSink(tags, test, rootPath); err == nil {
-		if testResult == nil {
-			panic("testResult shouldn't be nil when err is nil")
-		}
-		r = append(r, testResult)
-		if testExoneration != nil {
-			exonerations = append(exonerations, testExoneration)
-		}
-		if testSkipped != "" {
-			panic(fmt.Sprintf("testSkipped should be empty when err is nil, got: %q", testSkipped))
-		}
-	} else {
-		if testSkipped != "" {
-			ts = append(ts, testSkipped)
-		}
+	detailsResults, detailsExonerations, detailsSkipped := testDetailsResults(tags, test, target, rootPath)
+	r = append(r, detailsResults...)
+	exonerations = append(exonerations, detailsExonerations...)
+	ts = append(ts, detailsSkipped...)
+	if len(test.Cases) > 0 {
+		// TODO(b/527958852): Report test cases blocked by a fixture setup failure as
+		// PRECLUDED.
+		// This must run after test case results are collected so that the *fixture
+		// shares their fine_name.
+		r, exonerations, ts = appendFixtureResult(r, exonerations, ts, test, target, scheme)
 	}
-	// TODO(b/527958852): Report test cases blocked by a fixture setup failure as
-	// PRECLUDED.
-	// This must run after the test case and top-level results are collected so
-	// that the *fixture is not reported twice under the same fine_name.
-	r, exonerations, ts = appendFixtureResult(r, exonerations, ts, test)
 	return r, exonerations, ts
+}
+
+func testDetailsResults(
+	tags []*resultpb.StringPair,
+	test *runtests.TestDetails,
+	target SubInvocationTarget,
+	rootPath string,
+) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
+	testResult, testExoneration, testSkipped, err := testDetailsToResultSink(tags, test, target, rootPath)
+	if err != nil {
+		if testSkipped != "" {
+			return nil, nil, []string{testSkipped}
+		}
+		return nil, nil, nil
+	}
+	if testResult == nil {
+		panic("testResult shouldn't be nil when err is nil")
+	}
+	if testSkipped != "" {
+		panic(fmt.Sprintf("testSkipped should be empty when err is nil, got: %q", testSkipped))
+	}
+	var exonerations []*sinkpb.TestExoneration
+	if testExoneration != nil {
+		exonerations = []*sinkpb.TestExoneration{testExoneration}
+	}
+	return []*sinkpb.TestResult{testResult}, exonerations, nil
 }
 
 // SubInvocationTarget identifies the ResultDB sub-invocation module for a test
@@ -390,7 +409,7 @@ func (p *summaryPartitioner) partitionTest(test *runtests.TestDetails) error {
 	// sub-invocation. Uploading them in bulk avoids sending them through
 	// separate rdb stream subprocesses.
 	if isBulkSkipped(test) {
-		testResult, _, testSkipped, err := testDetailsToResultSink(p.tags, test, p.rootPath)
+		testResult, _, testSkipped, err := testDetailsToResultSink(p.tags, test, SubInvocationTarget{}, p.rootPath)
 		if err != nil {
 			if testSkipped != "" {
 				p.hasOversizedTestIds = true
@@ -409,7 +428,7 @@ func (p *summaryPartitioner) partitionTest(test *runtests.TestDetails) error {
 
 	target := DetermineSubInvocationTarget(test)
 	suiteKey := suiteArtifactPrefix(test.Name)
-	uploadReqs, testsSkipped, err := testToUploadRequests(test, p.tags, p.rootPath, p.suiteRunCount[suiteKey])
+	uploadReqs, testsSkipped, err := testToUploadRequests(test, p.tags, p.rootPath, target, p.suiteRunCount[suiteKey])
 	if err != nil {
 		return err
 	}
@@ -567,30 +586,53 @@ func newUploadRequest(endpoint string, msg proto.Message) (UploadRequest, error)
 	}, nil
 }
 
+func convertTestToSubInvocationResults(
+	test *runtests.TestDetails,
+	tags []*resultpb.StringPair,
+	rootPath string,
+	target SubInvocationTarget,
+) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
+	if len(test.Cases) == 0 {
+		return testDetailsResults(tags, test, target, rootPath)
+	}
+	scheme := DetermineScheme(test)
+	results, exonerations, skipped := testCaseToResultSink(test.Cases, tags, test, target, scheme, rootPath)
+	// TODO(b/527958852): Report test cases blocked by a fixture setup failure as
+	// PRECLUDED.
+	// This must run after test case results are collected so that the *fixture
+	// shares their fine_name.
+	results, exonerations, skipped = appendFixtureResult(results, exonerations, skipped, test, target, scheme)
+	return results, exonerations, skipped
+}
+
+func suiteArtifacts(test *runtests.TestDetails, rootPath string, suiteRunIdx int) map[string]*sinkpb.Artifact {
+	if len(test.Cases) == 0 || len(test.OutputFiles) == 0 {
+		return nil
+	}
+	artifacts := make(map[string]*sinkpb.Artifact, len(test.OutputFiles))
+	for _, of := range test.OutputFiles {
+		outputFile := filepath.Join(rootPath, test.OutputDir, of)
+		if isReadable(outputFile) {
+			artifacts[suiteArtifactName(test.Name, suiteRunIdx, of)] = &sinkpb.Artifact{
+				Body: &sinkpb.Artifact_FilePath{FilePath: outputFile},
+			}
+		} else {
+			log.Printf("[Warn] outputFile: %s is not readable, skip.", outputFile)
+		}
+	}
+	return artifacts
+}
+
 func testToUploadRequests(
 	test *runtests.TestDetails,
 	tags []*resultpb.StringPair,
 	rootPath string,
+	target SubInvocationTarget,
 	suiteRunIdx int,
 ) ([]UploadRequest, []string, error) {
-	testResults, exonerations, testsSkipped := testToResultSink(test, tags, rootPath)
+	testResults, exonerations, testsSkipped := convertTestToSubInvocationResults(test, tags, rootPath, target)
 	if len(testResults) == 0 && len(exonerations) == 0 {
 		return nil, testsSkipped, nil
-	}
-
-	var artifacts map[string]*sinkpb.Artifact
-	if len(test.Cases) > 0 && len(test.OutputFiles) > 0 {
-		artifacts = make(map[string]*sinkpb.Artifact, len(test.OutputFiles))
-		for _, of := range test.OutputFiles {
-			outputFile := filepath.Join(rootPath, test.OutputDir, of)
-			if isReadable(outputFile) {
-				artifacts[suiteArtifactName(test.Name, suiteRunIdx, of)] = &sinkpb.Artifact{
-					Body: &sinkpb.Artifact_FilePath{FilePath: outputFile},
-				}
-			} else {
-				log.Printf("[Warn] outputFile: %s is not readable, skip.", outputFile)
-			}
-		}
 	}
 
 	var uploadRequests []UploadRequest
@@ -612,7 +654,9 @@ func testToUploadRequests(
 		}
 		uploadRequests = append(uploadRequests, req)
 	}
-	if len(artifacts) > 0 {
+	// When len(test.Cases) == 0, testDetailsToResultSink already attaches
+	// test.OutputFiles to the TestResult.
+	if artifacts := suiteArtifacts(test, rootPath, suiteRunIdx); len(artifacts) > 0 {
 		req, err := newUploadRequest("ReportInvocationLevelArtifacts", &sinkpb.ReportInvocationLevelArtifactsRequest{
 			Artifacts: artifacts,
 		})
@@ -851,7 +895,7 @@ func parseTestLocation(label string) (*resultpb.TestLocation, error) {
 // testCaseToResultSink converts TestCaseResult defined in //tools/testing/runtests/runtests.go
 // to ResultSink's TestResult. A testcase will not be converted if test result cannot be
 // mapped to result_sink.Status.
-func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.StringPair, testDetail *runtests.TestDetails, outputRoot string) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
+func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.StringPair, testDetail *runtests.TestDetails, target SubInvocationTarget, scheme, outputRoot string) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
 	testResults := make([]*sinkpb.TestResult, 0, len(testCases)+2)
 	var testExonerations []*sinkpb.TestExoneration
 	var testsSkipped []string
@@ -860,7 +904,6 @@ func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.
 	// to see if it passed, which would mean that a failed result for a test case is
 	// expected and thus should be reported as a passed result.
 	testStatus, _, _ := resultDBStatus(testDetail.Status)
-	scheme := DetermineScheme(testDetail)
 	testIdentifier := caseIdentifierResolver(scheme, testDetail)
 
 	metadataFields := resolveTestMetadataFields(testDetail)
@@ -882,7 +925,8 @@ func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.
 
 	for _, testCase := range testCases {
 		testID := LegacyTestCaseIDForCase(testDetail, &testCase)
-		if len(testID) > MaxTestIDLength {
+		testIDStructured, ok := bundledStructuredCaseTestID(target, testIdentifier, testDetail, &testCase)
+		if !ok {
 			log.Printf("[ERROR] Skip uploading to ResultDB due to test_id exceeding %d bytes max limit: %q", MaxTestIDLength, testID)
 			testsSkipped = append(testsSkipped, testID)
 			continue
@@ -910,11 +954,6 @@ func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.
 			}
 		}
 
-		fineName, caseName := structuredCaseIdentifier(testIdentifier, &testCase)
-		testIDStructured := &sinkpb.TestIdentifier{
-			FineName:           fineName,
-			CaseNameComponents: []string{caseName},
-		}
 		r := sinkpb.TestResult{
 			TestId:           testID,
 			TestIdStructured: testIDStructured,
@@ -1064,19 +1103,6 @@ func StructuredCaseIdentifier(scheme string, testDetail *runtests.TestDetails, t
 	return structuredCaseIdentifier(caseIdentifierResolver(scheme, testDetail), testCase)
 }
 
-// StructuredDetailIdentifier returns the structured test identifier
-// (fine_name, case_name) for a caseless top-level test under scheme.
-func StructuredDetailIdentifier(scheme string) (string, string) {
-	switch scheme {
-	case "single":
-		return "", FixtureCaseName
-	case "flat":
-		return "", "case"
-	default:
-		return "test", "case"
-	}
-}
-
 func structuredCaseFields(testDetail *runtests.TestDetails, fineName, caseName string) (string, string, string) {
 	baseName, _ := splitProductBundleName(testDetail.Name)
 	return sanitizeIdentifier(baseName), cmp.Or(fineName, "undefined"), caseName
@@ -1174,17 +1200,26 @@ func BundledStructuredDetailCaseName(target SubInvocationTarget, testDetail *run
 	return id.GetCaseNameComponents()[0], true
 }
 
-// BundledStructuredCaseFields resolves and normalizes the (coarse_name,
-// fine_name, case_name) tuple for testCase uploaded under target, reporting
-// whether it fits within ResultDB structured test ID limits.
-func BundledStructuredCaseFields(target SubInvocationTarget, scheme string, testDetail *runtests.TestDetails, testCase *runtests.TestCaseResult) (coarseName, fineName, caseName string, ok bool) {
-	fine, cName := StructuredCaseIdentifier(scheme, testDetail, testCase)
+func bundledStructuredCaseTestID(
+	target SubInvocationTarget,
+	resolver func(*runtests.TestCaseResult) (string, string),
+	testDetail *runtests.TestDetails,
+	testCase *runtests.TestCaseResult,
+) (*sinkpb.TestIdentifier, bool) {
+	fine, cName := structuredCaseIdentifier(resolver, testCase)
 	coarse, fine, cName := structuredCaseFields(testDetail, fine, cName)
-	id, ok := normalizeStructuredTestID(target, &sinkpb.TestIdentifier{
+	return normalizeStructuredTestID(target, &sinkpb.TestIdentifier{
 		CoarseName:         coarse,
 		FineName:           fine,
 		CaseNameComponents: []string{cName},
 	}, LegacyTestCaseIDForCase(testDetail, testCase))
+}
+
+// BundledStructuredCaseFields resolves and normalizes the (coarse_name,
+// fine_name, case_name) tuple for testCase uploaded under target, reporting
+// whether it fits within ResultDB structured test ID limits.
+func BundledStructuredCaseFields(target SubInvocationTarget, scheme string, testDetail *runtests.TestDetails, testCase *runtests.TestCaseResult) (coarseName, fineName, caseName string, ok bool) {
+	id, ok := bundledStructuredCaseTestID(target, caseIdentifierResolver(scheme, testDetail), testDetail, testCase)
 	if !ok {
 		return "", "", "", false
 	}
@@ -1211,21 +1246,25 @@ func LegacyTestCaseIDForCase(testDetail *runtests.TestDetails, testCase *runtest
 // testDetailsToResultSink converts TestDetail defined in /tools/testing/runtests/runtests.go
 // to ResultSink's TestResult. Returns an error if a test result cannot be mapped to
 // result_sink.Status.
-func testDetailsToResultSink(tags []*resultpb.StringPair, testDetail *runtests.TestDetails, outputRoot string) (*sinkpb.TestResult, *sinkpb.TestExoneration, string, error) {
+func testDetailsToResultSink(tags []*resultpb.StringPair, testDetail *runtests.TestDetails, target SubInvocationTarget, outputRoot string) (*sinkpb.TestResult, *sinkpb.TestExoneration, string, error) {
 	if len(testDetail.Name) > MaxTestIDLength {
 		log.Printf("[ERROR] Skip uploading to ResultDB due to test_id exceeding %d bytes max limit: %q", MaxTestIDLength, testDetail.Name)
 		return nil, nil, testDetail.Name, fmt.Errorf("The test name exceeds %d bytes max limit: %q ", MaxTestIDLength, testDetail.Name)
 	}
 
-	properties, testTags := testDetailProperties(testDetail, tags)
 	var testIDStructured *sinkpb.TestIdentifier
 	if len(testDetail.Cases) == 0 && !isBulkSkipped(testDetail) {
-		fineName, caseName := StructuredDetailIdentifier(DetermineScheme(testDetail))
+		caseName, ok := BundledStructuredDetailCaseName(target, testDetail)
+		if !ok {
+			log.Printf("[ERROR] Skip uploading to ResultDB due to test_id exceeding %d bytes max limit: %q", MaxTestIDLength, testDetail.Name)
+			return nil, nil, testDetail.Name, fmt.Errorf("The test name exceeds %d bytes max limit: %q ", MaxTestIDLength, testDetail.Name)
+		}
 		testIDStructured = &sinkpb.TestIdentifier{
-			FineName:           fineName,
 			CaseNameComponents: []string{caseName},
 		}
 	}
+
+	properties, testTags := testDetailProperties(testDetail, tags)
 	r := sinkpb.TestResult{
 		TestId:           testDetail.Name,
 		TestIdStructured: testIDStructured,

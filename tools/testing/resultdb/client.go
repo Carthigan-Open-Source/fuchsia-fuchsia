@@ -6,6 +6,7 @@ package resultdb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -55,7 +56,7 @@ func (c *Client) sendMessage(req proto.Message, endpoint string) error {
 	if err != nil {
 		return err
 	}
-	return c.SendData(data, endpoint)
+	return c.SendData(context.Background(), data, endpoint)
 }
 
 // ReportSummaries parses each summary.json file and streams test results and
@@ -121,21 +122,26 @@ func (c *Client) ReportSummaries(summaries []string, tags []*resultpb.StringPair
 	return allTestsSkipped, nil
 }
 
-func (c *Client) ReportInvocationLevelArtifacts(outputRoot string, invocationArtifacts []string) error {
+// ReportInvocationLevelArtifacts reports invocation-level artifacts to ResultSink.
+func (c *Client) ReportInvocationLevelArtifacts(artifacts map[string]*sinkpb.Artifact) error {
 	invocationRequest := &sinkpb.ReportInvocationLevelArtifactsRequest{
-		Artifacts: InvocationLevelArtifacts(outputRoot, invocationArtifacts),
+		Artifacts: artifacts,
 	}
 
 	return c.sendMessage(invocationRequest, "ReportInvocationLevelArtifacts")
 }
 
 // SendData sends a raw JSON payload to the specified endpoint on ResultSink.
-func (c *Client) SendData(data []byte, endpoint string) error {
-	<-c.semaphore
+func (c *Client) SendData(ctx context.Context, data []byte, endpoint string) error {
+	select {
+	case <-c.semaphore:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	defer func() { c.semaphore <- struct{}{} }()
 
 	url := fmt.Sprintf("http://%s/prpc/luci.resultsink.v1.Sink/%s", c.resultSink.ResultSinkAddr, endpoint)
-	req, err := http.NewRequest("POST", url, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}

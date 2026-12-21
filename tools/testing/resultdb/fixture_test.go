@@ -27,7 +27,7 @@ func intPtr(i int) *int    { return &i }
 // synthesizeFixtureResult derives the *fixture's fine_name.
 func testCaseResults(t *testing.T, detail *runtests.TestDetails) []*sinkpb.TestResult {
 	t.Helper()
-	results, _, _ := testCaseToResultSink(detail.Cases, nil, detail, t.TempDir())
+	results, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), t.TempDir())
 	return results
 }
 
@@ -271,7 +271,7 @@ func TestSynthesizeFixtureResult_Classification(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _ := synthesizeFixtureResult(nil, tc.detail)
+			got, _ := synthesizeFixtureResult(nil, tc.detail, DetermineSubInvocationTarget(tc.detail), DetermineScheme(tc.detail))
 			if tc.wantStatus == resultpb.TestResult_STATUS_UNSPECIFIED {
 				if got != nil {
 					t.Fatalf("synthesizeFixtureResult() = %v, want nil", got)
@@ -317,7 +317,7 @@ func TestSynthesizeFixtureResult_NoFixture(t *testing.T) {
 			},
 		},
 	} {
-		if got, skipped := synthesizeFixtureResult(testCaseResults(t, detail), detail); got != nil || skipped != "" {
+		if got, skipped := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail)); got != nil || skipped != "" {
 			t.Errorf("%s: synthesizeFixtureResult() = %v, %q, want nil, \"\"", name, got, skipped)
 		}
 	}
@@ -326,9 +326,12 @@ func TestSynthesizeFixtureResult_NoFixture(t *testing.T) {
 func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 	const name = "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm"
 	tests := []struct {
-		desc         string
-		detail       runtests.TestDetails
-		wantFineName string
+		desc           string
+		testName       string
+		detail         runtests.TestDetails
+		wantCoarseName string
+		wantFineName   string
+		wantLegacyFine string
 	}{
 		{
 			desc: "gtest with a single suite uses the suite",
@@ -340,7 +343,9 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 					},
 				},
 			},
-			wantFineName: "BtHostTestSuite",
+			wantCoarseName: name,
+			wantFineName:   "BtHostTestSuite",
+			wantLegacyFine: "BtHostTestSuite",
 		},
 		{
 			desc: "gtest with multiple suites reports a single fixture",
@@ -353,16 +358,32 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 					},
 				},
 			},
-			wantFineName: "test",
+			wantCoarseName: name,
+			wantFineName:   "test",
+			wantLegacyFine: "test",
 		},
 		{
-			desc: "gtest without suite names falls back to the scheme default",
+			desc: "gtest without suite names uses undefined fine name while keeping legacy test fallback",
 			detail: runtests.TestDetails{
 				TestResult: runtests.TestResult{
 					Cases: []runtests.TestCaseResult{{CaseName: "TestFoo", Format: "GoogleTest"}},
 				},
 			},
-			wantFineName: "test",
+			wantCoarseName: name,
+			wantFineName:   "undefined",
+			wantLegacyFine: "test",
+		},
+		{
+			desc:     "host gtest without suite names uses undefined fine name while keeping legacy test fallback",
+			testName: "host_x64/gtest_no_suite",
+			detail: runtests.TestDetails{
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{{CaseName: "TestFoo", Format: "GoogleTest"}},
+				},
+			},
+			wantCoarseName: "host_x64/gtest_no_suite",
+			wantFineName:   "undefined",
+			wantLegacyFine: "test",
 		},
 		{
 			desc: "mobly with a single class uses the class",
@@ -373,7 +394,9 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 					},
 				},
 			},
-			wantFineName: "TiltToWakeTest",
+			wantCoarseName: name,
+			wantFineName:   "TiltToWakeTest",
+			wantLegacyFine: "TiltToWakeTest",
 		},
 		{
 			desc: "mobly with a synthetic test parser error falls back to the scheme default",
@@ -385,7 +408,9 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 					},
 				},
 			},
-			wantFineName: "test",
+			wantCoarseName: name,
+			wantFineName:   "test",
+			wantLegacyFine: "test",
 		},
 		{
 			desc: "rust with a single module uses the module",
@@ -394,7 +419,9 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 					Cases: []runtests.TestCaseResult{{SuiteName: "tests", CaseName: "test_foo", Format: "Rust"}},
 				},
 			},
-			wantFineName: "tests",
+			wantCoarseName: name,
+			wantFineName:   "tests",
+			wantLegacyFine: "tests",
 		},
 		{
 			desc: "rust at the crate root uses the crate root module",
@@ -403,7 +430,9 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 					Cases: []runtests.TestCaseResult{{CaseName: "test_foo", Format: "Rust"}},
 				},
 			},
-			wantFineName: "crate",
+			wantCoarseName: name,
+			wantFineName:   "crate",
+			wantLegacyFine: "crate",
 		},
 		{
 			desc: "rust with multiple modules uses the crate root module",
@@ -415,7 +444,9 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 					},
 				},
 			},
-			wantFineName: "crate",
+			wantCoarseName: name,
+			wantFineName:   "crate",
+			wantLegacyFine: "crate",
 		},
 		{
 			desc: "go uses the Go package",
@@ -425,31 +456,54 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 					Cases: []runtests.TestCaseResult{{CaseName: "TestFoo", Format: "Go"}},
 				},
 			},
-			wantFineName: "tools/testing/resultdb",
+			wantCoarseName: name,
+			wantFineName:   "tools/testing/resultdb",
+			wantLegacyFine: "tools/testing/resultdb",
 		},
 		{
-			desc: "flat uses an empty fine name",
+			desc:     "product bundle flat suite strips -pb for coarse_name and keeps empty legacy fine",
+			testName: name + "-core.x64",
 			detail: runtests.TestDetails{
 				TestResult: runtests.TestResult{
 					Cases: []runtests.TestCaseResult{{SuiteName: "Suite", CaseName: "test_foo", Format: "FTF"}},
 				},
 			},
-			wantFineName: "",
+			wantCoarseName: name,
+			wantFineName:   "undefined",
+			wantLegacyFine: "",
 		},
 		{
-			desc: "single with test cases uses an empty fine name",
+			desc:     "host flat uses undefined structured fine name and empty legacy fine name",
+			testName: "host_x64/flat_test",
+			detail: runtests.TestDetails{
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{{SuiteName: "Suite", CaseName: "test_foo", Format: "FTF"}},
+				},
+			},
+			wantCoarseName: "host_x64/flat_test",
+			wantFineName:   "undefined",
+			wantLegacyFine: "",
+		},
+		{
+			desc:     "bundled single with test cases uses undefined structured fine name and empty legacy fine name",
+			testName: "host_x64/single_with_cases",
 			detail: runtests.TestDetails{
 				TestResult: runtests.TestResult{
 					Cases: []runtests.TestCaseResult{{CaseName: "test_foo", Format: "single"}},
 				},
 			},
-			wantFineName: "",
+			wantCoarseName: "host_x64/single_with_cases",
+			wantFineName:   "undefined",
+			wantLegacyFine: "",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
 			detail := tc.detail
 			detail.Name = name
+			if tc.testName != "" {
+				detail.Name = tc.testName
+			}
 			detail.Status = runtests.TestFailure
 			detail.StartTime = time.Unix(1700000000, 0)
 			detail.SetupSucceeded = boolPtr(false)
@@ -460,17 +514,17 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 				detail.Cases[i].Status = runtests.TestSkipped
 			}
 
-			r, skipped := synthesizeFixtureResult(testCaseResults(t, &detail), &detail)
+			r, skipped := synthesizeFixtureResult(testCaseResults(t, &detail), &detail, DetermineSubInvocationTarget(&detail), DetermineScheme(&detail))
 			if r == nil || skipped != "" {
 				t.Fatalf("synthesizeFixtureResult() = %v, %q, want a fixture", r, skipped)
 			}
-			wantID := name + "/" + tc.wantFineName + ":" + FixtureCaseName
+			wantID := detail.Name + "/" + tc.wantLegacyFine + ":" + FixtureCaseName
 			if r.TestId != wantID {
 				t.Errorf("TestId = %q, want %q", r.TestId, wantID)
 			}
 			id := r.TestIdStructured
-			if id.GetCoarseName() != "" || id.GetFineName() != tc.wantFineName {
-				t.Errorf("CoarseName, FineName = %q, %q, want \"\", %q", id.GetCoarseName(), id.GetFineName(), tc.wantFineName)
+			if id.GetCoarseName() != tc.wantCoarseName || id.GetFineName() != tc.wantFineName {
+				t.Errorf("CoarseName, FineName = %q, %q, want %q, %q", id.GetCoarseName(), id.GetFineName(), tc.wantCoarseName, tc.wantFineName)
 			}
 			if got := id.GetCaseNameComponents(); len(got) != 1 || got[0] != FixtureCaseName {
 				t.Errorf("CaseNameComponents = %q, want [%q]", got, FixtureCaseName)
@@ -493,11 +547,11 @@ func TestSynthesizeFixtureResult_FineNameMatchesTestCases(t *testing.T) {
 			},
 		},
 	}
-	f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+	f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail))
 	if f == nil {
 		t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 	}
-	caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, t.TempDir())
+	caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), t.TempDir())
 	if len(caseResults) != 1 {
 		t.Fatalf("got %d case results, want 1", len(caseResults))
 	}
@@ -519,7 +573,7 @@ func TestSynthesizeFixtureResult_TestIDTooLong(t *testing.T) {
 			Cases:          []runtests.TestCaseResult{{SuiteName: "Suite", CaseName: "Case", Format: "GoogleTest"}},
 		},
 	}
-	got, skipped := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+	got, skipped := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail))
 	if got != nil {
 		t.Errorf("synthesizeFixtureResult() = %v, want nil", got)
 	}
@@ -528,6 +582,26 @@ func TestSynthesizeFixtureResult_TestIDTooLong(t *testing.T) {
 	// default.
 	if want := detail.Name + "/test:" + FixtureCaseName; skipped != want {
 		t.Errorf("synthesizeFixtureResult() skipped = %q, want %q", skipped, want)
+	}
+
+	// *fixture must never hash-truncate even when legacy TestId <= 512 B and
+	// structured levels <= 300 B, if encoded structured ID > 512 B. Keep the
+	// case ID <= 512 B so *fixture shares its 229-byte FineName and overflows on
+	// "*fixture" (8 B) vs "c" (1 B).
+	encodedOver512 := &runtests.TestDetails{
+		Name:   "fuchsia-pkg://fuchsia.com/" + strings.Repeat("p", 206) + "#meta/m.cm",
+		Status: runtests.TestFailure,
+		TestResult: runtests.TestResult{
+			SetupSucceeded: boolPtr(false),
+			Cases:          []runtests.TestCaseResult{{SuiteName: strings.Repeat("s", 229), CaseName: "c", Status: runtests.TestSkipped, Format: "GoogleTest"}},
+		},
+	}
+	if len(encodedOver512.Name+"/"+strings.Repeat("s", 229)+":"+FixtureCaseName) > MaxTestIDLength {
+		t.Fatalf("test setup error: legacy fixture ID should be <= %d B", MaxTestIDLength)
+	}
+	got2, skipped2 := synthesizeFixtureResult(testCaseResults(t, encodedOver512), encodedOver512, DetermineSubInvocationTarget(encodedOver512), DetermineScheme(encodedOver512))
+	if got2 != nil || skipped2 == "" {
+		t.Errorf("encoded > 512 B *fixture should be skipped rather than truncated, got (%v, %q)", got2, skipped2)
 	}
 }
 
@@ -563,7 +637,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 				},
 			}
 
-			f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+			f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail))
 			if f == nil {
 				t.Fatalf("%s: synthesizeFixtureResult() = nil, want a fixture", tc.status)
 			}
@@ -580,7 +654,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 				t.Errorf("%s: fixture SummaryHtml = %q, want empty for PASSED", tc.status, f.SummaryHtml)
 			}
 
-			caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, t.TempDir())
+			caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), t.TempDir())
 			if len(caseResults) != 1 {
 				t.Fatalf("%s: got %d case results, want 1", tc.status, len(caseResults))
 			}
@@ -625,7 +699,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			},
 		}
 
-		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail))
 		if f == nil {
 			t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 		}
@@ -642,7 +716,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 
 		// Test cases keep the status reported by the test runner. An
 		// intentionally skipped test case stays SKIPPED.
-		caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, outputRoot)
+		caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 		if len(caseResults) != 2 {
 			t.Fatalf("got %d case results, want 2", len(caseResults))
 		}
@@ -688,7 +762,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			},
 		}
 
-		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail))
 		if f == nil {
 			t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 		}
@@ -703,7 +777,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			t.Errorf("fixture FailureReason.Errors = %v, want exact teardown failure message", errs)
 		}
 
-		caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, t.TempDir())
+		caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), t.TempDir())
 		if len(caseResults) != 2 {
 			t.Fatalf("got %d case results, want 2", len(caseResults))
 		}
@@ -735,7 +809,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			},
 		}
 
-		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail))
 		if f == nil {
 			t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 		}
@@ -773,7 +847,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			},
 		}
 
-		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail))
 		if f == nil {
 			t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 		}
@@ -851,45 +925,24 @@ func TestFixtureSummaryHTML_EscapesAndTruncates(t *testing.T) {
 	}
 }
 
-func TestHasFixture(t *testing.T) {
-	results := []*sinkpb.TestResult{
-		{TestIdStructured: &sinkpb.TestIdentifier{FineName: "Suite", CaseNameComponents: []string{"Case"}}},
-		{TestIdStructured: &sinkpb.TestIdentifier{FineName: "", CaseNameComponents: []string{FixtureCaseName}}},
-		// Top-level results of tests with cases have no structured ID.
-		{TestId: "fuchsia-pkg://fuchsia.com/foo#meta/foo.cm"},
-	}
-	for _, tc := range []struct {
-		fineName string
-		want     bool
-	}{
-		{fineName: "", want: true},
-		{fineName: "test", want: false},
-		{fineName: "Suite", want: false},
-	} {
-		if got := hasFixture(results, tc.fineName); got != tc.want {
-			t.Errorf("hasFixture(%q) = %v, want %v", tc.fineName, got, tc.want)
-		}
-	}
-}
-
 func TestTestToResultSink_FixtureNotDuplicated(t *testing.T) {
 	for _, tc := range []struct {
-		desc       string
-		detail     *runtests.TestDetails
-		wantTestID string
+		desc           string
+		detail         *runtests.TestDetails
+		wantFixtureIDs []string
 	}{
 		{
-			desc: "top-level result of a test without test cases is the fixture",
+			desc: "top-level result of a caseless test uses its package path instead of fixture",
 			detail: &runtests.TestDetails{
 				Name:       "fuchsia-pkg://fuchsia.com/setup-fail#meta/setup-fail.cm",
 				Status:     runtests.TestFailure,
 				StartTime:  time.Unix(1700000000, 0),
 				TestResult: runtests.TestResult{SetupSucceeded: boolPtr(false)},
 			},
-			wantTestID: "fuchsia-pkg://fuchsia.com/setup-fail#meta/setup-fail.cm",
+			wantFixtureIDs: nil,
 		},
 		{
-			desc: "top-level result of a passing test without test cases is the fixture",
+			desc: "top-level result of a passing caseless test does not synthesize fixture",
 			detail: &runtests.TestDetails{
 				Name:      "fuchsia-pkg://fuchsia.com/pass#meta/pass.cm",
 				Status:    runtests.TestSuccess,
@@ -899,7 +952,7 @@ func TestTestToResultSink_FixtureNotDuplicated(t *testing.T) {
 					TeardownSucceeded: boolPtr(true),
 				},
 			},
-			wantTestID: "fuchsia-pkg://fuchsia.com/pass#meta/pass.cm",
+			wantFixtureIDs: nil,
 		},
 		{
 			desc: "fixture is synthesized for a test with test cases",
@@ -914,7 +967,7 @@ func TestTestToResultSink_FixtureNotDuplicated(t *testing.T) {
 					},
 				},
 			},
-			wantTestID: "fuchsia-pkg://fuchsia.com/setup-fail#meta/setup-fail.cm/Suite:" + FixtureCaseName,
+			wantFixtureIDs: []string{"fuchsia-pkg://fuchsia.com/setup-fail#meta/setup-fail.cm/Suite:" + FixtureCaseName},
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -925,7 +978,7 @@ func TestTestToResultSink_FixtureNotDuplicated(t *testing.T) {
 					fixtureIDs = append(fixtureIDs, r.TestId)
 				}
 			}
-			if diff := cmp.Diff([]string{tc.wantTestID}, fixtureIDs); diff != "" {
+			if diff := cmp.Diff(tc.wantFixtureIDs, fixtureIDs); diff != "" {
 				t.Errorf("*fixture test IDs mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -1155,7 +1208,7 @@ func TestSummaryToResultSink_FixtureExoneration(t *testing.T) {
 				},
 			},
 		},
-		// Exonerated 0-case suite -> top-level result already carries *fixture and its exoneration.
+		// Exonerated 0-case suite -> top-level result uses its package path instead of *fixture, so only its exoneration is emitted.
 		{
 			Name:       "fuchsia-pkg://fuchsia.com/exonerated-no-cases#meta/exonerated-no-cases.cm",
 			Status:     runtests.TestExonerated,
