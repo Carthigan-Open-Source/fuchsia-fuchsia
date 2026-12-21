@@ -234,20 +234,30 @@ pub mod ioctl {
         arg: UserAddress,
         file: &FileObject,
     ) -> Result<SyscallResult, Errno> {
-        let arg: fsverity_read_metadata_arg = task.read_object(arg.into())?;
         if !matches!(*file.node().fsverity.lock(), FsVerityState::FsVerity) {
             return error!(ENODATA);
+        }
+        let arg: fsverity_read_metadata_arg = task.read_object(arg.into())?;
+        if arg.__reserved != 0 || arg.offset.checked_add(arg.length).is_none() {
+            return error!(EINVAL);
         }
         match MetadataType::from_u64(arg.metadata_type).ok_or_else(|| errno!(EINVAL))? {
             MetadataType::MerkleTree => error!(EOPNOTSUPP),
             MetadataType::Descriptor => {
                 // TODO(b/314182708): Remove hardcoding of blocksize
                 let descriptor = file.node().ops().get_fsverity_descriptor(12)?;
-                task.write_memory(
-                    UserAddress::from(arg.buf_ptr).into(),
-                    &descriptor.as_bytes()[arg.offset as usize..(arg.offset + arg.length) as usize],
-                )?;
-                Ok(SUCCESS)
+                let bytes = descriptor.as_bytes();
+                let Some(remaining) =
+                    usize::try_from(arg.offset).ok().and_then(|offset| bytes.get(offset..))
+                else {
+                    return Ok(SUCCESS);
+                };
+                let len = usize::try_from(arg.length).unwrap_or(usize::MAX).min(remaining.len());
+                if len == 0 {
+                    return Ok(SUCCESS);
+                }
+                task.write_memory(UserAddress::from(arg.buf_ptr), &remaining[..len])?;
+                Ok(len.into())
             }
             MetadataType::Signature => error!(EOPNOTSUPP),
         }
@@ -257,15 +267,27 @@ pub mod ioctl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::mem::DevNull;
+    use crate::mm::MemoryAccessor;
     use crate::security;
-    use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
-    use crate::vfs::{LookupContext, OpenAccessCheck, WhatToMount};
-    use starnix_uapi::FS_IOC_ENABLE_VERITY;
-    use starnix_uapi::auth::Credentials;
+    use crate::testing::{
+        map_memory_anywhere, map_object_anywhere, spawn_kernel_and_run,
+        spawn_kernel_with_selinux_and_run,
+    };
+    use crate::vfs::{
+        DirEntry, FileHandle, FileObject, FileOps, FsNode, FsNodeFlags, FsNodeInfo, FsNodeOps,
+        LookupContext, NamespaceNode, OpenAccessCheck, WhatToMount, fs_node_impl_not_dir,
+    };
+    use starnix_syscalls::{SUCCESS, SyscallResult};
+    use starnix_uapi::auth::{Credentials, FsCred};
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::{
+        FS_IOC_ENABLE_VERITY, FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+        FS_VERITY_METADATA_TYPE_MERKLE_TREE, FS_VERITY_METADATA_TYPE_SIGNATURE,
+    };
 
     #[::fuchsia::test]
     async fn test_enable_verity_checks_file_type() {
@@ -434,6 +456,232 @@ mod tests {
             // satisfies POSIX DAC write permissions.
             security_server.set_enforcing(true);
             assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &ro_file), error!(EACCES));
+        })
+        .await;
+    }
+
+    struct TestFsVerityNode {
+        descriptor: fsverity_descriptor,
+    }
+
+    impl FsNodeOps for TestFsVerityNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(DevNull))
+        }
+
+        fn get_fsverity_descriptor(
+            &self,
+            _log_blocksize: u8,
+        ) -> Result<fsverity_descriptor, Errno> {
+            Ok(self.descriptor)
+        }
+    }
+
+    fn make_test_descriptor() -> fsverity_descriptor {
+        let mut descriptor = fsverity_descriptor {
+            version: 1,
+            hash_algorithm: FS_VERITY_HASH_ALG_SHA256 as u8,
+            log_blocksize: 12,
+            salt_size: 4,
+            data_size: 1234,
+            ..Default::default()
+        };
+        for (index, byte) in descriptor.root_hash.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        descriptor.salt[..4].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        descriptor
+    }
+
+    fn create_test_verity_file(
+        current_task: &CurrentTask,
+        descriptor: fsverity_descriptor,
+        state: FsVerityState,
+    ) -> FileHandle {
+        let fs = current_task.fs().root().entry.node.fs();
+        let node = FsNode::new_uncached(
+            1,
+            TestFsVerityNode { descriptor },
+            &fs,
+            FsNodeInfo::new(mode!(IFREG, 0o444), FsCred::root()),
+            FsNodeFlags::empty(),
+        );
+        *node.fsverity.lock() = state;
+        let name =
+            NamespaceNode::new_anonymous(DirEntry::new_uncached(node, None, "verity_test".into()));
+        FileObject::new(current_task, Box::new(DevNull), name, OpenFlags::RDONLY)
+            .expect("create test file")
+    }
+
+    fn call_read_metadata(
+        current_task: &CurrentTask,
+        file: &FileObject,
+        arg: &fsverity_read_metadata_arg,
+    ) -> Result<SyscallResult, Errno> {
+        let arg_addr = map_object_anywhere(current_task, arg);
+        ioctl::read_metadata(current_task, arg_addr, file)
+    }
+
+    #[::fuchsia::test]
+    async fn test_read_metadata_validation_and_state() {
+        spawn_kernel_and_run(async |current_task| {
+            let descriptor = make_test_descriptor();
+            let verity_file =
+                create_test_verity_file(current_task, descriptor, FsVerityState::FsVerity);
+            let plain_file = create_test_verity_file(current_task, descriptor, FsVerityState::None);
+            let building_file =
+                create_test_verity_file(current_task, descriptor, FsVerityState::Building);
+            let buf_addr = map_memory_anywhere(current_task, 4096);
+
+            let valid_arg = fsverity_read_metadata_arg {
+                metadata_type: u64::from(FS_VERITY_METADATA_TYPE_DESCRIPTOR),
+                offset: 0,
+                length: std::mem::size_of::<fsverity_descriptor>() as u64,
+                buf_ptr: buf_addr.ptr() as u64,
+                __reserved: 0,
+            };
+
+            // Files without completed fs-verity (None or Building) return ENODATA before reading
+            // the user argument struct or validating __reserved.
+            for non_verity_file in [&plain_file, &building_file] {
+                assert_eq!(
+                    ioctl::read_metadata(current_task, UserAddress::NULL, non_verity_file),
+                    error!(ENODATA)
+                );
+                assert_eq!(
+                    call_read_metadata(current_task, non_verity_file, &valid_arg),
+                    error!(ENODATA)
+                );
+            }
+            assert_eq!(
+                ioctl::read_metadata(current_task, UserAddress::NULL, &verity_file),
+                error!(EFAULT)
+            );
+
+            // Non-zero __reserved returns EINVAL on a verity file and ENODATA otherwise.
+            for reserved in [1u64, 1u64 << 63, u64::MAX] {
+                let arg = fsverity_read_metadata_arg { __reserved: reserved, ..valid_arg };
+                assert_eq!(call_read_metadata(current_task, &verity_file, &arg), error!(EINVAL));
+                for non_verity_file in [&plain_file, &building_file] {
+                    assert_eq!(
+                        call_read_metadata(current_task, non_verity_file, &arg),
+                        error!(ENODATA)
+                    );
+                }
+            }
+
+            // Overflowing offset + length returns EINVAL before dispatching on metadata_type or
+            // clamping.
+            for (offset, length) in [(64u64, u64::MAX), (u64::MAX - 8, 16u64), (u64::MAX, u64::MAX)]
+            {
+                for metadata_type in [
+                    u64::from(FS_VERITY_METADATA_TYPE_DESCRIPTOR),
+                    u64::from(FS_VERITY_METADATA_TYPE_MERKLE_TREE),
+                    u64::from(FS_VERITY_METADATA_TYPE_SIGNATURE),
+                    99,
+                ] {
+                    let arg = fsverity_read_metadata_arg {
+                        metadata_type,
+                        offset,
+                        length,
+                        buf_ptr: UserAddress::NULL.ptr() as u64,
+                        __reserved: 0,
+                    };
+                    assert_eq!(
+                        call_read_metadata(current_task, &verity_file, &arg),
+                        error!(EINVAL)
+                    );
+                }
+            }
+
+            // Unknown metadata type returns EINVAL; MerkleTree and Signature return EOPNOTSUPP.
+            let unknown_arg = fsverity_read_metadata_arg { metadata_type: 99, ..valid_arg };
+            assert_eq!(
+                call_read_metadata(current_task, &verity_file, &unknown_arg),
+                error!(EINVAL)
+            );
+            for unsupported in
+                [FS_VERITY_METADATA_TYPE_MERKLE_TREE, FS_VERITY_METADATA_TYPE_SIGNATURE]
+            {
+                let arg = fsverity_read_metadata_arg {
+                    metadata_type: u64::from(unsupported),
+                    ..valid_arg
+                };
+                assert_eq!(
+                    call_read_metadata(current_task, &verity_file, &arg),
+                    error!(EOPNOTSUPP)
+                );
+            }
+
+            // Invalid buf_ptr with non-zero copied length returns EFAULT.
+            let fault_arg =
+                fsverity_read_metadata_arg { buf_ptr: UserAddress::NULL.ptr() as u64, ..valid_arg };
+            assert_eq!(call_read_metadata(current_task, &verity_file, &fault_arg), error!(EFAULT));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_read_metadata_descriptor_reads() {
+        spawn_kernel_and_run(async |current_task| {
+            let descriptor = make_test_descriptor();
+            let expected = descriptor.as_bytes();
+            let desc_len = expected.len();
+            assert_eq!(desc_len, 256);
+
+            let file = create_test_verity_file(current_task, descriptor, FsVerityState::FsVerity);
+            let buf_addr = map_memory_anywhere(current_task, 4096);
+            let sentinel = vec![0x5a; 4096];
+
+            for (offset, length, expected_len) in [
+                (0u64, desc_len as u64, desc_len),
+                (0u64, 4096u64, desc_len),
+                (0u64, u64::MAX, desc_len),
+                (16u64, 32u64, 32),
+                ((desc_len - 12) as u64, 64u64, 12),
+            ] {
+                current_task.write_memory(buf_addr, &sentinel).expect("seed buffer");
+                let arg = fsverity_read_metadata_arg {
+                    metadata_type: u64::from(FS_VERITY_METADATA_TYPE_DESCRIPTOR),
+                    offset,
+                    length,
+                    buf_ptr: buf_addr.ptr() as u64,
+                    __reserved: 0,
+                };
+                let start = offset as usize;
+                assert_eq!(call_read_metadata(current_task, &file, &arg), Ok(expected_len.into()));
+                let actual =
+                    current_task.read_memory_to_vec(buf_addr, sentinel.len()).expect("read buffer");
+                assert_eq!(&actual[..expected_len], &expected[start..start + expected_len]);
+                assert!(actual[expected_len..].iter().all(|&b| b == 0x5a));
+            }
+
+            // Zero-length and non-overflowing past-end reads return 0 without faulting on
+            // UserAddress::NULL.
+            for (offset, length) in [
+                (0u64, 0u64),
+                (16u64, 0u64),
+                (desc_len as u64, 0u64),
+                (desc_len as u64, 16u64),
+                (desc_len as u64 + 100, 64u64),
+                (u64::MAX, 0u64),
+            ] {
+                let arg = fsverity_read_metadata_arg {
+                    metadata_type: u64::from(FS_VERITY_METADATA_TYPE_DESCRIPTOR),
+                    offset,
+                    length,
+                    buf_ptr: UserAddress::NULL.ptr() as u64,
+                    __reserved: 0,
+                };
+                assert_eq!(call_read_metadata(current_task, &file, &arg), Ok(SUCCESS));
+            }
         })
         .await;
     }
