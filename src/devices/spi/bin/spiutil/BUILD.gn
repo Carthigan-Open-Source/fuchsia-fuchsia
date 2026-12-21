@@ -35,7 +35,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 executable("spiutil") {
   sources = [ "spiutil.cc" ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = [
     "//sdk/lib/component/incoming/cpp",
     "//src/zircon/lib/zircon",

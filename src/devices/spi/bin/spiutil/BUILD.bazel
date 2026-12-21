@@ -11,8 +11,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "spiutil",
     srcs = ["spiutil.cc"],
-    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-    copts = ["-Wno-vla-cxx-extension"],
     deps = [
         "//sdk/lib/component/incoming/cpp",
         "//src/zircon/lib/zircon",
