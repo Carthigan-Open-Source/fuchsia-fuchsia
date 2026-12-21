@@ -1297,3 +1297,72 @@ func TestEmulatorInvocationErrorCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestBotanistPhaseFallbackChecks(t *testing.T) {
+	checks, err := LoadChecksFromYAML(embeddedCheckConfigsYAML)
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %v", err)
+	}
+
+	testCases := []struct {
+		name     string
+		log      string
+		wantName string
+	}{
+		{
+			name:     "environment_and_tools fallback",
+			log:      "2026-10-26 16:00:00.000000 botanist: run.go:898: botanist ERROR: botanist failed: [phase=environment_and_tools] some unhandled infra error\n",
+			wantName: "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/botanist_ERROR:_[phase=environment_and_tools]",
+		},
+		{
+			name:     "target_boot fallback",
+			log:      "2026-10-26 16:00:00.000000 botanist: run.go:898: botanist ERROR: botanist failed: [phase=target_boot] some unhandled boot error\n",
+			wantName: "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/botanist_ERROR:_[phase=target_boot]",
+		},
+		{
+			name:     "target_connectivity fallback",
+			log:      "2026-10-26 16:00:00.000000 botanist: run.go:898: botanist ERROR: botanist failed: [phase=target_connectivity] some unhandled ssh error\n",
+			wantName: "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/botanist_ERROR:_[phase=target_connectivity]",
+		},
+		{
+			name:     "test_execution fallback",
+			log:      "2026-10-26 16:00:00.000000 botanist: run.go:898: botanist ERROR: botanist failed: [phase=test_execution] some unhandled runner error\n",
+			wantName: "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/botanist_ERROR:_[phase=test_execution]",
+		},
+		{
+			name:     "specific check takes precedence over phase fallback",
+			log:      "2026-10-26 16:00:00.000000 botanist: run.go:898: botanist ERROR: botanist failed: [phase=target_connectivity] failed to reconnect to target: connection refused\n",
+			wantName: "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/botanist_ERROR:_failed_to_reconnect_to_target",
+		},
+		{
+			name:     "untagged failure falls back to generic botanist failed check",
+			log:      "2026-10-26 16:00:00.000000 botanist: run.go:890: botanist ERROR: botanist failed: unexpected internal error\n",
+			wantName: "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/botanist_ERROR:_botanist_failed",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			to := TestingOutputs{
+				SwarmingOutput: []byte(tc.log),
+				SwarmingSummary: &SwarmingTaskSummary{
+					Results: &SwarmingRpcsTaskResult{
+						TaskId:  "abc",
+						State:   "COMPLETED",
+						Failure: true,
+					},
+				},
+			}
+			got, _, err := RunChecks(checks, &to, "")
+			if err != nil {
+				t.Fatalf("RunChecks failed: %v", err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("RunChecks returned %d results, want 1: %+v", len(got), got)
+			}
+			if got[0].Name != tc.wantName {
+				t.Errorf("got check %q, want %q", got[0].Name, tc.wantName)
+			}
+		})
+	}
+}

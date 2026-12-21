@@ -1289,13 +1289,39 @@ failure_mode_checks:
 
 # ==============================================================================
 # CATEGORY 4: Catch-all Botanist Execution Failure
-# Fallback check for unhandled botanist errors; must always be last.
-# For top-level botanist execution failures (https://fxbug.dev/526592940).
-# This check is very generic and catches all unhandled botanist errors, so
-# it should always be the last check in StringInLogsChecks to ensure that
-# other checks have had a chance to identify more specific root causes
-# before falling back to this check.
+# Fallback checks for unhandled botanist errors; must always be last.
+# For top-level botanist execution failures (https://fxbug.dev/527958327,
+# https://fxbug.dev/526592940).
+# These checks are very generic and catch all unhandled botanist errors, so
+# they should always be last in StringInLogsChecks to ensure that other checks
+# have had a chance to identify more specific root causes before falling back.
 # ==============================================================================
+# LINT.IfChange(canonical_phases)
+- kind: "string_in_log"
+  string: "botanist ERROR: [phase=environment_and_tools]"
+  log_types: ["swarmingOutputType"]
+  category: "infra"
+  emit_top_level_test: true
+
+- kind: "string_in_log"
+  string: "botanist ERROR: [phase=target_boot]"
+  log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
+  emit_top_level_test: true
+
+- kind: "string_in_log"
+  string: "botanist ERROR: [phase=target_connectivity]"
+  log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
+  emit_top_level_test: true
+
+- kind: "string_in_log"
+  string: "botanist ERROR: [phase=test_execution]"
+  log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
+  emit_top_level_test: true
+# LINT.ThenChange(/tools/botanist/phase.go:canonical_phases, /tools/testing/tefmocheck/string_in_log_check.go:canonical_phases)
+
 - kind: "string_in_log"
   string: "botanist ERROR: botanist failed"
   log_types: ["swarmingOutputType"]
