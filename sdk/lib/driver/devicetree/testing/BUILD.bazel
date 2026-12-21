@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# In Bazel, `//src/devices/bus/drivers/platform` is a `driver_component` (not a
+# `CcInfo` target); Bazel test packages must include the platform bus driver
+# explicitly, while GN callers still rely on it transitively.
+# @bazel2gn:raw_attribute:public_deps += [ "//src/devices/bus/drivers/platform" ]
+fx_cc_library(
+    name = "board-test-helper",
+    testonly = True,
+    srcs = ["board-test-helper.cc"],
+    hdrs = ["board-test-helper.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/vfs/cpp",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//sdk/lib/driver/devicetree:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//tools/create/goldens:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/sys/component/cpp/testing:cpp_library",
+        "//sdk/lib/zbi-format",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "visitor-test-helper",
+    testonly = True,
+    hdrs = ["visitor-test-helper.h"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//sdk/lib/driver/devicetree:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//tools/create/goldens:__subpackages__",
+    ],
+    deps = ["//sdk/lib/driver/devicetree/manager:manager-test-helper"],
+    alwayslink = True,
+)

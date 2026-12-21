@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
 import("//build/test.gni")
 
 group("tests") {
@@ -13,41 +12,7 @@ group("tests") {
   ]
 }
 
-source_set("headers") {
-  public = [ "manager.h" ]
-  public_configs = [ "//sdk/config" ]
-
-  public_deps = [
-    ":node",
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
-    "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
-    "//sdk/lib/devicetree",
-    "//zircon/system/ulib/zx",
-  ]
-  if (is_fuchsia) {
-    public_deps += [ "//sdk/lib/driver/incoming/cpp" ]
-  }
-}
-
-source_set("publisher-fake") {
-  public = [
-    "publisher-fake.h",
-    "test-publisher.h",
-  ]
-  sources = [ "publisher-fake.cc" ]
-  public_configs = [ "//sdk/config" ]
-  public_deps = [
-    ":manager",
-    "//sdk/lib/async_patterns/testing/cpp",
-    "//sdk/lib/driver/testing/cpp",
-  ]
-  deps = [
-    "//sdk/lib/driver/component/cpp:node",
-    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
-    "//src/devices/bin/driver_runtime",
-  ]
-}
-
+# Kept in GN until `//sdk/lib/fidl_driver` can be built on host in Bazel.
 source_set("manager-host") {
   sources = [
     "manager.cc",
@@ -75,116 +40,6 @@ source_set("manager-host") {
   ]
 }
 
-source_set("node") {
-  sources = [ "node.cc" ]
-  public = [
-    "node.h",
-    "publisher.h",
-    "visitor.h",
-  ]
-  public_configs = [ "//sdk/config" ]
-  public_deps = [
-    "//sdk/lib/devicetree",
-    "//sdk/lib/driver/component/cpp:node",
-  ]
-  deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
-    "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
-    "//sdk/lib/driver/logging/cpp",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-source_set("manager") {
-  sources = [
-    "manager.cc",
-    "publisher-dev.cc",
-  ]
-
-  public = [
-    "manager.h",
-    "node.h",
-    "publisher-dev.h",
-    "publisher.h",
-    "visitor.h",
-  ]
-  public_configs = [ "//sdk/config" ]
-
-  deps = [
-    "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
-    "//sdk/lib/driver/incoming/cpp",
-    "//sdk/lib/driver/logging/cpp",
-    "//sdk/lib/zbi-format",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-  ]
-
-  public_deps = [
-    ":headers",
-    ":node",
-  ]
-}
-
-source_set("manager-test-helper") {
-  sources = [ "manager-test-helper.cc" ]
-  deps = [ "//sdk/lib/driver/logging/cpp" ]
-  public = [
-    "manager-test-helper.h",
-    "test-publisher.h",
-  ]
-  public_configs = [ "//sdk/config" ]
-  public_deps = [
-    ":headers",
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
-    "//sdk/lib/stdcompat",
-    "//sdk/lib/syslog/cpp",
-  ]
-  if (is_host) {
-    public_deps += [ ":manager-host" ]
-  } else {
-    public_deps += [
-      ":manager",
-      "//sdk/lib/async_patterns/cpp",
-      "//sdk/lib/driver/devicetree/manager:publisher-fake",
-      "//sdk/lib/driver/testing/cpp",
-      "//sdk/lib/driver/testing/cpp:scoped_global_logger",
-      "//src/devices/bin/driver_runtime",
-    ]
-  }
-}
-
-test("devicetree-manager-test") {
-  deps = [
-    ":manager-test-helper",
-    "//sdk/lib/driver/devicetree/visitors:driver-visitor",
-    "//sdk/lib/driver/devicetree/visitors:load-visitors",
-    "//sdk/lib/driver/devicetree/visitors:registry",
-    "//sdk/lib/driver/devicetree/visitors/default",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/lib/fxl/test:gtest_main",
-  ]
-
-  sources = [ "manager-test.cc" ]
-}
-
-fuchsia_unittest_component("devicetree-manager-test-component") {
-  component_name = "devicetree-manager-test"
-  deps = [
-    ":devicetree-manager-test",
-    "test-data:all-test-dtb",
-  ]
-}
-
-fuchsia_test_package("devicetree-manager-test-package") {
-  test_components = [ ":devicetree-manager-test-component" ]
-  package_name = "devicetree-manager-test"
-  test_specs = {
-    log_settings = {
-      max_severity = "ERROR"
-    }
-  }
-}
-
 if (is_host) {
   test("devicetree-manager-host-test") {
     sources = [ "manager-test-host.cc" ]
@@ -199,5 +54,192 @@ if (is_host) {
       "//sdk/lib/driver/logging/cpp",
       "//src/lib/fxl/test:gtest_main",
     ]
+  }
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+_VISIBILITY = [
+  "//sdk/lib/driver/devicetree/*",
+  "//src/devices/*",
+  "//tools/create/goldens/*",
+]
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_VISIBILITY" ])
+
+source_set("headers") {
+  public = [ "manager.h" ]
+  public_configs = [ "//sdk/config" ]
+  visibility = _VISIBILITY
+  public_deps = []
+  public_deps += [
+    ":node",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+    "//sdk/lib/devicetree",
+    "//zircon/system/ulib/zx",
+  ]
+  if (is_fuchsia) {
+    public_deps += [ "//sdk/lib/driver/incoming/cpp" ]
+  }
+}
+if (is_fuchsia) {
+  source_set("publisher-fake") {
+    testonly = true
+    sources = [ "publisher-fake.cc" ]
+    public = [
+      "publisher-fake.h",
+      "test-publisher.h",
+    ]
+    deps = [
+      "//sdk/lib/driver/component/cpp:node",
+      "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+      "//src/devices/bin/driver_runtime",
+    ]
+    public_configs = [ "//sdk/config" ]
+    public_deps = [
+      ":manager",
+      "//sdk/lib/async_patterns/testing/cpp",
+      "//sdk/lib/driver/testing/cpp",
+    ]
+  }
+}
+
+source_set("node") {
+  sources = [ "node.cc" ]
+  public = [
+    "node.h",
+    "publisher.h",
+    "visitor.h",
+  ]
+  deps = [
+    "//sdk/lib/driver/logging/cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
+  ]
+  public_configs = [ "//sdk/config" ]
+  visibility = _VISIBILITY
+  public_deps = [
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+    "//sdk/lib/devicetree",
+    "//sdk/lib/driver/component/cpp:node",
+    "//zircon/system/ulib/zx",
+  ]
+}
+if (is_fuchsia) {
+  source_set("manager") {
+    sources = [
+      "manager.cc",
+      "publisher-dev.cc",
+    ]
+    public = [
+      "manager.h",
+      "node.h",
+      "publisher-dev.h",
+      "publisher.h",
+      "visitor.h",
+    ]
+    deps = [
+      "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+      "//sdk/lib/driver/incoming/cpp",
+      "//sdk/lib/driver/logging/cpp",
+      "//sdk/lib/zbi-format",
+      "//src/devices/bind/fuchsia:fuchsia_cpp",
+    ]
+    public_configs = [ "//sdk/config" ]
+    visibility = _VISIBILITY
+    public_deps = [
+      ":headers",
+      ":node",
+    ]
+  }
+}
+
+source_set("manager-test-helper") {
+  testonly = true
+  sources = [ "manager-test-helper.cc" ]
+  public = [
+    "manager-test-helper.h",
+    "test-publisher.h",
+  ]
+  deps = [ "//sdk/lib/driver/logging/cpp" ]
+  public_configs = [ "//sdk/config" ]
+  visibility = _VISIBILITY
+  public_deps = []
+  public_deps += [
+    ":headers",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/lib/stdcompat",
+    "//sdk/lib/syslog/cpp",
+  ]
+  if (is_fuchsia) {
+    public_deps += [
+      ":manager",
+      ":publisher-fake",
+      "//sdk/lib/async_patterns/cpp",
+      "//sdk/lib/driver/testing/cpp",
+      "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+      "//src/devices/bin/driver_runtime",
+    ]
+  }
+  if (is_host) {
+    public_deps += [ ":manager-host" ]
+  }
+}
+
+cc_test_executable("devicetree-manager-test") {
+  sources = [ "manager-test.cc" ]
+  deps = [
+    ":manager-test-helper",
+    "//sdk/lib/driver/devicetree/manager/test-data:headers",
+    "//sdk/lib/driver/devicetree/visitors:driver-visitor",
+    "//sdk/lib/driver/devicetree/visitors:load-visitors",
+    "//sdk/lib/driver/devicetree/visitors:registry",
+    "//sdk/lib/driver/devicetree/visitors/default",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/lib/fxl/test:gtest_main",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+fuchsia_unittest_package("devicetree-manager-test-package") {
+  package_name = "devicetree-manager-test-gn"
+  component_name = "devicetree-manager-test"
+  deps = [
+    ":devicetree-manager-test",
+    "//sdk/lib/driver/devicetree/manager/test-data:basic-properties-dtb",
+    "//sdk/lib/driver/devicetree/manager/test-data:simple-dtb",
+    "//sdk/lib/driver/devicetree/manager/test-data:status-disabled-dtb",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
   }
 }

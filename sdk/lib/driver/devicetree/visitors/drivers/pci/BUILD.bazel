@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "pci",
+    srcs = ["pci.cc"],
+    hdrs = [
+        "interrupt.h",
+        "pci.h",
+    ],
+    implementation_deps = ["//sdk/lib/driver/logging/cpp"],
+    includes = ["../../../../../.."],
+    visibility = [
+        "//sdk/lib/driver/devicetree:__subpackages__",
+        "//src/devices/board/drivers/crosvm:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/driver/devicetree/visitors:driver-visitor",
+        "//zircon/system/ulib/hwreg",
+    ],
+    alwayslink = True,
+)
