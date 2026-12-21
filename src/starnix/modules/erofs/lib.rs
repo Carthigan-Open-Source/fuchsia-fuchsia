@@ -40,8 +40,9 @@ use starnix_core::vfs::{
     SpecialNode, SymlinkTarget, ValueOrSize, default_seek, emit_dotdot, fileops_impl_directory,
     fileops_impl_noop_sync, fs_node_impl_dir_readonly, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
-use starnix_logging::{impossible_error, log_error, log_info, log_warn, track_stub};
+use starnix_logging::{impossible_error, log_error, log_info, log_warn};
 use starnix_types::vfs::default_statfs;
+use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::mount_flags::FileSystemFlags;
@@ -139,9 +140,6 @@ fn validate_file_mode(raw_mode: u16) -> Result<FileMode, Errno> {
 /// Converts on-disk EROFS inode metadata (`NodeInner`) into Starnix's `FsNodeInfo`.
 fn fs_node_info(node: &NodeInner, block_size: u64) -> Result<FsNodeInfo, Errno> {
     let mode = validate_file_mode(node.mode())?;
-    if mode.is_chr() || mode.is_blk() {
-        track_stub!(TODO("https://fxbug.dev/597366501"), "erofs device node rdev");
-    }
     // EROFS only stores a single timestamp (mtime / build time) per inode, so all three POSIX
     // timestamps are initialized to `mtime_ns`.
     let time = UtcInstant::from_nanos(node.mtime_ns() as i64);
@@ -151,6 +149,7 @@ fn fs_node_info(node: &NodeInner, block_size: u64) -> Result<FsNodeInfo, Errno> 
         link_count: node.link_count() as usize,
         uid: node.uid(),
         gid: node.gid(),
+        rdev: DeviceId::from_bits(node.rdev()),
         size: node.size() as usize,
         // `st_blocks` is always reported in 512-byte (`DEFAULT_BYTES_PER_BLOCK`) units.
         blksize: DEFAULT_BYTES_PER_BLOCK,
@@ -625,10 +624,11 @@ pub fn new_fs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erofs::ErofsError;
     use erofs::format::{DIRENT_SIZE, EROFS_MAGIC, INODE_SLOT_SIZE, SUPERBLOCK_OFFSET};
+    use erofs::{ErofsError, InodeDataLayout};
     use fidl_fuchsia_storage_mapping::FileSessionRequest;
     use futures::TryStreamExt as _;
+    use starnix_core::device::mem::mem_device_init;
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use starnix_core::vfs::{LookupContext, Namespace, NamespaceNode, SymlinkMode, WhatToMount};
@@ -1208,44 +1208,103 @@ mod tests {
         .await;
     }
 
+    const fn encode_data_layout(data_layout: InodeDataLayout) -> u16 {
+        match data_layout {
+            InodeDataLayout::FlatPlain => 0,
+            InodeDataLayout::CompressedFull => 1,
+            InodeDataLayout::FlatInline => 2,
+            InodeDataLayout::CompressedCompact => 3,
+        }
+    }
+
     /// Writes a compact EROFS inode (`erofs::format::InodeCompact`, 32 bytes) into `slot`.
     fn write_compact_inode(
         slot: &mut [u8],
+        data_layout: InodeDataLayout,
         mode: u16,
         link_count: u16,
         size: u32,
-        block_addr: u32,
+        raw_u: u32,
         ino: u32,
     ) {
         assert_eq!(slot.len(), INODE_SLOT_SIZE as usize);
         slot.fill(0);
-        // `format` = 0 (compact inode, FlatPlain layout), `xattr_icount` = 0.
+        let format = encode_data_layout(data_layout) << 1;
+        slot[0..2].copy_from_slice(&format.to_le_bytes());
         slot[4..6].copy_from_slice(&mode.to_le_bytes());
         slot[6..8].copy_from_slice(&link_count.to_le_bytes());
         slot[8..12].copy_from_slice(&size.to_le_bytes());
-        slot[16..20].copy_from_slice(&block_addr.to_le_bytes());
+        slot[16..20].copy_from_slice(&raw_u.to_le_bytes());
         slot[20..24].copy_from_slice(&ino.to_le_bytes());
+    }
+
+    /// Writes an extended EROFS inode (`erofs::format::InodeExtended`, 64 bytes) into `slot`.
+    fn write_extended_inode(
+        slot: &mut [u8],
+        data_layout: InodeDataLayout,
+        mode: u16,
+        link_count: u32,
+        size: u64,
+        raw_u: u32,
+        ino: u32,
+    ) {
+        assert_eq!(slot.len(), (INODE_SLOT_SIZE * 2) as usize);
+        slot.fill(0);
+        let format = 1u16 | (encode_data_layout(data_layout) << 1);
+        slot[0..2].copy_from_slice(&format.to_le_bytes());
+        slot[4..6].copy_from_slice(&mode.to_le_bytes());
+        slot[8..16].copy_from_slice(&size.to_le_bytes());
+        slot[16..20].copy_from_slice(&raw_u.to_le_bytes());
+        slot[20..24].copy_from_slice(&ino.to_le_bytes());
+        slot[44..48].copy_from_slice(&link_count.to_le_bytes());
     }
 
     struct SyntheticChild<'a> {
         name: &'a str,
         file_type: FileType,
         mode: u16,
-        size: u32,
+        size: u64,
+        raw_u: u32,
+        extended: bool,
+        data_layout: InodeDataLayout,
     }
 
     impl<'a> SyntheticChild<'a> {
         const fn new(name: &'a str, file_type: FileType, mode: u16) -> Self {
-            Self { name, file_type, mode, size: 0 }
+            Self {
+                name,
+                file_type,
+                mode,
+                size: 0,
+                raw_u: 0,
+                extended: false,
+                data_layout: InodeDataLayout::FlatPlain,
+            }
         }
 
-        const fn with_size(name: &'a str, file_type: FileType, mode: u16, size: u32) -> Self {
-            Self { name, file_type, mode, size }
+        const fn extended(mut self) -> Self {
+            self.extended = true;
+            self
+        }
+
+        const fn with_raw_u(mut self, raw_u: u32) -> Self {
+            self.raw_u = raw_u;
+            self
+        }
+
+        const fn with_size(mut self, size: u64) -> Self {
+            self.size = size;
+            self
+        }
+
+        const fn with_data_layout(mut self, data_layout: InodeDataLayout) -> Self {
+            self.data_layout = data_layout;
+            self
         }
     }
 
     /// Builds a minimal 3-block EROFS image containing a root directory (`nid = 0`) and one
-    /// compact child inode per entry in `children`.
+    /// child inode per entry in `children`.
     fn build_synthetic_erofs_image(children: &[SyntheticChild<'_>]) -> Vec<u8> {
         let mut image = vec![0u8; SYNTHETIC_TOTAL_BLOCKS as usize * SYNTHETIC_BLOCK_SIZE];
         let meta_offset = SYNTHETIC_META_BLOCK as usize * SYNTHETIC_BLOCK_SIZE;
@@ -1258,18 +1317,36 @@ mod tests {
         dirents.push((".", SYNTHETIC_ROOT_NID, FileType::Dir));
         dirents.push(("..", SYNTHETIC_ROOT_NID, FileType::Dir));
 
+        let mut next_nid = 1u64;
         for (index, child) in children.iter().enumerate() {
-            let nid = (index + 1) as u64;
+            let nid = next_nid;
             let ino = (index + 2) as u32;
             let slot_start = meta_offset + nid as usize * inode_slot_size;
-            write_compact_inode(
-                &mut image[slot_start..slot_start + inode_slot_size],
-                child.mode,
-                1,
-                child.size,
-                0,
-                ino,
-            );
+            if child.extended {
+                write_extended_inode(
+                    &mut image[slot_start..slot_start + 2 * inode_slot_size],
+                    child.data_layout,
+                    child.mode,
+                    1,
+                    child.size,
+                    child.raw_u,
+                    ino,
+                );
+                next_nid += 2;
+            } else {
+                let compact_size =
+                    u32::try_from(child.size).expect("compact inode size must fit in u32");
+                write_compact_inode(
+                    &mut image[slot_start..slot_start + inode_slot_size],
+                    child.data_layout,
+                    child.mode,
+                    1,
+                    compact_size,
+                    child.raw_u,
+                    ino,
+                );
+                next_nid += 1;
+            }
             dirents.push((child.name, nid, child.file_type));
         }
         dirents.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
@@ -1293,6 +1370,7 @@ mod tests {
         // Write the root directory compact inode at `nid = 0`.
         write_compact_inode(
             &mut image[meta_offset..meta_offset + inode_slot_size],
+            InodeDataLayout::FlatPlain,
             (FileMode::IFDIR | FileMode::from_bits(0o755)).bits() as u16,
             2,
             name_offset as u32,
@@ -1435,30 +1513,14 @@ mod tests {
             // `FileSession.CreateVmo` (rather than short-circuiting `size == 0`) if they were
             // erroneously routed through `ErofsFile`.
             let image = build_synthetic_erofs_image(&[
-                SyntheticChild::with_size(
-                    "blk",
-                    FileType::BlkDev,
-                    0o060644,
-                    SYNTHETIC_SPECIAL_NODE_SIZE,
-                ),
-                SyntheticChild::with_size(
-                    "chr",
-                    FileType::ChrDev,
-                    0o020644,
-                    SYNTHETIC_SPECIAL_NODE_SIZE,
-                ),
-                SyntheticChild::with_size(
-                    "fifo",
-                    FileType::Fifo,
-                    0o010644,
-                    SYNTHETIC_SPECIAL_NODE_SIZE,
-                ),
-                SyntheticChild::with_size(
-                    "sock",
-                    FileType::Sock,
-                    0o140644,
-                    SYNTHETIC_SPECIAL_NODE_SIZE,
-                ),
+                SyntheticChild::new("blk", FileType::BlkDev, 0o060644)
+                    .with_size(SYNTHETIC_SPECIAL_NODE_SIZE.into()),
+                SyntheticChild::new("chr", FileType::ChrDev, 0o020644)
+                    .with_size(SYNTHETIC_SPECIAL_NODE_SIZE.into()),
+                SyntheticChild::new("fifo", FileType::Fifo, 0o010644)
+                    .with_size(SYNTHETIC_SPECIAL_NODE_SIZE.into()),
+                SyntheticChild::new("sock", FileType::Sock, 0o140644)
+                    .with_size(SYNTHETIC_SPECIAL_NODE_SIZE.into()),
             ]);
             let create_vmo_count = Arc::new(AtomicUsize::new(0));
             let (_fs, ns) = mount_synthetic_erofs(current_task, &image, create_vmo_count.clone());
@@ -1530,6 +1592,105 @@ mod tests {
                 errno!(ENODEV)
             );
 
+            assert_eq!(create_vmo_count.load(Ordering::Relaxed), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_special_node_rdev_and_metadata() {
+        fn new_encode_dev(major: u32, minor: u32) -> u32 {
+            (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & 0xfff00) << 12)
+        }
+
+        let chr_compact_dev = DeviceId::new(1, 3);
+        let chr_ext_dev = DeviceId::new(0xabc, 0x12345);
+        let blk_compact_dev = DeviceId::new(259, 0x101);
+        let blk_ext_dev = DeviceId::new(0xfff, 0xfffff);
+
+        let children = [
+            SyntheticChild::new("blk_compact", FileType::BlkDev, 0o060600)
+                .with_raw_u(new_encode_dev(blk_compact_dev.major(), blk_compact_dev.minor()))
+                .with_size(u32::MAX as u64)
+                .with_data_layout(InodeDataLayout::CompressedCompact),
+            SyntheticChild::new("blk_ext", FileType::BlkDev, 0o060640)
+                .extended()
+                .with_raw_u(new_encode_dev(blk_ext_dev.major(), blk_ext_dev.minor()))
+                .with_size(u64::MAX)
+                .with_data_layout(InodeDataLayout::CompressedFull),
+            SyntheticChild::new("chr_compact", FileType::ChrDev, 0o020666)
+                .with_raw_u(new_encode_dev(chr_compact_dev.major(), chr_compact_dev.minor()))
+                .with_size(u32::MAX as u64),
+            SyntheticChild::new("chr_ext", FileType::ChrDev, 0o020600)
+                .extended()
+                .with_raw_u(new_encode_dev(chr_ext_dev.major(), chr_ext_dev.minor()))
+                .with_size(u64::MAX)
+                .with_data_layout(InodeDataLayout::CompressedCompact),
+            SyntheticChild::new("fifo", FileType::Fifo, 0o010644)
+                .with_raw_u(0xdead_beef)
+                .with_size(u32::MAX as u64)
+                .with_data_layout(InodeDataLayout::CompressedFull),
+            SyntheticChild::new("sock", FileType::Sock, 0o140755)
+                .extended()
+                .with_raw_u(0xcafe_babe)
+                .with_size(u64::MAX),
+        ];
+        let image = build_synthetic_erofs_image(&children);
+
+        let expected = [
+            ("blk_compact", 0o060600u16, blk_compact_dev),
+            ("blk_ext", 0o060640, blk_ext_dev),
+            ("chr_compact", 0o020666, chr_compact_dev),
+            ("chr_ext", 0o020600, chr_ext_dev),
+            ("fifo", 0o010644, DeviceId::NONE),
+            ("sock", 0o140755, DeviceId::NONE),
+        ];
+
+        // 1. Verify `fs_node_info` directly.
+        let vmo = zx::Vmo::create(image.len() as u64).expect("create vmo");
+        vmo.write(&image, 0).expect("write vmo");
+        let reader = Arc::new(VmoReader::new(Arc::new(vmo)).expect("VmoReader::new"));
+        let erofs_fs = ErofsFilesystem::new(reader).expect("ErofsFilesystem::new");
+        let root_node = erofs_fs.root_node();
+        for &(name, mode, expected_dev) in &expected {
+            let parsed = erofs_fs
+                .lookup(&root_node, name)
+                .expect("erofs lookup")
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert!(matches!(parsed, Node::Special(_)), "{name} should be Node::Special");
+            let info = fs_node_info(&parsed, erofs_fs.block_size()).expect("fs_node_info");
+            assert_eq!(info.mode, FileMode::from_bits(mode.into()), "{name} mode");
+            assert_eq!(info.rdev, expected_dev, "{name} rdev");
+            assert_eq!(info.size, 0, "{name} size");
+            assert_eq!(info.blocks, 0, "{name} blocks");
+        }
+
+        // 2. Verify `lookup_node`, `stat()`, and in-process device dispatch through a mounted
+        // Starnix filesystem.
+        spawn_kernel_and_run(async move |current_task| {
+            mem_device_init(current_task.kernel()).expect("mem_device_init");
+            let create_vmo_count = Arc::new(AtomicUsize::new(0));
+            let (_fs, ns) = mount_synthetic_erofs(current_task, &image, create_vmo_count.clone());
+            let root = ns.root();
+            for &(name, mode, expected_dev) in &expected {
+                let entry = lookup_node(current_task, &root, name.as_bytes());
+                assert_eq!(entry.entry.node.info().rdev, expected_dev, "{name} info.rdev");
+                let stat = entry.entry.node.stat(current_task).expect("stat");
+                assert_eq!(stat.st_mode, u32::from(mode), "{name} st_mode");
+                assert_eq!(stat.st_rdev, expected_dev.bits(), "{name} st_rdev");
+                assert_eq!(stat.st_size, 0, "{name} st_size");
+                assert_eq!(stat.st_blocks, 0, "{name} st_blocks");
+            }
+
+            // `chr_compact` is 1:3 (`/dev/null`): verify writes are discarded and reads return EOF.
+            let null_entry = lookup_node(current_task, &root, b"chr_compact");
+            let null_file = null_entry
+                .open(current_task, OpenFlags::RDWR)
+                .expect("open chr_compact (/dev/null)");
+            let mut input = VecInputBuffer::new(b"discard");
+            assert_eq!(null_file.write(current_task, &mut input).expect("write /dev/null"), 7);
+            let mut output = VecOutputBuffer::new(16);
+            assert_eq!(null_file.read(current_task, &mut output).expect("read /dev/null"), 0);
             assert_eq!(create_vmo_count.load(Ordering::Relaxed), 0);
         })
         .await;
