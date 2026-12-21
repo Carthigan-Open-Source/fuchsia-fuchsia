@@ -62,11 +62,18 @@ impl<T: StackNode> AtomicStack<T> {
     }
 
     /// Returns true if the stack is empty.
+    ///
+    /// Uses `SeqCst` ordering so callers can participate in a single `SeqCst` total order with
+    /// [`Self::push_front`].
     pub(crate) fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Acquire).is_null()
+        self.head.load(Ordering::SeqCst).is_null()
     }
 
     /// Push an element onto the front of the stack.
+    ///
+    /// Uses `SeqCst` ordering on the publishing compare-exchange so prior writes to the node
+    /// synchronize with [`Self::take`] and so callers can participate in a single `SeqCst` total
+    /// order with [`Self::is_empty`].
     pub(crate) fn push_front(&self, data: T) {
         let node_ptr = data.into_raw();
         // SAFETY: Per the `StackNode` contract, `node_ptr` is valid for reads and writes and is
@@ -76,12 +83,13 @@ impl<T: StackNode> AtomicStack<T> {
         loop {
             let head = self.head.load(Ordering::Relaxed);
             node.next = head;
-            // This uses Release ordering to synchronize with the Acquire in `take_head`.  We need
-            // all writes to the element prior to here to be visible in another thread that takes
-            // the stack.
+            // `SeqCst` ordering provides the `Release` semantics needed to synchronize with the
+            // `Acquire` swap in `take_head` (making all prior writes to the node visible to the
+            // thread that takes the stack), and places this push in the `SeqCst` total order with
+            // `is_empty` and other `SeqCst` operations (such as the advancer sleep/wake handshake).
             if self
                 .head
-                .compare_exchange(head, node_ptr, Ordering::Release, Ordering::Relaxed)
+                .compare_exchange(head, node_ptr, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
             {
                 break;
