@@ -5,26 +5,39 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/result.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <limits>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/input.h>
+#include <linux/netlink.h>
 #include <linux/uinput.h>
 
 #include "src/lib/files/file.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
@@ -761,6 +774,395 @@ TEST_F(UinputTest, UiSetPhysAfterCreateReturnsEinval) {
   ASSERT_EQ(res, 0);
   uinput_fd_.reset();
   EXPECT_TRUE(test_helper::WaitForDevicesRemoved(ls_before));
+}
+
+// Monitors kernel `NETLINK_KOBJECT_UEVENT` messages for `SUBSYSTEM=input` `DEVNAME=input/event*`
+// add/remove events using `poll()` without polling sleeps.
+class UeventMonitor {
+ public:
+  static constexpr std::chrono::seconds kDefaultTimeout{30};
+
+  static fit::result<int, UeventMonitor> Create() {
+    fbl::unique_fd fd(socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT));
+    if (!fd.is_valid()) {
+      return fit::error(errno);
+    }
+
+    constexpr int kBufferSize = 16 * 1024 * 1024;
+    if (setsockopt(fd.get(), SOL_SOCKET, SO_RCVBUFFORCE, &kBufferSize, sizeof(kBufferSize)) != 0) {
+      setsockopt(fd.get(), SOL_SOCKET, SO_RCVBUF, &kBufferSize, sizeof(kBufferSize));
+    }
+
+    sockaddr_nl address = {};
+    address.nl_family = AF_NETLINK;
+    address.nl_pid = 0;
+    // Multicast group 1 delivers kernel uevents (excluding userspace udevd group 2).
+    address.nl_groups = 1;
+    if (bind(fd.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+      return fit::error(errno);
+    }
+
+    return fit::ok(UeventMonitor(std::move(fd)));
+  }
+
+  UeventMonitor(UeventMonitor&&) noexcept = default;
+  UeventMonitor& operator=(UeventMonitor&&) noexcept = default;
+  UeventMonitor(const UeventMonitor&) = delete;
+  UeventMonitor& operator=(const UeventMonitor&) = delete;
+
+  size_t active_event_count() const { return active_event_devnames_.size(); }
+
+  // Drains all currently queued uevents without blocking so the receive buffer does not overflow.
+  fit::result<int> DrainNonBlocking() {
+    while (true) {
+      auto read_res = TryReadNext();
+      if (read_res.is_error()) {
+        return read_res.take_error();
+      }
+      if (read_res.value().status == ReadStatus::kEmpty) {
+        return fit::ok();
+      }
+    }
+  }
+
+  // Waits via `poll()` for an `ACTION=add` uevent for `SUBSYSTEM=input` with
+  // `DEVNAME=input/event*` whose `/dev/<devname>` reports `GOOGLE_VENDOR_ID` and
+  // `expected_product` via `EVIOCGID`.
+  std::optional<std::string> WaitForEventAdd(uint16_t expected_product,
+                                             std::chrono::milliseconds timeout = kDefaultTimeout) {
+    std::optional<std::string> matched_devname;
+    WaitUntil(timeout, [&](const std::optional<InputEventUevent>& event) {
+      if (!event.has_value() || event->action != "add") {
+        return false;
+      }
+      fbl::unique_fd event_fd(open(("/dev/" + event->devname).c_str(), O_RDONLY | O_CLOEXEC));
+      if (!event_fd.is_valid()) {
+        return false;
+      }
+      input_id got_id = {};
+      if (ioctl(event_fd.get(), EVIOCGID, &got_id) == 0 && got_id.vendor == GOOGLE_VENDOR_ID &&
+          got_id.product == expected_product) {
+        matched_devname = event->devname;
+        return true;
+      }
+      return false;
+    });
+    return matched_devname;
+  }
+
+  // Waits via `poll()` until an `ACTION=remove` uevent arrives for `target_devname`.
+  bool WaitForEventRemove(std::string_view target_devname,
+                          std::chrono::milliseconds timeout = kDefaultTimeout) {
+    return WaitUntil(timeout, [&](const std::optional<InputEventUevent>& event) {
+      return event.has_value() && event->action == "remove" && event->devname == target_devname;
+    });
+  }
+
+  // Waits via `poll()` until every `input/event*` device whose `add` uevent was observed by this
+  // monitor has emitted its corresponding `remove` uevent.
+  bool WaitForAllRemoved(std::chrono::milliseconds timeout = kDefaultTimeout) {
+    return WaitUntil(timeout, [&](const std::optional<InputEventUevent>&) {
+      return active_event_devnames_.empty();
+    });
+  }
+
+ private:
+  struct InputEventUevent {
+    std::string action;
+    std::string devname;
+  };
+
+  enum class ReadStatus : uint8_t {
+    kDatagram,
+    kEmpty,
+  };
+
+  struct ReadOutcome {
+    ReadStatus status;
+    std::optional<InputEventUevent> event;
+  };
+
+  explicit UeventMonitor(fbl::unique_fd fd) : fd_(std::move(fd)) {}
+
+  template <typename Predicate>
+  bool WaitUntil(std::chrono::milliseconds timeout, Predicate&& predicate) {
+    if (predicate(std::nullopt)) {
+      return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+      while (true) {
+        auto read_res = TryReadNext();
+        if (read_res.is_error()) {
+          ADD_FAILURE() << "recv() on uevent socket failed: " << strerror(read_res.error_value())
+                        << " (" << read_res.error_value() << ")";
+          return false;
+        }
+        if (read_res.value().status == ReadStatus::kEmpty) {
+          break;
+        }
+        if (predicate(read_res.value().event)) {
+          return true;
+        }
+      }
+      if (!WaitReadableUntil(deadline)) {
+        return false;
+      }
+    }
+  }
+
+  bool WaitReadableUntil(std::chrono::steady_clock::time_point deadline) const {
+    while (true) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return false;
+      }
+      const auto remaining_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      const int timeout_ms =
+          static_cast<int>(std::clamp<int64_t>(remaining_ms, 1, std::numeric_limits<int>::max()));
+      pollfd pfd = {.fd = fd_.get(), .events = POLLIN, .revents = 0};
+      const int res = poll(&pfd, 1, timeout_ms);
+      if (res < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        ADD_FAILURE() << "poll() on uevent socket failed: " << strerror(errno);
+        return false;
+      }
+      if (res == 0) {
+        continue;
+      }
+      const auto revents = static_cast<uint16_t>(pfd.revents);
+      if ((revents & static_cast<uint16_t>(POLLIN)) != 0) {
+        return true;
+      }
+      if ((revents & static_cast<uint16_t>(POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        ADD_FAILURE() << "Unexpected poll revents on uevent socket: " << pfd.revents;
+        return false;
+      }
+    }
+  }
+
+  // Reads one uevent datagram without blocking. Returns `ReadStatus::kEmpty` on
+  // `EAGAIN`/`EWOULDBLOCK`, `fit::error(errno)` on any other `recv()` error, or
+  // `ReadStatus::kDatagram` (with `event` populated when it matches `SUBSYSTEM=input` and
+  // `DEVNAME=input/event*`).
+  fit::result<int, ReadOutcome> TryReadNext() {
+    char buffer[4096];
+    const ssize_t bytes = HANDLE_EINTR(recv(fd_.get(), buffer, sizeof(buffer), MSG_DONTWAIT));
+    if (bytes < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return fit::ok(ReadOutcome{.status = ReadStatus::kEmpty, .event = std::nullopt});
+      }
+      return fit::error(errno);
+    }
+
+    std::string_view payload(buffer, static_cast<size_t>(bytes));
+    std::string_view action;
+    std::string_view subsystem;
+    std::string_view devname;
+    size_t pos = 0;
+    while (pos < payload.size()) {
+      const size_t end = payload.find('\0', pos);
+      const std::string_view field =
+          payload.substr(pos, end == std::string_view::npos ? payload.size() - pos : end - pos);
+      if (field.starts_with("ACTION=")) {
+        action = field.substr(sizeof("ACTION=") - 1);
+      } else if (field.starts_with("SUBSYSTEM=")) {
+        subsystem = field.substr(sizeof("SUBSYSTEM=") - 1);
+      } else if (field.starts_with("DEVNAME=")) {
+        devname = field.substr(sizeof("DEVNAME=") - 1);
+      }
+      if (end == std::string_view::npos) {
+        break;
+      }
+      pos = end + 1;
+    }
+
+    std::optional<InputEventUevent> event;
+    if (subsystem == "input" && devname.starts_with("input/event") &&
+        (action == "add" || action == "remove")) {
+      if (action == "add") {
+        active_event_devnames_.insert(std::string(devname));
+      } else {
+        active_event_devnames_.erase(std::string(devname));
+      }
+      event = InputEventUevent{
+          .action = std::string(action),
+          .devname = std::string(devname),
+      };
+    }
+    return fit::ok(ReadOutcome{.status = ReadStatus::kDatagram, .event = std::move(event)});
+  }
+
+  fbl::unique_fd fd_;
+  std::set<std::string> active_event_devnames_;
+};
+
+// RAII owner for a `/dev/uinput` virtual keyboard device. Calls `UI_DEV_DESTROY` and closes the FD
+// on destruction so early assertion failures never leak input devices across tests.
+class ScopedUinputKeyboard {
+ public:
+  ScopedUinputKeyboard() = default;
+  ScopedUinputKeyboard(ScopedUinputKeyboard&&) noexcept = default;
+  ScopedUinputKeyboard& operator=(ScopedUinputKeyboard&& other) noexcept {
+    if (this != &other) {
+      Destroy();
+      fd_ = std::move(other.fd_);
+    }
+    return *this;
+  }
+  ScopedUinputKeyboard(const ScopedUinputKeyboard&) = delete;
+  ScopedUinputKeyboard& operator=(const ScopedUinputKeyboard&) = delete;
+
+  ~ScopedUinputKeyboard() { Destroy(); }
+
+  static fit::result<int, ScopedUinputKeyboard> Create(std::string_view name, uint16_t product) {
+    fbl::unique_fd fd(open("/dev/uinput", O_RDWR | O_CLOEXEC));
+    if (!fd.is_valid()) {
+      return fit::error(errno);
+    }
+    if (ioctl(fd.get(), UI_SET_EVBIT, EV_SYN) != 0) {
+      return fit::error(errno);
+    }
+    if (ioctl(fd.get(), UI_SET_EVBIT, EV_KEY) != 0) {
+      return fit::error(errno);
+    }
+    if (ioctl(fd.get(), UI_SET_KEYBIT, KEY_A) != 0) {
+      return fit::error(errno);
+    }
+
+    uinput_setup usetup = {
+        .id = {.bustype = BUS_VIRTUAL, .vendor = GOOGLE_VENDOR_ID, .product = product},
+    };
+    const size_t copy_len = std::min(name.size(), sizeof(usetup.name) - 1);
+    if (copy_len > 0) {
+      memcpy(usetup.name, name.data(), copy_len);
+    }
+    usetup.name[copy_len] = '\0';
+
+    if (ioctl(fd.get(), UI_DEV_SETUP, &usetup) != 0) {
+      return fit::error(errno);
+    }
+    if (ioctl(fd.get(), UI_DEV_CREATE) != 0) {
+      return fit::error(errno);
+    }
+
+    return fit::ok(ScopedUinputKeyboard(std::move(fd)));
+  }
+
+  void Destroy() {
+    if (fd_.is_valid()) {
+      EXPECT_THAT(ioctl(fd_.get(), UI_DEV_DESTROY), SyscallSucceeds());
+      fd_.reset();
+    }
+  }
+
+ private:
+  explicit ScopedUinputKeyboard(fbl::unique_fd fd) : fd_(std::move(fd)) {}
+
+  fbl::unique_fd fd_;
+};
+
+// Counts pre-existing `/dev/input/event<N>` nodes in `baseline_devices` whose event index falls
+// within `[0, relay_capacity)`.
+size_t CountBaselineRelayEventDevices(const std::set<std::string>& baseline_devices,
+                                      size_t relay_capacity) {
+  constexpr std::string_view kEventPrefix = "event";
+  size_t count = 0;
+  for (const std::string& entry : baseline_devices) {
+    const std::string_view name(entry);
+    if (!name.starts_with(kEventPrefix)) {
+      continue;
+    }
+    const std::string_view suffix = name.substr(kEventPrefix.size());
+    size_t event_index = 0;
+    const char* const begin = suffix.data();
+    const char* const end = begin + suffix.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, event_index);
+    if (ec == std::errc() && ptr == end && event_index < relay_capacity) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// Verifies that creating more than 64 concurrent `/dev/uinput` devices does not crash the kernel or
+// input relay, and that destroying an existing device allows subsequent uinput device creation to
+// recycle a minor number and expose a working `/dev/input/event*` node.
+TEST_F(UinputTest, CreateMoreThan64ConcurrentDevices) {
+  constexpr size_t kMinRelayCapacity = 64;
+  constexpr int kAdditionalDevices = 65;
+  constexpr uint16_t kAnchorProductId = 100;
+  constexpr uint16_t kAdditionalProductIdBase = 101;
+  constexpr uint16_t kProbeProductId = 200;
+
+  const size_t baseline_relay_count =
+      CountBaselineRelayEventDevices(baseline_devices_, kMinRelayCapacity);
+
+  auto monitor_res = UeventMonitor::Create();
+  ASSERT_THAT(monitor_res, SyscallResultIsOk());
+  UeventMonitor monitor = std::move(monitor_res.value());
+
+  ScopedUinputKeyboard anchor;
+  std::vector<ScopedUinputKeyboard> additional_devices;
+  additional_devices.reserve(kAdditionalDevices);
+  ScopedUinputKeyboard probe;
+
+  auto cleanup = fit::defer([&] {
+    probe.Destroy();
+    additional_devices.clear();
+    anchor.Destroy();
+    EXPECT_TRUE(monitor.WaitForAllRemoved())
+        << "Timed out waiting for uinput device remove uevents during cleanup";
+  });
+
+  // 1. Create an anchor keyboard and observe its `add` uevent and sysfs class entry.
+  auto anchor_res = ScopedUinputKeyboard::Create("uinput_exhaustion_anchor", kAnchorProductId);
+  ASSERT_THAT(anchor_res, SyscallResultIsOk());
+  anchor = std::move(anchor_res.value());
+
+  auto anchor_devname = monitor.WaitForEventAdd(kAnchorProductId);
+  ASSERT_TRUE(anchor_devname.has_value()) << "Timed out waiting for anchor add uevent";
+  EXPECT_THAT(access(("/sys/class/" + *anchor_devname).c_str(), F_OK), SyscallSucceeds());
+
+  // 2. Create 65 additional concurrent keyboards (total >64) while draining uevents so the netlink
+  // socket receive buffer does not overflow. Kernels with a fixed minor pool may return ENOSPC
+  // synchronously from `UI_DEV_CREATE` or reject excess devices asynchronously in the input relay.
+  for (int i = 0; i < kAdditionalDevices; ++i) {
+    char name[UINPUT_MAX_NAME_SIZE];
+    std::snprintf(name, sizeof(name), "uinput_exhaustion_kbd_%d", i);
+    auto dev_res =
+        ScopedUinputKeyboard::Create(name, static_cast<uint16_t>(kAdditionalProductIdBase + i));
+    if (dev_res.is_error()) {
+      ASSERT_THAT(dev_res, SyscallResultIsErrno(ENOSPC)) << "device " << i;
+      break;
+    }
+    additional_devices.push_back(std::move(dev_res.value()));
+    ASSERT_THAT(monitor.DrainNonBlocking(), SyscallResultIsOk());
+  }
+
+  // 3. Destroy the anchor keyboard and wait for its `remove` uevent. This acts as a FIFO fence
+  // proving the kernel and input relay survived all prior additions, kept at least 63 devices
+  // active (including any pre-existing baseline relay-range devices), and freed the anchor's minor.
+  anchor.Destroy();
+  ASSERT_TRUE(monitor.WaitForEventRemove(*anchor_devname))
+      << "Timed out waiting for remove uevent for " << *anchor_devname;
+  EXPECT_GE(baseline_relay_count + monitor.active_event_count(), kMinRelayCapacity - 1);
+  EXPECT_THAT(access(("/sys/class/" + *anchor_devname).c_str(), F_OK),
+              SyscallFailsWithErrno(ENOENT));
+
+  // 4. Create a post-saturation probe keyboard and verify it recycles a freed minor and exposes a
+  // working `/dev/input/event*` and `/sys/class/input/event*` node.
+  auto probe_res = ScopedUinputKeyboard::Create("uinput_exhaustion_probe", kProbeProductId);
+  ASSERT_THAT(probe_res, SyscallResultIsOk());
+  probe = std::move(probe_res.value());
+
+  auto probe_devname = monitor.WaitForEventAdd(kProbeProductId);
+  ASSERT_TRUE(probe_devname.has_value()) << "Timed out waiting for probe add uevent";
+  EXPECT_GE(baseline_relay_count + monitor.active_event_count(), kMinRelayCapacity);
+  EXPECT_THAT(access(("/sys/class/" + *probe_devname).c_str(), F_OK), SyscallSucceeds());
 }
 
 }  // namespace
