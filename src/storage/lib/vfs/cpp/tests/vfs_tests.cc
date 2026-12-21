@@ -375,4 +375,34 @@ TEST(VfsTest, RenameAndLinkRejectEmbeddedNul) {
   vfs.TokenDiscard(std::move(ios_token));
 }
 
+TEST(VfsTest, RenameAndLinkRejectDotAndDotDot) {
+  async::TestLoop loop;
+  fs::SynchronousVfs vfs(loop.dispatcher());
+
+  auto dir = fbl::MakeRefCounted<fs::PseudoDir>();
+  zx::event ios_token;
+  auto get_token = [&] {
+    zx::event token;
+    EXPECT_EQ(vfs.VnodeToToken(dir, &ios_token, &token), ZX_OK);
+    return token;
+  };
+
+  for (std::string_view bad_name : {".", ".."}) {
+    EXPECT_EQ(vfs.Rename(get_token(), dir, bad_name, "dest", fuchsia_io::kRwStarDir),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(vfs.Rename(get_token(), dir, "src", bad_name, fuchsia_io::kRwStarDir),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(vfs.Link(get_token(), dir, bad_name, "dest"), ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(vfs.Link(get_token(), dir, "src", bad_name), ZX_ERR_INVALID_ARGS);
+  }
+  for (std::string_view bad_dir_name : {"./", "../"}) {
+    EXPECT_EQ(vfs.Rename(get_token(), dir, bad_dir_name, "dest", fuchsia_io::kRwStarDir),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(vfs.Rename(get_token(), dir, "src", bad_dir_name, fuchsia_io::kRwStarDir),
+              ZX_ERR_INVALID_ARGS);
+  }
+
+  vfs.TokenDiscard(std::move(ios_token));
+}
+
 }  // namespace

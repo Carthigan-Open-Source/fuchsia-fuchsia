@@ -229,10 +229,7 @@ zx_status_t FuchsiaVfs::Rename(zx::event token, fbl::RefPtr<Vnode> oldparent,
       return result.status_value();
     }
     old_must_be_dir = result.value();
-    if (oldStr == ".") {
-      return ZX_ERR_UNAVAILABLE;
-    }
-    if (oldStr == "..") {
+    if (oldStr == "." || oldStr == "..") {
       return ZX_ERR_INVALID_ARGS;
     }
   }
@@ -297,10 +294,7 @@ zx_status_t FuchsiaVfs::Link(zx::event token, fbl::RefPtr<Vnode> oldparent, std:
     if (result.value()) {
       return ZX_ERR_NOT_DIR;
     }
-    if (oldStr == ".") {
-      return ZX_ERR_UNAVAILABLE;
-    }
-    if (oldStr == "..") {
+    if (oldStr == "." || oldStr == "..") {
       return ZX_ERR_INVALID_ARGS;
     }
   }
