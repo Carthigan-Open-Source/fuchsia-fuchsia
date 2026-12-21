@@ -7,9 +7,9 @@ use packet_encoding::Encodable;
 use std::collections::VecDeque;
 
 use crate::error::Error;
-use crate::header::{Header, HeaderSet, SingleResponseMode};
+use crate::header::{Header, HeaderIdentifier, HeaderSet, SingleResponseMode};
 use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket};
-use crate::server::handler::ObexOperationError;
+use crate::server::handler::{GetResponse, ObexOperationError};
 use crate::server::{ApplicationResponse, OperationRequest, ServerOperation};
 
 /// A collection that maintains the staged data during a GET operation.
@@ -35,24 +35,29 @@ impl StagedData {
         Self { first: None, rest: VecDeque::new() }
     }
 
-    /// Builds and stages the `data` into chunks of Headers (Body/EndOfBody) that conform to the
-    /// provided `max_headers_size`.
-    /// `header_size` is the size (in bytes) of the informational headers describing the `data`.
+    /// Builds and stages the optional `data` into chunks of Headers (Body/EndOfBody) that conform
+    /// to the provided `max_headers_size`.
+    /// `headers_size` is the size (in bytes) of the informational headers describing the `data`.
     /// Returns Ok if the data was successfully divided, Error if the data could not be chunked or
     /// if the provided `max_headers_size` or `headers_size` is invalid.
     fn from_data(
-        mut data: Vec<u8>,
+        data: Option<Vec<u8>>,
         max_headers_size: u16,
         headers_size: usize,
     ) -> Result<Self, Error> {
         let max_headers_size = max_headers_size as usize;
-        // To many headers provided.
+        // Too many headers provided.
         if headers_size > max_headers_size {
             warn!("Too many headers in GET");
             // TODO(https://fxbug.dev/42082648): It's probably reasonable to support this case by splitting
             // the headers across multiple responses.
             return Err(Error::operation(OpCode::Get, "too many headers"));
         }
+
+        let Some(mut data) = data else {
+            // Stage a single headers-only OK response when no payload is provided.
+            return Ok(Self::new(None, VecDeque::new()));
+        };
 
         // The maximum header size must be able to fit at least a Body/EndOfBody Header with one
         // byte of data. In practice, this max is in the range of [255, u16::MAX], but this
@@ -71,11 +76,17 @@ impl StagedData {
             return Ok(Self::new(Some(data), VecDeque::new()));
         }
 
-        // Otherwise, we'll need more than one packet. Chunk the special first packet.
-        let first_chunk_size =
-            max_first_data_packet_size.checked_sub(Header::BODY_PREFIX_LENGTH_BYTES);
-        let (first, remaining) = if let Some(max) = first_chunk_size {
-            let remaining = data.split_off(max);
+        // If `data` is empty, packet 1 didn't have enough space for a 3-byte EndOfBody header; send
+        // the informational headers first and a zero-length EndOfBody in packet 2.
+        if data.is_empty() {
+            return Ok(Self::new(None, VecDeque::from([Vec::new()])));
+        }
+
+        // Otherwise, we'll need more than one packet. Omit Body from the first packet unless at
+        // least one payload byte fits alongside the 3-byte Body header prefix.
+        let (first, remaining) = if max_first_data_packet_size > Header::BODY_PREFIX_LENGTH_BYTES {
+            let first_chunk_size = max_first_data_packet_size - Header::BODY_PREFIX_LENGTH_BYTES;
+            let remaining = data.split_off(first_chunk_size);
             (Some(data), remaining)
         } else {
             // No space in first packet for any user data.
@@ -350,11 +361,19 @@ impl ServerOperation for GetOperation {
                 let _ = self.maybe_add_srm_header(&mut response_headers)?;
                 Ok(vec![ResponsePacket::new_get(ResponseCode::Continue, response_headers)])
             }
-            ApplicationResponse::GetData((data, response_headers)) => {
+            ApplicationResponse::GetData(GetResponse { headers: response_headers, data }) => {
                 if !matches!(self.state, State::RequestPhaseComplete) {
                     return Err(Error::operation(
                         OpCode::Get,
                         "Get response before request phase complete",
+                    ));
+                }
+                if response_headers.contains_header(&HeaderIdentifier::Body)
+                    || response_headers.contains_header(&HeaderIdentifier::EndOfBody)
+                {
+                    return Err(Error::operation(
+                        OpCode::Get,
+                        "GET response headers cannot contain Body or EndOfBody",
                     ));
                 }
 
@@ -416,7 +435,6 @@ mod tests {
 
     use assert_matches::assert_matches;
 
-    use crate::header::HeaderIdentifier;
     use crate::header::header_set::{expect_body, expect_end_of_body};
     use crate::server::test_utils::expect_single_packet;
 
@@ -468,6 +486,30 @@ mod tests {
         let response2 = responses2.pop().expect("one response");
         assert_eq!(*response2.code(), ResponseCode::Ok);
         expect_end_of_body(response2.headers(), bytes(0, 25));
+        assert!(operation.is_complete());
+    }
+
+    #[fuchsia::test]
+    fn single_packet_bodyless_get_operation() {
+        let max_packet_size = 50;
+        let mut operation = GetOperation::new(max_packet_size, false);
+
+        let request = RequestPacket::new_get_final(HeaderSet::from_header(Header::name("default")));
+        let response1 = operation.handle_peer_request(request).expect("valid request");
+        assert_matches!(response1, OperationRequest::GetApplicationData(_));
+
+        let response_headers = HeaderSet::from_header(Header::Count(7));
+        let mut responses2 = operation
+            .handle_application_response(ApplicationResponse::accept_get_headers_only(
+                response_headers,
+            ))
+            .expect("valid response");
+        assert_eq!(responses2.len(), 1);
+        let response2 = responses2.pop().expect("one response");
+        assert_eq!(*response2.code(), ResponseCode::Ok);
+        assert_eq!(response2.headers().get(&HeaderIdentifier::Count), Some(&Header::Count(7)));
+        assert!(!response2.headers().contains_header(&HeaderIdentifier::Body));
+        assert!(!response2.headers().contains_header(&HeaderIdentifier::EndOfBody));
         assert!(operation.is_complete());
     }
 
@@ -737,6 +779,23 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn application_response_with_body_or_end_of_body_headers_is_error() {
+        for body_header in [Header::Body(vec![1]), Header::EndOfBody(vec![1])] {
+            let headers = HeaderSet::from_header(body_header);
+            for response in [
+                ApplicationResponse::accept_get(vec![2], headers.clone()),
+                ApplicationResponse::accept_get_headers_only(headers),
+            ] {
+                let mut operation = GetOperation::new_at_state(50, State::RequestPhaseComplete);
+                assert_matches!(
+                    operation.handle_application_response(response),
+                    Err(Error::OperationError { .. })
+                );
+            }
+        }
+    }
+
+    #[fuchsia::test]
     fn non_get_request_is_error() {
         let mut operation = GetOperation::new(50, false);
         let random_request1 = RequestPacket::new_put(HeaderSet::new());
@@ -779,20 +838,40 @@ mod tests {
 
     #[fuchsia::test]
     fn build_staged_data_success() {
+        // A bodyless response (`None`) stages no Body/EndOfBody header.
+        let headers = HeaderSet::from_header(Header::Count(4));
+        let result =
+            StagedData::from_data(None, 50, headers.encoded_len()).expect("can divide data");
+        let expected = StagedData { first: Some(None), rest: VecDeque::new() };
+        assert_eq!(result, expected);
+
         // An empty data payload is fine. Should be chunked as a single packet.
         let empty_data = Vec::new();
         let empty_headers = HeaderSet::new();
-        let result = StagedData::from_data(empty_data, 50, empty_headers.encoded_len())
+        let result = StagedData::from_data(Some(empty_data), 50, empty_headers.encoded_len())
             .expect("can divide data");
         let expected = StagedData { first: Some(Some(vec![])), rest: VecDeque::new() };
+        assert_eq!(result, expected);
+
+        // When headers leave fewer than 3 bytes in packet 1, an explicit empty payload (`Some([])`)
+        // still stages a trailing zero-length EndOfBody chunk.
+        let result = StagedData::from_data(Some(Vec::new()), 10, 8).expect("can divide data");
+        let expected = StagedData { first: Some(None), rest: VecDeque::from(vec![vec![]]) };
         assert_eq!(result, expected);
 
         // A data payload that can fit in a single packet.
         let headers = HeaderSet::from_header(Header::name("foo".into()));
         let data = vec![1, 2, 3];
         let result =
-            StagedData::from_data(data, 50, headers.encoded_len()).expect("can divide data");
+            StagedData::from_data(Some(data), 50, headers.encoded_len()).expect("can divide data");
         let expected = StagedData { first: Some(Some(vec![1, 2, 3])), rest: VecDeque::new() };
+        assert_eq!(result, expected);
+
+        // When only 3 bytes remain in the first packet (exact size of Body header prefix with 0
+        // payload bytes), omit Body from the first packet rather than emitting an empty Body.
+        let result = StagedData::from_data(Some(bytes(0, 10)), 10, 7).expect("can divide data");
+        let expected =
+            StagedData { first: Some(None), rest: VecDeque::from(vec![bytes(0, 7), bytes(7, 10)]) };
         assert_eq!(result, expected);
 
         // A data payload with headers that is split into multiple packets. The first chunk is
@@ -800,8 +879,8 @@ mod tests {
         let headers = HeaderSet::from_header(Header::Http(vec![5, 5, 5]));
         let max = 10;
         let large_data = (0..50).collect::<Vec<u8>>();
-        let result =
-            StagedData::from_data(large_data, max, headers.encoded_len()).expect("can divide data");
+        let result = StagedData::from_data(Some(large_data), max, headers.encoded_len())
+            .expect("can divide data");
         let first = Some(vec![0]);
         let rest = VecDeque::from(vec![
             bytes(1, 8),
@@ -823,11 +902,11 @@ mod tests {
         // Cannot build and stage data if the overall max packet size is too small.
         let too_small_max = 2;
         assert_matches!(
-            StagedData::from_data(random_data.clone(), too_small_max, 0),
+            StagedData::from_data(Some(random_data.clone()), too_small_max, 0),
             Err(Error::OperationError { .. })
         );
         assert_matches!(
-            StagedData::from_data(random_data.clone(), 0, 0),
+            StagedData::from_data(Some(random_data.clone()), 0, 0),
             Err(Error::OperationError { .. })
         );
 
@@ -836,7 +915,11 @@ mod tests {
         let small_max = 10;
         let large_header_size = 20;
         assert_matches!(
-            StagedData::from_data(random_data, small_max, large_header_size),
+            StagedData::from_data(Some(random_data), small_max, large_header_size),
+            Err(Error::OperationError { .. })
+        );
+        assert_matches!(
+            StagedData::from_data(None, small_max, large_header_size),
             Err(Error::OperationError { .. })
         );
     }
@@ -845,8 +928,9 @@ mod tests {
     fn empty_staged_data_success() {
         let empty = Vec::new();
         let empty_headers = HeaderSet::new();
-        let mut staged = StagedData::from_data(empty.clone(), 50, empty_headers.encoded_len())
-            .expect("can construct");
+        let mut staged =
+            StagedData::from_data(Some(empty.clone()), 50, empty_headers.encoded_len())
+                .expect("can construct");
         assert!(staged.is_first_response());
         assert!(!staged.is_complete());
         let response = staged.next_response(empty_headers).expect("has first response");
@@ -857,11 +941,44 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn empty_payload_with_tight_headers_preserves_end_of_body() {
+        let headers = HeaderSet::from_header(Header::Who(vec![1, 2, 3, 4, 5]));
+        let mut staged = StagedData::from_data(Some(Vec::new()), 10, headers.encoded_len())
+            .expect("can construct");
+        let response1 = staged.next_response(headers).expect("has first response");
+        assert_eq!(*response1.code(), ResponseCode::Continue);
+        assert!(response1.headers().contains_header(&HeaderIdentifier::Who));
+        assert!(!response1.headers().contains_header(&HeaderIdentifier::Body));
+        assert!(!response1.headers().contains_header(&HeaderIdentifier::EndOfBody));
+        assert!(!staged.is_complete());
+
+        let response2 = staged.next_response(HeaderSet::new()).expect("has final response");
+        assert_eq!(*response2.code(), ResponseCode::Ok);
+        expect_end_of_body(response2.headers(), vec![]);
+        assert!(staged.is_complete());
+    }
+
+    #[fuchsia::test]
+    fn bodyless_staged_data_all_responses_success() {
+        let headers = HeaderSet::from_header(Header::Count(9));
+        let mut staged =
+            StagedData::from_data(None, 50, headers.encoded_len()).expect("can construct");
+        let responses = staged.all_responses(headers).expect("can build responses");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(*responses[0].code(), ResponseCode::Ok);
+        assert_eq!(responses[0].headers().get(&HeaderIdentifier::Count), Some(&Header::Count(9)));
+        assert!(!responses[0].headers().contains_header(&HeaderIdentifier::Body));
+        assert!(!responses[0].headers().contains_header(&HeaderIdentifier::EndOfBody));
+        assert!(staged.is_complete());
+    }
+
+    #[fuchsia::test]
     fn single_packet_staged_data_success() {
         let single = vec![1, 2, 3];
         let empty_headers = HeaderSet::new();
-        let mut staged = StagedData::from_data(single.clone(), 50, empty_headers.encoded_len())
-            .expect("can construct");
+        let mut staged =
+            StagedData::from_data(Some(single.clone()), 50, empty_headers.encoded_len())
+                .expect("can construct");
         let response = staged.next_response(empty_headers).expect("has first response");
         assert_eq!(*response.code(), ResponseCode::Ok);
         expect_end_of_body(response.headers(), single);
@@ -873,8 +990,9 @@ mod tests {
         let max_packet_size = 10;
         let large_data = (0..30).collect::<Vec<u8>>();
         let headers = HeaderSet::from_header(Header::Who(vec![1, 2, 3, 4, 5]));
-        let mut staged = StagedData::from_data(large_data, max_packet_size, headers.encoded_len())
-            .expect("can construct");
+        let mut staged =
+            StagedData::from_data(Some(large_data), max_packet_size, headers.encoded_len())
+                .expect("can construct");
         let response1 = staged.next_response(headers).expect("has first response");
         assert_eq!(*response1.code(), ResponseCode::Continue);
         // First buffer has no user data since it can't fit with headers.
