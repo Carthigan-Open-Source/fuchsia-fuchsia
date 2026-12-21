@@ -152,7 +152,6 @@ source_set("zxio") {
     "include/lib/zxio/zxio.h",
     "vector.h",
   ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = [
     ":inception",
     ":zxio_private_headers",

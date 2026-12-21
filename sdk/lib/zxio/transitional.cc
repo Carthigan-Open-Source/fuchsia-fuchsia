@@ -5,11 +5,53 @@
 #include <lib/zxio/cpp/transitional.h>
 #include <lib/zxio/types.h>
 #include <lib/zxio/zxio.h>
+#include <limits.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <zircon/types.h>
 
 #include <algorithm>
+
+#include <fbl/alloc_checker.h>
+#include <fbl/inline_array.h>
+
+namespace {
+
+constexpr size_t kInlineIovCount = 16;
+
+// Converts `msg->msg_iov` into an array of `zx_iovec_t` and invokes `fn(vector, count)`.
+// Allocates inline on the stack for up to `kInlineIovCount` entries and falls back to the heap
+// for larger counts up to `IOV_MAX`.
+template <typename Fn>
+zx_status_t WithZxIov(const struct msghdr* msg, Fn&& fn) {
+  if (msg->msg_iovlen < 0 || msg->msg_iovlen > IOV_MAX) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  // Allocate at least 1 entry even when msg_iovlen is 0 so zx_iov.get() is non-nullptr (for
+  // example, to avoid failure due to vector nullptr when calling zx_stream_writev() or
+  // zx_stream_readv() further down; more generally so implementations further down don't need to
+  // worry about allowing zx_iovec_t* nullptr only when vector_count == 0). The 1 entry is unused
+  // when msg->msg_iovlen == 0.
+  const size_t iov_count = static_cast<size_t>(msg->msg_iovlen);
+  fbl::AllocChecker ac;
+  fbl::InlineArray<zx_iovec_t, kInlineIovCount> zx_iov(&ac, std::max<size_t>(iov_count, 1));
+  if (!ac.check()) {
+    return ZX_ERR_NO_MEMORY;
+  }
+
+  for (size_t i = 0; i < iov_count; ++i) {
+    const iovec& iov = msg->msg_iov[i];
+    zx_iov[i] = {
+        .buffer = iov.iov_base,
+        .capacity = iov.iov_len,
+    };
+  }
+
+  return fn(zx_iov.get(), iov_count);
+}
+
+}  // namespace
 
 zx_status_t zxio_sendmsg_inner(zxio_t* io, const struct msghdr* msg, int flags,
                                size_t* out_actual) {
@@ -18,25 +60,9 @@ zx_status_t zxio_sendmsg_inner(zxio_t* io, const struct msghdr* msg, int flags,
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  if (msg->msg_iovlen > IOV_MAX) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // Variable length arrays have to have nonzero sizes, so we can't allocate a zx_iov for an empty
-  // io vector. Instead, we can allocate 1 entry when msg_iovlen is 0.  This way zx_iov can still be
-  // non-nullptr (for example, to avoid failure due to vector nullptr when calling
-  // zx_stream_writev() further down; more generally so implementations further down don't need to
-  // worry about allowing zx_iovec_t* nullptr but only when vector_count == 0), but we won't
-  // actually use the 1 entry since msg->msg_iovlen is zero.
-  zx_iovec_t zx_iov[std::max(msg->msg_iovlen, 1)];
-
-  for (int i = 0; i < msg->msg_iovlen; ++i) {
-    zx_iov[i] = {
-        .buffer = msg->msg_iov[i].iov_base,
-        .capacity = msg->msg_iov[i].iov_len,
-    };
-  }
-  return zxio_writev(io, zx_iov, msg->msg_iovlen, 0, out_actual);
+  return WithZxIov(msg, [&](const zx_iovec_t* zx_iov, size_t count) {
+    return zxio_writev(io, zx_iov, count, 0, out_actual);
+  });
 }
 
 zx_status_t zxio_recvmsg_inner(zxio_t* io, struct msghdr* msg, int flags, size_t* out_actual) {
@@ -55,30 +81,11 @@ zx_status_t zxio_recvmsg_inner(zxio_t* io, struct msghdr* msg, int flags, size_t
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  if (msg->msg_iovlen > IOV_MAX) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // This never have ancillary data.
-  msg->msg_controllen = 0;
-
-  // Variable length arrays have to have nonzero sizes, so we can't allocate a zx_iov for an empty
-  // io vector. Instead, we can allocate 1 entry when msg_iovlen is 0.  This way zx_iov can still be
-  // non-nullptr (for example, to avoid failure due to vector nullptr when calling
-  // zx_stream_readv() further down; more generally so implementations further down don't need to
-  // worry about allowing zx_iovec_t* nullptr but only when vector_count == 0), but we won't
-  // actually use the 1 entry since msg->msg_iovlen is zero.
-  zx_iovec_t zx_iov[std::max(msg->msg_iovlen, 1)];
-
-  for (int i = 0; i < msg->msg_iovlen; ++i) {
-    iovec const& iov = msg->msg_iov[i];
-    zx_iov[i] = {
-        .buffer = iov.iov_base,
-        .capacity = iov.iov_len,
-    };
-  }
-
-  return zxio_readv(io, zx_iov, msg->msg_iovlen, zxio_flags, out_actual);
+  return WithZxIov(msg, [&](const zx_iovec_t* zx_iov, size_t count) {
+    // This never has ancillary data.
+    msg->msg_controllen = 0;
+    return zxio_readv(io, zx_iov, count, zxio_flags, out_actual);
+  });
 }
 
 // TODO(https://fxbug.dev/42122379): This is mainly used by pipes. Consider merging this with the
