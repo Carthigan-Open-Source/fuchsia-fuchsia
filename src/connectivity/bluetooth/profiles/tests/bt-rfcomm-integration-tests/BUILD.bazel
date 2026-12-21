@@ -28,6 +28,7 @@ rustc_test(
         "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
         "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
         "//sdk/rust/zx",
+        "//src/connectivity/bluetooth/lib/bt-obex",
         "//src/connectivity/bluetooth/lib/bt-rfcomm",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
         "//src/connectivity/bluetooth/lib/profile-client",

@@ -36,6 +36,7 @@ rustc_library(
         "//src/connectivity/bluetooth/examples/bt-opp-client:__pkg__",
         "//src/connectivity/bluetooth/lib:__subpackages__",
         "//src/connectivity/bluetooth/profiles/bt-map-mce:__pkg__",
+        "//src/connectivity/bluetooth/profiles/tests/bt-rfcomm-integration-tests:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
