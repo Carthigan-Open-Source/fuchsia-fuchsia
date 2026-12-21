@@ -4,6 +4,7 @@
 """Mobly test for AndroidSettings affordance."""
 
 import contextlib
+import typing
 from collections.abc import Iterator
 
 import fuchsia_base_test
@@ -18,15 +19,13 @@ class AndroidSettingsAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
     Each test restores the settings it changes.
     """
 
-    dut: android_device.AndroidDevice
-
     async def setup_class(self) -> None:
         """setup_class is called once before running tests."""
         await super().setup_class()
         asserts.assert_is_instance(self.dut, android_device.AndroidDevice)
-        self.settings: android_settings.AndroidSettings = (
-            self.dut.android_settings
-        )
+        self.settings: android_settings.AndroidSettings = typing.cast(
+            android_device.AndroidDevice, self.dut
+        ).android_settings
         asserts.assert_is_instance(
             self.settings, android_settings.AndroidSettings
         )
