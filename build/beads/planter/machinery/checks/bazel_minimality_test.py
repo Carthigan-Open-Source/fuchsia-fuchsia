@@ -3164,10 +3164,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 "//third_party:bazel_tests",
             )
             self.assertEqual(
-                selection["nearest_bazel_test_suite"]["test_kinds"],
-                ["bootfs", "device", "host"],
-            )
-            self.assertEqual(
                 selection["package_selected_by"], ["//third_party:bazel_tests"]
             )
 

@@ -3690,12 +3690,6 @@ def _gn_host_test_e2e_blocker_reason(
             f"//{pkg_dir}:{tname} (host/E2E {ttmpl} with package_deps "
             "unsupported by Bazel host_*_test/bazel_test_suite)"
         )
-    # Device `environments` are supported for `go_test` (`host_go_test` /
-    # `emulator_go_test`), `python_host_test` (`python_mobly_test` / `host_test`),
-    # and `host_test` (with `E2E_TAG` and `test_kinds = ["e2e"]`), whereas
-    # `host_rustc_test()` does not expose an `environments` parameter yet.
-    if ttmpl != "rustc_test":
-        return None
     env_m = re.search(r"\benvironments\s*\+?=\s*(\[|[A-Za-z_]\w*)", clean_b)
     if not env_m:
         return None

@@ -12,18 +12,13 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
 - Tests never force Case 2: every test (C++ or Rust, device or host) migrates to Bazel per "Tests"
   in the coder prompt, using `fx_unittest_package` / `fx_unittest_component` (for unit tests without
   custom manifests) or explicit `meta/<component>.cml` and `fx_test`. Keep test targets private and
-  don't add a package `test_suite()`. An area GN `bazel_test_suite()` usually already covers non-E2E
-  tests in `<dir>` through a recursive pattern (`"//<area>/..."`) and default `test_kinds`
-  (`["bootfs", "device", "host"]`), so no wiring is needed. E2E tests (`"fuchsia:e2e"`, such as
-  `python_mobly_test` and `emulator_go_test`) are skipped by default `test_kinds`, so wire them into
-  a `bazel_test_suite()` with `test_kinds = [ "e2e" ]` where the GN E2E tests live (no `exclude_tests`
-  entry is needed in the parent area suite). If an area suite of the matching kind exists but its
-  patterns don't cover `<dir>`, add a `"//<dir>/..."` pattern or the test label to its `tests`. Then
-  delete `BUILD.gn` (`git rm <dir>/BUILD.gn`), unless external/vendor GN callers (e.g.
-  `product_bundle_test_group`) still reference `//<dir>:<test>` directly (in that case, keep a
-  forwarding `bazel_test_suite("<test>") { tests = [ "//<dir>:<test>" ] }` in `BUILD.gn`, adding
-  `test_kinds = [ "e2e" ]` for E2E tests). Never keep a per-package `BUILD.gn` solely for
-  `bazel_test_suite` and `group("tests")` otherwise. If no area suite exists or you can't tell
+  don't add a package `test_suite()`. An area GN `bazel_test_suite()` usually already covers `<dir>`
+  through a recursive pattern (`"//<area>/..."`), so no wiring is needed. If an area suite exists
+  but its patterns don't cover `<dir>`, add a `"//<dir>/..."` pattern or the test label to its
+  `tests`. Then delete `BUILD.gn` (`git rm <dir>/BUILD.gn`), unless external/vendor GN callers
+  (e.g. `product_bundle_test_group`) still reference `//<dir>:<test>` directly (in that case,
+  keep a forwarding `bazel_test_suite("<test>") { tests = [ "//<dir>:<test>" ] }` in `BUILD.gn`).
+  Never keep a per-package `BUILD.gn` solely for `bazel_test_suite` and `group("tests")` otherwise. If no area suite exists or you can't tell
   which area owns the tests, don't create one: report it in `CoderReport.disputed_findings` and
   `summary` for the reviewer (suggesting asking a member of //build/bazel/BAZEL_OWNERS if they do
   not know).

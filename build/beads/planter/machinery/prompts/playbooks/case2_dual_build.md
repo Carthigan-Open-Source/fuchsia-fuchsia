@@ -26,16 +26,12 @@ Use when the package retains `BUILD.gn`.
   numeric `Bug: <id>` footer for human `Test-Drop-Verified +1` sign-off, including when dual-running
   device test copies triggers `testsharder` `duplicatedShardNames` under `use_test_pilot`).
 - **Wiring tests**: Keep Bazel test targets private and don't add a package `test_suite()`. An area
-  GN `bazel_test_suite()` pattern (`"//<area>/..."`) with default `test_kinds` (`["bootfs", "device",
-  "host"]`) usually already covers non-E2E tests in `<dir>`. E2E tests (`"fuchsia:e2e"`, such as
-  `python_mobly_test` and `emulator_go_test`) are skipped by default `test_kinds`, so wire them into
-  a `bazel_test_suite()` with `test_kinds = [ "e2e" ]` where the GN E2E tests live (never add E2E
-  tests to a parent suite's `exclude_tests`). If an area suite of the matching kind exists but its
-  patterns don't cover `<dir>`, add a `"//<dir>/..."` pattern or the test label to its `tests`. If
-  no area suite exists or you can't tell which area owns the tests, don't create one: report it in
-  `CoderReport.disputed_findings` and `summary`. Never declare a per-package
-  `bazel_test_suite("bazel_tests")` in `BUILD.gn`. Add matched Bazel tests that shouldn't run yet
-  (for example, twins that only GN should run for now) to the selecting suite's `exclude_tests`. List
+  GN `bazel_test_suite()` pattern (`"//<area>/..."`) usually already covers `<dir>`. If an area
+  suite exists but its patterns don't cover `<dir>`, add a `"//<dir>/..."` pattern or the test label
+  to its `tests`. If no area suite exists or you can't tell which area owns the tests, don't create
+  one: report it in `CoderReport.disputed_findings` and `summary`. Never declare a per-package
+  `bazel_test_suite("bazel_tests")` in `BUILD.gn`. Add Bazel tests that shouldn't run yet (for
+  example, twins that only GN should run for now) to the area suite's `exclude_tests`. List
   generated GN test copies in `group("tests")` above the sentinel (host copies as
   `:<name>($host_toolchain)`).
 - **Starnix unit tests** (`test_type = "starnix"` or `.cml` including `starnix/unit_test.shard.cml`):

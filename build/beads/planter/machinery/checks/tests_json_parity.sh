@@ -1151,29 +1151,19 @@ def _is_ancestor_test_wiring_dir(rel_dir, paths_set):
             if any(
                 tok in s
                 for tok in (
-                    'import("//build/bazel/bazel_test_suite.gni")',
                     "test_suite(",
                     "bazel_test_suite(",
                     'group("tests")',
-                    "testonly = true",
                     "deps =",
                     "deps +=",
                     "tests =",
                     "tests +=",
-                    "exclude_tests =",
-                    "exclude_tests +=",
-                    "exclude_tests -=",
-                    "test_kinds =",
-                    "test_kinds +=",
-                    "test_kinds -=",
                     "targets =",
                     "targets +=",
                     "visibility =",
                     "name =",
                 )
             ):
-                continue
-            if re.fullmatch(r'"(?:bootfs|device|host|e2e)"[,]?', s):
                 continue
             if s.startswith('"//') and (
                 any(

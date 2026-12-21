@@ -1164,7 +1164,6 @@ def find_bazel_test_selection(pkg_dir):
                 "line": nearest.line,
                 "tests": list(nearest.tests),
                 "exclude_tests": list(nearest.exclude_tests),
-                "test_kinds": list(nearest.test_kinds),
             }
             if nearest
             else None

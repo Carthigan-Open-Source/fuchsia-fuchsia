@@ -730,44 +730,6 @@ class GnAttrParityStaleInnerGuardTest(unittest.TestCase):
         ]
         self.assertEqual(unreq, [], unreq)
 
-    def test_e2e_test_rules_exempt_from_testonly_dropped_from_gn(self) -> None:
-        base_gn = (
-            HEADER
-            + 'python_mobly_test("mobly_e2e") {\n'
-            + "  testonly = true\n"
-            + '  main_source = "t.py"\n'
-            + "}\n"
-            + 'go_test("emu_e2e") {\n'
-            + "  testonly = true\n"
-            + "}\n"
-            + 'ffx_e2e_test("ffx_e2e") {\n'
-            + "  testonly = true\n"
-            + "}\n"
-        )
-        bazel_text = (
-            HEADER
-            + 'load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")\n'
-            + 'load("//build/bazel/rules/host_tests:emulator_go_test.bzl", "emulator_go_test")\n'
-            + 'load("//src/developer/ffx/lib/e2e_emu:ffx_e2e_test.bzl", "ffx_e2e_test")\n'
-            + 'python_mobly_test(name = "mobly_e2e", main = "t.py")\n'
-            + 'emulator_go_test(name = "emu_e2e", product_bundle = ":pb")\n'
-            + 'ffx_e2e_test(name = "ffx_e2e")\n'
-        )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(tmpdir, {"src/area/e2e/BUILD.gn": base_gn})
-            os.remove(os.path.join(tmpdir, "src/area/e2e/BUILD.gn"))
-            _write_file(tmpdir, "src/area/e2e/BUILD.bazel", bazel_text)
-            findings = _run_check(
-                tmpdir,
-                "src/area/e2e",
-                base,
-                ["src/area/e2e/BUILD.gn", "src/area/e2e/BUILD.bazel"],
-            )
-        dropped = [
-            f for f in findings if f["category"] == "testonly_dropped_from_gn"
-        ]
-        self.assertEqual(dropped, [], dropped)
-
 
 if __name__ == "__main__":
     unittest.main()
