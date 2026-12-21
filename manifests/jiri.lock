@@ -176,12 +176,12 @@
     },
     {
         "package": "fuchsia/shac/linux-amd64",
-        "version": "git_revision:a65b1576cf61261ab89255cc6f4998965f51fe6f",
-        "instance_id": "zGRVYttDDnzJ2vcYl0HFZ_ofSPxy_L5Wh-cLLlk4zvAC"
+        "version": "git_revision:b5425ed5d14244b33a4c052108cb238f69d12010",
+        "instance_id": "L9ZwnLMAbf-BSb-yj--2AByOH9_puwKeq0SFxk5Dl1MC"
     },
     {
         "package": "fuchsia/shac/linux-arm64",
-        "version": "git_revision:a65b1576cf61261ab89255cc6f4998965f51fe6f",
+        "version": "git_revision:b5425ed5d14244b33a4c052108cb238f69d12010",
         "instance_id": "oG4BMnQAUuMdBdwZj0WPTEVxygvJF5fLTQXwWCHEC4EC"
     },
     {
