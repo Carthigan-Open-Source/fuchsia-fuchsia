@@ -1055,11 +1055,15 @@ impl MemoryManagerState {
     // from `mmap_top` downwards.
     pub fn find_next_unused_range(&self, length: usize) -> Option<UserAddress> {
         let gap_size = length as u64;
+        let min_addr = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
         let mut upper_bound = self.mmap_top;
 
         loop {
             let gap_end = self.mappings.find_gap_end(gap_size, &upper_bound);
             let candidate = gap_end.checked_sub(length)?;
+            if candidate < min_addr {
+                return None;
+            }
 
             // Is there a next mapping? If not, the candidate is already good.
             let Some((occupied_range, mapping)) = self.mappings.get(gap_end) else {
@@ -2389,9 +2393,11 @@ impl MemoryManagerState {
         //     segment or a segment mapped with the MAP_GROWSDOWN flag
         //     set).
         let mut start = range.start;
-        while let Some((range, mapping)) =
-            self.mappings.get(start.saturating_sub(*PAGE_SIZE as usize))
-        {
+        while let Some(prev_addr) = start.checked_sub(*PAGE_SIZE as usize) {
+            let Some((range, mapping)) = self.mappings.get(prev_addr) else {
+                break;
+            };
+            debug_assert!(range.start < start);
             if !mapping.flags().contains(MappingFlags::GROWSDOWN)
                 || mapping.flags().access_flags() != access_flags
             {
@@ -9079,6 +9085,249 @@ mod tests {
 
             // Searching for more memory than available should fail.
             assert_eq!(mm.state.read().find_next_unused_range(mmap_top), None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_find_next_unused_range_respects_restricted_aspace_base() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let base = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
+            let mmap_top = mm.state.read().mmap_top;
+            let total_available = mmap_top - base;
+
+            // With no mappings, an allocation filling `[RESTRICTED_ASPACE_BASE, mmap_top)` fits at
+            // `RESTRICTED_ASPACE_BASE`, while anything larger fails rather than dropping below it.
+            assert_eq!(mm.state.read().find_next_unused_range(total_available), Some(base));
+            assert_eq!(mm.state.read().find_next_unused_range(total_available + page_size), None);
+
+            // Fill `[RESTRICTED_ASPACE_BASE, mmap_top)` so the lowest mapping starts at
+            // `RESTRICTED_ASPACE_BASE` and no gaps exist.
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(base),
+                    total_available,
+                    ProtectionFlags::empty(),
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                Ok(base),
+            );
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE), None);
+            assert_eq!(mm.state.read().find_next_unused_range(page_size), None);
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE / 2), None);
+
+            // Opening a single page at `RESTRICTED_ASPACE_BASE` fits exactly one page.
+            mm.unmap(base, page_size).expect("unmap lowest page");
+            assert_eq!(mm.state.read().find_next_unused_range(page_size), Some(base));
+            assert_eq!(mm.state.read().find_next_unused_range(2 * page_size), None);
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE), None);
+
+            // Clear `[RESTRICTED_ASPACE_BASE, mmap_top)` and test GROWSDOWN guard-page exhaustion.
+            mm.unmap((base + page_size).unwrap(), total_available - page_size)
+                .expect("unmap remainder");
+
+            let check_growsdown_boundary =
+                |growsdown_addr: UserAddress,
+                 expected_one_page: Option<UserAddress>,
+                 larger_len: usize| {
+                    assert_eq!(
+                        mm.map_anonymous(
+                            DesiredAddress::Fixed(growsdown_addr),
+                            page_size,
+                            ProtectionFlags::READ | ProtectionFlags::WRITE,
+                            MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+                            MappingName::None,
+                        ),
+                        Ok(growsdown_addr),
+                    );
+                    let filler_start = (growsdown_addr + page_size).unwrap();
+                    assert_eq!(
+                        mm.map_anonymous(
+                            DesiredAddress::Fixed(filler_start),
+                            mmap_top - filler_start,
+                            ProtectionFlags::empty(),
+                            MappingOptions::ANONYMOUS,
+                            MappingName::None,
+                        ),
+                        Ok(filler_start),
+                    );
+                    assert_eq!(
+                        mm.state.read().find_next_unused_range(page_size),
+                        expected_one_page
+                    );
+                    assert_eq!(mm.state.read().find_next_unused_range(larger_len), None);
+                    mm.unmap(growsdown_addr, mmap_top - growsdown_addr)
+                        .expect("unmap growsdown and filler");
+                };
+
+            let guard_size = GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS * page_size;
+
+            // A GROWSDOWN mapping within `GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS` pages of
+            // `RESTRICTED_ASPACE_BASE` inflates its guard region below `RESTRICTED_ASPACE_BASE`,
+            // consuming all space below it.
+            let near_base_growsdown = (base + 10 * page_size).unwrap();
+            check_growsdown_boundary(near_base_growsdown, None, RESTRICTED_ASPACE_BASE);
+
+            // Placing the GROWSDOWN mapping exactly `GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS`
+            // pages above `RESTRICTED_ASPACE_BASE` leaves zero usable pages below its guard region;
+            // shifting it up by one page leaves exactly one page at `RESTRICTED_ASPACE_BASE`.
+            let exact_guard_growsdown = (base + guard_size).unwrap();
+            check_growsdown_boundary(exact_guard_growsdown, None, RESTRICTED_ASPACE_BASE);
+
+            let one_page_above_guard_growsdown = (base + (guard_size + page_size)).unwrap();
+            check_growsdown_boundary(one_page_above_guard_growsdown, Some(base), 2 * page_size);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_protection_range_at_null_terminates() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let page_one = (UserAddress::NULL + page_size).unwrap();
+            let page_two = (UserAddress::NULL + 2 * page_size).unwrap();
+            let growsdown_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+            );
+            let low_mapping = Mapping::new_private_anonymous(
+                growsdown_flags,
+                MappingName::None,
+                MappingMode::Eager,
+            );
+            let high_mapping = Mapping::new_private_anonymous(
+                growsdown_flags,
+                MappingName::Stack,
+                MappingMode::Eager,
+            );
+
+            let mut state = mm.state.write();
+            let _ = state.mappings.insert(UserAddress::NULL..page_one, low_mapping);
+            assert_eq!(
+                state.protection_range(
+                    UserAddress::NULL,
+                    page_one,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                Ok(UserAddress::NULL..page_one),
+            );
+
+            // Insert a distinct adjacent GROWSDOWN mapping above page 0 so `protection_range`
+            // walks down to `UserAddress::NULL` and stops without looping.
+            let _ = state.mappings.insert(page_one..page_two, high_mapping);
+            assert_eq!(state.mappings.get(page_one).unwrap().0, &(page_one..page_two));
+            assert_eq!(
+                state.protection_range(
+                    page_one,
+                    page_two,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                Ok(UserAddress::NULL..page_two),
+            );
+
+            let _ = state.mappings.remove(UserAddress::NULL..page_two);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remap_move_forked_lazy_growsdown_exhausted_aspace_returns_enomem() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let base = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
+            let mmap_top = mm.state.read().mmap_top;
+            let growsdown_len = RESTRICTED_ASPACE_BASE / 2;
+            let target_len = RESTRICTED_ASPACE_BASE;
+            assert_eq!(growsdown_len * 2, target_len);
+
+            // Place a MAP_GROWSDOWN mapping at `RESTRICTED_ASPACE_BASE` and fill the rest of
+            // `[RESTRICTED_ASPACE_BASE, mmap_top)` immediately above it so in-place growth is
+            // blocked and no gap fits the remapped size.
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(base),
+                    growsdown_len,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+                    MappingName::None,
+                ),
+                Ok(base),
+            );
+            current_task.write_memory(base, b"growsdown").expect("write growsdown page");
+
+            let blocker_start = (base + growsdown_len).unwrap();
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(blocker_start),
+                    mmap_top - blocker_start,
+                    ProtectionFlags::empty(),
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                Ok(blocker_start),
+            );
+
+            // Fork so the child inherits the MAP_GROWSDOWN mapping as `MappingMode::Lazy`.
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            {
+                let state = child_mm.state.read();
+                let (_, mapping) = state.mappings.get(base).expect("forked growsdown mapping");
+                assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+                assert!(mapping.flags().contains(MappingFlags::GROWSDOWN));
+            }
+
+            // Growing to `RESTRICTED_ASPACE_BASE` or `growsdown_len + page_size` must fail with
+            // `ENOMEM` instead of placing a lazy mapping at `UserAddress::NULL` or below
+            // `RESTRICTED_ASPACE_BASE`.
+            assert_eq!(
+                child_mm.remap(
+                    &child,
+                    base,
+                    growsdown_len,
+                    target_len,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::NULL,
+                ),
+                error!(ENOMEM),
+            );
+            assert_eq!(
+                child_mm.remap(
+                    &child,
+                    base,
+                    growsdown_len,
+                    growsdown_len + page_size,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::NULL,
+                ),
+                error!(ENOMEM),
+            );
+
+            {
+                let state = child_mm.state.read();
+                assert!(state.mappings.range(UserAddress::NULL..base).next().is_none());
+                let (range, mapping) =
+                    state.mappings.get(base).expect("original growsdown mapping preserved");
+                assert_eq!(range, &(base..blocker_start));
+                assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+                assert!(mapping.flags().contains(MappingFlags::GROWSDOWN));
+            }
+
+            assert_eq!(
+                child_mm.protect(
+                    &child,
+                    UserAddress::NULL,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                error!(EINVAL),
+            );
+            assert_eq!(child.read_memory_to_array::<9>(base).unwrap(), *b"growsdown");
         })
         .await;
     }
