@@ -131,12 +131,12 @@ impl BinderProcessFixture {
 
     fn context<'a>(&'a self, current_task: &'a CurrentTask) -> OperationContext<'a> {
         let current_task = if let Some(task) = self.task.as_ref() { &task } else { current_task };
-        OperationContext {
+        OperationContext::new(
             current_task,
-            binder_proc: &self.proc,
-            binder_thread: &self.thread,
-            memory_accessor: current_task.as_memory_accessor().expect("as_memory_accessor"),
-        }
+            &self.proc,
+            &self.thread,
+            current_task.as_memory_accessor().expect("as_memory_accessor"),
+        )
     }
 
     /// Registers `local` in the process object table with a live strong reference, without

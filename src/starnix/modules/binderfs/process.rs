@@ -13,8 +13,8 @@ use crate::resource_accessor::{
 };
 use crate::shared_memory::SharedMemory;
 use crate::thread::{
-    BinderThread, BinderThreadState, Command, QueuedCommand, RegistrationState,
-    generate_dead_replies,
+    BinderThread, BinderThreadState, Command, QueuedCommand, RegistrationState, StagedSwapCall,
+    generate_dead_replies, has_normal_scheduling_priority,
 };
 use starnix_core::mm::MemoryAccessor;
 use starnix_core::mm::memory::MemoryObject;
@@ -24,7 +24,8 @@ use starnix_core::vfs::FdNumber;
 use starnix_logging::{log_trace, log_warn, track_stub};
 use starnix_sync::{
     BinderAvailableThreadsLock, BinderFreezeLevel, BinderProcessSharedMemoryLevel,
-    BinderProcessStateLevel, BinderThreadPoolLevel, LockDepGuard, LockDepMutex,
+    BinderProcessStateLevel, BinderThreadPoolLevel, EventWaitGuard, InterruptibleEvent,
+    LockDepGuard, LockDepMutex,
 };
 use starnix_types::PAGE_SIZE;
 use starnix_types::ownership::{
@@ -45,7 +46,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::vec::Vec;
 
 #[derive(Debug, Default)]
@@ -362,6 +363,11 @@ pub struct TransactionState {
     /// The FDs of the target process that the kernel is responsible for closing, because they were
     /// sent with BINDER_TYPE_FDA.
     pub owned_fds: smallvec::SmallVec<[FdNumber; 2]>,
+    /// The FDs of the target process that were sent with BINDER_TYPE_FD. Userspace owns them once
+    /// the transaction is delivered (`handle_thread_read` then clears this list), so they are only
+    /// closed if the transaction is discarded or released without being delivered (see
+    /// `BinderProcess::clear_staged_pending_transaction` and `TransactionState::release`).
+    pub undelivered_fds: smallvec::SmallVec<[FdNumber; 2]>,
 }
 
 impl TransactionState {
@@ -404,12 +410,15 @@ impl Releasable for TransactionState {
             }
         }
 
-        // Close the owned fd.
-        if !self.owned_fds.is_empty() {
+        // Close the owned fds, and the BINDER_TYPE_FD fds of a transaction that was never
+        // delivered (`handle_thread_read` clears `undelivered_fds` on delivery).
+        let mut fds = self.owned_fds;
+        fds.extend(self.undelivered_fds.drain(..));
+        if !fds.is_empty() {
             if let Some(task) = get_task_for_thread_group(&self.key) {
                 let resource_accessor =
                     get_resource_accessor(task.deref(), &self.remote_resource_accessor);
-                if let Err(error) = resource_accessor.close_files(self.owned_fds.into_vec()) {
+                if let Err(error) = resource_accessor.close_files(fds.into_vec()) {
                     log_warn!(
                         "Error when dropping transaction state while closing fd for task {}: {:?}",
                         task.tid,
@@ -472,6 +481,7 @@ impl<'a> TransientTransactionState<'a> {
                     guards: smallvec::SmallVec::new(),
                     handles: smallvec::SmallVec::new(),
                     owned_fds: smallvec::SmallVec::new(),
+                    undelivered_fds: smallvec::SmallVec::new(),
                 }
                 .into(),
             ),
@@ -506,9 +516,9 @@ impl<'a> TransientTransactionState<'a> {
     }
 
     pub fn into_state(mut self) -> ReleaseGuard<TransactionState> {
-        // Clear the transient FD list, so that these FDs no longer get closed.
-        self.transient_fds.clear();
-        let result = self.state.take().unwrap();
+        // Move the transient FD list to `undelivered_fds`, so that these FDs no longer get closed.
+        let mut result = self.state.take().unwrap();
+        result.undelivered_fds = std::mem::take(&mut self.transient_fds);
         self.release(());
         result
     }
@@ -598,7 +608,11 @@ impl AvailableThreads {
     /// # Concurrency Notes
     /// - In [`BinderProcessGuard::should_request_thread_locked`], this is called while holding
     ///   [`BinderProcess::state`]. Similarly, [`BinderProcessGuard::enqueue_command_without_notify`]
-    ///   pops `available_threads` while holding [`BinderProcess::state`]. Because
+    ///   pops `available_threads` while holding [`BinderProcess::state`], and
+    ///   [`BinderProcess::enqueue_command_for_swap`] checks this after locking
+    ///   [`BinderProcess::state`] on the fallback path to see whether a thread became available
+    ///   after [`BinderProcess::try_enqueue_on_available_thread_without_notify`] returned `Err`.
+    ///   Because
     ///   `BinderDriver::handle_thread_read` drops `thread_state` (which calls [`push`](Self::push))
     ///   before dropping `proc_state`, any `push` ordered before `BinderProcess::state` is
     ///   acquired is guaranteed to be visible.
@@ -666,6 +680,13 @@ pub struct BinderProcess {
     /// Protected by a dedicated mutex to allow thread lookup on the ioctl hot path without
     /// acquiring the contended process `state` mutex.
     pub thread_pool: LockDepMutex<BTreeMap<Pid, OwnedRef<BinderThread>>, BinderThreadPoolLevel>,
+
+    /// Whether this process's replies have been observed to support `TF_DEFER_COMPLETE` (enabling
+    /// symmetric `StagedSwap::Call` + `StagedSwap::Reply` round-trips). Optimistically initialized
+    /// to `true` so `libbinder` swaps from the first transaction; latched `false` if a 0-object
+    /// reply without refcount increments arrives without `TF_DEFER_COMPLETE` (e.g. `libhwbinder`
+    /// or raw-ioctl servers) so callers avoid one-sided half-swaps.
+    pub deferred_reply_capable: AtomicBool,
 }
 
 pub struct BinderProcessGuard<'a>(Guard<'a, BinderProcess, LockDepGuard<'a, BinderProcessState>>);
@@ -702,6 +723,7 @@ impl BinderProcess {
             freeze_waiters: Default::default(),
             available_threads: Default::default(),
             thread_pool: Default::default(),
+            deferred_reply_capable: AtomicBool::new(true),
         });
         log_trace!("new BinderProcess id={}", result.identifier());
         result
@@ -710,6 +732,130 @@ impl BinderProcess {
     /// A global identifier at the driver level for this binder process.
     pub fn identifier(&self) -> u64 {
         self.weak_self.as_ptr() as u64
+    }
+
+    fn clear_staged_pending_transaction(&self, queued: &QueuedCommand) {
+        if let Command::Transaction { data, .. } = &queued.command {
+            // The staged transaction is never delivered, so close its BINDER_TYPE_FD FDs.
+            let undelivered_fds = self
+                .lock()
+                .active_transactions
+                .get_mut(&data.buffers.data.address)
+                .map(|transaction| std::mem::take(&mut transaction.state.undelivered_fds))
+                .unwrap_or_default();
+            if !undelivered_fds.is_empty()
+                && let Some(task) = self.get_task()
+            {
+                let _ = self
+                    .get_resource_accessor(task.deref())
+                    .close_files(undelivered_fds.into_vec());
+            }
+            let _ = self.handle_free_buffer(data.buffers.data.address);
+        }
+    }
+
+    /// Enqueues an undispatched [`StagedSwapCall`] directly onto `target_thread` (if `Some`) or
+    /// `target_proc` (if `None`) and wakes it, updating `caller_thread`'s sender state if assigned,
+    /// or generating a `Command::DeadReply` on `caller_thread` if the target process or thread has
+    /// already been released.
+    pub fn flush_active_swap_call(caller_thread: &BinderThread, handoff: StagedSwapCall) {
+        let StagedSwapCall { target_proc, target_thread, target_thread_tid, queued, expected_len } =
+            handoff;
+        let target_proc_id = target_proc.as_ptr() as u64;
+        let Some(target_proc) = target_proc.upgrade() else {
+            caller_thread.lock().generate_dead_reply_for_staged_call(
+                expected_len,
+                target_proc_id,
+                target_thread_tid.as_ref(),
+            );
+            return;
+        };
+        if let Some(tt_weak) = target_thread {
+            if let Some(target_bt) = tt_weak.upgrade() {
+                target_bt.lock().enqueue_command_without_notify(queued);
+                target_bt.command_event.notify();
+            } else {
+                target_proc.clear_staged_pending_transaction(&queued);
+                caller_thread.lock().generate_dead_reply_for_staged_call(
+                    expected_len,
+                    target_proc_id,
+                    target_thread_tid.as_ref(),
+                );
+            }
+        } else if let Some(thread) = target_proc.enqueue_command(queued) {
+            caller_thread.lock().set_sender_target_thread(
+                expected_len,
+                target_proc.identifier(),
+                thread.thread.clone(),
+            );
+        }
+    }
+
+    /// Enqueues `handoff.queued` (`Command::Transaction`) on `handoff.target_proc` (or
+    /// `handoff.target_thread` if `Some`) with deferred `command_event` notification when
+    /// `target_thread` is `Some` or a waiting normal-priority pool thread is selected, returning
+    /// `(Option<target_command_event>, Option<target_zx_thread>)` so the caller can wake the
+    /// target and wait for its reply as a call to it in one `zx_futex_swap`
+    /// (`InterruptibleEvent::notify_and_wait`), or block with the resolved PI owner if the target
+    /// thread was notified immediately.
+    ///
+    /// When no available pool thread is found and the transaction falls back to `target_proc`'s
+    /// process queue, `caller_wait_guard` is transitioned to `WAITING_REQUEUEABLE` via
+    /// [`EventWaitGuard::allow_requeue`] before the command becomes visible on the process queue.
+    ///
+    /// If `target_proc` or `target_thread` has already been released, generates a
+    /// `Command::DeadReply` on `caller_thread` (waking its `command_event`) and returns
+    /// `(None, None)`.
+    pub fn prepare_swap_call(
+        caller_thread: &BinderThread,
+        caller_wait_guard: &mut EventWaitGuard<'_>,
+        handoff: StagedSwapCall,
+    ) -> (Option<Arc<InterruptibleEvent>>, Option<Arc<zx::Thread>>) {
+        debug_assert!(std::ptr::eq(
+            caller_thread.command_event.as_ref(),
+            caller_wait_guard.event()
+        ));
+        let StagedSwapCall { target_proc, target_thread, target_thread_tid, queued, expected_len } =
+            handoff;
+        let target_proc_id = target_proc.as_ptr() as u64;
+        let Some(target_proc) = target_proc.upgrade() else {
+            caller_thread.lock().generate_dead_reply_for_staged_call(
+                expected_len,
+                target_proc_id,
+                target_thread_tid.as_ref(),
+            );
+            return (None, None);
+        };
+        if let Some(tt_weak) = target_thread {
+            let Some(target_bt) = tt_weak.upgrade() else {
+                target_proc.clear_staged_pending_transaction(&queued);
+                caller_thread.lock().generate_dead_reply_for_staged_call(
+                    expected_len,
+                    target_proc_id,
+                    target_thread_tid.as_ref(),
+                );
+                return (None, None);
+            };
+            // If the target is waiting, the caller wakes it and waits for it in one `zx_futex_swap`
+            // naming it as the owner, so the kernel may run it on the caller's CPU. Otherwise the
+            // caller only waits, still naming it as the owner.
+            let mut target_bt_state = target_bt.lock();
+            target_bt_state.enqueue_command_without_notify(queued);
+            drop(target_bt_state);
+            (Some(Arc::clone(&target_bt.command_event)), Some(Arc::clone(&target_bt.thread)))
+        } else {
+            let Some((thread, deferred)) =
+                target_proc.enqueue_command_for_swap(queued, Some(caller_wait_guard))
+            else {
+                return (None, None);
+            };
+            caller_thread.lock().set_sender_target_thread(
+                expected_len,
+                target_proc.identifier(),
+                thread.thread.clone(),
+            );
+            (deferred.then(|| Arc::clone(&thread.command_event)), Some(Arc::clone(&thread.thread)))
+        }
     }
 
     pub fn lock<'a>(&'a self) -> BinderProcessGuard<'a> {
@@ -858,6 +1004,71 @@ impl BinderProcess {
         Err(command)
     }
 
+    /// Enqueues `command` for the process. When `caller_wait_guard_for_swap` is `Some` and a
+    /// normal-priority available thread is selected, `command_event.notify()` is deferred so the
+    /// caller can invoke `InterruptibleEvent::notify_and_wait` (`zx_futex_swap`). If no available
+    /// thread is found and `command` is queued on `state.command_queue`,
+    /// `caller_wait_guard_for_swap` is transitioned to `WAITING_REQUEUEABLE` via
+    /// [`EventWaitGuard::allow_requeue`] before `command` becomes visible on the process queue.
+    pub fn enqueue_command_for_swap(
+        &self,
+        command: QueuedCommand,
+        mut caller_wait_guard_for_swap: Option<&mut EventWaitGuard<'_>>,
+    ) -> Option<(TempRef<'static, BinderThread>, bool)> {
+        let defer_notify = caller_wait_guard_for_swap.is_some();
+        // Handle oneway transactions explicitly. They should always target the process queue to
+        // avoid accidentally handling them during an ongoing transaction.
+        if matches!(command.command, Command::OnewayTransaction(_)) {
+            let notifier = self.lock().enqueue_on_process_queue_without_notify(command);
+            notifier.notify();
+            return None;
+        }
+
+        let mut queued = command;
+        loop {
+            match self.try_enqueue_on_available_thread_without_notify(queued) {
+                Ok(notifier) => {
+                    let CommandNotificationTarget::Thread(thread) = notifier.target else {
+                        unreachable!();
+                    };
+                    if defer_notify
+                        && thread.get_task().is_some_and(|t| has_normal_scheduling_priority(&t))
+                    {
+                        if notifier.should_notify {
+                            thread
+                                .command_queue_poll_waiters
+                                .notify_fd_events(starnix_uapi::vfs::FdEvents::POLLIN);
+                        }
+                        return Some((thread, true));
+                    }
+                    if notifier.should_notify {
+                        thread.notify_command_waiters();
+                    }
+                    return Some((thread, false));
+                }
+                Err(returned_queued) => {
+                    let notifier = {
+                        let mut state = self.lock();
+                        // Re-check `available_threads` under `state`: a worker may have pushed
+                        // itself in `handle_thread_read` (before releasing `proc_state`) after
+                        // `try_enqueue_on_available_thread_without_notify` returned `Err`. Retrying
+                        // after dropping `state` keeps thread selection off the process lock.
+                        if !self.available_threads.is_empty() {
+                            queued = returned_queued;
+                            continue;
+                        }
+                        if let Some(caller_wait_guard) = caller_wait_guard_for_swap.as_deref_mut() {
+                            caller_wait_guard.allow_requeue();
+                        }
+                        state.enqueue_on_process_queue_without_notify(returned_queued)
+                    };
+                    notifier.notify();
+                    return None;
+                }
+            }
+        }
+    }
+
     /// Enqueues `command` for the process and wakes up any thread that is waiting for commands.
     ///
     /// Returns `Some(thread)` if the command was enqueued on a thread, or `None` if it was
@@ -866,12 +1077,7 @@ impl BinderProcess {
         &self,
         command: QueuedCommand,
     ) -> Option<TempRef<'static, BinderThread>> {
-        let command = match self.try_enqueue_on_available_thread_without_notify(command) {
-            Ok(notifier) => return notifier.notify(),
-            Err(returned_queued) => returned_queued,
-        };
-        let notifier = self.lock().enqueue_on_process_queue_without_notify(command);
-        notifier.notify()
+        self.enqueue_command_for_swap(command, None).map(|(thread, _)| thread)
     }
 
     /// Wakes up process waiters and an available thread if any exists in `available_threads`.
