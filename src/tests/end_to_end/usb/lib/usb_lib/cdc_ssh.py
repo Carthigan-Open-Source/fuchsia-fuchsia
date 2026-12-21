@@ -25,6 +25,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import typing
 from collections.abc import Collection, Sequence
 from typing import IO, Any
 
@@ -271,9 +272,12 @@ async def _list_netstack_interfaces(
     if list_timeout is None or list_timeout <= 0:
         raise TimeoutError("Timed out before netstack.list_interfaces()")
     try:
-        return await asyncio.wait_for(
-            dut.netstack.list_interfaces(),
-            timeout=list_timeout,
+        return typing.cast(
+            Sequence[Any],
+            await asyncio.wait_for(
+                dut.netstack.list_interfaces(),
+                timeout=list_timeout,
+            ),
         )
     except honeydew_errors.HoneydewError as err:
         connect_proxy = getattr(dut.netstack, "_connect_proxy", None)
@@ -291,9 +295,12 @@ async def _list_netstack_interfaces(
             raise TimeoutError(
                 "Timed out retrying netstack.list_interfaces() after reconnect"
             ) from err
-        return await asyncio.wait_for(
-            dut.netstack.list_interfaces(),
-            timeout=retry_timeout,
+        return typing.cast(
+            Sequence[Any],
+            await asyncio.wait_for(
+                dut.netstack.list_interfaces(),
+                timeout=retry_timeout,
+            ),
         )
 
 

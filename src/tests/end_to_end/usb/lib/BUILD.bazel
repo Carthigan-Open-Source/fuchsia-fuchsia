@@ -51,9 +51,6 @@ py_library(
         "usb_lib/virtual_usb_hub.py",
     ],
     imports = ["."],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (no-any-return-implicit, py_data_package `data` import) and remove.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//src/tests/end_to_end/usb:__subpackages__",
@@ -78,8 +75,6 @@ host_py_test(
     srcs = ["battery_metrics_test.py"],
     main = "battery_metrics_test.py",
     main_callable = "unittest.main",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-v"],
     deps = [
@@ -95,8 +90,6 @@ host_py_test(
     srcs = ["cdc_ssh_test.py"],
     main = "cdc_ssh_test.py",
     main_callable = "unittest.main",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-v"],
     deps = [
@@ -125,8 +118,6 @@ host_py_test(
     srcs = ["driver_restart_hooks_test.py"],
     main = "driver_restart_hooks_test.py",
     main_callable = "unittest.main",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-v"],
     deps = [
@@ -156,8 +147,6 @@ host_py_test(
     srcs = ["fastboot_utils_test.py"],
     main = "fastboot_utils_test.py",
     main_callable = "unittest.main",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-v"],
     deps = [
@@ -200,8 +189,6 @@ host_py_test(
     srcs = ["kernel_memory_test.py"],
     main = "kernel_memory_test.py",
     main_callable = "unittest.main",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-v"],
     deps = [

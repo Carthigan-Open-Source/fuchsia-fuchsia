@@ -669,7 +669,7 @@ class CdcSshCommandTest(unittest.TestCase):
             )
 
             # Tier 2: FUCHSIA_SSH_KEY env var when in-memory config is empty.
-            dut.ffx.config.ssh_private_keys = []
+            dut.ffx.config.ssh_private_keys = list[str]()
             with mock.patch.dict(os.environ, {"FUCHSIA_SSH_KEY": str(key1)}):
                 self.assertSequenceEqual(
                     cdc_ssh.resolve_ssh_key_paths(dut), (str(key1),)
