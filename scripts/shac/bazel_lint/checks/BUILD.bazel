@@ -26,6 +26,7 @@ filegroup(
         "load_visibility.py",
         "migration_bazel2gn_overwrites.py",
         "migration_no_unused_bazel2gn_metadata.py",
+        "no_colon_slash_labels.py",
         "no_cpu_specific_host_constraints.py",
         "no_disallowed_vendor_paths.py",
         "no_implicit_public_target_visibility.py",

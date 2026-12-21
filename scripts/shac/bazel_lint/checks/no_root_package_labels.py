@@ -16,12 +16,14 @@ from framework import (
     BazelCheck,
     FileContext,
     StringInfo,
+    normalize_repo_prefix,
     register_check,
 )
 
 # Permitted workspace root package label prefixes for files in the main platform
 # workspace. These subdirectories do not have BUILD.bazel files and their contents
 # are exported directly from the root package by //build/bazel/toplevel.BUILD.bazel.
+# LINT.IfChange(workspace_root_export_prefixes)
 _WORKSPACE_ROOT_EXPORT_PREFIXES: tuple[str, ...] = (
     # CIPD-downloaded prebuilts.
     "//:prebuilt/",
@@ -31,6 +33,7 @@ _WORKSPACE_ROOT_EXPORT_PREFIXES: tuple[str, ...] = (
     # integration repositories do not have BUILD.bazel files.
     "//:integration/MILESTONE",
 )
+# LINT.ThenChange(//scripts/shac/bazel_lint/checks/no_colon_slash_labels.py:workspace_root_export_prefixes)
 
 # Permitted workspace root package labels for external or synthetic repositories
 # (monolithic root workspaces). Several repository rules, toolchain templates, and
@@ -101,18 +104,22 @@ class NoRootPackageLabelsCheck(BazelCheck):
     supports_allowlist = True
 
     def check_string(self, fc: FileContext, s: StringInfo) -> None:
-        label = s.value
-        # Labels in the workspace root package start with '//:'. If they contain a
-        # slash, they refer to paths in subdirectories instead of the root package.
-        if not label.startswith("//:"):
+        raw_label = s.value
+        normalized = normalize_repo_prefix(raw_label)
+        # Labels in the workspace root package start with '//:' (including
+        # '@//:' and '@@//:'). If they contain a slash, they refer to paths in
+        # subdirectories instead of the root package.
+        if not normalized.startswith("//:"):
             return
-        stripped = label[3:].rstrip(":")
-        if "/" not in stripped or _is_label_permitted(label, fc.workspace_path):
+        stripped = normalized[3:].rstrip(":")
+        if "/" not in stripped or _is_label_permitted(
+            normalized, fc.workspace_path
+        ):
             return
 
-        suggested_label, target_dir = _get_correct_label(label)
+        suggested_label, target_dir = _get_correct_label(normalized)
         msg = (
-            f"Disallowed workspace root package label: `{label}`. "
+            f"Disallowed workspace root package label: `{raw_label}`. "
             f"Use `{suggested_label}` instead, and add a `BUILD.bazel` file to `//{target_dir}` if needed. "
             "If a third-party directory outside the Git repository (that cannot easily be edited) "
             "has no `BUILD.bazel` file, this may be a valid case for an exception."
@@ -120,7 +127,7 @@ class NoRootPackageLabelsCheck(BazelCheck):
         fc.report_string(
             msg,
             s.node,
-            label,
+            raw_label,
             level="error",
             url="https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/common#prohibited-label-patterns",
         )

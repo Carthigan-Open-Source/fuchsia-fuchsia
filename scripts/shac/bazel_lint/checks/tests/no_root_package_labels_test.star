@@ -128,6 +128,8 @@ def test_allowed_labels_in_build_files():
 # Comment line //:foo/bar/baz
 normal_target = "//src/lib:lib"
 valid_root = "//:license"
+valid_at_root = "@//:license"
+valid_canonical_root = "@@//:license"
 no_slash_colon = "//:foo:bar"
 external_ref = "@prebuilt_clang//:bin/clang"
 my_rule(url = "https://example.com/#readme") # dep = "//:skipped/in/comment"
@@ -136,12 +138,50 @@ my_rule(val = 'foo "#" bar')
     })
     asserts.eq(res.findings, ())
 
+def test_disallowed_canonical_root_package_labels():
+    res = _run_no_root_package_labels_test({
+        "foo/BUILD.bazel": """
+at_root = "@//:foo/bar"
+canonical_root = "@@//:foo/bar/baz"
+""",
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = (
+                "Disallowed workspace root package label: `@//:foo/bar`. " +
+                "Use `//foo:bar` instead, and add a `BUILD.bazel` file to `//foo` if needed. " +
+                _MESSAGE_SUFFIX
+            ),
+            filepath = "foo/BUILD.bazel",
+            line = 2,
+            col = 12,
+            end_col = 23,
+        ),
+        testing.finding(
+            level = "error",
+            message = (
+                "Disallowed workspace root package label: `@@//:foo/bar/baz`. " +
+                "Use `//foo/bar:baz` instead, and add a `BUILD.bazel` file to `//foo/bar` if needed. " +
+                _MESSAGE_SUFFIX
+            ),
+            filepath = "foo/BUILD.bazel",
+            line = 3,
+            col = 19,
+            end_col = 35,
+        ),
+    ))
+
 def test_policy_exempt_workspace_root_exports():
     res = _run_no_root_package_labels_test({
         "exports/BUILD.bazel": """
 prebuilt_clang = "//:prebuilt/third_party/clang/bin/clang"
+at_prebuilt_clang = "@//:prebuilt/third_party/clang/bin/clang"
+canonical_prebuilt_clang = "@@//:prebuilt/third_party/clang/bin/clang"
 jiri_snapshot = "//:fuchsia_build_generated/jiri_snapshot.xml"
+canonical_jiri_snapshot = "@@//:fuchsia_build_generated/jiri_snapshot.xml"
 milestone = "//:integration/MILESTONE"
+at_milestone = "@//:integration/MILESTONE"
 """,
     })
     asserts.eq(res.findings, ())
