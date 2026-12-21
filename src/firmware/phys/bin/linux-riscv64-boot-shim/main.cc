@@ -20,10 +20,7 @@ constexpr const char* kShimName = "linux-riscv64-boot-shim";
 
 }  // namespace
 
-uint64_t BootHartIdGetter::Get() {
-  ZX_DEBUG_ASSERT(gArchPhysInfo);
-  return gArchPhysInfo->boot_hart_id;
-}
+uint64_t BootHartIdGetter::Get() { return gArchPhysInfo.boot_hart_id; }
 
 void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   BootShimHelper<Shim> shim_helper(kShimName, flat_devicetree_blob);
