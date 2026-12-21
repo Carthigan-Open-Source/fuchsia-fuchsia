@@ -397,8 +397,7 @@ class NetworkDeviceTest : public ::testing::Test {
    public:
     explicit VmoTracker(FakeNetworkDeviceImpl& impl) : impl_(impl) {
       impl_.set_prepare_vmo_handler(
-          [this](uint8_t id, const zx::vmo& vmo,
-                 FakeNetworkDeviceImpl::PrepareVmoCompleter::Sync& completer) {
+          [this](uint8_t id, FakeNetworkDeviceImpl::PrepareVmoCompleter::Sync& completer) {
             fdf::Arena arena('NETD');
             completer.buffer(arena).Reply(ZX_OK);
             {
@@ -408,13 +407,15 @@ class NetworkDeviceTest : public ::testing::Test {
             event_.Signal();
             return true;
           });
-      impl_.set_release_vmo_handler([this](uint8_t id) {
-        {
-          fbl::AutoLock lock(&lock_);
-          released_vmos_[id]++;
-        }
-        event_.Signal();
-      });
+      impl_.set_release_vmo_handler(
+          [this](uint8_t id, FakeNetworkDeviceImpl::ReleaseVmoCompleter::Sync&) {
+            {
+              fbl::AutoLock lock(&lock_);
+              released_vmos_[id]++;
+            }
+            event_.Signal();
+            return false;
+          });
     }
 
     ~VmoTracker() {
@@ -793,20 +794,30 @@ class PrepareVmoCallbackParamTest : public NetworkDeviceTest,
                                     public ::testing::WithParamInterface<bool> {
  public:
   void InstallPrepareVmoCallback(zx_status_t status) {
-    impl_.set_prepare_vmo_handler([this, status](uint8_t, const zx::vmo&, auto& completer) {
-      const bool deferred_callback = GetParam();
-      if (deferred_callback) {
-        async::PostTask(dispatcher().async_dispatcher(),
-                        [completer = completer.ToAsync(), status]() mutable {
-                          fdf::Arena arena('TEST');
-                          completer.buffer(arena).Reply(status);
-                        });
-      } else {
-        fdf::Arena arena('TEST');
-        completer.buffer(arena).Reply(status);
-      }
-      return status == ZX_OK;
-    });
+    InstallPrepareVmoCallback([status](uint8_t) { return status; });
+  }
+
+  void InstallPrepareVmoCallback(fit::function<zx_status_t(uint8_t)> status_fn) {
+    impl_.set_prepare_vmo_handler(
+        [this, status_fn = std::move(status_fn)](uint8_t id, auto& completer) {
+          zx_status_t status = status_fn(id);
+          auto reply = [this, id, status](auto& comp) {
+            if (status != ZX_OK) {
+              impl_.ResetVmo(id);
+            }
+            fdf::Arena arena('TEST');
+            comp.buffer(arena).Reply(status);
+          };
+          if (GetParam()) {
+            async::PostTask(dispatcher().async_dispatcher(),
+                            [completer = completer.ToAsync(), reply = std::move(reply)]() mutable {
+                              reply(completer);
+                            });
+          } else {
+            reply(completer);
+          }
+          return true;
+        });
   }
 };
 
@@ -852,9 +863,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
   ASSERT_OK(
       OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength, std::move(vmo_configs)));
 
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_TRUE(impl_.vmos()[1].is_valid());
-  EXPECT_TRUE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_TRUE(impl_.is_vmo_valid(1));
+  EXPECT_TRUE(impl_.is_vmo_valid(2));
 
   uint8_t both_tx_vmo_ids[] = {1, 2};
   // Unregister first to release the VMOs from the driver, since they are prepared during
@@ -865,9 +876,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
     ASSERT_OK(result.status());
     EXPECT_EQ(result->successful, 2);
   }
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_FALSE(impl_.vmos()[1].is_valid());
-  EXPECT_FALSE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_FALSE(impl_.is_vmo_valid(1));
+  EXPECT_FALSE(impl_.is_vmo_valid(2));
 
   // Now register multiple VMOs in a single call.
   {
@@ -877,9 +888,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
     EXPECT_EQ(result->successful, 2);
     EXPECT_OK(result->status);
   }
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_TRUE(impl_.vmos()[1].is_valid());
-  EXPECT_TRUE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_TRUE(impl_.is_vmo_valid(1));
+  EXPECT_TRUE(impl_.is_vmo_valid(2));
 
   uint8_t single_tx_vmo_ids[] = {1};
   // Unregister only one of them (VMO 1).
@@ -889,9 +900,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
     ASSERT_OK(result.status());
     EXPECT_EQ(result->successful, 1);
   }
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_FALSE(impl_.vmos()[1].is_valid());
-  EXPECT_TRUE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_FALSE(impl_.is_vmo_valid(1));
+  EXPECT_TRUE(impl_.is_vmo_valid(2));
 
   // Register it back to restore full state before cleanup.
   {
@@ -901,9 +912,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
     EXPECT_EQ(result->successful, 1);
     EXPECT_OK(result->status);
   }
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_TRUE(impl_.vmos()[1].is_valid());
-  EXPECT_TRUE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_TRUE(impl_.is_vmo_valid(1));
+  EXPECT_TRUE(impl_.is_vmo_valid(2));
 }
 
 TEST_P(PrepareVmoCallbackParamTest, RegisterForTxErrors) {
@@ -1012,21 +1023,7 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxPartialFailure) {
   }
 
   // Install a prepare handler that succeeds for VMO ID 1 but fails for VMO ID 2.
-  impl_.set_prepare_vmo_handler([this](uint8_t id, const zx::vmo&, auto& completer) {
-    zx_status_t status = (id == 1) ? ZX_OK : ZX_ERR_NO_MEMORY;
-    const bool deferred_callback = GetParam();
-    if (deferred_callback) {
-      async::PostTask(dispatcher().async_dispatcher(),
-                      [completer = completer.ToAsync(), status]() mutable {
-                        fdf::Arena arena('TEST');
-                        completer.buffer(arena).Reply(status);
-                      });
-    } else {
-      fdf::Arena arena('TEST');
-      completer.buffer(arena).Reply(status);
-    }
-    return status == ZX_OK;
-  });
+  InstallPrepareVmoCallback([](uint8_t id) { return (id == 1) ? ZX_OK : ZX_ERR_NO_MEMORY; });
 
   // Try to register VMO ID 1 and 2 for Tx.
   fidl::WireResult result =
@@ -1074,28 +1071,14 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxForMixedVmo) {
                         std::move(vmo_configs), nullptr, netdev::wire::SessionFlags(),
                         /*register_for_tx*/ false));
 
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_FALSE(impl_.vmos()[1].is_valid());
-  EXPECT_FALSE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_FALSE(impl_.is_vmo_valid(1));
+  EXPECT_FALSE(impl_.is_vmo_valid(2));
   EXPECT_EQ(IsTxRegistered(0), false);
   EXPECT_EQ(IsTxRegistered(1), false);
   EXPECT_EQ(IsTxRegistered(2), false);
 
-  impl_.set_prepare_vmo_handler([this](uint8_t id, const zx::vmo&, auto& completer) {
-    zx_status_t status = (id == 1) ? ZX_ERR_NO_MEMORY : ZX_OK;
-    const bool deferred_callback = GetParam();
-    if (deferred_callback) {
-      async::PostTask(dispatcher().async_dispatcher(),
-                      [completer = completer.ToAsync(), status]() mutable {
-                        fdf::Arena arena('TEST');
-                        completer.buffer(arena).Reply(status);
-                      });
-    } else {
-      fdf::Arena arena('TEST');
-      completer.buffer(arena).Reply(status);
-    }
-    return status == ZX_OK;
-  });
+  InstallPrepareVmoCallback([](uint8_t id) { return (id == 1) ? ZX_ERR_NO_MEMORY : ZX_OK; });
 
   uint8_t batch_ids[] = {0, 1, 2};
   {
@@ -1106,28 +1089,14 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxForMixedVmo) {
     EXPECT_STATUS(result->status, ZX_ERR_NO_MEMORY);
   }
 
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_FALSE(impl_.vmos()[1].is_valid());
-  EXPECT_FALSE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_FALSE(impl_.is_vmo_valid(1));
+  EXPECT_FALSE(impl_.is_vmo_valid(2));
   EXPECT_EQ(IsTxRegistered(0), true);
   EXPECT_EQ(IsTxRegistered(1), false);
   EXPECT_EQ(IsTxRegistered(2), false);
 
-  impl_.set_prepare_vmo_handler([this](uint8_t id, const zx::vmo&, auto& completer) {
-    zx_status_t status = (id == 2) ? ZX_ERR_NO_MEMORY : ZX_OK;
-    const bool deferred_callback = GetParam();
-    if (deferred_callback) {
-      async::PostTask(dispatcher().async_dispatcher(),
-                      [completer = completer.ToAsync(), status]() mutable {
-                        fdf::Arena arena('TEST');
-                        completer.buffer(arena).Reply(status);
-                      });
-    } else {
-      fdf::Arena arena('TEST');
-      completer.buffer(arena).Reply(status);
-    }
-    return status == ZX_OK;
-  });
+  InstallPrepareVmoCallback([](uint8_t id) { return (id == 2) ? ZX_ERR_NO_MEMORY : ZX_OK; });
 
   {
     // Skip the first successful VMO.
@@ -1138,9 +1107,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxForMixedVmo) {
     EXPECT_STATUS(result->status, ZX_ERR_NO_MEMORY);
   }
 
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_TRUE(impl_.vmos()[1].is_valid());
-  EXPECT_FALSE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_TRUE(impl_.is_vmo_valid(1));
+  EXPECT_FALSE(impl_.is_vmo_valid(2));
   EXPECT_EQ(IsTxRegistered(0), true);
   EXPECT_EQ(IsTxRegistered(1), true);
   EXPECT_EQ(IsTxRegistered(2), false);
@@ -1237,7 +1206,7 @@ TEST_P(PrepareVmoCallbackParamTest, UnregisterMixedVmo) {
   EXPECT_STATUS(unreg_result->status, ZX_OK);
 
   EXPECT_FALSE(IsTxRegistered(0));
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
 }
 
 INSTANTIATE_TEST_SUITE_P(NetworkDeviceTest, PrepareVmoCallbackParamTest,
@@ -2647,12 +2616,13 @@ TEST_F(NetworkDeviceTest, RxBufferManagementPrepareError) {
 
   libsync::Completion vmo1_attempted;
   // Fail PrepareVmo for VMO 1.
-  impl_.set_prepare_vmo_handler([&vmo1_attempted](uint8_t id, const zx::vmo& vmo, auto& completer) {
+  impl_.set_prepare_vmo_handler([this, &vmo1_attempted](uint8_t id, auto& completer) {
     fdf::Arena arena('NETD');
     if (id == 1) {
+      impl_.ResetVmo(id);
       vmo1_attempted.Signal();
       completer.buffer(arena).Reply(ZX_ERR_NO_MEMORY);
-      return false;
+      return true;
     }
     completer.buffer(arena).Reply(ZX_OK);
     return true;
@@ -4895,6 +4865,452 @@ TEST_F(SeparateOwnerNetworkDeviceTest, SessionCloseConcurrentWithBufferReturns) 
     ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
     impl_.WaitReleased();
   }
+}
+
+class PruneDeadSessionReleaseVmoFailureTest : public NetworkDeviceTest {
+ protected:
+  void RunReleaseVmoFailureTest(bool has_rx_vmo) {
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    ASSERT_OK(CreateDevice());
+
+    std::vector<TestSession::VmoConfig> vmo_configs;
+    zx::vmo vmo0, vmo1;
+    ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo0));
+    ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo1));
+    vmo_configs.push_back({
+        .vmo = std::move(vmo0),
+        .num_rx_buffers = static_cast<uint16_t>(has_rx_vmo ? kDefaultDescriptorCount / 2 : 0),
+    });
+    vmo_configs.push_back({
+        .vmo = std::move(vmo1),
+        .num_rx_buffers = 0,
+    });
+
+    TestSession session;
+    ASSERT_OK(OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength,
+                          std::move(vmo_configs)));
+    EXPECT_TRUE(impl_.is_vmo_valid(0));
+    EXPECT_TRUE(impl_.is_vmo_valid(1));
+
+    std::atomic<size_t> release_calls = 0;
+    auto cleanup = fit::defer([this] {
+      DiscardDeviceSync();
+      impl_.set_release_vmo_handler(nullptr);
+    });
+    impl_.set_release_vmo_handler(
+        [this, &release_calls](uint8_t,
+                               FakeNetworkDeviceImpl::ReleaseVmoCompleter::Sync& completer) {
+          release_calls.fetch_add(1);
+          // Simulate vendor driver teardown/crash by clearing VMOs and
+          // discarding the async completer, which unbinds the driver-transport
+          // channel without sending an epitaph (unsupported on fdf channels).
+          impl_.ResetVmos();
+          std::ignore = completer.ToAsync();
+          return true;
+        });
+
+    ASSERT_OK(session.Close());
+    ASSERT_OK(WaitSessionDied());
+    ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
+    EXPECT_EQ(release_calls.load(), 1u);
+  }
+};
+
+TEST_F(PruneDeadSessionReleaseVmoFailureTest, WithRxVmo) { RunReleaseVmoFailureTest(true); }
+
+TEST_F(PruneDeadSessionReleaseVmoFailureTest, TxOnlyVmos) { RunReleaseVmoFailureTest(false); }
+
+TEST_F(PruneDeadSessionReleaseVmoFailureTest, TeardownWhileReleaseVmoFailsWithAttachedPort) {
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  std::vector<TestSession::VmoConfig> vmo_configs;
+  zx::vmo vmo0, vmo1;
+  ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo0));
+  ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo1));
+  vmo_configs.push_back({
+      .vmo = std::move(vmo0),
+      .num_rx_buffers = kDefaultDescriptorCount / 2,
+  });
+  vmo_configs.push_back({
+      .vmo = std::move(vmo1),
+      .num_rx_buffers = 0,
+  });
+
+  TestSession session;
+  ASSERT_OK(
+      OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength, std::move(vmo_configs)));
+  ASSERT_OK(AttachSessionPort(session, port13_));
+  ASSERT_OK(WaitStart());
+
+  session.ResetDescriptor(kDescriptorIndex0, 0, 0);
+  ASSERT_OK(session.SendRx(kDescriptorIndex0));
+  ASSERT_OK(WaitRxAvailable());
+
+  const netdev::wire::PortId port13_id = GetSaltedPortId(kPort13);
+  buffer_descriptor_t& tx_desc = session.ResetDescriptor(kTxDescriptorStartIndex, 1, 0);
+  tx_desc.port_id = {
+      .base = port13_id.base,
+      .salt = port13_id.salt,
+  };
+  ASSERT_OK(session.SendTx(kTxDescriptorStartIndex));
+  ASSERT_OK(WaitTx());
+
+  std::atomic<size_t> release_calls = 0;
+  auto cleanup = fit::defer([this] {
+    DiscardDeviceSync();
+    impl_.set_release_vmo_handler(nullptr);
+  });
+  impl_.set_release_vmo_handler(
+      [this, &release_calls](uint8_t, FakeNetworkDeviceImpl::ReleaseVmoCompleter::Sync& completer) {
+        release_calls.fetch_add(1);
+        impl_.ResetVmos();
+        std::ignore = completer.ToAsync();
+        return true;
+      });
+
+  // Trigger full DeviceInterface::Teardown() while the session is attached and
+  // started, so ReleaseVmo failure occurs during TeardownState::SESSION and
+  // RemoveDeadSession() completes teardown immediately.
+  DiscardDeviceSync();
+  ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
+  EXPECT_EQ(release_calls.load(), 1u);
+}
+
+template <typename Completer>
+class PendingVmoCompleter {
+ public:
+  PendingVmoCompleter(FakeNetworkDeviceImpl& impl, uint8_t target_vmo_id)
+      : impl_(impl), target_vmo_id_(target_vmo_id) {}
+
+  bool Capture(uint8_t id, typename Completer::Sync& completer) {
+    if (id != target_vmo_id_) {
+      return false;
+    }
+    fbl::AutoLock lock(&lock_);
+    if (pending_completer_.has_value()) {
+      return false;
+    }
+    pending_completer_ = completer.ToAsync();
+    started_.Signal();
+    return true;
+  }
+
+  bool started() const { return started_.signaled(); }
+
+  zx_status_t WaitStarted(zx::time deadline) { return started_.Wait(deadline); }
+
+  template <typename Fn>
+  [[nodiscard]] bool CompleteWith(Fn&& fn) {
+    fbl::AutoLock lock(&lock_);
+    if (!pending_completer_.has_value()) {
+      return false;
+    }
+    fn(impl_, target_vmo_id_, pending_completer_.value());
+    pending_completer_.reset();
+    return true;
+  }
+
+  void Fail() {
+    std::optional<typename Completer::Async> completer;
+    {
+      fbl::AutoLock lock(&lock_);
+      if (!pending_completer_.has_value()) {
+        return;
+      }
+      impl_.ResetVmos();
+      completer = std::move(pending_completer_);
+      pending_completer_.reset();
+    }
+    if (fdf_dispatcher_t* dispatcher = impl_.dispatcher(); dispatcher != nullptr) {
+      libsync::Completion done;
+      // Destroy the unreplied completer on |impl_|'s dispatcher so FIDL's
+      // TeardownTask does not inline synchronously on the caller thread and
+      // self-deadlock on an unsynchronized separate-owner dispatcher.
+      zx_status_t status = async::PostTask(fdf_dispatcher_get_async_dispatcher(dispatcher),
+                                           [completer = std::move(completer), &done]() mutable {
+                                             completer.reset();
+                                             done.Signal();
+                                           });
+      if (status == ZX_OK) {
+        done.Wait();
+      }
+    }
+  }
+
+ private:
+  FakeNetworkDeviceImpl& impl_;
+  const uint8_t target_vmo_id_;
+  fbl::Mutex lock_;
+  std::optional<typename Completer::Async> pending_completer_ __TA_GUARDED(lock_);
+  libsync::Completion started_;
+};
+
+class ScopedPendingReleaseVmo {
+ public:
+  ScopedPendingReleaseVmo(FakeNetworkDeviceImpl& impl, uint8_t target_vmo_id)
+      : impl_(impl), state_(impl, target_vmo_id) {
+    impl_.set_release_vmo_handler(
+        [this](uint8_t id, FakeNetworkDeviceImpl::ReleaseVmoCompleter::Sync& completer) {
+          return state_.Capture(id, completer);
+        });
+  }
+
+  ~ScopedPendingReleaseVmo() { Reset(); }
+
+  void Reset() {
+    impl_.set_release_vmo_handler(nullptr);
+    state_.Fail();
+  }
+
+  bool started() const { return state_.started(); }
+  zx_status_t WaitStarted(zx::time deadline) { return state_.WaitStarted(deadline); }
+
+  [[nodiscard]] bool Reply() {
+    return state_.CompleteWith([](FakeNetworkDeviceImpl& impl, uint8_t id,
+                                  FakeNetworkDeviceImpl::ReleaseVmoCompleter::Async& completer) {
+      impl.ResetVmo(id);
+      fdf::Arena arena('NETD');
+      completer.buffer(arena).Reply();
+    });
+  }
+
+  void Fail() { state_.Fail(); }
+
+ private:
+  FakeNetworkDeviceImpl& impl_;
+  PendingVmoCompleter<FakeNetworkDeviceImpl::ReleaseVmoCompleter> state_;
+};
+
+class ScopedPendingPrepareVmo {
+ public:
+  ScopedPendingPrepareVmo(FakeNetworkDeviceImpl& impl, uint8_t target_vmo_id)
+      : impl_(impl), state_(impl, target_vmo_id) {
+    impl_.set_prepare_vmo_handler(
+        [this](uint8_t id, FakeNetworkDeviceImpl::PrepareVmoCompleter::Sync& completer) {
+          return state_.Capture(id, completer);
+        });
+  }
+
+  ~ScopedPendingPrepareVmo() { Reset(); }
+
+  void Reset() {
+    impl_.set_prepare_vmo_handler(nullptr);
+    state_.Fail();
+  }
+
+  zx_status_t WaitStarted(zx::time deadline) { return state_.WaitStarted(deadline); }
+
+  [[nodiscard]] bool Reply(zx_status_t status) {
+    return state_.CompleteWith(
+        [status](FakeNetworkDeviceImpl& impl, uint8_t id,
+                 FakeNetworkDeviceImpl::PrepareVmoCompleter::Async& completer) {
+          if (status != ZX_OK) {
+            impl.ResetVmo(id);
+          }
+          fdf::Arena arena('NETD');
+          completer.buffer(arena).Reply(status);
+        });
+  }
+
+ private:
+  FakeNetworkDeviceImpl& impl_;
+  PendingVmoCompleter<FakeNetworkDeviceImpl::PrepareVmoCompleter> state_;
+};
+
+class SeparateOwnerPrepareVmoTest : public SeparateOwnerNetworkDeviceTest {
+ protected:
+  void RunPrepareVmoPendingTest(zx_status_t reply_status) {
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    impl_.set_auto_stop(true);
+    ASSERT_OK(CreateDeviceWithPort13());
+
+    std::vector<TestSession::VmoConfig> vmo_configs;
+    zx::vmo vmo0, vmo1;
+    ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo0));
+    ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo1));
+    vmo_configs.push_back({.vmo = std::move(vmo0), .num_rx_buffers = kDefaultDescriptorCount / 2});
+    vmo_configs.push_back({.vmo = std::move(vmo1), .num_rx_buffers = 0});
+
+    TestSession session;
+    ASSERT_OK(OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength,
+                          std::move(vmo_configs), nullptr, netdev::wire::SessionFlags(),
+                          /*register_for_tx=*/false));
+    ASSERT_OK(AttachSessionPort(session, port13_));
+    ASSERT_OK(WaitStart());
+
+    ScopedPendingPrepareVmo pending_prepare(impl_, /*target_vmo_id=*/1);
+    auto cleanup = fit::defer([this, &pending_prepare] {
+      pending_prepare.Reset();
+      DiscardDeviceSync();
+    });
+
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+    std::optional<zx_status_t> register_status;
+    fidl::WireClient<netdev::Session> session_cli(session.session().TakeClientEnd(),
+                                                  loop.dispatcher());
+    uint8_t tx_vmo_ids[] = {1};
+    session_cli->RegisterForTx(fidl::VectorView<uint8_t>::FromExternal(tx_vmo_ids))
+        .Then([&register_status](fidl::WireUnownedResult<netdev::Session::RegisterForTx>& result) {
+          register_status = result.status();
+        });
+    ASSERT_OK(loop.RunUntilIdle());
+    ASSERT_OK(pending_prepare.WaitStarted(TEST_DEADLINE));
+
+    ASSERT_OK(session_cli->Close().status());
+    ASSERT_OK(WaitStop());
+
+    ASSERT_TRUE(pending_prepare.Reply(reply_status));
+
+    ASSERT_OK(WaitSessionDied());
+    while (!register_status.has_value()) {
+      ASSERT_OK(loop.Run(TEST_DEADLINE, true));
+    }
+    EXPECT_STATUS(register_status.value(), ZX_ERR_CANCELED);
+  }
+};
+
+TEST_F(SeparateOwnerPrepareVmoTest, SessionCloseWhilePrepareVmoSucceeds) {
+  RunPrepareVmoPendingTest(ZX_OK);
+}
+
+TEST_F(SeparateOwnerPrepareVmoTest, SessionCloseWhilePrepareVmoFails) {
+  RunPrepareVmoPendingTest(ZX_ERR_NO_MEMORY);
+}
+
+TEST_F(SeparateOwnerNetworkDeviceTest, SessionCloseWhileUnregisterForTxPending) {
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  impl_.set_auto_stop(true);
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  std::vector<TestSession::VmoConfig> vmo_configs;
+  zx::vmo vmo0, vmo1;
+  ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo0));
+  ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo1));
+  vmo_configs.push_back({.vmo = std::move(vmo0), .num_rx_buffers = kDefaultDescriptorCount / 2});
+  vmo_configs.push_back({.vmo = std::move(vmo1), .num_rx_buffers = 0});
+
+  TestSession session;
+  ASSERT_OK(
+      OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength, std::move(vmo_configs)));
+  ASSERT_OK(AttachSessionPort(session, port13_));
+  ASSERT_OK(WaitStart());
+
+  ScopedPendingReleaseVmo pending_release(impl_, /*target_vmo_id=*/1);
+  auto cleanup = fit::defer([this, &pending_release] {
+    pending_release.Reset();
+    DiscardDeviceSync();
+  });
+
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  std::optional<zx_status_t> unregister_status;
+  fidl::WireClient<netdev::Session> session_cli(session.session().TakeClientEnd(),
+                                                loop.dispatcher());
+  uint8_t tx_vmo_ids[] = {1};
+  session_cli->UnregisterForTx(fidl::VectorView<uint8_t>::FromExternal(tx_vmo_ids))
+      .Then(
+          [&unregister_status](fidl::WireUnownedResult<netdev::Session::UnregisterForTx>& result) {
+            unregister_status = result.status();
+          });
+  ASSERT_OK(loop.RunUntilIdle());
+  ASSERT_OK(pending_release.WaitStarted(TEST_DEADLINE));
+
+  ASSERT_OK(session_cli->Close().status());
+  ASSERT_OK(WaitStop());
+
+  ASSERT_TRUE(pending_release.Reply());
+
+  ASSERT_OK(WaitSessionDied());
+  while (!unregister_status.has_value()) {
+    ASSERT_OK(loop.Run(TEST_DEADLINE, true));
+  }
+  EXPECT_STATUS(unregister_status.value(), ZX_ERR_CANCELED);
+}
+
+class SeparateOwnerReleaseRxVmoTest : public SeparateOwnerNetworkDeviceTest {
+ protected:
+  void RunReleaseRxVmoPendingTest(bool succeed) {
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    impl_.info().min_rx_buffers = 4;
+    impl_.set_auto_stop(true);
+    ASSERT_OK(CreateDeviceWithPort13());
+
+    fdf::Arena arena('NETD');
+    UpdateRxBufferParams(DefaultSimpleRxBufferParams(arena));
+
+    zx::result vmo_configs = CreateTwoVmoConfigs();
+    ASSERT_OK(vmo_configs);
+
+    TestSession session;
+    ASSERT_OK(OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength,
+                          std::move(vmo_configs.value()), "session_a", netdev::wire::SessionFlags(),
+                          /*register_for_tx=*/false));
+    ASSERT_OK(AttachSessionPort(session, port13_));
+    ASSERT_OK(WaitStart());
+
+    session.ResetDescriptor(0, 0, 0);
+    session.ResetDescriptor(1, 0, kDefaultBufferLength);
+    session.ResetDescriptor(2, 0, 2 * kDefaultBufferLength);
+    session.ResetDescriptor(3, 0, 3 * kDefaultBufferLength);
+    ASSERT_OK(session.SendRx(0));
+    ASSERT_OK(session.SendRx(1));
+    ASSERT_OK(session.SendRx(2));
+    ASSERT_OK(session.SendRx(3));
+
+    {
+      libsync::Completion vmo1_op_finished;
+      SetEvtRxVmoOpFinishedHandler([&vmo1_op_finished](zx_status_t status) {
+        if (status == ZX_OK) {
+          vmo1_op_finished.Signal();
+        }
+      });
+      auto clear_rx_vmo_handler = fit::defer([this] { SetEvtRxVmoOpFinishedHandler(nullptr); });
+      ASSERT_OK(impl_.client().buffer(arena)->RequestRxSpace(8).status());
+      ASSERT_OK(vmo1_op_finished.Wait(TEST_DEADLINE));
+    }
+
+    ScopedPendingReleaseVmo pending_release(impl_, /*target_vmo_id=*/1);
+    auto cleanup = fit::defer([this, &pending_release] {
+      pending_release.Reset();
+      DiscardDeviceSync();
+    });
+
+    TriggerTimerTick();
+    session.ResetDescriptor(4, 1, 0);
+    session.ResetDescriptor(5, 1, kDefaultBufferLength);
+    session.ResetDescriptor(6, 1, 2 * kDefaultBufferLength);
+    session.ResetDescriptor(7, 1, 3 * kDefaultBufferLength);
+    ASSERT_OK(session.SendRx(4));
+    ASSERT_OK(session.SendRx(5));
+    ASSERT_OK(session.SendRx(6));
+    ASSERT_OK(session.SendRx(7));
+    ASSERT_OK(TriggerTicksUntil([&pending_release]() { return pending_release.started(); }));
+
+    ASSERT_OK(session.Close());
+    ASSERT_OK(WaitStop());
+
+    if (succeed) {
+      ASSERT_TRUE(pending_release.Reply());
+    } else {
+      pending_release.Fail();
+    }
+
+    ASSERT_OK(WaitSessionDied());
+    ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
+  }
+};
+
+TEST_F(SeparateOwnerReleaseRxVmoTest, SessionCloseWhileReleaseRxVmoSucceeds) {
+  RunReleaseRxVmoPendingTest(/*succeed=*/true);
+}
+
+TEST_F(SeparateOwnerReleaseRxVmoTest, SessionCloseWhileReleaseRxVmoFails) {
+  RunReleaseRxVmoPendingTest(/*succeed=*/false);
 }
 
 }  // namespace

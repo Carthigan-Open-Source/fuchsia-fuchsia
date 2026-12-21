@@ -662,12 +662,6 @@ void RxQueue::RequestRxSpace(
 }
 
 void RxQueue::VmoOpFinished(zx_status_t status) {
-  if (status != ZX_OK) {
-    LOGF_WARN("RxQueue: VmoOpFinished failed with status %s", zx_status_get_string(status));
-    rx_vmo_state_.pending_op = VmoOperation{};
-    session_->Kill();
-    return;
-  }
   if (!session_) {
     rx_vmo_state_.pending_op = VmoOperation{};
     return;
@@ -675,6 +669,12 @@ void RxQueue::VmoOpFinished(zx_status_t status) {
   session_->AssertParentRxLock(*parent_);
   if (!session_->IsRxValid()) {
     rx_vmo_state_.pending_op = VmoOperation{};
+    return;
+  }
+  if (status != ZX_OK) {
+    LOGF_WARN("RxQueue: VmoOpFinished failed with status %s", zx_status_get_string(status));
+    rx_vmo_state_.pending_op = VmoOperation{};
+    session_->Kill();
     return;
   }
   switch (rx_vmo_state_.pending_op.type) {

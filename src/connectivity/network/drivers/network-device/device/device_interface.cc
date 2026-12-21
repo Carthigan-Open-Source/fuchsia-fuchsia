@@ -339,9 +339,11 @@ zx_status_t DeviceInterface::Init(std::unique_ptr<NetworkDeviceImplBinder>&& bin
       sync_client.TakeClientEnd(), dispatchers_.impl_->get(),
       fidl::AnyTeardownObserver::ByCallback([this]() mutable {
         control_lock_.Acquire();
-        // Reset the client to ensure that the teardown process doesn't
-        // attempt to tear it down if the channel is already closed.
-        device_impl_ = fdf::WireSharedClient<fuchsia_hardware_network_driver::NetworkDeviceImpl>();
+        // Record teardown without resetting device_impl_ so concurrent callers
+        // on unsynchronized dispatchers continue observing a valid client
+        // control block and receive async transport errors instead of racing or
+        // hitting WeakCallback passivation.
+        device_impl_torn_down_ = true;
         this->ContinueTeardown(TeardownState::DEVICE_IMPL);
       }));
 
@@ -786,26 +788,44 @@ void DeviceInterface::OpenSession(OpenSessionRequestView request,
   });
 }
 
+fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)>
+DeviceInterface::WrapVmoBatchCallbackLocked(
+    fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb) {
+  pending_vmo_callbacks_++;
+  return
+      [this, cb = std::move(cb)](fit::result<std::tuple<zx_status_t, DataVmoList>> result) mutable {
+        cb(std::move(result));
+        fbl::AutoLock lock(&control_lock_);
+        ZX_ASSERT(pending_vmo_callbacks_ > 0);
+        pending_vmo_callbacks_--;
+        PruneDeadSession();
+      };
+}
+
 bool DeviceInterface::PrepareVmosLocked(
     DataVmoList vmos, fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb) {
   ZX_ASSERT(!vmos.is_empty());
+  ZX_ASSERT(cb);
   for (auto& vmo : vmos) {
     vmo.state = VmoState::kPreparing;
   }
   bool should_start = pending_prepare_vmos_.is_empty();
-  vmos.back().batch_completion = std::move(cb);
+  vmos.back().batch_completion = WrapVmoBatchCallbackLocked(std::move(cb));
   pending_prepare_vmos_.splice(pending_prepare_vmos_.end(), vmos);
   return should_start;
 }
 
 bool DeviceInterface::ReleaseVmosLocked(
-    DataVmoList vmos, fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb) {
+    DataVmoList vmos, fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb,
+    bool is_session_teardown) {
   ZX_ASSERT(!vmos.is_empty());
+  ZX_ASSERT(cb);
   for (auto& vmo : vmos) {
     vmo.state = VmoState::kReleasing;
   }
   bool should_start = pending_release_vmos_.is_empty();
-  vmos.back().batch_completion = std::move(cb);
+  vmos.back().batch_completion =
+      is_session_teardown ? std::move(cb) : WrapVmoBatchCallbackLocked(std::move(cb));
   pending_release_vmos_.splice(pending_release_vmos_.end(), vmos);
   return should_start;
 }
@@ -851,12 +871,11 @@ void DeviceInterface::PrepareNextVmo(fdf::Arena arena) {
     if (batch_cb) {
       batch_cb(zx::error(std::make_tuple(status, std::move(failed_batch))));
     }
-    if (last_vmo) {
-      SharedAutoLock lock(&control_lock_);
-      PruneDeadSession();
-      return;
+    // Do not touch `this` when `last_vmo` is true: the wrapped batch callback
+    // already invokes PruneDeadSession(), which may complete teardown.
+    if (!last_vmo) {
+      PrepareNextVmo(std::move(arena));
     }
-    PrepareNextVmo(std::move(arena));
   };
   if (status != ZX_OK) {
     LOGF_ERROR("Failed to duplicate VMO %d: %s", cur->id, zx_status_get_string(status));
@@ -892,12 +911,11 @@ void DeviceInterface::PrepareNextVmo(fdf::Arena arena) {
         if (batch_cb) {
           batch_cb(fit::ok());
         }
-        if (last_vmo) {
-          SharedAutoLock lock(&control_lock_);
-          PruneDeadSession();
-          return;
+        // Do not touch `this` when `last_vmo` is true: the wrapped batch callback
+        // already invokes PruneDeadSession(), which may complete teardown.
+        if (!last_vmo) {
+          PrepareNextVmo(std::move(arena));
         }
-        PrepareNextVmo(std::move(arena));
       });
 }
 
@@ -916,11 +934,11 @@ void DeviceInterface::ReleaseNextVmo(fdf::Arena arena) {
   device_impl_.buffer(arena)->ReleaseVmo(cur->id).Then(
       [this, cur, arena = std::move(arena)](
           fdf::WireUnownedResult<netdriver::NetworkDeviceImpl::ReleaseVmo>& result) mutable {
-        LOGF_TRACE("%s: driver ReleaseVmo for VMO %d completed, ok=%d", __FUNCTION__, cur->id,
+        LOGF_TRACE("ReleaseNextVmo: driver ReleaseVmo for VMO %d completed, ok=%d", cur->id,
                    result.ok());
         bool last_vmo = false;
         if (!result.ok()) {
-          LOGF_ERROR("ReleaseVmo failed: %s", result.FormatDescription().c_str());
+          LOGF_ERROR("ReleaseVmo(%u) failed: %s", cur->id, result.FormatDescription().c_str());
           DataVmoList failed_batch;
           fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> batch_cb;
           {
@@ -940,12 +958,13 @@ void DeviceInterface::ReleaseNextVmo(fdf::Arena arena) {
           if (batch_cb) {
             batch_cb(fit::error(std::make_tuple(result.status(), std::move(failed_batch))));
           }
-          if (last_vmo) {
-            SharedAutoLock lock(&control_lock_);
-            PruneDeadSession();
-            return;
+          // Do not touch `this` when `last_vmo` is true: PruneDeadSession's
+          // callback may complete teardown and destroy DeviceInterface.
+          // Non-teardown callers invoke PruneDeadSession() inside their own
+          // callbacks.
+          if (!last_vmo) {
+            ReleaseNextVmo(std::move(arena));
           }
-          ReleaseNextVmo(std::move(arena));
           return;
         }
         fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> batch_cb;
@@ -963,12 +982,9 @@ void DeviceInterface::ReleaseNextVmo(fdf::Arena arena) {
         if (batch_cb) {
           batch_cb(fit::ok());
         }
-        if (last_vmo) {
-          SharedAutoLock lock(&control_lock_);
-          PruneDeadSession();
-          return;
+        if (!last_vmo) {
+          ReleaseNextVmo(std::move(arena));
         }
-        ReleaseNextVmo(std::move(arena));
       });
 }
 
@@ -1412,7 +1428,8 @@ bool DeviceInterface::ReleaseRxVmo(DataVmoMeta& vmo) {
         std::move(to_release), [this](fit::result<std::tuple<zx_status_t, DataVmoList>> result) {
           zx_status_t status = ZX_OK;
           if (result.is_error()) {
-            auto& [status, rest_vmos] = result.error_value();
+            auto& [err_status, rest_vmos] = result.error_value();
+            status = err_status;
             {
               fbl::AutoLock lock(&control_lock_);
               for (auto& v : rest_vmos) {
@@ -1706,7 +1723,7 @@ bool DeviceInterface::ContinueTeardown(network::internal::DeviceInterface::Teard
         if (!session_ && device_status_ == DeviceStatus::STOPPED) {
           teardown_state_ = TeardownState::DEVICE_IMPL;
           LOG_TRACE("teardown: async teardown of device");
-          if (device_impl_.is_valid()) {
+          if (device_impl_.is_valid() && !device_impl_torn_down_) {
             device_impl_.AsyncTeardown();
             return nullptr;
           }
@@ -1903,7 +1920,8 @@ void DeviceInterface::PruneDeadSession() __TA_REQUIRES_SHARED(control_lock_) {
   if (!session_->IsDying()) {
     return;
   }
-  if (!pending_prepare_vmos_.is_empty() || !pending_release_vmos_.is_empty()) {
+  if (!pending_prepare_vmos_.is_empty() || !pending_release_vmos_.is_empty() ||
+      pending_vmo_callbacks_ > 0) {
     LOGF_TRACE("%s: VMO operations still pending", __FUNCTION__);
     return;
   }
@@ -1936,25 +1954,28 @@ void DeviceInterface::PruneDeadSession() __TA_REQUIRES_SHARED(control_lock_) {
               if (result.is_error()) {
                 fbl::AutoLock lock(&control_lock_);
                 auto&& [status, rest] = result.error_value();
-                // We failed to release it from the vendor driver, we should still
-                // unregister it locally.
-                DataVmoMeta* failed = rest.pop_front();
-                failed->state = VmoState::kUnprepared;
-                if (zx::result<zx::vmo> result = vmo_store_.Unregister(failed->id);
-                    !result.is_ok()) {
-                  LOGF_ERROR("%s: Failed to unregister fail-to-release VMO %u: %s",
-                             session_->name(), failed->id, result.status_string());
+                ZX_ASSERT(!rest.is_empty());
+                VmoId first_id = rest.front().id;
+                size_t count = 0;
+                // ReleaseVmo has no domain error return, so failure means
+                // NetworkDeviceImpl is closed and no remaining VMO can be
+                // released with the vendor driver. Defer local unregistration
+                // to RemoveDeadSession() so RxQueue clears RxVmoList before
+                // vmo_store_ destroys DataVmoMeta.
+                while (!rest.is_empty()) {
+                  DataVmoMeta* failed = rest.pop_front();
+                  failed->state = VmoState::kUnprepared;
+                  unprepared_vmos_.push_back(failed);
+                  ++count;
                 }
-                // Retry to release the rest of the VMOs.
-                for (auto& v : rest) {
-                  v.state = VmoState::kPrepared;
-                }
-                prepared_vmos_ = std::move(rest);
-                PruneDeadSession();
-                return;
+                LOGF_WARN(
+                    "%s: Failed to release %zu VMO(s) (starting at VMO %u): %s; "
+                    "proceeding with local session cleanup",
+                    session_->name(), count, first_id, zx_status_get_string(status));
               }
               RemoveDeadSession();
-            });
+            },
+            /*is_session_teardown=*/true);
       }
     }
     if (is_empty) {
@@ -1987,6 +2008,7 @@ void DeviceInterface::RemoveDeadSession() __TA_EXCLUDES(rx_lock_, tx_lock_, cont
   ZX_ASSERT_MSG(prepared_vmos_.is_empty(), "should not have leftover prepared vmos");
   ZX_ASSERT_MSG(pending_prepare_vmos_.is_empty(), "should not have leftover pending prepare vmos");
   ZX_ASSERT_MSG(pending_release_vmos_.is_empty(), "should not have leftover pending release vmos");
+  ZX_ASSERT_MSG(pending_vmo_callbacks_ == 0, "should not have leftover pending vmo callbacks");
   while (!unprepared_vmos_.is_empty()) {
     DataVmoMeta* cur = unprepared_vmos_.pop_front();
     ZX_ASSERT_MSG(cur->state == VmoState::kUnprepared,

@@ -444,25 +444,35 @@ void FakeNetworkDeviceImpl::QueueRxSpace(
 void FakeNetworkDeviceImpl::PrepareVmo(
     fuchsia_hardware_network_driver::wire::NetworkDeviceImplPrepareVmoRequest* request,
     fdf::Arena& arena, PrepareVmoCompleter::Sync& completer) {
-  fbl::AutoLock vmo_lock(&vmo_lock_);
-  zx::vmo& slot = vmos_[request->id];
-  EXPECT_FALSE(slot.is_valid()) << "vmo " << static_cast<uint32_t>(request->id)
-                                << " already prepared";
-  sync_completion_reset(&released_completer_);
-  if (prepare_vmo_handler_) {
-    if (prepare_vmo_handler_(request->id, slot, completer)) {
-      slot = std::move(request->vmo);
-    };
-  } else {
+  {
+    fbl::AutoLock vmo_lock(&vmo_lock_);
+    zx::vmo& slot = vmos_[request->id];
+    EXPECT_FALSE(slot.is_valid()) << "vmo " << static_cast<uint32_t>(request->id)
+                                  << " already prepared";
+    sync_completion_reset(&released_completer_);
     slot = std::move(request->vmo);
-    completer.buffer(arena).Reply(ZX_OK);
+  }
+  bool should_keep = true;
+  {
+    fbl::AutoLock handler_lock(&vmo_handler_lock_);
+    if (prepare_vmo_handler_) {
+      should_keep = prepare_vmo_handler_(request->id, completer);
+    } else {
+      completer.buffer(arena).Reply(ZX_OK);
+    }
+  }
+  if (!should_keep) {
+    ResetVmo(request->id);
   }
 }
 void FakeNetworkDeviceImpl::ReleaseVmo(
     fuchsia_hardware_network_driver::wire::NetworkDeviceImplReleaseVmoRequest* request,
     fdf::Arena& arena, ReleaseVmoCompleter::Sync& completer) {
-  if (release_vmo_handler_) {
-    release_vmo_handler_(request->id);
+  {
+    fbl::AutoLock handler_lock(&vmo_handler_lock_);
+    if (release_vmo_handler_ && release_vmo_handler_(request->id, completer)) {
+      return;
+    }
   }
   fbl::AutoLock vmo_lock(&vmo_lock_);
   zx::vmo& slot = vmos_[request->id];
