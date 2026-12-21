@@ -19,7 +19,8 @@ exports_files(
     visibility = ["//tools/integration/fint:__pkg__"],
 )
 
-# Host-only Python library consumed on host by //tools/integration/fint.
+# Host-only Python library consumed on host by //tools/integration/fint and
+# //tools/devshell/fx_cli.
 py_library(
     name = "proto",
     srcs = [
@@ -39,6 +40,9 @@ py_library(
     # consume pyi_srcs for type checking.
     tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools/integration/fint:__pkg__"],
+    visibility = [
+        "//tools/devshell/fx_cli:__subpackages__",
+        "//tools/integration/fint:__pkg__",
+    ],
     deps = ["@com_google_protobuf//:protobuf_python"],
 )
