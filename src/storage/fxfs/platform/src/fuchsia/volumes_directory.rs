@@ -429,27 +429,6 @@ impl MountedVolumesGuard<'_> {
         }
     }
 
-    // Verifies the integrity of `name` if it exists.  Returns Ok otherwise.
-    async fn check_volume(
-        &mut self,
-        filesystem: &FxFilesystem,
-        name: &str,
-        crypt: Option<Arc<dyn Crypt>>,
-    ) -> Result<Option<Arc<ObjectStore>>, Error> {
-        if let Ok(store) = self
-            .volumes_directory
-            .root_volume
-            .volume(name, StoreOptions { crypt: crypt.clone() })
-            .await
-        {
-            let store_id = store.store_object_id();
-            self.volumes_directory.run_volume_fsck(filesystem, name, store_id, crypt).await?;
-            Ok(Some(store))
-        } else {
-            Ok(None)
-        }
-    }
-
     // Mounts the given store.  A lock *must* be held on the volume directory.
     async fn mount_store<T: From<Directory<FxVolume>> + RootDir>(
         &mut self,
@@ -1100,12 +1079,13 @@ impl VolumesDirectory {
         name: &str,
         crypt: Option<Arc<dyn Crypt>>,
     ) -> Result<(), Error> {
+        let _guard = self.lock().await;
         let fs = self.root_volume.filesystem();
-        let store = self.lock().await.check_volume(fs.as_ref(), name, crypt).await?;
-        if let Some(store) = store {
-            if store.is_unlocked() {
-                let _ = store.lock().await;
-            }
+        if let Some((store_id, descriptor, _)) =
+            self.root_volume.volume_directory().lookup(name).await?
+        {
+            ensure!(descriptor == ObjectDescriptor::Volume, FxfsError::Inconsistent);
+            self.run_volume_fsck(fs.as_ref(), name, store_id, crypt).await?;
         }
         Ok(())
     }
@@ -6624,5 +6604,116 @@ mod tests {
         fsck(filesystem.clone()).await.expect("fsck failed");
         fsck_volume(&filesystem, store_id, Some(crypt)).await.expect("fsck_volume failed");
         filesystem.close().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_check_volume() {
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+        let filesystem = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let store_id = {
+            let volumes_directory = VolumesDirectory::new(
+                root_volume(filesystem.clone()).await.expect("root_volume failed"),
+                Weak::new(),
+                None,
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .await
+            .expect("VolumesDirectory::new failed");
+            let vol = volumes_directory
+                .create_and_mount_volume(
+                    "enc_vol",
+                    Some(crypt.clone()),
+                    false,
+                    CreateOptions::default(),
+                )
+                .await
+                .expect("create_and_mount_volume failed");
+            let store = vol.volume().store();
+            let store_id = store.store_object_id();
+            let mut transaction = store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let obj = ObjectStore::create_object(
+                store,
+                &mut transaction,
+                fxfs::object_store::HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            store.add_to_graveyard(&mut transaction, obj.object_id());
+            transaction.commit().await.expect("commit failed");
+            volumes_directory.terminate().await;
+            store_id
+        };
+        filesystem.close().await.expect("close failed");
+        let mut device = filesystem.take_device().await;
+
+        for read_only in [true, false] {
+            device.reopen(read_only);
+            let fs = FxFilesystemBuilder::new()
+                .read_only(read_only)
+                .open(device)
+                .await
+                .expect("open failed");
+            {
+                let volumes_directory = VolumesDirectory::new(
+                    root_volume(fs.clone()).await.expect("root_volume failed"),
+                    Weak::new(),
+                    None,
+                    Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                    MemoryPressureConfig::default(),
+                )
+                .await
+                .expect("VolumesDirectory::new failed");
+
+                // Checking a missing volume succeeds silently.
+                volumes_directory
+                    .check_volume("nonexistent", Some(crypt.clone()))
+                    .await
+                    .expect("check_volume on missing volume failed");
+
+                let store = fs.object_manager().store(store_id).unwrap();
+                assert!(store.is_locked());
+
+                // Missing `crypt` propagates an error without unlocking the volume.
+                volumes_directory
+                    .check_volume("enc_vol", None)
+                    .await
+                    .expect_err("check_volume without crypt should fail");
+                assert!(store.is_locked());
+                assert_eq!(store.graveyard_count(), 0);
+
+                volumes_directory
+                    .check_volume("enc_vol", Some(crypt.clone()))
+                    .await
+                    .expect("check_volume on encrypted volume failed");
+                assert!(store.is_locked());
+                assert_eq!(store.graveyard_count(), 0);
+
+                // Checking an already-mounted volume succeeds and leaves it unlocked.
+                let _vol = volumes_directory
+                    .mount_volume("enc_vol", Some(crypt.clone()), false)
+                    .await
+                    .expect("mount_volume failed");
+                assert!(!store.is_locked());
+                volumes_directory
+                    .check_volume("enc_vol", Some(crypt.clone()))
+                    .await
+                    .expect("check_volume on mounted volume failed");
+                assert!(!store.is_locked());
+                if !read_only {
+                    fs.graveyard().flush().await;
+                }
+                assert_eq!(store.graveyard_count(), 0);
+
+                volumes_directory.terminate().await;
+            }
+            fs.close().await.expect("close failed");
+            device = fs.take_device().await;
+        }
     }
 }

@@ -178,44 +178,60 @@ impl Graveyard {
         let mut tombstones = 0usize;
         let mut attributes = 0usize;
         let mut trims = 0usize;
-        let layer_set = store.tree().layer_set();
-        let mut merger = layer_set.merger();
-        let graveyard_object_id = store.graveyard_directory_object_id();
-        let mut iter = Self::iter(graveyard_object_id, &mut merger).await?;
         let store_id = store.store_object_id();
-        let mut queued_objects = BTreeSet::new();
-        while let Some(info) = iter.get() {
-            let object_id = info.object_id();
-            store.graveyard_entries.fetch_add(1, Ordering::Relaxed);
-            match (info.kind(), info.value()) {
-                (GraveyardEntryKind::Object, ObjectValue::Some) => {
-                    queued_objects.insert((store_id, object_id));
-                    self.queue_tombstone_object(store_id, object_id);
-                    tombstones += 1;
-                }
-                (GraveyardEntryKind::Attribute(attribute_id), ObjectValue::Some) => {
-                    // If the object is already queued for tombstone, don't queue any attributes
-                    // under it as well. The object tombstone will clean up any attributes as well
-                    // as their graveyard entries.
-                    if !queued_objects.contains(&(store_id, object_id)) {
-                        self.queue_tombstone_attribute(store_id, object_id, attribute_id);
-                        attributes += 1;
+        let mut messages = Vec::new();
+        {
+            let layer_set = store.tree().layer_set();
+            let mut merger = layer_set.merger();
+            let graveyard_object_id = store.graveyard_directory_object_id();
+            let mut iter = Self::iter(graveyard_object_id, &mut merger).await?;
+            let mut queued_objects = BTreeSet::new();
+            while let Some(info) = iter.get() {
+                let object_id = info.object_id();
+                match (info.kind(), info.value()) {
+                    (GraveyardEntryKind::Object, ObjectValue::Some) => {
+                        queued_objects.insert((store_id, object_id));
+                        messages.push(Message::Tombstone(store_id, object_id, None));
+                        tombstones += 1;
                     }
-                }
-                (GraveyardEntryKind::Trim, ObjectValue::Some)
-                | (GraveyardEntryKind::Object, ObjectValue::Trim) => {
-                    if !queued_objects.contains(&(store_id, object_id)) {
-                        self.queue_trim(store_id, object_id);
-                        trims += 1;
+                    (GraveyardEntryKind::Attribute(attribute_id), ObjectValue::Some) => {
+                        // If the object is already queued for tombstone, don't queue any attributes
+                        // under it as well. The object tombstone will clean up any attributes as
+                        // well as their graveyard entries.
+                        if !queued_objects.contains(&(store_id, object_id)) {
+                            messages.push(Message::Tombstone(
+                                store_id,
+                                object_id,
+                                Some(attribute_id),
+                            ));
+                            attributes += 1;
+                        }
                     }
+                    (GraveyardEntryKind::Trim, ObjectValue::Some)
+                    | (GraveyardEntryKind::Object, ObjectValue::Trim) => {
+                        if !queued_objects.contains(&(store_id, object_id)) {
+                            messages.push(Message::Trim(store_id, object_id));
+                            trims += 1;
+                        }
+                    }
+                    (GraveyardEntryKind::Attribute(_), ObjectValue::Trim) => {
+                        return Err(anyhow!(
+                            "Trim is not currently supported for a single attribute"
+                        ));
+                    }
+                    _ => bail!(anyhow!(FxfsError::Inconsistent).context("Bad graveyard value")),
                 }
-                (GraveyardEntryKind::Attribute(_), ObjectValue::Trim) => {
-                    return Err(anyhow!("Trim is not currently supported for a single attribute"));
-                }
-                _ => bail!(anyhow!(FxfsError::Inconsistent).context("Bad graveyard value")),
+                count += 1;
+                iter.advance().await?;
             }
-            count += 1;
-            iter.advance().await?;
+        }
+        // Update the counter before enqueueing messages so an already-running reaper task cannot
+        // decrement `graveyard_entries` before the full initial scan has been counted.
+        if count > 0 {
+            store.graveyard_entries.fetch_add(count as u64, Ordering::Relaxed);
+        }
+        for message in messages {
+            let _ = self.channel.unbounded_send(message);
         }
         if count > 0 {
             info!(
@@ -1352,6 +1368,213 @@ mod tests {
         assert_eq!(root_store.graveyard_entry(oid).await.unwrap(), None);
         assert_eq!(root_store.graveyard_count(), 0);
         assert!(root_store.tree().find(&ObjectKey::object(oid)).await.unwrap().is_some());
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_graveyard_count_saturates_on_underflow() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_store = fs.root_store();
+        assert_eq!(root_store.graveyard_count(), 0);
+
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        root_store.remove_from_graveyard(&mut transaction, 100);
+        root_store.remove_trim_from_graveyard(&mut transaction, 100);
+        root_store.remove_attribute_from_graveyard(&mut transaction, 100, AttributeId(64));
+        transaction.commit().await.expect("commit failed");
+
+        assert_eq!(root_store.graveyard_count(), 0);
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_graveyard_count_encrypted_lock_unlock() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt = Arc::new(new_insecure_crypt());
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "encrypted",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+
+        // Add an object with coexisting object, attribute, and trim graveyard entries without
+        // queueing a reap, then lock and unlock the encrypted store.
+        let mut transaction = store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let handle =
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .expect("create_object failed");
+        let oid = handle.object_id();
+        let attr_id = AttributeId(64);
+        transaction.add(
+            store.store_object_id(),
+            Mutation::insert_object(
+                ObjectKey::attribute(oid, attr_id, AttributeKey::Attribute),
+                ObjectValue::attribute(0, false),
+            ),
+        );
+        store.add_to_graveyard(&mut transaction, oid);
+        store.add_attribute_to_graveyard(&mut transaction, oid, attr_id);
+        store.add_trim_to_graveyard(&mut transaction, oid);
+        transaction.commit().await.expect("commit failed");
+        assert_eq!(store.graveyard_count(), 3);
+
+        // Locking resets the in-memory tree and must also reset `graveyard_entries`.
+        store.lock().await.expect("lock failed");
+        assert_eq!(store.graveyard_count(), 0);
+
+        // Unlocking read-only and re-locking keeps the counter at 0.
+        store.unlock_read_only(crypt.clone()).await.expect("unlock_read_only failed");
+        assert_eq!(store.graveyard_count(), 0);
+        store.lock_read_only();
+        assert_eq!(store.graveyard_count(), 0);
+
+        // Unlocking read-write runs `initial_reap` while `reap_task` is already running; all three
+        // entries should be counted before reaping and cleared cleanly to 0.
+        store.unlock(crypt.clone()).await.expect("unlock failed");
+        fs.graveyard().flush().await;
+        assert_eq!(store.graveyard_count(), 0);
+        assert!(store.tree().find(&ObjectKey::object(oid)).await.unwrap().is_none());
+
+        fsck(fs.clone()).await.expect("fsck failed");
+        fsck_volume_with_options(
+            &fs,
+            &FsckOptions::default(),
+            store.store_object_id(),
+            Some(crypt),
+        )
+        .await
+        .expect("fsck_volume failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_initial_reap_error_does_not_increment_or_enqueue() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_store = fs.root_store();
+
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let obj1 = ObjectStore::create_object(
+            &root_store,
+            &mut transaction,
+            HandleOptions::default(),
+            None,
+        )
+        .await
+        .expect("create_object failed");
+        let obj2 = ObjectStore::create_object(
+            &root_store,
+            &mut transaction,
+            HandleOptions::default(),
+            None,
+        )
+        .await
+        .expect("create_object failed");
+        let oid1 = obj1.object_id();
+        let oid2 = obj2.object_id();
+        // `GraveyardEntry` sorts before `GraveyardAttributeEntry`, so `initial_reap` visits the
+        // valid entry first and errors on the second invalid entry.
+        root_store.add_to_graveyard(&mut transaction, oid1);
+        transaction.add(
+            root_store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_attribute_entry(
+                    root_store.graveyard_directory_object_id(),
+                    oid2,
+                    AttributeId(64),
+                ),
+                ObjectValue::Trim,
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+
+        let before = root_store.graveyard_count();
+        assert!(fs.graveyard().initial_reap(&root_store).await.is_err());
+        fs.graveyard().flush().await;
+        assert_eq!(root_store.graveyard_count(), before);
+        assert_eq!(root_store.graveyard_entry(oid1).await.unwrap(), Some(ObjectValue::Some));
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_tombstone_attribute_after_object_tombstone_preserves_graveyard_count() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_store = fs.root_store();
+
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let obj1 = ObjectStore::create_object(
+            &root_store,
+            &mut transaction,
+            HandleOptions::default(),
+            None,
+        )
+        .await
+        .expect("create_object failed");
+        let obj2 = ObjectStore::create_object(
+            &root_store,
+            &mut transaction,
+            HandleOptions::default(),
+            None,
+        )
+        .await
+        .expect("create_object failed");
+        let attr_id = AttributeId(64);
+        transaction.add(
+            root_store.store_object_id(),
+            Mutation::insert_object(
+                ObjectKey::attribute(obj1.object_id(), attr_id, AttributeKey::Attribute),
+                ObjectValue::attribute(0, false),
+            ),
+        );
+        root_store.add_to_graveyard(&mut transaction, obj1.object_id());
+        root_store.add_attribute_to_graveyard(&mut transaction, obj1.object_id(), attr_id);
+        root_store.add_to_graveyard(&mut transaction, obj2.object_id());
+        transaction.commit().await.expect("commit failed");
+        assert_eq!(root_store.graveyard_count(), 3);
+
+        // Tombstoning obj1 removes both obj1 and its graveyarded attribute, leaving obj2.
+        fs.tombstone_object(root_store.store_object_id(), obj1.object_id(), None)
+            .await
+            .expect("tombstone_object failed");
+        assert_eq!(root_store.graveyard_count(), 1);
+
+        // A stale queued `tombstone_attribute` for obj1 must bail out cleanly without
+        // decrementing `graveyard_entries` (which would otherwise corrupt obj2's count).
+        root_store
+            .tombstone_attribute(obj1.object_id(), attr_id, Options::default())
+            .await
+            .expect("tombstone_attribute failed");
+        assert_eq!(root_store.graveyard_count(), 1);
+
+        fs.tombstone_object(root_store.store_object_id(), obj2.object_id(), None)
+            .await
+            .expect("tombstone_object failed");
+        assert_eq!(root_store.graveyard_count(), 0);
+
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }

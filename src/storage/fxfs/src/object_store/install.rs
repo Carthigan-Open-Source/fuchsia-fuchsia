@@ -34,6 +34,7 @@ use crate::virtual_device::ReadOnlyDevice;
 use anyhow::{Context, Error, bail};
 use scopeguard::ScopeGuard;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use storage_device::DeviceHolder;
 
 impl ObjectStore {
@@ -182,6 +183,7 @@ impl ObjectStore {
         });
 
         // Step 3: Write out the new object tree layer but with remapped extent records.
+        let mut graveyard_entries = 0u64;
         {
             let start_time = std::time::Instant::now();
             let writer = DirectWriter::new(&new_layer, Options::default()).await;
@@ -210,7 +212,13 @@ impl ObjectStore {
             let mut merger = inner_layer_set.merger();
             let mut iter =
                 ExtentMappingIterator::new(merger.query(Query::FullScan).await?, extents)?;
+            let graveyard_object_id = inner_volume.graveyard_directory_object_id();
             while let Some(item_ref) = iter.get() {
+                if item_ref.key.object_id == graveyard_object_id
+                    && Self::is_live_graveyard_entry(&item_ref.key.data, item_ref.value)
+                {
+                    graveyard_entries += 1;
+                }
                 writer.write(item_ref).await?;
                 iter.advance().await?;
             }
@@ -305,6 +313,7 @@ impl ObjectStore {
                     _ => unreachable!(),
                 }
                 self.tree.set_layers(new_layers);
+                self.graveyard_entries.store(graveyard_entries, Ordering::Relaxed);
             })
             .await?;
         ScopeGuard::into_inner(clean_up_new_layer);
@@ -603,6 +612,7 @@ mod tests {
         .await
         .unwrap();
         assert!(iter.get().is_none(), "graveyard was not empty!");
+        assert_eq!(volume.graveyard_count(), 0);
     }
 
     async fn do_fsck(fs: &Arc<FxFilesystem>, volume_name: &str) {
@@ -1312,6 +1322,56 @@ mod tests {
 
         do_fsck(&fs, DST_NAME).await;
         do_fsck(&fs, "spacer").await;
+        fs.close().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_install_volume_preserves_graveyard_count() {
+        let (image, graveyarded_oid) = {
+            let device = DeviceHolder::new(FakeDevice::new(512, 4096));
+            let fs = FxFilesystem::new_empty(device).await.unwrap();
+            let oid = {
+                let root = root_volume(fs.clone()).await.unwrap();
+                let volume =
+                    root.new_volume(DST_NAME, NewChildStoreOptions::default()).await.unwrap();
+                let mut transaction =
+                    volume.new_transaction(lock_keys![], Options::default()).await.unwrap();
+                let obj = ObjectStore::create_object(
+                    &volume,
+                    &mut transaction,
+                    HandleOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+                volume.add_to_graveyard(&mut transaction, obj.object_id());
+                transaction.commit().await.unwrap();
+                obj.object_id()
+            };
+            fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+            fs.close().await.unwrap();
+            let device = fs.take_device().await;
+            device.reopen(/*read_only*/ false);
+            (device, oid)
+        };
+
+        let fs =
+            FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(1024, 4096))).await.unwrap();
+        let root = root_volume(fs.clone()).await.unwrap();
+        let src = root.new_volume(SRC_NAME, NewChildStoreOptions::default()).await.unwrap();
+        write_image_to_file(&src, &image, INSTALL_FILE).await;
+
+        ObjectStore::install_volume(&root, SRC_NAME, INSTALL_FILE, DST_NAME).await.unwrap();
+
+        // The installed volume had 1 pre-existing graveyard entry plus the temporary install
+        // metadata object (tombstoned during install), so `graveyard_count` must be 1.
+        let dst = root.volume(DST_NAME, StoreOptions::default()).await.unwrap();
+        assert_eq!(dst.graveyard_count(), 1);
+
+        fs.tombstone_object(dst.store_object_id(), graveyarded_oid, None).await.unwrap();
+        assert_eq!(dst.graveyard_count(), 0);
+
+        do_fsck(&fs, DST_NAME).await;
         fs.close().await.unwrap();
     }
 }

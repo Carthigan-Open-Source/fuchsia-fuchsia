@@ -811,6 +811,12 @@ pub trait ObjectStoreTrait: Send + Sync + 'static {
     }
 }
 
+enum GraveyardCountDelta {
+    None,
+    Increment,
+    Decrement(ObjectKeyData),
+}
+
 /// An object store supports a file like interface for objects.  Objects are keyed by a 64 bit
 /// identifier.  And object store has to be backed by a parent object store (which stores metadata
 /// for the object store).  The top-level object store (a.k.a. the root parent object store) is
@@ -1920,23 +1926,6 @@ impl ObjectStore {
         attribute_id: AttributeId,
         txn_options: Options<'_>,
     ) -> Result<(), Error> {
-        // Ensure that we don't double-delete things, it should still exist and be in the graveyard.
-        debug_assert!(
-            self.tree
-                .exists(&ObjectKey::attribute(object_id, attribute_id, AttributeKey::Attribute))
-                .await?,
-            "Tombstoning missing attribute"
-        );
-        debug_assert!(
-            self.tree
-                .exists(&ObjectKey::graveyard_attribute_entry(
-                    self.graveyard_directory_object_id(),
-                    object_id,
-                    attribute_id
-                ))
-                .await?,
-            "Tombstoning attribute not in graveyard"
-        );
         let mut trim_result = TrimResult::Incomplete;
         while matches!(trim_result, TrimResult::Incomplete) {
             let mut transaction = self
@@ -1948,6 +1937,19 @@ impl ObjectStore {
                     txn_options,
                 )
                 .await?;
+            // A concurrent object tombstone may have already cleaned up this attribute and
+            // removed its graveyard entry before this queued task acquired the lock.
+            if !self
+                .tree
+                .exists(&ObjectKey::graveyard_attribute_entry(
+                    self.graveyard_directory_object_id(),
+                    object_id,
+                    attribute_id,
+                ))
+                .await?
+            {
+                return Ok(());
+            }
             trim_result = self
                 .trim_some(
                     &mut transaction,
@@ -2363,6 +2365,53 @@ impl ObjectStore {
 
     pub fn graveyard_count(&self) -> u64 {
         self.graveyard_entries.load(Ordering::Relaxed)
+    }
+
+    fn is_graveyard_key(key: &ObjectKeyData) -> bool {
+        matches!(
+            key,
+            ObjectKeyData::GraveyardEntry { .. }
+                | ObjectKeyData::GraveyardAttributeEntry { .. }
+                | ObjectKeyData::GraveyardTrimEntry { .. }
+        )
+    }
+
+    pub(crate) fn is_live_graveyard_entry(key: &ObjectKeyData, value: &ObjectValue) -> bool {
+        Self::is_graveyard_key(key) && matches!(value, ObjectValue::Some | ObjectValue::Trim)
+    }
+
+    fn graveyard_count_delta(item: &Item<ObjectKey, ObjectValue>) -> GraveyardCountDelta {
+        if Self::is_live_graveyard_entry(&item.key.data, &item.value) {
+            GraveyardCountDelta::Increment
+        } else if Self::is_graveyard_key(&item.key.data) && matches!(item.value, ObjectValue::None)
+        {
+            GraveyardCountDelta::Decrement(item.key.data.clone())
+        } else {
+            GraveyardCountDelta::None
+        }
+    }
+
+    fn apply_graveyard_count_delta(&self, delta: GraveyardCountDelta, op: &Operation) {
+        match delta {
+            GraveyardCountDelta::None => {}
+            GraveyardCountDelta::Increment => {
+                self.graveyard_entries.fetch_add(1, Ordering::Relaxed);
+            }
+            GraveyardCountDelta::Decrement(key) => {
+                if self
+                    .graveyard_entries
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
+                    .is_err()
+                {
+                    warn!(
+                        store_id = self.store_object_id,
+                        key:?,
+                        op:?;
+                        "graveyard_entries saturated at 0"
+                    );
+                }
+            }
+        }
     }
 
     /// Called to open a store, before replay of this store's mutations.
@@ -2816,6 +2865,7 @@ impl ObjectStore {
             *self.last_object_id.lock() = LastObjectId::Pending;
             // Make sure we don't leave unencrypted data lying around in memory.
             self.tree.reset();
+            self.graveyard_entries.store(0, Ordering::Relaxed);
         });
 
         // Apply layers.
@@ -2971,6 +3021,8 @@ impl ObjectStore {
     // Locks a store.
     // This operation will take a flush lock on the store, in case any flushes are ongoing.  Any
     // ongoing store accesses might be interrupted by this.  See `Self::crypt`.
+    // Callers must flush the graveyard before locking if any graveyard operations may have been
+    // queued for this store (e.g. from `unlock` or tombstoning).
     // Whilst this can return an error, the store will be placed into an unusable but safe state
     // (i.e. no lingering unencrypted data) if an error is encountered.
     pub async fn lock(&self) -> Result<(), Error> {
@@ -3006,6 +3058,7 @@ impl ObjectStore {
         *self.store_info.lock() = None;
         *self.last_object_id.lock() = LastObjectId::Pending;
         self.tree.reset();
+        self.graveyard_entries.store(0, Ordering::Relaxed);
 
         sync_result
     }
@@ -3018,6 +3071,7 @@ impl ObjectStore {
         *self.store_info.lock() = None;
         *self.last_object_id.lock() = LastObjectId::Pending;
         self.tree.reset();
+        self.graveyard_entries.store(0, Ordering::Relaxed);
     }
 
     // Returns None if the object ID cipher needs to be created or rolled, or a more expensive
@@ -4065,7 +4119,12 @@ impl JournalingObject for ObjectStore {
         }
         match mutation {
             Mutation::ObjectStore(ObjectStoreMutation { item, op }) => {
-                match op {
+                let graveyard_delta = if !context.mode.is_replay() {
+                    Self::graveyard_count_delta(&item)
+                } else {
+                    GraveyardCountDelta::None
+                };
+                match &op {
                     Operation::Insert => {
                         let mut unreserve_id = INVALID_OBJECT_ID;
                         // If we are inserting an object record for the first time, it signifies the
@@ -4081,19 +4140,6 @@ impl JournalingObject for ObjectStore {
                             } else {
                                 unreserve_id = item.key.object_id;
                             }
-                        } else if !context.mode.is_replay()
-                            && matches!(
-                                item.key.data,
-                                ObjectKeyData::GraveyardEntry { .. }
-                                    | ObjectKeyData::GraveyardAttributeEntry { .. }
-                                    | ObjectKeyData::GraveyardTrimEntry { .. }
-                            )
-                        {
-                            if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
-                                self.graveyard_entries.fetch_add(1, Ordering::Relaxed);
-                            } else if matches!(item.value, ObjectValue::None) {
-                                self.graveyard_entries.fetch_sub(1, Ordering::Relaxed);
-                            }
                         }
                         self.tree.insert(item)?;
                         if unreserve_id != INVALID_OBJECT_ID {
@@ -4102,20 +4148,6 @@ impl JournalingObject for ObjectStore {
                         }
                     }
                     Operation::ReplaceOrInsert => {
-                        if !context.mode.is_replay()
-                            && matches!(
-                                item.key.data,
-                                ObjectKeyData::GraveyardEntry { .. }
-                                    | ObjectKeyData::GraveyardAttributeEntry { .. }
-                                    | ObjectKeyData::GraveyardTrimEntry { .. }
-                            )
-                        {
-                            if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
-                                self.graveyard_entries.fetch_add(1, Ordering::Relaxed);
-                            } else if matches!(item.value, ObjectValue::None) {
-                                self.graveyard_entries.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        }
                         self.tree.replace_or_insert(item);
                     }
                     Operation::Merge => {
@@ -4133,24 +4165,11 @@ impl JournalingObject for ObjectStore {
                                 let _ = self.key_manager.remove(item.key.object_id);
                             }
                         }
-                        if !context.mode.is_replay()
-                            && matches!(
-                                item.key.data,
-                                ObjectKeyData::GraveyardEntry { .. }
-                                    | ObjectKeyData::GraveyardAttributeEntry { .. }
-                                    | ObjectKeyData::GraveyardTrimEntry { .. }
-                            )
-                        {
-                            if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
-                                self.graveyard_entries.fetch_add(1, Ordering::Relaxed);
-                            } else if matches!(item.value, ObjectValue::None) {
-                                self.graveyard_entries.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        }
                         let lower_bound = item.key.key_for_merge_into();
                         self.tree.merge_into(item, &lower_bound);
                     }
                 }
+                self.apply_graveyard_count_delta(graveyard_delta, &op);
             }
             Mutation::BeginFlush => {
                 ensure!(self.parent_store.is_some(), FxfsError::Inconsistent);
