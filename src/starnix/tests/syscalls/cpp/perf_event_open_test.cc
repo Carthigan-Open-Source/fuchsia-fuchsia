@@ -717,9 +717,6 @@ TEST(PerfEventOpenTest, MmapMetadataPageIsValid) {
     // Docs say you can close here before reading anything.
     EXPECT_NE(syscall(__NR_close, file_descriptor), EXIT_FAILURE);
 
-    char buffer[buffer_size];
-    EXPECT_EQ(buffer_size, sizeof(buffer));
-
     // Verify metadata page has valid/reasonable info.
     // Don't need to memcopy. Just read directly.
     // Note: While we should technically use atomic loads for all shared memory
@@ -766,9 +763,6 @@ TEST(PerfEventOpenTest, MmapFirstRecordPageIsValid) {
     void* address = mmap(nullptr, buffer_size, PROT_WRITE, MAP_SHARED, file_descriptor, 0);
     // Address should not be 0xffffffffffffffff.
     EXPECT_NE(address, MAP_FAILED);
-
-    char buffer[buffer_size];
-    EXPECT_EQ(buffer_size, sizeof(buffer));
 
     // Verify metadata page has valid/reasonable info.
     // Don't need to memcopy. Just read directly.

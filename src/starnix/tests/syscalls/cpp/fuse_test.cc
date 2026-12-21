@@ -1654,8 +1654,8 @@ TEST_F(FuseTest, XAttr) {
 
   ssize_t list_size = flistxattr(fd.get(), nullptr, 0);
   ASSERT_GE(list_size, 0);
-  char list[list_size];
-  ASSERT_EQ(flistxattr(fd.get(), list, list_size), list_size);
+  std::vector<char> list(list_size);
+  ASSERT_EQ(flistxattr(fd.get(), list.data(), list_size), list_size);
   ASSERT_EQ(list[list_size - 1], '\0');
   std::set<std::string> attributes;
   ssize_t index = 0;
