@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.hardware.usb.dci/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.policy/cpp/fidl.h>
 #include <lib/dma-buffer/buffer.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/component/cpp/node_add_args.h>
@@ -23,6 +24,7 @@
 #include <zircon/syscalls.h>
 #include <zircon/threads.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -38,6 +40,7 @@ namespace fdci = fuchsia_hardware_usb_dci;
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace fpdev = fuchsia_hardware_platform_device;
 namespace fphy = fuchsia_hardware_usb_phy;
+namespace fpolicy = fuchsia_hardware_usb_policy;
 
 void Dwc2::dump_regs() {
   const auto& mmio = *mmio_;
@@ -116,6 +119,22 @@ void Dwc2::Stop(fdf::StopCompleter completer) {
   irq_.destroy();
   irq_dispatcher_.ShutdownAsync();
   irq_thread_stopped_.Wait();
+
+  if (zx::result res = outgoing()->RemoveService<fpolicy::Service>(); res.is_error()) {
+    fdf::warn("Failed to remove usb.policy.Service during Stop: {}", res);
+  }
+  std::vector<std::unique_ptr<PolicyWatcherInstance>> watchers;
+  {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    watchers = std::move(policy_watchers_);
+    policy_watchers_.clear();
+    policy_watcher_cap_logged_ = false;
+  }
+  for (auto& watcher : watchers) {
+    watcher->CancelPending();
+  }
+  watchers.clear();
+
   completer(zx::ok());
 
   {
@@ -252,6 +271,7 @@ void Dwc2::HandleReset() {
   DCFG::Get().ReadFrom(mmio).set_devaddr(0).WriteTo(mmio);
 
   SetConnected(false);
+  UpdateDeviceState(fpolicy::DeviceState::kDefault, 0);
 }
 
 // Handler for usbsuspend interrupt.
@@ -259,6 +279,7 @@ void Dwc2::HandleSuspend() {
   // TODO(b/355271738): Logs added to debug b/355271738. Remove when fixed.
   fdf::info("{}", __func__);
   SetConnected(false);
+  UpdateDeviceState(fpolicy::DeviceState::kNotAttached, 0);
 }
 
 // Handler for enumdone interrupt.
@@ -266,6 +287,7 @@ void Dwc2::HandleEnumDone() {
   // TODO(b/355271738): Logs added to debug b/355271738. Remove when fixed.
   fdf::info("{}", __func__);
   SetConnected(true);
+  UpdateDeviceState(fpolicy::DeviceState::kDefault, 0);
 
   auto* mmio = get_mmio();
 
@@ -490,8 +512,10 @@ zx_status_t Dwc2::HandleSetupRequest(size_t* out_actual) {
         }
         if (status == ZX_OK && cur_setup_.w_value) {
           StartEndpoints();
+          UpdateDeviceStateKeepAddress(fpolicy::DeviceState::kConfigured);
         } else {
           configured_ = false;
+          UpdateDeviceStateUnconfigured();
         }
         return status;
       default:
@@ -527,8 +551,11 @@ zx_status_t Dwc2::HandleSetupRequest(size_t* out_actual) {
 // Programs the device address received from the SET_ADDRESS command from the host
 void Dwc2::SetAddress(uint8_t address) {
   auto* mmio = get_mmio();
+  address &= 0x7f;
 
   DCFG::Get().ReadFrom(mmio).set_devaddr(address).WriteTo(mmio);
+  UpdateDeviceState(address != 0 ? fpolicy::DeviceState::kAddress : fpolicy::DeviceState::kDefault,
+                    address);
 }
 
 // Reads number of bytes transferred on specified endpoint
@@ -898,6 +925,7 @@ void Dwc2::HandleEp0TimeoutRecovery() {
   // pending endpoint requests under ep->lock. Calling SetConnected(false) outside lock_
   // prevents an AB-BA deadlock.
   SetConnected(false);
+  UpdateDeviceState(fpolicy::DeviceState::kNotAttached, 0);
 
   std::lock_guard<std::mutex> _(lock_);
   SoftDisconnect();
@@ -1275,6 +1303,11 @@ zx_status_t Dwc2::Init(fdf::DriverContext& context, const dwc2_config::Config& c
     return result.status_value();
   }
 
+  if (zx::result policy_res = ServePolicyService(); policy_res.is_error()) {
+    fdf::error("Failed to add usb.policy.Service: {}", policy_res);
+    return policy_res.status_value();
+  }
+
   std::vector props{
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.usb.dci.UsbDciService"),
   };
@@ -1507,10 +1540,19 @@ void Dwc2::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Syn
 }
 
 void Dwc2::StartController(StartControllerCompleter::Sync& completer) {
+  {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    policy_controller_stopped_ = false;
+  }
+
   const zx::result result = [this]() {
     std::lock_guard<std::mutex> guard(lock_);
     return InitController();
   }();
+  if (result.is_error()) {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    policy_controller_stopped_ = true;
+  }
 
   completer.Reply(result);
 }
@@ -1518,11 +1560,20 @@ void Dwc2::StartController(StartControllerCompleter::Sync& completer) {
 void Dwc2::StopController(StopControllerCompleter::Sync& completer) {
   // SetConnected(false) must be called outside lock_ to preserve the endpoint lock hierarchy.
   SetConnected(false);
+  {
+    // Block concurrent IRQ state updates before resetting the core so an in-flight handler cannot
+    // overwrite device_state_ after StopController finishes.
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    policy_controller_stopped_ = true;
+  }
 
-  std::lock_guard<std::mutex> _(lock_);
-  SoftDisconnect();
-  ep0_state_ = Ep0State::DISCONNECTED;
+  {
+    std::lock_guard<std::mutex> _(lock_);
+    SoftDisconnect();
+    ep0_state_ = Ep0State::DISCONNECTED;
+  }
   zx::nanosleep(zx::deadline_after(zx::msec(50)));
+  ResetDeviceStateOnStop();
 
   completer.Reply(zx::ok());
 }
@@ -1933,6 +1984,200 @@ void Dwc2::AllocEndpoint(AllocEndpointRequest& request, AllocEndpointCompleter::
 
 void Dwc2::FreeEndpoint(FreeEndpointRequest& request, FreeEndpointCompleter::Sync& completer) {
   completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+}
+
+std::optional<Dwc2::PolicyWatcherInstance::WatchDeviceStateCompleter::Async>
+Dwc2::PolicyWatcherInstance::TakePendingForUpdateLocked(fpolicy::DeviceState state,
+                                                        uint8_t address) {
+  if (!pending_completer_.has_value()) {
+    return std::nullopt;
+  }
+  if (last_sent_state_.has_value() && *last_sent_state_ == state && last_sent_address_ == address) {
+    return std::nullopt;
+  }
+  last_sent_state_ = state;
+  last_sent_address_ = address;
+  std::optional<WatchDeviceStateCompleter::Async> pending = std::move(pending_completer_);
+  pending_completer_.reset();
+  return pending;
+}
+
+std::optional<Dwc2::PolicyWatcherInstance::WatchDeviceStateCompleter::Async>
+Dwc2::PolicyWatcherInstance::TakePendingLocked() {
+  std::optional<WatchDeviceStateCompleter::Async> pending = std::move(pending_completer_);
+  pending_completer_.reset();
+  return pending;
+}
+
+void Dwc2::PolicyWatcherInstance::CancelPending() {
+  if (pending_completer_.has_value()) {
+    pending_completer_->Close(ZX_ERR_CANCELED);
+    pending_completer_.reset();
+  }
+}
+
+void Dwc2::PolicyWatcherInstance::WatchDeviceState(WatchDeviceStateCompleter::Sync& completer) {
+  std::optional<std::pair<fpolicy::DeviceState, uint8_t>> immediate_reply;
+  bool already_pending = false;
+  {
+    std::lock_guard<std::mutex> guard(parent_->policy_lock_);
+    if (pending_completer_.has_value()) {
+      already_pending = true;
+    } else if (!last_sent_state_.has_value() || *last_sent_state_ != parent_->device_state_ ||
+               last_sent_address_ != parent_->assigned_address_) {
+      last_sent_state_ = parent_->device_state_;
+      last_sent_address_ = parent_->assigned_address_;
+      immediate_reply.emplace(parent_->device_state_, parent_->assigned_address_);
+    } else {
+      pending_completer_.emplace(completer.ToAsync());
+    }
+  }
+  if (already_pending) {
+    completer.Reply(zx::error(ZX_ERR_BAD_STATE));
+    return;
+  }
+  if (immediate_reply.has_value()) {
+    completer.Reply(zx::ok(fpolicy::DeviceStateUpdate{
+        {.state = immediate_reply->first, .address = immediate_reply->second}}));
+  }
+}
+
+zx::result<> Dwc2::ServePolicyService() {
+  return outgoing()->AddService<fpolicy::Service>(fpolicy::Service::InstanceHandler({
+      .controller = [this](fidl::ServerEnd<fpolicy::Controller> server_end) {
+        ConnectPolicyWatcher(std::move(server_end));
+      },
+  }));
+}
+
+void Dwc2::ConnectPolicyWatcher(fidl::ServerEnd<fpolicy::Controller> server_end) {
+  bool cap_reached = false;
+  {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    if (policy_watchers_.size() >= kMaxPolicyWatchers) {
+      cap_reached = true;
+      if (!policy_watcher_cap_logged_) {
+        fdf::warn("Rejecting usb.policy.Controller client: active watcher cap ({}) reached",
+                  kMaxPolicyWatchers);
+        policy_watcher_cap_logged_ = true;
+      }
+    }
+  }
+  if (cap_reached) {
+    server_end.Close(ZX_ERR_NO_RESOURCES);
+    return;
+  }
+
+  // ConnectPolicyWatcher(), OnPolicyWatcherClosed(), and Stop() all run sequentially on the
+  // synchronized driver dispatcher(), so policy_watchers_ cannot grow between the cap check and
+  // push_back(). Construct PolicyWatcherInstance outside policy_lock_ to keep it a leaf lock.
+  auto watcher = std::make_unique<PolicyWatcherInstance>(dispatcher(), std::move(server_end), this);
+  std::lock_guard<std::mutex> guard(policy_lock_);
+  policy_watchers_.push_back(std::move(watcher));
+}
+
+void Dwc2::OnPolicyWatcherClosed(const PolicyWatcherInstance* instance) {
+  std::unique_ptr<PolicyWatcherInstance> removed;
+  std::optional<fidl::Server<fpolicy::Controller>::WatchDeviceStateCompleter::Async> pending;
+  {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    auto it = std::find_if(policy_watchers_.begin(), policy_watchers_.end(),
+                           [instance](const auto& entry) { return entry.get() == instance; });
+    if (it == policy_watchers_.end()) {
+      return;
+    }
+    removed = std::move(*it);
+    policy_watchers_.erase(it);
+    if (policy_watchers_.size() < kMaxPolicyWatchers) {
+      policy_watcher_cap_logged_ = false;
+    }
+    pending = removed->TakePendingLocked();
+  }
+  if (pending.has_value()) {
+    pending->Close(ZX_ERR_CANCELED);
+  }
+}
+
+void Dwc2::CollectPendingWatchersLocked(
+    fpolicy::DeviceState state, uint8_t address,
+    std::vector<fidl::Server<fpolicy::Controller>::WatchDeviceStateCompleter::Async>& to_reply) {
+  for (auto& watcher : policy_watchers_) {
+    if (auto pending = watcher->TakePendingForUpdateLocked(state, address); pending.has_value()) {
+      to_reply.push_back(std::move(*pending));
+    }
+  }
+}
+
+void Dwc2::ReplyToPolicyWatchers(
+    std::vector<fidl::Server<fpolicy::Controller>::WatchDeviceStateCompleter::Async>& to_reply,
+    fpolicy::DeviceState state, uint8_t address) {
+  for (auto& completer : to_reply) {
+    completer.Reply(zx::ok(fpolicy::DeviceStateUpdate{{.state = state, .address = address}}));
+  }
+}
+
+void Dwc2::UpdateDeviceState(fpolicy::DeviceState state, uint8_t address) {
+  std::vector<fidl::Server<fpolicy::Controller>::WatchDeviceStateCompleter::Async> to_reply;
+  {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    if (policy_controller_stopped_ || (device_state_ == state && assigned_address_ == address)) {
+      return;
+    }
+    device_state_ = state;
+    assigned_address_ = address;
+    CollectPendingWatchersLocked(state, address, to_reply);
+  }
+  ReplyToPolicyWatchers(to_reply, state, address);
+}
+
+void Dwc2::UpdateDeviceStateKeepAddress(fpolicy::DeviceState state) {
+  std::vector<fidl::Server<fpolicy::Controller>::WatchDeviceStateCompleter::Async> to_reply;
+  uint8_t address = 0;
+  {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    if (policy_controller_stopped_) {
+      return;
+    }
+    address = assigned_address_;
+    if (device_state_ == state) {
+      return;
+    }
+    device_state_ = state;
+    CollectPendingWatchersLocked(state, address, to_reply);
+  }
+  ReplyToPolicyWatchers(to_reply, state, address);
+}
+
+void Dwc2::UpdateDeviceStateUnconfigured() {
+  std::vector<fidl::Server<fpolicy::Controller>::WatchDeviceStateCompleter::Async> to_reply;
+  fpolicy::DeviceState next_state = fpolicy::DeviceState::kDefault;
+  uint8_t address = 0;
+  {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    if (policy_controller_stopped_ || device_state_ != fpolicy::DeviceState::kConfigured) {
+      return;
+    }
+    address = assigned_address_;
+    next_state = address != 0 ? fpolicy::DeviceState::kAddress : fpolicy::DeviceState::kDefault;
+    device_state_ = next_state;
+    CollectPendingWatchersLocked(next_state, address, to_reply);
+  }
+  ReplyToPolicyWatchers(to_reply, next_state, address);
+}
+
+void Dwc2::ResetDeviceStateOnStop() {
+  std::vector<fidl::Server<fpolicy::Controller>::WatchDeviceStateCompleter::Async> to_reply;
+  {
+    std::lock_guard<std::mutex> guard(policy_lock_);
+    policy_controller_stopped_ = true;
+    if (device_state_ == fpolicy::DeviceState::kNotAttached && assigned_address_ == 0) {
+      return;
+    }
+    device_state_ = fpolicy::DeviceState::kNotAttached;
+    assigned_address_ = 0;
+    CollectPendingWatchersLocked(fpolicy::DeviceState::kNotAttached, 0, to_reply);
+  }
+  ReplyToPolicyWatchers(to_reply, fpolicy::DeviceState::kNotAttached, 0);
 }
 
 }  // namespace dwc2
