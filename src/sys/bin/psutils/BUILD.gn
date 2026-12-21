@@ -211,7 +211,6 @@ executable("kstats") {
 
 executable("threads") {
   sources = [ "threads.cc" ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   visibility = [ ":*" ]
   deps = [
     "//sdk/lib/fdio",
