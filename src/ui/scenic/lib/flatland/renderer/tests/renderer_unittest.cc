@@ -20,6 +20,7 @@
 #include <latch>
 #include <memory_resource>
 #include <thread>
+#include <vector>
 
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
@@ -2440,14 +2441,14 @@ VK_TEST_F(VulkanRendererColorTest, SolidColorTest) {
   // of the render target, with its associated texture.
   MapHostPointer(client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
                    // Make sure the pixels are in the right order give that we rotated
                    // the rectangle. Values are BGRA.
                    for (uint32_t i = 6; i < 6 + kRenderableWidth; i++) {
                      for (uint32_t j = 3; j < 3 + kRenderableHeight; j++) {
-                       auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+                       auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
                        // The sRGB conversion function provides slightly different results depending
                        // on the platform.
                        EXPECT_TRUE(pixel == glm::ivec4(255, 101, 0, 255) ||
@@ -2533,14 +2534,14 @@ VK_TEST_F(VulkanRendererColorTest, ColorCorrectionTest) {
   MapHostPointer(
       client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
       [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-        uint8_t linear_vals[num_bytes];
-        sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
         // Make sure the pixels are in the right order give that we rotated
         // the rectangle. Values are RGBA.
         for (uint32_t i = 6; i < 6 + kRenderableWidth; i++) {
           for (uint32_t j = 3; j < 3 + kRenderableHeight; j++) {
-            auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+            auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
             for (uint32_t k = 0; k < 4; k++) {
               // Due to different GPU floating point implementations, and other rounding
               // issues with converting between linear and sRGB, the pixel values may be
@@ -2621,20 +2622,20 @@ VK_TEST_F(VulkanRendererColorTest, MultipleSolidColorTest) {
   MapHostPointer(
       client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
       [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-        uint8_t linear_vals[num_bytes];
-        sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
         // Make sure the pixels are in the right order give that we rotated
         // the rectangle.
         for (uint32_t i = 6; i < 6 + kRenderableWidth; i++) {
           for (uint32_t j = 3; j < 3 + kRenderableHeight; j++) {
-            EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, i, j), glm::ivec4(255, 0, 0, 255));
+            EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, i, j), glm::ivec4(255, 0, 0, 255));
           }
         }
 
         for (uint32_t i = 6; i < 6 + kRenderableWidth; i++) {
           for (uint32_t j = 5; j < 5 + kRenderableHeight; j++) {
-            EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, i, j), glm::ivec4(0, 0, 255, 255));
+            EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, i, j), glm::ivec4(0, 0, 255, 255));
           }
         }
 
@@ -2696,7 +2697,7 @@ VK_TEST_F(VulkanRendererColorTest, MixSolidColorAndImageTest) {
   MapHostPointer(client_collection_info, renderable_image_data_2.metadata.vmo_index,
                  HostPointerAccessMode::kWriteOnly,
                  [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t writeValues[num_bytes];
+                   std::vector<uint8_t> writeValues(num_bytes);
                    for (uint32_t i = 0; i < num_bytes; i += 4) {
                      writeValues[i] = 255U;
                      writeValues[i + 1] = 0;
@@ -2704,7 +2705,7 @@ VK_TEST_F(VulkanRendererColorTest, MixSolidColorAndImageTest) {
                      writeValues[i + 3] = 255U;
                    }
 
-                   memcpy(vmo_host, writeValues, sizeof(writeValues));
+                   memcpy(vmo_host, writeValues.data(), writeValues.size());
                  });
 
   renderable_image_data_2.image =
@@ -2733,13 +2734,13 @@ VK_TEST_F(VulkanRendererColorTest, MixSolidColorAndImageTest) {
   // side at the same size.
   MapHostPointer(client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
                    uint32_t num_red = 0, num_green = 0;
                    for (uint32_t i = 0; i < kTargetWidth; i++) {
                      for (uint32_t j = 0; j < kTargetHeight; j++) {
-                       auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+                       auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
                        if (pixel == glm::ivec4(0, 255, 0, 255)) {
                          num_green++;
                        } else if (pixel == glm::ivec4(255, 0, 0, 255)) {
@@ -2867,21 +2868,21 @@ VK_TEST_F(VulkanRendererColorTest, TransparencyTest) {
   MapHostPointer(
       client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
       [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-        uint8_t linear_vals[num_bytes];
-        sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
         // Make sure the pixels are in the right order give that we rotated
         // the rectangle.
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 6, 3), glm::ivec4(255, 0, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 6, 4), glm::ivec4(255, 0, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 7, 3), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 7, 4), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 8, 3), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 8, 4), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 9, 3), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 9, 4), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 10, 3), glm::ivec4(0, 255, 0, 128));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 10, 4), glm::ivec4(0, 255, 0, 128));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 6, 3), glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 6, 4), glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 7, 3), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 7, 4), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 8, 3), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 8, 4), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 9, 3), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 9, 4), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 10, 3), glm::ivec4(0, 255, 0, 128));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 10, 4), glm::ivec4(0, 255, 0, 128));
 
         // Make sure the remaining pixels are black.
         CHECK_BLACK_PIXELS(vmo_host, kTargetWidth, kTargetHeight, 10U);
@@ -3018,45 +3019,46 @@ VK_TEST_P(VulkanRendererParameterizedMultiplyColorTest, MultiplyColorTest) {
   // Get a raw pointer from the client collection's vmo that represents the render target
   // and read its values. This should show that the renderable was rendered to the center
   // of the render target, with its associated texture.
-  MapHostPointer(client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
-                 [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+  MapHostPointer(
+      client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
-                   // Different platforms have slightly different sRGB<->linear conversions, so use
-                   // fuzzy matching. Offset for Intel Gen:
-                   constexpr uint32_t kLoOfs = -1;
-                   // Offset for ARM Mali:
-                   constexpr uint32_t kHiOfs = +1;
-                   auto kMultiLowVal = glm::ivec4(127 + kLoOfs, 127 + kLoOfs, 0, 255);
-                   auto kMultiHighVal = glm::ivec4(127 + kHiOfs, 127 + kHiOfs, 0, 255);
-                   auto kGreenLowVal = glm::ivec4(0, 127 + kLoOfs, 0, 128);
-                   auto kGreenHighVal = glm::ivec4(0, 127 + kHiOfs, 0, 128);
+        // Different platforms have slightly different sRGB<->linear conversions, so use
+        // fuzzy matching. Offset for Intel Gen:
+        constexpr uint32_t kLoOfs = -1;
+        // Offset for ARM Mali:
+        constexpr uint32_t kHiOfs = +1;
+        auto kMultiLowVal = glm::ivec4(127 + kLoOfs, 127 + kLoOfs, 0, 255);
+        auto kMultiHighVal = glm::ivec4(127 + kHiOfs, 127 + kHiOfs, 0, 255);
+        auto kGreenLowVal = glm::ivec4(0, 127 + kLoOfs, 0, 128);
+        auto kGreenHighVal = glm::ivec4(0, 127 + kHiOfs, 0, 128);
 
-                   // Make sure the pixels are in the right order give that we rotated
-                   // the rectangle.
-                   EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 6, 3), glm::ivec4(255, 0, 0, 255));
-                   EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 6, 4), glm::ivec4(255, 0, 0, 255));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 7, 3),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 7, 4),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 8, 3),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 8, 4),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 9, 3),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 9, 4),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 10, 3),
-                               InRange(kGreenLowVal, kGreenHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 10, 4),
-                               InRange(kGreenLowVal, kGreenHighVal));
+        // Make sure the pixels are in the right order give that we rotated
+        // the rectangle.
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 6, 3), glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 6, 4), glm::ivec4(255, 0, 0, 255));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 7, 3),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 7, 4),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 8, 3),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 8, 4),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 9, 3),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 9, 4),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 10, 3),
+                    InRange(kGreenLowVal, kGreenHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 10, 4),
+                    InRange(kGreenLowVal, kGreenHighVal));
 
-                   // Make sure the remaining pixels are black.
-                   CHECK_BLACK_PIXELS(vmo_host, kTargetWidth, kTargetHeight, 10U);
-                 });
+        // Make sure the remaining pixels are black.
+        CHECK_BLACK_PIXELS(vmo_host, kTargetWidth, kTargetHeight, 10U);
+      });
 }
 
 INSTANTIATE_TEST_SUITE_P(BlendModes, VulkanRendererParameterizedMultiplyColorTest,
@@ -3445,14 +3447,14 @@ VK_TEST_F(VulkanRendererTest, ReadbackTest) {
   // and read its values.
   MapHostPointer(readback_info, 0, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
                    // Make sure the pixels are in the right order give that we rotated
                    // the rectangle. Values are BGRA.
                    for (uint32_t i = 0; i < kTargetWidth; i++) {
                      for (uint32_t j = 0; j < kTargetHeight; j++) {
-                       auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+                       auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
                        // The sRGB conversion function provides slightly different results depending
                        // on the platform.
                        EXPECT_TRUE(pixel == glm::ivec4(255, 101, 0, 255) ||
@@ -4157,11 +4159,11 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
   // leaving layer1 (solid red) intact across the entire render target.
   MapHostPointer(readback_info, 0, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
                    for (uint32_t i = 0; i < kTargetWidth; i++) {
                      for (uint32_t j = 0; j < kTargetHeight; j++) {
-                       auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+                       auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
                        EXPECT_EQ(pixel, glm::ivec4(255, 0, 0, 255));
                      }
                    }

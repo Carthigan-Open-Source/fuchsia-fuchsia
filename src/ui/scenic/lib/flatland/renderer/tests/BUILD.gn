@@ -64,9 +64,6 @@ cc_test_executable("unittests") {
     "//src/ui/scenic/tests:promise",
     "//third_party/googletest:gmock",
   ]
-
-  # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
 }
 
 cc_test_executable("display_unittests") {
