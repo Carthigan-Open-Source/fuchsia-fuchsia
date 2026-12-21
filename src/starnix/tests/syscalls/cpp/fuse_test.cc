@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <strings.h>
 #include <sys/epoll.h>
+#include <sys/fsuid.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -34,6 +35,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -63,6 +65,10 @@
 #ifndef FUSE_SETXATTR_EXT
 #define FUSE_SETXATTR_EXT (1u << 29)
 #endif  // FUSE_SETXATTR_EXT
+
+#ifndef SYS_faccessat2
+#define SYS_faccessat2 439
+#endif  // SYS_faccessat2
 
 #ifndef FUSE_COMPAT_SETXATTR_IN_SIZE
 #define FUSE_COMPAT_SETXATTR_IN_SIZE 8
@@ -8159,6 +8165,189 @@ TEST_F(FuseServerTest, CaseInsensitiveRegularFileCreateReusesNodeId) {
   server->SetRejectCreateWithEnosys(true);
   ASSERT_NO_FATAL_FAILURE(
       verify_case_insensitive_create("fallback_file", "FALLBACK_FILE", "world"));
+}
+
+// Verifies the Linux invariant that FUSE request headers (`fuse_in_header.{uid, gid}`) carry the
+// calling task's active filesystem UID and GID (`fsuid`/`fsgid`) rather than its real UID and GID
+// across `FUSE_LOOKUP`, `FUSE_OPEN`, and `FUSE_ACCESS` (`faccessat2` with `AT_EACCESS`), while
+// `faccessat` without `AT_EACCESS` temporarily overrides credentials to the caller's real IDs.
+// Covers three credential configurations on an `allow_other` mount:
+// 1. Control: real, effective, saved, and filesystem IDs all set to the target pair.
+// 2. `setfsuid`/`setfsgid`: root task (ruid=rgid=euid=egid=0) updating only `fsuid`/`fsgid`.
+// 3. `seteuid`/`setegid`: root task (ruid=rgid=0) updating effective (and thus filesystem) IDs.
+TEST_F(FuseServerTest, RequestHeadersUseFilesystemIds) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids());
+
+  struct RecordedCreds {
+    uint32_t uid;
+    uint32_t gid;
+  };
+
+  class RecordingCredsFuseServer : public FuseServer {
+   public:
+    void SetTargetNode(std::shared_ptr<Node> target) { target_ = std::move(target); }
+
+    void Clear() {
+      std::scoped_lock guard(creds_mtx_);
+      lookup_creds_.clear();
+      open_creds_.clear();
+      access_creds_.clear();
+    }
+
+    std::vector<RecordedCreds> LookupCreds() {
+      std::scoped_lock guard(creds_mtx_);
+      return lookup_creds_;
+    }
+
+    std::vector<RecordedCreds> OpenCreds() {
+      std::scoped_lock guard(creds_mtx_);
+      return open_creds_;
+    }
+
+    std::vector<RecordedCreds> AccessCreds() {
+      std::scoped_lock guard(creds_mtx_);
+      return access_creds_;
+    }
+
+   protected:
+    testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header,
+                                          const char* name) override {
+      if (std::string_view(name) == "target") {
+        std::scoped_lock guard(creds_mtx_);
+        lookup_creds_.push_back({.uid = in_header.uid, .gid = in_header.gid});
+      }
+      return FuseServer::HandleLookup(node, in_header, name);
+    }
+
+    testing::AssertionResult HandleOpen(const std::shared_ptr<Node>& node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_open_in* open_in) override {
+      if (node == target_) {
+        std::scoped_lock guard(creds_mtx_);
+        open_creds_.push_back({.uid = in_header.uid, .gid = in_header.gid});
+      }
+      return FuseServer::HandleOpen(node, in_header, open_in);
+    }
+
+    testing::AssertionResult HandleAccess(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header,
+                                          const struct fuse_access_in* access_in) override {
+      if (node == target_) {
+        std::scoped_lock guard(creds_mtx_);
+        access_creds_.push_back({.uid = in_header.uid, .gid = in_header.gid});
+      }
+      return FuseServer::HandleAccess(node, in_header, access_in);
+    }
+
+   private:
+    std::shared_ptr<Node> target_;
+    std::mutex creds_mtx_;
+    std::vector<RecordedCreds> lookup_creds_ __TA_GUARDED(creds_mtx_);
+    std::vector<RecordedCreds> open_creds_ __TA_GUARDED(creds_mtx_);
+    std::vector<RecordedCreds> access_creds_ __TA_GUARDED(creds_mtx_);
+  };
+
+  auto server = std::make_shared<RecordingCredsFuseServer>();
+  std::shared_ptr<File> target = server->fs().AddFileAtRoot("target");
+  ASSERT_TRUE(target);
+  server->SetTargetNode(target);
+
+  ASSERT_TRUE(Mount(server, /*mount_flags=*/0, "allow_other"));
+  server->WaitForInit();
+
+  // Open the mount root before dropping credentials so unprivileged children do not need search
+  // permission on parent temporary directories.
+  fbl::unique_fd mount_fd(open(GetMountDir().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(mount_fd.is_valid()) << strerror(errno);
+
+  auto run_in_child = [&](const std::function<void()>& apply_creds,
+                          const std::function<void()>& action) {
+    server->Clear();
+
+    test_helper::ForkHelper fork_helper;
+    fork_helper.RunInForkedProcess([&] {
+      ASSERT_NO_FATAL_FAILURE(apply_creds());
+      action();
+    });
+    ASSERT_TRUE(fork_helper.WaitForChildren());
+  };
+
+  auto expect_all_match = [](const char* op_name, const std::vector<RecordedCreds>& recorded,
+                             uid_t expected_uid, gid_t expected_gid) {
+    SCOPED_TRACE(op_name);
+    ASSERT_FALSE(recorded.empty());
+    for (const RecordedCreds& creds : recorded) {
+      EXPECT_EQ(creds.uid, static_cast<uint32_t>(expected_uid));
+      EXPECT_EQ(creds.gid, static_cast<uint32_t>(expected_gid));
+    }
+  };
+
+  auto run_case = [&](const char* label, uid_t expected_fs_uid, gid_t expected_fs_gid,
+                      uid_t expected_real_uid, gid_t expected_real_gid,
+                      const std::function<void()>& apply_creds) {
+    SCOPED_TRACE(label);
+
+    ASSERT_NO_FATAL_FAILURE(run_in_child(apply_creds, [&] {
+      fbl::unique_fd fd(openat(mount_fd.get(), "target", O_RDONLY));
+      ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+      fd.reset();
+
+      ASSERT_EQ(syscall(SYS_faccessat2, mount_fd.get(), "target", R_OK, AT_EACCESS), 0)
+          << strerror(errno);
+    }));
+    expect_all_match("FUSE_LOOKUP (fscred)", server->LookupCreds(), expected_fs_uid,
+                     expected_fs_gid);
+    expect_all_match("FUSE_OPEN (fscred)", server->OpenCreds(), expected_fs_uid, expected_fs_gid);
+    expect_all_match("FUSE_ACCESS (AT_EACCESS)", server->AccessCreds(), expected_fs_uid,
+                     expected_fs_gid);
+
+    // Without AT_EACCESS, faccessat overrides credentials to the caller's real UID and GID.
+    ASSERT_NO_FATAL_FAILURE(run_in_child(apply_creds, [&] {
+      ASSERT_EQ(faccessat(mount_fd.get(), "target", R_OK, 0), 0) << strerror(errno);
+    }));
+    expect_all_match("FUSE_LOOKUP (faccessat real)", server->LookupCreds(), expected_real_uid,
+                     expected_real_gid);
+    expect_all_match("FUSE_ACCESS (faccessat real)", server->AccessCreds(), expected_real_uid,
+                     expected_real_gid);
+  };
+
+  constexpr uid_t kControlUid = 1201;
+  constexpr gid_t kControlGid = 2201;
+  run_case("control_setresuid", kControlUid, kControlGid, kControlUid, kControlGid, [&] {
+    ASSERT_EQ(setresgid(kControlGid, kControlGid, kControlGid), 0) << strerror(errno);
+    ASSERT_EQ(setresuid(kControlUid, kControlUid, kControlUid), 0) << strerror(errno);
+  });
+
+  constexpr uid_t kFsUid = 1202;
+  constexpr gid_t kFsGid = 2202;
+  run_case("setfsuid_setfsgid", kFsUid, kFsGid, /*expected_real_uid=*/0, /*expected_real_gid=*/0,
+           [&] {
+             ASSERT_EQ(setresgid(0, 0, 0), 0) << strerror(errno);
+             ASSERT_EQ(setresuid(0, 0, 0), 0) << strerror(errno);
+             ASSERT_EQ(setfsgid(kFsGid), 0);
+             ASSERT_EQ(setfsgid(-1), static_cast<int>(kFsGid));
+             ASSERT_EQ(setfsuid(kFsUid), 0);
+             ASSERT_EQ(setfsuid(-1), static_cast<int>(kFsUid));
+             ASSERT_EQ(getuid(), 0u);
+             ASSERT_EQ(geteuid(), 0u);
+             ASSERT_EQ(getgid(), 0u);
+             ASSERT_EQ(getegid(), 0u);
+           });
+
+  constexpr uid_t kEffUid = 1203;
+  constexpr gid_t kEffGid = 2203;
+  run_case("seteuid_setegid", kEffUid, kEffGid, /*expected_real_uid=*/0, /*expected_real_gid=*/0,
+           [&] {
+             ASSERT_EQ(setresgid(0, 0, 0), 0) << strerror(errno);
+             ASSERT_EQ(setresuid(0, 0, 0), 0) << strerror(errno);
+             ASSERT_EQ(setegid(kEffGid), 0) << strerror(errno);
+             ASSERT_EQ(seteuid(kEffUid), 0) << strerror(errno);
+             ASSERT_EQ(getuid(), 0u);
+             ASSERT_EQ(geteuid(), kEffUid);
+             ASSERT_EQ(getgid(), 0u);
+             ASSERT_EQ(getegid(), kEffGid);
+           });
 }
 
 }  // namespace
