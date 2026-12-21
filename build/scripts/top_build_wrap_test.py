@@ -519,7 +519,7 @@ class TopBuildWrapTest(unittest.TestCase):
 
         self.assertIn(self.reproxy_wrapper, prefix)
         self.assertIn(self.rsproxy_wrapper, prefix)
-        self.assertNotIn("--async_reproxy_termination", prefix)
+        self.assertIn("--async_reproxy_termination", prefix)
 
         self.assertIn(str(context.rbe.artifacts["metrics"]), prefix)
         self.assertIn(str(context.rbe.artifacts["rrpl"]), prefix)

@@ -239,6 +239,7 @@ if (is_host) {
       ":build_summary",
       ":rbe_profile",
       "//build/auth:auth_env",
+      "//build/scripts:managed_process",
       "//build/scripts:python_subprocess",
       "//build/scripts:signal_utils",
     ]

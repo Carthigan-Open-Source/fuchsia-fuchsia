@@ -105,14 +105,22 @@ class ManagedProcess:
         command: Sequence[str],
         *,
         separate_pgrp: bool = True,
+        start_new_session: bool = False,
         **popen_kwargs: Any,
     ) -> Self:
-        """Spawns child with isolated process group and default signals."""
+        """Spawns child with isolated process group (or session) and default signals."""
         kwargs = dict(popen_kwargs)
+        if start_new_session:
+            kwargs["start_new_session"] = True
         if "preexec_fn" not in kwargs:
+            # A session leader from start_new_session=True already has pgid == pid,
+            # and calling os.setpgrp() on a session leader fails with EPERM.
             kwargs["preexec_fn"] = functools.partial(
-                preexec_setup, separate_pgrp=separate_pgrp
+                preexec_setup,
+                separate_pgrp=separate_pgrp and not start_new_session,
             )
         proc = subprocess.Popen(command, **kwargs)
-        expected_pgid = proc.pid if separate_pgrp else os.getpgid(0)
+        expected_pgid = (
+            proc.pid if (separate_pgrp or start_new_session) else os.getpgid(0)
+        )
         return cls(proc, pgid=expected_pgid)

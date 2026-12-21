@@ -50,6 +50,7 @@ py_library(
     name = "managed_process",
     srcs = ["managed_process.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/rbe:__pkg__"],
 )
 
 # @bazel2gn:raw_attribute:enable_mypy = true

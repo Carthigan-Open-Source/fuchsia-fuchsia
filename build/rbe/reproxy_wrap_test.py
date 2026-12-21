@@ -7,10 +7,13 @@
 import contextlib
 import io
 import json
+import os
 import pathlib
+import signal
+import subprocess
 import tempfile
 import unittest
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from unittest import mock
 
 from build.auth import auth_env, select_auth_method
@@ -1067,6 +1070,142 @@ class MaybeUploadReproxyLogsTest(unittest.TestCase):
         self.assertIn("permission denied", output)
 
 
+class BootstrapStartTest(unittest.TestCase):
+    @mock.patch.object(
+        reproxy_wrap.managed_process.ManagedProcess, "spawn", autospec=True
+    )
+    def test_starts_in_new_session(self, mock_spawn: mock.MagicMock) -> None:
+        fake_proc = mock.MagicMock(
+            spec=reproxy_wrap.managed_process.ManagedProcess,
+            pid=4242,
+            pgid=4242,
+            is_group_leader=True,
+            returncode=0,
+        )
+        fake_proc.wait.return_value = 0
+        mock_spawn.return_value = fake_proc
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc, proc = reproxy_wrap._bootstrap_start(
+                bootstrap_bin=pathlib.Path("/bin/bootstrap"),
+                reproxy_bin=pathlib.Path("/bin/reproxy"),
+                cfg_path=pathlib.Path("/etc/reproxy.cfg"),
+                bootstrap_env={"K": "V"},
+                log_dir=pathlib.Path(tmpdir),
+            )
+        self.assertEqual(rc, 0)
+        self.assertIs(proc, fake_proc)
+        mock_spawn.assert_called_once()
+        self.assertTrue(mock_spawn.call_args.kwargs["start_new_session"])
+
+    @mock.patch.object(
+        reproxy_wrap.managed_process.ManagedProcess, "spawn", autospec=True
+    )
+    def test_forwards_all_termination_signals_as_sigterm(
+        self, mock_spawn: mock.MagicMock
+    ) -> None:
+        for sig in reproxy_wrap.signal_utils.TERMINATION_SIGNALS:
+            with self.subTest(sig=signal.Signals(sig).name):
+
+                def send_sig_and_wait(*_args: object, s: int = sig) -> int:
+                    os.kill(os.getpid(), s)
+                    return 0
+
+                fake_proc = mock.MagicMock(
+                    spec=reproxy_wrap.managed_process.ManagedProcess,
+                    pid=4242,
+                    pgid=4242,
+                    is_group_leader=True,
+                    returncode=0,
+                )
+                fake_proc.wait.side_effect = send_sig_and_wait
+                mock_spawn.return_value = fake_proc
+
+                prev_handler = signal.getsignal(sig)
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    rc, proc = reproxy_wrap._bootstrap_start(
+                        bootstrap_bin=pathlib.Path("/bin/bootstrap"),
+                        reproxy_bin=pathlib.Path("/bin/reproxy"),
+                        cfg_path=pathlib.Path("/etc/reproxy.cfg"),
+                        bootstrap_env={"K": "V"},
+                        log_dir=pathlib.Path(tmpdir),
+                    )
+                self.assertEqual(rc, 128 + sig)
+                self.assertIs(proc, fake_proc)
+                self.assertEqual(signal.getsignal(sig), prev_handler)
+                fake_proc.send_signal.assert_called_with(
+                    signal.SIGTERM,
+                    reproxy_wrap.managed_process.ProcessTarget.GROUP,
+                )
+
+
+class BootstrapShutdownTest(unittest.TestCase):
+    @mock.patch.object(
+        reproxy_wrap.managed_process.ManagedProcess, "spawn", autospec=True
+    )
+    def test_starts_in_new_session_with_timeout(
+        self, mock_spawn: mock.MagicMock
+    ) -> None:
+        fake_proc = mock.MagicMock(
+            spec=reproxy_wrap.managed_process.ManagedProcess
+        )
+        fake_proc.wait.return_value = 0
+        mock_spawn.return_value = fake_proc
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc = reproxy_wrap._bootstrap_shutdown(
+                bootstrap_bin=pathlib.Path("/bin/bootstrap"),
+                cfg_path=pathlib.Path("/etc/reproxy.cfg"),
+                bootstrap_env={"K": "V"},
+                log_dir=pathlib.Path(tmpdir),
+            )
+        self.assertEqual(rc, 0)
+        mock_spawn.assert_called_once()
+        self.assertTrue(mock_spawn.call_args.kwargs["start_new_session"])
+        fake_proc.wait.assert_called_once_with(
+            timeout=reproxy_wrap._BOOTSTRAP_SHUTDOWN_TIMEOUT_SECONDS
+        )
+
+    @mock.patch.object(
+        reproxy_wrap.managed_process.ManagedProcess, "spawn", autospec=True
+    )
+    def test_kills_shutdown_and_reproxy_groups_on_timeout(
+        self, mock_spawn: mock.MagicMock
+    ) -> None:
+        fake_shutdown = mock.MagicMock(
+            spec=reproxy_wrap.managed_process.ManagedProcess
+        )
+        fake_shutdown.wait.side_effect = [
+            subprocess.TimeoutExpired(
+                cmd="/bin/bootstrap",
+                timeout=reproxy_wrap._BOOTSTRAP_SHUTDOWN_TIMEOUT_SECONDS,
+            ),
+            -signal.SIGKILL,
+        ]
+        mock_spawn.return_value = fake_shutdown
+        fake_reproxy = mock.MagicMock(
+            spec=reproxy_wrap.managed_process.ManagedProcess
+        )
+        stderr_buf = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = reproxy_wrap._bootstrap_shutdown(
+                bootstrap_bin=pathlib.Path("/bin/bootstrap"),
+                cfg_path=pathlib.Path("/etc/reproxy.cfg"),
+                bootstrap_env={"K": "V"},
+                log_dir=pathlib.Path(tmpdir),
+                reproxy_proc=fake_reproxy,
+            )
+        self.assertEqual(rc, 124)
+        self.assertIn("timed out", stderr_buf.getvalue())
+        fake_shutdown.send_signal.assert_called_once_with(
+            signal.SIGKILL, reproxy_wrap.managed_process.ProcessTarget.GROUP
+        )
+        fake_reproxy.send_signal.assert_called_once_with(
+            signal.SIGTERM, reproxy_wrap.managed_process.ProcessTarget.GROUP
+        )
+
+
 class MainTest(unittest.TestCase):
     def test_missing_command_returns_error(self) -> None:
         stderr_buf = io.StringIO()
@@ -1077,6 +1216,150 @@ class MainTest(unittest.TestCase):
             "error: A command must be specified after '--'",
             stderr_buf.getvalue(),
         )
+
+    def _run_main(
+        self,
+        tmp: pathlib.Path,
+        *,
+        boot_status: int = 0,
+        boot_side_effect: Callable[..., tuple[int, object]] | None = None,
+        run_side_effect: BaseException | None = None,
+        shutdown_side_effect: Callable[..., int] | None = None,
+    ) -> tuple[int, mock.MagicMock, mock.MagicMock, mock.MagicMock]:
+        cfg_path = tmp / "reproxy.cfg"
+        cfg_path.write_text("", encoding="utf-8")
+        fake_reproxy_proc = mock.MagicMock(
+            spec=reproxy_wrap.managed_process.ManagedProcess
+        )
+        boot_patch = (
+            mock.patch.object(
+                reproxy_wrap, "_bootstrap_start", side_effect=boot_side_effect
+            )
+            if boot_side_effect is not None
+            else mock.patch.object(
+                reproxy_wrap,
+                "_bootstrap_start",
+                return_value=(boot_status, fake_reproxy_proc),
+            )
+        )
+        with (
+            mock.patch.object(
+                reproxy_wrap.rbe_profile,
+                "load_if_present",
+                return_value=None,
+            ),
+            mock.patch.object(
+                reproxy_wrap,
+                "_resolve_auth_type",
+                return_value=reproxy_wrap.auth_env.AuthType.NONE,
+            ),
+            boot_patch,
+            mock.patch.object(
+                reproxy_wrap.signal_utils,
+                "run_command",
+                side_effect=run_side_effect,
+            ) as mock_run,
+            mock.patch.object(
+                reproxy_wrap,
+                "_bootstrap_shutdown",
+                side_effect=shutdown_side_effect,
+            ) as mock_shutdown,
+        ):
+            ret = reproxy_wrap.main(
+                [
+                    "--bindir",
+                    "/mock/bin",
+                    "--logdir",
+                    str(tmp / "logs"),
+                    "--tmpdir",
+                    str(tmp / "tmp"),
+                    "--cfg",
+                    str(cfg_path),
+                    "--auth-type",
+                    "none",
+                    "--",
+                    "ninja",
+                ],
+                {"HOME": str(tmp), "FX_REMOTE_BUILD_METRICS": "0"},
+            )
+        return ret, mock_run, mock_shutdown, fake_reproxy_proc
+
+    def test_cleans_tmp_dir_when_bootstrap_start_interrupted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            ret, mock_run, mock_shutdown, _ = self._run_main(
+                tmp, boot_status=130
+            )
+            self.assertEqual(ret, 130)
+            self.assertFalse((tmp / "tmp").exists())
+            mock_run.assert_not_called()
+            mock_shutdown.assert_not_called()
+
+    def test_signal_during_handoff_skips_command_and_shuts_down(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            fake_reproxy_proc = mock.MagicMock(
+                spec=reproxy_wrap.managed_process.ManagedProcess
+            )
+
+            def start_then_signal(**_kwargs: object) -> tuple[int, object]:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return 0, fake_reproxy_proc
+
+            ret, mock_run, mock_shutdown, _ = self._run_main(
+                tmp, boot_side_effect=start_then_signal
+            )
+            self.assertEqual(ret, 128 + signal.SIGTERM)
+            self.assertFalse((tmp / "tmp").exists())
+            mock_run.assert_not_called()
+            mock_shutdown.assert_called_once()
+            self.assertIs(
+                mock_shutdown.call_args.kwargs["reproxy_proc"],
+                fake_reproxy_proc,
+            )
+
+    def test_shutdown_shielded_from_termination_signals_after_interrupt(
+        self,
+    ) -> None:
+        for err in (
+            reproxy_wrap.signal_utils.BuildInterruptedError(130, signal.SIGINT),
+            KeyboardInterrupt(),
+        ):
+            with (
+                self.subTest(err=type(err).__name__),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                tmp = pathlib.Path(tmpdir)
+                log_dir = tmp / "logs"
+                log_dir.mkdir()
+                (log_dir / "rbe_20261218.rrpl").write_text(
+                    "rrpl", encoding="utf-8"
+                )
+
+                def fake_shutdown(**_kwargs: object) -> int:
+                    for sig in reproxy_wrap.signal_utils.TERMINATION_SIGNALS:
+                        os.kill(os.getpid(), sig)
+                    return 0
+
+                prev_handlers = {
+                    sig: signal.getsignal(sig)
+                    for sig in reproxy_wrap.signal_utils.TERMINATION_SIGNALS
+                }
+                ret, _, mock_shutdown, fake_reproxy_proc = self._run_main(
+                    tmp,
+                    run_side_effect=err,
+                    shutdown_side_effect=fake_shutdown,
+                )
+
+                self.assertEqual(ret, 130)
+                mock_shutdown.assert_called_once()
+                self.assertIs(
+                    mock_shutdown.call_args.kwargs["reproxy_proc"],
+                    fake_reproxy_proc,
+                )
+                for sig, prev_h in prev_handlers.items():
+                    self.assertEqual(signal.getsignal(sig), prev_h)
+                self.assertTrue((log_dir / reproxy_wrap.RRPL_NAME).is_symlink())
 
 
 if __name__ == "__main__":

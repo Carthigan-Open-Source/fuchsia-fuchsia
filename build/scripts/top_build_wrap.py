@@ -353,8 +353,7 @@ class WrapContext:
             cmd.append("--verbose")
         for cfg in self.config.reproxy_cfgs:
             cmd.extend(["--cfg", str(cfg)])
-        if not self.config.enable_resultstore:
-            cmd.append("--async_reproxy_termination")
+        cmd.append("--async_reproxy_termination")
         cmd.append("--")
 
         metrics_file = reproxy_log_dir / _RBE_METRICS_TXT

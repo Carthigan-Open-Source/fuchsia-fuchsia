@@ -64,6 +64,10 @@ if (is_host) {
 if (is_host) {
   python_library("managed_process") {
     sources = [ "managed_process.py" ]
+    visibility = [
+      ":*",
+      "//build/rbe:*",
+    ]
     enable_mypy = true
   }
 }
