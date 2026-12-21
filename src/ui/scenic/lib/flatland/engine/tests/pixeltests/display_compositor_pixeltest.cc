@@ -351,6 +351,14 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
     return display_manager_->coordinator_proxy()->raw();
   }
 
+  static bool HasInFlightGpuRender(const DisplayCompositor& compositor) {
+    return compositor.release_fence_manager_.HasInFlightGpuRender();
+  }
+
+  static uint32_t GetCurrVmo(const DisplayCompositor& compositor, display::DisplayId display_id) {
+    return compositor.display_engine_data_map_.at(display_id).curr_vmo;
+  }
+
  protected:
   // TODO(https://fxbug.dev/42076251): This is unnecesarily hardcoded. We should consider
   // making display pixel format a test parameter as well.
@@ -2537,6 +2545,305 @@ VK_TEST_F(DisplayCompositorPixelTest, EmptySceneLayerTest) {
   bool images_are_same =
       CaptureCompare(read_values, expected_black_image, kPixelFormat, height, width);
   EXPECT_TRUE(images_are_same);
+}
+
+// End-to-end pixel test exercising `DisplayDamageTracker`, `DisplayCompositor`, and `VkRenderer`
+// together with a multi-buffered (`vmo_count = 2`) swapchain, rotated (`kRotateCcw90`) partial
+// `ImageContent` updates across swapchain buffers, and a `[{0, 0, 0, 0}]` zero-damage skip.
+VK_TEST_F(DisplayCompositorPixelTest, PartialDamageMultiBufferTransformedAndSkipRenderPixelTest) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  auto display = display_manager_->default_display();
+
+  auto [escher, renderer] = NewVkRenderer();
+  auto bundle =
+      CreateCompositor(renderer, ImageImporterImpl::Config{.enable_direct_to_display = false});
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
+
+  const uint64_t kTextureCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const uint64_t kCaptureCollectionId = allocation::GenerateUniqueBufferCollectionId();
+
+  allocation::GlobalImageId capture_image_id = allocation::GenerateUniqueImageId();
+  fuchsia_sysmem2::BufferCollectionInfo capture_info;
+  auto capture_collection_result =
+      SetupCapture(kCaptureCollectionId, kDisplayPixelFormat, &capture_info, capture_image_id);
+  if (capture_collection_result.is_error() &&
+      capture_collection_result.error() == ZX_ERR_NOT_SUPPORTED) {
+    GTEST_SKIP();
+  }
+  ASSERT_TRUE(capture_collection_result.is_ok());
+  auto capture_collection = std::move(capture_collection_result.value());
+  auto release_capture_collection = fit::defer(
+      [this, kCaptureCollectionId] { ReleaseCaptureBufferCollection(kCaptureCollectionId); });
+
+  // Use a 256x256 BGRA texture mapped 1:1 with `kRotateCcw90`, with three well-separated 32x32
+  // patches (>= 160 px apart so even coarse GPU tile granularity keeps them disjoint):
+  //   - `kSrcA` = (16, 16, 32, 32)  -> rotated dest = (16, 208, 32, 32),  center (32, 224)
+  //   - `kSrcB` = (208, 16, 32, 32) -> rotated dest = (16, 16, 32, 32),   center (32, 32)
+  //   - `kSrcC` = (208, 208, 32, 32)-> rotated dest = (208, 16, 32, 32),  center (224, 32)
+  constexpr uint32_t kTextureSize = 256;
+  ASSERT_GE(display->width_in_px(), kTextureSize);
+  ASSERT_GE(display->height_in_px(), kTextureSize);
+
+  const types::Rectangle kSrcA({.x = 16, .y = 16, .width = 32, .height = 32});
+  const types::Rectangle kSrcB({.x = 208, .y = 16, .width = 32, .height = 32});
+  const types::Rectangle kSrcC({.x = 208, .y = 208, .width = 32, .height = 32});
+
+  constexpr uint32_t kBlueBgra = 0xFF0000FF;
+  constexpr uint32_t kRedBgra = 0xFFFF0000;
+  constexpr uint32_t kGreenBgra = 0xFF00FF00;
+  constexpr uint32_t kYellowBgra = 0xFFFFFF00;
+  constexpr uint32_t kMagentaBgra = 0xFFFF00FF;
+
+  fuchsia_sysmem2::BufferCollectionInfo texture_collection_info;
+  auto texture_collection =
+      SetupClientTextures(image_importer.get(), kTextureCollectionId, kDisplayPixelFormat,
+                          kTextureSize, kTextureSize, /*num_vmos=*/4, &texture_collection_info);
+  auto release_texture_collection =
+      fit::defer([image_importer = image_importer.get(), kTextureCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kTextureCollectionId);
+      });
+
+  const uint32_t tex_bytes_per_row =
+      utils::GetBytesPerRow(texture_collection_info.settings().value(), kTextureSize);
+  auto write_bgra_rect = [tex_bytes_per_row](uint8_t* vmo_host, types::Rectangle rect,
+                                             uint32_t bgra) {
+    const uint8_t bytes[4] = {
+        static_cast<uint8_t>(bgra & 0xFF),
+        static_cast<uint8_t>((bgra >> 8) & 0xFF),
+        static_cast<uint8_t>((bgra >> 16) & 0xFF),
+        static_cast<uint8_t>((bgra >> 24) & 0xFF),
+    };
+    for (int32_t y = rect.y(); y < rect.y() + rect.height(); ++y) {
+      uint8_t* row = vmo_host + static_cast<size_t>(y) * tex_bytes_per_row;
+      for (int32_t x = rect.x(); x < rect.x() + rect.width(); ++x) {
+        memcpy(row + static_cast<size_t>(x) * 4, bytes, 4);
+      }
+    }
+  };
+
+  const types::Rectangle kFullTex({.x = 0, .y = 0, .width = kTextureSize, .height = kTextureSize});
+  // VMO 0: solid blue baseline.
+  MapHostPointer(
+      texture_collection_info, /*vmo_index=*/0, HostPointerAccessMode::kWriteOnly,
+      [&](uint8_t* vmo_host, uint32_t) { write_bgra_rect(vmo_host, kFullTex, kBlueBgra); });
+  // VMO 1: blue + red patch at `kSrcA`.
+  MapHostPointer(texture_collection_info, /*vmo_index=*/1, HostPointerAccessMode::kWriteOnly,
+                 [&](uint8_t* vmo_host, uint32_t) {
+                   write_bgra_rect(vmo_host, kFullTex, kBlueBgra);
+                   write_bgra_rect(vmo_host, kSrcA, kRedBgra);
+                 });
+  // VMO 2: blue + red at `kSrcA` + green at `kSrcB` + yellow at `kSrcC` (not listed in damage).
+  MapHostPointer(texture_collection_info, /*vmo_index=*/2, HostPointerAccessMode::kWriteOnly,
+                 [&](uint8_t* vmo_host, uint32_t) {
+                   write_bgra_rect(vmo_host, kFullTex, kBlueBgra);
+                   write_bgra_rect(vmo_host, kSrcA, kRedBgra);
+                   write_bgra_rect(vmo_host, kSrcB, kGreenBgra);
+                   write_bgra_rect(vmo_host, kSrcC, kYellowBgra);
+                 });
+  // VMO 3: solid magenta (used with `[{0, 0, 0, 0}]` skip to prove VMO 0 is reused unmodified).
+  MapHostPointer(
+      texture_collection_info, /*vmo_index=*/3, HostPointerAccessMode::kWriteOnly,
+      [&](uint8_t* vmo_host, uint32_t) { write_bgra_rect(vmo_host, kFullTex, kMagentaBgra); });
+
+  std::array<ImageMetadata, 4> image_metadatas;
+  std::array<std::shared_ptr<ImportedImage>, 4> imported_images;
+  for (uint32_t i = 0; i < 4; ++i) {
+    image_metadatas[i] = {
+        .collection_id = kTextureCollectionId,
+        .identifier = allocation::GenerateUniqueImageId(),
+        .vmo_index = i,
+        .width = kTextureSize,
+        .height = kTextureSize,
+    };
+    imported_images[i] = ImportClientImage(image_importer, image_metadatas[i]);
+    ASSERT_NE(imported_images[i], nullptr);
+  }
+  auto release_images = fit::defer([image_importer, &imported_images] {
+    for (auto& img : imported_images) {
+      image_importer->ReleaseImage(img);
+    }
+  });
+
+  fuchsia_sysmem2::BufferCollectionInfo render_target_info;
+  DisplayInfo display_info{
+      .dimensions = glm::uvec2(display->width_in_px(), display->height_in_px()),
+      .formats = {kDisplayPixelFormat},
+      .max_layer_count = display->max_layer_count(),
+  };
+  auto add_promise =
+      display_compositor->AddDisplay(display, display_info, /*num_vmos=*/2, &render_target_info);
+  ASSERT_TRUE(RunPromise(std::move(add_promise)));
+
+  const uint32_t rt_bytes_per_row =
+      utils::GetBytesPerRow(render_target_info.settings().value(), display->width_in_px());
+  const fuchsia_images2::PixelFormat rt_pixel_format = render_target_info.settings()
+                                                           .value()
+                                                           .image_format_constraints()
+                                                           .value()
+                                                           .pixel_format()
+                                                           .value();
+
+  auto read_rt_bgra = [&](uint32_t vmo_index, uint32_t x, uint32_t y) -> uint32_t {
+    uint32_t bgra = 0;
+    MapHostPointer(render_target_info, vmo_index, HostPointerAccessMode::kReadOnly,
+                   [&](const uint8_t* vmo_host, uint32_t) {
+                     const size_t offset = static_cast<size_t>(y) * rt_bytes_per_row + x * 4;
+                     switch (rt_pixel_format) {
+                       case fuchsia_images2::PixelFormat::kR8G8B8A8:
+                         bgra = (vmo_host[offset + 3] << 24) | (vmo_host[offset + 0] << 16) |
+                                (vmo_host[offset + 1] << 8) | vmo_host[offset + 2];
+                         break;
+                       case fuchsia_images2::PixelFormat::kB8G8R8A8:
+                         bgra = (vmo_host[offset + 3] << 24) | (vmo_host[offset + 2] << 16) |
+                                (vmo_host[offset + 1] << 8) | vmo_host[offset + 0];
+                         break;
+                       default:
+                         GTEST_FAIL() << "Unexpected pixel format "
+                                      << static_cast<uint32_t>(rt_pixel_format);
+                     }
+                   });
+    return bgra;
+  };
+
+  auto wait_gpu_done = [&]() {
+    renderer->WaitIdle();
+    ASSERT_TRUE(RunLoopWithTimeoutOrUntil(
+        [&]() { return !HasInFlightGpuRender(*display_compositor); }, zx::sec(5)));
+  };
+
+  const types::RectangleF kLayerRect({.x = 0,
+                                      .y = 0,
+                                      .width = static_cast<float>(kTextureSize),
+                                      .height = static_cast<float>(kTextureSize)});
+  auto make_layer = [&](uint32_t img_idx, uint64_t serial,
+                        std::span<const types::Rectangle> damage) {
+    return ResolvedLayer{
+        .geometry = SrcToDest(kLayerRect, kLayerRect, types::RotateFlip::kRotateCcw90()),
+        .multiply_color = {1.f, 1.f, 1.f, 1.f},
+        .blend_mode = BlendMode::kReplace(),
+        .content = ResolvedLayer::ImageContent{
+            .image_id = image_metadatas[img_idx].identifier,
+            .width = image_metadatas[img_idx].width,
+            .height = image_metadatas[img_idx].height,
+            .image = imported_images[img_idx].get(),
+            .content_serial = serial,
+            .hint_damage_rects = damage,
+        },
+        .layer_handle = LayerHandle(1, 1),
+    };
+  };
+
+  // Frame 1 (VMO 0): Full render of all-blue baseline.
+  {
+    ResolvedLayer layer = make_layer(/*img_idx=*/0, /*serial=*/1, {});
+    RenderData render_data = {
+        .display_id = display->display_id(),
+        .layers = std::span<const ResolvedLayer>(&layer, 1),
+    };
+    EXPECT_EQ(display_compositor->RenderFrame(1, zx::time(1),
+                                              std::span<const RenderData>(&render_data, 1), {}, {},
+                                              {}, [](const scheduling::Timestamps&) {}),
+              DisplayCompositor::RenderFrameResult::kGpuComposition);
+    ASSERT_NO_FATAL_FAILURE(wait_gpu_done());
+    EXPECT_EQ(GetCurrVmo(*display_compositor, display->display_id()), 1u);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 32, 224), kBlueBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 32, 32), kBlueBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 224, 32), kBlueBgra);
+  }
+
+  // Frame 2 (VMO 1): Uninitialized VMO 1 renders full frame with red at rotated `kSrcA` (32, 224),
+  // and accumulates rotated `kSrcA` damage onto initialized VMO 0.
+  {
+    const std::array<types::Rectangle, 1> damage_a = {kSrcA};
+    ResolvedLayer layer = make_layer(/*img_idx=*/1, /*serial=*/2, damage_a);
+    RenderData render_data = {
+        .display_id = display->display_id(),
+        .layers = std::span<const ResolvedLayer>(&layer, 1),
+    };
+    EXPECT_EQ(display_compositor->RenderFrame(2, zx::time(2),
+                                              std::span<const RenderData>(&render_data, 1), {}, {},
+                                              {}, [](const scheduling::Timestamps&) {}),
+              DisplayCompositor::RenderFrameResult::kGpuComposition);
+    ASSERT_NO_FATAL_FAILURE(wait_gpu_done());
+    EXPECT_EQ(GetCurrVmo(*display_compositor, display->display_id()), 0u);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/1, 32, 224), kRedBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/1, 32, 32), kBlueBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/1, 224, 32), kBlueBgra);
+  }
+
+  // Frame 3 (VMO 0): Partial render applying BOTH accumulated Frame 2 damage (`kSrcA` -> red at
+  // (32, 224)) and Frame 3 damage (`kSrcB` -> green at (32, 32)), while preserving untouched blue
+  // pixels at rotated `kSrcC` (224, 32) even though VMO 2's texture contains yellow there.
+  {
+    const std::array<types::Rectangle, 1> damage_b = {kSrcB};
+    ResolvedLayer layer = make_layer(/*img_idx=*/2, /*serial=*/3, damage_b);
+    RenderData render_data = {
+        .display_id = display->display_id(),
+        .layers = std::span<const ResolvedLayer>(&layer, 1),
+    };
+    EXPECT_EQ(display_compositor->RenderFrame(3, zx::time(3),
+                                              std::span<const RenderData>(&render_data, 1), {}, {},
+                                              {}, [](const scheduling::Timestamps&) {}),
+              DisplayCompositor::RenderFrameResult::kGpuComposition);
+    ASSERT_NO_FATAL_FAILURE(wait_gpu_done());
+    EXPECT_EQ(GetCurrVmo(*display_compositor, display->display_id()), 1u);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 32, 224), kRedBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 32, 32), kGreenBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 224, 32), kBlueBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 128, 128), kBlueBgra);
+
+    MapHostPointer(
+        render_target_info, /*vmo_index=*/0, HostPointerAccessMode::kReadOnly,
+        [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+          std::vector<uint8_t> read_values;
+          CaptureDisplayOutput(*display_compositor->GetDisplayCoordinatorForTest(), capture_info,
+                               capture_image_id, &read_values,
+                               /*release_capture_image=*/false);
+          EXPECT_TRUE(CaptureCompare(read_values, cpp20::span(vmo_host, num_bytes), rt_pixel_format,
+                                     display->height_in_px(), display->width_in_px()));
+        });
+  }
+
+  // Frame 4 (`[{0, 0, 0, 0}]` skip): Rebind to all-magenta texture with no-damage sentinel.
+  // `DisplayDamageTracker` must return `SkipRender{.reuse_vmo = 0}`, signaling release fences
+  // immediately without rendering or advancing `curr_vmo`, and display capture must still match
+  // VMO 0's red/green/blue image with no magenta pixels.
+  {
+    const std::array<types::Rectangle, 1> kNoDamageSentinel = {types::Rectangle()};
+    ResolvedLayer layer = make_layer(/*img_idx=*/3, /*serial=*/4, kNoDamageSentinel);
+    RenderData render_data = {
+        .display_id = display->display_id(),
+        .layers = std::span<const ResolvedLayer>(&layer, 1),
+    };
+    std::vector<zx::event> frame4_release_fences = utils::CreateEventArray(1);
+    EXPECT_EQ(display_compositor->RenderFrame(4, zx::time(4),
+                                              std::span<const RenderData>(&render_data, 1),
+                                              utils::CopyZxHandleVector(frame4_release_fences), {},
+                                              {}, [](const scheduling::Timestamps&) {}),
+              DisplayCompositor::RenderFrameResult::kGpuComposition);
+    EXPECT_TRUE(utils::IsEventSignalled(frame4_release_fences[0], ZX_EVENT_SIGNALED));
+    EXPECT_EQ(GetCurrVmo(*display_compositor, display->display_id()), 1u);
+
+    // VMO 0 and VMO 1 remain untouched (no magenta rendered into either buffer).
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 32, 224), kRedBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 32, 32), kGreenBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 224, 32), kBlueBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 128, 128), kBlueBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/1, 32, 224), kRedBgra);
+    EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/1, 32, 32), kBlueBgra);
+
+    MapHostPointer(
+        render_target_info, /*vmo_index=*/0, HostPointerAccessMode::kReadOnly,
+        [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+          std::vector<uint8_t> read_values;
+          CaptureDisplayOutput(*display_compositor->GetDisplayCoordinatorForTest(), capture_info,
+                               capture_image_id, &read_values,
+                               /*release_capture_image=*/true);
+          EXPECT_TRUE(CaptureCompare(read_values, cpp20::span(vmo_host, num_bytes), rt_pixel_format,
+                                     display->height_in_px(), display->width_in_px()));
+        });
+  }
 }
 
 }  // namespace

@@ -318,6 +318,10 @@ class CoordinatorProxy {
   // Used for testing and precondition documentation.
   bool has_validated_layout() const { return has_validated_layout_; }
 
+  // Clears cached `CheckConfig()` results so tests can re-validate an equivalent layout after a
+  // mocked failure.
+  void ClearCheckConfigCacheForTesting();
+
   // TODO(https://fxbug.dev/447416966): Fix call sites to remove the need for this escape hatch, at
   // least in production; maybe some test-only use cases will remain.
   fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& raw() { return coordinator_; }

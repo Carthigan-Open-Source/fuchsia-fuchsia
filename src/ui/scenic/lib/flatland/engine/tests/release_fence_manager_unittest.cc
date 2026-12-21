@@ -4,6 +4,8 @@
 
 #include "src/ui/scenic/lib/flatland/engine/release_fence_manager.h"
 
+#include <gmock/gmock.h>
+
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 #include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
@@ -79,6 +81,15 @@
 //    - `SkippedFrameWhileGpuFrameInFlight`
 //    - `GpuFrameAfterSkippedFrame`
 //    - `MarkAllFramesPresentedWithSkippedFrame`
+//
+// 9) `HasInFlightGpuRender()` and `OnReusedGpuFrame()`: reused GPU frames with no in-flight GPU
+//    work signal release fences immediately, stamp `render_done_time`, and preserve in-order
+//    `FramePresentedCallback` invocation on `OnVsync()`.
+//
+//    Tests:
+//    - `HasInFlightGpuRenderTracksPendingGpuFrames`
+//    - `ReusedGpuFrameSignalsReleaseFencesAndInvokesCallbackOnVsync`
+//    - `ReusedGpuFramePreservesCallbackOrderWhenEarlierFrameUnvsynced`
 
 namespace flatland::test {
 
@@ -1093,6 +1104,168 @@ TEST_F(ReleaseFenceManagerTest, MarkAllFramesPresentedWithSkippedFrame) {
   EXPECT_TRUE(utils::IsCounterSignalled(skipped_release_counters[0], ZX_COUNTER_SIGNALED));
   EXPECT_EQ(utils::ReadCounter(skipped_release_counters[0]), 1000);
   EXPECT_EQ(manager.frame_record_count(), 1u);
+}
+
+TEST_F(ReleaseFenceManagerTest, HasInFlightGpuRenderTracksPendingGpuFrames) {
+  ReleaseFenceManager manager(dispatcher());
+  EXPECT_FALSE(manager.HasInFlightGpuRender());
+
+  zx::event render_finished_fence = utils::CreateEvent();
+  manager.OnGpuCompositedFrame(/*frame_number*/ 1, utils::CopyZxHandle(render_finished_fence), {},
+                               {}, {}, [](scheduling::Timestamps) {});
+  EXPECT_TRUE(manager.HasInFlightGpuRender());
+
+  // Adding a newer skipped frame must not mask an earlier GPU frame that is still in flight.
+  manager.OnSkippedFrame(/*frame_number*/ 2, {}, {}, {}, [](scheduling::Timestamps) {});
+  EXPECT_TRUE(manager.HasInFlightGpuRender());
+
+  render_finished_fence.signal(0u, ZX_EVENT_SIGNALED);
+  RunLoopUntilIdle();
+  EXPECT_FALSE(manager.HasInFlightGpuRender());
+}
+
+TEST_F(ReleaseFenceManagerTest, ReusedGpuFrameSignalsReleaseFencesAndInvokesCallbackOnVsync) {
+  ReleaseFenceManager manager(dispatcher());
+
+  // Frame 1: completed GPU-composited frame.
+  zx::event frame1_render_finished = utils::CreateEvent();
+  bool frame1_callback_ran = false;
+  manager.OnGpuCompositedFrame(
+      /*frame_number*/ 1, utils::CopyZxHandle(frame1_render_finished), {}, {}, {},
+      [&frame1_callback_ran](scheduling::Timestamps) { frame1_callback_ran = true; });
+  frame1_render_finished.signal(0u, ZX_EVENT_SIGNALED);
+  RunLoopUntilIdle();
+  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+  EXPECT_TRUE(frame1_callback_ran);
+  EXPECT_FALSE(manager.HasInFlightGpuRender());
+
+  // Frame 2: reused GPU frame signals incoming release fences immediately without needing any
+  // render-finished fence signal or loop dispatch, keeps `HasInFlightGpuRender() == false`,
+  // stamps `render_done_time` at submission, lets Frame 3's release fences fire immediately with
+  // Frame 2's `render_done_time`, and invokes `frame_presented_callback` + signals
+  // `present_fences` on `OnVsync()`.
+  const zx::duration kFrame2TimeOffset = zx::nsec(150);
+  RunLoopFor(kFrame2TimeOffset);
+  const zx::time_monotonic kFrame2Time = Now();
+
+  std::vector<zx::event> release_fences = utils::CreateEventArray(2);
+  std::vector<zx::counter> release_counters = utils::CreateCounterArray(2);
+  std::vector<zx::counter> present_fences = utils::CreateCounterArray(1);
+  bool frame2_callback_ran = false;
+  scheduling::Timestamps frame2_timestamps{};
+  manager.OnReusedGpuFrame(
+      /*frame_number*/ 2, utils::CopyZxHandleVector(release_fences),
+      utils::CopyZxHandleVector(release_counters), utils::CopyZxHandleVector(present_fences),
+      [&frame2_callback_ran, &frame2_timestamps](scheduling::Timestamps timestamps) {
+        frame2_callback_ran = true;
+        frame2_timestamps = timestamps;
+      });
+
+  EXPECT_FALSE(manager.HasInFlightGpuRender());
+  for (auto& fence : release_fences) {
+    EXPECT_TRUE(utils::IsEventSignalled(fence, ZX_EVENT_SIGNALED));
+  }
+  for (auto& counter : release_counters) {
+    EXPECT_TRUE(utils::IsCounterSignalled(counter, ZX_COUNTER_SIGNALED));
+  }
+  EXPECT_FALSE(frame2_callback_ran);
+  EXPECT_FALSE(utils::IsCounterSignalled(present_fences[0], ZX_COUNTER_SIGNALED));
+
+  // Advance virtual time before Frame 3 so `Now()` differs from `kFrame2Time`, ensuring the
+  // counter timestamp below proves Frame 2 recorded `FrameType::kGpuComposition`.
+  RunLoopFor(zx::nsec(10));
+
+  // Frame 3 arrives before Frame 2's `OnVsync()`: because Frame 2 is a completed GPU frame,
+  // Frame 3's release fences/counters signal immediately with Frame 2's `render_done_time`.
+  zx::event frame3_render_finished = utils::CreateEvent();
+  std::vector<zx::event> frame3_release_fences = utils::CreateEventArray(1);
+  std::vector<zx::counter> frame3_release_counters = utils::CreateCounterArray(1);
+  manager.OnGpuCompositedFrame(/*frame_number*/ 3, utils::CopyZxHandle(frame3_render_finished),
+                               utils::CopyZxHandleVector(frame3_release_fences),
+                               utils::CopyZxHandleVector(frame3_release_counters), {},
+                               [](scheduling::Timestamps) {});
+  EXPECT_TRUE(utils::IsEventSignalled(frame3_release_fences[0], ZX_EVENT_SIGNALED));
+  EXPECT_TRUE(utils::IsCounterSignalled(frame3_release_counters[0], ZX_COUNTER_SIGNALED));
+  EXPECT_EQ(utils::ReadCounter(frame3_release_counters[0]), kFrame2Time.get());
+
+  const zx::time_monotonic kFrame2VsyncTime(200);
+  manager.OnVsync(/*frame_number*/ 2, kFrame2VsyncTime);
+  EXPECT_TRUE(frame2_callback_ran);
+  EXPECT_EQ(frame2_timestamps.render_done_time, kFrame2Time);
+  EXPECT_EQ(frame2_timestamps.actual_presentation_time, kFrame2VsyncTime);
+  EXPECT_TRUE(utils::IsCounterSignalled(present_fences[0], ZX_COUNTER_SIGNALED));
+  EXPECT_EQ(utils::ReadCounter(present_fences[0]), kFrame2VsyncTime.get());
+}
+
+TEST_F(ReleaseFenceManagerTest, ReusedGpuFramePreservesCallbackOrderWhenEarlierFrameUnvsynced) {
+  ReleaseFenceManager manager(dispatcher());
+
+  std::vector<uint64_t> callback_order;
+  zx::event frame1_render_finished = utils::CreateEvent();
+  manager.OnGpuCompositedFrame(
+      /*frame_number*/ 1, utils::CopyZxHandle(frame1_render_finished), {}, {}, {},
+      [&callback_order](scheduling::Timestamps) { callback_order.push_back(1); });
+  frame1_render_finished.signal(0u, ZX_EVENT_SIGNALED);
+  RunLoopUntilIdle();
+  ASSERT_FALSE(manager.HasInFlightGpuRender());
+
+  std::vector<zx::event> frame2_release_fences = utils::CreateEventArray(1);
+  manager.OnReusedGpuFrame(
+      /*frame_number*/ 2, utils::CopyZxHandleVector(frame2_release_fences), {}, {},
+      [&callback_order](scheduling::Timestamps) { callback_order.push_back(2); });
+
+  EXPECT_TRUE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
+  EXPECT_TRUE(callback_order.empty());
+
+  manager.OnVsync(/*frame_number*/ 2, zx::time_monotonic(200));
+  EXPECT_THAT(callback_order, testing::ElementsAre(1u, 2u));
+}
+
+TEST_F(ReleaseFenceManagerTest,
+       ReusedGpuFrameAfterDirectScanoutDefersReleaseFencesAndClearsDirectScanout) {
+  ReleaseFenceManager manager(dispatcher());
+
+  // Frame 1: direct scanout sets `direct_scanout_on_screen_ = true`.
+  manager.OnDirectScanoutFrame(/*frame_number*/ 1, {}, {}, {}, [](scheduling::Timestamps) {});
+  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+
+  // Frame 2: reused GPU frame after direct scanout must defer its release fences/counters until
+  // `OnVsync(2)` (since Frame 1's direct-scanout client buffer is still on screen until Frame 2
+  // swaps in) and clear `direct_scanout_on_screen_`.
+  std::vector<zx::event> frame2_release_fences = utils::CreateEventArray(1);
+  std::vector<zx::counter> frame2_release_counters = utils::CreateCounterArray(1);
+  manager.OnReusedGpuFrame(/*frame_number*/ 2, utils::CopyZxHandleVector(frame2_release_fences),
+                           utils::CopyZxHandleVector(frame2_release_counters), {},
+                           [](scheduling::Timestamps) {});
+  EXPECT_FALSE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
+  EXPECT_FALSE(utils::IsCounterSignalled(frame2_release_counters[0], ZX_COUNTER_SIGNALED));
+
+  // Frame 3: skipped frame after completed GPU Frame 2 signals immediately.
+  std::vector<zx::event> frame3_release_fences = utils::CreateEventArray(1);
+  manager.OnSkippedFrame(/*frame_number*/ 3, utils::CopyZxHandleVector(frame3_release_fences), {},
+                         {}, [](scheduling::Timestamps) {});
+  EXPECT_TRUE(utils::IsEventSignalled(frame3_release_fences[0], ZX_EVENT_SIGNALED));
+
+  // Frame 4: skipped frame after skipped Frame 3 must also signal immediately because
+  // `OnReusedGpuFrame(2)` cleared `direct_scanout_on_screen_`.
+  std::vector<zx::event> frame4_release_fences = utils::CreateEventArray(1);
+  std::vector<zx::counter> frame4_release_counters = utils::CreateCounterArray(1);
+  manager.OnSkippedFrame(/*frame_number*/ 4, utils::CopyZxHandleVector(frame4_release_fences),
+                         utils::CopyZxHandleVector(frame4_release_counters), {},
+                         [](scheduling::Timestamps) {});
+  EXPECT_TRUE(utils::IsEventSignalled(frame4_release_fences[0], ZX_EVENT_SIGNALED));
+  EXPECT_TRUE(utils::IsCounterSignalled(frame4_release_counters[0], ZX_COUNTER_SIGNALED));
+
+  // Frame 2's fences remain deferred until `OnVsync(2)`.
+  EXPECT_FALSE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
+  EXPECT_FALSE(utils::IsCounterSignalled(frame2_release_counters[0], ZX_COUNTER_SIGNALED));
+
+  const zx::time_monotonic kFrame2VsyncTime(250);
+  manager.OnVsync(/*frame_number*/ 2, kFrame2VsyncTime);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
+  EXPECT_TRUE(utils::IsCounterSignalled(frame2_release_counters[0], ZX_COUNTER_SIGNALED));
+  EXPECT_EQ(utils::ReadCounter(frame2_release_counters[0]), kFrame2VsyncTime.get());
 }
 
 }  // namespace flatland::test

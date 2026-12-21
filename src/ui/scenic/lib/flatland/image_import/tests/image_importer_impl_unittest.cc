@@ -6070,5 +6070,43 @@ TEST_F(ImageImporterImplTest, OplockOptInGpuOnlyOptsInRootOnly) {
   EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
 }
 
+TEST_F(ImageImporterImplTest, CollectionStoresAllocatedPixelFormat) {
+  ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kWhenFree;
+  CreateImporter(cfg);
+
+  for (const bool display_branch_succeeds : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "display_branch_succeeds=" << display_branch_succeeds);
+    const auto expected_state = display_branch_succeeds ? ImportedCollection::State::kDisplayCapable
+                                                        : ImportedCollection::State::kGpuOnly;
+
+    auto rgba_coll = RegisterCollection(CollectionSpec{
+        .display_branch_succeeds = display_branch_succeeds,
+        .pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8,
+    });
+    ASSERT_TRUE(rgba_coll.registered_ok);
+    auto rgba_img =
+        importer_->ImportImage(MakeMetadata(rgba_coll.id, /*vmo_index=*/0, 16, 16),
+                               ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    ASSERT_NE(rgba_img, nullptr);
+    RunLoopUntil([&] { return rgba_img->gpu_state() == ImportState::kReady; });
+    EXPECT_EQ(rgba_img->collection()->state(), expected_state);
+    EXPECT_FALSE(rgba_img->collection()->is_subsampled_yuv());
+
+    auto nv12_coll = RegisterCollection(CollectionSpec{
+        .display_branch_succeeds = display_branch_succeeds,
+        .pixel_format = fuchsia_images2::PixelFormat::kNv12,
+    });
+    ASSERT_TRUE(nv12_coll.registered_ok);
+    auto nv12_img =
+        importer_->ImportImage(MakeMetadata(nv12_coll.id, /*vmo_index=*/0, 16, 16),
+                               ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    ASSERT_NE(nv12_img, nullptr);
+    RunLoopUntil([&] { return nv12_img->gpu_state() == ImportState::kReady; });
+    EXPECT_EQ(nv12_img->collection()->state(), expected_state);
+    EXPECT_TRUE(nv12_img->collection()->is_subsampled_yuv());
+  }
+}
+
 }  // namespace
 }  // namespace flatland

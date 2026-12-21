@@ -500,5 +500,63 @@ TEST(ImportedImageTest, GpuErrorAndClaimGpuOmissionLog) {
   EXPECT_EQ(img->gpu_error(), std::nullopt);
 }
 
+TEST(ImportedCollectionTest, IsSubsampledYuvCoversStatesAndPixelFormats) {
+  auto collection = std::make_shared<ImportedCollection>(100);
+
+  // Unallocated / non-active states always report false.
+  EXPECT_EQ(collection->state(), ImportedCollection::State::kRegistered);
+  EXPECT_FALSE(collection->is_subsampled_yuv());
+
+  ImageImportTestPeer::SetCollectionState(*collection, ImportedCollection::State::kFailed);
+  EXPECT_FALSE(collection->is_subsampled_yuv());
+
+  constexpr ImportedCollection::State kAllocatedStates[] = {
+      ImportedCollection::State::kDisplayCapable,
+      ImportedCollection::State::kGpuOnly,
+  };
+  constexpr fuchsia_images2::PixelFormat kSubsampledYuvFormats[] = {
+      fuchsia_images2::PixelFormat::kI420, fuchsia_images2::PixelFormat::kM420,
+      fuchsia_images2::PixelFormat::kNv12, fuchsia_images2::PixelFormat::kYuy2,
+      fuchsia_images2::PixelFormat::kYv12, fuchsia_images2::PixelFormat::kP010,
+  };
+  constexpr fuchsia_images2::PixelFormat kNonSubsampledFormats[] = {
+      fuchsia_images2::PixelFormat::kR8G8B8A8,    fuchsia_images2::PixelFormat::kR8G8B8X8,
+      fuchsia_images2::PixelFormat::kB8G8R8A8,    fuchsia_images2::PixelFormat::kB8G8R8X8,
+      fuchsia_images2::PixelFormat::kB8G8R8,      fuchsia_images2::PixelFormat::kR8G8B8,
+      fuchsia_images2::PixelFormat::kR5G6B5,      fuchsia_images2::PixelFormat::kR3G3B2,
+      fuchsia_images2::PixelFormat::kR2G2B2X2,    fuchsia_images2::PixelFormat::kL8,
+      fuchsia_images2::PixelFormat::kR8,          fuchsia_images2::PixelFormat::kR8G8,
+      fuchsia_images2::PixelFormat::kA2R10G10B10, fuchsia_images2::PixelFormat::kA2B10G10R10,
+      fuchsia_images2::PixelFormat::kR16,
+  };
+
+  for (const auto state : kAllocatedStates) {
+    SCOPED_TRACE(::testing::Message() << "state=" << static_cast<uint32_t>(state));
+    for (const auto fmt : kSubsampledYuvFormats) {
+      SCOPED_TRACE(::testing::Message() << "yuv_fmt=" << static_cast<uint32_t>(fmt));
+      ImageImportTestPeer::SetCollectionState(
+          *collection, state, fuchsia_hardware_display_types::wire::kImageTilingTypeLinear,
+          /*per_buffer_bytes=*/4096, fmt);
+      EXPECT_TRUE(collection->is_subsampled_yuv());
+    }
+    for (const auto fmt : kNonSubsampledFormats) {
+      SCOPED_TRACE(::testing::Message() << "non_yuv_fmt=" << static_cast<uint32_t>(fmt));
+      ImageImportTestPeer::SetCollectionState(
+          *collection, state, fuchsia_hardware_display_types::wire::kImageTilingTypeLinear,
+          /*per_buffer_bytes=*/4096, fmt);
+      EXPECT_FALSE(collection->is_subsampled_yuv());
+    }
+  }
+
+  // Transitioning from an allocated YUV state to `kReleased` returns false.
+  ImageImportTestPeer::SetCollectionState(
+      *collection, ImportedCollection::State::kDisplayCapable,
+      fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, /*per_buffer_bytes=*/4096,
+      fuchsia_images2::PixelFormat::kNv12);
+  ASSERT_TRUE(collection->is_subsampled_yuv());
+  ImageImportTestPeer::SetCollectionState(*collection, ImportedCollection::State::kReleased);
+  EXPECT_FALSE(collection->is_subsampled_yuv());
+}
+
 }  // namespace
 }  // namespace flatland

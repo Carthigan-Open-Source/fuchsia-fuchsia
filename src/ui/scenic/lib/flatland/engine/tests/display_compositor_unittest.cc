@@ -25,6 +25,7 @@
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/clock.h>
+#include <lib/zx/counter.h>
 #include <lib/zx/time.h>
 
 #include <algorithm>
@@ -318,6 +319,18 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
     completion.Wait();
   }
 
+  // Issues a synchronous two-way FIDL call on the coordinator channel so that all preceding
+  // one-way calls (such as `SetLayerImage2`, `CommitConfig`, and `DiscardConfig`) are dequeued and
+  // dispatched on `mock_display_coordinator_` before registering subsequent `EXPECT_CALL`s.
+  void SyncCoordinatorChannel() {
+    EXPECT_CALL(*mock_display_coordinator_, GetLatestCommittedConfigStamp(_))
+        .WillOnce(testing::Invoke(
+            [](MockDisplayCoordinator::GetLatestCommittedConfigStampCompleter::Sync& completer) {
+              completer.Reply({.value = 1});
+            }));
+    ASSERT_TRUE(coordinator_proxy_->raw().sync()->GetLatestCommittedConfigStamp().ok());
+  }
+
   void PumpLoops() {
     for (int i = 0; i < 4; ++i) {
       FlushCoordinatorLoop();
@@ -415,6 +428,22 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
                              std::shared_ptr<const scheduling::VsyncTiming> vsync_timing) {
     display_compositor_->display_engine_data_map_.at(display_id).vsync_timing =
         std::move(vsync_timing);
+  }
+
+  uint32_t GetCurrVmo(display::DisplayId display_id) const {
+    return display_compositor_->display_engine_data_map_.at(display_id).curr_vmo;
+  }
+
+  std::vector<display::LayerId>& GetDisplayLayersForTest(display::DisplayId display_id) {
+    return display_compositor_->display_engine_data_map_.at(display_id).layers;
+  }
+
+  std::optional<display::WireConfigStamp> CallPerformGpuCompositionForTest(
+      uint64_t frame_number, zx::time_monotonic presentation_time,
+      std::span<const RenderData> render_data_list) {
+    return display_compositor_->PerformGpuComposition(
+        frame_number, /*trace_flow_id=*/0, presentation_time, render_data_list, {}, {}, {},
+        [](const scheduling::Timestamps&) {}, /*out_omitted_counts=*/nullptr);
   }
 
   // Registers and allocates a sysmem2 client collection through `image_importer_`. When
@@ -601,8 +630,10 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
   }
 
   // Expectations for the `DisplayCompositor` destructor after `AddDisplayWithExpectations()`.
-  void ExpectDisplayCleanup() {
-    for (uint64_t i = 1; i <= kMaxDisplayLayersCount + 1; ++i) {
+  void ExpectDisplayCleanup(uint32_t num_displays = 1) {
+    const uint64_t total_layers =
+        static_cast<uint64_t>(num_displays) * (kMaxDisplayLayersCount + 1);
+    for (uint64_t i = 1; i <= total_layers; ++i) {
       EXPECT_CALL(
           *mock_display_coordinator_,
           DestroyLayer(
@@ -611,6 +642,51 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
           .WillOnce(Return());
     }
     EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  }
+
+  struct SingleDisplayGpuDamageSetup {
+    display::DisplayId display_id{1};
+    glm::uvec2 resolution{1024, 768};
+    std::unique_ptr<display::Display> display;
+    std::vector<ImageMetadata> render_targets;
+    StubClientImage stub;
+    ResolvedLayer layer;
+    RenderData render_data;
+  };
+
+  std::unique_ptr<SingleDisplayGpuDamageSetup> CreateSingleDisplayGpuDamageSetup(
+      uint32_t vmo_count) {
+    auto setup = std::make_unique<SingleDisplayGpuDamageSetup>();
+    const DisplayInfo kDisplayInfo = {setup->resolution, {kPixelFormat}, kMaxDisplayLayersCount};
+    setup->display =
+        std::make_unique<display::Display>(setup->display_id.ToFidl(), setup->resolution.x,
+                                           setup->resolution.y, kMaxDisplayLayersCount);
+    AddDisplayWithExpectations(setup->display.get(), kDisplayInfo);
+
+    setup->render_targets.reserve(vmo_count);
+    for (uint32_t i = 0; i < vmo_count; ++i) {
+      ImageMetadata rt = {
+          .collection_id = allocation::GenerateUniqueBufferCollectionId(),
+          .identifier = allocation::GenerateUniqueImageId(),
+          .vmo_index = i,
+          .width = setup->resolution.x,
+          .height = setup->resolution.y,
+      };
+      AddSyntheticRenderTarget(setup->display_id, rt);
+      setup->render_targets.push_back(rt);
+    }
+
+    setup->stub = StubClientImage::MakeDisplayReady();
+    setup->layer = MakeImageLayer(setup->stub.image.get());
+    setup->layer.layer_handle = LayerHandle(1, 1);
+    std::get<ResolvedLayer::ImageContent>(setup->layer.content).content_serial = 1;
+    setup->render_data = {
+        .display_id = setup->display_id,
+        .layers = std::span<const ResolvedLayer>(&setup->layer, 1),
+    };
+
+    EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillRepeatedly(Return(false));
+    return setup;
   }
 
   uint64_t ReadImageImporterUintProperty(const std::string& name) {
@@ -3591,7 +3667,17 @@ TEST_F(DisplayCompositorTest, RenderTargetTilingType_ForwardsNormalAndProtectedT
 
   // 1. Unprotected GPU composition forwards `kNormalTilingType` to `SetLayerPrimaryConfig()`.
   EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(1).WillOnce(Return());
+  zx::event frame1_render_finished;
+  EXPECT_CALL(*renderer_, Render(_, _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&frame1_render_finished](const ImageMetadata&,
+                                                          std::span<const ResolvedLayer>,
+                                                          const Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        ASSERT_EQ(
+            render_args.release_fences[1].duplicate(ZX_RIGHT_SAME_RIGHTS, &frame1_render_finished),
+            ZX_OK);
+      }));
   EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(
       *mock_display_coordinator_,
@@ -3622,6 +3708,13 @@ TEST_F(DisplayCompositorTest, RenderTargetTilingType_ForwardsNormalAndProtectedT
                 [](const scheduling::Timestamps&) {},
                 DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
             DisplayCompositor::RenderFrameResult::kGpuComposition);
+  // Signal Frame 1's render-finished fence and drain the loop so `HasInFlightGpuRender()` is false
+  // before Frame 2. That ensures Frame 2's switch to `RequiresRenderInProtected() == true` with
+  // unchanged layers is what disables `SkipRender` and forces full-frame GPU composition.
+  ASSERT_TRUE(frame1_render_finished.is_valid());
+  EXPECT_EQ(frame1_render_finished.signal(0u, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+
   // `SetLayerImage2()` and `CommitConfig()` are one-way calls, so make a two-way call to ensure the
   // mock has handled frame 1's calls before frame 2's expectations are set.
   EXPECT_CALL(*mock_display_coordinator_, GetLatestCommittedConfigStamp(_))
@@ -3631,9 +3724,15 @@ TEST_F(DisplayCompositorTest, RenderTargetTilingType_ForwardsNormalAndProtectedT
           }));
   ASSERT_TRUE(coordinator_proxy_->raw().sync()->GetLatestCommittedConfigStamp().ok());
 
-  // 2. Protected GPU composition forwards `kProtectedTilingType` to `SetLayerPrimaryConfig()`.
+  // 2. Protected GPU composition forwards `kProtectedTilingType` to `SetLayerPrimaryConfig()` and
+  // forces a full-frame render (`damage_rects.empty()`, non-invalid `wait_event_id`).
   EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(true));
-  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*renderer_, Render(_, _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                   const Renderer::RenderArgs& render_args) {
+        EXPECT_TRUE(render_args.damage_rects.empty());
+      }));
   EXPECT_CALL(
       *mock_display_coordinator_,
       SetLayerPrimaryConfig(
@@ -3644,7 +3743,14 @@ TEST_F(DisplayCompositorTest, RenderTargetTilingType_ForwardsNormalAndProtectedT
           _))
       .Times(1)
       .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetLayerImage2(
+                  MatchRequestField(SetLayerImage2, wait_event_id,
+                                    testing::Field(&fuchsia_hardware_display::wire::EventId::value,
+                                                   testing::Ne(display::kInvalidEventId.value()))),
+                  _))
+      .Times(1)
+      .WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
       .Times(1)
       .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
@@ -4338,12 +4444,27 @@ TEST_F(DisplayCompositorTest, OmittedLayerTracking_RecordsGpuOmissionsAndRecover
 TEST_F(DisplayCompositorTest, OmittedLayerTracking_AccumulatesCountsAcrossMultipleRenderPasses) {
   RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
 
-  const display::DisplayId kDisplayId(1);
+  const display::DisplayId kDisplayId1(1);
+  const display::DisplayId kDisplayId2(2);
   const glm::uvec2 kResolution(1024, 768);
   const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
+  display::Display display1({kDisplayId1.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+  display::Display display2({kDisplayId2.ToFidl()}, kResolution.x, kResolution.y,
+                            kMaxDisplayLayersCount);
+  AddDisplayWithExpectations(&display1, kDisplayInfo);
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(kMaxDisplayLayersCount + 1)
+      .WillRepeatedly(testing::Invoke(
+          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                     request,
+                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_));
+  display_compositor_->AddDisplay(&display2, kDisplayInfo, /*num_vmos=*/0,
+                                  /*out_buffer_collection=*/nullptr);
 
   const ImageMetadata render_target1 = {
       .collection_id = allocation::GenerateUniqueBufferCollectionId(),
@@ -4355,12 +4476,12 @@ TEST_F(DisplayCompositorTest, OmittedLayerTracking_AccumulatesCountsAcrossMultip
   const ImageMetadata render_target2 = {
       .collection_id = allocation::GenerateUniqueBufferCollectionId(),
       .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 1,
+      .vmo_index = 0,
       .width = kResolution.x,
       .height = kResolution.y,
   };
-  AddSyntheticRenderTarget(kDisplayId, render_target1);
-  AddSyntheticRenderTarget(kDisplayId, render_target2);
+  AddSyntheticRenderTarget(kDisplayId1, render_target1);
+  AddSyntheticRenderTarget(kDisplayId2, render_target2);
 
   EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).Times(2).WillRepeatedly(Return(false));
   EXPECT_CALL(*renderer_, Render(render_target1, _, _))
@@ -4379,14 +4500,18 @@ TEST_F(DisplayCompositorTest, OmittedLayerTracking_AccumulatesCountsAcrossMultip
         (*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
             OmittedLayerReason::kGpuImportFailed)] += 3;
       }));
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _))
+      .Times(2)
+      .WillRepeatedly(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _))
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(2).WillRepeatedly(Return());
   EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
       .Times(1)
       .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
@@ -4394,12 +4519,9 @@ TEST_F(DisplayCompositorTest, OmittedLayerTracking_AccumulatesCountsAcrossMultip
       }));
   EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
 
-  // `CoordinatorProxy` enforces a single display ID; two `RenderData` entries for `kDisplayId`
-  // drive two `PerformGpuComposition()` loop iterations against `render_target1` and
-  // `render_target2`, exercising `out_omitted_counts` summation across passes.
   std::array<RenderData, 2> render_data_list = {{
-      {.display_id = kDisplayId, .layers = {}},
-      {.display_id = kDisplayId, .layers = {}},
+      {.display_id = kDisplayId1, .layers = {}},
+      {.display_id = kDisplayId2, .layers = {}},
   }};
   EXPECT_EQ(display_compositor_->RenderFrame(
                 1, zx::time_monotonic(1), render_data_list, {}, {}, {},
@@ -4412,8 +4534,9 @@ TEST_F(DisplayCompositorTest, OmittedLayerTracking_AccumulatesCountsAcrossMultip
   EXPECT_EQ(tracker.RecentOmittedLayers(OmittedLayerReason::kGpuImportFailed), 5u);
   EXPECT_EQ(tracker.TotalOmittedLayers(OmittedLayerReason::kGpuImportFailed), 5u);
 
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
+  ClearSyntheticRenderTargets(kDisplayId1);
+  ClearSyntheticRenderTargets(kDisplayId2);
+  ExpectDisplayCleanup(/*num_displays=*/2);
 }
 
 TEST_F(DisplayCompositorTest, RenderFrame_ForceGpuCompositionReportsGpuForced) {
@@ -4497,28 +4620,51 @@ TEST_F(DisplayCompositorTest, RenderFrame_FrameCounterOverlayReportsGpuForced) {
       .layers = std::span<const ResolvedLayer>(&layer, 1),
   };
 
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillRepeatedly(Return(false));
+  EXPECT_CALL(*renderer_, Render(render_target, _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                   const Renderer::RenderArgs& render_args) {
+        EXPECT_TRUE(render_args.damage_rects.empty());
+        EXPECT_EQ(render_args.display_frame_number, 1u);
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        render_args.release_fences[1].signal(0, ZX_EVENT_SIGNALED);
+      }));
   EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
       .Times(1)
       .WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(2).WillRepeatedly(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
       .Times(1)
       .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
         completer.Reply(display::WireConfigResult::kOk);
       }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(2).WillRepeatedly(Return());
 
   EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
                                              std::span<const RenderData>(&render_data, 1), {}, {},
                                              {}, [](const scheduling::Timestamps&) {}),
             DisplayCompositor::RenderFrameResult::kGpuComposition);
   EXPECT_EQ(ReadImageImporterUintProperty("frames_gpu_forced"), 1u);
+  PumpLoops();
+
+  // Frame 2: identical scene with debug overlay active must still render full-frame (not skip).
+  EXPECT_CALL(*renderer_, Render(render_target, _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                   const Renderer::RenderArgs& render_args) {
+        EXPECT_TRUE(render_args.damage_rects.empty());
+        EXPECT_EQ(render_args.display_frame_number, 2u);
+      }));
+  EXPECT_EQ(display_compositor_->RenderFrame(2, zx::time_monotonic(2),
+                                             std::span<const RenderData>(&render_data, 1), {}, {},
+                                             {}, [](const scheduling::Timestamps&) {}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  EXPECT_EQ(ReadImageImporterUintProperty("frames_gpu_forced"), 2u);
 
   ClearSyntheticRenderTargets(kDisplayId);
   ExpectDisplayCleanup();
@@ -6462,6 +6608,1020 @@ TEST_F(DisplayCompositorTest, EngineRemoveDisplayMidFlightAndReAddGenerationGuar
     destroyed.Signal();
   });
   destroyed.Wait();
+}
+
+TEST_F(DisplayCompositorTest, GpuCompositionForwardsPartialDamageRects) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/1);
+  auto& img = std::get<ResolvedLayer::ImageContent>(setup->layer.content);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(2).WillRepeatedly(Return());
+
+  // Frame 1: uninitialized render target receives full damage (empty `damage_rects`).
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                   const Renderer::RenderArgs& render_args) {
+        EXPECT_TRUE(render_args.damage_rects.empty());
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        render_args.release_fences[1].signal(0, ZX_EVENT_SIGNALED);
+      }));
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  RunLoopUntilIdle();
+
+  // Frame 2: increment `content_serial` by 1 with a partial sub-rect hint; `Render()` must
+  // receive the mapped display-space damage rect.
+  const std::array<types::Rectangle, 1> kHintDamage = {
+      types::Rectangle({.x = 10, .y = 20, .width = 30, .height = 40})};
+  img.content_serial = 2;
+  img.hint_damage_rects = kHintDamage;
+
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&kHintDamage](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                               const Renderer::RenderArgs& render_args) {
+        EXPECT_THAT(render_args.damage_rects, testing::ElementsAre(kHintDamage[0]));
+      }));
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  SyncCoordinatorChannel();
+
+  ClearSyntheticRenderTargets(setup->display_id);
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, GpuCompositionSkipsZeroDamageFrameSafely) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/2);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(2).WillRepeatedly(Return());
+
+  // Frame 1: renders into `render_targets[0]` with non-invalid wait event ID `1`, then signals its
+  // render-finished fence so no GPU render remains in flight.
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                   const Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        render_args.release_fences[1].signal(0, ZX_EVENT_SIGNALED);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&rt0 = setup->render_targets[0]](
+              fuchsia_hardware_display::wire::CoordinatorSetLayerImage2Request* request,
+              MockDisplayCoordinator::SetLayerImage2Completer::Sync&) {
+            EXPECT_EQ(request->image_id.value, rt0.identifier.value());
+            EXPECT_EQ(request->wait_event_id.value, display::EventId(1).value());
+          }));
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  // Drain `ReleaseFenceManager::OnRenderFinished()` and flush Frame 1's `SetLayerImage2()`.
+  RunLoopUntilIdle();
+  SyncCoordinatorChannel();
+  EXPECT_EQ(GetCurrVmo(setup->display_id), 1u);
+
+  // Frame 2: identical zero-damage scene skips `Render()`, reuses `render_targets[0]` with
+  // `kInvalidEventId`, keeps `curr_vmo == 1`, signals incoming release fences and release counters
+  // immediately via `OnReusedGpuFrame()`, and defers `present_fences` and the
+  // `FramePresentedCallback` until `SendOnVsyncEvent()`.
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&rt0 = setup->render_targets[0]](
+              fuchsia_hardware_display::wire::CoordinatorSetLayerImage2Request* request,
+              MockDisplayCoordinator::SetLayerImage2Completer::Sync&) {
+            EXPECT_EQ(request->image_id.value, rt0.identifier.value());
+            EXPECT_EQ(request->wait_event_id.value, display::kInvalidEventId.value());
+          }));
+  std::vector<zx::event> frame2_release_fences = utils::CreateEventArray(1);
+  std::vector<zx::counter> frame2_release_counters = utils::CreateCounterArray(1);
+  std::vector<zx::counter> frame2_present_fences = utils::CreateCounterArray(1);
+  bool frame2_presented = false;
+  scheduling::Timestamps frame2_timestamps;
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), std::span<const RenderData>(&setup->render_data, 1),
+                utils::CopyZxHandleVector(frame2_release_fences),
+                utils::CopyZxHandleVector(frame2_release_counters),
+                utils::CopyZxHandleVector(frame2_present_fences),
+                [&frame2_presented, &frame2_timestamps](const scheduling::Timestamps& timestamps) {
+                  frame2_presented = true;
+                  frame2_timestamps = timestamps;
+                },
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  EXPECT_EQ(GetCurrVmo(setup->display_id), 1u);
+  EXPECT_TRUE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
+  EXPECT_TRUE(utils::IsCounterSignalled(frame2_release_counters[0], ZX_COUNTER_SIGNALED));
+  EXPECT_FALSE(utils::IsCounterSignalled(frame2_present_fences[0], ZX_COUNTER_SIGNALED));
+  EXPECT_FALSE(frame2_presented);
+  SyncCoordinatorChannel();
+
+  // Frame 1's vsync must not signal Frame 2's present fence or callback yet.
+  SendOnVsyncEvent(display::WireConfigStamp(1));
+  EXPECT_FALSE(utils::IsCounterSignalled(frame2_present_fences[0], ZX_COUNTER_SIGNALED));
+  EXPECT_FALSE(frame2_presented);
+
+  // Frame 2's vsync signals `present_fences` and invokes `FramePresentedCallback`.
+  constexpr zx::time_monotonic kFrame2VsyncTime(200);
+  SendOnVsyncEventAt(setup->display_id, display::WireConfigStamp(2), kFrame2VsyncTime);
+  EXPECT_TRUE(utils::IsCounterSignalled(frame2_present_fences[0], ZX_COUNTER_SIGNALED));
+  EXPECT_EQ(utils::ReadCounter(frame2_present_fences[0]), kFrame2VsyncTime.get());
+  EXPECT_TRUE(frame2_presented);
+  EXPECT_EQ(frame2_timestamps.actual_presentation_time, kFrame2VsyncTime);
+
+  ClearSyntheticRenderTargets(setup->display_id);
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, GpuCompositionDoesNotSkipWhilePriorGpuRenderInFlight) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/2);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(2).WillRepeatedly(Return());
+
+  // Frame 1: renders into `render_targets[0]` without signaling its render-finished fence.
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&rt0 = setup->render_targets[0]](
+              fuchsia_hardware_display::wire::CoordinatorSetLayerImage2Request* request,
+              MockDisplayCoordinator::SetLayerImage2Completer::Sync&) {
+            EXPECT_EQ(request->image_id.value, rt0.identifier.value());
+            EXPECT_EQ(request->wait_event_id.value, display::EventId(1).value());
+          }));
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  SyncCoordinatorChannel();
+
+  // Frame 2: identical zero-damage scene must NOT skip while Frame 1's GPU render is still in
+  // flight; it renders into `render_targets[1]` with non-invalid wait event ID `2`.
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[1], _, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&rt1 = setup->render_targets[1]](
+              fuchsia_hardware_display::wire::CoordinatorSetLayerImage2Request* request,
+              MockDisplayCoordinator::SetLayerImage2Completer::Sync&) {
+            EXPECT_EQ(request->image_id.value, rt1.identifier.value());
+            EXPECT_EQ(request->wait_event_id.value, display::EventId(2).value());
+          }));
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  SyncCoordinatorChannel();
+
+  ClearSyntheticRenderTargets(setup->display_id);
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, GpuCompositionZeroDamageWhileInFlightPreservesReleaseFences) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/2);
+  auto& img = std::get<ResolvedLayer::ImageContent>(setup->layer.content);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(3).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(3).WillRepeatedly(Return());
+
+  // 1. Frame 1 renders on GPU; capture its render-finished fence and leave it unsignaled.
+  zx::event frame1_render_finished;
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&frame1_render_finished](const ImageMetadata&,
+                                                          std::span<const ResolvedLayer>,
+                                                          const Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        frame1_render_finished = utils::CopyZxHandle(render_args.release_fences[1]);
+      }));
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+
+  // 2. Frame 2 has identical zero-damage scene; must render rather than skipping.
+  zx::event frame2_render_finished;
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[1], _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&frame2_render_finished](const ImageMetadata&,
+                                                          std::span<const ResolvedLayer>,
+                                                          const Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        frame2_render_finished = utils::CopyZxHandle(render_args.release_fences[1]);
+      }));
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+
+  // 3. Frame 3 updates content with client release fences; they must remain unsignaled while
+  //    earlier GPU renders are still in flight.
+  img.content_serial = 2;
+  std::vector<zx::event> frame3_release_fences = utils::CreateEventArray(1);
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                3, zx::time_monotonic(3), std::span<const RenderData>(&setup->render_data, 1),
+                utils::CopyZxHandleVector(frame3_release_fences), {}, {},
+                [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  RunLoopUntilIdle();
+
+  EXPECT_FALSE(utils::IsEventSignalled(frame3_release_fences[0], ZX_EVENT_SIGNALED));
+
+  // 4. Signal Frame 1 and Frame 2 render-finished fences; Frame 3's release fences now fire.
+  ASSERT_EQ(frame1_render_finished.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+  ASSERT_EQ(frame2_render_finished.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(utils::IsEventSignalled(frame3_release_fences[0], ZX_EVENT_SIGNALED));
+  SyncCoordinatorChannel();
+
+  ClearSyntheticRenderTargets(setup->display_id);
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest,
+       GpuCompositionResetsDamageAfterOmittedLayersD2DColorConversionAndPowerOff) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/1);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayColorConversion(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillRepeatedly(
+          testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+            completer.Reply(display::WireConfigResult::kOk);
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).WillRepeatedly(Return());
+
+  uint64_t frame_num = 1;
+  auto expect_full_damage_gpu_frame = [&](const char* label, bool omit_layer = false) {
+    SCOPED_TRACE(label);
+    EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _))
+        .Times(1)
+        .WillOnce(testing::Invoke([omit_layer](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                               const Renderer::RenderArgs& render_args) {
+          EXPECT_TRUE(render_args.damage_rects.empty());
+          if (omit_layer) {
+            ASSERT_NE(render_args.omitted_layer_counts, nullptr);
+            (*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
+                OmittedLayerReason::kGpuImportFailed)] += 1;
+          }
+          ASSERT_EQ(render_args.release_fences.size(), 2u);
+          render_args.release_fences[1].signal(0, ZX_EVENT_SIGNALED);
+        }));
+    const uint64_t next_frame = frame_num++;
+    EXPECT_EQ(display_compositor_->RenderFrame(
+                  next_frame, zx::time_monotonic(static_cast<zx_time_t>(next_frame)),
+                  std::span<const RenderData>(&setup->render_data, 1), {}, {}, {},
+                  [](const scheduling::Timestamps&) {},
+                  DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+              DisplayCompositor::RenderFrameResult::kGpuComposition);
+    RunLoopUntilIdle();
+  };
+
+  // (a) Omitted layers in Frame 1 invalidate damage state so identical Frame 2 renders full damage
+  //     instead of skipping.
+  expect_full_damage_gpu_frame("omitted_layer_frame1", /*omit_layer=*/true);
+  expect_full_damage_gpu_frame("post_omitted_layer_frame2", /*omit_layer=*/false);
+
+  // (b) Intervening direct-to-display frame resets damage state so identical GPU Frame 4 renders
+  //     full damage instead of skipping.
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+  const uint64_t d2d_frame = frame_num++;
+  EXPECT_EQ(display_compositor_->RenderFrame(d2d_frame,
+                                             zx::time_monotonic(static_cast<zx_time_t>(d2d_frame)),
+                                             std::span<const RenderData>(&setup->render_data, 1),
+                                             {}, {}, {}, [](const scheduling::Timestamps&) {}),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+  expect_full_damage_gpu_frame("post_d2d", /*omit_layer=*/false);
+
+  // (c) `SetColorConversionValues()` while color conversion is active bumps
+  //     `color_conversion_version_` so the next identical GPU frame renders full damage.
+  EXPECT_CALL(*renderer_, SetColorConversionValues(_, _, _)).Times(2).WillRepeatedly(Return());
+  display_compositor_->SetColorConversionValues({1, 0, 0, 0, 1, 0, 0, 0, 1}, {0.1f, 0.f, 0.f},
+                                                {0.f, 0.f, 0.f});
+  expect_full_damage_gpu_frame("color_conversion_enable", /*omit_layer=*/false);
+  display_compositor_->SetColorConversionValues({1, 0, 0, 0, 1, 0, 0, 0, 1}, {0.2f, 0.f, 0.f},
+                                                {0.f, 0.f, 0.f});
+  expect_full_damage_gpu_frame("color_conversion_update", /*omit_layer=*/false);
+
+  // (d) `SetDisplayPowerMode(kOff)` resets damage state so after `kOn`, an identical GPU frame
+  //     renders full damage instead of skipping.
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOff, ZX_OK);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                setup->display_id, fuchsia_hardware_display_types::PowerMode::kOff),
+            ZX_OK);
+  ExpectSetDisplayPowerMode(fuchsia_hardware_display_types::PowerMode::kOn, ZX_OK);
+  EXPECT_EQ(display_compositor_->SetDisplayPowerMode(
+                setup->display_id, fuchsia_hardware_display_types::PowerMode::kOn),
+            ZX_OK);
+  expect_full_damage_gpu_frame("post_power_off", /*omit_layer=*/false);
+
+  SyncCoordinatorChannel();
+  ClearSyntheticRenderTargets(setup->display_id);
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, GpuCompositionResetsDamageTrackerOnApplyConfigFailure) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/1);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).WillRepeatedly(Return());
+
+  // Frame 1: GPU `Render()` runs, then `CheckConfig()` fails inside `ValidateDraftLayout()`
+  // (which calls `DiscardConfig()` and caches `false` without committing `SetLayerImage2()`).
+  // `PerformGpuComposition()` must reset `damage_tracker` so Frame 2 cannot skip rendering and
+  // reuse the target with `kInvalidEventId`.
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kInvalidConfig);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kFailure);
+  SyncCoordinatorChannel();
+
+  // Clear the cached `kInvalidConfig` result so Frame 2 re-validates the identical layout.
+  coordinator_proxy_->ClearCheckConfigCacheForTesting();
+
+  // Frame 2: identical scene must re-render full damage with a valid wait event ID.
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                   const Renderer::RenderArgs& render_args) {
+        EXPECT_TRUE(render_args.damage_rects.empty());
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&rt0 = setup->render_targets[0]](
+              fuchsia_hardware_display::wire::CoordinatorSetLayerImage2Request* request,
+              MockDisplayCoordinator::SetLayerImage2Completer::Sync&) {
+            EXPECT_EQ(request->image_id.value, rt0.identifier.value());
+            EXPECT_NE(request->wait_event_id.value, display::kInvalidEventId.value());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  SyncCoordinatorChannel();
+
+  ClearSyntheticRenderTargets(setup->display_id);
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, RenderFrame_ForcedGpuWithEmptyRenderDataListFails) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/1);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+
+  // Frame 1 leaves its render-finished fence unsignaled so `HasInFlightGpuRender()` is true.
+  EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, zx::time_monotonic(1), std::span<const RenderData>(&setup->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+
+  // Frame 2 with empty `render_data_list` must fail cleanly without tripping `FX_DCHECK`.
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                2, zx::time_monotonic(2), std::span<const RenderData>(), {}, {}, {},
+                [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kFailure);
+  SyncCoordinatorChannel();
+
+  ClearSyntheticRenderTargets(setup->display_id);
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, GpuCompositionResetsPreparedTrackersOnSecondDisplayFailure) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup1 = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/1);
+
+  // Add Display 2 with zero VMOs (`vmo_count == 0`).
+  const display::DisplayId kDisplayId2(2);
+  const DisplayInfo kDisplayInfo2 = {setup1->resolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display2({kDisplayId2.ToFidl()}, setup1->resolution.x, setup1->resolution.y,
+                            kMaxDisplayLayersCount);
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(kMaxDisplayLayersCount + 1)
+      .WillRepeatedly(testing::Invoke(
+          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                     request,
+                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_));
+  display_compositor_->AddDisplay(&display2, kDisplayInfo2, /*num_vmos=*/0,
+                                  /*out_buffer_collection=*/nullptr);
+
+  const RenderData render_data2 = {
+      .display_id = kDisplayId2,
+      .layers = std::span<const ResolvedLayer>(&setup1->layer, 1),
+  };
+  const std::array<RenderData, 2> both_displays = {setup1->render_data, render_data2};
+
+  auto render_display1_expecting_full_damage = [&](uint64_t frame_num, bool first_commit) {
+    zx::event render_finished;
+    EXPECT_CALL(*renderer_, Render(setup1->render_targets[0], _, _))
+        .Times(1)
+        .WillOnce(testing::Invoke([&render_finished](const ImageMetadata&,
+                                                     std::span<const ResolvedLayer>,
+                                                     const Renderer::RenderArgs& render_args) {
+          EXPECT_TRUE(render_args.damage_rects.empty());
+          ASSERT_EQ(render_args.release_fences.size(), 2u);
+          ASSERT_EQ(render_args.release_fences[1].duplicate(ZX_RIGHT_SAME_RIGHTS, &render_finished),
+                    ZX_OK);
+        }));
+    if (first_commit) {
+      EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _))
+          .Times(1)
+          .WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+          .Times(1)
+          .WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _))
+          .Times(1)
+          .WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+          .Times(1)
+          .WillOnce(
+              testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+                completer.Reply(display::WireConfigResult::kOk);
+              }));
+    }
+    EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+    EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+    EXPECT_EQ(display_compositor_->RenderFrame(
+                  frame_num, zx::time_monotonic(frame_num),
+                  std::span<const RenderData>(&setup1->render_data, 1), {}, {}, {},
+                  [](const scheduling::Timestamps&) {},
+                  DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+              DisplayCompositor::RenderFrameResult::kGpuComposition);
+    ASSERT_TRUE(render_finished.is_valid());
+    EXPECT_EQ(render_finished.signal(0u, ZX_EVENT_SIGNALED), ZX_OK);
+    RunLoopUntilIdle();
+    SyncCoordinatorChannel();
+  };
+
+  // Frame 1: Complete a baseline GPU frame on Display 1 so its damage tracker is initialized.
+  ASSERT_NO_FATAL_FAILURE(render_display1_expecting_full_damage(1, /*first_commit=*/true));
+
+  // Case 1 (`vmo_count == 0` abort): Apply a partial-damage update on Display 1 while Display 2
+  // aborts in Pass 1. Repeating the same update on Frame 2 must emit full damage (empty
+  // `damage_rects`), proving `reset_prepared_trackers()` reset Display 1's tracker even in NDEBUG.
+  const std::array<types::Rectangle, 1> kSubHint = {
+      types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+  };
+  auto& img = std::get<ResolvedLayer::ImageContent>(setup1->layer.content);
+  img.content_serial = 2;
+  img.hint_damage_rects = kSubHint;
+
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+  EXPECT_EQ(CallPerformGpuCompositionForTest(2, zx::time_monotonic(2), both_displays),
+            std::nullopt);
+
+  ASSERT_NO_FATAL_FAILURE(render_display1_expecting_full_damage(2, /*first_commit=*/false));
+
+  // Case 2 (`vmo_count > 0` and `layers.empty()` abort): Give Display 2 a render target and empty
+  // its hardware layers. Display 1 prepares a partial-damage update, Display 2 aborts on
+  // `layers.empty()`, and Frame 3 repeating that update on Display 1 must again render full damage.
+  const ImageMetadata display2_rt = {
+      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = setup1->resolution.x,
+      .height = setup1->resolution.y,
+  };
+  AddSyntheticRenderTarget(kDisplayId2, display2_rt);
+  auto saved_display2_layers = std::move(GetDisplayLayersForTest(kDisplayId2));
+  GetDisplayLayersForTest(kDisplayId2).clear();
+
+  img.content_serial = 3;
+  img.hint_damage_rects = kSubHint;
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+  EXPECT_EQ(CallPerformGpuCompositionForTest(3, zx::time_monotonic(3), both_displays),
+            std::nullopt);
+
+  GetDisplayLayersForTest(kDisplayId2) = std::move(saved_display2_layers);
+  ClearSyntheticRenderTargets(kDisplayId2);
+
+  ASSERT_NO_FATAL_FAILURE(render_display1_expecting_full_damage(3, /*first_commit=*/false));
+
+  // Case 3 (`SkipRender` preservation across abort): Display 1 has zero damage (prepares
+  // `SkipRender` in Pass 1) while Display 2 aborts on `vmo_count == 0`. `reset_prepared_trackers()`
+  // must leave Display 1's tracker intact so Frame 4 still returns `SkipRender`.
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+  EXPECT_EQ(CallPerformGpuCompositionForTest(4, zx::time_monotonic(4), both_displays),
+            std::nullopt);
+
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetLayerImage2(
+                  MatchRequestField(SetLayerImage2, wait_event_id,
+                                    testing::Field(&fuchsia_hardware_display::wire::EventId::value,
+                                                   Eq(display::kInvalidEventId.value()))),
+                  _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                4, zx::time_monotonic(4), std::span<const RenderData>(&setup1->render_data, 1), {},
+                {}, {}, [](const scheduling::Timestamps&) {},
+                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+  SyncCoordinatorChannel();
+
+  ClearSyntheticRenderTargets(setup1->display_id);
+  ExpectDisplayCleanup(/*num_displays=*/2);
+}
+
+TEST_F(DisplayCompositorTest, TwoDisplaysMixedRenderAndSkipAttachRenderFinishedFence) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup1 = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/1);
+
+  const display::DisplayId kDisplayId2(2);
+  const DisplayInfo kDisplayInfo2 = {setup1->resolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display2({kDisplayId2.ToFidl()}, setup1->resolution.x, setup1->resolution.y,
+                            kMaxDisplayLayersCount);
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(kMaxDisplayLayersCount + 1)
+      .WillRepeatedly(testing::Invoke(
+          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                     request,
+                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_));
+  display_compositor_->AddDisplay(&display2, kDisplayInfo2, /*num_vmos=*/0,
+                                  /*out_buffer_collection=*/nullptr);
+
+  const ImageMetadata render_target2 = {
+      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = setup1->resolution.x,
+      .height = setup1->resolution.y,
+  };
+  AddSyntheticRenderTarget(kDisplayId2, render_target2);
+
+  auto stub2 = StubClientImage::MakeDisplayReady();
+  ResolvedLayer layer2 = MakeImageLayer(stub2.image.get());
+  layer2.layer_handle = LayerHandle(2, 1);
+  std::get<ResolvedLayer::ImageContent>(layer2.content).content_serial = 1;
+  const RenderData render_data2 = {
+      .display_id = kDisplayId2,
+      .layers = std::span<const ResolvedLayer>(&layer2, 1),
+  };
+  const std::array<RenderData, 2> both_displays = {setup1->render_data, render_data2};
+
+  const display::WireLayerId d0_layer_id = GetDisplayLayersForTest(setup1->display_id)[0].ToFidl();
+  const display::WireLayerId d1_layer_id = GetDisplayLayersForTest(kDisplayId2)[0].ToFidl();
+
+  // Frame 1: Both displays render full-frame; `render_finished_fence` attaches to display 1 (the
+  // last rendered display).
+  zx::event frame1_render_finished;
+  EXPECT_CALL(*renderer_, Render(setup1->render_targets[0], _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                   const Renderer::RenderArgs& render_args) {
+        EXPECT_EQ(render_args.release_fences.size(), 1u);
+      }));
+  EXPECT_CALL(*renderer_, Render(render_target2, _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&frame1_render_finished](const ImageMetadata&,
+                                                          std::span<const ResolvedLayer>,
+                                                          const Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        ASSERT_EQ(
+            render_args.release_fences[1].duplicate(ZX_RIGHT_SAME_RIGHTS, &frame1_render_finished),
+            ZX_OK);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _))
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _))
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(
+      display_compositor_->RenderFrame(
+          1, zx::time_monotonic(1), both_displays, {}, {}, {}, [](const scheduling::Timestamps&) {},
+          DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+      DisplayCompositor::RenderFrameResult::kGpuComposition);
+  ASSERT_TRUE(frame1_render_finished.is_valid());
+  EXPECT_EQ(frame1_render_finished.signal(0u, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  SyncCoordinatorChannel();
+
+  // Frame 2: Display 0 renders (partial damage) while Display 1 skips. `render_finished_fence`
+  // must attach to Display 0 (`last_rendered_display_index == 0`), and Display 1 must receive
+  // `kInvalidEventId`.
+  const std::array<types::Rectangle, 1> kSubHint = {
+      types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+  };
+  auto& img0 = std::get<ResolvedLayer::ImageContent>(setup1->layer.content);
+  img0.content_serial = 2;
+  img0.hint_damage_rects = kSubHint;
+
+  zx::event frame2_render_finished;
+  EXPECT_CALL(*renderer_, Render(setup1->render_targets[0], _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&frame2_render_finished](const ImageMetadata&,
+                                                          std::span<const ResolvedLayer>,
+                                                          const Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        EXPECT_THAT(
+            render_args.damage_rects,
+            testing::ElementsAre(types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20})));
+        ASSERT_EQ(
+            render_args.release_fences[1].duplicate(ZX_RIGHT_SAME_RIGHTS, &frame2_render_finished),
+            ZX_OK);
+      }));
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      SetLayerImage2(
+          testing::AllOf(
+              MatchRequestField(SetLayerImage2, layer_id, Eq(d0_layer_id)),
+              MatchRequestField(SetLayerImage2, wait_event_id,
+                                testing::Field(&fuchsia_hardware_display::wire::EventId::value,
+                                               testing::Ne(display::kInvalidEventId.value())))),
+          _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetLayerImage2(
+                  testing::AllOf(MatchRequestField(SetLayerImage2, layer_id, Eq(d1_layer_id)),
+                                 MatchRequestField(
+                                     SetLayerImage2, wait_event_id,
+                                     testing::Field(&fuchsia_hardware_display::wire::EventId::value,
+                                                    Eq(display::kInvalidEventId.value())))),
+                  _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(
+      display_compositor_->RenderFrame(
+          2, zx::time_monotonic(2), both_displays, {}, {}, {}, [](const scheduling::Timestamps&) {},
+          DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+      DisplayCompositor::RenderFrameResult::kGpuComposition);
+  ASSERT_TRUE(frame2_render_finished.is_valid());
+  SyncCoordinatorChannel();
+
+  // Frame 3 arrives while Frame 2's `render_finished_fence` is unsignaled: Frame 3's release
+  // fences must remain unsignaled until Frame 2's `render_finished_fence` signals (proving
+  // `render_finished_fence` was attached to Display 0 rather than dropped on skipped Display 1).
+  std::vector<zx::event> frame3_release_fences = utils::CreateEventArray(1);
+  zx::event frame3_render_finished;
+  EXPECT_CALL(*renderer_, Render(setup1->render_targets[0], _, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*renderer_, Render(render_target2, _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&frame3_render_finished](const ImageMetadata&,
+                                                          std::span<const ResolvedLayer>,
+                                                          const Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        ASSERT_EQ(
+            render_args.release_fences[1].duplicate(ZX_RIGHT_SAME_RIGHTS, &frame3_render_finished),
+            ZX_OK);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(2).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(
+      display_compositor_->RenderFrame(
+          3, zx::time_monotonic(3), both_displays, utils::CopyZxHandleVector(frame3_release_fences),
+          {}, {}, [](const scheduling::Timestamps&) {},
+          DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+      DisplayCompositor::RenderFrameResult::kGpuComposition);
+  RunLoopUntilIdle();
+  EXPECT_FALSE(utils::IsEventSignalled(frame3_release_fences[0], ZX_EVENT_SIGNALED));
+
+  EXPECT_EQ(frame2_render_finished.signal(0u, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(utils::IsEventSignalled(frame3_release_fences[0], ZX_EVENT_SIGNALED));
+
+  ASSERT_TRUE(frame3_render_finished.is_valid());
+  EXPECT_EQ(frame3_render_finished.signal(0u, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  SyncCoordinatorChannel();
+
+  // Frame 4: Display 0 skips while Display 1 renders (`render_finished_fence` attaches to Display
+  // 1 and Display 0 receives `kInvalidEventId`).
+  auto& img1 = std::get<ResolvedLayer::ImageContent>(layer2.content);
+  img1.content_serial = 2;
+  img1.hint_damage_rects = kSubHint;
+
+  zx::event frame4_render_finished;
+  EXPECT_CALL(*renderer_, Render(render_target2, _, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&frame4_render_finished](const ImageMetadata&,
+                                                          std::span<const ResolvedLayer>,
+                                                          const Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 2u);
+        EXPECT_THAT(
+            render_args.damage_rects,
+            testing::ElementsAre(types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20})));
+        ASSERT_EQ(
+            render_args.release_fences[1].duplicate(ZX_RIGHT_SAME_RIGHTS, &frame4_render_finished),
+            ZX_OK);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetLayerImage2(
+                  testing::AllOf(MatchRequestField(SetLayerImage2, layer_id, Eq(d0_layer_id)),
+                                 MatchRequestField(
+                                     SetLayerImage2, wait_event_id,
+                                     testing::Field(&fuchsia_hardware_display::wire::EventId::value,
+                                                    Eq(display::kInvalidEventId.value())))),
+                  _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      SetLayerImage2(
+          testing::AllOf(
+              MatchRequestField(SetLayerImage2, layer_id, Eq(d1_layer_id)),
+              MatchRequestField(SetLayerImage2, wait_event_id,
+                                testing::Field(&fuchsia_hardware_display::wire::EventId::value,
+                                               testing::Ne(display::kInvalidEventId.value())))),
+          _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(
+      display_compositor_->RenderFrame(
+          4, zx::time_monotonic(4), both_displays, {}, {}, {}, [](const scheduling::Timestamps&) {},
+          DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+      DisplayCompositor::RenderFrameResult::kGpuComposition);
+  ASSERT_TRUE(frame4_render_finished.is_valid());
+  EXPECT_EQ(frame4_render_finished.signal(0u, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  SyncCoordinatorChannel();
+
+  // Frame 5: Both displays skip -> zero `Render()` calls, both receive `kInvalidEventId`, and
+  // `OnReusedGpuFrame()` signals Frame 5's release fences immediately.
+  std::vector<zx::event> frame5_release_fences = utils::CreateEventArray(1);
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetLayerImage2(
+                  MatchRequestField(SetLayerImage2, wait_event_id,
+                                    testing::Field(&fuchsia_hardware_display::wire::EventId::value,
+                                                   Eq(display::kInvalidEventId.value()))),
+                  _))
+      .Times(2)
+      .WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_EQ(
+      display_compositor_->RenderFrame(
+          5, zx::time_monotonic(5), both_displays, utils::CopyZxHandleVector(frame5_release_fences),
+          {}, {}, [](const scheduling::Timestamps&) {},
+          DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+      DisplayCompositor::RenderFrameResult::kGpuComposition);
+  EXPECT_TRUE(utils::IsEventSignalled(frame5_release_fences[0], ZX_EVENT_SIGNALED));
+  SyncCoordinatorChannel();
+
+  ClearSyntheticRenderTargets(setup1->display_id);
+  ClearSyntheticRenderTargets(kDisplayId2);
+  ExpectDisplayCleanup(/*num_displays=*/2);
+}
+
+TEST_F(DisplayCompositorTest, FailedGpuImportRebindForcesFullRenderAndRecordsOmission) {
+  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+  auto setup = CreateSingleDisplayGpuDamageSetup(/*vmo_count=*/1);
+
+  // Use a fullscreen layer so full `curr.geometry.dest` damage promotes to `FullDamage` (empty
+  // `render_args.damage_rects`).
+  setup->layer.geometry =
+      SrcToDest(types::RectangleF({.x = 0, .y = 0, .width = 128, .height = 256}),
+                types::RectangleF({.x = 0,
+                                   .y = 0,
+                                   .width = static_cast<float>(setup->resolution.x),
+                                   .height = static_cast<float>(setup->resolution.y)}),
+                types::RotateFlip::kIdentity());
+
+  auto make_gpu_failed_stub = []() {
+    auto stub = StubClientImage::MakeDisplayReady();
+    ImageImportTestPeer::SetGpuFailed(*stub.image, ImportImageError::kGpuImportFailed,
+                                      ImportState::kReady);
+    return stub;
+  };
+  auto failed_stub1 = make_gpu_failed_stub();
+  auto failed_stub2 = make_gpu_failed_stub();
+
+  auto run_gpu_frame = [&](uint64_t frame_num, bool first_commit, bool expect_omitted) {
+    zx::event render_finished;
+    EXPECT_CALL(*renderer_, Render(setup->render_targets[0], _, _))
+        .Times(1)
+        .WillOnce(testing::Invoke([&render_finished, expect_omitted](
+                                      const ImageMetadata&, std::span<const ResolvedLayer>,
+                                      const Renderer::RenderArgs& render_args) {
+          EXPECT_TRUE(render_args.damage_rects.empty());
+          ASSERT_EQ(render_args.release_fences.size(), 2u);
+          ASSERT_EQ(render_args.release_fences[1].duplicate(ZX_RIGHT_SAME_RIGHTS, &render_finished),
+                    ZX_OK);
+          if (expect_omitted) {
+            ASSERT_NE(render_args.omitted_layer_counts, nullptr);
+            (*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
+                OmittedLayerReason::kGpuImportFailed)] += 1;
+          }
+        }));
+    if (first_commit) {
+      EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _))
+          .Times(1)
+          .WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+          .Times(1)
+          .WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _))
+          .Times(1)
+          .WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+      EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+          .Times(1)
+          .WillOnce(
+              testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+                completer.Reply(display::WireConfigResult::kOk);
+              }));
+    }
+    EXPECT_CALL(*mock_display_coordinator_,
+                SetLayerImage2(MatchRequestField(
+                                   SetLayerImage2, wait_event_id,
+                                   testing::Field(&fuchsia_hardware_display::wire::EventId::value,
+                                                  testing::Ne(display::kInvalidEventId.value()))),
+                               _))
+        .Times(1)
+        .WillOnce(Return());
+    EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+    EXPECT_EQ(display_compositor_->RenderFrame(
+                  frame_num, zx::time_monotonic(frame_num),
+                  std::span<const RenderData>(&setup->render_data, 1), {}, {}, {},
+                  [](const scheduling::Timestamps&) {},
+                  DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
+              DisplayCompositor::RenderFrameResult::kGpuComposition);
+    ASSERT_TRUE(render_finished.is_valid());
+    EXPECT_EQ(render_finished.signal(0u, ZX_EVENT_SIGNALED), ZX_OK);
+    RunLoopUntilIdle();
+    SyncCoordinatorChannel();
+  };
+
+  // Frame 1: Healthy `kReady` image establishes initialized render target.
+  ASSERT_NO_FATAL_FAILURE(run_gpu_frame(1, /*first_commit=*/true, /*expect_omitted=*/false));
+
+  // Frame 2: Rebind to `kFailed` image with `content_serial + 1` and a small sub-rect hint. Must
+  // force a full render (`damage_rects.empty()`) and record `kGpuImportFailed`.
+  const std::array<types::Rectangle, 1> kSubHint = {
+      types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+  };
+  auto& img = std::get<ResolvedLayer::ImageContent>(setup->layer.content);
+  img.image_id = failed_stub1.image->id();
+  img.image = failed_stub1.image.get();
+  img.content_serial = 2;
+  img.hint_damage_rects = kSubHint;
+  ASSERT_NO_FATAL_FAILURE(run_gpu_frame(2, /*first_commit=*/false, /*expect_omitted=*/true));
+  EXPECT_EQ(display_compositor_->omitted_layer_tracker().TotalOmittedLayers(
+                OmittedLayerReason::kGpuImportFailed),
+            1u);
+
+  // Frame 3: Re-establish a clean initialized render target with the healthy `kReady` image.
+  img.image_id = setup->stub.image->id();
+  img.image = setup->stub.image.get();
+  img.content_serial = 3;
+  img.hint_damage_rects = {};
+  ASSERT_NO_FATAL_FAILURE(run_gpu_frame(3, /*first_commit=*/false, /*expect_omitted=*/false));
+
+  // Frame 4: Rebind to `kFailed` image with `content_serial + 1` and `[{0, 0, 0, 0}]` no-damage
+  // sentinel. Must NOT skip render; must force full render and record `kGpuImportFailed`.
+  const std::array<types::Rectangle, 1> kNoDamageSentinel = {types::Rectangle()};
+  img.image_id = failed_stub2.image->id();
+  img.image = failed_stub2.image.get();
+  img.content_serial = 4;
+  img.hint_damage_rects = kNoDamageSentinel;
+  ASSERT_NO_FATAL_FAILURE(run_gpu_frame(4, /*first_commit=*/false, /*expect_omitted=*/true));
+  EXPECT_EQ(display_compositor_->omitted_layer_tracker().TotalOmittedLayers(
+                OmittedLayerReason::kGpuImportFailed),
+            2u);
+
+  ClearSyntheticRenderTargets(setup->display_id);
+  ExpectDisplayCleanup();
 }
 
 }  // namespace flatland::test

@@ -885,6 +885,11 @@ WireConfigResult CoordinatorProxy::FidlCheckConfig() {
   return status->res;
 }
 
+void CoordinatorProxy::ClearCheckConfigCacheForTesting() {
+  check_config_cache_.Clear();
+  inspect_check_config_cache_size_.Set(0);
+}
+
 void CoordinatorProxy::CacheCheckConfigResult(bool success) {
   check_config_cache_.Put(temp_config_equivalence_, success);
   inspect_check_config_cache_size_.Set(check_config_cache_.size());

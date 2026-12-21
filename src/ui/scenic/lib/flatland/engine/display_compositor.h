@@ -23,6 +23,7 @@
 #include "src/ui/scenic/lib/display/display.h"
 #include "src/ui/scenic/lib/display/fidl_id_types.h"
 #include "src/ui/scenic/lib/flatland/engine/color_conversion_state_machine.h"
+#include "src/ui/scenic/lib/flatland/engine/display_damage_tracker.h"
 #include "src/ui/scenic/lib/flatland/engine/engine_types.h"
 #include "src/ui/scenic/lib/flatland/engine/release_fence_manager.h"
 #include "src/ui/scenic/lib/flatland/image_import/engine_image_importer.h"
@@ -77,7 +78,8 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
   ~DisplayCompositor();
 
   // Generates a frame and presents it to the display via the 5-step direct-to-display sequence or
-  // GPU composition fallback (image_import/DESIGN.md#frame). Only called from the main thread.
+  // GPU composition fallback (image_import/DESIGN.md#frame). Every entry in `render_data_list`
+  // must have a unique `display_id`. Only called from the main thread.
   RenderFrameResult RenderFrame(uint64_t frame_number, zx::time presentation_time,
                                 std::span<const RenderData> render_data_list,
                                 std::vector<zx::event> release_fences,
@@ -231,6 +233,10 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
     // Monotonic generation stamped on `AddDisplay()` so late-completing render-target allocations
     // from a removed display are released even if the same `DisplayId` is re-added.
     uint64_t add_generation = 0;
+
+    // Tracks frame-to-frame layer diffs and per-render-target accumulated damage for partial GPU
+    // composition.
+    DisplayDamageTracker damage_tracker;
   };
 
   struct DirectToDisplayResult {
@@ -347,6 +353,9 @@ class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompo
 
   fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator_;
   std::optional<ColorConversionData> color_conversion_data_;
+  // Incremented in `SetColorConversionValues()` so `DisplayDamageTracker` invalidates cached
+  // render targets when color-conversion coefficients change while GPU color conversion stays on.
+  uint64_t color_conversion_version_ = 0;
   uint64_t next_display_add_generation_ = 1;
   async_dispatcher_t* const main_dispatcher_;
   const DisplayCompositorConfig config_;

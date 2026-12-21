@@ -51,8 +51,8 @@ namespace flatland {
 //
 // `ReleaseFenceManager` is very simple to use.  Each frame number must be reported by the caller
 // (typically `DisplayCompositor`) through exactly one of `OnGpuCompositedFrame()`,
-// `OnDirectScanoutFrame()`, or `OnSkippedFrame()` (for frames that are not rendered).  The caller
-// has two other responsibilities:
+// `OnReusedGpuFrame()`, `OnDirectScanoutFrame()`, or `OnSkippedFrame()` (for frames that are not
+// rendered).  The caller has two other responsibilities:
 //
 // 1) for GPU-composited frames, to signal the `render_finished_event` (typically done via a Vulkan
 //    semaphore).
@@ -84,6 +84,18 @@ class ReleaseFenceManager final {
                             std::vector<zx::counter> release_counters,
                             std::vector<zx::counter> present_fences,
                             scheduling::FramePresentedCallback frame_presented_callback);
+
+  // Stores a record for a GPU-composited frame that skipped rendering because the scene had zero
+  // damage and reused the previous GPU render target. `frame_number` must be one larger than the
+  // previous frame, and no earlier GPU render may still be in flight (`!HasInFlightGpuRender()`).
+  // Signals `release_fences` and `release_counters` immediately when following a GPU-composited
+  // frame (or when nothing of the client's is on screen), or defers them until `OnVsync()` when
+  // following a direct-scanout frame. Invokes `frame_presented_callback` once `OnVsync()` has
+  // been called and all previous callbacks have been invoked.
+  void OnReusedGpuFrame(uint64_t frame_number, std::vector<zx::event> release_fences,
+                        std::vector<zx::counter> release_counters,
+                        std::vector<zx::counter> present_fences,
+                        scheduling::FramePresentedCallback frame_presented_callback);
 
   // Stores a record for a new direct-scanout frame.  `frame_number` must be one larger than the
   // previous frame.  Later, when it is safe, signals `release_fences` (see class comment).
@@ -128,6 +140,9 @@ class ReleaseFenceManager final {
   // Used when a direct-scanout display goes dark or disconnects while another
   // non-direct-scanout display remains active.
   void ClearDirectScanoutOnScreen(zx::time_monotonic timestamp);
+
+  // Returns true iff any tracked GPU-composited frame has not yet finished rendering on the GPU.
+  bool HasInFlightGpuRender() const;
 
   // For testing.  Return the number of frame records currently held by the manager.
   size_t frame_record_count() const { return frame_records_.size(); }
@@ -185,8 +200,8 @@ class ReleaseFenceManager final {
 
   // The strategy used for signaling release fences depends on whether the *previous* frame was
   // GPU-composited, direct-scanout, or skipped, not only the current frame. Therefore, we factor
-  // this into a separate method called from `OnGpuCompositedFrame()`, `OnDirectScanoutFrame()`,
-  // and `OnSkippedFrame()`.
+  // this into a separate method called from `OnGpuCompositedFrame()`, `OnReusedGpuFrame()`,
+  // `OnDirectScanoutFrame()`, and `OnSkippedFrame()`.
   void SignalOrScheduleSignalForReleaseFences(uint64_t frame_number,
                                               FrameRecord& current_frame_record,
                                               std::vector<zx::event> release_fences,
