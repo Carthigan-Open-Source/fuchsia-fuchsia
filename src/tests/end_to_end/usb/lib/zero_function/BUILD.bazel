@@ -48,8 +48,6 @@ host_py_test(
     srcs = ["tests/zero_function_test.py"],
     main = "tests/zero_function_test.py",
     main_callable = "unittest.main",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-v"],
     deps = [

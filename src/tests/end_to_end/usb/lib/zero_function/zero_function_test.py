@@ -7,6 +7,8 @@
 import contextlib
 import ctypes
 import errno
+import functools
+import operator
 import time
 import unittest
 from typing import Any
@@ -59,7 +61,9 @@ class UsbTestControllerTest(unittest.TestCase):
     def test_load_driver_already_loaded(
         self, mock_exists: mock.MagicMock
     ) -> None:
-        mock_exists.side_effect = lambda p: p == "/sys/module/usbtest"
+        mock_exists.side_effect = functools.partial(
+            operator.eq, "/sys/module/usbtest"
+        )
         controller = UsbTestController()
         # Should return without attempting execution
         controller.load_driver()
@@ -69,7 +73,9 @@ class UsbTestControllerTest(unittest.TestCase):
     def test_load_driver_via_dmc(
         self, mock_exists: mock.MagicMock, mock_run: mock.MagicMock
     ) -> None:
-        mock_exists.side_effect = lambda p: p != "/sys/module/usbtest"
+        mock_exists.side_effect = functools.partial(
+            operator.ne, "/sys/module/usbtest"
+        )
         controller = UsbTestController(vendor=0x18D1, product=0xA022, alt=0)
         controller._dmc_path = "/usr/bin/dmc"
         controller.load_driver()
@@ -303,7 +309,7 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
         """Verifies execute_testusb reuses existing backend if provided."""
         existing_backend = mock.MagicMock()
         mock_runner = mock.MagicMock()
-        mock_runner.run.return_value = []
+        mock_runner.run.return_value = list[TestResult]()
         mock_runner_cls.return_value = mock_runner
 
         test_instance = self._create_test_instance()
@@ -394,7 +400,7 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
         mock_monotonic.side_effect = fake_monotonic
         test_instance = self._create_test_instance()
-        mock_exec.return_value = []
+        mock_exec.return_value = list[TestResult]()
         test_instance.execute_testusb_timed(
             dev_node="/dev/bus/usb/001/002",
             test_ids=[0],
@@ -430,11 +436,11 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
         """Verifies setup_class registers the driver if not already present."""
         test_instance = self._create_test_instance()
         dut: Any = test_instance.dut
-        dut.ffx.run.side_effect = (
-            lambda cmd, **kwargs: ""
-            if cmd[:2] == ["driver", "list"]
-            else "Registered"
-        )
+
+        def _ffx_run(cmd: list[str], **_kwargs: object) -> str:
+            return "" if cmd[:2] == ["driver", "list"] else "Registered"
+
+        dut.ffx.run.side_effect = _ffx_run
         with self._mock_configure_zero_function(test_instance):
             await test_instance.setup_class()
 
@@ -923,7 +929,7 @@ class LoopbackDeviceInterruptTest(unittest.TestCase):
 
     def test_get_stress_duration_sec(self) -> None:
         configs = mock.MagicMock()
-        configs.user_params = {}
+        configs.user_params = dict[str, Any]()
         test_instance = ZeroFunctionBaseTest(configs)
         self.assertEqual(test_instance.get_stress_duration_sec(), 120.0)
         self.assertEqual(test_instance.get_stress_duration_sec(45.0), 45.0)
