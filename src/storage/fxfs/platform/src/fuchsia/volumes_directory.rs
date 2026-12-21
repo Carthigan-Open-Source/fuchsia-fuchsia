@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::fuchsia::component::map_to_raw_status;
+use crate::fuchsia::component::{FsckInspect, map_to_raw_status};
 use crate::fuchsia::crash_report::{FsckCrashReporter, FsckIssueCollector, FsckScope};
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::errors::map_to_status;
@@ -102,6 +102,9 @@ pub struct VolumesDirectory {
 
     /// Background reporter used to file non-fatal crash reports on volume fsck issues.
     fsck_crash_reporter: OnceLock<FsckCrashReporter>,
+
+    /// Handle for recording per-volume fsck results into Fxfs Inspect.
+    fsck_inspect: OnceLock<FsckInspect>,
 }
 
 /// Operations on VolumesDirectory that cannot be performed concurrently (i.e. most
@@ -581,11 +584,15 @@ impl MountedVolumesGuard<'_> {
         // Cowardly refuse to delete a mounted volume.
         ensure!(!self.has_mount(object_id), FxfsError::AlreadyBound);
         let directory_node = self.volumes_directory.directory_node.clone();
+        let fsck_inspect = self.volumes_directory.fsck_inspect.get();
         self.volumes_directory
             .root_volume
             .delete_volume(name, transaction, || {
                 // This shouldn't fail because the entry should exist.
                 directory_node.remove_entry(name, /* must_be_directory: */ false).unwrap();
+                if let Some(fsck_inspect) = fsck_inspect {
+                    fsck_inspect.remove_volume(name);
+                }
             })
             .await?;
         Ok(())
@@ -696,6 +703,7 @@ impl VolumesDirectory {
             on_volume_added: OnceLock::new(),
             memory_pressure_config,
             fsck_crash_reporter: OnceLock::new(),
+            fsck_inspect: OnceLock::new(),
         });
         let mut iter = me.root_volume.volume_directory().iter(&mut merger).await?;
         while let Some((name, store_id, object_descriptor)) = iter.get() {
@@ -712,6 +720,10 @@ impl VolumesDirectory {
         let _ = self.fsck_crash_reporter.set(reporter);
     }
 
+    pub(crate) fn set_fsck_inspect(&self, inspect: FsckInspect) {
+        let _ = self.fsck_inspect.set(inspect);
+    }
+
     async fn run_volume_fsck(
         &self,
         filesystem: &FxFilesystem,
@@ -719,13 +731,21 @@ impl VolumesDirectory {
         store_id: u64,
         crypt: Option<Arc<dyn Crypt>>,
     ) -> Result<fsck::FsckResult, Error> {
-        let Some(reporter) = self.fsck_crash_reporter.get() else {
-            return fsck::fsck_volume(filesystem, store_id, crypt).await;
+        let res = if let Some(reporter) = self.fsck_crash_reporter.get() {
+            let collector = FsckIssueCollector::default();
+            let options =
+                fsck::FsckOptions { on_error: collector.on_error(), ..Default::default() };
+            let res = fsck::fsck_volume_with_options(filesystem, &options, store_id, crypt).await;
+            reporter.report_result(FsckScope::Volume { store_id, name }, &collector, &res);
+            res
+        } else {
+            fsck::fsck_volume(filesystem, store_id, crypt).await
         };
-        let collector = FsckIssueCollector::default();
-        let options = fsck::FsckOptions { on_error: collector.on_error(), ..Default::default() };
-        let res = fsck::fsck_volume_with_options(filesystem, &options, store_id, crypt).await;
-        reporter.report_result(FsckScope::Volume { store_id, name }, &collector, &res);
+        if let Ok(result) = &res
+            && let Some(fsck_inspect) = self.fsck_inspect.get()
+        {
+            fsck_inspect.record_volume(name, result);
+        }
         res
     }
 
@@ -1531,7 +1551,6 @@ impl VolumesDirectory {
             None
         };
         let result = self.run_volume_fsck(fs.as_ref(), name, store_id, crypt.clone()).await?;
-        // TODO(https://fxbug.dev/311550633): Stash result in inspect.
         info!(
             store_id:%,
             fragmentation:? = result.fragmentation,
@@ -1720,6 +1739,10 @@ impl VolumesDirectory {
             .directory_node()
             .remove_entry(dst, /* must_be_directory: */ false)
             .unwrap();
+        if let Some(fsck_inspect) = self.fsck_inspect.get() {
+            fsck_inspect.remove_volume(src);
+            fsck_inspect.remove_volume(dst);
+        }
         let new_dst_object_id =
             match guard.volumes_directory.root_volume.volume_directory().lookup(dst).await? {
                 Some((object_id, ObjectDescriptor::Volume, _)) => Ok(object_id),
@@ -1787,6 +1810,7 @@ impl PagerDirtyByteCount {
 mod tests {
     use super::{Mode, serve_startup_volume_proxy};
     use crate::fuchsia::RemoteCrypt;
+    use crate::fuchsia::component::FsckInspect;
     use crate::fuchsia::driver_pager::TestVmoDriverPager;
     use crate::fuchsia::fxblob::testing::new_blob_fixture;
     use crate::fuchsia::memory_pressure::MemoryPressureLevel;
@@ -1798,6 +1822,7 @@ mod tests {
     use crate::fuchsia::volume::MemoryPressureConfig;
     use crate::fuchsia::volumes_directory::VolumesDirectory;
     use crate::testing::TestFixtureOptions;
+    use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fidl::endpoints::{DiscoverableProtocolMarker, create_proxy, create_request_stream};
     use fidl_fuchsia_fs::AdminMarker;
     use fidl_fuchsia_fs_startup::{CheckOptions, CreateOptions, MountOptions, VolumeProxy};
@@ -6247,6 +6272,225 @@ mod tests {
         .await
         .expect("expected fsck to pass after handle_check repair");
         writable_fs.close().await.expect("close writable_fs failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_check_records_inspect_with_warnings() {
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let (device, store_id) = create_encrypted_volume_with_warning(crypt.clone()).await;
+
+        device.reopen(false);
+        let writable_fs = FxFilesystem::open(device).await.expect("open writable_fs failed");
+        let inspector = fuchsia_inspect::Inspector::default();
+        let fsck_inspect = FsckInspect::new(inspector.root());
+        {
+            let writable_volumes = VolumesDirectory::new(
+                root_volume(writable_fs.clone()).await.expect("root_volume failed"),
+                Weak::new(),
+                None,
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .await
+            .expect("VolumesDirectory::new failed");
+            writable_volumes.set_fsck_inspect(fsck_inspect.clone());
+
+            // Check without repair records the warning count and fragmentation stats.
+            let (crypt_client, _crypt_task) = new_insecure_crypt_client();
+            writable_volumes
+                .handle_check(
+                    "enc_vol",
+                    store_id,
+                    CheckOptions { crypt: Some(crypt_client), ..Default::default() },
+                )
+                .await
+                .expect("handle_check without repair failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    volumes: {
+                        enc_vol: {
+                            warnings: 1u64,
+                            fragmentation: {
+                                extent_size: AnyProperty,
+                                extent_count: AnyProperty,
+                                free_space: AnyProperty,
+                                max_extent_count: AnyProperty,
+                                graveyard_objects: 0u64,
+                                graveyard_extents: 0u64,
+                            },
+                        },
+                    },
+                },
+            });
+
+            // Repair warnings, then re-check and verify the Inspect node overwrites cleanly to 0.
+            let (crypt_client, _crypt_task) = new_insecure_crypt_client();
+            writable_volumes
+                .handle_check(
+                    "enc_vol",
+                    store_id,
+                    CheckOptions {
+                        crypt: Some(crypt_client),
+                        repair_warnings: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("handle_check with repair failed");
+
+            let (crypt_client, _crypt_task) = new_insecure_crypt_client();
+            writable_volumes
+                .handle_check(
+                    "enc_vol",
+                    store_id,
+                    CheckOptions { crypt: Some(crypt_client), ..Default::default() },
+                )
+                .await
+                .expect("post-repair handle_check failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    volumes: {
+                        enc_vol: {
+                            warnings: 0u64,
+                            fragmentation: {
+                                extent_size: AnyProperty,
+                                extent_count: AnyProperty,
+                                free_space: AnyProperty,
+                                max_extent_count: AnyProperty,
+                                graveyard_objects: 0u64,
+                                graveyard_extents: 0u64,
+                            },
+                        },
+                    },
+                },
+            });
+
+            writable_volumes.terminate().await;
+        }
+        writable_fs.close().await.expect("close writable_fs failed");
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_install_volume_clears_fsck_inspect() {
+        let image = {
+            let inner_fixture = TestFixture::open(
+                DeviceHolder::new(FakeDevice::new(512, 4096)),
+                TestFixtureOptions { format: true, encrypted: false, ..Default::default() },
+            )
+            .await;
+            let file = open_file_checked(
+                inner_fixture.root(),
+                "bar",
+                fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MUST_CREATE | fio::PERM_WRITABLE,
+                &Default::default(),
+            )
+            .await;
+            file.write(b"replacement contents").await.unwrap().expect("write failed");
+            file.close().await.unwrap().expect("close error");
+            inner_fixture.close().await
+        };
+
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(2048, 4096)),
+            TestFixtureOptions { format: true, encrypted: false, ..Default::default() },
+        )
+        .await;
+        {
+            let (src_out_dir, server_end) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            fixture
+                .volumes_directory()
+                .create_and_serve_volume("src", server_end, Default::default(), Default::default())
+                .await
+                .unwrap();
+            let src_root = open_dir_checked(
+                &src_out_dir,
+                "root",
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+                Default::default(),
+            )
+            .await;
+            let file = open_file_checked(
+                &src_root,
+                "image",
+                fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MUST_CREATE | fio::PERM_WRITABLE,
+                &Default::default(),
+            )
+            .await;
+            write_image_to_file(image, file).await;
+
+            let (_keep_out_dir, keep_server_end) =
+                fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            fixture
+                .volumes_directory()
+                .create_and_serve_volume(
+                    "keep",
+                    keep_server_end,
+                    Default::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        }
+        let device = fixture.close().await;
+
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("open failed");
+        let inspector = fuchsia_inspect::Inspector::default();
+        let fsck_inspect = FsckInspect::new(inspector.root());
+        {
+            let volumes_directory = VolumesDirectory::new(
+                root_volume(fs.clone()).await.expect("root_volume failed"),
+                Weak::new(),
+                None,
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .await
+            .expect("VolumesDirectory::new failed");
+            volumes_directory.set_fsck_inspect(fsck_inspect.clone());
+
+            volumes_directory.check_volume("src", None).await.expect("check_volume src failed");
+            volumes_directory.check_volume("vol", None).await.expect("check_volume vol failed");
+            volumes_directory.check_volume("keep", None).await.expect("check_volume keep failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    volumes: {
+                        keep: contains { warnings: 0u64 },
+                        src: contains { warnings: 0u64 },
+                        vol: contains { warnings: 0u64 },
+                    },
+                },
+            });
+
+            volumes_directory
+                .install_volume("src", "image", "vol")
+                .await
+                .expect("install_volume failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    volumes: {
+                        keep: contains { warnings: 0u64 },
+                    },
+                },
+            });
+
+            // Re-checking the newly installed destination volume re-populates its Inspect node.
+            volumes_directory
+                .check_volume("vol", None)
+                .await
+                .expect("post-install check_volume vol failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    volumes: {
+                        keep: contains { warnings: 0u64 },
+                        vol: contains { warnings: 0u64 },
+                    },
+                },
+            });
+
+            volumes_directory.terminate().await;
+        }
+        fs.close().await.expect("close failed");
     }
 
     #[fuchsia::test]

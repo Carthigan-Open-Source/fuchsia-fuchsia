@@ -4,6 +4,7 @@
 
 """Bazel macro for end-to-end testing of ffx tools using `e2e_emu`."""
 
+load("@fuchsia_build_config//:defs.bzl", "build_config")
 load(
     "//build/bazel/debug_symbols:aspects.bzl",
     "DebugSymbolManifestInfo",
@@ -16,7 +17,7 @@ load(
 )
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "FuchsiaHostTestDataInfo")
-load("//build/bazel/rules/host_tests:test_tags.bzl", "NEEDS_ASSEMBLY_TAG")
+load("//build/bazel/rules/host_tests:test_tags.bzl", "E2E_TAG", "NEEDS_ASSEMBLY_TAG")
 
 visibility([
     "//src/developer/ffx/...",
@@ -159,7 +160,7 @@ _ffx_e2e_test_data = rule(
             allow_single_file = True,
         ),
         "_fvm": attr.label(
-            default = Label("@gn_targets//toolchain_host_x64/src/storage/bin/fvm:fvm"),
+            default = Label("@gn_targets//toolchain_host_%s/src/storage/bin/fvm:fvm" % build_config.host_arch),
             allow_single_file = True,
         ),
         "_generate_symbol_index": attr.label(
@@ -187,7 +188,7 @@ _ffx_e2e_test_data = rule(
             allow_single_file = True,
         ),
         "_zbi": attr.label(
-            default = Label("@gn_targets//toolchain_host_x64/zircon/tools/zbi:zbi"),
+            default = Label("@gn_targets//toolchain_host_%s/zircon/tools/zbi:zbi" % build_config.host_arch),
             allow_single_file = True,
         ),
     },
@@ -226,11 +227,13 @@ def ffx_e2e_test(
     data_label = name + "_emulator_data"
     target_compatible_with = kwargs.pop(
         "target_compatible_with",
-        ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+        ["@platforms//os:linux"],
     )
     tags = list(kwargs.pop("tags", []))
     if NEEDS_ASSEMBLY_TAG not in tags:
         tags.append(NEEDS_ASSEMBLY_TAG)
+    if E2E_TAG not in tags:
+        tags.append(E2E_TAG)
 
     _ffx_e2e_test_data(
         name = data_label,

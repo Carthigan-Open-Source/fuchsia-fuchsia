@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_build_info//:args.bzl", "build_info_product")
+load("@fuchsia_build_info//:args.bzl", "is_terminal_product")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
@@ -44,7 +44,7 @@ fx_cc_library(
     implementation_deps = [
         "//zircon/system/ulib/fbl",
     ],
-    local_defines = ["CAMERA_QUIRK_ADD_CONFIG_CHANGE_DELAY=1"] if build_info_product == "terminal" else [],
+    local_defines = ["CAMERA_QUIRK_ADD_CONFIG_CHANGE_DELAY=1"] if is_terminal_product else [],
     deps = [
         "//sdk/fidl/fuchsia.camera2:fuchsia.camera2_hlcpp",
         "//sdk/fidl/fuchsia.camera2.hal:fuchsia.camera2.hal_hlcpp",

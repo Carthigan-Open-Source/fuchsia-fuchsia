@@ -21,6 +21,7 @@ rustc_library(
     ],
     visibility = [
         "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/kernel/dma_heap:__pkg__",
         "//src/starnix/kernel/syscall_loop:__pkg__",
         "//src/starnix/modules:__subpackages__",
         "//vendor/google:__subpackages__",

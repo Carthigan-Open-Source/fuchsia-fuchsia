@@ -255,10 +255,16 @@ generated_file("gn_build_variables_for_bazel") {
   declaration = "//build/info/info.gni"
   import(declaration)
   contents += [
+    # Export a narrow boolean instead of the full `build_info_product` string
+    # so switching between non-terminal product configurations (such as
+    # `fuchsia`, `core`, `minimal`, `workbench`) does not rewrite
+    # `@fuchsia_build_info//:args.bzl` and invalidate every Bazel action. Only
+    # `//src/camera/bin/{device,usb_device}` branch on the legacy `"terminal"`
+    # product quirk.
     {
-      name = "build_info_product"
-      value = build_info_product
-      type = "string"
+      name = "is_terminal_product"
+      value = build_info_product == "terminal"
+      type = "bool"
       location = declaration
     },
     {

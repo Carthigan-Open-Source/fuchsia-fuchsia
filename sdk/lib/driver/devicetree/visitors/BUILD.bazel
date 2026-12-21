@@ -1,0 +1,117 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:transformer=visibility
+_VISIBILITY = [
+    "//sdk/lib/driver/devicetree:__subpackages__",
+    "//src/devices:__subpackages__",
+    "//tools/create/goldens:__subpackages__",
+]
+
+fx_cc_library(
+    name = "registry",
+    hdrs = ["registry.h"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = ["//sdk/lib/driver/devicetree/manager:headers"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "load-visitors",
+    srcs = ["load-visitors.cc"],
+    hdrs = ["load-visitors.h"],
+    implementation_deps = [
+        ":registration",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devicetree/visitors/default",
+        "//sdk/lib/driver/logging/cpp",
+    ],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = _VISIBILITY,
+    deps = [
+        ":registry",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "driver-visitor",
+    srcs = ["driver-visitor.cc"],
+    hdrs = ["driver-visitor.h"],
+    implementation_deps = ["//sdk/lib/driver/logging/cpp"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = [
+        ":property-parser",
+        "//sdk/lib/driver/component/cpp:node",
+        "//sdk/lib/driver/devicetree/manager:headers",
+        "//sdk/lib/driver/devicetree/manager:node",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "multivisitor",
+    hdrs = ["multivisitor.h"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = ["//sdk/lib/driver/devicetree/manager:headers"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "registration",
+    srcs = ["registration.cc"],
+    hdrs = ["registration.h"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = [
+        ":registry",
+        "//sdk/lib/driver/devicetree/manager:headers",
+        "//sdk/lib/driver/logging/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "property-parser",
+    srcs = ["property-parser.cc"],
+    hdrs = ["property-parser.h"],
+    implementation_deps = [
+        ":common-types",
+        "//sdk/lib/driver/logging/cpp",
+    ],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = [
+        "//sdk/lib/driver/devicetree/manager:headers",
+        "//sdk/lib/driver/devicetree/manager:node",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "common-types",
+    hdrs = ["common-types.h"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = ["//sdk/lib/devicetree"],
+    alwayslink = True,
+)

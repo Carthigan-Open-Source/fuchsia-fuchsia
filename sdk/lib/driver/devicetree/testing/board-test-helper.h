@@ -22,7 +22,7 @@ namespace fdf_devicetree::testing {
 // board driver will bind to. The |dtb_path| file is provided to the board
 // driver through the fake |fuchsia_boot::Items| protocol implemented by this library.
 //
-// See sdk/lib/driver/devicetree/examples/example-board/integration-test.cc for usage.
+// See src/devices/tests/v2/devicetree-config/integration_test.cc for usage.
 //
 class BoardTestHelper {
  public:

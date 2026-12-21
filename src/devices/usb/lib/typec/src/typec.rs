@@ -284,10 +284,11 @@ pub trait Typec: Send {
     /// VBUS discharge disarms at `vSafe0V` (after [`crate::TypecConfig::with_vsafe0v_debounce`], or
     /// when [`crate::TypecConfig::with_discharge_timeout`] samples `vSafe0V`).
     ///
-    /// Not invoked when `Unattached` is entered already at `vSafe0V`, when
-    /// [`PortController::write_vbus_discharge`] reports `Ok(false)` (unsupported), or when the
-    /// discharge timeout stops discharge above `vSafe0V`, so do not gate connection detection solely
-    /// on this hook.
+    /// Not invoked when `Unattached` is entered already at `vSafe0V` without an in-flight
+    /// `vSafe0V` debounce, when [`PortController::write_vbus_discharge`] reports `Ok(false)`
+    /// (unsupported), when [`crate::TypecPort::recover_from_reset`] cancels an active debounce
+    /// before restoring, or when the discharge timeout stops discharge above `vSafe0V`, so do not
+    /// gate connection detection solely on this hook.
     fn on_vsafe0v(
         &mut self,
         _wake_lease: Option<&zx::EventPair>,

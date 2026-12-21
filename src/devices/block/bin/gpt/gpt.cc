@@ -17,6 +17,7 @@
 #include <zircon/syscalls.h>  // for zx_cprng_draw
 
 #include <optional>
+#include <vector>
 
 #include <gpt/cros.h>
 #include <gpt/gpt.h>
@@ -660,12 +661,10 @@ zx_status_t Repartition(int argc, char** argv, std::optional<PartitionScheme> sc
 
   {
     // expand out any proportional sizes into absolute sizes
-    uint64_t sizes[num_partitions];
-    memset(sizes, 0, sizeof(sizes));
+    std::vector<uint64_t> sizes(num_partitions, 0);
     {
       uint64_t percent = 100;
-      uint64_t portions[num_partitions];
-      memset(portions, 0, sizeof(portions));
+      std::vector<uint64_t> portions(num_partitions, 0);
       for (size_t i = 0; i < num_partitions; i++) {
         int64_t sz = ParseSize(argv[(i * 3) + 2]);
         if (sz > 0) {

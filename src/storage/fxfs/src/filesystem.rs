@@ -4,7 +4,9 @@
 
 use crate::errors::FxfsError;
 use crate::fsck::errors::FsckIssue;
-use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options, repair_warnings};
+use crate::fsck::{
+    FsckOptions, FsckResult, fsck_volume_with_options, fsck_with_options, repair_warnings,
+};
 use crate::hooks::HooksHandle;
 use crate::log::*;
 use crate::metrics;
@@ -360,6 +362,11 @@ impl std::ops::Deref for OpenFxFilesystem {
     }
 }
 
+struct FsckBeforeOpen {
+    on_error: Box<dyn Fn(&FsckIssue) + Send + Sync>,
+    on_result: Option<Box<dyn FnOnce(&FsckResult) + Send>>,
+}
+
 pub struct FxFilesystemBuilder {
     trace: bool,
     options: Options,
@@ -367,7 +374,7 @@ pub struct FxFilesystemBuilder {
     on_new_allocator: Option<Box<dyn Fn(Arc<Allocator>) + Send + Sync>>,
     on_new_store: Option<Box<dyn Fn(&ObjectStore) + Send + Sync>>,
     fsck_after_every_transaction: bool,
-    fsck_before_open: Option<Box<dyn Fn(&FsckIssue) + Send + Sync>>,
+    fsck_before_open: Option<FsckBeforeOpen>,
     driver_pager: Option<Arc<dyn DriverPager>>,
 }
 
@@ -464,16 +471,22 @@ impl FxFilesystemBuilder {
     /// If set, `open` checks the filesystem after replaying the journal and fails if the check
     /// fails.  Nothing is written or flushed to the device before the check.  Defaults to `false`.
     pub fn fsck_before_open(mut self, fsck_before_open: bool) -> Self {
-        self.fsck_before_open = fsck_before_open.then(|| Box::new(FsckIssue::log) as _);
+        self.fsck_before_open = fsck_before_open
+            .then(|| FsckBeforeOpen { on_error: Box::new(FsckIssue::log), on_result: None });
         self
     }
 
-    /// Enables `fsck_before_open` using `on_error` to handle any [`FsckIssue`]s encountered.
-    pub fn fsck_before_open_on_error(
+    /// Enables `fsck_before_open` using `on_error` to handle any [`FsckIssue`]s encountered and
+    /// `on_result` to observe the [`FsckResult`] when the check succeeds.
+    pub fn fsck_before_open_with_callbacks(
         mut self,
         on_error: impl Fn(&FsckIssue) + Send + Sync + 'static,
+        on_result: impl FnOnce(&FsckResult) + Send + 'static,
     ) -> Self {
-        self.fsck_before_open = Some(Box::new(on_error));
+        self.fsck_before_open = Some(FsckBeforeOpen {
+            on_error: Box::new(on_error),
+            on_result: Some(Box::new(on_result)),
+        });
         self
     }
 
@@ -660,18 +673,21 @@ impl FxFilesystemBuilder {
                 .context("Journal replay failed")?;
             filesystem.root_store().set_trace(self.trace);
 
-            if let Some(on_error) = self.fsck_before_open {
+            if let Some(FsckBeforeOpen { on_error, on_result }) = self.fsck_before_open {
                 // Replay doesn't write to or flush the device, so check here, before anything
                 // below touches it.  This leaves a filesystem that fails the check as it was
                 // found.
-                fsck_warnings = fsck_with_options(
+                let result = fsck_with_options(
                     filesystem.clone(),
                     &FsckOptions { on_error, ..Default::default() },
                 )
                 .trace(trace_future_args!("fsck"))
                 .await
-                .context("Fsck failed")?
-                .warnings;
+                .context("Fsck failed")?;
+                if let Some(on_result) = on_result {
+                    on_result(&result);
+                }
+                fsck_warnings = result.warnings;
             }
 
             if !read_only {
@@ -936,6 +952,9 @@ impl FxFilesystem {
             self.object_manager()
                 .apply_transaction(transaction, &journal_checkpoint)
                 .expect("Transactions must not fail in image_builder_mode");
+            // Checksums are not journaled in `image_builder_mode`, so discard them here so
+            // `CommittedTransaction::continue_transaction` sees a clean transaction state.
+            let _ = transaction.take_checksums();
             self.object_manager().did_commit_transaction(transaction, 0, &[]);
             0
         } else {
@@ -1549,6 +1568,7 @@ mod tests {
     use crate::lsm_tree::types::{Item, LayerWriter};
     use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, WriteObjectHandle};
     use crate::object_store::allocator::Allocator;
+    use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
     use crate::object_store::directory::{Directory, replace_child};
     use crate::object_store::journal::JournalOptions;
     use crate::object_store::journal::super_block::SuperBlockInstance;
@@ -2601,6 +2621,75 @@ mod tests {
         let data = read_buf.to_vec();
         assert_eq!(data, [0xf0; 4096]);
         fs.close().await.expect("closed");
+    }
+
+    #[fuchsia::test]
+    async fn test_image_builder_mode_multi_batch_write_attr() {
+        const BLOCK_SIZE: u32 = 4096;
+        // 8 MiB device to hold a multi-batch `BLOB_METADATA` attribute (> `WRITE_ATTR_BATCH_SIZE`).
+        let device = DeviceHolder::new(FakeDevice::new(2048, BLOCK_SIZE));
+        let attr_data: Vec<u8> =
+            (0..(2 * WRITE_ATTR_BATCH_SIZE + 123)).map(|i| (i % 251) as u8).collect();
+        let uncompressed_size = 64 * 1024 * 1024u64;
+
+        let device = {
+            let fs = FxFilesystemBuilder::new()
+                .image_builder_mode(Some(SuperBlockInstance::A))
+                .format(device)
+                .await
+                .expect("format failed");
+            fs.enable_allocations();
+            {
+                let root_store = fs.root_store();
+                let root_directory =
+                    Directory::open(&root_store, root_store.root_directory_object_id())
+                        .await
+                        .expect("open failed");
+                let mut transaction = root_store
+                    .new_transaction(
+                        lock_keys![LockKey::object(
+                            root_store.store_object_id(),
+                            root_directory.object_id()
+                        )],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new transaction");
+                let handle = root_directory
+                    .create_child_file(&mut transaction, "blob")
+                    .await
+                    .expect("create file");
+                transaction.commit().await.expect("commit");
+                handle
+                    .write_new_blob_metadata_attr(&attr_data, uncompressed_size)
+                    .await
+                    .expect("write_new_blob_metadata_attr failed");
+            }
+            fs.close().await.expect("close");
+            fs.take_device().await
+        };
+
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("open failed");
+        fsck(fs.clone()).await.expect("fsck failed");
+        let root_store = fs.root_store();
+        let root_directory = Directory::open(&root_store, root_store.root_directory_object_id())
+            .await
+            .expect("open failed");
+        let (object_id, descriptor, _) =
+            root_directory.lookup("blob").await.expect("lookup failed").unwrap();
+        assert_eq!(descriptor, ObjectDescriptor::File);
+        let handle = ObjectStore::open_object(&root_store, object_id, HandleOptions::default())
+            .await
+            .expect("open failed");
+        let (read_data, read_size) = handle
+            .read_blob_metadata_attr()
+            .await
+            .expect("read_blob_metadata_attr failed")
+            .expect("BLOB_METADATA should exist");
+        assert_eq!(read_data.as_ref(), attr_data.as_slice());
+        assert_eq!(read_size, Some(uncompressed_size));
+        fs.close().await.expect("close");
     }
 
     #[fuchsia::test]

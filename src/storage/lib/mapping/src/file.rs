@@ -17,6 +17,7 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use delivery_blob::compression::{
     ChunkedArchiveError, CompressionAlgorithm, CompressionInfo, DataBuffer, StreamingDecompressor,
 };
+use delivery_blob::{expected_merkle_leaf_bytes, expected_merkle_leaf_count};
 use fsverity_merkle::MerkleVerifier;
 use fuchsia_sync::{Mutex, MutexGuard};
 use futures::channel::oneshot;
@@ -27,7 +28,6 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::mem::size_of;
 use std::num::NonZero;
 use std::ops::{ControlFlow, Range};
-use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, OnceLock, Weak};
 use storage_profile::{FileMessage, Message as _};
 use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
@@ -50,6 +50,11 @@ pub const DEFAULT_VERIFICATION_ALIGNMENT: u64 = 32 * 1024;
 /// `FxfsCipher` derives the upper 64 bits of its AES-XTS tweak from `attribute_id`, so file data
 /// blocks and metadata blocks are decrypted with their respective attribute IDs.
 pub const DATA_ATTRIBUTE_ID: u64 = 0;
+
+/// Upper bound on serialized `BlobMetadata` read into driver memory (16 MiB, covering the 8 MiB
+/// Merkle leaf table for `delivery_blob::MAX_BLOB_SIZE` plus framing, compressed seek offsets, and
+/// block alignment).
+pub const MAX_BLOB_METADATA_SIZE: u64 = 16 * 1024 * 1024;
 
 /// Byte size of each encoded 64-bit extent descriptor in a mapping command payload.
 const EXTENT_DESCRIPTOR_SIZE: usize = size_of::<u64>();
@@ -2148,6 +2153,16 @@ fn read_blob_metadata_boxed(
         return;
     }
 
+    if total_metadata_len > MAX_BLOB_METADATA_SIZE {
+        log::error!(
+            total_metadata_len,
+            max = MAX_BLOB_METADATA_SIZE;
+            "Blob metadata length exceeds maximum"
+        );
+        callback(Err(zx::Status::IO_DATA_INTEGRITY));
+        return;
+    }
+
     let mut callback = Some(callback);
     let mut metadata_bytes = Some(Vec::with_capacity(total_metadata_len as usize));
     read_aligned_range(metadata_extents, 0..total_metadata_len, service, move |res| {
@@ -2184,6 +2199,20 @@ fn read_blob_metadata_boxed(
                 return ControlFlow::Break(());
             }
         };
+
+        // Guard `prepare_register_blob`'s reservation so extra leaves fail with
+        // `IO_DATA_INTEGRITY` instead of overflowing `BlobRegistration::commit` with `BAD_STATE`.
+        let expected_leaves = expected_merkle_leaf_count(uncompressed_size);
+        if metadata.merkle_leaves.len() as u64 > expected_leaves {
+            log::error!(
+                leaf_count = metadata.merkle_leaves.len(),
+                expected_leaves,
+                uncompressed_size;
+                "Blob metadata contains more Merkle leaves than expected"
+            );
+            cb(Err(zx::Status::IO_DATA_INTEGRITY));
+            return ControlFlow::Break(());
+        }
 
         let compression_info =
             match metadata.format.compression_info(stored_data_size, uncompressed_size) {
@@ -2295,7 +2324,7 @@ struct DecodedMappingsPayload {
 /// Decodes the shared VMO payload layout used by [`MappingCommand::Mappings`]:
 /// `[data_extents (extent_count * 8B) | metadata_extents (metadata_count * 8B) | optional 32B key]`
 fn decode_mappings_payload(
-    msg: &mut Message<'_, RawMappingCommand>,
+    msg: &Message<'_, RawMappingCommand>,
     offset: u32,
     device_offset: u64,
     extent_count: u32,
@@ -2339,22 +2368,21 @@ fn decode_mappings_payload(
         (data_extents, metadata_extents, key_vec)
     };
 
-    if encrypted {
-        let key_vmo_offset = offset
-            .checked_add(metadata_end as u32)
-            .ok_or_else(|| anyhow!("Overflow calculating encryption key VMO offset"))?;
-        msg.payload_mut_slice(key_vmo_offset, ENCRYPTION_KEY_SIZE as u32).fill(0);
-        compiler_fence(Ordering::SeqCst);
-    }
-
     let cipher = if let Some(key_vec) = key_vec {
         let mut cipher_key = UnwrappedKey::new(key_vec);
-        let cipher_res = FxfsCipher::try_new(&cipher_key);
+        let cipher_res = offset
+            .checked_add(metadata_end as u32)
+            .ok_or_else(|| anyhow!("Overflow calculating encryption key VMO offset"))
+            .and_then(|key_vmo_offset| {
+                msg.zero_payload_range(key_vmo_offset, ENCRYPTION_KEY_SIZE as u32)
+                    .map_err(|status| anyhow!("Failed to zero encryption key slice: {status}"))
+            })
+            .and_then(|()| {
+                FxfsCipher::try_new(&cipher_key).map_err(|s| anyhow!("Invalid encryption key: {s}"))
+            });
         cipher_key.fill(0);
         std::hint::black_box(&mut cipher_key);
-        let cipher = Arc::new(cipher_res.map_err(|s| anyhow!("Invalid encryption key: {s}"))?)
-            as Arc<dyn Cipher>;
-        Some(cipher)
+        Some(Arc::new(cipher_res?) as Arc<dyn Cipher>)
     } else {
         None
     };
@@ -2372,7 +2400,7 @@ enum DecodedMapping {
 }
 
 fn decode_root_mapping(
-    msg: &mut Message<'_, RawMappingCommand>,
+    msg: &Message<'_, RawMappingCommand>,
     offset: u32,
     stored_size: u64,
     uncompressed_size: u64,
@@ -2404,17 +2432,19 @@ fn decode_root_mapping(
         return Ok(DecodedMapping::Encrypted(file));
     }
 
-    let max_leaf_bytes: usize = payload
-        .metadata_extents
-        .logical_len()
-        .try_into()
-        .map_err(|_| anyhow!("Metadata byte length exceeds usize"))?;
-    if max_leaf_bytes == 0 && uncompressed_size != stored_size {
+    let metadata_len = payload.metadata_extents.logical_len();
+    if metadata_len > MAX_BLOB_METADATA_SIZE {
+        bail!("Metadata byte length ({metadata_len}) exceeds maximum ({MAX_BLOB_METADATA_SIZE})");
+    }
+    let has_metadata = metadata_len > 0;
+    if !has_metadata && uncompressed_size != stored_size {
         bail!(
             "Uncompressed size ({uncompressed_size}) must match stored size \
              ({stored_size}) without blob metadata"
         );
     }
+    let max_leaf_bytes =
+        if has_metadata { expected_merkle_leaf_bytes(uncompressed_size) as usize } else { 0 };
     Ok(DecodedMapping::Blob {
         data_extents: payload.data_extents,
         metadata_extents: payload.metadata_extents,
@@ -2446,7 +2476,7 @@ fn decode_child_extents(
 /// until any asynchronous metadata read completes and any replaced or removed [`File`] (including
 /// all in-flight block reads on it) has been dropped.
 pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHandler>(
-    mut msg: Message<'_, RawMappingCommand>,
+    msg: Message<'_, RawMappingCommand>,
     receiver: &Arc<Receiver<RawMappingCommand>>,
     files: &Arc<Files<S, D>>,
 ) -> Result<(), Error> {
@@ -2474,7 +2504,7 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             encrypted,
         } => {
             let decoded = decode_root_mapping(
-                &mut msg,
+                &msg,
                 offset,
                 stored_size,
                 uncompressed_size,
@@ -2500,16 +2530,17 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                     // reservations stay off the block-completion thread and resources are acquired
                     // in `delivery_vmo` -> `BufferAllocator` order.
                     //
-                    // We use `metadata_extents.logical_len()` as a conservative upper bound for
-                    // `max_leaf_bytes`: the on-disk metadata stores the uncompressed Merkle leaves
-                    // plus headers and (when compressed) seek offsets.
+                    // Reserve only the exact Merkle leaf hash length for `uncompressed_size`
+                    // rather than `metadata_extents.logical_len()`, so metadata framing, block
+                    // alignment, and compressed seek offsets do not reduce the maximum blob size
+                    // below `delivery_blob::MAX_BLOB_SIZE`.
                     let guard = LoadingFileGuard::new(
                         files.clone(),
                         key,
                         slot_guard,
                         Some(max_leaf_bytes),
                     )?;
-                    if max_leaf_bytes == 0 {
+                    if metadata_extents.logical_len() == 0 {
                         let file = Arc::new(File::new(data_extents, stored_size, Transform::None));
                         guard.commit(file, &[]);
                     } else {
@@ -2580,7 +2611,7 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                 Err(anyhow!("Fsverity files must have metadata extents"))
             } else {
                 decode_mappings_payload(
-                    &mut msg,
+                    &msg,
                     offset,
                     device_offset,
                     extent_count,
@@ -3302,6 +3333,91 @@ pub mod tests {
     }
 
     #[fuchsia::test]
+    fn test_read_blob_metadata_extra_merkle_leaves_reports_integrity_error() {
+        for (uncompressed_size, leaf_count) in [(BLOCK_SIZE, 1), (16384, 3)] {
+            let metadata = BlobMetadata {
+                merkle_leaves: vec![[0xAAu8; 32]; leaf_count],
+                format: BlobFormat::Uncompressed,
+            };
+            let encoded_metadata = serialize_metadata(&metadata);
+            let mut device_data = vec![0u8; BLOCK_SIZE as usize];
+            device_data[..encoded_metadata.len()].copy_from_slice(&encoded_metadata);
+
+            let service = DelayedBlockService::new(device_data);
+            let metadata_extents =
+                Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).expect("try_new failed");
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            read_blob_metadata(
+                service.as_ref(),
+                &metadata_extents,
+                uncompressed_size,
+                uncompressed_size,
+                move |res| {
+                    let _ = tx.send(res);
+                },
+            );
+
+            service.wait_and_trigger_sync();
+            assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::IO_DATA_INTEGRITY));
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_oversized_blob_metadata_rejected() {
+        let oversized_len = MAX_BLOB_METADATA_SIZE + BLOCK_SIZE;
+        let data_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).expect("data extents");
+        let meta_extents = Extents::try_new([Extent::new(0..oversized_len, Some(BLOCK_SIZE))], 0)
+            .expect("meta extents");
+
+        // `read_blob_metadata` fails synchronously with `IO_DATA_INTEGRITY` without allocating.
+        let service = Arc::new(FakeBlockService::new(vec![0u8; BLOCK_SIZE as usize]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_blob_metadata(service.as_ref(), &meta_extents, BLOCK_SIZE, BLOCK_SIZE, move |res| {
+            let _ = tx.send(res);
+        });
+        assert_eq!(rx.recv().expect("recv failed").err(), Some(zx::Status::IO_DATA_INTEGRITY));
+
+        // `process_mapping_command` rejects oversized metadata extents with `INVALID_ARGS`.
+        let files =
+            Arc::new(Files::new(service, TrackingDeliveryHandler::default(), zx::Port::create()));
+        let mut payload_bytes = Vec::new();
+        for w in
+            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
+        {
+            payload_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let vmo = zx::Vmo::create(65536).expect("create VMO failed");
+        let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate VMO failed"),
+            vmo_fifo::Alignment::SIZE_8B,
+            16,
+        )
+        .expect("SyncSender::new failed");
+        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).expect("reserve");
+        let offset = payload_buf.offset();
+        payload_buf.data().copy_from_slice(&payload_bytes);
+        payload_buf
+            .commit(crate::RawMappingCommand {
+                opcode: crate::MAPPINGS_COMMAND,
+                offset,
+                key: 999,
+                stored_size: BLOCK_SIZE,
+                uncompressed_size: BLOCK_SIZE,
+                device_offset: 0,
+                metadata_count: 1,
+                extent_count: 1,
+            })
+            .expect("commit");
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
+        let msg = receiver.claim().expect("claim");
+        assert!(process_mapping_command(msg, &receiver, &files).is_err());
+        assert_eq!(files.failed_status(999), Some(zx::Status::INVALID_ARGS));
+    }
+
+    #[fuchsia::test]
     fn test_read_blob_metadata_empty_extents_size_mismatch_reports_integrity_error() {
         let service = FakeBlockService::new(vec![0u8; BLOCK_SIZE as usize]);
         let metadata_extents =
@@ -3596,8 +3712,8 @@ pub mod tests {
             opcode: crate::MAPPINGS_COMMAND,
             offset: payload_buf.offset(),
             key: 42,
-            stored_size: 4096,
-            uncompressed_size: 4096,
+            stored_size: 16384,
+            uncompressed_size: 16384,
             device_offset: 0,
             metadata_count: 1,
             extent_count: 1,
@@ -3627,7 +3743,7 @@ pub mod tests {
         let (reg_key, reg_max_leaf_bytes, reg_leaves, reg_read_alignment) =
             registered.lock().unwrap().take().expect("registered callback called");
         assert_eq!(reg_key, 42);
-        assert_eq!(reg_max_leaf_bytes, BLOCK_SIZE as usize);
+        assert_eq!(reg_max_leaf_bytes, expected_merkle_leaf_bytes(16384) as usize);
         assert_eq!(reg_leaves, vec![leaf1, leaf2]);
         assert_eq!(reg_read_alignment, DEFAULT_VERIFICATION_ALIGNMENT as usize);
     }
@@ -5643,8 +5759,8 @@ pub mod tests {
                 opcode: crate::MAPPINGS_COMMAND,
                 offset,
                 key: 77,
-                stored_size: 4096,
-                uncompressed_size: 4096,
+                stored_size: 16384,
+                uncompressed_size: 16384,
                 device_offset: 0,
                 metadata_count: 1,
                 extent_count: 1,
@@ -5658,7 +5774,10 @@ pub mod tests {
         assert_eq!(
             &*steps.lock(),
             &[
-                Step::PrepareRegisterBlob { key: 77, max_leaf_bytes: BLOCK_SIZE as usize },
+                Step::PrepareRegisterBlob {
+                    key: 77,
+                    max_leaf_bytes: expected_merkle_leaf_bytes(16384) as usize,
+                },
                 Step::AllocateMetadataBuffer { max_len: BLOCK_SIZE as usize },
                 Step::CommitRegisterBlob {
                     key: 77,
@@ -5813,7 +5932,7 @@ pub mod tests {
         }
 
         let valid_metadata =
-            BlobMetadata { merkle_leaves: vec![[0xCCu8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_valid = serialize_metadata(&valid_metadata);
         let mut valid_data = vec![0u8; BLOCK_SIZE as usize];
         valid_data[..encoded_valid.len()].copy_from_slice(&encoded_valid);
@@ -6236,11 +6355,11 @@ pub mod tests {
         // 1. Re-mapping `Mappings #1 -> Mappings #2` on key 100 without `CloseBlob`, where `#1`
         // completes before `#2`: `#1` must be ignored and queued page requests + `wait_for_file`
         // waiters must remain attached until `#2` completes.
-        send_mapping(100, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(100, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
         files.handle_page_request(100, 0..BLOCK_SIZE);
         let mut waiter_100 = std::pin::pin!(files.wait_for_file(100));
         assert!(futures::poll!(&mut waiter_100).is_pending());
-        send_mapping(100, 2, 2 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(100, 2, 4 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
         assert_eq!(service.pending.lock().len(), 2);
 
         // Complete `#1` first; it must not commit or resolve the waiter.
@@ -6258,13 +6377,13 @@ pub mod tests {
         assert_eq!(files.deferred_page_requests.lock().len(), 1);
         files.deferred_page_requests.lock().clear();
         let loaded_100 = waiter_100.await.unwrap();
-        assert_eq!(loaded_100.uncompressed_size(), 2 * BLOCK_SIZE);
+        assert_eq!(loaded_100.uncompressed_size(), 4 * BLOCK_SIZE);
 
         // 2. Re-mapping `Mappings #1 -> Mappings #2` on key 101 without `CloseBlob`, where `#1`
         // fails while `#2` is in flight, and also where `#2` completes before `#1`:
         committed.lock().clear();
-        send_mapping(101, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
-        send_mapping(101, 2, 2 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(101, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(101, 2, 4 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
         // Fail `#1` while `#2` is still loading; `#2` must remain loading without failing or
         // unregistering.
         service.complete_at(0, false);
@@ -6274,41 +6393,41 @@ pub mod tests {
         // Complete `#2`.
         service.complete_at(0, true);
         assert!(files.is_loaded(101));
-        assert_eq!(files.get_file(101).unwrap().uncompressed_size(), 2 * BLOCK_SIZE);
+        assert_eq!(files.get_file(101).unwrap().uncompressed_size(), 4 * BLOCK_SIZE);
 
         // Now test `#2` completing BEFORE `#1` on key 102:
         committed.lock().clear();
-        send_mapping(102, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
-        send_mapping(102, 2, 2 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(102, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(102, 2, 4 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
         // Complete `#2` (index 1) first, then complete `#1` (index 0): `#1` must not overwrite `#2`.
         service.complete_at(1, true);
-        assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 2 * BLOCK_SIZE);
+        assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 4 * BLOCK_SIZE);
         service.complete_at(0, true);
-        assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 2 * BLOCK_SIZE);
+        assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 4 * BLOCK_SIZE);
         assert_eq!(&*committed.lock(), &[(102, vec![[0xBBu8; 32]])]);
 
         // 3. `prepare_register_blob` failing on an unmapped/loading key must transition `key` to
         // `FileState::Failed` and call `fail_blob`, while overwriting already-loaded key 102 skips
         // `prepare_register_blob`.
         *files.delivery_handler().fail_prepare.lock() = Some(zx::Status::NO_MEMORY);
-        assert!(send_mapping(104, 1, BLOCK_SIZE, &mut sender, &receiver).is_err());
+        assert!(send_mapping(104, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).is_err());
         assert!(!files.is_loading(104));
         assert!(!files.is_loaded(104));
         assert_eq!(files.failed_status(104), Some(zx::Status::NO_MEMORY));
         assert_eq!(&*failed.lock(), &[(104, zx::Status::NO_MEMORY)]);
         let err_104 = files.wait_for_file(104).await.err().expect("wait_for_file should fail");
         assert_eq!(err_104.downcast_ref::<zx::Status>(), Some(&zx::Status::NO_MEMORY));
-        send_mapping(102, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(102, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
         service.complete_at(0, true);
         *files.delivery_handler().fail_prepare.lock() = None;
         assert!(files.is_loaded(102));
-        assert_eq!(files.get_file(102).unwrap().uncompressed_size(), BLOCK_SIZE);
+        assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 3 * BLOCK_SIZE);
 
         // `CANCELED` from `prepare_register_blob` drops the guard (`abort_loading`) instead of
         // marking `key` failed or pushing `FailBlob` during shutdown.
         failed.lock().clear();
         *files.delivery_handler().fail_prepare.lock() = Some(zx::Status::CANCELED);
-        assert!(send_mapping(105, 1, BLOCK_SIZE, &mut sender, &receiver).is_err());
+        assert!(send_mapping(105, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).is_err());
         *files.delivery_handler().fail_prepare.lock() = None;
         assert!(!files.is_loading(105));
         assert_eq!(files.failed_status(105), None);
@@ -6321,7 +6440,7 @@ pub mod tests {
         // untyped errors, while preserving explicit wrapped `zx::Status` values.
         failed.lock().clear();
         *files.delivery_handler().fail_commit.lock() = Some(None);
-        send_mapping(103, 1, BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
+        send_mapping(103, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
         let mut waiter_103 = std::pin::pin!(files.wait_for_file(103));
         assert!(futures::poll!(&mut waiter_103).is_pending());
         service.complete_at(0, true);
@@ -6342,7 +6461,7 @@ pub mod tests {
 
         failed.lock().clear();
         *files.delivery_handler().fail_commit.lock() = Some(Some(zx::Status::NO_SPACE));
-        send_mapping(106, 1, BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
+        send_mapping(106, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
         service.complete_at(0, true);
         *files.delivery_handler().fail_commit.lock() = None;
         assert_eq!(files.failed_status(106), Some(zx::Status::NO_SPACE));
@@ -6353,7 +6472,7 @@ pub mod tests {
         failed.lock().clear();
         unregistered.lock().clear();
         *files.delivery_handler().fail_commit.lock() = Some(Some(zx::Status::CANCELED));
-        send_mapping(107, 1, BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
+        send_mapping(107, 1, 3 * BLOCK_SIZE, &mut sender, &receiver).expect("send_mapping failed");
         service.complete_at(0, true);
         *files.delivery_handler().fail_commit.lock() = None;
         assert!(!files.is_loading(107));
@@ -6585,7 +6704,7 @@ pub mod tests {
         let new_data = vec![0xBBu8; BLOCK_SIZE as usize];
 
         let metadata =
-            BlobMetadata { merkle_leaves: vec![[7u8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_metadata = serialize_metadata(&metadata);
 
         // Layout on mock device:
@@ -6681,7 +6800,7 @@ pub mod tests {
         let new_data = vec![0x22u8; BLOCK_SIZE as usize];
 
         let metadata =
-            BlobMetadata { merkle_leaves: vec![[0x33u8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_metadata = serialize_metadata(&metadata);
 
         // Block 0: old data (0x11), Block 1: old metadata
@@ -7141,7 +7260,7 @@ pub mod tests {
     async fn test_failed_registration_commit_marks_entry_failed_and_retires_slot() {
         let blob_key = 96;
         let metadata =
-            BlobMetadata { merkle_leaves: vec![[5u8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_metadata = serialize_metadata(&metadata);
         let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
         device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
@@ -7282,7 +7401,7 @@ pub mod tests {
         let child_key = 177;
         let expected = vec![0xCDu8; BLOCK_SIZE as usize];
         let metadata =
-            BlobMetadata { merkle_leaves: vec![[3u8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_metadata = serialize_metadata(&metadata);
 
         let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
@@ -7341,7 +7460,7 @@ pub mod tests {
         let child_key = 178;
         let stale_key = 179;
         let metadata =
-            BlobMetadata { merkle_leaves: vec![[4u8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_metadata = serialize_metadata(&metadata);
         let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
         device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
@@ -7409,7 +7528,7 @@ pub mod tests {
         let never_loaded_parent_key = 81;
         let child_key = 180;
         let metadata =
-            BlobMetadata { merkle_leaves: vec![[5u8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_metadata = serialize_metadata(&metadata);
         let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
         device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
@@ -7551,7 +7670,7 @@ pub mod tests {
     #[fuchsia::test]
     async fn test_failed_metadata_load_propagates_status_and_recovers_on_overwrite() {
         let valid_meta =
-            BlobMetadata { merkle_leaves: vec![[0xAAu8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_valid = serialize_metadata(&valid_meta);
         // Block 0: data, Block 1: corrupt metadata, Block 2: valid metadata.
         let mut device_data = vec![0u8; (3 * BLOCK_SIZE) as usize];
@@ -7733,7 +7852,7 @@ pub mod tests {
     #[fuchsia::test]
     async fn test_loaded_child_fails_page_request_when_parent_overwrite_fails() {
         let valid_meta =
-            BlobMetadata { merkle_leaves: vec![[0xBBu8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_valid = serialize_metadata(&valid_meta);
         // Block 0: data, Block 1: valid metadata, Block 2: corrupt metadata.
         let mut device_data = vec![0x42u8; (3 * BLOCK_SIZE) as usize];
@@ -7803,7 +7922,7 @@ pub mod tests {
     #[fuchsia::test]
     async fn test_process_mapping_command_early_validation_failure_marks_key_failed() {
         let metadata =
-            BlobMetadata { merkle_leaves: vec![[7u8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_metadata = serialize_metadata(&metadata);
         let mut device_data = vec![0x55u8; (2 * BLOCK_SIZE) as usize];
         device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
@@ -8222,7 +8341,7 @@ pub mod tests {
         }
 
         let valid_meta =
-            BlobMetadata { merkle_leaves: vec![[0xAAu8; 32]], format: BlobFormat::Uncompressed };
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
         let encoded_valid = serialize_metadata(&valid_meta);
         // Block 0: data, Block 1: valid metadata, Block 2: corrupt metadata.
         let mut device_data = vec![0x33u8; (3 * BLOCK_SIZE) as usize];

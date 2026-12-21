@@ -47,6 +47,48 @@ fuzzer_binary_info_test = analysistest.make(
     },
 )
 
+def _fuzzer_link_flags_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    link_actions = [
+        a
+        for a in analysistest.target_actions(env)
+        if a.mnemonic == "CppLink"
+    ]
+    asserts.true(
+        env,
+        len(link_actions) > 0,
+        "Expected at least one `CppLink` action on fuzzer binary target.",
+    )
+    all_args = [arg for a in link_actions for arg in a.argv]
+    for flag in ctx.attr.expected_link_flags:
+        asserts.true(
+            env,
+            flag in all_args,
+            "Expected link flag '{}' in CppLink argv: {}".format(flag, all_args),
+        )
+    for flag in ctx.attr.unexpected_link_flags:
+        asserts.false(
+            env,
+            flag in all_args,
+            "Did not expect link flag '{}' in CppLink argv: {}".format(flag, all_args),
+        )
+    return _end_or_fail_build(env)
+
+fuzzer_link_flags_test = analysistest.make(
+    _fuzzer_link_flags_test_impl,
+    doc = "Checks linker flags on the `CppLink` action of a fuzzer binary.",
+    attrs = {
+        "expected_link_flags": attr.string_list(
+            doc = "Exact flags that must appear in `CppLink` argv.",
+            default = [],
+        ),
+        "unexpected_link_flags": attr.string_list(
+            doc = "Exact flags that must not appear in `CppLink` argv.",
+            default = [],
+        ),
+    },
+)
+
 def _fuzzer_component_info_test_impl(ctx):
     env = analysistest.begin(ctx)
     target = analysistest.target_under_test(env)

@@ -18,6 +18,7 @@ group("tests") {
     ":starnix_kernel_lib-tests",
     "core:tests",
     "cpu_class:tests",
+    "dma_heap:tests",
     "power_stats:tests",
     "runner:tests",
     "service_watcher:tests",

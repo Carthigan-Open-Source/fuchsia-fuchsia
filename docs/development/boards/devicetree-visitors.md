@@ -48,8 +48,8 @@ fx create devicetree visitor --lang cpp --path <VISITOR_PATH>
 
 All visitors must include a devicetree schema file (for example, see
 [`smc.yaml`][smc-yaml]) representing the bindings that it is parsing.
-For a complete devicetree visitor example, see the
-[`example-visitor`][example-visitor] directory.
+For reference visitor implementations, see the
+[`default`][default-visitors] and [`drivers`][driver-visitors] directories.
 
 ### Helper libraries {:#helper-libraries}
 
@@ -83,7 +83,6 @@ behavior.
 [smc-yaml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/devicetree/visitors/default/smc/smc.yaml
 [driver-visitor-h]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/devicetree/visitors/driver-visitor.h
 [bindings]: https://devicetree-specification.readthedocs.io/en/v0.3/device-bindings.html#device-bindings
-[example-visitor]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/devicetree/examples/example-visitor/
 [phandle]: https://devicetree-specification.readthedocs.io/en/v0.3/devicetree-basics.html#phandle
 [devicetree-binding]: /docs/development/boards/devicetree-overview.md#devicetree-bindings-and-visitors
 [board-driver]: /docs/development/boards/bringup.md#board-driver

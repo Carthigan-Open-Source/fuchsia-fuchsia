@@ -2,40 +2,32 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{Error, bail};
+use anyhow::{Error, anyhow, bail};
 use fuchsia_sync::Mutex;
-use mapping::{DELIVERY_VMO_SIZE, DeliveryCommand, RawDeliveryCommand, pager_fail_status};
+use mapping::{DeliveryCommand, RawDeliveryCommand, pager_fail_status};
 use std::collections::HashMap;
 use std::sync::Arc;
-use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
+use storage_ptr_slice::PtrByteSlice;
 use storage_units::page_size;
 use zx;
 
-fn is_payload_in_bounds(payload_region_offset: usize, offset: u32, length: u32) -> bool {
-    payload_region_offset
-        .checked_add(offset as usize)
-        .and_then(|start| start.checked_add(length as usize))
-        .is_some_and(|end| end <= DELIVERY_VMO_SIZE as usize)
+fn is_payload_in_bounds(payload_size: usize, offset: u32, length: u32) -> bool {
+    (offset as usize).checked_add(length as usize).is_some_and(|end| end <= payload_size)
 }
 
 // The sender is expected to push non-empty, page-aligned payloads. If a payload is the final chunk
 // of a blob and does not end on a page boundary, the sender extends `length` to the next page
 // boundary and zero-pads the trailing bytes, as required by `fuchsia-merkle`'s `verify_aligned`.
-fn is_valid_payload_chunk(
-    payload_region_offset: usize,
-    blob_offset: u64,
-    offset: u32,
-    length: u32,
-) -> bool {
+fn is_valid_payload_chunk(payload_size: usize, blob_offset: u64, offset: u32, length: u32) -> bool {
     let page_size = page_size();
     length > 0
         && page_size.is_aligned(blob_offset | (offset as u64) | (length as u64))
-        && is_payload_in_bounds(payload_region_offset, offset, length)
+        && is_payload_in_bounds(payload_size, offset, length)
 }
 
 #[derive(Copy, Clone)]
 struct PayloadTail {
-    payload_region_offset: usize,
+    payload_size: usize,
     blob_offset: u64,
     offset: u32,
     total_length: u32,
@@ -51,12 +43,7 @@ impl PayloadTail {
         self.blob_offset.checked_add(self.total_length as u64) == Some(next_blob_offset)
             && self.offset.checked_add(self.total_length) == Some(next_offset)
             && self.total_length.checked_add(next_length).is_some()
-            && is_valid_payload_chunk(
-                self.payload_region_offset,
-                next_blob_offset,
-                next_offset,
-                next_length,
-            )
+            && is_valid_payload_chunk(self.payload_size, next_blob_offset, next_offset, next_length)
     }
 }
 
@@ -91,7 +78,7 @@ impl<'a> CoalescedPayload<'a> {
 
     fn validate(&self) -> Result<(), Error> {
         if !is_valid_payload_chunk(
-            self.raw_msg.payload_region_offset(),
+            self.raw_msg.payload_size(),
             self.blob_offset,
             self.offset,
             self.total_length,
@@ -115,7 +102,7 @@ impl<'a> CoalescedPayload<'a> {
         match_next: impl FnOnce(PayloadTail, &RawDeliveryCommand) -> Option<(u32, R)>,
     ) -> Option<R> {
         let tail = PayloadTail {
-            payload_region_offset: self.raw_msg.payload_region_offset(),
+            payload_size: self.raw_msg.payload_size(),
             blob_offset: self.blob_offset,
             offset: self.offset,
             total_length: self.total_length,
@@ -138,15 +125,18 @@ impl<'a> CoalescedPayload<'a> {
         Some(extra)
     }
 
-    fn take_unverified_chunk(&mut self) -> Option<(u64, PtrByteSlice<'_>)> {
+    fn take_unverified_chunk(&mut self) -> Result<Option<(u64, PtrByteSlice<'_>)>, Error> {
         let len = self.total_length - self.verified_length;
         if len == 0 {
-            return None;
+            return Ok(None);
         }
         let chunk_blob_offset = self.blob_offset + self.verified_length as u64;
         let chunk_offset = self.offset + self.verified_length;
+        let Some(slice) = self.raw_msg.try_payload_slice(chunk_offset, len) else {
+            bail!("Delivery payload slice out of bounds: offset={chunk_offset}, len={len}");
+        };
         self.verified_length = self.total_length;
-        Some((chunk_blob_offset, self.raw_msg.payload_slice(chunk_offset, len)))
+        Ok(Some((chunk_blob_offset, slice)))
     }
 }
 
@@ -188,7 +178,7 @@ impl<'a> UnverifiedPages<'a> {
 
     // Claims all currently queued contiguous `Data` continuations for `self.key` and returns
     // `(target_offset, slice)` for the unverified portion, or `None` once caught up.
-    pub fn next_chunk(&mut self) -> Option<(u64, PtrByteSlice<'_>)> {
+    pub fn next_chunk(&mut self) -> Result<Option<(u64, PtrByteSlice<'_>)>, Error> {
         let expected_key = self.key;
         while self
             .payload
@@ -248,13 +238,27 @@ impl<'a> ChildData<'a> {
         self.payload.delivery_offset()
     }
 
-    pub fn payload_mut_slice(&mut self) -> MutPtrByteSlice<'_> {
-        self.payload.raw_msg.payload_mut_slice(self.payload.offset, self.payload.total_length)
+    pub fn zero_payload_range(&self, range: std::ops::Range<u32>) -> Result<(), Error> {
+        if range.start > range.end || range.end > self.payload.total_length {
+            bail!(
+                "Child payload zero range out of bounds: {range:?} (len={})",
+                self.payload.total_length
+            );
+        }
+        let vmo_offset = self
+            .payload
+            .offset
+            .checked_add(range.start)
+            .ok_or_else(|| anyhow!("Child payload zero offset overflow"))?;
+        self.payload
+            .raw_msg
+            .zero_payload_range(vmo_offset, range.end - range.start)
+            .map_err(|status| anyhow!("Child payload zero failed: {status}"))
     }
 
     // Claims all currently queued contiguous `ChildData` continuations for `self.child_key` and
     // returns `(parent_offset, slice)` for the unverified parent portion, or `None` once caught up.
-    pub fn next_chunk(&mut self) -> Option<(u64, PtrByteSlice<'_>)> {
+    pub fn next_chunk(&mut self) -> Result<Option<(u64, PtrByteSlice<'_>)>, Error> {
         let expected_child_key = self.child_key;
         let page_size = page_size();
         // To coalesce two `ChildData` chunks into a single `supply_pages` call on `delivery_vmo`,
@@ -383,7 +387,7 @@ impl TestVmoProvider {
 
 impl DeliveryQueueProvider for TestVmoProvider {
     fn deliver_pages(&self, mut unverified_pages: UnverifiedPages<'_>) -> Result<(), Error> {
-        while unverified_pages.next_chunk().is_some() {}
+        while unverified_pages.next_chunk()?.is_some() {}
         let key = unverified_pages.key();
         let target_offset = unverified_pages.target_offset();
         let vmos = self.vmos.lock();
@@ -493,14 +497,14 @@ impl DeliveryQueueProcessor {
                 // `ZX_PAGER_OP_FAIL` calls) before releasing the claim lock so subsequent commands
                 // for this blob claimed by other worker threads cannot overtake them.
                 Ok(DeliveryCommand::RegisterBlob { key, offset, length, read_alignment }) => {
-                    if !is_payload_in_bounds(msg.payload_region_offset(), offset, length) {
-                        log::warn!("RegisterBlob payload out of bounds");
-                    } else if let Err(error) = provider.register_blob(
-                        key,
-                        msg.payload_slice(offset, length),
-                        read_alignment as usize,
-                    ) {
-                        log::warn!(error:?; "Failed to handle RegisterBlob command");
+                    if let Some(leaf_data) = msg.try_payload_slice(offset, length) {
+                        if let Err(error) =
+                            provider.register_blob(key, leaf_data, read_alignment as usize)
+                        {
+                            log::warn!(error:?; "Failed to handle RegisterBlob command");
+                        }
+                    } else {
+                        log::warn!(key, offset, length; "RegisterBlob payload out of bounds");
                     }
                     None
                 }
@@ -624,6 +628,7 @@ impl Drop for DeliveryQueueProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mapping::DELIVERY_VMO_SIZE;
     use vmo_fifo::SyncSender;
 
     #[fuchsia::test]
@@ -663,7 +668,8 @@ mod tests {
 
         let mut pages =
             UnverifiedPages::new(receiver.claim().unwrap(), 1, 0, off0, chunk_size as u32).unwrap();
-        let (chunk_off, slice) = pages.next_chunk().unwrap();
+        let (chunk_off, slice) =
+            pages.next_chunk().expect("next_chunk failed").expect("next_chunk returned None");
         assert_eq!((chunk_off, slice.len()), (0, 2 * chunk_size));
 
         for target_chunk in [2usize, 4] {
@@ -682,9 +688,10 @@ mod tests {
         }
         drop(buf);
 
-        let (chunk_off, slice) = pages.next_chunk().unwrap();
+        let (chunk_off, slice) =
+            pages.next_chunk().expect("next_chunk failed").expect("next_chunk returned None");
         assert_eq!((chunk_off, slice.len()), ((2 * chunk_size) as u64, chunk_size));
-        assert!(pages.next_chunk().is_none());
+        assert!(pages.next_chunk().expect("next_chunk failed").is_none());
         assert_eq!(pages.len_in_bytes(), 3 * chunk_size);
         drop(pages);
         // Pop the uncoalesced non-contiguous fourth message.
@@ -735,10 +742,266 @@ mod tests {
             (chunk_size - 4096) as u32,
         );
         child.validate().unwrap();
-        let (parent_off, slice) = child.next_chunk().unwrap();
+        let (parent_off, slice) =
+            child.next_chunk().expect("next_chunk failed").expect("next_chunk returned None");
         assert_eq!((parent_off, slice.len()), (0, 2 * chunk_size));
         assert_eq!(child.child_length as usize, 2 * chunk_size - 4096);
-        assert!(child.next_chunk().is_none());
+        assert!(child.next_chunk().expect("next_chunk failed").is_none());
+    }
+
+    #[fuchsia::test]
+    fn test_payload_bounds_checked_against_actual_vmo_size() {
+        // Use a VMO smaller than `DELIVERY_VMO_SIZE` so offsets beyond the actual VMO but below
+        // `DELIVERY_VMO_SIZE` verify bounds are checked against the mapped VMO size.
+        let vmo_size = 512 * 1024u64;
+        assert!(vmo_size < DELIVERY_VMO_SIZE);
+        let page = page_size().get() as u32;
+        let vmo = zx::Vmo::create(vmo_size).expect("create vmo failed");
+        let sender = SyncSender::<RawDeliveryCommand>::new(
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed"),
+            page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            vmo,
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("Receiver::new failed");
+
+        let oob_offset = receiver.payload_size() as u32;
+        sender
+            .push(
+                DeliveryCommand::Data {
+                    key: 1,
+                    target_offset: 0,
+                    length: page,
+                    offset: oob_offset,
+                }
+                .into(),
+            )
+            .expect("push oob Data failed");
+        let msg = receiver.claim().expect("claim oob Data failed");
+        let err = UnverifiedPages::new(msg, 1, 0, oob_offset, page)
+            .err()
+            .expect("UnverifiedPages::new should reject out-of-bounds payload");
+        assert!(
+            err.to_string().contains("Invalid delivery payload chunk"),
+            "unexpected err: {err}"
+        );
+
+        sender
+            .push(
+                DeliveryCommand::ChildData {
+                    parent_offset: 0,
+                    offset: oob_offset,
+                    length: page,
+                    child_key: 2,
+                    child_target_offset: 0,
+                    in_chunk_offset: 0,
+                    child_length: page,
+                }
+                .into(),
+            )
+            .expect("push oob ChildData failed");
+        let mut child = ChildData::new(
+            receiver.claim().expect("claim oob ChildData failed"),
+            0,
+            oob_offset,
+            page,
+            2,
+            0,
+            0,
+            page,
+        );
+        let err = child.validate().expect_err("ChildData::validate should reject oob payload");
+        assert!(
+            err.to_string().contains("Invalid delivery payload chunk"),
+            "unexpected err: {err}"
+        );
+        let err = child
+            .zero_payload_range(0..page)
+            .expect_err("zero_payload_range should reject oob VMO range");
+        assert!(
+            err.to_string().contains("Child payload zero failed: OUT_OF_RANGE"),
+            "unexpected err: {err}"
+        );
+        let err = child
+            .zero_payload_range(0..page + 1)
+            .expect_err("zero_payload_range should reject range past chunk");
+        assert!(
+            err.to_string().contains("Child payload zero range out of bounds"),
+            "unexpected err: {err}"
+        );
+        #[allow(clippy::reversed_empty_ranges)]
+        let err = child
+            .zero_payload_range(2..1)
+            .expect_err("zero_payload_range should reject inverted range");
+        assert!(
+            err.to_string().contains("Child payload zero range out of bounds"),
+            "unexpected err: {err}"
+        );
+        let err = child
+            .next_chunk()
+            .err()
+            .expect("ChildData::next_chunk should reject out-of-bounds slice");
+        assert!(
+            err.to_string().contains("Delivery payload slice out of bounds"),
+            "unexpected err: {err}"
+        );
+        drop(child);
+
+        // Verify coalescing stops before a contiguous continuation that crosses the actual VMO
+        // payload boundary, leaving the out-of-bounds message unclaimed in the FIFO.
+        let last_valid_offset = oob_offset - page;
+        sender
+            .push(
+                DeliveryCommand::Data {
+                    key: 1,
+                    target_offset: 0,
+                    length: page,
+                    offset: last_valid_offset,
+                }
+                .into(),
+            )
+            .expect("push last valid Data failed");
+        sender
+            .push(
+                DeliveryCommand::Data {
+                    key: 1,
+                    target_offset: page as u64,
+                    length: page,
+                    offset: oob_offset,
+                }
+                .into(),
+            )
+            .expect("push oob continuation Data failed");
+        let mut pages = UnverifiedPages::new(
+            receiver.claim().expect("claim last valid Data failed"),
+            1,
+            0,
+            last_valid_offset,
+            page,
+        )
+        .expect("last valid Data should be accepted");
+        let (chunk_off, slice) =
+            pages.next_chunk().expect("next_chunk failed").expect("next_chunk returned None");
+        assert_eq!((chunk_off, slice.len()), (0, page as usize));
+        assert!(pages.next_chunk().expect("next_chunk failed").is_none());
+        drop(pages);
+        // The out-of-bounds continuation must still be queued and fail validation when claimed.
+        let oob_msg = receiver.claim().expect("oob Data continuation should remain unclaimed");
+        let err = UnverifiedPages::new(oob_msg, 1, page as u64, oob_offset, page)
+            .err()
+            .expect("UnverifiedPages::new should reject oob continuation");
+        assert!(
+            err.to_string().contains("Invalid delivery payload chunk"),
+            "unexpected err: {err}"
+        );
+
+        sender
+            .push(
+                DeliveryCommand::ChildData {
+                    parent_offset: 0,
+                    offset: last_valid_offset,
+                    length: page,
+                    child_key: 2,
+                    child_target_offset: 0,
+                    in_chunk_offset: 0,
+                    child_length: page,
+                }
+                .into(),
+            )
+            .expect("push last valid ChildData failed");
+        sender
+            .push(
+                DeliveryCommand::ChildData {
+                    parent_offset: page as u64,
+                    offset: oob_offset,
+                    length: page,
+                    child_key: 2,
+                    child_target_offset: page as u64,
+                    in_chunk_offset: 0,
+                    child_length: page,
+                }
+                .into(),
+            )
+            .expect("push oob continuation ChildData failed");
+        let mut child = ChildData::new(
+            receiver.claim().expect("claim last valid ChildData failed"),
+            0,
+            last_valid_offset,
+            page,
+            2,
+            0,
+            0,
+            page,
+        );
+        child.validate().expect("last valid ChildData should be accepted");
+        let (parent_off, slice) =
+            child.next_chunk().expect("next_chunk failed").expect("next_chunk returned None");
+        assert_eq!((parent_off, slice.len()), (0, page as usize));
+        assert_eq!(child.child_length, page);
+        assert!(child.next_chunk().expect("next_chunk failed").is_none());
+        child.zero_payload_range(0..page).expect("in-bounds zero_payload_range failed");
+        drop(child);
+        let oob_child = ChildData::new(
+            receiver.claim().expect("oob ChildData continuation should remain unclaimed"),
+            page as u64,
+            oob_offset,
+            page,
+            2,
+            page as u64,
+            0,
+            page,
+        );
+        let err =
+            oob_child.validate().expect_err("ChildData::validate should reject oob continuation");
+        assert!(
+            err.to_string().contains("Invalid delivery payload chunk"),
+            "unexpected err: {err}"
+        );
+        drop(oob_child);
+
+        // Verify `zero_payload_range` rejects a range exceeding the chunk length even when the
+        // VMO has valid space immediately after the chunk, leaving adjacent bytes untouched.
+        let adjacent_vmo_offset = receiver.payload_region_offset() as u64 + page as u64;
+        let adjacent_pattern = vec![0xAAu8; page as usize];
+        receiver.vmo().write(&adjacent_pattern, adjacent_vmo_offset).expect("vmo write failed");
+        sender
+            .push(
+                DeliveryCommand::ChildData {
+                    parent_offset: 0,
+                    offset: 0,
+                    length: page,
+                    child_key: 2,
+                    child_target_offset: 0,
+                    in_chunk_offset: 0,
+                    child_length: page,
+                }
+                .into(),
+            )
+            .expect("push in-bounds ChildData failed");
+        let in_bounds_child = ChildData::new(
+            receiver.claim().expect("claim in-bounds ChildData failed"),
+            0,
+            0,
+            page,
+            2,
+            0,
+            0,
+            page,
+        );
+        let err = in_bounds_child
+            .zero_payload_range(0..page + 1)
+            .expect_err("zero_payload_range should reject range past chunk");
+        assert!(
+            err.to_string().contains("Child payload zero range out of bounds"),
+            "unexpected err: {err}"
+        );
+        let mut adjacent_after = vec![0u8; page as usize];
+        receiver.vmo().read(&mut adjacent_after, adjacent_vmo_offset).expect("vmo read failed");
+        assert_eq!(adjacent_after, adjacent_pattern);
     }
 
     #[fuchsia::test]

@@ -77,7 +77,7 @@ pub const SUPER_BLOCK_CHUNK_SIZE: u64 = 65536;
 pub(crate) const MIN_SUPER_BLOCK_SIZE: u64 = 4096;
 
 /// All superblocks start with the magic bytes "FxfsSupr".
-const SUPER_BLOCK_MAGIC: &[u8; 8] = b"FxfsSupr";
+pub(super) const SUPER_BLOCK_MAGIC: &[u8; 8] = b"FxfsSupr";
 
 /// An enum representing one of our super-block instances.
 ///

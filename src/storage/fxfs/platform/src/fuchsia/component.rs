@@ -30,8 +30,8 @@ use fidl_fuchsia_storage_block::{self as fblock, BlockMarker};
 use fs_inspect::{FsInspect, FsInspectTree, InfoData, UsageData};
 use fuchsia_async as fasync;
 use fuchsia_component_client::connect_to_protocol;
-use futures::TryStreamExt;
 use futures::lock::Mutex;
+use futures::{FutureExt as _, TryStreamExt};
 use fxfs::filesystem::{
     DriverPager, FxFilesystem, FxFilesystemBuilder, MIN_BLOCK_SIZE, OpenFxFilesystem, mkfs,
 };
@@ -41,6 +41,7 @@ use fxfs::serialized_types::LATEST_VERSION;
 use fxfs::{fsck, metrics};
 use fxfs_trace::{TraceFutureExt, trace_future_args};
 use refaults_vmo::PageFaultCounter;
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::{Arc, Weak};
 use storage_device::DeviceHolder;
@@ -59,6 +60,90 @@ pub async fn new_block_client(remote: ClientEnd<BlockMarker>) -> Result<RemoteBl
     Ok(RemoteBlockClient::new(remote.into_proxy()).await?)
 }
 
+#[derive(Debug)]
+struct FsckInspectData {
+    fragmentation: fsck::FragmentationStats,
+    warnings: u64,
+}
+
+impl From<&fsck::FsckResult> for FsckInspectData {
+    fn from(result: &fsck::FsckResult) -> Self {
+        Self { fragmentation: result.fragmentation.clone(), warnings: result.warnings.len() as u64 }
+    }
+}
+
+impl FsckInspectData {
+    fn record_into(&self, node: &fuchsia_inspect::Node) {
+        fsck::record_fsck_inspect(node, self.warnings, &self.fragmentation);
+    }
+}
+
+#[derive(Default)]
+struct FsckInspectState {
+    filesystem: Option<FsckInspectData>,
+    volumes: BTreeMap<String, FsckInspectData>,
+}
+
+impl FsckInspectState {
+    fn record_into(&self, root: &fuchsia_inspect::Node) {
+        if let Some(filesystem) = &self.filesystem {
+            root.record_child("filesystem", |n| filesystem.record_into(n));
+        }
+        if !self.volumes.is_empty() {
+            root.record_child("volumes", |volumes_node| {
+                for (name, data) in &self.volumes {
+                    volumes_node.record_child(name, |n| data.record_into(n));
+                }
+            });
+        }
+    }
+}
+
+/// Cloneable handle owning the `fsck` lazy Inspect node attached under `fs.detail` (or a test
+/// parent node) and recording filesystem and per-volume [`fsck::FsckResult`] values.
+#[derive(Clone)]
+pub(crate) struct FsckInspect {
+    state: Arc<fuchsia_sync::Mutex<FsckInspectState>>,
+    _node: Arc<fuchsia_inspect::LazyNode>,
+}
+
+impl FsckInspect {
+    pub(crate) fn new(parent: &fuchsia_inspect::Node) -> Self {
+        let state = Arc::new(fuchsia_sync::Mutex::new(FsckInspectState::default()));
+        let state_weak = Arc::downgrade(&state);
+        let node = parent.create_lazy_child("fsck", move || {
+            let state_weak = state_weak.clone();
+            async move {
+                let inspector = fuchsia_inspect::Inspector::default();
+                if let Some(state) = state_weak.upgrade() {
+                    state.lock().record_into(inspector.root());
+                }
+                Ok(inspector)
+            }
+            .boxed()
+        });
+        Self { state, _node: Arc::new(node) }
+    }
+
+    pub(crate) fn record_filesystem(&self, result: &fsck::FsckResult) {
+        self.state.lock().filesystem = Some(FsckInspectData::from(result));
+    }
+
+    pub(crate) fn record_volume(&self, name: &str, result: &fsck::FsckResult) {
+        self.state.lock().volumes.insert(name.to_string(), FsckInspectData::from(result));
+    }
+
+    pub(crate) fn remove_volume(&self, name: &str) {
+        self.state.lock().volumes.remove(name);
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.lock();
+        state.filesystem = None;
+        state.volumes.clear();
+    }
+}
+
 /// Runs Fxfs as a component.
 pub struct Component {
     state: Mutex<State>,
@@ -68,6 +153,9 @@ pub struct Component {
 
     // Background reporter for filing crash reports when fsck encounters issues.
     crash_reporter: FsckCrashReporter,
+
+    // Inspect node exposing the latest filesystem and per-volume fsck results.
+    fsck_inspect: FsckInspect,
 
     // The root of the pseudo filesystem for the component.
     export_dir: Arc<vfs::directory::immutable::Simple>,
@@ -131,7 +219,11 @@ enum State {
 }
 
 impl State {
-    async fn stop(&mut self, outgoing_dir: &vfs::directory::immutable::Simple) {
+    async fn stop(
+        &mut self,
+        outgoing_dir: &vfs::directory::immutable::Simple,
+        fsck_inspect: &FsckInspect,
+    ) {
         if let State::Running(RunningState { fs, volumes, .. }) =
             std::mem::replace(self, State::Stopped)
         {
@@ -140,25 +232,35 @@ impl State {
             let _ = outgoing_dir.remove_entry("debug", /* must_be_directory: */ false);
             volumes.terminate().await;
             let _ = fs.deref().close().await;
+            fsck_inspect.clear();
         }
     }
 }
 
 impl Component {
     pub fn new() -> Arc<Self> {
-        Self::new_inner(FsckCrashReporter::new())
+        Self::new_inner(FsckCrashReporter::new(), &metrics::detail())
     }
 
     #[cfg(test)]
     pub(crate) fn with_crash_reporter(crash_reporter: FsckCrashReporter) -> Arc<Self> {
-        Self::new_inner(crash_reporter)
+        Self::new_inner(crash_reporter, &fuchsia_inspect::Node::default())
     }
 
-    fn new_inner(crash_reporter: FsckCrashReporter) -> Arc<Self> {
+    #[cfg(test)]
+    pub(crate) fn with_inspect_parent(parent: &fuchsia_inspect::Node) -> Arc<Self> {
+        Self::new_inner(FsckCrashReporter::new(), parent)
+    }
+
+    fn new_inner(
+        crash_reporter: FsckCrashReporter,
+        inspect_parent: &fuchsia_inspect::Node,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::Stopped),
             scope: ExecutionScope::new(),
             crash_reporter,
+            fsck_inspect: FsckInspect::new(inspect_parent),
             export_dir: vfs::directory::immutable::simple(),
         })
     }
@@ -321,9 +423,12 @@ impl Component {
         // TODO(https://fxbug.dev/42174810): This is not very graceful.  It would be better for the
         // client to explicitly shut down all volumes first, and make this fail if there are
         // remaining active connections.  Fix the bug in fs_test which requires this.
-        state.stop(&self.export_dir).await;
-        let fsck_collector =
-            options.fsck_before_start.unwrap_or(false).then(FsckIssueCollector::default);
+        state.stop(&self.export_dir, &self.fsck_inspect).await;
+        let fsck_before_start = options.fsck_before_start.unwrap_or(false);
+        if fsck_before_start {
+            self.fsck_inspect.clear();
+        }
+        let fsck_collector = fsck_before_start.then(FsckIssueCollector::default);
         let res = self.start_serving(&mut state, device, options, fsck_collector.as_ref()).await;
         if let Some(collector) = fsck_collector {
             self.crash_reporter.report_result(FsckScope::Filesystem, &collector, &res);
@@ -379,7 +484,16 @@ impl Component {
             .driver_pager(driver_pager)
             .power_manager(FuchsiaPowerManager::new());
         if let Some(collector) = fsck_collector {
-            builder = builder.fsck_before_open_on_error(collector.on_error());
+            let fsck_inspect = self.fsck_inspect.clone();
+            builder =
+                builder.fsck_before_open_with_callbacks(collector.on_error(), move |result| {
+                    fsck_inspect.record_filesystem(result);
+                    info!(
+                        fragmentation:? = result.fragmentation,
+                        warnings = result.warnings.len();
+                        "fsck_before_start complete"
+                    );
+                });
         }
         let fs = builder
             .open(DeviceHolder::new(
@@ -417,6 +531,7 @@ impl Component {
         )
         .await?;
         volumes.set_fsck_crash_reporter(self.crash_reporter.clone());
+        volumes.set_fsck_inspect(self.fsck_inspect.clone());
 
         self.export_dir.add_entry_may_overwrite(
             "volumes",
@@ -462,6 +577,7 @@ impl Component {
             BlockDevice::new(new_block_client(device).await?, /* read_only: */ false).await?,
         );
         mkfs(device).await?;
+        self.fsck_inspect.clear();
         info!("Formatted filesystem");
         Ok(())
     }
@@ -500,8 +616,8 @@ impl Component {
         }
         .await;
         self.crash_reporter.report_result(FsckScope::Filesystem, &collector, &res);
-        // TODO(https://fxbug.dev/311550633): Stash ok res in inspect.
         let result = res?;
+        self.fsck_inspect.record_filesystem(&result);
         info!(
             fragmentation:? = result.fragmentation,
             warnings = result.warnings.len();
@@ -576,7 +692,7 @@ impl Component {
     }
 
     async fn shutdown(&self) {
-        self.state.lock().await.stop(&self.export_dir).await;
+        self.state.lock().await.stop(&self.export_dir, &self.fsck_inspect).await;
         self.crash_reporter.shutdown().await;
         info!("Filesystem terminated");
     }
@@ -729,6 +845,7 @@ impl Component {
 mod tests {
     use super::{Component, new_block_client};
     use crate::fuchsia::remote_crypt::RemoteCrypt;
+    use diagnostics_assertions::{AnyProperty, NonZeroUintProperty, assert_data_tree};
     use fidl::endpoints::{ClientEnd, Proxy};
     use fidl_fuchsia_fs::AdminMarker;
     use fidl_fuchsia_fs_startup::{
@@ -743,6 +860,8 @@ mod tests {
         connect_to_named_protocol_at_dir_root, connect_to_protocol_at_dir_svc,
     };
     use fuchsia_fs::directory::{open_directory, open_file, readdir};
+    use fuchsia_inspect::Inspector;
+    use fuchsia_inspect::reader::{Property, read as read_inspect};
     use futures::future::{BoxFuture, FusedFuture, FutureExt};
     use futures::{pin_mut, select};
     use fxfs::filesystem::FxFilesystem;
@@ -1138,6 +1257,395 @@ mod tests {
             let admin_proxy = connect_to_protocol_at_dir_svc::<AdminMarker>(&client_end)
                 .expect("Unable to connect to Admin protocol");
             admin_proxy.shutdown().await.expect("shutdown failed");
+            drop(lifecycle_client);
+        }
+        .fuse();
+
+        pin_mut!(task);
+        loop {
+            select! {
+                () = component_task => {},
+                () = task => break,
+            }
+        }
+        component_task.await;
+    }
+
+    #[fuchsia::test(threads = 2)]
+    async fn test_fsck_result_exported_to_inspect() {
+        const BLOCK_SIZE: u32 = 512;
+        const BLOCK_COUNT: u64 = 16384;
+        let block_server = Arc::new(
+            VmoBackedServer::new(BLOCK_COUNT, BLOCK_SIZE, &[])
+                .expect("Failed to create VmoBackedServer"),
+        );
+
+        {
+            let fs = FxFilesystem::new_empty(DeviceHolder::new(
+                BlockDevice::new(
+                    new_block_client(block_server.connect())
+                        .await
+                        .expect("Unable to create block client"),
+                    false,
+                )
+                .await
+                .unwrap(),
+            ))
+            .await
+            .expect("FxFilesystem::new_empty failed");
+            fs.close().await.expect("close failed");
+        }
+
+        let inspector = Inspector::default();
+        let (client_end, server_end) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        let (lifecycle_client, lifecycle_server) =
+            fidl::endpoints::create_proxy::<LifecycleMarker>();
+
+        let component = Component::with_inspect_parent(inspector.root());
+        let mut component_task = Box::pin(
+            async move {
+                component
+                    .run(server_end.into_channel(), Some(lifecycle_server.into_channel()))
+                    .await
+                    .expect("Failed to run component");
+            }
+            .fuse(),
+        );
+
+        async fn histogram_total(inspector: &Inspector, path: &[&str], prop: &str) -> u64 {
+            let hierarchy = read_inspect(inspector).await.expect("read_inspect failed");
+            let node = hierarchy.get_child_by_path(path).expect("missing inspect child");
+            match node.get_property(prop) {
+                Some(Property::UintArray(_, content)) => {
+                    content.raw_values().iter().copied().sum::<u64>()
+                }
+                other => panic!("unexpected property {prop}: {other:?}"),
+            }
+        }
+
+        let block_server_clone = block_server.clone();
+        let task = async move {
+            let startup_proxy = connect_to_protocol_at_dir_svc::<StartupMarker>(&client_end)
+                .expect("Unable to connect to Startup protocol");
+
+            // Before any fsck runs, `fsck` node is empty.
+            assert_data_tree!(inspector, root: {
+                fsck: {},
+            });
+
+            // 1. Startup.Check while Stopped populates `fsck/filesystem`.
+            startup_proxy
+                .check(block_server_clone.connect(), CheckOptions::default())
+                .await
+                .expect("Check failed (FIDL)")
+                .expect("Check while stopped failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    filesystem: {
+                        warnings: 0u64,
+                        fragmentation: {
+                            extent_size: AnyProperty,
+                            extent_count: AnyProperty,
+                            free_space: AnyProperty,
+                            max_extent_count: NonZeroUintProperty,
+                            graveyard_objects: 0u64,
+                            graveyard_extents: 0u64,
+                        },
+                    },
+                },
+            });
+            assert!(
+                histogram_total(
+                    &inspector,
+                    &["fsck", "filesystem", "fragmentation"],
+                    "extent_size"
+                )
+                .await
+                    > 0
+            );
+
+            // 2. Startup.Start without `fsck_before_start` preserves the preceding Startup.Check
+            // result.
+            startup_proxy
+                .start(block_server_clone.connect(), &StartOptions::default())
+                .await
+                .expect("Start failed (FIDL)")
+                .expect("Start failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    filesystem: {
+                        warnings: 0u64,
+                        fragmentation: {
+                            extent_size: AnyProperty,
+                            extent_count: AnyProperty,
+                            free_space: AnyProperty,
+                            max_extent_count: NonZeroUintProperty,
+                            graveyard_objects: 0u64,
+                            graveyard_extents: 0u64,
+                        },
+                    },
+                },
+            });
+
+            // 3. Create a volume, write a file, unmount it, and run Volume.Check.
+            let volumes_proxy = connect_to_protocol_at_dir_svc::<VolumesMarker>(&client_end)
+                .expect("Unable to connect to Volumes protocol");
+            let (vol_dir, vol_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            volumes_proxy
+                .create("vol", vol_server, CreateOptions::default(), MountOptions::default())
+                .await
+                .expect("Volumes.Create FIDL failed")
+                .expect("Volumes.Create failed");
+            let root_dir =
+                open_directory(&vol_dir, "root", fio::PERM_READABLE | fio::PERM_WRITABLE)
+                    .await
+                    .expect("open root dir failed");
+            let file_a = open_file(
+                &root_dir,
+                "a",
+                fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .await
+            .expect("create file a failed");
+            fuchsia_fs::file::write(&file_a, &[1u8; 8192]).await.expect("write file a failed");
+            fuchsia_fs::file::close(file_a).await.expect("close file a failed");
+            drop(root_dir);
+            let vol_admin = connect_to_protocol_at_dir_svc::<AdminMarker>(&vol_dir)
+                .expect("connect volume Admin failed");
+            vol_admin.shutdown().await.expect("volume shutdown failed");
+            drop(vol_dir);
+
+            let volume_proxy =
+                connect_to_named_protocol_at_dir_root::<VolumeMarker>(&client_end, "volumes/vol")
+                    .expect("connect VolumeMarker failed");
+            volume_proxy
+                .check(CheckOptions::default())
+                .await
+                .expect("Volume.Check FIDL failed")
+                .expect("Volume.Check failed");
+
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    filesystem: {
+                        warnings: 0u64,
+                        fragmentation: {
+                            extent_size: AnyProperty,
+                            extent_count: AnyProperty,
+                            free_space: AnyProperty,
+                            max_extent_count: NonZeroUintProperty,
+                            graveyard_objects: 0u64,
+                            graveyard_extents: 0u64,
+                        },
+                    },
+                    volumes: {
+                        vol: {
+                            warnings: 0u64,
+                            fragmentation: {
+                                extent_size: AnyProperty,
+                                extent_count: AnyProperty,
+                                free_space: AnyProperty,
+                                max_extent_count: NonZeroUintProperty,
+                                graveyard_objects: 0u64,
+                                graveyard_extents: 0u64,
+                            },
+                        },
+                    },
+                },
+            });
+            let first_vol_extents = histogram_total(
+                &inspector,
+                &["fsck", "volumes", "vol", "fragmentation"],
+                "extent_size",
+            )
+            .await;
+            assert!(first_vol_extents > 0);
+
+            // 4. Write another file and re-run both Startup.Check (while Running) and Volume.Check
+            // to verify clean overwrite with updated counts and no duplicate nodes.
+            let (vol_dir, vol_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            volume_proxy
+                .mount(vol_server, MountOptions::default())
+                .await
+                .expect("Volume.Mount FIDL failed")
+                .expect("Volume.Mount failed");
+            let root_dir =
+                open_directory(&vol_dir, "root", fio::PERM_READABLE | fio::PERM_WRITABLE)
+                    .await
+                    .expect("open root dir failed");
+            let file_b = open_file(
+                &root_dir,
+                "b",
+                fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .await
+            .expect("create file b failed");
+            fuchsia_fs::file::write(&file_b, &[2u8; 16384]).await.expect("write file b failed");
+            fuchsia_fs::file::close(file_b).await.expect("close file b failed");
+            drop(root_dir);
+            let vol_admin = connect_to_protocol_at_dir_svc::<AdminMarker>(&vol_dir)
+                .expect("connect volume Admin failed");
+            vol_admin.shutdown().await.expect("volume shutdown failed");
+            drop(vol_dir);
+
+            startup_proxy
+                .check(block_server_clone.connect(), CheckOptions::default())
+                .await
+                .expect("Check while running FIDL failed")
+                .expect("Check while running failed");
+            volume_proxy
+                .check(CheckOptions::default())
+                .await
+                .expect("Second Volume.Check FIDL failed")
+                .expect("Second Volume.Check failed");
+
+            let second_vol_extents = histogram_total(
+                &inspector,
+                &["fsck", "volumes", "vol", "fragmentation"],
+                "extent_size",
+            )
+            .await;
+            assert!(second_vol_extents > first_vol_extents);
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    filesystem: {
+                        warnings: 0u64,
+                        fragmentation: {
+                            extent_size: AnyProperty,
+                            extent_count: AnyProperty,
+                            free_space: AnyProperty,
+                            max_extent_count: NonZeroUintProperty,
+                            graveyard_objects: 0u64,
+                            graveyard_extents: 0u64,
+                        },
+                    },
+                    volumes: {
+                        vol: {
+                            warnings: 0u64,
+                            fragmentation: {
+                                extent_size: AnyProperty,
+                                extent_count: AnyProperty,
+                                free_space: AnyProperty,
+                                max_extent_count: NonZeroUintProperty,
+                                graveyard_objects: 0u64,
+                                graveyard_extents: 0u64,
+                            },
+                        },
+                    },
+                },
+            });
+
+            // 5. Removing the volume cleans up its `fsck/volumes/<name>` entry.
+            drop(volume_proxy);
+            volumes_proxy
+                .remove("vol")
+                .await
+                .expect("Volumes.Remove FIDL failed")
+                .expect("Volumes.Remove failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    filesystem: {
+                        warnings: 0u64,
+                        fragmentation: {
+                            extent_size: AnyProperty,
+                            extent_count: AnyProperty,
+                            free_space: AnyProperty,
+                            max_extent_count: NonZeroUintProperty,
+                            graveyard_objects: 0u64,
+                            graveyard_extents: 0u64,
+                        },
+                    },
+                },
+            });
+
+            // 6. Stopping clears prior mount fsck stats, and restarting with `fsck_before_start`
+            // repopulates `fsck/filesystem`.
+            let admin_proxy = connect_to_protocol_at_dir_svc::<AdminMarker>(&client_end)
+                .expect("Unable to connect to Admin protocol");
+            admin_proxy.shutdown().await.expect("shutdown failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {},
+            });
+
+            startup_proxy
+                .start(
+                    block_server_clone.connect(),
+                    &StartOptions { fsck_before_start: Some(true), ..Default::default() },
+                )
+                .await
+                .expect("Start with fsck_before_start FIDL failed")
+                .expect("Start with fsck_before_start failed");
+            assert_data_tree!(inspector, root: {
+                fsck: {
+                    filesystem: {
+                        warnings: 0u64,
+                        fragmentation: {
+                            extent_size: AnyProperty,
+                            extent_count: AnyProperty,
+                            free_space: AnyProperty,
+                            max_extent_count: NonZeroUintProperty,
+                            graveyard_objects: 0u64,
+                            graveyard_extents: 0u64,
+                        },
+                    },
+                },
+            });
+
+            // 7. A failing `fsck_before_start` clears any prior stopped-state `Startup.Check`
+            // stats instead of retaining stale results.
+            let admin_proxy = connect_to_protocol_at_dir_svc::<AdminMarker>(&client_end)
+                .expect("Unable to connect to Admin protocol");
+            admin_proxy.shutdown().await.expect("shutdown failed");
+            startup_proxy
+                .check(block_server_clone.connect(), CheckOptions::default())
+                .await
+                .expect("Stopped Startup.Check FIDL failed")
+                .expect("Stopped Startup.Check failed");
+            assert!(
+                histogram_total(
+                    &inspector,
+                    &["fsck", "filesystem", "fragmentation"],
+                    "extent_size"
+                )
+                .await
+                    > 0
+            );
+            {
+                let fs = FxFilesystem::open(DeviceHolder::new(
+                    BlockDevice::new(
+                        new_block_client(block_server_clone.connect())
+                            .await
+                            .expect("Unable to create block client"),
+                        false,
+                    )
+                    .await
+                    .unwrap(),
+                ))
+                .await
+                .expect("FxFilesystem::open failed");
+                let mut transaction = fs
+                    .root_store()
+                    .new_transaction(lock_keys![], Options::default())
+                    .await
+                    .expect("new_transaction failed");
+                let end = fs.block_size().align_down(BLOCK_COUNT * BLOCK_SIZE as u64);
+                fs.allocator()
+                    .mark_allocated(&mut transaction, 4, end - fs.block_size()..end)
+                    .expect("mark_allocated failed");
+                transaction.commit().await.expect("commit failed");
+                fs.close().await.expect("close failed");
+            }
+            startup_proxy
+                .start(
+                    block_server_clone.connect(),
+                    &StartOptions { fsck_before_start: Some(true), ..Default::default() },
+                )
+                .await
+                .expect("Start on corrupt fs FIDL failed")
+                .expect_err("Start with fsck_before_start should fail on corrupt fs");
+            assert_data_tree!(inspector, root: {
+                fsck: {},
+            });
+
             drop(lifecycle_client);
         }
         .fuse();

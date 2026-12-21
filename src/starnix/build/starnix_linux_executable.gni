@@ -14,6 +14,9 @@ import("//src/starnix/kernel/starnix.gni")
 #
 # Arguments to the template are the same as `executable()`, except `testonly =
 # true` is forced.
+#
+# This is the GN counterpart of `starnix_linux_executable()` in
+# `//src/starnix/build/starnix_linux_executable.bzl`, used by `bazel2gn`.
 template("starnix_linux_executable") {
   _output_name = target_name
   if (defined(invoker.output_name)) {
@@ -34,6 +37,7 @@ template("starnix_linux_executable") {
                              "*",
                              [
                                "output_name",
+                               "remove_configs",
                                "visibility",
                              ])
       output_name = _output_name
@@ -56,16 +60,28 @@ template("starnix_linux_executable") {
   _bin_out_dir = get_label_info(_bin_label, "root_out_dir")
 
   resource(_resource_label) {
+    # Only forward what applies to the package resource. The other parameters
+    # (such as `data_deps` and `public_configs`) only apply to the Linux
+    # executable, like in the Bazel macro.
     forward_variables_from(invoker,
-                           "*",
                            [
-                             "sources",
-                             "outputs",
-                             "deps",
+                             "applicable_licenses",
+                             "assert_no_deps",
+                             "testonly",
+                             "visibility",
                            ])
 
     sources = [ "${_bin_out_dir}/${_output_name}" ]
     outputs = [ "data/tests/${_output_name}" ]
     deps = [ _bin_label ]
   }
+}
+
+# Lets callers add `configs` (with `configs +=`), like `executable()`. Only the
+# Linux executable uses them. To remove configs, use `remove_configs` instead of
+# `configs -=`: this template is also evaluated in non-Linux toolchains, whose
+# default configs lack Linux-only configs such as
+# `//build/config/linux:default-pie`.
+set_defaults("starnix_linux_executable") {
+  configs = default_executable_configs
 }

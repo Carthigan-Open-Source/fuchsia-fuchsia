@@ -32,9 +32,11 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <latch>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -439,6 +441,220 @@ TEST_F(MountTest, ErofsRejectsCasefoldMountOption) {
   EXPECT_THAT(test_helper::ScopedMount::Mount(scoped_loop_device.path(), mount_dir, "erofs",
                                               MS_RDONLY, "casefold=1"),
               SyscallResultIsErrno(EINVAL));
+}
+
+TEST_F(MountTest, ErofsSpecialNodes) {
+  constexpr size_t kBlockSize = 4096;
+  constexpr size_t kInodeSlotSize = 32;
+  constexpr size_t kSuperblockOffset = 1024;
+  constexpr size_t kDirentSize = 12;
+  constexpr uint32_t kErofsMagic = 0xE0F5E1E2;
+  constexpr uint32_t kMetaBlock = 1;
+  constexpr uint32_t kDirDataBlock = 2;
+  constexpr uint32_t kTotalBlocks = 3;
+
+  auto put_le16 = [](uint8_t *dst, uint16_t val) {
+    uint32_t v = val;
+    dst[0] = static_cast<uint8_t>(v & 0xffu);
+    dst[1] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+  };
+  auto put_le32 = [](uint8_t *dst, uint32_t val) {
+    dst[0] = static_cast<uint8_t>(val & 0xffu);
+    dst[1] = static_cast<uint8_t>((val >> 8u) & 0xffu);
+    dst[2] = static_cast<uint8_t>((val >> 16u) & 0xffu);
+    dst[3] = static_cast<uint8_t>((val >> 24u) & 0xffu);
+  };
+  auto put_le64 = [&](uint8_t *dst, uint64_t val) {
+    put_le32(dst, static_cast<uint32_t>(val & 0xffffffffu));
+    put_le32(dst + 4, static_cast<uint32_t>(val >> 32u));
+  };
+  auto new_encode_dev = [](uint32_t maj, uint32_t min) -> uint32_t {
+    return (min & 0xffu) | ((maj & 0xfffu) << 8u) | ((min & 0xfff00u) << 12u);
+  };
+
+  // Use 12-bit majors above 511 to avoid Linux DYN_MAJOR_RANGE collisions and cover extended
+  // majors and minors (> 255).
+  constexpr uint32_t kChrMajor = 0xabc;
+  constexpr uint32_t kChrMinor = 0x1234;
+  constexpr uint32_t kBlkMajor = 0xabd;
+  constexpr uint32_t kBlkMinor = 0x205;
+  constexpr uint32_t kZeroMajor = 1;
+  constexpr uint32_t kZeroMinor = 5;
+
+  std::vector<uint8_t> image(kTotalBlocks * kBlockSize, 0);
+  uint8_t *sb = image.data() + kSuperblockOffset;
+  put_le32(sb + 0, kErofsMagic);
+  sb[12] = 12;           // blkszbits (4096)
+  put_le16(sb + 14, 0);  // root_nid
+  put_le64(sb + 16, 6);  // inos
+  put_le32(sb + 36, kTotalBlocks);
+  put_le32(sb + 40, kMetaBlock);
+
+  uint8_t *meta = image.data() + (kMetaBlock * kBlockSize);
+
+  auto write_compact = [&](uint64_t nid, uint16_t mode, uint16_t nlink, uint32_t size,
+                           uint32_t raw_u, uint32_t ino) {
+    uint8_t *slot = meta + (nid * kInodeSlotSize);
+    put_le16(slot + 0, 0);  // compact inode, FlatPlain layout
+    put_le16(slot + 4, mode);
+    put_le16(slot + 6, nlink);
+    put_le32(slot + 8, size);
+    put_le32(slot + 16, raw_u);
+    put_le32(slot + 20, ino);
+  };
+  auto write_extended = [&](uint64_t nid, uint16_t mode, uint32_t nlink, uint64_t size,
+                            uint32_t raw_u, uint32_t ino) {
+    uint8_t *slot = meta + (nid * kInodeSlotSize);
+    put_le16(slot + 0, 1);  // extended inode, FlatPlain layout
+    put_le16(slot + 4, mode);
+    put_le64(slot + 8, size);
+    put_le32(slot + 16, raw_u);
+    put_le32(slot + 20, ino);
+    put_le32(slot + 44, nlink);
+  };
+
+  constexpr uint64_t kChrNid = 1;
+  constexpr uint64_t kBlkNid = 2;  // extended: occupies slots 2..3
+  constexpr uint64_t kFifoNid = 4;
+  constexpr uint64_t kSockNid = 5;  // extended: occupies slots 5..6
+  constexpr uint64_t kZeroNid = 7;
+
+  write_compact(kChrNid, S_IFCHR | 0600, 1, 0, new_encode_dev(kChrMajor, kChrMinor), 2);
+  write_extended(kBlkNid, S_IFBLK | 0600, 1, 0, new_encode_dev(kBlkMajor, kBlkMinor), 3);
+  write_compact(kFifoNid, S_IFIFO | 0644, 1, 0, 0, 4);
+  write_extended(kSockNid, S_IFSOCK | 0755, 1, 0, 0, 5);
+  write_compact(kZeroNid, S_IFCHR | 0444, 1, 0, new_encode_dev(kZeroMajor, kZeroMinor), 6);
+
+  struct DirentSpec {
+    const char *name;
+    uint64_t nid;
+    uint8_t file_type;
+  };
+  constexpr DirentSpec kDirents[] = {
+      {.name = ".", .nid = 0, .file_type = 2},
+      {.name = "..", .nid = 0, .file_type = 2},
+      {.name = "blk", .nid = kBlkNid, .file_type = 4},
+      {.name = "chr", .nid = kChrNid, .file_type = 3},
+      {.name = "fifo", .nid = kFifoNid, .file_type = 5},
+      {.name = "sock", .nid = kSockNid, .file_type = 6},
+      {.name = "zero", .nid = kZeroNid, .file_type = 3},
+  };
+  constexpr size_t kDirentCount = std::size(kDirents);
+  uint8_t *dir_block = image.data() + (kDirDataBlock * kBlockSize);
+  size_t name_off = kDirentCount * kDirentSize;
+  for (size_t i = 0; i < kDirentCount; ++i) {
+    uint8_t *entry = dir_block + (i * kDirentSize);
+    put_le64(entry + 0, kDirents[i].nid);
+    put_le16(entry + 8, static_cast<uint16_t>(name_off));
+    entry[10] = kDirents[i].file_type;
+    size_t len = strlen(kDirents[i].name);
+    memcpy(dir_block + name_off, kDirents[i].name, len);
+    name_off += len;
+  }
+
+  write_compact(0, S_IFDIR | 0755, 2, static_cast<uint32_t>(name_off), kDirDataBlock, 1);
+
+  // Use MUTABLE_STORAGE when available because Starnix loop devices cannot create slice VMO
+  // children over resizable tmpfs files; fall back to TestPath when running without it.
+  const char *mutable_storage = getenv("MUTABLE_STORAGE");
+  std::string image_parent = (mutable_storage != nullptr && mutable_storage[0] != '\0')
+                                 ? std::string(mutable_storage)
+                                 : TestPath("");
+  test_helper::ScopedTempDir image_dir(image_parent);
+  ASSERT_FALSE(image_dir.path().empty());
+  std::string image_path = image_dir.path() + "/erofs_special.img";
+  ASSERT_TRUE(
+      files::WriteFile(image_path, reinterpret_cast<const char *>(image.data()), image.size()));
+  fbl::unique_fd erofs_image(open(image_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(erofs_image.is_valid()) << strerror(errno);
+
+  auto loop_res = test_helper::ScopedLoopDevice::Create(erofs_image.get());
+  ASSERT_THAT(loop_res, SyscallResultIsOk());
+  auto scoped_loop_device = std::move(loop_res.value());
+
+  std::string mount_dir = TestPath("erofs_special");
+  auto res = test_helper::ScopedMount::CreateDirAndMount(scoped_loop_device.path(), mount_dir,
+                                                         "erofs", MS_RDONLY, nullptr);
+  if (!test_helper::IsStarnix() && res.is_error() && res.error_value() == ENODEV) {
+    GTEST_SKIP() << "erofs filesystem is not supported by kernel.";
+  }
+  ASSERT_THAT(res, SyscallResultIsOk());
+  auto scoped_mount = std::move(res.value());
+
+  // TODO(https://fxbug.dev/598108570): Return ENXIO instead of ENODEV for unregistered devices.
+  const int kUnregisteredDevErrno = test_helper::IsStarnix() ? ENODEV : ENXIO;
+
+  struct stat st{};
+  std::string chr_path = mount_dir + "/chr";
+  ASSERT_THAT(stat(chr_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  EXPECT_EQ(major(st.st_rdev), kChrMajor);
+  EXPECT_EQ(minor(st.st_rdev), kChrMinor);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  {
+    fbl::unique_fd fd(open(chr_path.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(kUnregisteredDevErrno));
+  }
+
+  std::string blk_path = mount_dir + "/blk";
+  ASSERT_THAT(stat(blk_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISBLK(st.st_mode));
+  EXPECT_EQ(major(st.st_rdev), kBlkMajor);
+  EXPECT_EQ(minor(st.st_rdev), kBlkMinor);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  {
+    fbl::unique_fd fd(open(blk_path.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(kUnregisteredDevErrno));
+  }
+
+  // Verify real driver dispatch on a registered character device (/dev/zero, 1:5).
+  std::string zero_path = mount_dir + "/zero";
+  ASSERT_THAT(stat(zero_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  EXPECT_EQ(major(st.st_rdev), kZeroMajor);
+  EXPECT_EQ(minor(st.st_rdev), kZeroMinor);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  {
+    fbl::unique_fd zero_fd(open(zero_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(zero_fd.is_valid()) << strerror(errno);
+    uint8_t zero_buf[16];
+    memset(zero_buf, 0xaa, sizeof(zero_buf));
+    ASSERT_THAT(read(zero_fd.get(), zero_buf, sizeof(zero_buf)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(zero_buf))));
+    EXPECT_THAT(zero_buf, ::testing::Each(uint8_t{0}));
+  }
+
+  std::string fifo_path = mount_dir + "/fifo";
+  ASSERT_THAT(stat(fifo_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISFIFO(st.st_mode));
+  EXPECT_EQ(st.st_rdev, 0u);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  fbl::unique_fd reader(open(fifo_path.c_str(), O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(reader.is_valid()) << strerror(errno);
+  fbl::unique_fd writer(open(fifo_path.c_str(), O_WRONLY | O_NONBLOCK));
+  ASSERT_TRUE(writer.is_valid()) << strerror(errno);
+  constexpr char kPayload[] = "hello";
+  ASSERT_THAT(write(writer.get(), kPayload, sizeof(kPayload) - 1),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload) - 1)));
+  char buf[16] = {};
+  ASSERT_THAT(read(reader.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload) - 1)));
+  EXPECT_EQ(std::string_view(buf, sizeof(kPayload) - 1), "hello");
+
+  std::string sock_path = mount_dir + "/sock";
+  ASSERT_THAT(stat(sock_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st.st_mode));
+  EXPECT_EQ(st.st_rdev, 0u);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  {
+    fbl::unique_fd fd(open(sock_path.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(ENXIO));
+  }
 }
 
 TEST_F(MountTest, RemountReadOnlyToReadWriteIgnored) {

@@ -55,12 +55,14 @@ rustc_library("linux_uapi") {
     "//src/connectivity/network/lib/pcap:*",
     "//src/connectivity/network/netlink/*",
     "//src/starnix/kernel/core:*",
+    "//src/starnix/kernel/dma_heap:*",
     "//src/starnix/lib/*",
     "//src/starnix/modules/*",
     "//src/starnix/tests/*",
     "//src/storage/benchmarks/verity:*",
     "//src/storage/crypt/starnix:*",
     "//src/storage/erofs:*",
+    "//src/storage/erofs/serializer:*",
     "//vendor/google/*",
   ]
   deps = [

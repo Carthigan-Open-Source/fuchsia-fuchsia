@@ -1652,46 +1652,40 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
 
     /// Writes an entire attribute.  This *always* uses the volume data key.
     pub async fn write_attr(&self, attribute_id: AttributeId, data: &[u8]) -> Result<(), Error> {
-        self.write_attr_with_value(
-            attribute_id,
-            data,
-            ObjectValue::attribute(data.len() as u64, false),
-            "write_attr",
-        )
-        .await
-    }
-
-    /// Writes `AttributeId::BLOB_METADATA`, storing `uncompressed_size` in the attribute record.
-    pub async fn write_blob_metadata_attr(
-        &self,
-        data: &[u8],
-        uncompressed_size: u64,
-    ) -> Result<(), Error> {
-        self.write_attr_with_value(
-            AttributeId::BLOB_METADATA,
-            data,
-            ObjectValue::blob_metadata_attribute(data.len() as u64, uncompressed_size),
-            "write_blob_metadata_attr",
-        )
-        .await
-    }
-
-    async fn write_attr_with_value(
-        &self,
-        attribute_id: AttributeId,
-        data: &[u8],
-        value: ObjectValue,
-        op_name: &str,
-    ) -> Result<(), Error> {
         // Must be different attribute otherwise cached size gets out of date.
         assert_ne!(attribute_id, self.attribute_id());
         let mut transaction = self.handle.new_transaction(attribute_id).await?;
         transaction = self.trim_before_grow(transaction, attribute_id, None).await?;
-        if self.handle.write_attr_with_value(&mut transaction, attribute_id, data, value).await?.0 {
+        if self.handle.write_attr(&mut transaction, attribute_id, data).await?.0 {
             return self
-                .commit_and_trim(transaction, attribute_id, data.len() as u64, op_name)
+                .commit_and_trim(transaction, attribute_id, data.len() as u64, "write_attr")
                 .await;
         }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Writes a new `AttributeId::BLOB_METADATA` attribute (which must not already exist),
+    /// storing `uncompressed_size` in the attribute record.
+    ///
+    /// Writes exceeding `WRITE_ATTR_BATCH_SIZE` are split across multiple transactions via
+    /// [`StoreObjectHandle::write_new_attr_with_value`].
+    pub async fn write_new_blob_metadata_attr(
+        &self,
+        data: &[u8],
+        uncompressed_size: u64,
+    ) -> Result<(), Error> {
+        assert_ne!(AttributeId::BLOB_METADATA, self.attribute_id());
+        let transaction = self.handle.new_transaction(AttributeId::BLOB_METADATA).await?;
+        let transaction = self
+            .handle
+            .write_new_attr_with_value(
+                transaction,
+                AttributeId::BLOB_METADATA,
+                data,
+                ObjectValue::blob_metadata_attribute(data.len() as u64, uncompressed_size),
+            )
+            .await?;
         transaction.commit().await?;
         Ok(())
     }

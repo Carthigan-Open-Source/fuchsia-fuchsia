@@ -12,7 +12,8 @@ use crate::port::{
     T_ERROR_RECOVERY_VCONN_MIN, TypecConfig, TypecState, TypecStatus,
 };
 use crate::power::{
-    DesiredHw, HardwareState, ReconcileOutcome, RoleTarget, SourceState, desired_attach_role,
+    DesiredHw, HardwareState, ReconcileOutcome, RoleTarget, SourceState, VbusClass,
+    desired_attach_role,
 };
 use crate::source::{ErrorRecoveryReason, HeldSourceSession, StuckSourceDetach};
 use crate::state::{
@@ -193,15 +194,7 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
             );
         let res = if synced_unattached && stayed_unattached {
             if initial_sync {
-                let vbus = self.classify_unattached_vbus(None).await;
-                let _ = self
-                    .reconcile_hw(DesiredHw {
-                        role: None,
-                        sink: vbus.closes_unattached_sink().then_some(false),
-                        discharge: Some(vbus.arms_discharge()),
-                    })
-                    .await;
-                self.finish_unattached_power_tracking(None, vbus);
+                let _ = self.reconcile_unattached_hw(None, None).await;
             }
             let opts =
                 DetectOpts { resample: true, count_failure: initial_sync, allow_recovery: true };
@@ -639,22 +632,44 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
         self.finish_unattached_detection(opts).await
     }
 
+    /// Prepares `Unattached` power paths (`sink`, `discharge`) and optional `ROLE_CONTROL`,
+    /// preserving any active `vSafe0V` debounce on `Safe0V` and handling `Safe0V -> Gap` bounces.
+    async fn reconcile_unattached_hw(
+        &mut self,
+        detached_from: Option<PowerRole>,
+        role: Option<RoleTarget>,
+    ) -> ReconcileOutcome {
+        debug_assert!(!self.state().runner.hw.is_any_source_enabled());
+        let vbus = self.classify_unattached_vbus(detached_from).await;
+        let vsafe0v_active = self.state().runner.vsafe0v_timer.is_active();
+        let keep_vsafe0v_debounce = vbus == VbusClass::Safe0v && vsafe0v_active;
+        let bounce_from_vsafe0v = vsafe0v_active && vbus.arms_discharge();
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role,
+                sink: vbus.closes_unattached_sink().then_some(false),
+                discharge: (!keep_vsafe0v_debounce && !bounce_from_vsafe0v)
+                    .then_some(vbus.arms_discharge()),
+            })
+            .await;
+        if !keep_vsafe0v_debounce {
+            if self.state().cancel_vsafe0v_timer() && vbus.arms_discharge() {
+                self.rearm_vbus_discharge_after_bounce().await;
+            }
+            self.finish_unattached_power_tracking(detached_from, vbus);
+        }
+        outcome
+    }
+
     /// Prepares `Unattached` hardware (`ROLE_CONTROL`, sink path, and discharge) after any forced
     /// or natural teardown, leaving `outcome.role_err` for the caller's detection-failure policy.
     pub(crate) async fn apply_unattached_hw(
         &mut self,
         detached_from: Option<PowerRole>,
     ) -> ReconcileOutcome {
-        debug_assert!(!self.state().runner.hw.is_any_source_enabled());
-        let vbus = self.classify_unattached_vbus(detached_from).await;
-        let outcome = self
-            .present_unattached_role(DesiredHw {
-                sink: vbus.closes_unattached_sink().then_some(false),
-                discharge: Some(vbus.arms_discharge()),
-                ..DesiredHw::default()
-            })
-            .await;
-        self.finish_unattached_power_tracking(detached_from, vbus);
+        let target = self.state().machine.unattached_role_control();
+        let outcome =
+            self.reconcile_unattached_hw(detached_from, Some(RoleTarget::Unattached(target))).await;
         if outcome.role_err.is_none() {
             self.state().clear_vconn_recovery_hold();
         }
@@ -1420,28 +1435,39 @@ impl<T: PortController + Typec> PortTurn<'_, T> {
     /// [`Self::reconcile_hw`].
     async fn enter_attach_wait(&mut self, role: PowerRole) {
         debug_assert!(!self.state().runner.hw.is_any_source_enabled());
-        let (sink, discharge, desired_role) = if role == PowerRole::Source {
+        let (sink, discharge, desired_role, bounce_from_vsafe0v) = if role == PowerRole::Source {
             // Apply a discharge load when entering `AttachWait.SRC` above `vSafe0V` so residual
             // VBUS reaches `vSafe0V` within `tVsafe0V` (USB Type-C R2.5 §4.5.2.2.8.1).
             let bleed = !self.sample_vbus_safe0v("on AttachWait.SRC").await;
+            let bounce_from_vsafe0v = bleed && self.state().runner.vsafe0v_timer.is_active();
             let state = self.state();
-            (Some(false), bleed.then_some(true), state.runner.hw.attach_wait_role_fix(role))
+            (
+                Some(false),
+                (bleed && !bounce_from_vsafe0v).then_some(true),
+                state.runner.hw.attach_wait_role_fix(role),
+                bounce_from_vsafe0v,
+            )
         } else {
             // `AttachWait.SNK` skips `COMMAND.DisableSinkVbus` (`0x44`), which also discharges
             // VBUS to `vSafe0V` (TCPCI Rev 2.0 Ver 1.3 §4.4.8 Table 4-27), so re-detection never
             // discharges a still-present Source partner's VBUS, and disarms discharge so it never
             // clamps partner VBUS.
             let state = self.state();
-            (None, Some(false), state.runner.hw.attach_wait_role_fix(role))
+            (None, Some(false), state.runner.hw.attach_wait_role_fix(role), false)
         };
         let outcome = self
             .reconcile_hw(DesiredHw {
                 role: desired_role.map(RoleTarget::BeforePower),
                 sink,
                 discharge,
-                ..DesiredHw::default()
             })
             .await;
+        if bounce_from_vsafe0v && self.state().cancel_vsafe0v_timer() {
+            self.rearm_vbus_discharge_after_bounce().await;
+            // Keep the CC alert's wake lease across `AttachWait.SRC`'s `DischargeTimeout` bound
+            // (matching non-bounce `reconcile_hw` entry).
+            self.arm_vsafe0v_bound();
+        }
         if let Some(e) = outcome.role_err {
             log::debug!("Deferring {role:?} ROLE_CONTROL fix from AttachWait to attach: {e:?}");
         }

@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::dma_heap::{Alloc, dma_heap_device_register};
 use bitfield::bitfield;
 use bstr::ByteSlice;
 use fidl_fuchsia_hardware_qualcomm_fastrpc as frpc;
@@ -11,12 +10,10 @@ use starnix_core::mm::memory::MemoryObject;
 use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt, ProtectionFlags};
 use starnix_core::task::{CurrentTask, Kernel, Pid, ThreadLockupDetector};
 use starnix_core::vfs::{
-    Anon, FdFlags, FdNumber, FileObject, FileObjectState, FileOps, NamespaceNode,
-    call_fidl_and_await_close,
+    FdNumber, FileObject, FileObjectState, FileOps, NamespaceNode, call_fidl_and_await_close,
 };
-use starnix_core::{
-    fileops_impl_dataless, fileops_impl_memory, fileops_impl_noop_sync, fileops_impl_seekless,
-};
+use starnix_core::{fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekless};
+use starnix_dma_heap::{Alloc, DmaBufFile, dma_heap_device_register};
 use starnix_logging::{log_debug, log_error, log_warn};
 use starnix_sync::{FastrpcInnerState, LockDepMutex};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
@@ -148,75 +145,41 @@ fn fastrpc_align(size: u64) -> Result<u64, Errno> {
     size.checked_next_multiple_of(128).ok_or_else(|| errno!(EOVERFLOW))
 }
 
-struct DmaBufFile {
-    memory: Arc<MemoryObject>,
-}
-
-impl DmaBufFile {
-    fn new(memory: Arc<MemoryObject>) -> Box<Self> {
-        Box::new(Self { memory })
-    }
-}
-
-impl FileOps for DmaBufFile {
-    fileops_impl_memory!(self, &self.memory);
-    fileops_impl_noop_sync!();
-
-    fn ioctl(
-        &self,
-        _file: &FileObject,
-        current_task: &CurrentTask,
-        request: u32,
-        arg: SyscallArg,
-    ) -> Result<SyscallResult, Errno> {
-        match request {
-            linux_uapi::DMA_BUF_SET_NAME_B => {
-                let name = current_task.read_c_string_to_vec(
-                    UserCString::from(arg),
-                    linux_uapi::DMA_BUF_NAME_LEN as usize,
-                )?;
-                log_debug!(
-                    "dma buf file with koid {:?} got ioctl set name: {}",
-                    self.memory.get_koid(),
-                    name
-                );
-                self.memory.set_zx_name(&name);
-                Ok(SUCCESS)
-            }
-            _ => error!(ENOTTY),
-        }
-    }
-}
+const REQUIRED_VMO_RIGHTS: zx::Rights = zx::Rights::READ
+    .union(zx::Rights::WRITE)
+    .union(zx::Rights::MAP)
+    .union(zx::Rights::DUPLICATE)
+    .union(zx::Rights::TRANSFER);
 
 struct SystemHeap {
     device: Arc<frpc::SecureFastRpcSynchronousProxy>,
 }
 
 impl Alloc for SystemHeap {
-    fn alloc(
-        &self,
-        current_task: &CurrentTask,
-        size: u64,
-        fd_flags: FdFlags,
-    ) -> Result<FdNumber, Errno> {
+    fn alloc(&self, size: u64) -> Result<MemoryObject, Errno> {
         let vmo = self
             .device
             .allocate(size, zx::MonotonicInstant::INFINITE)
             .map_err(|e| fidl_error_to_errno("allocate call", e))?
             .map_err(|e| zx_i32_to_errno("allocate", e))?;
 
-        log_debug!("allocated vmo with koid {:?}", vmo.koid());
+        let memory = MemoryObject::from(vmo);
+        log_debug!("allocated vmo with koid {:?}", memory.get_koid());
+        let rights = memory.get_rights();
+        if !rights.contains(REQUIRED_VMO_RIGHTS) {
+            log_warn!(
+                "allocated vmo missing required rights: got {rights:?}, need {REQUIRED_VMO_RIGHTS:?}"
+            );
+            return error!(EIO);
+        }
 
-        let memory = Arc::new(MemoryObject::from(vmo));
+        Ok(memory)
+    }
 
-        let file = Anon::new_private_file(
-            current_task,
-            DmaBufFile::new(memory),
-            OpenFlags::RDWR,
-            "[fastrpc:buffer]",
-        );
-
-        current_task.add_file(file, fd_flags)
+    fn is_cpu_coherent(&self) -> bool {
+        // `SecureFastRpc` does not promise CPU-coherent buffers, so keep rejecting
+        // `DMA_BUF_IOCTL_SYNC` rather than silently skipping cache maintenance.
+        false
     }
 }
 
@@ -943,10 +906,8 @@ pub fn fastrpc_device_init(kernel: &Kernel) {
 
     let device = Arc::new(device);
 
-    // This is called the "system" dma heap, but as of now the fastrpc client is its only client.
-    // Because fastrpc needs to be aware of the fds from this, we are putting the implementation
-    // in this module.
-    dma_heap_device_register(kernel, "system", SystemHeap { device: device.clone() });
+    dma_heap_device_register(kernel, "system", SystemHeap { device: device.clone() })
+        .expect("Can add heap device");
 
     let device = FastRPCDevice::new(device);
     let registry = &kernel.device_registry;
@@ -962,16 +923,192 @@ pub fn fastrpc_device_init(kernel: &Kernel) {
 
 #[cfg(test)]
 pub mod tests {
-    use crate::fastrpc::{BufferWithMergeInfo, FastRPCFile, FastRPCFileState};
+    use crate::fastrpc::{BufferWithMergeInfo, FastRPCFile, FastRPCFileState, SystemHeap};
     use fidl_fuchsia_hardware_qualcomm_fastrpc::{
-        Argument, ArgumentEntry, SharedPayloadBuffer, VmoArgument,
+        Argument, ArgumentEntry, SecureFastRpcMarker, SecureFastRpcRequest,
+        SecureFastRpcSynchronousProxy, SharedPayloadBuffer, VmoArgument,
     };
-    use linux_uapi::{remote_buf, uaddr};
-    use starnix_core::mm::ProtectionFlags;
-    use starnix_core::testing::{UserMemoryWriter, map_memory, spawn_kernel_and_run};
+    use futures::StreamExt;
+    use linux_uapi::{
+        DMA_BUF_IOCTL_SYNC, DMA_BUF_SYNC_RW, DMA_HEAP_IOCTL_ALLOC, O_CLOEXEC, O_RDWR, dma_buf_sync,
+        dma_heap_allocation_data, remote_buf, uaddr,
+    };
+    use starnix_core::fs::devtmpfs::DevTmpFs;
+    use starnix_core::mm::{MemoryAccessorExt, ProtectionFlags};
+    use starnix_core::task::{CurrentTask, KernelFeatures};
+    use starnix_core::testing::{
+        PanickingFile, UserMemoryWriter, map_memory, map_object_anywhere, spawn_kernel_and_run,
+        spawn_kernel_with_features_and_run,
+    };
+    use starnix_core::vfs::{FdFlags, FdNumber, FileHandle, LookupContext, NamespaceNode};
+    use starnix_dma_heap::dma_heap_device_register;
     use starnix_sync::LockDepMutex;
     use starnix_types::PAGE_SIZE;
-    use starnix_uapi::user_address::UserAddress;
+    use starnix_uapi::errno;
+    use starnix_uapi::errors::Errno;
+    use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::user_address::{UserAddress, UserRef};
+    use std::sync::{Arc, mpsc};
+
+    /// Serves `SecureFastRpc.Allocate` with fresh VMOs whose handles are restricted to successive
+    /// entries from `rights`, sending each `(size, koid)` over the returned receiver before
+    /// replying.
+    fn spawn_fake_secure_fastrpc(
+        mut rights: impl Iterator<Item = zx::Rights> + Send + 'static,
+    ) -> (SecureFastRpcSynchronousProxy, mpsc::Receiver<(u64, zx::Koid)>, fuchsia_async::Task<()>)
+    {
+        let (proxy, mut stream) =
+            fidl::endpoints::create_sync_proxy_and_stream::<SecureFastRpcMarker>();
+        let (tx, rx) = mpsc::channel();
+        let server = fuchsia_async::Task::spawn(async move {
+            while let Some(Ok(request)) = stream.next().await {
+                match request {
+                    SecureFastRpcRequest::Allocate { size, responder } => {
+                        let rights = rights.next().expect("configured rights for allocation");
+                        let vmo = zx::Vmo::create(size)
+                            .and_then(|vmo| vmo.replace_handle(rights))
+                            .expect("create vmo");
+                        tx.send((size, vmo.koid().expect("koid"))).expect("record allocation");
+                        responder.send(Ok(vmo)).expect("send allocate response");
+                    }
+                    request => panic!("unexpected request {request:?}"),
+                }
+            }
+        });
+        (proxy, rx, server)
+    }
+
+    /// Registers `proxy` as `/dev/dma_heap/system` and opens the heap device.
+    fn open_system_heap(
+        current_task: &CurrentTask,
+        proxy: SecureFastRpcSynchronousProxy,
+    ) -> FileHandle {
+        let kernel = current_task.kernel();
+        dma_heap_device_register(kernel, "system", SystemHeap { device: Arc::new(proxy) })
+            .expect("register dma_heap");
+        let dev_root = NamespaceNode::new_anonymous(DevTmpFs::from_kernel(kernel).root().clone());
+        let mut context = LookupContext::default();
+        current_task
+            .lookup_path(&mut context, dev_root, "dma_heap/system".into())
+            .expect("lookup system heap")
+            .open(current_task, OpenFlags::RDONLY)
+            .expect("open system heap")
+    }
+
+    /// Parses a `FASTRPC_IOCTL_INVOKE_FD` request with one input buffer backed by `fd`.
+    fn parse_invoke_fd(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+    ) -> Result<Vec<Option<zx::Vmo>>, Errno> {
+        let fds = [fd.raw()];
+        let fds_addr = map_object_anywhere(current_task, &fds);
+        let invoke = linux_uapi::fastrpc_ioctl_invoke_fd {
+            inv: linux_uapi::fastrpc_ioctl_invoke {
+                handle: 0,
+                sc: 1 << 16,
+                pra: uaddr { addr: 0 },
+            },
+            fds: uaddr { addr: fds_addr.into() }.into(),
+        };
+        let arg = map_object_anywhere(current_task, &invoke);
+        let parsed = FastRPCFile::parse_invoke_request(
+            current_task,
+            linux_uapi::FASTRPC_IOCTL_INVOKE_FD,
+            arg.into(),
+        )?;
+        Ok(parsed.fd_vmos.expect("fd_vmos"))
+    }
+
+    #[fuchsia::test]
+    async fn invoke_fd_imports_buffer_allocated_by_system_heap() {
+        let (proxy, allocated, server) =
+            spawn_fake_secure_fastrpc(std::iter::once(zx::Rights::SAME_RIGHTS));
+        let imported_koid = spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                // Descriptor 0 means "no buffer", so make sure the files under test get real fds.
+                let not_dma_buf = PanickingFile::new_file(current_task);
+                current_task.add_file(not_dma_buf.clone(), FdFlags::empty()).expect("add fd 0");
+                let not_dma_buf_fd =
+                    current_task.add_file(not_dma_buf, FdFlags::empty()).expect("add file");
+
+                let heap_file = open_system_heap(current_task, proxy);
+
+                let req = dma_heap_allocation_data {
+                    len: 1,
+                    fd: 0,
+                    fd_flags: O_RDWR | O_CLOEXEC,
+                    heap_flags: 0,
+                };
+                let req_addr = map_object_anywhere(current_task, &req);
+                heap_file
+                    .ioctl(current_task, DMA_HEAP_IOCTL_ALLOC, req_addr.into())
+                    .expect("alloc dma-buf");
+                let out: dma_heap_allocation_data =
+                    current_task.read_object(UserRef::new(req_addr)).expect("read alloc out");
+                let dma_buf_fd = FdNumber::from_raw(out.fd as i32);
+
+                let dma_buf_file = current_task.files().get(dma_buf_fd).expect("get dma-buf");
+                let sync = dma_buf_sync { flags: u64::from(DMA_BUF_SYNC_RW) };
+                let sync_addr = map_object_anywhere(current_task, &sync);
+                assert_eq!(
+                    dma_buf_file.ioctl(current_task, DMA_BUF_IOCTL_SYNC, sync_addr.into()),
+                    Err(errno!(ENOTTY))
+                );
+
+                let vmos = parse_invoke_fd(current_task, dma_buf_fd).expect("parse invoke");
+                assert_eq!(vmos.len(), 1);
+                let imported_koid = vmos[0].as_ref().expect("imported vmo").koid().expect("koid");
+
+                assert_eq!(
+                    parse_invoke_fd(current_task, not_dma_buf_fd).err(),
+                    Some(errno!(EBADF))
+                );
+                imported_koid
+            },
+            KernelFeatures { devtmpfs: true, ..Default::default() },
+        )
+        .await;
+        // Cancel the server directly rather than awaiting peer close: `kernel.device_registry`
+        // keeps `SystemHeap` alive beyond `spawn_kernel_with_features_and_run`.
+        drop(server);
+        assert_eq!(allocated.try_iter().collect::<Vec<_>>(), vec![(*PAGE_SIZE, imported_koid)]);
+    }
+
+    #[fuchsia::test]
+    async fn alloc_rejects_vmo_missing_required_rights() {
+        let all_required = zx::Rights::READ
+            | zx::Rights::WRITE
+            | zx::Rights::MAP
+            | zx::Rights::DUPLICATE
+            | zx::Rights::TRANSFER;
+        // `TRANSFER` is enforced by the FIDL channel transport itself.
+        let required_via_fidl =
+            [zx::Rights::READ, zx::Rights::WRITE, zx::Rights::MAP, zx::Rights::DUPLICATE];
+        let (proxy, _allocated, server) =
+            spawn_fake_secure_fastrpc(required_via_fidl.into_iter().map(move |r| all_required - r));
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let heap_file = open_system_heap(current_task, proxy);
+                let req = dma_heap_allocation_data {
+                    len: 1,
+                    fd: 0,
+                    fd_flags: O_RDWR | O_CLOEXEC,
+                    heap_flags: 0,
+                };
+                let req_addr = map_object_anywhere(current_task, &req);
+                for missing in required_via_fidl {
+                    assert_eq!(
+                        heap_file.ioctl(current_task, DMA_HEAP_IOCTL_ALLOC, req_addr.into()),
+                        Err(errno!(EIO)),
+                        "expected EIO when missing {missing:?}"
+                    );
+                }
+            },
+            KernelFeatures { devtmpfs: true, ..Default::default() },
+        )
+        .await;
+        drop(server);
+    }
 
     #[fuchsia::test]
     fn merge_buffers_test_empty_input() {

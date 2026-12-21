@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/devicetree:dtb.bzl", "dtb")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dtb(
+    name = "crosvm_arm64_pci_golden_dtb",
+    srcs = ["dts/crosvm_arm64_pci_golden.dts"],
+    dtcflags = ["-q"],
+)
+
+dtb(
+    name = "qemu_arm64_pci_golden_dtb",
+    srcs = ["dts/qemu_arm64_pci_golden.dts"],
+    dtcflags = ["-q"],
+)
+
+resource(
+    name = "pci-dtb-files",
+    srcs = [
+        ":crosvm_arm64_pci_golden_dtb",
+        ":qemu_arm64_pci_golden_dtb",
+    ],
+    outputs = ["test-data/{{source_file_part}}"],
+)
+
+fx_cc_test_binary(
+    name = "pci-devicetree-test-bin",
+    srcs = ["pci-devicetree-test.cc"],
+    gn_output_name = "pci_devicetree_test",
+    deps = [
+        "//sdk/lib/driver/devicetree/testing:visitor-test-helper",
+        "//sdk/lib/driver/devicetree/visitors:registry",
+        "//sdk/lib/driver/devicetree/visitors/default/bind-property",
+        "//sdk/lib/driver/devicetree/visitors/drivers/pci",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "pci-devicetree-test",
+    resources = [":pci-dtb-files"],
+    unit_tests = [":pci-devicetree-test-bin"],
+)

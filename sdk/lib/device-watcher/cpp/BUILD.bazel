@@ -6,8 +6,6 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
-# TODO(https://fxbug.dev/376105715): Promote to "partner" with devicetree.
 fx_cc_library(
     name = "cpp",
     srcs = ["device-watcher.cc"],
@@ -21,4 +19,3 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
-# LINT.ThenChange(BUILD.gn)

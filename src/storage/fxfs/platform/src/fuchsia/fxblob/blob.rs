@@ -19,7 +19,7 @@ use fxfs::object_store::{
     ObjectValue, StoreObjectHandle,
 };
 use fxfs_macros::ToWeakNode;
-use mapping::{Extent as MappingExtent, ExtentsBuilder};
+use mapping::{Extent as MappingExtent, ExtentsBuilder, expected_merkle_leaf_count};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -152,12 +152,7 @@ impl FxBlob {
                 let (metadata, uncompressed_size) =
                     BlobMetadata::read_with_uncompressed_size(&self.handle).await?;
                 let uncompressed_size = uncompressed_size.unwrap_or(stored_size);
-                let expect_merkle_hashes = if uncompressed_size <= fuchsia_merkle::BLOCK_SIZE as u64
-                {
-                    0
-                } else {
-                    uncompressed_size.div_ceil(fuchsia_merkle::BLOCK_SIZE as u64)
-                };
+                let expect_merkle_hashes = expected_merkle_leaf_count(uncompressed_size);
                 ensure!(
                     metadata.merkle_leaves.len() as u64 == expect_merkle_hashes,
                     FxfsError::IntegrityError
@@ -230,7 +225,9 @@ impl FxNode for FxBlob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuchsia::fxblob::testing::{BlobFixture, new_blob_fixture, open_blob_fixture};
+    use crate::fuchsia::fxblob::testing::{
+        BlobFixture, new_blob_fixture, open_blob_fixture, overwrite_blob_metadata_attr,
+    };
     use crate::fuchsia::volume::READ_AHEAD_SIZE;
     use assert_matches::assert_matches;
     use blob_writer::BlobWriter;
@@ -549,10 +546,8 @@ mod tests {
 
             // Overwrite the attribute payload with unparsable bytes while preserving
             // `BlobMetadataAttribute` so any unexpected `BlobMetadata::read_from` would fail.
-            handle
-                .write_blob_metadata_attr(b"not-valid-blob-metadata", data.len() as u64)
-                .await
-                .expect("write_blob_metadata_attr failed");
+            overwrite_blob_metadata_attr(&handle, b"not-valid-blob-metadata", data.len() as u64)
+                .await;
             let blob = fixture.get_blob(hash).await.expect("get_blob failed");
             let info = blob.get_mapping_info(hash).await.expect("get_mapping_info failed");
             assert_eq!(info.uncompressed_size, data.len() as u64);
@@ -566,10 +561,8 @@ mod tests {
             let data = vec![0x77u8; (BLOCK_SIZE * 2) as usize];
             let hash = fixture.write_blob(&data, CompressionMode::Never).await;
             let handle = fixture.get_blob_handle(&hash.to_string()).await;
-            handle
-                .write_blob_metadata_attr(b"not-valid-blob-metadata", data.len() as u64)
-                .await
-                .expect("write_blob_metadata_attr failed");
+            overwrite_blob_metadata_attr(&handle, b"not-valid-blob-metadata", data.len() as u64)
+                .await;
             let blob = fixture.get_blob(hash).await.expect("get_blob failed");
             let info = blob.get_mapping_info(hash).await.expect("get_mapping_info failed");
             assert_eq!(info.uncompressed_size, data.len() as u64);

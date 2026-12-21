@@ -18,7 +18,7 @@ visibility([
     "//zircon/...",
 ])
 
-_VISITOR_LD = Label("@fuchsia_rules_common//devicetree:visitor.ld")
+_VISITOR_LD = Label("//build/bazel/rules/devicetree:visitor.ld")
 
 def _devicetree_visitor_impl(
         name,

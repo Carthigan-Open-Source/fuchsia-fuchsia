@@ -57,6 +57,7 @@ use fuchsia_sync::Mutex;
 use futures::TryStreamExt as _;
 use futures::lock::Mutex as AsyncMutex;
 use linked_hash_map::LinkedHashMap;
+use mapping::expected_merkle_leaf_count;
 use refaults_vmo::{AtomicBitVec, PageFaultCounter};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::ops::Range;
@@ -1190,17 +1191,6 @@ enum FailedBlob {
     Retained { blob: Arc<CachedBlob>, child_vmos: Vec<Arc<ChildVmo>> },
 }
 
-// Returns the number of Merkle leaf hashes expected in `RegisterBlob` for a blob of
-// `uncompressed_size` bytes. Single-block blobs (`<= BLOCK_SIZE`) omit the single leaf hash since
-// it equals the root hash.
-fn expected_merkle_leaf_count(uncompressed_size: u64) -> u64 {
-    if uncompressed_size <= BLOCK_SIZE as u64 {
-        0
-    } else {
-        uncompressed_size.div_ceil(BLOCK_SIZE as u64)
-    }
-}
-
 fn is_zeroed(slice: PtrByteSlice<'_>) -> bool {
     let align = std::mem::align_of::<u128>();
     let size = std::mem::size_of::<u128>();
@@ -1320,7 +1310,7 @@ impl<'a> ChildPagesDelivery<'a> {
             bail!("ChildData received for uninitialized parent blob {parent_key}");
         };
 
-        while let Some((parent_offset, slice)) = self.data.next_chunk() {
+        while let Some((parent_offset, slice)) = self.data.next_chunk()? {
             if let Err(err) = Cache::verify_blob_chunk(
                 parent_key,
                 cached_blob.len,
@@ -1345,14 +1335,12 @@ impl<'a> ChildPagesDelivery<'a> {
         // Zero any bytes beyond the child file's logical size (`child_vmo.len`).
         if child_range.end > self.child_vmo.len {
             let valid_in_slice =
-                self.child_vmo.len.saturating_sub(self.data.child_target_offset) as usize;
-            let bounded_usize = bounded_child_len as usize;
-            if valid_in_slice < bounded_usize {
-                let in_chunk = self.data.in_chunk_offset as usize;
-                self.data
-                    .payload_mut_slice()
-                    .subslice_mut((in_chunk + valid_in_slice)..(in_chunk + bounded_usize))
-                    .fill(0);
+                self.child_vmo.len.saturating_sub(self.data.child_target_offset) as u32;
+            let bounded_len = bounded_child_len as u32;
+            if valid_in_slice < bounded_len {
+                let start = self.data.in_chunk_offset + valid_in_slice;
+                let end = self.data.in_chunk_offset + bounded_len;
+                self.data.zero_payload_range(start..end)?;
             }
         }
 
@@ -1415,7 +1403,19 @@ impl delivery::DeliveryQueueProvider for Cache {
             bail!("Data received for uninitialized blob {key}");
         };
 
-        while let Some((chunk_offset, slice)) = unverified_pages.next_chunk() {
+        loop {
+            let (chunk_offset, slice) = match unverified_pages.next_chunk() {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) => {
+                    self.report_pager_failure(
+                        &cached_blob.vmo,
+                        bounded_range(page_aligned_size, &unverified_pages),
+                        zx::Status::BAD_STATE,
+                    );
+                    return Err(err);
+                }
+            };
             let bounded_bytes =
                 std::cmp::min(slice.len() as u64, page_aligned_size.saturating_sub(chunk_offset))
                     as usize;

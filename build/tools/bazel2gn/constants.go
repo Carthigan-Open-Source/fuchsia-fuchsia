@@ -113,6 +113,9 @@ var bazelRuleToGNTemplate = map[string]string{
 	"vulkan_executable": "vulkan_executable",
 	"vulkan_test":       "vulkan_test",
 
+	// Starnix Linux C++ executables, packaged as Fuchsia package resources.
+	"starnix_linux_executable": "starnix_linux_executable",
+
 	// Link stubs of shared libraries that are not built from source.
 	ccLinkStubFromIfsFileRule: "ifs_shared_library",
 
@@ -488,6 +491,10 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 	sanitizerExtraOptionsRule: {
 		"features": true,
 	},
+	// GN `starnix_linux_executable()` defines its resource in every toolchain
+	// and its binary in the Linux toolchain, so wrapping it in `if (...)` via
+	// `target_compatible_with` breaks `gn gen`.
+	"starnix_linux_executable": {"target_compatible_with": true},
 }
 
 // implicitConditionsByRules maps Bazel rules that are only compatible with
@@ -567,6 +574,23 @@ var fxCcBinaryAttrMap = mustMergeMaps(mustMergeMaps(ccBinAttrMap, buildFlagsAttr
 	// `gn_output_name` only exists on `fx_cc_binary()` / `fx_cc_test_binary()` to
 	// set the GN `output_name`; Bazel ignores it.
 	"gn_output_name": "output_name",
+})
+
+// starnixLinuxExecutableAttrMap maps from attribute names in
+// `starnix_linux_executable()` to GN `starnix_linux_executable()` parameter
+// names. It is the same as `fxCcBinaryAttrMap`, except that:
+//   - There is no `gn_output_name`: both the Bazel macro and the GN template use
+//     `output_name`.
+//   - `disable_build_flags` maps to `remove_configs`, which the GN template only
+//     removes from its Linux executable. The template is also evaluated in the
+//     Fuchsia toolchain, whose default configs lack Linux-only configs (such as
+//     `//build/config/linux:default-pie`), so `configs -=` would fail there.
+//
+// `build_flags` becomes `configs +=`, which the GN template's `set_defaults()`
+// supports.
+var starnixLinuxExecutableAttrMap = mustMergeMaps(ccBinAttrMap, map[string]string{
+	"build_flags":         "configs",
+	"disable_build_flags": "remove_configs",
 })
 
 // hwregAsmHeaderAttrMap maps from attribute names in `hwreg_asm_header()` to GN
@@ -874,6 +898,9 @@ var attrMapsByRules = map[string]map[string]string{
 	"vulkan_executable":     fxCcBinaryAttrMap,
 	"vulkan_test":           fxCcBinaryAttrMap,
 
+	// Starnix Linux C++ executables.
+	"starnix_linux_executable": starnixLinuxExecutableAttrMap,
+
 	// C++ Zircon
 	// `fx_cc_shared_library_zx()` wraps `fx_cc_shared_library()`, whereas the
 	// source and static macros wrap `fx_cc_library()`. All support
@@ -1110,6 +1137,14 @@ var bazelAttrToGNAssignmentOps = map[string]string{
 	// `disable_build_flags` removes `build_flags()` from the defaults, which is
 	// the equivalent of removing `config()`s from `configs` in GN.
 	"disable_build_flags": "-=", // Mapped to "configs" with the same labels.
+}
+
+// attrAssignmentOpsByRules overrides `bazelAttrToGNAssignmentOps` for the
+// attributes of specific Bazel rules.
+var attrAssignmentOpsByRules = map[string]map[string]string{
+	// `disable_build_flags` maps to the GN template's `remove_configs` list,
+	// which is assigned rather than removed from.
+	"starnix_linux_executable": {"disable_build_flags": "="},
 }
 
 // excludeToolchainTagsAttr is the name of the attribute that prevents building

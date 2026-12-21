@@ -411,6 +411,7 @@ foreach(test_def, syscall_tests_flaky) {
 group("tests") {
   testonly = true
   deps = [
+    ":starnix_dma_heap_syscall_tests",
     ":starnix_syscalls_cpp_flaky_tests",
     ":starnix_syscalls_cpp_tests",
   ]
@@ -535,6 +536,49 @@ starnix_linux_test_component("crash_test") {
   test_label = ":crash"
   test_binary = "crash"
   test_type = "starnix"
+}
+
+# `dma_heap` is an opt-in module, so its test runs in a dedicated container that
+# enables it.
+if (is_linux) {
+  test("starnix_dma_heap_test_bin") {
+    # TODO(https://fxbug.dev/297293167) enable ASan instrumentation for Linux binaries in Starnix
+    exclude_toolchain_tags = [ "instrumented" ]
+    sources = [ "dma_heap_test.cc" ]
+    deps = [
+      ":test_utils",
+      "//sdk/lib/fit",
+      "//src/lib/fxl/test:gtest_main",
+      "//third_party/googletest:gmock",
+      "//third_party/googletest:gtest",
+      "//zircon/system/ulib/fbl",
+    ]
+    configs += [
+      "//build/config:rtti",
+      ":march",
+    ]
+  }
+}
+
+fuchsia_component("dma_heap_container") {
+  testonly = true
+  manifest = "meta/dma_heap_container.cml"
+}
+
+starnix_linux_test_component("dma_heap_test") {
+  test_label = ":starnix_dma_heap_test_bin"
+  test_binary = "starnix_dma_heap_test_bin"
+  manifest = "meta/dma_heap_test.cml"
+  test_type = "starnix"
+}
+
+fuchsia_test_package("starnix_dma_heap_syscall_tests") {
+  test_components = [ ":dma_heap_test" ]
+  deps = [
+    ":dma_heap_container",
+    "//src/starnix/containers/debian:container_resources",
+  ]
+  subpackages = starnix_test_subpackages
 }
 
 foreach(test_name, syscall_tests_without_deps) {

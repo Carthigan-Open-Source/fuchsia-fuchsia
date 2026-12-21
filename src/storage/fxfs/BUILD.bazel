@@ -719,6 +719,20 @@ fuzzer_component(
 )
 
 rustc_fuzzer(
+    name = "fuzz_superblock",
+    srcs = _FUZZER_SRCS,
+    edition = "2024",
+    proc_macro_deps = _FUZZER_PROC_MACRO_DEPS,
+    deps = _FUZZER_DEPS,
+)
+
+fuzzer_component(
+    name = "fuzz_superblock_component",
+    manifest = "meta/fuzz_superblock.cml",
+    deps = [":fuzz_superblock"],
+)
+
+rustc_fuzzer(
     name = "fuzz_object_key_compare",
     srcs = _FUZZER_SRCS,
     edition = "2024",
@@ -753,6 +767,7 @@ fuzzer_package(
         ":fuzz_lsm_tree_actions_component",
         ":fuzz_journal_component",
         ":fuzz_journal_bytes_component",
+        ":fuzz_superblock_component",
         ":fuzz_object_key_compare_component",
         ":fuzz_allocator_key_compare_component",
     ],

@@ -10,6 +10,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load(
     "//build/bazel/rules/packages:fx_package.bzl",
@@ -20,6 +21,8 @@ load(
     "fx_packaged_binary",
 )
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -141,6 +144,42 @@ fx_unittest_package(
     unit_tests = [":fvm_unit"],
 )
 
+rustc_library(
+    name = "fvm_lib",
+    srcs = [
+        "src/lib.rs",
+        "src/mapping.rs",
+        "src/metadata.rs",
+    ],
+    edition = "2024",
+    visibility = ["//src/storage/fvm:__subpackages__"],
+    deps = [
+        "//sdk/rust/zx-status",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:sha2",
+        "//third_party/rust_crates/vendor:uuid",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "fvm_lib_test",
+    crate = ":fvm_lib",
+    edition = "2024",
+    tags = ["manual"],
+)
+
+wrap_host_rust_test(
+    name = "fvm_lib_host_test",
+    binary_name = "fvm_lib_test",
+)
+
+fx_unittest_package(
+    name = "fvm-lib-tests",
+    unit_tests = [":fvm_lib_test"],
+)
+
 # Without optimizations, debug builds trigger test timeouts (e.g.
 # minfs-full-tests), so enable optimizations for all builds.
 # TODO(https://fxbug.dev/566966051): Switch to disable_build_flags in rustc_library.
@@ -151,7 +190,6 @@ rustc_binary(
         "src/buffers.rs",
         "src/device.rs",
         "src/main.rs",
-        "src/mapping.rs",
         "src/zxcrypt.rs",
     ],
     build_flags = [
@@ -161,6 +199,7 @@ rustc_binary(
     crate_name = "fvm",
     edition = "2024",
     deps = [
+        ":fvm_lib",
         "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
@@ -188,8 +227,6 @@ rustc_binary(
         "//third_party/rust_crates/vendor:event-listener",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
-        "//third_party/rust_crates/vendor:sha2",
-        "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:uuid",
         "//third_party/rust_crates/vendor:zerocopy",
     ],

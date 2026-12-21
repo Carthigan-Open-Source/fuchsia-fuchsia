@@ -5,6 +5,7 @@
 
 import json
 import os
+import stat
 import tempfile
 import typing as T
 import unittest
@@ -186,6 +187,163 @@ class TestGeneratedWorkspaceFiles(unittest.TestCase):
         self.assertTrue(empty_files.update_if_needed(ws_dir, ws_manifest))
         self.assertEqual(ws_manifest.read_text(), "{}")
         self.assertListEqual(os.listdir(ws_dir), [])
+
+    def test_update_if_needed_preserves_unchanged_mtimes(self) -> None:
+        ws_dir = self.out / "workspace"
+        ws_manifest = self.out / "manifest"
+
+        initial = workspace_utils.GeneratedWorkspaceFiles()
+        initial.record_file_content("keep.bzl", "x = 1\n")
+        initial.record_file_content("change.bzl", "y = 1\n")
+        initial.record_file_content("stale/drop.bzl", "z = 1\n")
+        initial.record_symlink("keep.link", self.out / "target")
+        self.assertTrue(initial.update_if_needed(ws_dir, ws_manifest))
+
+        keep_file = ws_dir / "keep.bzl"
+        keep_link = ws_dir / "keep.link"
+        old_ns = 1_700_000_000_000_000_000
+        os.utime(keep_file, ns=(old_ns, old_ns))
+        os.utime(keep_link, ns=(old_ns, old_ns), follow_symlinks=False)
+
+        updated = workspace_utils.GeneratedWorkspaceFiles()
+        updated.record_file_content("keep.bzl", "x = 1\n")
+        updated.record_file_content("change.bzl", "y = 2\n")
+        updated.record_file_content("added.bzl", "w = 3\n")
+        updated.record_symlink("keep.link", self.out / "target")
+        self.assertTrue(updated.update_if_needed(ws_dir, ws_manifest))
+
+        self.assertEqual(keep_file.lstat().st_mtime_ns, old_ns)
+        self.assertEqual(keep_link.lstat().st_mtime_ns, old_ns)
+        self.assertEqual((ws_dir / "change.bzl").read_text(), "y = 2\n")
+        self.assertEqual((ws_dir / "added.bzl").read_text(), "w = 3\n")
+        self.assertFalse((ws_dir / "stale").exists())
+
+    def test_update_if_needed_handles_kind_transitions_and_dir_symlinks(
+        self,
+    ) -> None:
+        ws_dir = self.out / "workspace"
+        ws_manifest = self.out / "manifest"
+        external_dir = self.out / "external_dir"
+        external_dir.mkdir()
+        external_file = external_dir / "do_not_touch.txt"
+        external_file.write_text("safe")
+
+        initial = workspace_utils.GeneratedWorkspaceFiles()
+        initial.record_raw_symlink("stale_ext_link", external_dir)
+        initial.record_raw_symlink("broken_stale", self.out / "does_not_exist")
+        initial.record_file_content("file_to_dir", "old\n")
+        initial.record_file_content("dir_to_file/old.bzl", "old\n")
+        initial.record_file_content("file_to_link", "old\n")
+        initial.record_symlink("link_to_file", self.out / "elephant")
+        self.assertTrue(initial.update_if_needed(ws_dir, ws_manifest))
+
+        updated = workspace_utils.GeneratedWorkspaceFiles()
+        updated.record_file_content("file_to_dir/nested.bzl", "new\n")
+        updated.record_file_content("dir_to_file", "now a file\n")
+        updated.record_symlink("file_to_link", self.out / "elephant")
+        updated.record_file_content("link_to_file", "plain file\n")
+        self.assertTrue(updated.update_if_needed(ws_dir, ws_manifest))
+
+        self.assertFalse((ws_dir / "stale_ext_link").exists())
+        self.assertFalse((ws_dir / "stale_ext_link").is_symlink())
+        self.assertTrue(external_file.exists())
+        self.assertEqual(external_file.read_text(), "safe")
+        self.assertFalse((ws_dir / "broken_stale").is_symlink())
+        self.assertEqual(
+            (ws_dir / "file_to_dir/nested.bzl").read_text(), "new\n"
+        )
+        self.assertTrue((ws_dir / "dir_to_file").is_file())
+        self.assertEqual((ws_dir / "dir_to_file").read_text(), "now a file\n")
+        self.assertTrue((ws_dir / "file_to_link").is_symlink())
+        self.assertFalse((ws_dir / "link_to_file").is_symlink())
+        self.assertEqual((ws_dir / "link_to_file").read_text(), "plain file\n")
+
+    def test_update_if_needed_handles_readonly_dirs_corrupt_bytes_and_modes(
+        self,
+    ) -> None:
+        ws_dir = self.out / "workspace"
+        ws_manifest = self.out / "manifest"
+
+        initial = workspace_utils.GeneratedWorkspaceFiles()
+        initial.record_file_content("ro_dir/stale.bzl", "drop\n")
+        initial.record_file_content("ro_dir/change.bzl", "old\n")
+        initial.record_file_content("crlf.bzl", "x = 1\n")
+        initial.record_file_content("corrupt.bzl", "ok\n")
+        initial.record_file_content(
+            "to_exec.sh", "#!/bin/sh\n", executable=False
+        )
+        initial.record_file_content(
+            "fix_exec.sh", "#!/bin/sh\n", executable=True
+        )
+        initial.record_file_content("drop_exec.bzl", "a = 1\n", executable=True)
+        self.assertTrue(initial.update_if_needed(ws_dir, ws_manifest))
+
+        # Corrupt on-disk state: CRLF bytes, invalid UTF-8, wrong mode, and
+        # read-only directory/file permissions.
+        (ws_dir / "crlf.bzl").write_bytes(b"x = 1\r\n")
+        (ws_dir / "corrupt.bzl").write_bytes(b"\xff\xfe\x00")
+        os.chmod(ws_dir / "fix_exec.sh", 0o700)
+        os.chmod(ws_dir / "ro_dir/change.bzl", 0o444)
+        os.chmod(ws_dir / "ro_dir", 0o555)
+
+        try:
+            updated = workspace_utils.GeneratedWorkspaceFiles()
+            updated.record_file_content("ro_dir/change.bzl", "new\n")
+            updated.record_file_content("ro_dir/new_sub/added.bzl", "added\n")
+            updated.record_file_content("crlf.bzl", "x = 1\n")
+            updated.record_file_content("corrupt.bzl", "ok\n")
+            updated.record_file_content(
+                "to_exec.sh", "#!/bin/sh\n", executable=True
+            )
+            updated.record_file_content(
+                "fix_exec.sh", "#!/bin/sh\n", executable=True
+            )
+            updated.record_file_content(
+                "drop_exec.bzl", "a = 1\n", executable=False
+            )
+            self.assertTrue(updated.update_if_needed(ws_dir, ws_manifest))
+        finally:
+            if (ws_dir / "ro_dir").exists():
+                os.chmod(ws_dir / "ro_dir", 0o755)
+
+        self.assertFalse((ws_dir / "ro_dir/stale.bzl").exists())
+        self.assertEqual((ws_dir / "ro_dir/change.bzl").read_text(), "new\n")
+        self.assertEqual(
+            (ws_dir / "ro_dir/new_sub/added.bzl").read_text(), "added\n"
+        )
+        self.assertEqual((ws_dir / "crlf.bzl").read_bytes(), b"x = 1\n")
+        self.assertEqual((ws_dir / "corrupt.bzl").read_bytes(), b"ok\n")
+        self.assertEqual(
+            stat.S_IMODE((ws_dir / "to_exec.sh").stat().st_mode), 0o755
+        )
+        self.assertEqual(
+            stat.S_IMODE((ws_dir / "fix_exec.sh").stat().st_mode), 0o755
+        )
+        self.assertEqual((ws_dir / "drop_exec.bzl").stat().st_mode & 0o111, 0)
+
+    def test_update_if_needed_invalidates_manifest_on_sync_failure(
+        self,
+    ) -> None:
+        ws_dir = self.out / "workspace"
+        ws_manifest = self.out / "manifest"
+
+        first = workspace_utils.GeneratedWorkspaceFiles()
+        first.record_file_content("a.bzl", "a = 1\n")
+        self.assertTrue(first.update_if_needed(ws_dir, ws_manifest))
+
+        second = workspace_utils.GeneratedWorkspaceFiles()
+        second.record_file_content("a.bzl", "a = 2\n")
+        with mock.patch.object(
+            second, "_sync_in_place", side_effect=RuntimeError("interrupted")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                second.update_if_needed(ws_dir, ws_manifest)
+
+        # Manifest must be cleared on failure so even reverting to `first`
+        # re-syncs instead of trusting a stale manifest.
+        self.assertFalse(ws_manifest.exists())
+        self.assertTrue(first.update_if_needed(ws_dir, ws_manifest))
+        self.assertTrue(ws_manifest.exists())
 
 
 class RemoveDirTests(unittest.TestCase):
@@ -433,18 +591,16 @@ absolute_fizz = "/path/to/prebuilt/third_party/fuzz"
         generated_json = json.loads(generated.to_json())
 
         EXPECTED_ARGS_BZL = r'''# AUTO-GENERATED BY FUCHSIA BUILD - DO NOT EDIT
-# Variables listed from {}/gn_build_variables_for_bazel.json
+# Variables listed from gn_build_variables_for_bazel.json
 
 """A subset of GN args that are needed in the Bazel build."""
 
 # From //bob.gni
 foo = True
-'''.format(
-            self._build_root
-        )
+'''
 
         EXPECTED_ALICE_ARGS_BZL = r'''# AUTO-GENERATED BY FUCHSIA BUILD - DO NOT EDIT
-# Variables listed from {}/vendor_alice_gn_build_variables_for_bazel.json
+# Variables listed from vendor_alice_gn_build_variables_for_bazel.json
 
 """A subset of GN args that are needed in the Bazel build."""
 
@@ -456,9 +612,7 @@ zoo = ""
 
 # From //alice.gni
 zoo2 = "non-false string"
-'''.format(
-            self._build_root
-        )
+'''
 
         EXPECTED_MODULE_BAZEL = """\
 module(name = "fuchsia_build_info", version = "1")

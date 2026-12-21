@@ -26,6 +26,7 @@
 //!    transported via the delivery queue when the driver fetches and caches the metadata.
 
 use anyhow::{Error, anyhow};
+use delivery_blob::{MAX_BLOB_SIZE, expected_merkle_leaf_bytes};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 pub const MAPPINGS_COMMAND: u32 = 1;
@@ -289,20 +290,22 @@ pub const DELIVERY_FAIL_BLOB_COMMAND: u32 = 5;
 pub const DELIVERY_FAIL_RANGE_COMMAND: u32 = 6;
 
 // The Delivery Queue ring buffer holds `RawDeliveryCommand` structures, which are 64 bytes each
-// (aligned to a 64-byte cache line). If we establish an 8MB (8,388,608 bytes) VMO with a capacity
-// of 256 pending delivery commands, the struct sizes and capacities stack dynamically bounding to
-// the exact VMO wall, aligning the payload naturally to a 4KB hardware page boundary for zero-copy
-// kernel transfers:
+// (aligned to a 64-byte cache line). With a 16 MiB (16,777,216 bytes) VMO and a capacity of 256
+// pending delivery commands, the struct sizes and capacities align the payload naturally to a
+// 4 KiB hardware page boundary for zero-copy kernel transfers:
 //
-// Offsets: 0        64            16,448                  20,480                          8,388,608
-// Layout:  | Header |  Cmd Slots  |  Padding to 4KB page  | Payload (Data & Merkle leaves)|
-// Sizes:   |  64 B  |  16,384 B   |       4,032 B         |         8,368,128 B           |
+// Offsets: 0        64            16,448                  20,480                         16,777,216
+// Layout:  | Header |  Cmd Slots  |  Padding to 4KB page  | Payload (Data & Merkle leaves)        |
+// Sizes:   |  64 B  |  16,384 B   |       4,032 B         |         16,756,736 B                  |
 //
 // Payload slices are variable-sized (`RegisterBlob` leaf hashes, or page-aligned `Data` chunks up
-// to the blob's `read_alignment`). At an 8MB VMO size, the 8,368,128 B payload region can hold an
-// average of ~32KB per command if all 256 command slots are occupied, or e.g. up to 63 full
-// 128KB (`TARGET_READ_AHEAD_SIZE`) data chunks before the payload buffer fills.
-pub const DELIVERY_VMO_SIZE: u64 = 8 * 1024 * 1024;
+// to the blob's `read_alignment`). At 16 MiB, the 16,756,736 B payload region holds an average of
+// ~64 KiB per command when all 256 slots are occupied (or up to 127 full 128 KiB
+// `TARGET_READ_AHEAD_SIZE` chunks), and the power-of-two `BuddyAllocator` allows a single
+// contiguous allocation up to 8 MiB, which holds the Merkle leaves for blobs up to
+// `delivery_blob::MAX_BLOB_SIZE` (2 GiB uncompressed at 8 KiB Merkle blocks and 32 B SHA-256
+// leaves).
+pub const DELIVERY_VMO_SIZE: u64 = 16 * 1024 * 1024;
 pub const PENDING_DELIVERY_COMMANDS_CAPACITY: u32 = 256;
 
 /// A command packet used by the driver to deliver merkle leaves and data chunks for verification.
@@ -330,6 +333,20 @@ pub struct RawDeliveryCommand {
 }
 
 const _: () = assert!(std::mem::size_of::<RawDeliveryCommand>() == 64);
+
+const _: () = {
+    // Match `vmo-fifo`'s header + command slot layout, aligned up to the largest supported page
+    // size so a `BuddyAllocator` block covering `MAX_BLOB_SIZE`'s Merkle leaves always fits.
+    const MAX_PAGE_SIZE: u64 = 64 * 1024;
+    const HEADER_SIZE: u64 = 64;
+    const QUEUE_BYTES: u64 = HEADER_SIZE
+        + PENDING_DELIVERY_COMMANDS_CAPACITY as u64
+            * std::mem::size_of::<RawDeliveryCommand>() as u64;
+    const MAX_PAYLOAD_OFFSET: u64 = QUEUE_BYTES.next_multiple_of(MAX_PAGE_SIZE);
+    const MIN_PAYLOAD_SIZE: u64 = DELIVERY_VMO_SIZE - MAX_PAYLOAD_OFFSET;
+    const MAX_LEAF_BYTES: u64 = expected_merkle_leaf_bytes(MAX_BLOB_SIZE);
+    assert!(MAX_LEAF_BYTES.next_power_of_two() <= MIN_PAYLOAD_SIZE);
+};
 
 impl RawDeliveryCommand {
     /// Attaches a Fuchsia trace flow ID to `self`.
@@ -769,5 +786,11 @@ mod tests {
                 status: zx::Status::IO,
             }
         );
+    }
+
+    #[test]
+    fn test_expected_merkle_leaf_bytes() {
+        assert_eq!(expected_merkle_leaf_bytes(0), 0);
+        assert_eq!(expected_merkle_leaf_bytes(MAX_BLOB_SIZE), 8 * 1024 * 1024);
     }
 }

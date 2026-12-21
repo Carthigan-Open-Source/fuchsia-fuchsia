@@ -5,7 +5,9 @@
 use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions};
 use crate::fsck::errors::{FsckError, FsckFatal, FsckIssue, FsckWarning};
 use crate::fsck::{
-    FsckOptions, FsckResult, fsck_volume_with_options, fsck_with_options, repair_warnings,
+    FRAGMENTATION_COUNT_HISTOGRAM_PARAMS, FRAGMENTATION_SIZE_HISTOGRAM_PARAMS, FragmentationStats,
+    FsckOptions, FsckResult, NUM_FRAGMENTATION_HISTOGRAM_SLOTS, fsck_volume_with_options,
+    fsck_with_options, record_fsck_inspect, repair_warnings,
 };
 use crate::lsm_tree::Query;
 use crate::lsm_tree::persistent_layer::{BloomFilterOptions, PersistentLayerWriter};
@@ -38,6 +40,8 @@ use assert_matches::assert_matches;
 use async_trait::async_trait;
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
+use fuchsia_inspect::reader::{ArrayContent, DiagnosticsHierarchy, Property, read as read_inspect};
+use fuchsia_inspect::{HistogramProperty as _, Inspector};
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use futures::join;
@@ -6657,9 +6661,9 @@ async fn test_blob_metadata_attribute_valid() {
             .expect("create_child_file failed");
         transaction.commit().await.expect("commit failed");
         handle
-            .write_blob_metadata_attr(b"metadata", 16384)
+            .write_new_blob_metadata_attr(b"metadata", 16384)
             .await
-            .expect("write_blob_metadata_attr failed");
+            .expect("write_new_blob_metadata_attr failed");
     }
     test.remount().await.expect("remount failed");
     test.run(TestOptions::default()).await.expect("fsck should succeed");
@@ -7615,4 +7619,194 @@ async fn test_repair_warnings_posix_owner_usage() {
 
     drop(store);
     writable_fs.close().await.expect("close writable_fs failed");
+}
+
+#[fuchsia::test]
+async fn test_fsck_result_record_inspect() {
+    fn get_uint(node: &DiagnosticsHierarchy, name: &str) -> u64 {
+        match node.get_property(name) {
+            Some(Property::Uint(_, val)) => *val,
+            other => panic!("Unexpected property {name}: {other:?}"),
+        }
+    }
+
+    fn assert_exp_histogram(
+        node: &DiagnosticsHierarchy,
+        name: &str,
+        expected_floor: u64,
+        expected_initial_step: u64,
+        expected_step_multiplier: u64,
+        expected_slots: &[u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
+    ) {
+        let Some(Property::UintArray(_, content)) = node.get_property(name) else {
+            panic!("Missing or wrong-type UintArray property {name}");
+        };
+        let ArrayContent::ExponentialHistogram(hist) = content else {
+            panic!("Expected ExponentialHistogram for {name}, got {content:?}");
+        };
+        assert_eq!(hist.floor, expected_floor, "{name} floor");
+        assert_eq!(hist.initial_step, expected_initial_step, "{name} initial_step");
+        assert_eq!(hist.step_multiplier, expected_step_multiplier, "{name} step_multiplier");
+        // 1 underflow + 11 regular buckets + 1 overflow = 13 buckets.
+        assert_eq!(hist.size, NUM_FRAGMENTATION_HISTOGRAM_SLOTS + 1, "{name} size");
+        let raw = content.raw_values();
+        assert_eq!(raw[0], 0, "{name} underflow bucket must be 0");
+        assert_eq!(&raw[1..], expected_slots, "{name} bucket counts");
+    }
+
+    let extent_size = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let extent_count = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    let free_space = [0, 3, 0, 5, 0, 7, 0, 9, 0, 11, 0, 13];
+    let result = FsckResult {
+        fragmentation: FragmentationStats {
+            extent_size,
+            extent_count,
+            free_space,
+            max_extent_count: 42,
+            graveyard_objects: 3,
+            graveyard_extents: 9,
+        },
+        warnings: vec![
+            FsckWarning::LimitForNonExistentStore(100, 4096),
+            FsckWarning::LimitForNonExistentStore(101, 8192),
+        ],
+    };
+
+    let inspector = Inspector::default();
+    record_fsck_inspect(inspector.root(), result.warnings.len() as u64, &result.fragmentation);
+    let hierarchy = read_inspect(&inspector).await.expect("read_inspect failed");
+    assert_eq!(get_uint(&hierarchy, "warnings"), 2);
+
+    let frag = hierarchy.get_child("fragmentation").expect("missing fragmentation child");
+    assert_exp_histogram(
+        frag,
+        "extent_size",
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.step_multiplier,
+        &extent_size,
+    );
+    assert_exp_histogram(
+        frag,
+        "extent_count",
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.step_multiplier,
+        &extent_count,
+    );
+    assert_exp_histogram(
+        frag,
+        "free_space",
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.step_multiplier,
+        &free_space,
+    );
+    assert_eq!(get_uint(frag, "max_extent_count"), 42);
+    assert_eq!(get_uint(frag, "graveyard_objects"), 3);
+    assert_eq!(get_uint(frag, "graveyard_extents"), 9);
+
+    // Cross-check boundary values between `FragmentationStats` bucket helpers and direct Inspect
+    // exponential histogram insertion so bucket definitions cannot drift.
+    let mut size_expected = [0u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS];
+    let mut count_expected = [0u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS];
+    let boundary_inspector = Inspector::default();
+    let size_hist = boundary_inspector
+        .root()
+        .create_uint_exponential_histogram("size", FRAGMENTATION_SIZE_HISTOGRAM_PARAMS);
+    let count_hist = boundary_inspector
+        .root()
+        .create_uint_exponential_histogram("count", FRAGMENTATION_COUNT_HISTOGRAM_PARAMS);
+    for size in [0u64, 4096, 8191, 8192, 16383, 16384, 4 * 1024 * 1024, 8 * 1024 * 1024, 1 << 25] {
+        size_expected[FragmentationStats::get_histogram_bucket_for_size(size)] += 1;
+        size_hist.insert(size);
+    }
+    for count in [0u64, 1, 2, 3, 4, 7, 8, 1024, 2047, 2048, 10000] {
+        count_expected[FragmentationStats::get_histogram_bucket_for_count(count)] += 1;
+        count_hist.insert(count);
+    }
+    boundary_inspector.root().record(size_hist);
+    boundary_inspector.root().record(count_hist);
+    let boundary_hierarchy = read_inspect(&boundary_inspector).await.expect("read_inspect failed");
+    assert_exp_histogram(
+        &boundary_hierarchy,
+        "size",
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.step_multiplier,
+        &size_expected,
+    );
+    assert_exp_histogram(
+        &boundary_hierarchy,
+        "count",
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.step_multiplier,
+        &count_expected,
+    );
+}
+
+#[fuchsia::test]
+async fn test_fsck_before_open_with_callbacks() {
+    let mut test = FsckTest::new().await;
+    let fs = test.filesystem.take().unwrap();
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+    device.reopen(false);
+
+    // Healthy filesystem invokes `on_result` with populated fragmentation stats and 0 warnings.
+    let captured = Arc::new(Mutex::new(None::<(FragmentationStats, usize)>));
+    let captured_clone = captured.clone();
+    let fs = FxFilesystemBuilder::new()
+        .fsck_before_open_with_callbacks(FsckIssue::log, move |result| {
+            *captured_clone.lock() = Some((result.fragmentation.clone(), result.warnings.len()));
+        })
+        .open(device)
+        .await
+        .expect("open should succeed on healthy fs");
+    let (frag, warnings) = captured.lock().take().expect("on_result should have been called");
+    assert_eq!(warnings, 0);
+    assert!(frag.extent_size.iter().sum::<u64>() > 0);
+    assert!(frag.extent_count.iter().sum::<u64>() > 0);
+    assert!(frag.free_space.iter().sum::<u64>() > 0);
+    assert!(frag.max_extent_count > 0);
+
+    // Corrupt the filesystem and verify `on_error` fires while `on_result` does not.
+    {
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let end = fs.block_size().align_down(TEST_DEVICE_BLOCK_SIZE * TEST_DEVICE_BLOCK_COUNT);
+        fs.allocator()
+            .mark_allocated(&mut transaction, 4, end - fs.block_size()..end)
+            .expect("mark_allocated failed");
+        transaction.commit().await.expect("commit failed");
+    }
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+    device.reopen(false);
+
+    let error_count = Arc::new(AtomicUsize::new(0));
+    let error_count_clone = error_count.clone();
+    let result_called = Arc::new(AtomicUsize::new(0));
+    let result_called_clone = result_called.clone();
+    let _ = FxFilesystemBuilder::new()
+        .fsck_before_open_with_callbacks(
+            move |issue| {
+                if issue.is_error() {
+                    error_count_clone.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            move |_| {
+                result_called_clone.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .open(device)
+        .await
+        .map(|_| ())
+        .expect_err("open should fail on corrupt fs");
+    assert_eq!(error_count.load(Ordering::Relaxed), 1);
+    assert_eq!(result_called.load(Ordering::Relaxed), 0);
 }
