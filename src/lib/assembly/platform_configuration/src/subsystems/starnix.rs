@@ -32,6 +32,7 @@ impl DefineSubsystemConfiguration<(&PlatformStarnixConfig, &PlatformConnectivity
         let PlatformStarnixConfig {
             enabled,
             enable_android_support,
+            enable_data_collection,
             socket_mark,
             network_manager,
             enable_wakeup_test,
@@ -78,13 +79,6 @@ impl DefineSubsystemConfiguration<(&PlatformStarnixConfig, &PlatformConnectivity
                 );
             }
             if *enable_android_support {
-                builder.set_config_capability(
-                    "fuchsia.starnix.runner.EnableDataCollection",
-                    Config::new(
-                        ConfigValueType::Bool,
-                        (*context.build_type == BuildType::UserDebug).into(),
-                    ),
-                )?;
                 builder.platform_bundle("hvdcp_opti_support")?;
                 builder.platform_bundle("nanohub_support")?;
                 builder.platform_bundle("fastrpc_support")?;
@@ -92,12 +86,13 @@ impl DefineSubsystemConfiguration<(&PlatformStarnixConfig, &PlatformConnectivity
                 if connectivity_config.mdns.config.is_none() {
                     builder.platform_bundle("mdns_wired_only")?;
                 }
-            } else {
-                builder.set_config_capability(
-                    "fuchsia.starnix.runner.EnableDataCollection",
-                    Config::new(ConfigValueType::Bool, false.into()),
-                )?;
             }
+            let should_enable_data_collection =
+                *enable_data_collection && *context.build_type == BuildType::UserDebug;
+            builder.set_config_capability(
+                "fuchsia.starnix.runner.EnableDataCollection",
+                Config::new(ConfigValueType::Bool, should_enable_data_collection.into()),
+            )?;
             let kernel_url_config = match kernel_url {
                 Some(url) => {
                     let parsed = AbsoluteComponentUrl::parse(url)
@@ -538,5 +533,94 @@ mod tests {
             &mut builder,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_define_configuration_enable_data_collection() {
+        let board_config: BoardConfig = Default::default();
+        let userdebug_context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::UserDebug,
+            board_config: &board_config,
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+
+        // Disabled by default on userdebug builds, even when Android support is enabled.
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        StarnixSubsystem::define_configuration(
+            &userdebug_context,
+            &(
+                &PlatformStarnixConfig {
+                    enabled: true,
+                    enable_android_support: true,
+                    ..Default::default()
+                },
+                &PlatformConnectivityConfig::default(),
+            ),
+            &mut builder,
+        )
+        .unwrap();
+        assert_eq!(
+            builder.build().configuration_capabilities
+                ["fuchsia.starnix.runner.EnableDataCollection"]
+                .value(),
+            serde_json::json!(false)
+        );
+
+        // Enabled on userdebug builds when explicitly requested via platform config.
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        StarnixSubsystem::define_configuration(
+            &userdebug_context,
+            &(
+                &PlatformStarnixConfig {
+                    enabled: true,
+                    enable_android_support: true,
+                    enable_data_collection: true,
+                    ..Default::default()
+                },
+                &PlatformConnectivityConfig::default(),
+            ),
+            &mut builder,
+        )
+        .unwrap();
+        assert_eq!(
+            builder.build().configuration_capabilities
+                ["fuchsia.starnix.runner.EnableDataCollection"]
+                .value(),
+            serde_json::json!(true)
+        );
+
+        // Remains disabled on eng builds even when requested in platform config.
+        let eng_context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::Eng,
+            board_config: &board_config,
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        StarnixSubsystem::define_configuration(
+            &eng_context,
+            &(
+                &PlatformStarnixConfig {
+                    enabled: true,
+                    enable_android_support: true,
+                    enable_data_collection: true,
+                    ..Default::default()
+                },
+                &PlatformConnectivityConfig::default(),
+            ),
+            &mut builder,
+        )
+        .unwrap();
+        assert_eq!(
+            builder.build().configuration_capabilities
+                ["fuchsia.starnix.runner.EnableDataCollection"]
+                .value(),
+            serde_json::json!(false)
+        );
     }
 }
