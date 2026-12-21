@@ -25,6 +25,27 @@ use starnix_uapi::{TMPFS_MAGIC, errno, error, gid_t, statfs, uid_t};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// Returns true if `data` matches a `utf8-<major>.<minor>.<rev>` encoding with three
+/// dot-separated decimal components in `0..=255`.
+fn is_utf8_casefold_encoding(data: &FsStr) -> bool {
+    let Some(rest) = data.strip_prefix(b"utf8-") else {
+        return false;
+    };
+    let mut parts = rest.split(|&b| b == b'.');
+    for _ in 0..3 {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if !part.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        if std::str::from_utf8(part).ok().and_then(|s| s.parse::<u8>().ok()).is_none() {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
 /// Validates the value of a `tmpfs` `size=` mount option.
 ///
 /// See <https://man7.org/linux/man-pages/man5/tmpfs.5.html>.
@@ -272,6 +293,17 @@ impl TmpFs {
         };
         let casefold = match mount_options.remove(b"casefold") {
             Some(val) if val.is_empty() => true,
+            Some(val) if is_utf8_casefold_encoding(val.as_ref()) => {
+                track_stub!(
+                    TODO("https://fxbug.dev/598587773"),
+                    "tmpfs casefold encoding parameter"
+                );
+                log_warn!(
+                    "Rejecting tmpfs casefold encoding option (casefold={}): explicit UTF-8 encoding selection is not implemented",
+                    val
+                );
+                return error!(EINVAL);
+            }
             Some(_) => return error!(EINVAL),
             None => false,
         };
@@ -555,7 +587,9 @@ mod test {
         UnlinkKind, ValueOrSize, XattrOp,
     };
     use fs_args::MountParams;
+    use fuchsia_inspect::reader;
     use linux_uapi::XATTR_NAME_POSIX_ACL_ACCESS;
+    use starnix_logging::track_stub_lazy_node_callback;
     use starnix_uapi::errno;
     use starnix_uapi::file_mode::Access;
     use starnix_uapi::mount_flags::FileSystemFlags;
@@ -1184,18 +1218,61 @@ mod test {
             .expect("tmpfs mount with bare casefold");
             assert!(casefold_fs.has_casefold_support());
 
-            for invalid in [b"casefold=0".as_slice(), b"casefold=1", b"casefold=invalid"] {
+            const STUB_MESSAGE: &str = "tmpfs casefold encoding parameter";
+            let stub_count = async || -> u64 {
+                let inspector = track_stub_lazy_node_callback().await.expect("lazy node callback");
+                let hierarchy = reader::read(&inspector).await.expect("read inspect");
+                hierarchy
+                    .get_child(STUB_MESSAGE)
+                    .and_then(|node| node.get_property("count"))
+                    .and_then(|prop| prop.uint())
+                    .unwrap_or(0)
+            };
+
+            let assert_mount_einval = |opt: &[u8]| {
                 let err = match tmp_fs(
                     current_task,
                     FileSystemOptions {
-                        params: MountParams::parse(invalid.into()).expect("parsed mount option"),
+                        params: MountParams::parse(opt.into()).expect("parsed mount option"),
                         ..Default::default()
                     },
                 ) {
-                    Ok(_) => panic!("expected EINVAL for {}", String::from_utf8_lossy(invalid)),
+                    Ok(_) => panic!("expected EINVAL for {}", String::from_utf8_lossy(opt)),
                     Err(e) => e,
                 };
                 assert_eq!(err, errno!(EINVAL));
+            };
+
+            let before_invalid = stub_count().await;
+            for invalid in [
+                b"casefold=0".as_slice(),
+                b"casefold=1",
+                b"casefold=invalid",
+                b"casefold=utf8",
+                b"casefold=utf8-",
+                b"casefold=utf8-12.1",
+                b"casefold=utf8-12.1.0.",
+                b"casefold=utf8-12..0",
+                b"casefold=utf8-.1.0",
+                b"casefold=utf8-256.0.0",
+                b"casefold=utf8-12.1.0.0",
+                b"casefold=utf8-invalid",
+                b"casefold=utf8-+1.0.0",
+            ] {
+                assert_mount_einval(invalid);
+            }
+            assert_eq!(stub_count().await, before_invalid);
+
+            for (idx, encoding) in [
+                b"casefold=utf8-0.0.0".as_slice(),
+                b"casefold=utf8-12.1.0",
+                b"casefold=utf8-255.255.255",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_mount_einval(encoding);
+                assert_eq!(stub_count().await, before_invalid + idx as u64 + 1);
             }
         })
         .await;
