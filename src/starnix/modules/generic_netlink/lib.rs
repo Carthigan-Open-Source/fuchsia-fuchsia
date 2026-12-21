@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#![recursion_limit = "256"]
+
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::channel::mpsc;
@@ -28,16 +30,18 @@ use std::ops::DerefMut;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::power::SuspendResumeManagerHandle;
+use starnix_core::power::SuspendResumeManagerHandle;
 use starnix_logging::{log_error, log_info, log_warn};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{ENOENT, error};
 
 mod messages;
 mod nl80211;
+mod socket;
 mod taskstats;
 
 pub use messages::GenericMessage;
+pub use socket::{generic_netlink, generic_netlink_init};
 
 const MIN_FAMILY_ID: u16 = GENL_ID_CTRL + 1;
 const NLCTRL_FAMILY: &str = "nlctrl";
@@ -616,19 +620,19 @@ impl<S: Sender<GenericMessage>> GenericNetlinkServer<S> {
     }
 }
 
-pub(crate) struct GenericNetlinkClient<S> {
+struct GenericNetlinkClient<S> {
     client_id: ClientId,
     sender: S,
     receiver: mpsc::UnboundedReceiver<NetlinkMessage<GenericMessage>>,
 }
 
-pub struct GenericNetlinkWorkerParams<S: Sender<GenericMessage>> {
+pub(crate) struct GenericNetlinkWorkerParams<S: Sender<GenericMessage>> {
     server: GenericNetlinkServer<S>,
     new_client_receiver: mpsc::UnboundedReceiver<GenericNetlinkClient<S>>,
     new_family_receiver: mpsc::UnboundedReceiver<NewFamily<S>>,
 }
 
-pub async fn run_generic_netlink_worker<S: Sender<GenericMessage>>(
+pub(crate) async fn run_generic_netlink_worker<S: Sender<GenericMessage>>(
     params: GenericNetlinkWorkerParams<S>,
     enable_nl80211: bool,
     suspend_resume_manager: SuspendResumeManagerHandle,
@@ -678,7 +682,7 @@ pub struct GenericNetlink<S> {
 }
 
 impl<S: Sender<GenericMessage>> GenericNetlink<S> {
-    pub fn new() -> (Self, GenericNetlinkWorkerParams<S>) {
+    pub(crate) fn new() -> (Self, GenericNetlinkWorkerParams<S>) {
         let (new_client_sender, new_client_receiver) = mpsc::unbounded();
         let (new_family_sender, new_family_receiver) = mpsc::unbounded();
         let server = GenericNetlinkServer::new(new_family_sender);
@@ -688,7 +692,7 @@ impl<S: Sender<GenericMessage>> GenericNetlink<S> {
         (generic_netlink, worker_params)
     }
 
-    pub fn new_generic_client(
+    pub(crate) fn new_generic_client(
         &self,
         sender: S,
         receiver: mpsc::UnboundedReceiver<NetlinkMessage<GenericMessage>>,
@@ -712,7 +716,7 @@ impl<S: Sender<GenericMessage>> GenericNetlink<S> {
     }
 }
 
-pub struct GenericNetlinkClientHandle<S> {
+pub(crate) struct GenericNetlinkClientHandle<S> {
     client_id: ClientId,
     server: GenericNetlinkServer<S>,
 }

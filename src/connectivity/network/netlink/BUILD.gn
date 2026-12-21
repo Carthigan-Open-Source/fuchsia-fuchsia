@@ -65,6 +65,7 @@ if (is_fuchsia) {
       ":*",
       "//src/connectivity/network/netlink/tests:*",
       "//src/starnix/kernel/core:*",
+      "//src/starnix/modules/generic_netlink:*",
       "//src/starnix/modules/procfs:*",
       "//src/starnix/modules/thermal:*",
     ]

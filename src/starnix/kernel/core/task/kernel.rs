@@ -22,8 +22,8 @@ use crate::task::{
 use crate::time::{HrTimerManager, HrTimerManagerHandle};
 use crate::vdso::vdso_loader::Vdso;
 use crate::vfs::socket::{
-    GenericMessage, GenericNetlink, NetlinkAccessControl, NetlinkContextImpl,
-    NetlinkProtocolRegistry, NetlinkToClientSender, SocketAddress, SocketTokensStore,
+    NetlinkAccessControl, NetlinkContextImpl, NetlinkProtocolRegistry, SocketAddress,
+    SocketTokensStore,
 };
 use crate::vfs::{CacheConfig, FileOps, FsNodeHandle, FsString, Mounts, NamespaceNode};
 use bstr::{BString, ByteSlice};
@@ -382,9 +382,6 @@ pub struct Kernel {
     /// to pass conformance tests.
     pub swap_files: LockDepMutex<Vec<FsNodeHandle>, KernelSwapFiles>,
 
-    /// The implementation of generic Netlink protocol families.
-    generic_netlink: OnceLock<GenericNetlink<NetlinkToClientSender<GenericMessage>>>,
-
     /// The implementation of networking-related Netlink protocol families.
     network_netlink: OnceLock<Netlink<NetlinkContextImpl>>,
 
@@ -598,7 +595,6 @@ impl Kernel {
             vdso: Vdso::new(),
             netstack_devices: Arc::default(),
             swap_files: Default::default(),
-            generic_netlink: OnceLock::new(),
             network_netlink: OnceLock::new(),
             inspect_node,
             actions_logged: AtomicU16::new(0),
@@ -924,31 +920,6 @@ impl Kernel {
     /// Return a reference to the per-kernel Netlink protocol registry.
     pub fn netlink_protocols(&self) -> Arc<NetlinkProtocolRegistry> {
         self.expando.get::<NetlinkProtocolRegistry>()
-    }
-
-    /// Return a reference to the GenericNetlink implementation.
-    ///
-    /// This function follows the lazy initialization pattern, where the first
-    /// call will instantiate the Generic Netlink server in a separate kthread.
-    pub fn generic_netlink(&self) -> &GenericNetlink<NetlinkToClientSender<GenericMessage>> {
-        self.generic_netlink.get_or_init(|| {
-            let (generic_netlink, worker_params) = GenericNetlink::new();
-            let enable_nl80211 = self.features.wifi;
-            let suspend_resume_manager = self.suspend_resume_manager.clone();
-            self.kthreads.spawn_future(
-                move || async move {
-                    crate::vfs::socket::run_generic_netlink_worker(
-                        worker_params,
-                        enable_nl80211,
-                        suspend_resume_manager,
-                    )
-                    .await;
-                    log_error!("Generic Netlink future unexpectedly exited");
-                },
-                "generic_netlink_worker",
-            );
-            generic_netlink
-        })
     }
 
     /// Return a reference to the [`netlink::Netlink`] implementation.

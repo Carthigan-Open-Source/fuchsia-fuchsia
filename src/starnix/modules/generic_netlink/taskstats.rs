@@ -17,10 +17,10 @@ use starnix_logging::track_stub;
 use super::{GenericMessage, GenericNetlinkFamily};
 
 #[derive(Clone)]
-pub struct TaskstatsFamily {}
+pub(crate) struct TaskstatsFamily {}
 
 impl TaskstatsFamily {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {}
     }
 }

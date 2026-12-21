@@ -48,6 +48,7 @@ rustc_library(
     visibility = [
         "//src/connectivity/network/netlink/tests:__pkg__",
         "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/generic_netlink:__pkg__",
         "//src/starnix/modules/procfs:__pkg__",
         "//src/starnix/modules/thermal:__pkg__",
     ],

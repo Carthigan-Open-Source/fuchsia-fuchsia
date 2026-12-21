@@ -558,7 +558,8 @@ fn thermal_device_init(kernel: &Kernel) -> Result<(), Error> {
         );
     }
 
-    kernel.generic_netlink().add_family(Arc::new(ThermalFamily::new(sensor_proxies)));
+    starnix_modules_generic_netlink::generic_netlink(kernel)
+        .add_family(Arc::new(ThermalFamily::new(sensor_proxies)));
 
     Ok(())
 }

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use super::{GenericMessage, GenericNetlinkFamily};
-use crate::power::{
+use starnix_core::power::{
     ContainerWakingStream, SuspendResumeManagerHandle, WakeupSourceOrigin,
     create_proxy_for_wake_events_counter,
 };
@@ -133,12 +133,12 @@ impl Drop for UnicastWakeGuard<'_> {
 }
 
 #[derive(Clone)]
-pub struct Nl80211Family {
+pub(crate) struct Nl80211Family {
     inner: Arc<Nl80211FamilyInner>,
 }
 
 impl Nl80211Family {
-    pub fn new(suspend_resume_manager: SuspendResumeManagerHandle) -> Result<Self, Error> {
+    pub(crate) fn new(suspend_resume_manager: SuspendResumeManagerHandle) -> Result<Self, Error> {
         Self::with_dependencies(
             suspend_resume_manager,
             || {
@@ -558,12 +558,12 @@ impl<S: Sender<GenericMessage>> GenericNetlinkFamily<S> for Nl80211Family {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::power::SuspendResumeManager;
-    use crate::vfs::socket::socket_generic_netlink::test_utils::*;
+    use crate::test_utils::*;
     use assert_matches::assert_matches;
     use fidl::endpoints::create_proxy_and_stream;
     use fuchsia_async::TestExecutor;
     use futures::{FutureExt, StreamExt, pin_mut};
+    use starnix_core::power::SuspendResumeManager;
     use starnix_sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::Poll;
