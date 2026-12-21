@@ -85,6 +85,10 @@ class VulkanTester {
     return escher->WaitOnOldestPendingCommandBuffer(timeout_nanoseconds);
   }
 
+  static bool HasProtectedCommandBufferPool(const Escher* escher) {
+    return escher->protected_command_buffer_pool_ != nullptr;
+  }
+
   const ShaderProgramPtr& ClearPipelineStash(const ShaderProgramPtr& program) {
     if (program) {
       program->ClearPipelineStash();

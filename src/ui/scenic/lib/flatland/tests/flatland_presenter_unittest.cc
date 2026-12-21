@@ -310,19 +310,10 @@ TEST_F(FlatlandPresenterTest, TakeFences) {
                                       /*unsquashable=*/true, std::move(release_fences_B2), {},
                                       std::move(present_fences_B2), false);
 
-  // There will be no fences yet, because ScheduleUpdateForSession() stashes the fences in a task
-  // dispatched to the main thread, which hasn't run yet.
-  auto fences_empty = TakeFences(presenter, {
-                                                {kSessionIdA, present_id_A2},
-                                                {kSessionIdB, present_id_B1},
-                                            });
-  EXPECT_TRUE(fences_empty.release_fences.empty());
-  EXPECT_TRUE(fences_empty.present_fences.empty());
-
-  // Try to take the same fences.  We should see the fences for A1/A2/B1, but not B2.  Note that we
+  // ScheduleUpdateForSession() runs inline when called on the main dispatcher, so A1/A2/B1 fences
+  // are available immediately without spinning the loop (while B2 stays pending). Note that we
   // don't explicitly mention A1, but we get the fences for it too, because A2 has a higher present
   // ID for the same session ID.
-  RunLoopUntilIdle();
   auto fences_A1A2B1 = TakeFences(presenter, {
                                                  {kSessionIdA, present_id_A2},
                                                  {kSessionIdB, present_id_B1},
@@ -570,9 +561,88 @@ TEST_F(FlatlandPresenterTest, NotifyExpectedPresentPreservesFifoOrderWithSchedul
       zx::time(222'000'000), {.session_id = 7, .present_id = 1}, /*unsquashable=*/false,
       /*release_fences=*/{}, /*release_counters=*/{}, /*present_fences=*/{},
       /*schedule_asap=*/true);
-  RunLoopUntilIdle();
 
+  // On the main dispatcher, both calls execute inline without spinning the loop.
   EXPECT_EQ(events, (std::vector<std::string>{"notify", "present"}));
+  RunLoopUntilIdle();
+  EXPECT_EQ(events, (std::vector<std::string>{"notify", "present"}));
+}
+
+TEST_F(FlatlandPresenterTest, OffThreadCallsPostToMainDispatcherInFifoOrder) {
+  scheduling::test::MockFrameScheduler frame_scheduler;
+  async_dispatcher_t* const main_dispatcher = dispatcher();
+  const scheduling::SessionId kSessionId = 9;
+  const zx::time kExpectedPresentTime(111);
+  const zx::duration kFrameInterval = zx::nsec(8'333'333);
+  const bool kNotifyScheduleAsap = true;
+  const zx::time kRequestedPresentationTime(222);
+  const bool kUnsquashable = true;
+  const bool kPresentScheduleAsap = false;
+  const auto present_id = scheduling::GetNextPresentId();
+  const scheduling::SchedulingIdPair expected_id_pair{
+      .session_id = kSessionId,
+      .present_id = present_id,
+  };
+  std::vector<std::string> events;
+
+  frame_scheduler.set_notify_expected_present_callback(
+      [&events, main_dispatcher, kSessionId, kExpectedPresentTime, kFrameInterval,
+       kNotifyScheduleAsap](scheduling::SessionId session_id, zx::time expected_present_time,
+                            zx::duration frame_interval, bool schedule_asap) {
+        EXPECT_EQ(async_get_default_dispatcher(), main_dispatcher);
+        EXPECT_EQ(session_id, kSessionId);
+        EXPECT_EQ(expected_present_time, kExpectedPresentTime);
+        EXPECT_EQ(frame_interval, kFrameInterval);
+        EXPECT_EQ(schedule_asap, kNotifyScheduleAsap);
+        events.emplace_back("notify");
+      });
+  frame_scheduler.set_schedule_update_for_session_callback(
+      [&events, main_dispatcher, kRequestedPresentationTime, expected_id_pair,
+       kPresentScheduleAsap](zx::time presentation_time, scheduling::SchedulingIdPair id_pair,
+                             bool squashable, bool schedule_asap) {
+        EXPECT_EQ(async_get_default_dispatcher(), main_dispatcher);
+        EXPECT_EQ(presentation_time, kRequestedPresentationTime);
+        EXPECT_EQ(id_pair, expected_id_pair);
+        EXPECT_FALSE(squashable);
+        EXPECT_EQ(schedule_asap, kPresentScheduleAsap);
+        events.emplace_back("present");
+      });
+
+  auto presenter = CreateFlatlandPresenterImpl(frame_scheduler);
+  std::vector<zx::event> release_fences = utils::CreateEventArray(1);
+  const std::vector<zx_koid_t> expected_release_fence_koids = ExtractKoids(release_fences);
+  std::vector<zx::counter> release_counters = utils::CreateCounterArray(2);
+  const std::vector<zx_koid_t> expected_release_counter_koids = ExtractKoids(release_counters);
+  std::vector<zx::counter> present_fences = utils::CreateCounterArray(3);
+  const std::vector<zx_koid_t> expected_present_fence_koids = ExtractKoids(present_fences);
+
+  std::thread worker([&presenter, kExpectedPresentTime, kFrameInterval, kRequestedPresentationTime,
+                      expected_id_pair, &release_fences, &release_counters, &present_fences] {
+    async::Loop worker_loop(&kAsyncLoopConfigAttachToCurrentThread);
+    presenter->NotifyExpectedPresent(kSessionId, kExpectedPresentTime, kFrameInterval,
+                                     kNotifyScheduleAsap);
+    presenter->ScheduleUpdateForSession(kRequestedPresentationTime, expected_id_pair, kUnsquashable,
+                                        std::move(release_fences), std::move(release_counters),
+                                        std::move(present_fences), kPresentScheduleAsap);
+  });
+  worker.join();
+
+  // Neither callback nor fence stashing runs until the main dispatcher executes the posted tasks.
+  EXPECT_TRUE(events.empty());
+  const auto fences_before = TakeFences(presenter, {{kSessionId, present_id}});
+  EXPECT_TRUE(fences_before.release_fences.empty());
+  EXPECT_TRUE(fences_before.release_counters.empty());
+  EXPECT_TRUE(fences_before.present_fences.empty());
+
+  RunLoopUntilIdle();
+  EXPECT_EQ(events, (std::vector<std::string>{"notify", "present"}));
+  const auto fences_after = TakeFences(presenter, {{kSessionId, present_id}});
+  EXPECT_THAT(ExtractKoids(fences_after.release_fences),
+              testing::ElementsAreArray(expected_release_fence_koids));
+  EXPECT_THAT(ExtractKoids(fences_after.release_counters),
+              testing::ElementsAreArray(expected_release_counter_koids));
+  EXPECT_THAT(ExtractKoids(fences_after.present_fences),
+              testing::ElementsAreArray(expected_present_fence_koids));
 }
 
 }  // namespace flatland::test

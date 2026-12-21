@@ -77,7 +77,7 @@ vk::Pipeline PipelineBuilder::BuildComputePipeline(const vk::ComputePipelineCrea
 }
 
 void PipelineBuilder::MaybeStorePipelineCacheData() {
-  if (created_pipeline_since_last_store_ && store_data_callback_) {
+  if (has_pending_pipeline_cache_data()) {
     created_pipeline_since_last_store_ = false;
 
     std::vector<uint8_t> bytes;

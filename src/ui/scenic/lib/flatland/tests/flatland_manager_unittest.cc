@@ -1074,8 +1074,10 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
 
   // While only opted-out sessions update, `SendHintsToStartRendering()` skips
   // `GetFuturePresentationInfos()`.
+  EXPECT_FALSE(manager_->HasPendingHintsToStartRendering());
   PRESENT(flatland1, id1, true);
   manager_->UpdateInstances({{id1, PopPendingPresent(id1)}});
+  EXPECT_FALSE(manager_->HasPendingHintsToStartRendering());
   EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
   manager_->SendHintsToStartRendering();
   RunLoopUntilIdle();
@@ -1098,8 +1100,10 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
   PRESENT(flatland1, id1, true);
   PRESENT(flatland2, id2, true);
   manager_->UpdateInstances({{id1, PopPendingPresent(id1)}, {id2, PopPendingPresent(id2)}});
+  EXPECT_TRUE(manager_->HasPendingHintsToStartRendering());
   EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(1);
   manager_->SendHintsToStartRendering();
+  EXPECT_FALSE(manager_->HasPendingHintsToStartRendering());
 
   RunLoopUntil([&began2] { return began2; });
   RunLoopUntilIdle();
@@ -1196,6 +1200,7 @@ TEST_F(FlatlandManagerTest,
     return manager_->GetSessionCount() == 0ul && removed_sessions_.contains(id);
   });
 
+  EXPECT_FALSE(manager_->HasPendingHintsToStartRendering());
   EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
   manager_->SendHintsToStartRendering();
 }
