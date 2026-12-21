@@ -6,10 +6,22 @@
 #include <lib/magma/magma.h>
 #include <lib/magma/util/short_macros.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <sys/mman.h>
+
+#include <limits>
+#include <memory>
 
 #include "src/graphics/lib/magma/include/virtio/virtio_magma.h"
 #include "src/graphics/lib/magma/src/libmagma_virt/virtmagma_util.h"
+
+namespace {
+
+struct FreeDeleter {
+  void operator()(void* ptr) const { free(ptr); }
+};
+
+}  // namespace
 
 static pthread_once_t gOnceFlag = PTHREAD_ONCE_INIT;
 static int gDefaultFd;
@@ -27,7 +39,14 @@ magma_status_t magma_poll(magma_poll_item_t* items, uint32_t count, uint64_t tim
   if (count == 0)
     return MAGMA_STATUS_OK;
 
-  magma_poll_item_t unwrapped_items[count];
+  if (count > std::numeric_limits<decltype(virtio_magma_poll_ctrl_t::count)>::max() /
+                  sizeof(magma_poll_item_t))
+    return MAGMA_STATUS_MEMORY_ERROR;
+
+  std::unique_ptr<magma_poll_item_t[], FreeDeleter> unwrapped_items(
+      static_cast<magma_poll_item_t*>(calloc(count, sizeof(magma_poll_item_t))));
+  if (!unwrapped_items)
+    return MAGMA_STATUS_MEMORY_ERROR;
   int32_t file_descriptor = -1;
 
   for (uint32_t i = 0; i < count; ++i) {
@@ -58,7 +77,7 @@ magma_status_t magma_poll(magma_poll_item_t* items, uint32_t count, uint64_t tim
   virtio_magma_poll_ctrl_t request{};
   virtio_magma_poll_resp_t response{};
   request.hdr.type = VIRTIO_MAGMA_CMD_POLL;
-  request.items = reinterpret_cast<uintptr_t>(&unwrapped_items[0]);
+  request.items = reinterpret_cast<uintptr_t>(unwrapped_items.get());
   // Send byte count so kernel knows how much memory to copy
   request.count = count * sizeof(magma_poll_item_t);
   request.timeout_ns = timeout_ns;
@@ -137,7 +156,15 @@ magma_status_t magma_connection_execute_command(magma_connection_t connection, u
 magma_status_t magma_connection_execute_inline_commands(
     magma_connection_t connection, uint32_t context_id, uint64_t command_count,
     magma_inline_command_buffer_t* command_buffers) {
-  virtmagma_command_descriptor commands[command_count];
+  std::unique_ptr<virtmagma_command_descriptor[], FreeDeleter> commands;
+  if (command_count > 0) {
+    if (command_count > std::numeric_limits<size_t>::max() / sizeof(virtmagma_command_descriptor))
+      return MAGMA_STATUS_MEMORY_ERROR;
+    commands.reset(static_cast<virtmagma_command_descriptor*>(
+        calloc(static_cast<size_t>(command_count), sizeof(virtmagma_command_descriptor))));
+    if (!commands)
+      return MAGMA_STATUS_MEMORY_ERROR;
+  }
   for (uint64_t i = 0; i < command_count; i++) {
     commands[i] = {
         .descriptor_size = 0,
@@ -159,7 +186,7 @@ magma_status_t magma_connection_execute_inline_commands(
   request.connection = reinterpret_cast<uint64_t>(connection_wrapped->Object());
   request.context_id = context_id;
   request.command_count = command_count;
-  request.command_buffers = reinterpret_cast<uintptr_t>(commands);
+  request.command_buffers = reinterpret_cast<uintptr_t>(commands.get());
 
   int32_t file_descriptor = connection_wrapped->Parent().fd();
 
