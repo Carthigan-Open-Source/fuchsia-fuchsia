@@ -4,7 +4,9 @@
 
 use crate::errors::FxfsError;
 use crate::fsck::errors::FsckIssue;
-use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options, repair_warnings};
+use crate::fsck::{
+    FsckOptions, FsckResult, fsck_volume_with_options, fsck_with_options, repair_warnings,
+};
 use crate::hooks::HooksHandle;
 use crate::log::*;
 use crate::metrics;
@@ -360,6 +362,11 @@ impl std::ops::Deref for OpenFxFilesystem {
     }
 }
 
+struct FsckBeforeOpen {
+    on_error: Box<dyn Fn(&FsckIssue) + Send + Sync>,
+    on_result: Option<Box<dyn FnOnce(&FsckResult) + Send>>,
+}
+
 pub struct FxFilesystemBuilder {
     trace: bool,
     options: Options,
@@ -367,7 +374,7 @@ pub struct FxFilesystemBuilder {
     on_new_allocator: Option<Box<dyn Fn(Arc<Allocator>) + Send + Sync>>,
     on_new_store: Option<Box<dyn Fn(&ObjectStore) + Send + Sync>>,
     fsck_after_every_transaction: bool,
-    fsck_before_open: Option<Box<dyn Fn(&FsckIssue) + Send + Sync>>,
+    fsck_before_open: Option<FsckBeforeOpen>,
     driver_pager: Option<Arc<dyn DriverPager>>,
 }
 
@@ -464,16 +471,22 @@ impl FxFilesystemBuilder {
     /// If set, `open` checks the filesystem after replaying the journal and fails if the check
     /// fails.  Nothing is written or flushed to the device before the check.  Defaults to `false`.
     pub fn fsck_before_open(mut self, fsck_before_open: bool) -> Self {
-        self.fsck_before_open = fsck_before_open.then(|| Box::new(FsckIssue::log) as _);
+        self.fsck_before_open = fsck_before_open
+            .then(|| FsckBeforeOpen { on_error: Box::new(FsckIssue::log), on_result: None });
         self
     }
 
-    /// Enables `fsck_before_open` using `on_error` to handle any [`FsckIssue`]s encountered.
-    pub fn fsck_before_open_on_error(
+    /// Enables `fsck_before_open` using `on_error` to handle any [`FsckIssue`]s encountered and
+    /// `on_result` to observe the [`FsckResult`] when the check succeeds.
+    pub fn fsck_before_open_with_callbacks(
         mut self,
         on_error: impl Fn(&FsckIssue) + Send + Sync + 'static,
+        on_result: impl FnOnce(&FsckResult) + Send + 'static,
     ) -> Self {
-        self.fsck_before_open = Some(Box::new(on_error));
+        self.fsck_before_open = Some(FsckBeforeOpen {
+            on_error: Box::new(on_error),
+            on_result: Some(Box::new(on_result)),
+        });
         self
     }
 
@@ -660,18 +673,21 @@ impl FxFilesystemBuilder {
                 .context("Journal replay failed")?;
             filesystem.root_store().set_trace(self.trace);
 
-            if let Some(on_error) = self.fsck_before_open {
+            if let Some(FsckBeforeOpen { on_error, on_result }) = self.fsck_before_open {
                 // Replay doesn't write to or flush the device, so check here, before anything
                 // below touches it.  This leaves a filesystem that fails the check as it was
                 // found.
-                fsck_warnings = fsck_with_options(
+                let result = fsck_with_options(
                     filesystem.clone(),
                     &FsckOptions { on_error, ..Default::default() },
                 )
                 .trace(trace_future_args!("fsck"))
                 .await
-                .context("Fsck failed")?
-                .warnings;
+                .context("Fsck failed")?;
+                if let Some(on_result) = on_result {
+                    on_result(&result);
+                }
+                fsck_warnings = result.warnings;
             }
 
             if !read_only {
