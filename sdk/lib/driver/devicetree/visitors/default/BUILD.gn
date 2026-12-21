@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/cpp/sdk_source_set.gni")
-
 group("tests") {
   deps = [
     "boot-metadata:tests",
@@ -16,14 +14,9 @@ group("tests") {
   testonly = true
 }
 
-sdk_source_set("default") {
-  sdk_name = "devicetree-default"
-  category = "internal"
-
+source_set("default") {
   public = [ "default.h" ]
-  include_base = "//sdk"
-
-  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
+  public_configs = [ "//sdk/config" ]
 
   deps = [
     "bind-property",
@@ -34,7 +27,7 @@ sdk_source_set("default") {
     "mmio",
     "smc",
     "//sdk/lib/driver/logging/cpp",
-    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
   ]
 
   public_deps = [

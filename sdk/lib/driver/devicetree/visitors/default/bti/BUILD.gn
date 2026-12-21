@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/cpp/sdk_source_set.gni")
 import("//build/devicetree/devicetree.gni")
 import("//build/test.gni")
 
@@ -12,13 +11,10 @@ group("tests") {
   testonly = true
 }
 
-sdk_source_set("bti") {
-  sdk_name = "devicetree-bti"
-  category = "internal"
-  include_base = "//sdk"
-
+source_set("bti") {
   sources = [ "bti.cc" ]
   public = [ "bti.h" ]
+  public_configs = [ "//sdk/config" ]
   deps = [
     "//sdk/lib/driver/devicetree/visitors:common-types",
     "//sdk/lib/driver/logging/cpp",

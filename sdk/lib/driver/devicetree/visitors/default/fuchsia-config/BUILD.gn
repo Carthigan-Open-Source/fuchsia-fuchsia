@@ -8,7 +8,6 @@
 
 import("//build/components.gni")
 import("//build/devicetree/devicetree.gni")
-import("//build/devicetree/devicetree_visitor.gni")
 import("//build/test.gni")
 
 group("tests") {
@@ -16,12 +15,10 @@ group("tests") {
   testonly = true
 }
 
-sdk_source_set("fuchsia-config") {
-  sdk_name = "devicetree-fuchsia-config"
-  category = "internal"
-  include_base = "//sdk"
+source_set("fuchsia-config") {
   sources = [ "fuchsia-config.cc" ]
   public = [ "fuchsia-config.h" ]
+  public_configs = [ "//sdk/config" ]
   deps = [
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
     "//sdk/lib/driver/devicetree/visitors:registration",

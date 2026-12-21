@@ -34,7 +34,7 @@ import("//build/sdk/sdk_atom_alias.gni")
 #     This file is used to ensure modifications to the library's API are
 #     explicitly acknowledged.
 #     If not specified, the path will be "<sdk_name>.api".
-#     Not allowed when `no_headers` is true or `category` is "internal".
+#     Not allowed when `no_headers` is true.
 #
 #   no_headers (optional)
 #     Specifies that the library's headers are NOT included in the SDK.
@@ -210,8 +210,7 @@ template("sdk_prebuilt_library_impl") {
   assert(!defined(invoker.bazel_target) || prebuilt_library_type == "shared",
          "`bazel_target` is only supported for shared libraries.")
 
-  assert(!defined(invoker.stable),
-         "Libraries are always stable (except internal).")
+  assert(!defined(invoker.stable), "Libraries are always stable.")
   assert(defined(invoker.category), "Must define an SDK category")
 
   if (defined(invoker.runtime_deps)) {
@@ -240,23 +239,15 @@ template("sdk_prebuilt_library_impl") {
   }
 
   valid_categories = [
-    # "internal" is deprecated; only specific legacy cases below are allowed.
     # "compat_test" is only for ABI compatibility and thus not applicable.
     # "host_tool" is only for ABI compatibility and thus not applicable.
     # "prebuilt" is only for ABI compatibility and thus not applicable.
     "partner",
   ]
 
-  # TODO(https://fxbug.dev/376105715): Remove "internal" support once devicetree is in "partner".
-  is_internal = invoker.category == "internal"
-  assert(
-      !is_internal ||
-          (prebuilt_library_type == "static" && target_name == "devicetree"),
-      "'internal' is only supported for one static library. Do not add more internal static libraries.")
-
   assert(
       valid_categories + [ invoker.category ] - [ invoker.category ] !=
-          valid_categories || is_internal,
+          valid_categories,
       "'${target_name}' has unsupported SDK category '${invoker.category}'. Must be one of ${valid_categories}.")
 
   output_name = target_name
@@ -445,14 +436,10 @@ template("sdk_prebuilt_library_impl") {
     # Ensure that targets using this template are included in the allowlist.
     # The allowlist target's `visibility` list ensures that the target using
     # this template is in the allowlist.
-    if (!is_internal) {
-      assert(
-          invoker.category == "partner",
-          "Create a separate allowlist when adding support for other categories.")
-      deps += [ allowlist ]
-    } else {
-      not_needed([ "allowlist" ])
-    }
+    assert(
+        invoker.category == "partner",
+        "Create a separate allowlist when adding support for other categories.")
+    deps += [ allowlist ]
 
     if (defined(visibility) && generate_plasa_artifacts) {
       visibility += [ ":${main_target_name}_cc_stub" ]
@@ -708,14 +695,10 @@ template("sdk_prebuilt_library_impl") {
     }
   }
 
-  # Exempt internal libraries from pragma verification.
-  should_verify_pragma = !is_internal
-  if (should_verify_pragma) {
-    verify_pragma_target_name = "${main_target_name}_sdk_pragma"
+  verify_pragma_target_name = "${main_target_name}_sdk_pragma"
 
-    verify_pragma_once(verify_pragma_target_name) {
-      headers = all_headers
-    }
+  verify_pragma_once(verify_pragma_target_name) {
+    headers = all_headers
   }
 
   verify_public_headers_target = "${main_target_name}.verify_public_headers"
@@ -759,12 +742,6 @@ template("sdk_prebuilt_library_impl") {
       assert(
           !defined(invoker.api) && sdk_header_files == [],
           "`no_headers` targets do not require/support modification acknowledgement.")
-      assert(!is_internal)  # Would not enter else if.
-      not_needed([ "tentative_api_file" ])
-    } else if (is_internal) {
-      assert(
-          !defined(invoker.api),
-          "\"internal\" targets do not require/support modification acknowledgement.")
       not_needed([ "tentative_api_file" ])
     } else {
       api = tentative_api_file
@@ -783,12 +760,10 @@ template("sdk_prebuilt_library_impl") {
 
     non_sdk_deps = [
       ":${runtime_deps_target_name}",
+      ":${verify_pragma_target_name}",
       ":${verify_public_headers_target}",
       main_lib_target,
     ]
-    if (should_verify_pragma) {
-      non_sdk_deps += [ ":${verify_pragma_target_name}" ]
-    }
     if (verify_public_symbols) {
       non_sdk_deps += [ ":${verify_public_symbols_target_name}" ]
     }

@@ -2,21 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/cpp/sdk_source_set.gni")
-
-sdk_source_set("bind-property") {
-  sdk_name = "devicetree-bind-property"
-  category = "internal"
-  include_base = "//sdk"
+source_set("bind-property") {
   sources = [
     "bind-property.cc",
     "bind-property.h",
   ]
-  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
+  public_configs = [ "//sdk/config" ]
 
   deps = [
     "//sdk/lib/driver/logging/cpp",
-    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
   ]
 
   public_deps = [

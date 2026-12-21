@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/cpp/sdk_source_set.gni")
 import("//build/test.gni")
 
 group("tests") {
@@ -14,10 +13,7 @@ group("tests") {
   ]
 }
 
-sdk_source_set("headers") {
-  sdk_name = "devicetree-manager-headers"
-  category = "internal"
-  include_base = "//sdk"
+source_set("headers") {
   public = [ "manager.h" ]
   public_configs = [ "//sdk/config" ]
 
@@ -33,10 +29,7 @@ sdk_source_set("headers") {
   }
 }
 
-sdk_source_set("publisher-fake") {
-  sdk_name = "devicetree-publisher-fake"
-  category = "internal"
-  include_base = "//sdk"
+source_set("publisher-fake") {
   public = [
     "publisher-fake.h",
     "test-publisher.h",
@@ -51,8 +44,8 @@ sdk_source_set("publisher-fake") {
   deps = [
     "//sdk/lib/driver/component/cpp:node",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//src/devices/bin/driver_runtime",
   ]
-  non_sdk_deps = [ "//src/devices/bin/driver_runtime" ]
 }
 
 source_set("manager-host") {
@@ -74,7 +67,6 @@ source_set("manager-host") {
     "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/zbi-format",
-    "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
   ]
   public_deps = [
@@ -83,16 +75,14 @@ source_set("manager-host") {
   ]
 }
 
-sdk_source_set("node") {
-  sdk_name = "devicetree-node"
-  category = "internal"
-  include_base = "//sdk"
+source_set("node") {
   sources = [ "node.cc" ]
   public = [
     "node.h",
     "publisher.h",
     "visitor.h",
   ]
+  public_configs = [ "//sdk/config" ]
   public_deps = [
     "//sdk/lib/devicetree",
     "//sdk/lib/driver/component/cpp:node",
@@ -101,17 +91,12 @@ sdk_source_set("node") {
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
     "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
     "//sdk/lib/driver/logging/cpp",
-    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//zircon/system/ulib/zx",
   ]
-
-  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
 }
 
-sdk_source_set("manager") {
-  sdk_name = "devicetree-manager"
-  category = "internal"
-  include_base = "//sdk"
+source_set("manager") {
   sources = [
     "manager.cc",
     "publisher-dev.cc",
@@ -124,15 +109,14 @@ sdk_source_set("manager") {
     "publisher.h",
     "visitor.h",
   ]
-
-  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
+  public_configs = [ "//sdk/config" ]
 
   deps = [
     "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
     "//sdk/lib/driver/incoming/cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/zbi-format",
-    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
   ]
 
   public_deps = [
@@ -141,16 +125,14 @@ sdk_source_set("manager") {
   ]
 }
 
-sdk_source_set("manager-test-helper") {
-  sdk_name = "devicetree_manager_test_helper"
-  category = "internal"
-  include_base = "//sdk"
+source_set("manager-test-helper") {
   sources = [ "manager-test-helper.cc" ]
   deps = [ "//sdk/lib/driver/logging/cpp" ]
   public = [
     "manager-test-helper.h",
     "test-publisher.h",
   ]
+  public_configs = [ "//sdk/config" ]
   public_deps = [
     ":headers",
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",

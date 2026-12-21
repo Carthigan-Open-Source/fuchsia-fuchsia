@@ -74,5 +74,4 @@ zx_library("devicetree") {
       "//zircon/kernel/lib/libc:headers",
     ]
   }
-  sdk_publishable = "internal"
 }
