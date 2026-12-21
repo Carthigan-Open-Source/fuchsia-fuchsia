@@ -19,7 +19,6 @@ fidl_library(
         "//src/connectivity/ethernet/drivers:__subpackages__",
         "//src/devices/serial/drivers/ftdi:__subpackages__",
         "//src/devices/usb:__subpackages__",
-        "//src/media/audio/drivers/usb-audio:__pkg__",
     ],
     deps = [
         "//sdk/banjo/fuchsia.hardware.usb.request",

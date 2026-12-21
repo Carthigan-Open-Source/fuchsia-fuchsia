@@ -5,12 +5,14 @@
 #ifndef SRC_MEDIA_AUDIO_DRIVERS_USB_AUDIO_USB_AUDIO_H_
 #define SRC_MEDIA_AUDIO_DRIVERS_USB_AUDIO_USB_AUDIO_H_
 
+#include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <stddef.h>
 #include <zircon/compiler.h>
 
 #include <fbl/array.h>
 #include <usb/audio.h>
-#include <usb/usb.h>
+#include <usb/descriptors.h>
 
 namespace audio {
 namespace usb {
@@ -25,8 +27,9 @@ enum class EndpointSyncType : uint8_t {
 };
 // clang-format on
 
-fbl::Array<uint8_t> FetchStringDescriptor(const usb_protocol_t& usb, uint8_t desc_id,
-                                          uint16_t lang_id = 0, uint16_t* out_lang_id = nullptr);
+fbl::Array<uint8_t> FetchStringDescriptor(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb,
+                                          uint8_t desc_id, uint16_t lang_id = 0,
+                                          uint16_t* out_lang_id = nullptr);
 
 }  // namespace usb
 }  // namespace audio
