@@ -5413,7 +5413,7 @@ mod tests {
             .new_volume("unenc_vol", NewChildStoreOptions::default())
             .await
             .unwrap();
-        let unenc_base = unenc_store.last_object_id();
+        let unenc_base = unenc_store.last_object_id().unwrap();
         let (unenc_proxy, unenc_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
         let (unenc_info, _layers, _guid) = volumes_directory
             .mount_remote_volume("unenc_vol", None, unenc_server)

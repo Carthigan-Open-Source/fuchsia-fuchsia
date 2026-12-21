@@ -2763,7 +2763,7 @@ async fn test_allocate_object_ids_fidl() {
         Err(zx::Status::INVALID_ARGS.into_raw())
     );
 
-    let base_id = env.store.last_object_id();
+    let base_id = env.store.last_object_id().unwrap();
     let first_batch = env.proxy.allocate_object_ids(3).await.unwrap().unwrap();
     assert_eq!(first_batch, vec![base_id + 1, base_id + 2, base_id + 3]);
 

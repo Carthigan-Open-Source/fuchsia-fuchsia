@@ -100,7 +100,7 @@ pub use transaction::Mutation;
 
 // For encrypted stores, the lower 32 bits of the object ID are encrypted to make side-channel
 // attacks more difficult. This mask can be used to extract the hi part of the object ID.
-const OBJECT_ID_HI_MASK: u64 = 0xffffffff00000000;
+pub(crate) const OBJECT_ID_HI_MASK: u64 = 0xffffffff00000000;
 
 // Number of fast `Layer::key_exists` probes before falling back to exact layer seeks when
 // allocating a low-32-bit object ID.
@@ -511,13 +511,12 @@ impl LastObjectId {
         matches!(self, LastObjectId::Low32Bit { .. })
     }
 
-    /// Tries to get the next object ID.  Returns None if a new cipher is required because all
-    /// object IDs that can be generated with the current cipher have been exhausted, or if only
-    /// using the lower 32 bits which requires an async algorithm.
-    fn try_get_next(&mut self) -> Option<NonZero<u64>> {
+    /// Computes the next `(unencrypted_id, object_id)` pair without updating state, or `None` if
+    /// the current cipher/range is exhausted or this strategy does not allocate sequentially.
+    fn next_id(&self) -> Option<(u64, NonZero<u64>)> {
         match self {
             LastObjectId::Unencrypted { id } => {
-                NonZero::new(id.wrapping_add(1)).inspect(|next| *id = next.get())
+                id.checked_add(1).and_then(NonZero::new).map(|next| (next.get(), next))
             }
             LastObjectId::Encrypted { id, cipher } => {
                 let mut next = *id;
@@ -529,42 +528,36 @@ impl LastObjectId {
                     next += 1;
                     let candidate = hi | cipher.encrypt(next as u32) as u64;
                     if let Some(candidate) = NonZero::new(candidate) {
-                        *id = next;
-                        return Some(candidate);
+                        return Some((next, candidate));
                     }
                 }
             }
-            _ => None,
+            LastObjectId::Pending | LastObjectId::Low32Bit { .. } => None,
         }
     }
 
-    /// Returns INVALID_OBJECT_ID if it's not possible to peek at the next object ID.
-    fn peek_next(&self) -> u64 {
+    /// Tries to get the next object ID.  Returns None if a new cipher is required because all
+    /// object IDs that can be generated with the current cipher have been exhausted, or if only
+    /// using the lower 32 bits which requires an async algorithm.
+    fn try_get_next(&mut self) -> Option<NonZero<u64>> {
+        let (next, object_id) = self.next_id()?;
         match self {
-            LastObjectId::Unencrypted { id } => id.wrapping_add(1),
-            LastObjectId::Encrypted { id, cipher } => {
-                let mut next = *id;
-                let hi = next & OBJECT_ID_HI_MASK;
-                loop {
-                    if next as u32 == u32::MAX {
-                        return INVALID_OBJECT_ID;
-                    }
-                    next += 1;
-                    let candidate = hi | cipher.encrypt(next as u32) as u64;
-                    if candidate != INVALID_OBJECT_ID {
-                        return candidate;
-                    }
-                }
-            }
-            _ => INVALID_OBJECT_ID,
+            LastObjectId::Unencrypted { id } | LastObjectId::Encrypted { id, .. } => *id = next,
+            LastObjectId::Pending | LastObjectId::Low32Bit { .. } => unreachable!(),
         }
+        Some(object_id)
     }
 
-    /// Returns INVALID_OBJECT_ID for algorithms that don't use the last ID.
-    fn id(&self) -> u64 {
+    /// Returns `None` if it's not possible to peek at the next object ID.
+    fn peek_next(&self) -> Option<NonZero<u64>> {
+        self.next_id().map(|(_, object_id)| object_id)
+    }
+
+    /// Returns the last allocated object ID, or `None` for algorithms that don't use one.
+    fn id(&self) -> Option<u64> {
         match self {
-            LastObjectId::Unencrypted { id } | LastObjectId::Encrypted { id, .. } => *id,
-            _ => INVALID_OBJECT_ID,
+            LastObjectId::Unencrypted { id } | LastObjectId::Encrypted { id, .. } => Some(*id),
+            LastObjectId::Pending | LastObjectId::Low32Bit { .. } => None,
         }
     }
 
@@ -1273,7 +1266,7 @@ impl ObjectStore {
         root.record_uint("graveyard_entries", self.graveyard_entries.load(Ordering::Relaxed));
         {
             let last_object_id = self.last_object_id.lock();
-            root.record_uint("object_id_hi", last_object_id.id() >> 32);
+            root.record_uint("object_id_hi", last_object_id.id().unwrap_or(0) >> 32);
             root.record_bool(
                 "low_32_bit_object_ids",
                 matches!(&*last_object_id, LastObjectId::Low32Bit { .. }),
@@ -1445,10 +1438,10 @@ impl ObjectStore {
             .ok_or(FxfsError::NotFound)?
     }
 
-    /// Returns the last allocated object ID for sequential object ID strategies, or
-    /// `INVALID_OBJECT_ID` for strategies (such as encrypted 64-bit IDs) that do not track a
-    /// sequential last ID.
-    pub fn last_object_id(&self) -> u64 {
+    /// Returns the last allocated object ID for sequential object ID strategies (including
+    /// encrypted 64-bit stores, where this is the unencrypted value), or `None` when no
+    /// sequential last ID is available (such as low 32-bit IDs or locked stores).
+    pub fn last_object_id(&self) -> Option<u64> {
         self.last_object_id.lock().id()
     }
 
@@ -3364,7 +3357,7 @@ impl ObjectStore {
 
     /// Query the next object ID that will be used. Intended for use when checking filesystem
     /// consistency. Prefer [`Self::get_next_object_id()`] for general use.
-    pub(crate) fn query_next_object_id(&self) -> u64 {
+    pub(crate) fn query_next_object_id(&self) -> Option<NonZero<u64>> {
         self.last_object_id.lock().peek_next()
     }
 
@@ -4007,7 +4000,9 @@ impl ObjectStore {
     #[cfg(test)]
     pub(crate) fn test_set_last_object_id(&self, object_id: u64) {
         match &mut *self.last_object_id.lock() {
-            LastObjectId::Encrypted { id, .. } => *id = object_id,
+            LastObjectId::Unencrypted { id } | LastObjectId::Encrypted { id, .. } => {
+                *id = object_id
+            }
             _ => unreachable!(),
         }
     }
@@ -5504,7 +5499,7 @@ mod tests {
             }
 
             let last_object_id = store.last_object_id.lock();
-            assert_eq!(last_object_id.id(), 1u64 << 32);
+            assert_eq!(last_object_id.id(), Some(1u64 << 32));
             key
         };
 
@@ -5519,7 +5514,7 @@ mod tests {
             .expect("volume failed");
 
         assert_matches!(store.store_info().unwrap().last_object_id, LastObjectIdInfo::Encrypted { key, .. } if key == expected_key);
-        assert_eq!(store.last_object_id.lock().id(), 1u64 << 32);
+        assert_eq!(store.last_object_id.lock().id(), Some(1u64 << 32));
 
         fsck(fs.clone()).await.expect("fsck failed");
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck_volume failed");
@@ -5896,7 +5891,7 @@ mod tests {
                 LastObjectIdInfo::Unencrypted { .. }
             );
 
-            assert_eq!(store.last_object_id.lock().id(), 0x1_0000_0000);
+            assert_eq!(store.last_object_id.lock().id(), Some(0x1_0000_0000));
         };
 
         fs.close().await.expect("Close failed");
@@ -5907,7 +5902,7 @@ mod tests {
         let store =
             root_volume.volume("test", StoreOptions::default()).await.expect("volume failed");
 
-        assert_eq!(store.last_object_id.lock().id(), 0x1_0000_0000);
+        assert_eq!(store.last_object_id.lock().id(), Some(0x1_0000_0000));
     }
 
     #[fuchsia::test]
@@ -6043,7 +6038,7 @@ mod tests {
 
         scope.on_no_tasks().await;
 
-        assert_eq!(store.last_object_id.lock().id(), 0x1_0000_0000 + NUM_THREADS as u64 - 1);
+        assert_eq!(store.last_object_id.lock().id(), Some(0x1_0000_0000 + NUM_THREADS as u64 - 1));
     }
 
     #[fuchsia::test(threads = 10)]
@@ -9553,11 +9548,11 @@ mod tests {
         let unenc_store =
             root_vol.new_volume("unenc", NewChildStoreOptions::default()).await.unwrap();
         assert!(unenc_store.allocate_object_ids(0).await.unwrap().is_empty());
-        let base_id = unenc_store.last_object_id();
+        let base_id = unenc_store.last_object_id().unwrap();
         let batch = unenc_store.allocate_object_ids(3).await.unwrap();
         let raw = batch.release();
         assert_eq!(raw, vec![base_id + 1, base_id + 2, base_id + 3]);
-        assert_eq!(unenc_store.last_object_id(), base_id + 3);
+        assert_eq!(unenc_store.last_object_id(), Some(base_id + 3));
         for &oid in raw.iter().rev() {
             commit_file(&unenc_store, oid).await;
         }
@@ -9616,7 +9611,7 @@ mod tests {
             assert_eq!(oid & OBJECT_ID_HI_MASK, 1u64 << 32);
             enc_ids.push(oid);
         }
-        assert_eq!(enc_store.last_object_id(), (1u64 << 32) | 3);
+        assert_eq!(enc_store.last_object_id(), Some((1u64 << 32) | 3));
 
         // Second encrypted store: a single `allocate_object_ids(5)` call spans epoch 0 -> epoch 1,
         // and we commit epoch-1 IDs before the epoch-0 ID so replay exercises out-of-order epochs.
@@ -9749,7 +9744,7 @@ mod tests {
                 .volume(name, StoreOptions { crypt: Some(crypt.clone()), ..Default::default() })
                 .await
                 .unwrap();
-            assert_eq!(reopened.last_object_id(), (1u64 << 32) | 3);
+            assert_eq!(reopened.last_object_id(), Some((1u64 << 32) | 3));
             for oid in expected_ids {
                 assert!(reopened.tree().find(&ObjectKey::object(oid)).await.unwrap().is_some());
             }
