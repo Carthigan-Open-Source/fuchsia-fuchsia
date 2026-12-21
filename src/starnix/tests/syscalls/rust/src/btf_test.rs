@@ -450,4 +450,295 @@ mod btf_test {
             Some(libc::E2BIG)
         );
     }
+
+    #[test]
+    fn ebpf_btf_load_log_behavior() {
+        root_required!();
+
+        const BPF_LOG_LEVEL1: u32 = 1 << 0;
+        const BPF_LOG_LEVEL2: u32 = 1 << 1;
+        const BPF_LOG_STATS: u32 = 1 << 2;
+        const BPF_LOG_FIXED: u32 = 1 << 3;
+        const BPF_LOG_MAX_SIZE: u32 = u32::MAX >> 2;
+        const STALE_TRUE_SIZE: u32 = 0x1234_5678;
+
+        let valid = build_valid_int_btf();
+        let invalid = patch_btf_header(&valid, |h| h.magic ^= 1);
+        let check_6_4 = is_kernel_version_at_least(6, 4);
+        let initial_true_size = if check_6_4 { STALE_TRUE_SIZE } else { 0 };
+
+        let run_btf_load = |attr: &mut bpf_attr, attr_size: usize| -> (Result<OwnedFd, i32>, u32) {
+            // SAFETY: Callers supply a valid `attr` and either valid user pointers or pointers
+            // intended to trigger EINVAL/EFAULT.
+            let result = unsafe {
+                libc::syscall(
+                    linux_uapi::__NR_bpf.into(),
+                    linux_uapi::bpf_cmd_BPF_BTF_LOAD,
+                    attr as *mut bpf_attr,
+                    attr_size,
+                )
+            };
+            let res = if result >= 0 {
+                // SAFETY: `bpf(BPF_BTF_LOAD)` returns a newly owned FD on success.
+                Ok(unsafe { OwnedFd::from_raw_fd(result as i32) })
+            } else {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            };
+            // SAFETY: `attr` is initialized by the caller.
+            let true_size = unsafe { attr.__bindgen_anon_7.btf_log_true_size };
+            (res, true_size)
+        };
+
+        let try_load_raw = |btf: u64,
+                            btf_size: u32,
+                            buf: u64,
+                            size: u32,
+                            level: u32,
+                            attr_size: usize|
+         -> (Result<OwnedFd, i32>, u32) {
+            let mut attr = zero_bpf_attr();
+            // SAFETY: `attr` is zeroed, so accessing `__bindgen_anon_7` is valid.
+            let btf_attr = unsafe { &mut attr.__bindgen_anon_7 };
+            btf_attr.btf = btf;
+            btf_attr.btf_size = btf_size;
+            btf_attr.btf_log_buf = buf;
+            btf_attr.btf_log_size = size;
+            btf_attr.btf_log_level = level;
+            btf_attr.btf_log_true_size = initial_true_size;
+            run_btf_load(&mut attr, attr_size)
+        };
+
+        let try_load = |payload: &[u8], buf: u64, size: u32, level: u32| {
+            try_load_raw(
+                payload.as_ptr() as u64,
+                payload.len() as u32,
+                buf,
+                size,
+                level,
+                std::mem::size_of::<bpf_attr>(),
+            )
+        };
+
+        let mut log_buf = [0u8; 1024];
+        let log_len = log_buf.len() as u32;
+
+        // Invalid log flag / buffer / size combinations fail with EINVAL.
+        let log_addr = log_buf.as_mut_ptr() as u64;
+        for (buf, size, level) in [
+            (log_addr, 0, BPF_LOG_LEVEL1),
+            (0, log_len, BPF_LOG_LEVEL1),
+            (log_addr, log_len, 0),
+            (log_addr, log_len, 1 << 4),
+            (0, 0, 1 << 4),
+            (log_addr, log_len, 0x100),
+            (log_addr, u32::MAX, BPF_LOG_LEVEL1),
+            (log_addr, BPF_LOG_MAX_SIZE + 1, BPF_LOG_LEVEL1),
+        ] {
+            let (res, true_size) = try_load(&valid, buf, size, level);
+            assert_eq!(res.unwrap_err(), libc::EINVAL);
+            if check_6_4 {
+                assert_eq!(true_size, STALE_TRUE_SIZE);
+            }
+        }
+
+        let null_query_sizes = if check_6_4 {
+            // Reused `bpf_attr` structs get `btf_log_true_size` cleared to 0 when `btf_log_level`
+            // is 0 (both on success and on validation failure).
+            let (res, true_size) = try_load(&valid, 0, 0, 0);
+            assert!(res.is_ok());
+            assert_eq!(true_size, 0);
+            let (res, true_size) = try_load(&invalid, 0, 0, 0);
+            assert_eq!(res.unwrap_err(), libc::EINVAL);
+            assert_eq!(true_size, 0);
+
+            // Linux 6.4+ allows querying `btf_log_true_size` with a null/zero-sized buffer without
+            // returning ENOSPC, and accepts STATS/FIXED without LEVEL1 or LEVEL2.
+            let (res, valid_query_true_size) = try_load(&valid, 0, 0, BPF_LOG_LEVEL1);
+            assert!(res.is_ok());
+            assert!(valid_query_true_size > 1);
+            let (res, invalid_query_true_size) = try_load(&invalid, 0, 0, BPF_LOG_LEVEL1);
+            assert_eq!(res.unwrap_err(), libc::EINVAL);
+            assert!(invalid_query_true_size > 1);
+            for level in [BPF_LOG_STATS, BPF_LOG_FIXED] {
+                let log_addr = log_buf.as_mut_ptr() as u64;
+                assert!(try_load(&valid, log_addr, log_len, level).0.is_ok());
+            }
+            Some((valid_query_true_size, invalid_query_true_size))
+        } else {
+            None
+        };
+        assert!(
+            try_load(&valid, log_buf.as_mut_ptr() as u64, log_len, BPF_LOG_LEVEL1 | BPF_LOG_STATS)
+                .0
+                .is_ok()
+        );
+
+        let cstr_len = |buf: &[u8]| buf.iter().position(|&b| b == 0).expect("NUL-terminated log");
+
+        // LEVEL1 on success yields a non-empty NUL-terminated log.
+        log_buf.fill(b'Z');
+        let (res, true_size) =
+            try_load(&valid, log_buf.as_mut_ptr() as u64, log_len, BPF_LOG_LEVEL1);
+        assert!(res.is_ok());
+        let l1_len = cstr_len(&log_buf);
+        assert!(l1_len > 0);
+        if let Some((valid_query_true_size, _)) = null_query_sizes {
+            assert_eq!(true_size as usize, l1_len + 1);
+            assert_eq!(valid_query_true_size as usize, l1_len + 1);
+        }
+
+        // LEVEL1 on failure populates diagnostics.
+        log_buf.fill(0);
+        let (res, true_size) =
+            try_load(&invalid, log_buf.as_mut_ptr() as u64, log_len, BPF_LOG_LEVEL1);
+        assert_eq!(res.unwrap_err(), libc::EINVAL);
+        let msg_len = cstr_len(&log_buf);
+        assert!(msg_len >= 8);
+        let full_err_log = log_buf[..msg_len].to_vec();
+        if let Some((_, invalid_query_true_size)) = null_query_sizes {
+            assert_eq!(true_size as usize, msg_len + 1);
+            assert_eq!(invalid_query_true_size as usize, msg_len + 1);
+        }
+
+        if check_6_4 {
+            // Linux 6.4+ lifts the 128-byte minimum verifier log buffer size, reports
+            // `btf_log_true_size`, and supports rolling (suffix) vs `BPF_LOG_FIXED` (prefix)
+            // overflow retention.
+            let mut tiny_buf = [b'Z'; 8];
+            let copy_len = tiny_buf.len() - 1;
+            assert_ne!(&full_err_log[..copy_len], &full_err_log[full_err_log.len() - copy_len..]);
+            let (res, tiny_true_size) = try_load(
+                &invalid,
+                tiny_buf.as_mut_ptr() as u64,
+                tiny_buf.len() as u32,
+                BPF_LOG_LEVEL1,
+            );
+            assert_eq!(res.unwrap_err(), libc::ENOSPC);
+            assert_eq!(tiny_buf[copy_len], 0);
+            assert_eq!(tiny_true_size as usize, full_err_log.len() + 1);
+            assert_eq!(&tiny_buf[..copy_len], &full_err_log[full_err_log.len() - copy_len..]);
+
+            tiny_buf.fill(b'Z');
+            let (res, fixed_true_size) = try_load(
+                &invalid,
+                tiny_buf.as_mut_ptr() as u64,
+                tiny_buf.len() as u32,
+                BPF_LOG_LEVEL1 | BPF_LOG_FIXED,
+            );
+            assert_eq!(res.unwrap_err(), libc::ENOSPC);
+            assert_eq!(tiny_buf[copy_len], 0);
+            assert_eq!(fixed_true_size as usize, full_err_log.len() + 1);
+            assert_eq!(&tiny_buf[..copy_len], &full_err_log[..copy_len]);
+
+            // Boundary retry checks at `true_size - 1` (ENOSPC) and `true_size` (exact fit,
+            // leaving trailing sentinel bytes untouched) for both rolling and BPF_LOG_FIXED modes.
+            let expected_true_size = full_err_log.len() + 1;
+            let mut retry_buf = vec![b'Z'; expected_true_size + 4];
+            for (level, fixed) in [(BPF_LOG_LEVEL1, false), (BPF_LOG_LEVEL1 | BPF_LOG_FIXED, true)]
+            {
+                let short_len = expected_true_size - 1;
+                let short_copy = short_len - 1;
+                retry_buf.fill(b'Z');
+                let (res, true_size) =
+                    try_load(&invalid, retry_buf.as_mut_ptr() as u64, short_len as u32, level);
+                assert_eq!(res.unwrap_err(), libc::ENOSPC);
+                assert_eq!(true_size as usize, expected_true_size);
+                let expected_short = if fixed {
+                    &full_err_log[..short_copy]
+                } else {
+                    &full_err_log[full_err_log.len() - short_copy..]
+                };
+                assert_eq!(&retry_buf[..short_copy], expected_short);
+                assert_eq!(retry_buf[short_copy], 0);
+                assert!(retry_buf[short_len..].iter().all(|&b| b == b'Z'));
+
+                retry_buf.fill(b'Z');
+                let (res, true_size) = try_load(
+                    &invalid,
+                    retry_buf.as_mut_ptr() as u64,
+                    expected_true_size as u32,
+                    level,
+                );
+                assert_eq!(res.unwrap_err(), libc::EINVAL);
+                assert_eq!(true_size as usize, expected_true_size);
+                assert_eq!(&retry_buf[..full_err_log.len()], full_err_log.as_slice());
+                assert_eq!(retry_buf[full_err_log.len()], 0);
+                assert!(retry_buf[expected_true_size..].iter().all(|&b| b == b'Z'));
+            }
+
+            // A 28-byte `attr_size` stops before `btf_log_true_size` and must leave it untouched.
+            let short_attr_size =
+                std::mem::offset_of!(linux_uapi::bpf_attr__bindgen_ty_12, btf_log_true_size);
+            assert_eq!(short_attr_size, 28);
+            for (use_buf, level) in [(false, 0), (true, BPF_LOG_LEVEL1)] {
+                log_buf.fill(b'Z');
+                let (buf, size) =
+                    if use_buf { (log_buf.as_mut_ptr() as u64, log_len) } else { (0, 0) };
+                let (res, true_size) = try_load_raw(
+                    valid.as_ptr() as u64,
+                    valid.len() as u32,
+                    buf,
+                    size,
+                    level,
+                    short_attr_size,
+                );
+                assert!(res.is_ok());
+                assert_eq!(true_size, STALE_TRUE_SIZE);
+                if use_buf {
+                    assert!(cstr_len(&log_buf) > 0);
+                }
+            }
+        }
+
+        // LEVEL2 on success populates verbose log, and on Linux 6.4+ overflows with ENOSPC for a
+        // 1-byte buffer.
+        log_buf.fill(0);
+        let (res, true_size) =
+            try_load(&valid, log_buf.as_mut_ptr() as u64, log_len, BPF_LOG_LEVEL2);
+        assert!(res.is_ok());
+        let verbose_len = cstr_len(&log_buf);
+        assert!(verbose_len > 0);
+        if check_6_4 {
+            assert_eq!(true_size as usize, verbose_len + 1);
+
+            let mut one_byte_buf = [b'Z'; 1];
+            let (res, one_byte_true_size) = try_load(
+                &valid,
+                one_byte_buf.as_mut_ptr() as u64,
+                one_byte_buf.len() as u32,
+                BPF_LOG_LEVEL2,
+            );
+            assert_eq!(res.unwrap_err(), libc::ENOSPC);
+            assert_eq!(one_byte_buf[0], 0);
+            assert!(one_byte_true_size > 1);
+        }
+
+        // Invalid `btf` pointer returns EFAULT and clears `btf_log_true_size` to 0.
+        for (use_buf, level) in [(false, 0), (true, BPF_LOG_LEVEL1)] {
+            let (buf, size) = if use_buf { (log_buf.as_mut_ptr() as u64, log_len) } else { (0, 0) };
+            let (res, true_size) = try_load_raw(
+                1,
+                valid.len() as u32,
+                buf,
+                size,
+                level,
+                std::mem::size_of::<bpf_attr>(),
+            );
+            assert_eq!(res.unwrap_err(), libc::EFAULT);
+            if check_6_4 {
+                assert_eq!(true_size, 0);
+            }
+        }
+
+        if check_6_4 {
+            // Linux 6.4+ returns EFAULT on an invalid log buffer pointer while still reporting the
+            // full log size.
+            let (res, true_size) = try_load(&invalid, 1, log_len, BPF_LOG_LEVEL1);
+            assert_eq!(res.unwrap_err(), libc::EFAULT);
+            assert_eq!(true_size as usize, full_err_log.len() + 1);
+            let (res, true_size) = try_load(&valid, 1, log_len, BPF_LOG_LEVEL1);
+            assert_eq!(res.unwrap_err(), libc::EFAULT);
+            assert_eq!(true_size as usize, l1_len + 1);
+        }
+    }
 }
