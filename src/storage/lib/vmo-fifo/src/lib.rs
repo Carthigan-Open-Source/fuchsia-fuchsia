@@ -220,6 +220,11 @@ where
         self.payload_region_offset
     }
 
+    // Returns the total byte size of the payload region in the mapped VMO.
+    fn payload_size(&self) -> usize {
+        self.vmo_size().saturating_sub(self.payload_region_offset())
+    }
+
     fn write_head_atomic(&self) -> &AtomicU64 {
         // SAFETY: `self.header` points to a valid memory-mapped VMO region of at least HEADER_SIZE
         // bytes. We use `addr_of_mut!` and `AtomicU64::from_ptr` to avoid creating a Rust reference
@@ -489,7 +494,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
         queue_capacity: u32,
     ) -> Result<Self, zx::Status> {
         let inner = SharedQueue::new(vmo, queue_capacity)?;
-        let raw_payload_size = inner.vmo_size().saturating_sub(inner.payload_region_offset());
+        let raw_payload_size = inner.payload_size();
         let inner_state = SenderState::new(raw_payload_size, inner.capacity() as usize, alignment)?;
         let payload_capacity = inner_state.allocator.payload_capacity();
         let max_allocation_size = inner_state.allocator.max_allocation_size();
@@ -878,7 +883,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncSender<T> {
         queue_capacity: u32,
     ) -> Result<Self, zx::Status> {
         let queue = SharedQueue::new(vmo, queue_capacity)?;
-        let payload_size = queue.vmo_size().saturating_sub(queue.payload_region_offset());
+        let payload_size = queue.payload_size();
         let state = SenderState::new(payload_size, queue.capacity() as usize, alignment)?;
         let shared = Arc::new(AsyncSenderShared {
             queue,
@@ -1251,6 +1256,10 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Message<'a, T> {
         self.receiver.payload_region_offset()
     }
 
+    pub fn payload_size(&self) -> usize {
+        self.receiver.payload_size()
+    }
+
     pub fn try_payload_slice(&self, vmo_offset: u32, len: u32) -> Option<PtrByteSlice<'_>> {
         self.receiver.try_payload_slice(vmo_offset, len)
     }
@@ -1259,15 +1268,11 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Message<'a, T> {
         self.receiver.payload_slice(vmo_offset, len)
     }
 
-    /// Returns a raw mutable slice pointer to the specified payload region in the shared VMO.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `vmo_offset + len` exceeds the bounds of the VMO.
-    pub fn payload_mut_slice(&mut self, vmo_offset: u32, len: u32) -> MutPtrByteSlice<'_> {
-        // SAFETY: Each `Message` represents an exclusive claim over its payload range until its
-        // slot is retired (via `pop()`, `into_slot_guard()`, or `Drop`).
-        unsafe { self.receiver.payload_mut_slice_unchecked(vmo_offset, len) }
+    /// Zeros `[vmo_offset .. vmo_offset + len)` in the payload region via the VMO handle, returning
+    /// `Err(zx::Status::OUT_OF_RANGE)` if the range exceeds the mapped VMO or any error returned by
+    /// `zx::VmoOp::ZERO`. `vmo_offset` is relative to the start of the payload region.
+    pub fn zero_payload_range(&self, vmo_offset: u32, len: u32) -> Result<(), zx::Status> {
+        self.receiver.zero_payload_range(vmo_offset, len)
     }
 
     /// Attempts to claim the next message in the queue without blocking if it is immediately
@@ -1397,6 +1402,11 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
 
     pub fn payload_region_offset(&self) -> usize {
         self.inner.payload_region_offset()
+    }
+
+    /// Returns the total byte size of the payload region in the mapped VMO.
+    pub fn payload_size(&self) -> usize {
+        self.inner.payload_size()
     }
 
     /// Peek at the next message without incrementing the read index.
@@ -1683,41 +1693,31 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
     ///
     /// # Panics
     ///
-    /// Panics if the `vmo_offset + len` exceeds the bounds of the VMO. Use
-    /// [`Self::try_payload_slice`] for ranges supplied by the peer.
-    // TODO(https://fxbug.dev/530494057): Refactor to encode the payload layout as part of the FIFO
-    // messaging envelope to safely resolve bounds.
+    /// Panics if `vmo_offset + len` exceeds the bounds of the VMO. Use [`Self::try_payload_slice`]
+    /// for ranges supplied by the peer.
     pub fn payload_slice(&self, vmo_offset: u32, len: u32) -> PtrByteSlice<'_> {
         self.try_payload_slice(vmo_offset, len).expect("Payload out of bounds")
     }
 
-    /// Returns a raw mutable slice pointer to the specified payload region.
+    /// Zeros `[vmo_offset .. vmo_offset + len)` in the payload region via the VMO handle, returning
+    /// `Err(zx::Status::OUT_OF_RANGE)` if the range exceeds the mapped VMO or any error returned by
+    /// `zx::VmoOp::ZERO`. `vmo_offset` is relative to the start of the payload region.
     ///
-    /// # Panics
-    ///
-    /// Panics if the `vmo_offset + len` exceeds the bounds of the VMO.
-    pub fn payload_mut_slice(&mut self, vmo_offset: u32, len: u32) -> MutPtrByteSlice<'_> {
-        // SAFETY: `&mut self` guarantees exclusive access on the receiver side.
-        unsafe { self.payload_mut_slice_unchecked(vmo_offset, len) }
-    }
-
-    // Returns a raw mutable slice pointer to `[vmo_offset .. vmo_offset + len)` in the payload
-    // region. The caller must ensure exclusive access to that payload subrange.
-    unsafe fn payload_mut_slice_unchecked(&self, vmo_offset: u32, len: u32) -> MutPtrByteSlice<'_> {
-        // SAFETY:
-        // 1. `self.inner.addr()` is a valid base pointer to a mapped VMO memory space active
-        //    for the entire lifetime of this instance.
-        // 2. The explicit assertion guarantees that `offset + len` physically fits within
-        //    the bounded VMO boundaries, preventing out-of-bounds pointer derivation.
-        // 3. Returning a `MutPtrByteSlice` wrapper instead of a native `&mut [u8]` avoids violating
-        //    Rust's strict aliasing rules for shared memory, thereby preventing Undefined Behavior.
-        unsafe {
-            let offset = self.inner.payload_region_offset() + vmo_offset as usize;
-            assert!(offset + len as usize <= self.inner.vmo_size(), "Payload out of bounds");
-            let dest_ptr = (self.inner.addr() + offset) as *mut u8;
-            let slice = std::ptr::slice_from_raw_parts_mut(dest_ptr, len as usize);
-            MutPtrByteSlice::new(slice)
+    /// This does not create a [`MutPtrByteSlice`] and is safe to call through `&self` even when
+    /// concurrent [`Message`]s are claimed via [`Self::claim`].
+    pub fn zero_payload_range(&self, vmo_offset: u32, len: u32) -> Result<(), zx::Status> {
+        let offset = self
+            .inner
+            .payload_region_offset()
+            .checked_add(vmo_offset as usize)
+            .ok_or(zx::Status::OUT_OF_RANGE)?;
+        if offset.checked_add(len as usize).is_none_or(|end| end > self.inner.vmo_size()) {
+            return Err(zx::Status::OUT_OF_RANGE);
         }
+        if len == 0 {
+            return Ok(());
+        }
+        self.inner.vmo().op_range(zx::VmoOp::ZERO, offset as u64, len as u64)
     }
 }
 
@@ -2101,8 +2101,18 @@ mod tests {
     fn test_try_payload_slice_bounds() {
         let page_size = zx::system_get_page_size();
         let vmo = zx::Vmo::create(page_size as u64 * 2).expect("VMO creation failed");
+        let sender = SyncSender::<u32>::new(
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplication failed"),
+            Alignment::SIZE_8B,
+            4,
+        )
+        .expect("SyncSender creation failed");
         let receiver = Receiver::<u32>::new(vmo, 4).expect("Receiver creation failed");
-        let payload_size = (page_size as usize * 2 - receiver.payload_region_offset()) as u32;
+        let payload_size = receiver.payload_size() as u32;
+        assert_eq!(
+            payload_size as usize,
+            page_size as usize * 2 - receiver.payload_region_offset()
+        );
 
         assert_eq!(
             receiver.try_payload_slice(0, payload_size).map(|s| s.len()),
@@ -2112,6 +2122,38 @@ mod tests {
         assert!(receiver.try_payload_slice(0, payload_size + 1).is_none());
         assert!(receiver.try_payload_slice(payload_size, 1).is_none());
         assert!(receiver.try_payload_slice(u32::MAX, u32::MAX).is_none());
+
+        assert_eq!(receiver.zero_payload_range(payload_size, 0), Ok(()));
+        assert_eq!(receiver.zero_payload_range(0, payload_size + 1), Err(zx::Status::OUT_OF_RANGE));
+        assert_eq!(receiver.zero_payload_range(payload_size, 1), Err(zx::Status::OUT_OF_RANGE));
+        assert_eq!(receiver.zero_payload_range(payload_size + 1, 0), Err(zx::Status::OUT_OF_RANGE));
+        assert_eq!(receiver.zero_payload_range(u32::MAX, u32::MAX), Err(zx::Status::OUT_OF_RANGE));
+
+        receiver
+            .vmo()
+            .write(&[0xAA; 16], receiver.payload_region_offset() as u64)
+            .expect("vmo write failed");
+
+        sender.push(42).expect("push failed");
+        sender.push(43).expect("push second failed");
+        let msg1 = receiver.claim().expect("claim first failed");
+        let msg2 = receiver.claim().expect("claim second failed");
+        assert_eq!(msg1.payload_size(), payload_size as usize);
+
+        // Concurrent `Message`s may borrow overlapping `PtrByteSlice`s while another `Message`
+        // zeroes via `zero_payload_range`.
+        let read_slice = msg2.try_payload_slice(0, 16).expect("try_payload_slice failed");
+        msg1.zero_payload_range(4, 8).expect("zero_payload_range failed");
+        assert_eq!(
+            read_slice.to_vec(),
+            vec![0xAA, 0xAA, 0xAA, 0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 0xAA, 0xAA, 0xAA, 0xAA]
+        );
+
+        assert_eq!(msg1.zero_payload_range(payload_size, 0), Ok(()));
+        assert_eq!(msg1.zero_payload_range(0, payload_size + 1), Err(zx::Status::OUT_OF_RANGE));
+        assert_eq!(msg1.zero_payload_range(payload_size, 1), Err(zx::Status::OUT_OF_RANGE));
+        assert_eq!(msg1.zero_payload_range(payload_size + 1, 0), Err(zx::Status::OUT_OF_RANGE));
+        assert_eq!(msg1.zero_payload_range(u32::MAX, u32::MAX), Err(zx::Status::OUT_OF_RANGE));
     }
 
     #[fuchsia::test]

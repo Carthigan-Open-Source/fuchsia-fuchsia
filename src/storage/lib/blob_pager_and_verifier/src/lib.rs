@@ -1310,7 +1310,7 @@ impl<'a> ChildPagesDelivery<'a> {
             bail!("ChildData received for uninitialized parent blob {parent_key}");
         };
 
-        while let Some((parent_offset, slice)) = self.data.next_chunk() {
+        while let Some((parent_offset, slice)) = self.data.next_chunk()? {
             if let Err(err) = Cache::verify_blob_chunk(
                 parent_key,
                 cached_blob.len,
@@ -1335,14 +1335,12 @@ impl<'a> ChildPagesDelivery<'a> {
         // Zero any bytes beyond the child file's logical size (`child_vmo.len`).
         if child_range.end > self.child_vmo.len {
             let valid_in_slice =
-                self.child_vmo.len.saturating_sub(self.data.child_target_offset) as usize;
-            let bounded_usize = bounded_child_len as usize;
-            if valid_in_slice < bounded_usize {
-                let in_chunk = self.data.in_chunk_offset as usize;
-                self.data
-                    .payload_mut_slice()
-                    .subslice_mut((in_chunk + valid_in_slice)..(in_chunk + bounded_usize))
-                    .fill(0);
+                self.child_vmo.len.saturating_sub(self.data.child_target_offset) as u32;
+            let bounded_len = bounded_child_len as u32;
+            if valid_in_slice < bounded_len {
+                let start = self.data.in_chunk_offset + valid_in_slice;
+                let end = self.data.in_chunk_offset + bounded_len;
+                self.data.zero_payload_range(start..end)?;
             }
         }
 
@@ -1405,7 +1403,19 @@ impl delivery::DeliveryQueueProvider for Cache {
             bail!("Data received for uninitialized blob {key}");
         };
 
-        while let Some((chunk_offset, slice)) = unverified_pages.next_chunk() {
+        loop {
+            let (chunk_offset, slice) = match unverified_pages.next_chunk() {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) => {
+                    self.report_pager_failure(
+                        &cached_blob.vmo,
+                        bounded_range(page_aligned_size, &unverified_pages),
+                        zx::Status::BAD_STATE,
+                    );
+                    return Err(err);
+                }
+            };
             let bounded_bytes =
                 std::cmp::min(slice.len() as u64, page_aligned_size.saturating_sub(chunk_offset))
                     as usize;

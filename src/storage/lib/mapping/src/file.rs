@@ -28,7 +28,6 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::mem::size_of;
 use std::num::NonZero;
 use std::ops::{ControlFlow, Range};
-use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, OnceLock, Weak};
 use storage_profile::{FileMessage, Message as _};
 use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
@@ -2325,7 +2324,7 @@ struct DecodedMappingsPayload {
 /// Decodes the shared VMO payload layout used by [`MappingCommand::Mappings`]:
 /// `[data_extents (extent_count * 8B) | metadata_extents (metadata_count * 8B) | optional 32B key]`
 fn decode_mappings_payload(
-    msg: &mut Message<'_, RawMappingCommand>,
+    msg: &Message<'_, RawMappingCommand>,
     offset: u32,
     device_offset: u64,
     extent_count: u32,
@@ -2369,22 +2368,21 @@ fn decode_mappings_payload(
         (data_extents, metadata_extents, key_vec)
     };
 
-    if encrypted {
-        let key_vmo_offset = offset
-            .checked_add(metadata_end as u32)
-            .ok_or_else(|| anyhow!("Overflow calculating encryption key VMO offset"))?;
-        msg.payload_mut_slice(key_vmo_offset, ENCRYPTION_KEY_SIZE as u32).fill(0);
-        compiler_fence(Ordering::SeqCst);
-    }
-
     let cipher = if let Some(key_vec) = key_vec {
         let mut cipher_key = UnwrappedKey::new(key_vec);
-        let cipher_res = FxfsCipher::try_new(&cipher_key);
+        let cipher_res = offset
+            .checked_add(metadata_end as u32)
+            .ok_or_else(|| anyhow!("Overflow calculating encryption key VMO offset"))
+            .and_then(|key_vmo_offset| {
+                msg.zero_payload_range(key_vmo_offset, ENCRYPTION_KEY_SIZE as u32)
+                    .map_err(|status| anyhow!("Failed to zero encryption key slice: {status}"))
+            })
+            .and_then(|()| {
+                FxfsCipher::try_new(&cipher_key).map_err(|s| anyhow!("Invalid encryption key: {s}"))
+            });
         cipher_key.fill(0);
         std::hint::black_box(&mut cipher_key);
-        let cipher = Arc::new(cipher_res.map_err(|s| anyhow!("Invalid encryption key: {s}"))?)
-            as Arc<dyn Cipher>;
-        Some(cipher)
+        Some(Arc::new(cipher_res?) as Arc<dyn Cipher>)
     } else {
         None
     };
@@ -2402,7 +2400,7 @@ enum DecodedMapping {
 }
 
 fn decode_root_mapping(
-    msg: &mut Message<'_, RawMappingCommand>,
+    msg: &Message<'_, RawMappingCommand>,
     offset: u32,
     stored_size: u64,
     uncompressed_size: u64,
@@ -2478,7 +2476,7 @@ fn decode_child_extents(
 /// until any asynchronous metadata read completes and any replaced or removed [`File`] (including
 /// all in-flight block reads on it) has been dropped.
 pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHandler>(
-    mut msg: Message<'_, RawMappingCommand>,
+    msg: Message<'_, RawMappingCommand>,
     receiver: &Arc<Receiver<RawMappingCommand>>,
     files: &Arc<Files<S, D>>,
 ) -> Result<(), Error> {
@@ -2506,7 +2504,7 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             encrypted,
         } => {
             let decoded = decode_root_mapping(
-                &mut msg,
+                &msg,
                 offset,
                 stored_size,
                 uncompressed_size,
@@ -2613,7 +2611,7 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                 Err(anyhow!("Fsverity files must have metadata extents"))
             } else {
                 decode_mappings_payload(
-                    &mut msg,
+                    &msg,
                     offset,
                     device_offset,
                     extent_count,
