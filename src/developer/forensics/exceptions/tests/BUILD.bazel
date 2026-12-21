@@ -1,0 +1,333 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "test_lib",
+    testonly = True,
+    srcs = ["crasher_wrapper.cc"],
+    hdrs = ["crasher_wrapper.h"],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+    ],
+    deps = ["//zircon/system/ulib/zx"],
+    alwayslink = True,
+)
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+fx_cc_binary(
+    name = "crasher",
+    testonly = True,
+    srcs = ["crasher.cc"],
+    # TODO(https://fxbug.dev/42069777): Remove this once the underlying issue is addressed.
+    exclude_toolchain_tags = ["hwasan"],
+    gn_output_name = "exception_broker_crasher",
+)
+
+fx_cc_test_binary(
+    name = "exception_broker_config_test_exe",
+    srcs = ["exception_broker_config_test.cc"],
+    deps = [
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/developer/forensics/exceptions:lib",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "exception_broker_integration_test_exe",
+    srcs = ["exception_broker_integration_test.cc"],
+    # TODO(https://fxbug.dev/42069777): Remove this once the underlying issue is addressed.
+    exclude_toolchain_tags = ["hwasan"],
+    deps = [
+        ":test_lib",
+        "//src/developer/forensics/exceptions:lib",
+        "//src/developer/forensics/public/fakes:fuchsia.feedback.testing_cpp",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "exception_broker_unittest_exe",
+    srcs = [
+        "crash_counter_unittest.cc",
+        "crash_reporter_unittest.cc",
+        "exception_broker_unittest.cc",
+        "minidump_unittest.cc",
+        "process_limbo_manager_unittest.cc",
+        "report_builder_unittest.cc",
+    ],
+    deps = [
+        ":test_lib",
+        "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_cpp",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp_testing",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp_testing",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/developer/forensics/exceptions:constants",
+        "//src/developer/forensics/exceptions:lib",
+        "//src/developer/forensics/exceptions/handler:lib",
+        "//src/developer/forensics/testing:gmatchers",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:fidl_server",
+        "//src/developer/forensics/testing/stubs:wake_lease",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:test_settings",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "process_launch_failure_unittest_exe",
+    srcs = ["process_launch_failure_unittest.cc"],
+    deps = [
+        ":test_lib",
+        "//src/developer/forensics/exceptions:lib",
+        "//src/developer/forensics/testing:gmatchers",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "wake_lease_integration_test_exe",
+    srcs = ["wake_lease_integration_test.cc"],
+    deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//src/developer/forensics/exceptions:constants",
+        "//src/developer/forensics/exceptions/handler:lib",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/lib/testing/loop_fixture",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "wake_lease_unittest_exe",
+    srcs = ["wake_lease_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/exceptions:constants",
+        "//src/developer/forensics/exceptions/handler:lib",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:system_activity_governor",
+        "//src/developer/forensics/utils:promise_timeout",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# We need the same name as the real sub-process spawned by the exception
+# broker, but we need to put it in a different build directory that the
+# default one.
+# TODO(https://fxbug.dev/570694755): Replace raw_attribute once bazel2gn natively
+# supports custom output_dir without conflicting with root_out_dir binaries.
+# @bazel2gn:raw_attribute:output_dir = target_out_dir
+fx_cc_binary(
+    name = "stub_exception_handler_exe",
+    testonly = True,
+    srcs = ["stub_exception_handler.cc"],
+    gn_output_name = "exception_handler",
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fit",
+        "//src/developer/forensics/exceptions/fidl:fuchsia.exception.internal_cpp",
+    ],
+)
+
+###############################################################################
+# RESOURCES
+###############################################################################
+resource(
+    name = "enable_jitd_on_startup",
+    src = "configs/test_enable_jitd_on_startup.json",
+    dest = "data/enable_jitd_on_startup.json",
+)
+
+resource(
+    name = "filter_jitd_config",
+    src = "configs/test_filter_jitd_config.json",
+    dest = "data/filter_jitd_config.json",
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_component_manifest(
+    name = "config_suspend_disabled",
+    component_name = "config_suspend_disabled",
+    manifest = "meta/config_suspend_disabled.cml",
+)
+
+fx_packaged_binary(
+    name = "crasher_packaged_bin",
+    testonly = True,
+    binary = ":crasher",
+    binary_name = "exception_broker_crasher",
+)
+
+fx_packaged_binary(
+    name = "stub_exception_handler_exe_packaged_bin",
+    testonly = True,
+    binary = ":stub_exception_handler_exe",
+    binary_name = "exception_handler",
+)
+
+fx_packaged_binary(
+    name = "exception_broker_config_test_exe_packaged_bin",
+    testonly = True,
+    binary = ":exception_broker_config_test_exe",
+    binary_name = "exception_broker_config_test_exe",
+)
+
+fx_component_manifest(
+    name = "exception_broker_config_test_manifest",
+    testonly = True,
+    component_name = "exception_broker_config_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/exception_broker_config_test.cml",
+)
+
+fx_test_component(
+    name = "exception_broker_config_test",
+    compiled_manifest = ":exception_broker_config_test_manifest",
+    deps = [
+        ":enable_jitd_on_startup",
+        ":exception_broker_config_test_exe_packaged_bin",
+        ":filter_jitd_config",
+    ],
+)
+
+fx_packaged_binary(
+    name = "exception_broker_unittest_exe_packaged_bin",
+    testonly = True,
+    binary = ":exception_broker_unittest_exe",
+    binary_name = "exception_broker_unittest_exe",
+)
+
+fx_component_manifest(
+    name = "exception_broker_unittest_manifest",
+    testonly = True,
+    component_name = "exception_broker_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/exception_broker_unittest.cml",
+)
+
+fx_test_component(
+    name = "exception_broker_unittest",
+    compiled_manifest = ":exception_broker_unittest_manifest",
+    deps = [
+        ":crasher_packaged_bin",
+        ":exception_broker_unittest_exe_packaged_bin",
+        # Stub exception handler sub-process that avoids making FIDL calls like the
+        # real one.
+        ":stub_exception_handler_exe_packaged_bin",
+    ],
+)
+
+fx_packaged_binary(
+    name = "process_launch_failure_unittest_exe_packaged_bin",
+    testonly = True,
+    binary = ":process_launch_failure_unittest_exe",
+    binary_name = "process_launch_failure_unittest_exe",
+)
+
+fx_component_manifest(
+    name = "process_launch_failure_unittest_manifest",
+    testonly = True,
+    component_name = "process_launch_failure_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/process_launch_failure_unittest.cml",
+)
+
+fx_test_component(
+    name = "process_launch_failure_unittest",
+    compiled_manifest = ":process_launch_failure_unittest_manifest",
+    deps = [
+        ":crasher_packaged_bin",
+        ":process_launch_failure_unittest_exe_packaged_bin",
+        # Stub exception handler sub-process that avoids making FIDL calls like the
+        # real one.
+        ":stub_exception_handler_exe_packaged_bin",
+    ],
+)
+
+fx_unittest_component(
+    name = "wake_lease_unittest",
+    binary = ":wake_lease_unittest_exe",
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+fx_package(
+    name = "exception-broker-tests",
+    test_components = [
+        ":exception_broker_config_test",
+        ":exception_broker_unittest",
+        ":process_launch_failure_unittest",
+        ":wake_lease_unittest",
+    ],
+)
+
+fx_test(
+    name = "exception-broker-tests_test",
+    max_log_severity = "FATAL",
+    package = ":exception-broker-tests",
+)

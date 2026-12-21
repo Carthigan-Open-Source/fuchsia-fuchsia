@@ -1,214 +1,15 @@
 # Copyright 2019 The Fuchsia Authors. All rights reserved.
-# Use of this source code is governed by a BSD-style license that can be found
-# in the LICENSE file.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/components/fuchsia_unittest_component.gni")
-import("//build/testing/cc_test_executable.gni")
 
 visibility = [ ":*" ]
 
 ###############################################################################
-# SOURCES
-###############################################################################
-source_set("test_lib") {
-  testonly = true
-
-  sources = [
-    "crasher_wrapper.cc",
-    "crasher_wrapper.h",
-  ]
-
-  deps = [
-    "//sdk/lib/fdio",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fsl",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-###############################################################################
-# EXECUTABLES
-###############################################################################
-executable("crasher") {
-  testonly = true
-
-  output_name = "exception_broker_crasher"
-
-  sources = [ "crasher.cc" ]
-
-  # TODO(https://fxbug.dev/42069777): Remove this once the underlying issue is addressed.
-  exclude_toolchain_tags = [ "hwasan" ]
-}
-
-cc_test_executable("exception_broker_config_test_exe") {
-  testonly = true
-
-  sources = [ "exception_broker_config_test.cc" ]
-
-  deps = [
-    "//sdk/lib/inspect/testing/cpp",
-    "//sdk/lib/sys/cpp/testing:cpp",
-    "//src/developer/forensics/exceptions:lib",
-    "//src/lib/fsl",
-    "//src/lib/fxl",
-    "//src/lib/fxl/test:gtest_main",
-    "//third_party/googletest:gmock",
-    "//third_party/googletest:gtest",
-  ]
-}
-
-cc_test_executable("exception_broker_integration_test_exe") {
-  testonly = true
-
-  sources = [ "exception_broker_integration_test.cc" ]
-
-  deps = [
-    ":test_lib",
-    "//src/developer/forensics/exceptions:lib",
-    "//src/developer/forensics/public/fakes:fuchsia.feedback.testing_cpp",
-    "//src/developer/forensics/testing:gtest_with_syslog_main",
-    "//src/lib/fsl",
-    "//src/lib/fxl",
-    "//third_party/googletest:gtest",
-  ]
-
-  # TODO(https://fxbug.dev/42069777): Remove this once the underlying issue is addressed.
-  exclude_toolchain_tags = [ "hwasan" ]
-}
-
-cc_test_executable("exception_broker_unittest_exe") {
-  testonly = true
-
-  sources = [
-    "crash_counter_unittest.cc",
-    "crash_reporter_unittest.cc",
-    "exception_broker_unittest.cc",
-    "minidump_unittest.cc",
-    "process_limbo_manager_unittest.cc",
-    "report_builder_unittest.cc",
-  ]
-
-  deps = [
-    ":test_lib",
-    "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_cpp",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
-    "//sdk/lib/sys/cpp/testing:cpp",
-    "//src/developer/forensics/exceptions:constants",
-    "//src/developer/forensics/exceptions:lib",
-    "//src/developer/forensics/exceptions/handler:lib",
-    "//src/developer/forensics/testing:gmatchers",
-    "//src/developer/forensics/testing:gpretty_printers",
-    "//src/developer/forensics/testing:gtest_with_syslog_main",
-    "//src/developer/forensics/testing:unit_test_fixture",
-    "//src/developer/forensics/testing/stubs:fidl_server",
-    "//src/developer/forensics/testing/stubs:wake_lease",
-    "//src/lib/fxl",
-    "//src/lib/fxl/test:test_settings",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-cc_test_executable("process_launch_failure_unittest_exe") {
-  testonly = true
-
-  sources = [ "process_launch_failure_unittest.cc" ]
-
-  deps = [
-    ":test_lib",
-    "//src/developer/forensics/exceptions:lib",
-    "//src/developer/forensics/testing:gmatchers",
-    "//src/developer/forensics/testing:gpretty_printers",
-    "//src/developer/forensics/testing:gtest_with_syslog_main",
-    "//src/developer/forensics/testing:unit_test_fixture",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-cc_test_executable("wake_lease_integration_test_exe") {
-  testonly = true
-
-  sources = [ "wake_lease_integration_test.cc" ]
-
-  deps = [
-    "//sdk/lib/component/incoming/cpp",
-    "//src/developer/forensics/exceptions:constants",
-    "//src/developer/forensics/exceptions/handler:lib",
-    "//src/developer/forensics/testing:gtest_with_syslog_main",
-    "//src/lib/testing/loop_fixture",
-    "//third_party/googletest:gtest",
-  ]
-}
-
-cc_test_executable("wake_lease_unittest_exe") {
-  testonly = true
-
-  sources = [ "wake_lease_unittest.cc" ]
-
-  deps = [
-    "//src/developer/forensics/exceptions:constants",
-    "//src/developer/forensics/exceptions/handler:lib",
-    "//src/developer/forensics/testing:gpretty_printers",
-    "//src/developer/forensics/testing:gtest_with_syslog_main",
-    "//src/developer/forensics/testing:unit_test_fixture",
-    "//src/developer/forensics/testing/stubs:system_activity_governor",
-    "//src/developer/forensics/utils:promise_timeout",
-    "//third_party/googletest:gtest",
-  ]
-}
-
-executable("stub_exception_handler_exe") {
-  testonly = true
-
-  # We need the same name as the real sub-process spawned by the exception
-  # broker, but we need to put it in a different build directory that the
-  # default one.
-  output_name = "exception_handler"
-  output_dir = target_out_dir
-
-  sources = [ "stub_exception_handler.cc" ]
-
-  deps = [
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/fit",
-    "//src/developer/forensics/exceptions/fidl:fuchsia.exception.internal_cpp",
-  ]
-}
-
-###############################################################################
-# RESOURCES
-###############################################################################
-resource("enable_jitd_on_startup") {
-  sources = [ "configs/test_enable_jitd_on_startup.json" ]
-
-  outputs = [ "data/enable_jitd_on_startup.json" ]
-}
-
-resource("filter_jitd_config") {
-  sources = [ "configs/test_filter_jitd_config.json" ]
-
-  outputs = [ "data/filter_jitd_config.json" ]
-}
-
-###############################################################################
 # COMPONENTS
 ###############################################################################
-fuchsia_component("exception_broker_config_test") {
-  testonly = true
-
-  manifest = "meta/exception_broker_config_test.cml"
-
-  deps = [
-    ":enable_jitd_on_startup",
-    ":exception_broker_config_test_exe",
-    ":filter_jitd_config",
-  ]
-}
-
+# TODO(https://fxbug.dev/592360908): kept above sentinel because :exception-broker-integration-test calls get_target_outputs() on test_components.
 fuchsia_test_component("exception_broker_integration_test") {
   manifest = "meta/exception_broker_integration_test.cml"
 
@@ -219,71 +20,19 @@ fuchsia_test_component("exception_broker_integration_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): kept above sentinel because :wake-lease-integration-test calls get_target_outputs() on test_components.
 fuchsia_test_component("wake_lease_integration_test") {
   manifest = "meta/wake_lease_integration_test.cml"
 
   deps = [ ":wake_lease_integration_test_exe" ]
 }
 
-fuchsia_component_manifest("config_suspend_disabled") {
-  component_name = "config_suspend_disabled"
-  manifest = "meta/config_suspend_disabled.cml"
-}
-
-fuchsia_component("exception_broker_unittest") {
-  testonly = true
-
-  manifest = "meta/exception_broker_unittest.cml"
-
-  deps = [
-    ":crasher",
-    ":exception_broker_unittest_exe",
-
-    # Stub exception handler sub-process that avoids making FIDL calls like the
-    # real one.
-    ":stub_exception_handler_exe",
-  ]
-}
-
-fuchsia_component("process_launch_failure_unittest") {
-  testonly = true
-
-  manifest = "meta/process_launch_failure_unittest.cml"
-
-  deps = [
-    ":crasher",
-    ":process_launch_failure_unittest_exe",
-
-    # Stub exception handler sub-process that avoids making FIDL calls like the
-    # real one.
-    ":stub_exception_handler_exe",
-  ]
-}
-
-fuchsia_unittest_component("wake_lease_unittest") {
-  deps = [ ":wake_lease_unittest_exe" ]
-}
-
 ###############################################################################
 # PACKAGES
 ###############################################################################
-fuchsia_test_package("exception-broker-tests") {
-  test_components = [
-    ":exception_broker_config_test",
-    ":exception_broker_unittest",
-    ":process_launch_failure_unittest",
-    ":wake_lease_unittest",
-  ]
-
-  test_specs = {
-    log_settings = {
-      max_severity = "FATAL"
-    }
-  }
-}
-
 # Separate package as the executable conflicts between exception_broker_unittest
 # and the injected exceptions component.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics:exceptions migrate
 fuchsia_test_package("exception-broker-integration-test") {
   test_components = [ ":exception_broker_integration_test" ]
 
@@ -295,6 +44,7 @@ fuchsia_test_package("exception-broker-integration-test") {
   ]
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/power/system-activity-governor:component, //src/power/system-activity-governor:config-no-suspender migrate
 fuchsia_test_package("wake-lease-integration-test") {
   test_components = [ ":wake_lease_integration_test" ]
 
@@ -321,4 +71,252 @@ group("tests") {
   ]
 
   visibility += [ "//src/developer/forensics:tests" ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("test_lib") {
+  testonly = true
+  sources = [ "crasher_wrapper.cc" ]
+  public = [ "crasher_wrapper.h" ]
+  deps = [
+    "//sdk/lib/fdio",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fsl",
+  ]
+  public_deps = [ "//zircon/system/ulib/zx" ]
+}
+
+executable("crasher") {
+  testonly = true
+  sources = [ "crasher.cc" ]
+  exclude_toolchain_tags = [ "hwasan" ]
+  output_name = "exception_broker_crasher"
+}
+
+cc_test_executable("exception_broker_config_test_exe") {
+  sources = [ "exception_broker_config_test.cc" ]
+  deps = [
+    "//sdk/lib/inspect/testing/cpp",
+    "//sdk/lib/sys/cpp/testing:cpp",
+    "//src/developer/forensics/exceptions:lib",
+    "//src/lib/fsl",
+    "//src/lib/fxl",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("exception_broker_integration_test_exe") {
+  sources = [ "exception_broker_integration_test.cc" ]
+  exclude_toolchain_tags = [ "hwasan" ]
+  deps = [
+    ":test_lib",
+    "//src/developer/forensics/exceptions:lib",
+    "//src/developer/forensics/public/fakes:fuchsia.feedback.testing_cpp",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/lib/fsl",
+    "//src/lib/fxl",
+    "//third_party/googletest:gtest",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("exception_broker_unittest_exe") {
+  sources = [
+    "crash_counter_unittest.cc",
+    "crash_reporter_unittest.cc",
+    "exception_broker_unittest.cc",
+    "minidump_unittest.cc",
+    "process_limbo_manager_unittest.cc",
+    "report_builder_unittest.cc",
+  ]
+  deps = [
+    ":test_lib",
+    "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_cpp",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp_testing",
+    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
+    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp_testing",
+    "//sdk/lib/sys/cpp/testing:cpp",
+    "//src/developer/forensics/exceptions:constants",
+    "//src/developer/forensics/exceptions:lib",
+    "//src/developer/forensics/exceptions/handler:lib",
+    "//src/developer/forensics/testing:gmatchers",
+    "//src/developer/forensics/testing:gpretty_printers",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/testing/stubs:fidl_server",
+    "//src/developer/forensics/testing/stubs:wake_lease",
+    "//src/lib/fxl",
+    "//src/lib/fxl/test:test_settings",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("process_launch_failure_unittest_exe") {
+  sources = [ "process_launch_failure_unittest.cc" ]
+  deps = [
+    ":test_lib",
+    "//src/developer/forensics/exceptions:lib",
+    "//src/developer/forensics/testing:gmatchers",
+    "//src/developer/forensics/testing:gpretty_printers",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/testing:unit_test_fixture",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("wake_lease_integration_test_exe") {
+  sources = [ "wake_lease_integration_test.cc" ]
+  deps = [
+    "//sdk/lib/component/incoming/cpp",
+    "//src/developer/forensics/exceptions:constants",
+    "//src/developer/forensics/exceptions/handler:lib",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/lib/testing/loop_fixture",
+    "//third_party/googletest:gtest",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("wake_lease_unittest_exe") {
+  sources = [ "wake_lease_unittest.cc" ]
+  deps = [
+    "//src/developer/forensics/exceptions:constants",
+    "//src/developer/forensics/exceptions/handler:lib",
+    "//src/developer/forensics/testing:gpretty_printers",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/testing/stubs:system_activity_governor",
+    "//src/developer/forensics/utils:promise_timeout",
+    "//third_party/googletest:gtest",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+executable("stub_exception_handler_exe") {
+  testonly = true
+  sources = [ "stub_exception_handler.cc" ]
+  output_name = "exception_handler"
+  deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/fit",
+    "//src/developer/forensics/exceptions/fidl:fuchsia.exception.internal_cpp",
+  ]
+  output_dir = target_out_dir
+}
+
+resource("enable_jitd_on_startup") {
+  sources = [ "configs/test_enable_jitd_on_startup.json" ]
+  outputs = [ "data/enable_jitd_on_startup.json" ]
+}
+
+resource("filter_jitd_config") {
+  sources = [ "configs/test_filter_jitd_config.json" ]
+  outputs = [ "data/filter_jitd_config.json" ]
+}
+
+fuchsia_component_manifest("config_suspend_disabled") {
+  component_name = "config_suspend_disabled"
+  manifest = "meta/config_suspend_disabled.cml"
+}
+
+fuchsia_component_manifest("exception_broker_config_test_manifest") {
+  testonly = true
+  component_name = "exception_broker_config_test"
+  manifest = "meta/exception_broker_config_test.cml"
+}
+
+fuchsia_test_component("exception_broker_config_test") {
+  cm_label = ":exception_broker_config_test_manifest"
+  deps = [
+    ":enable_jitd_on_startup",
+    ":exception_broker_config_test_exe",
+    ":filter_jitd_config",
+  ]
+}
+
+fuchsia_component_manifest("exception_broker_unittest_manifest") {
+  testonly = true
+  component_name = "exception_broker_unittest"
+  manifest = "meta/exception_broker_unittest.cml"
+}
+
+fuchsia_test_component("exception_broker_unittest") {
+  cm_label = ":exception_broker_unittest_manifest"
+  deps = [
+    ":crasher",
+    ":exception_broker_unittest_exe",
+    ":stub_exception_handler_exe",
+  ]
+}
+
+fuchsia_component_manifest("process_launch_failure_unittest_manifest") {
+  testonly = true
+  component_name = "process_launch_failure_unittest"
+  manifest = "meta/process_launch_failure_unittest.cml"
+}
+
+fuchsia_test_component("process_launch_failure_unittest") {
+  cm_label = ":process_launch_failure_unittest_manifest"
+  deps = [
+    ":crasher",
+    ":process_launch_failure_unittest_exe",
+    ":stub_exception_handler_exe",
+  ]
+}
+
+fuchsia_unittest_component("wake_lease_unittest") {
+  deps = [ ":wake_lease_unittest_exe" ]
+}
+
+fuchsia_test_package("exception-broker-tests") {
+  package_name = "exception-broker-tests-gn"
+  test_components = [
+    ":exception_broker_config_test",
+    ":exception_broker_unittest",
+    ":process_launch_failure_unittest",
+    ":wake_lease_unittest",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "FATAL"
+    }
+  }
 }
