@@ -33,7 +33,10 @@ rustc_library(
     name = "regio",
     srcs = regio_sources,
     edition = "2024",
-    visibility = ["//zircon/kernel:__subpackages__"],
+    visibility = [
+        "//zircon/kernel:__subpackages__",
+        "//zircon/system/ulib/uart:__pkg__",
+    ],
     deps = ["//zircon/system/ulib/mmio-ptr:mmio-ptr-rs"],
 )
 
