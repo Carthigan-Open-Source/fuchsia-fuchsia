@@ -1562,38 +1562,6 @@ func TestProfileDestRelPath(t *testing.T) {
 	}
 }
 
-type fakeDataSinkCopier struct {
-	reconnectCalls int
-	remoteDirs     map[string]struct{}
-}
-
-func (c *fakeDataSinkCopier) GetAllDataSinks(remoteDir string) ([]runtests.DataSink, error) {
-	c.remoteDirs[remoteDir] = struct{}{}
-	return []runtests.DataSink{{Name: "sink", File: filepath.Join("sink_type", "sink")}}, nil
-}
-
-func (c *fakeDataSinkCopier) GetReferences(remoteDir string) (map[string]runtests.DataSinkMap, error) {
-	c.remoteDirs[remoteDir] = struct{}{}
-	return map[string]runtests.DataSinkMap{}, nil
-}
-
-func (*fakeDataSinkCopier) Copy(_ []runtests.DataSinkMap, _ string) (runtests.DataSinkMap, error) {
-	return runtests.DataSinkMap{}, nil
-}
-
-func (*fakeDataSinkCopier) RemoveAll(_ string) error {
-	return nil
-}
-
-func (c *fakeDataSinkCopier) Reconnect() error {
-	c.reconnectCalls++
-	return nil
-}
-
-func (*fakeDataSinkCopier) Close() error {
-	return nil
-}
-
 func TestFFXTester(t *testing.T) {
 	cases := []struct {
 		name                  string

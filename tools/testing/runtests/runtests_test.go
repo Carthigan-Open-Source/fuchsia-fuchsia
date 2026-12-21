@@ -616,3 +616,69 @@ func TestSetLifecycleFromRunError(t *testing.T) {
 		})
 	}
 }
+
+func TestFailureReasonFromMessage(t *testing.T) {
+	if fr := FailureReasonFromMessage(""); fr != nil {
+		t.Errorf("FailureReasonFromMessage(\"\") = %v, want nil", fr)
+	}
+
+	errMsg := "something failed"
+	fr := FailureReasonFromMessage(errMsg)
+	if fr == nil {
+		t.Fatalf("FailureReasonFromMessage(%q) = nil, want non-nil struct", errMsg)
+	}
+	if len(fr.Errors) != 1 || fr.Errors[0] == nil || fr.Errors[0].Message != errMsg {
+		t.Errorf("fr.Errors = %v, want 1 error item with message %q", fr.Errors, errMsg)
+	}
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "lowercase stack backtrace",
+			in:   "thread 'main' panicked at src/lib.rs:10:5:\nassertion failed\nstack backtrace:\n   0: rust_begin_unwind\n   1: core::panicking::panic_fmt",
+			want: "thread 'main' panicked at src/lib.rs:10:5:\nassertion failed",
+		},
+		{
+			name: "capitalized Stack backtrace",
+			in:   "panicked at foo\nStack backtrace:\n   0: frame0\n   1: frame1",
+			want: "panicked at foo",
+		},
+		{
+			name: "indented Stack backtrace without colon",
+			in:   "error occurred\n  Stack backtrace\n   0: frame0",
+			want: "error occurred",
+		},
+		{
+			name: "prose mentioning stack backtrace is preserved",
+			in:   "expected stack backtrace to be empty, got 3 frames",
+			want: "expected stack backtrace to be empty, got 3 frames",
+		},
+		{
+			name: "inline prose after stack backtrace colon is preserved",
+			in:   "Stack backtrace: unavailable",
+			want: "Stack backtrace: unavailable",
+		},
+		{
+			name: "only stack backtrace",
+			in:   "stack backtrace:\n   0: frame0",
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := FailureReasonFromMessage(tc.in)
+			if tc.want == "" {
+				if fr != nil {
+					t.Errorf("FailureReasonFromMessage(%q) = %v, want nil", tc.in, fr)
+				}
+				return
+			}
+			if fr == nil || len(fr.Errors) != 1 || fr.Errors[0] == nil || fr.Errors[0].Message != tc.want {
+				t.Errorf("FailureReasonFromMessage(%q) = %v, want message %q", tc.in, fr, tc.want)
+			}
+		})
+	}
+}

@@ -37,31 +37,23 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   go_library("runtests") {
     sources = [
-      "data_sinks.go",
       "output.go",
       "parser.go",
       "runtests.go",
     ]
     visibility = [ "//*" ]
     deps = [
-      "//third_party/golibs:github.com/pkg/sftp",
-      "//tools/botanist:botanist_lib",
       "//tools/build",
       "//tools/integration/testsharder:metadata",
       "//tools/lib/iomisc",
       "//tools/lib/jsonutil",
-      "//tools/lib/logger",
-      "//tools/lib/osmisc",
-      "//tools/lib/retry",
       "//tools/lib/subprocess",
-      "//tools/net/sshutil",
     ]
   }
 }
 if (is_host) {
   go_test("runtests_tests") {
     sources = [
-      "data_sinks_test.go",
       "parser_test.go",
       "runtests_test.go",
     ]
