@@ -3,22 +3,29 @@
 // found in the LICENSE file.
 
 #include <err.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 #include <linux/perf_event.h>
@@ -1183,21 +1190,61 @@ int TrySoftwareEvent(bool all_tasks, bool exclude_kernel) {
   return TryPerfEventOpen(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, all_tasks, exclude_kernel);
 }
 
-// Starnix does not validate tracepoint IDs, so any ID works there. Other kernels may reject the ID,
-// so only call this on Starnix.
-int TryTracepointEvent(bool all_tasks, bool exclude_kernel) {
-  return TryPerfEventOpen(PERF_TYPE_TRACEPOINT, 1, all_tasks, exclude_kernel);
+std::optional<uint64_t> ReadSchedSwitchTracepointId() {
+  test_helper::ScopedTempDir temp_dir;
+  auto mount =
+      test_helper::ScopedMount::Mount("tracefs", temp_dir.path(), "tracefs", MS_NODEV, nullptr);
+  if (mount.is_error()) {
+    if (mount.error_value() != ENODEV && mount.error_value() != ENOENT) {
+      ADD_FAILURE() << "Failed to mount tracefs: " << strerror(mount.error_value());
+    }
+    return std::nullopt;
+  }
+  const std::string path = temp_dir.path() + "/events/sched/sched_switch/id";
+  fbl::unique_fd fd(open(path.c_str(), O_RDONLY));
+  if (!fd.is_valid()) {
+    if (errno != ENODEV && errno != ENOENT) {
+      ADD_FAILURE() << "Failed to open events/sched/sched_switch/id: " << strerror(errno);
+    }
+    return std::nullopt;
+  }
+  std::string content;
+  if (!files::ReadFileDescriptorToString(fd.get(), &content)) {
+    ADD_FAILURE() << "Failed to read events/sched/sched_switch/id: " << strerror(errno);
+    return std::nullopt;
+  }
+  uint64_t id = 0;
+  const char* begin = content.data();
+  const char* end = begin + content.size();
+  auto [ptr, ec] = std::from_chars(begin, end, id);
+  if (ec != std::errc{} || ptr == begin || id == 0 ||
+      (ptr != end && std::string_view(ptr, end - ptr) != "\n")) {
+    ADD_FAILURE() << "Invalid tracepoint ID: " << content;
+    return std::nullopt;
+  }
+  return id;
 }
 
 // These tests run without SELinux, so they only exercise the `perf_event_paranoid` capability
 // gate. Checks where Starnix deliberately differs from Linux are only run on Starnix.
 class PerfEventParanoidTest : public ::testing::Test {
  protected:
-  void SetUp() override {  // NOLINT(readability-convert-member-functions-to-static)
+  void SetUp() override {
     if (!test_helper::HasSysAdmin()) {
       GTEST_SKIP() << "Need CAP_SYS_ADMIN to change perf_event_paranoid";
     }
+    sched_switch_id_ = ReadSchedSwitchTracepointId();
+    if (test_helper::IsStarnix()) {
+      ASSERT_TRUE(sched_switch_id_.has_value())
+          << "Starnix tracefs must expose events/sched/sched_switch/id";
+    }
   }
+
+  static int TryTracepointEvent(uint64_t tracepoint_id, bool all_tasks, bool exclude_kernel) {
+    return TryPerfEventOpen(PERF_TYPE_TRACEPOINT, tracepoint_id, all_tasks, exclude_kernel);
+  }
+
+  std::optional<uint64_t> sched_switch_id() const { return sched_switch_id_; }
 
   // Runs `action` in a child process that has no capabilities.
   static void RunWithoutCapabilities(fit::function<void()> action) {
@@ -1210,6 +1257,9 @@ class PerfEventParanoidTest : public ::testing::Test {
     });
     EXPECT_TRUE(helper.WaitForChildren());
   }
+
+ private:
+  std::optional<uint64_t> sched_switch_id_;
 };
 
 TEST_F(PerfEventParanoidTest, DefaultIsTwo) {
@@ -1240,13 +1290,14 @@ TEST_F(PerfEventParanoidTest, WriteAndReadBack) {
 TEST_F(PerfEventParanoidTest, MinusOneAllowsEventsWithoutCapabilities) {
   auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(-1);
   ASSERT_THAT(paranoid, SyscallResultIsOk());
-  RunWithoutCapabilities([] {
+  RunWithoutCapabilities([this] {
     for (bool all_tasks : {false, true}) {
       for (bool exclude_kernel : {false, true}) {
         EXPECT_THAT(TrySoftwareEvent(all_tasks, exclude_kernel), SyscallSucceeds())
             << "all_tasks=" << all_tasks << " exclude_kernel=" << exclude_kernel;
-        if (test_helper::IsStarnix()) {
-          EXPECT_THAT(TryTracepointEvent(all_tasks, exclude_kernel), SyscallSucceeds())
+        if (const auto tracepoint_id = sched_switch_id(); tracepoint_id.has_value()) {
+          EXPECT_THAT(TryTracepointEvent(*tracepoint_id, all_tasks, exclude_kernel),
+                      SyscallSucceeds())
               << "all_tasks=" << all_tasks << " exclude_kernel=" << exclude_kernel;
         }
       }
@@ -1257,21 +1308,24 @@ TEST_F(PerfEventParanoidTest, MinusOneAllowsEventsWithoutCapabilities) {
 TEST_F(PerfEventParanoidTest, ZeroRequiresCapabilityForTracepoints) {
   auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(0);
   ASSERT_THAT(paranoid, SyscallResultIsOk());
-  RunWithoutCapabilities([] {
+  RunWithoutCapabilities([this] {
     for (bool all_tasks : {false, true}) {
       for (bool exclude_kernel : {false, true}) {
         EXPECT_THAT(TrySoftwareEvent(all_tasks, exclude_kernel), SyscallSucceeds())
             << "all_tasks=" << all_tasks << " exclude_kernel=" << exclude_kernel;
       }
     }
-    // Linux only requires the capability for raw tracepoint samples at this level.
-    if (test_helper::IsStarnix()) {
-      EXPECT_THAT(TryTracepointEvent(/*all_tasks=*/true, /*exclude_kernel=*/true),
-                  SyscallFailsWithErrno(EACCES));
-      EXPECT_THAT(TryTracepointEvent(/*all_tasks=*/false, /*exclude_kernel=*/false),
-                  SyscallFailsWithErrno(EACCES));
+    if (const auto tracepoint_id = sched_switch_id(); tracepoint_id.has_value()) {
+      // Linux only requires the capability for raw tracepoint samples at this level.
+      if (test_helper::IsStarnix()) {
+        EXPECT_THAT(TryTracepointEvent(*tracepoint_id, /*all_tasks=*/true, /*exclude_kernel=*/true),
+                    SyscallFailsWithErrno(EACCES));
+        EXPECT_THAT(
+            TryTracepointEvent(*tracepoint_id, /*all_tasks=*/false, /*exclude_kernel=*/false),
+            SyscallFailsWithErrno(EACCES));
+      }
       // Tracepoints on the calling task that exclude the kernel never require a capability.
-      EXPECT_THAT(TryTracepointEvent(/*all_tasks=*/false, /*exclude_kernel=*/true),
+      EXPECT_THAT(TryTracepointEvent(*tracepoint_id, /*all_tasks=*/false, /*exclude_kernel=*/true),
                   SyscallSucceeds());
     }
   });
@@ -1299,7 +1353,7 @@ TEST_F(PerfEventParanoidTest, OneRequiresCapabilityForCpuWideEvents) {
 TEST_F(PerfEventParanoidTest, TwoRequiresCapability) {
   auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
   ASSERT_THAT(paranoid, SyscallResultIsOk());
-  RunWithoutCapabilities([] {
+  RunWithoutCapabilities([this] {
     EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/true, /*exclude_kernel=*/false),
                 SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/true, /*exclude_kernel=*/true),
@@ -1311,16 +1365,51 @@ TEST_F(PerfEventParanoidTest, TwoRequiresCapability) {
       // also requires the capability for events on the calling task.
       EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/false, /*exclude_kernel=*/true),
                   SyscallFailsWithErrno(EACCES));
-
-      EXPECT_THAT(TryTracepointEvent(/*all_tasks=*/true, /*exclude_kernel=*/true),
+    }
+    if (const auto tracepoint_id = sched_switch_id(); tracepoint_id.has_value()) {
+      EXPECT_THAT(TryTracepointEvent(*tracepoint_id, /*all_tasks=*/true, /*exclude_kernel=*/true),
                   SyscallFailsWithErrno(EACCES));
-      EXPECT_THAT(TryTracepointEvent(/*all_tasks=*/false, /*exclude_kernel=*/false),
+      EXPECT_THAT(TryTracepointEvent(*tracepoint_id, /*all_tasks=*/false, /*exclude_kernel=*/false),
                   SyscallFailsWithErrno(EACCES));
       // Tracepoints on the calling task that exclude the kernel never require a capability.
-      EXPECT_THAT(TryTracepointEvent(/*all_tasks=*/false, /*exclude_kernel=*/true),
+      EXPECT_THAT(TryTracepointEvent(*tracepoint_id, /*all_tasks=*/false, /*exclude_kernel=*/true),
                   SyscallSucceeds());
     }
   });
+}
+
+TEST_F(PerfEventParanoidTest, InvalidTracepointIdReturnsEinval) {
+  {
+    auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
+    ASSERT_THAT(paranoid, SyscallResultIsOk());
+    for (uint64_t invalid_id : {uint64_t{0}, uint64_t{0x7FFFFFFF}, UINT64_MAX}) {
+      EXPECT_THAT(TryPerfEventOpen(PERF_TYPE_TRACEPOINT, invalid_id, /*all_tasks=*/false,
+                                   /*exclude_kernel=*/false),
+                  SyscallFailsWithErrno(EINVAL))
+          << "invalid_id=" << invalid_id;
+    }
+    RunWithoutCapabilities([] {
+      // At perf_event_paranoid == 2, kernel-including events require a capability before validating
+      // the tracepoint ID.
+      EXPECT_THAT(TryPerfEventOpen(PERF_TYPE_TRACEPOINT, 0x7FFFFFFF, /*all_tasks=*/false,
+                                   /*exclude_kernel=*/false),
+                  SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(TryPerfEventOpen(PERF_TYPE_TRACEPOINT, 0x7FFFFFFF, /*all_tasks=*/true,
+                                   /*exclude_kernel=*/true),
+                  SyscallFailsWithErrno(EINVAL));
+    });
+  }
+  {
+    auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(1);
+    ASSERT_THAT(paranoid, SyscallResultIsOk());
+    RunWithoutCapabilities([] {
+      // Below perf_event_paranoid == 2, kernel-including events do not require a capability before
+      // validating the tracepoint ID.
+      EXPECT_THAT(TryPerfEventOpen(PERF_TYPE_TRACEPOINT, 0x7FFFFFFF, /*all_tasks=*/false,
+                                   /*exclude_kernel=*/false),
+                  SyscallFailsWithErrno(EINVAL));
+    });
+  }
 }
 
 TEST_F(PerfEventParanoidTest, PerfmonOrSysAdminAllowsEvents) {

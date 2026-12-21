@@ -2124,6 +2124,13 @@
             ]
         },
         {
+            "name": "PerfEventTest.InvalidTracepointIdCheckOrder",
+            "audit_expectations": [
+                "avc:  denied  { open } for scontext=test_u:test_r:test_perf_event_no_open_t:s0 tcontext=test_u:test_r:test_perf_event_no_open_t:s0 tclass=perf_event permissive=0",
+                "avc:  denied  { kernel } for scontext=test_u:test_r:test_perf_event_no_kernel_t:s0 tcontext=test_u:test_r:test_perf_event_no_kernel_t:s0 tclass=perf_event permissive=0"
+            ]
+        },
+        {
             "name": "PerfEventTest.MmapInvalidArgumentsCheckOrder",
             "audit_expectations": [
                 "avc:  denied  { read } for scontext=test_u:test_r:test_perf_event_no_read_t:s0 tcontext=test_u:test_r:test_perf_event_no_read_t:s0 tclass=perf_event permissive=0"
