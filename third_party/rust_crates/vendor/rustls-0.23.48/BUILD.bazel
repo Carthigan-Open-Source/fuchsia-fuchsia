@@ -23,7 +23,7 @@ package_info(
     name = "package_info",
     package_name = "rustls",
     package_url = "https://github.com/rustls/rustls",
-    package_version = "0.23.47",
+    package_version = "0.23.48",
 )
 
 license(
@@ -84,7 +84,7 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.23.47",
+    version = "0.23.48",
     deps = [
         ":build_script_build",
         "//third_party/rust_crates/forks/zeroize",
@@ -153,7 +153,7 @@ cargo_build_script(
         "noclippy",
         "norustfmt",
     ],
-    version = "0.23.47",
+    version = "0.23.48",
     visibility = ["//visibility:private"],
 )
 
