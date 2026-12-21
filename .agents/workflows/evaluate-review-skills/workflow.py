@@ -165,11 +165,32 @@ def entry_matches(entry, path, project):
 
 def skill_file(skill, skill_root):
     """Resolves a config `skills` value against its config repository root."""
-    if skill.endswith("/SKILL.md"):
-        return os.path.join(skill_root, skill)
-    if "/" in skill:
-        return os.path.join(skill_root, skill, "SKILL.md")
-    return os.path.join(skill_root, ".agents", "skills", skill, "SKILL.md")
+    ref = skill.strip()
+    explicit_relative = ref.startswith("./")
+    while ref.startswith("./"):
+        ref = ref[2:].lstrip("/")
+    ref = ref.rstrip("/")
+    if not ref or ref == ".":
+        raise ValueError(f"empty skill reference: {skill!r}")
+    if os.path.isabs(ref) or ref.startswith("/") or ".." in ref.split("/"):
+        raise ValueError(f"skill path escapes repo root: {skill!r}")
+    norm_root = os.path.abspath(skill_root)
+    if ref.endswith("/SKILL.md") or (explicit_relative and ref == "SKILL.md"):
+        candidate = os.path.normpath(os.path.join(norm_root, ref))
+    elif "/" in ref or explicit_relative:
+        candidate = os.path.normpath(os.path.join(norm_root, ref, "SKILL.md"))
+    else:
+        candidate = os.path.normpath(
+            os.path.join(norm_root, ".agents", "skills", ref, "SKILL.md")
+        )
+    real_root = os.path.realpath(norm_root)
+    real_candidate = os.path.realpath(candidate)
+    if (
+        os.path.commonpath([norm_root, candidate]) != norm_root
+        or os.path.commonpath([real_root, real_candidate]) != real_root
+    ):
+        raise ValueError(f"skill path escapes repo root: {skill!r}")
+    return candidate
 
 
 def canonical_skill_ref(skill_dir):
@@ -326,7 +347,7 @@ def discover_candidates(
         for skill_rel in skill_rels:
             skill_dir = os.path.dirname(skill_rel)
             skill_name = os.path.basename(skill_dir)
-            skill_abs = os.path.normpath(os.path.join(repo_root, skill_rel))
+            skill_abs = os.path.abspath(os.path.join(repo_root, skill_rel))
             existing_entries = entries_by_skill_abs.get(skill_abs, [])
             if only_unregistered and existing_entries:
                 continue
@@ -401,16 +422,22 @@ def validate_proposed_entry(
         errors.append("Entry must list at least one skill in `skills`.")
     owning_file_set = set(repo_files.get(owning_repo, []))
     for skill_ref in skills:
-        if config_file == FUCHSIA_CONFIG_LABEL and skill_ref.startswith(
+        try:
+            resolved_abs = os.path.normpath(skill_file(skill_ref, skill_root))
+        except ValueError as err:
+            errors.append(str(err))
+            continue
+        rel_to_owner = os.path.relpath(
+            resolved_abs, os.path.abspath(skill_root)
+        )
+        if config_file == FUCHSIA_CONFIG_LABEL and rel_to_owner.startswith(
             "vendor/"
         ):
             errors.append(
-                f"fuchsia.git config cannot reference vendor skill {skill_ref!r};"
-                f" move entry to {VENDOR_CONFIG_LABEL}."
+                "fuchsia.git config cannot reference vendor skill"
+                f" {skill_ref!r}; move entry to {VENDOR_CONFIG_LABEL}."
             )
             continue
-        resolved_abs = os.path.normpath(skill_file(skill_ref, skill_root))
-        rel_to_owner = os.path.relpath(resolved_abs, skill_root)
         if (
             not os.path.isfile(resolved_abs)
             and rel_to_owner not in owning_file_set

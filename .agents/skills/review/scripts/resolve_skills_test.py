@@ -1479,6 +1479,91 @@ configs: {
             ],
         )
 
+    def test_skill_file_normalizes_trailing_slashes(self):
+        self.assertEqual(
+            resolve_skills.skill_file("foo/", ROOT),
+            "/repo/.agents/skills/foo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("  ./foo/  ", ROOT),
+            "/repo/foo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file(".//foo", ROOT),
+            "/repo/foo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("./src/devices/skills/foo/", ROOT),
+            "/repo/src/devices/skills/foo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("./docs/skills/x/SKILL.md/", ROOT),
+            "/repo/docs/skills/x/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("./SKILL.md", ROOT),
+            "/repo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("SKILL.md", ROOT),
+            "/repo/.agents/skills/SKILL.md/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("foo..bar", ROOT),
+            "/repo/.agents/skills/foo..bar/SKILL.md",
+        )
+
+    def test_skill_file_rejects_empty_and_escaping_paths(self):
+        for bad in (
+            "",
+            "   ",
+            ".",
+            "./",
+            "/",
+            "..",
+            "../outside",
+            "a/../b",
+            "a/../../outside",
+            "/etc/passwd",
+        ):
+            with self.subTest(skill=bad):
+                with self.assertRaises(ValueError):
+                    resolve_skills.skill_file(bad, ROOT)
+
+        with tempfile.TemporaryDirectory() as outer:
+            repo = os.path.join(outer, "repo")
+            outside = os.path.join(outer, "outside")
+            sibling = os.path.join(outer, "repo-outside")
+            skills_dir = os.path.join(repo, ".agents", "skills")
+            in_repo_target = os.path.join(
+                repo,
+                "build",
+                "bazel",
+                ".agents",
+                "skills",
+                "fuchsia-bazel-guidelines",
+            )
+            os.makedirs(skills_dir)
+            os.makedirs(outside)
+            os.makedirs(sibling)
+            os.makedirs(in_repo_target)
+            os.symlink(outside, os.path.join(skills_dir, "escape"))
+            os.symlink(sibling, os.path.join(skills_dir, "sibling-escape"))
+            os.symlink(
+                in_repo_target,
+                os.path.join(skills_dir, "fuchsia-bazel-guidelines"),
+            )
+            with self.assertRaises(ValueError):
+                resolve_skills.skill_file("escape", repo)
+            with self.assertRaises(ValueError):
+                resolve_skills.skill_file("sibling-escape", repo)
+            self.assertEqual(
+                resolve_skills.skill_file("fuchsia-bazel-guidelines", repo),
+                os.path.join(
+                    skills_dir, "fuchsia-bazel-guidelines", "SKILL.md"
+                ),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

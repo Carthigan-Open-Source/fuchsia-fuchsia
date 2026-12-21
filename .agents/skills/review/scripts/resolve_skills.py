@@ -12,9 +12,10 @@ reviews load the same Fuchsia skills as the hosted agent:
     a `path_regex` value (RE2 full match; any path if omitted), and no
     `exclude_filters` block matches it the same way. An empty filter block
     (neither `project` nor `path_regex`) matches nothing.
-  * A skill without "/" resolves to `.agents/skills/<name>/SKILL.md`; a skill
-    with "/" resolves to `<repo root>/<skill>/SKILL.md`, or to
-    `<repo root>/<skill>` if it already ends in `/SKILL.md`.
+  * Trailing slashes are stripped; a bare skill name without "/" resolves to
+    `.agents/skills/<name>/SKILL.md`, while a skill with "/" (or leading `./`)
+    resolves to `<repo root>/<skill>/SKILL.md`, or to `<repo root>/<skill>` if
+    it already names `SKILL.md`.
   * Entries without skills (e.g. the default `use_default_subagents` entry) or
     on-demand entries with `automatic: false` add nothing here; the review
     skill's `general` task and explicit `deep`/`simplify` modes cover those.
@@ -183,12 +184,33 @@ def entry_matches(entry, path, project):
 
 
 def skill_file(skill, repo_root):
-    if skill.endswith("/SKILL.md"):
+    ref = skill.strip()
+    explicit_relative = ref.startswith("./")
+    while ref.startswith("./"):
+        ref = ref[2:].lstrip("/")
+    ref = ref.rstrip("/")
+    if not ref or ref == ".":
+        raise ValueError(f"empty skill reference: {skill!r}")
+    if os.path.isabs(ref) or ref.startswith("/") or ".." in ref.split("/"):
+        raise ValueError(f"skill path escapes repo root: {skill!r}")
+    norm_root = os.path.abspath(repo_root)
+    if ref.endswith("/SKILL.md") or (explicit_relative and ref == "SKILL.md"):
         # Already names the file; don't append another SKILL.md.
-        return os.path.join(repo_root, skill)
-    if "/" in skill:
-        return os.path.join(repo_root, skill, "SKILL.md")
-    return os.path.join(repo_root, ".agents", "skills", skill, "SKILL.md")
+        candidate = os.path.normpath(os.path.join(norm_root, ref))
+    elif "/" in ref or explicit_relative:
+        candidate = os.path.normpath(os.path.join(norm_root, ref, "SKILL.md"))
+    else:
+        candidate = os.path.normpath(
+            os.path.join(norm_root, ".agents", "skills", ref, "SKILL.md")
+        )
+    real_root = os.path.realpath(norm_root)
+    real_candidate = os.path.realpath(candidate)
+    if (
+        os.path.commonpath([norm_root, candidate]) != norm_root
+        or os.path.commonpath([real_root, real_candidate]) != real_root
+    ):
+        raise ValueError(f"skill path escapes repo root: {skill!r}")
+    return candidate
 
 
 def resolve(config_text, files, repo_root, project="fuchsia", extra_configs=()):
