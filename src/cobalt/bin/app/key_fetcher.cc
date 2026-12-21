@@ -147,6 +147,11 @@ KeyFetcher::KeyFetcher(async_dispatcher_t* dispatcher, std::unique_ptr<lib::HTTP
 
 KeyFetcher::~KeyFetcher() { scheduled_task_.Cancel(); }
 
+void KeyFetcher::AddStatusObserver(StatusObserver observer) {
+  FX_CHECK(observer != nullptr);
+  status_observers_.push_back(std::move(observer));
+}
+
 bool KeyFetcher::IsOlderThanActiveKeys(const util::ParsedKeyset& keyset) const {
   return (shuffler_maker_->IsInitialized() &&
           keyset.shuffler_key().key_index() < shuffler_maker_->key_index()) ||
@@ -311,9 +316,8 @@ void KeyFetcher::RunScheduledFetch() {
     ++consecutive_fetch_failures_;
     next_delay = retry_backoff_.GetNext();
   }
-  if (status_observer_) {
-    status_observer_(last_fetch_status_, consecutive_fetch_failures_,
-                     last_fetch_attempt_time_secs_);
+  for (const StatusObserver& observer : status_observers_) {
+    observer(last_fetch_status_, consecutive_fetch_failures_, last_fetch_attempt_time_secs_);
   }
   target_boot_deadline_ = now_boot + next_delay;
   ScheduleNextPoll(std::min(next_delay, schedule_options_.poll_interval));
