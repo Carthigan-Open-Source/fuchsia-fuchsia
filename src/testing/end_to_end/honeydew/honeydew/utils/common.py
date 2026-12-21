@@ -76,7 +76,7 @@ def _retry_condition(end_time: float | None = None) -> bool:
     if end_time is None:
         return True
 
-    return time.time() < end_time
+    return time.monotonic() < end_time
 
 
 @decorators.liveness_check
@@ -104,7 +104,7 @@ async def wait_for_state(
     end_time: float | None = None
 
     if timeout:
-        start_time: float = time.time()
+        start_time: float = time.monotonic()
         end_time = start_time + timeout
 
         message = (
@@ -114,6 +114,7 @@ async def wait_for_state(
 
     _LOGGER.info(message)
 
+    last_err: Exception | None = None
     while _retry_condition(end_time):
         _LOGGER.debug("calling %s", state_fn.__qualname__)
         try:
@@ -126,6 +127,7 @@ async def wait_for_state(
             )
             if current_state == expected_state:
                 return
+            last_err = None
         except errors.non_retriable_errors():
             # Test framework signals (e.g. Mobly's `TestAbortAll` on test
             # timeout) must stop the test, so propagate them instead of
@@ -134,12 +136,15 @@ async def wait_for_state(
         except Exception as err:  # pylint: disable=broad-except
             # `state_fn()` raised an exception. Retry again
             _LOGGER.debug(err)
+            last_err = err
         await asyncio.sleep(wait_time)
     else:
         message = f"{state_fn.__qualname__} didn't return {expected_state}"
         if timeout:
             message += f" in {timeout} sec"
-        raise errors.HoneydewTimeoutError(message)
+        # Chain the error from the last attempt (if it raised) so it shows up
+        # as `__cause__` in logs and tracebacks.
+        raise errors.HoneydewTimeoutError(message) from last_err
 
 
 @decorators.liveness_check
@@ -167,7 +172,7 @@ def wait_for_state_sync(
     end_time: float | None = None
 
     if timeout:
-        start_time: float = time.time()
+        start_time: float = time.monotonic()
         end_time = start_time + timeout
 
         message = (
@@ -177,6 +182,7 @@ def wait_for_state_sync(
 
     _LOGGER.info(message)
 
+    last_err: Exception | None = None
     while _retry_condition(end_time):
         _LOGGER.debug("calling %s", state_fn.__qualname__)
         try:
@@ -186,6 +192,7 @@ def wait_for_state_sync(
             )
             if current_state == expected_state:
                 return
+            last_err = None
         except errors.non_retriable_errors():
             # Test framework signals (e.g. Mobly's `TestAbortAll` on test
             # timeout) must stop the test, so propagate them instead of
@@ -194,12 +201,15 @@ def wait_for_state_sync(
         except Exception as err:  # pylint: disable=broad-except
             # `state_fn()` raised an exception. Retry again
             _LOGGER.debug(err)
+            last_err = err
         time.sleep(wait_time)
     else:
         message = f"{state_fn.__qualname__} didn't return {expected_state}"
         if timeout:
             message += f" in {timeout} sec"
-        raise errors.HoneydewTimeoutError(message)
+        # Chain the error from the last attempt (if it raised) so it shows up
+        # as `__cause__` in logs and tracebacks.
+        raise errors.HoneydewTimeoutError(message) from last_err
 
 
 @decorators.liveness_check
@@ -227,7 +237,7 @@ async def retry(
     end_time: float | None = None
 
     if timeout:
-        start_time: float = time.time()
+        start_time: float = time.monotonic()
         end_time = start_time + timeout
 
         message = (
@@ -237,6 +247,7 @@ async def retry(
 
     _LOGGER.info(message)
 
+    last_err: Exception | None = None
     while _retry_condition(end_time):
         _LOGGER.debug("calling %s", fn.__qualname__)
         try:
@@ -254,6 +265,7 @@ async def retry(
             raise
         except Exception as err:  # pylint: disable=broad-except
             # `fn()` raised an exception. Retry again
+            last_err = err
             _LOGGER.warning(
                 "%s failed with error: %s. Retry again in %s sec",
                 fn.__qualname__,
@@ -264,7 +276,7 @@ async def retry(
     else:
         raise errors.HoneydewTimeoutError(
             f"{fn.__qualname__} didn't succeed in {timeout} sec"
-        )
+        ) from last_err
 
 
 def read_from_dict(
