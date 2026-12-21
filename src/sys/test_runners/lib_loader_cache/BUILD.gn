@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_fuchsia_package.gni")
-import("//build/components.gni")
 
 bazel_fuchsia_package("lib_loader_runner_cache") {
   bazel_config = "fuchsia_platform"
@@ -11,18 +10,6 @@ bazel_fuchsia_package("lib_loader_runner_cache") {
     ":*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
-  ]
-}
-
-# Kept in GN because bazel2gn does not convert fx_unittest_package() targets
-# with resources.
-fuchsia_unittest_package("lib_loader_runner_cache_unit_tests") {
-  package_name = "lib_loader_runner_cache_unit_tests-gn"
-  component_name = "lib_loader_runner_cache_unit_tests"
-  deps = [
-    ":bin_test",
-    "//src/sys/lib/library_loader:config_test_bar_baz",
-    "//src/sys/lib/library_loader:config_test_foo",
   ]
 }
 
@@ -125,4 +112,14 @@ fuchsia_component("lib_loader_runner_cache_cmp") {
     "//src/sys/test_runners/*",
   ]
   deps = [ ":bin" ]
+}
+
+fuchsia_unittest_package("lib_loader_runner_cache_unit_tests") {
+  package_name = "lib_loader_runner_cache_unit_tests-gn"
+  component_name = "lib_loader_runner_cache_unit_tests"
+  deps = [
+    ":bin_test",
+    "//src/sys/lib/library_loader:config_test_bar_baz",
+    "//src/sys/lib/library_loader:config_test_foo",
+  ]
 }
