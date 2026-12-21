@@ -138,6 +138,12 @@ driver_component(
     name = "msd_arm_test",
     testonly = True,
     dml = ":msd-arm-mali-test-dml",
+    visibility = [
+        "//src/graphics/bundles:__pkg__",
+        "//src/graphics/drivers/msd-arm-mali/tests/integration:__pkg__",
+        "//src/graphics/magma/tests:__pkg__",
+        "//src/power/testing/system-integration/msd-arm-mali:__pkg__",
+    ],
     deps = [
         ":msd_arm_bind",
         ":msd_arm_test-driver",
