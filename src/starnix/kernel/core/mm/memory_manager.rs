@@ -4702,8 +4702,15 @@ impl MemoryManagerState {
             return Ok(brk.current);
         }
 
-        let old_end = brk.current.round_up(*PAGE_SIZE).unwrap();
-        let new_end = addr.round_up(*PAGE_SIZE).unwrap();
+        let Ok(old_end) = brk.current.round_up(*PAGE_SIZE) else {
+            return Ok(brk.current);
+        };
+        let Ok(new_end) = addr.round_up(*PAGE_SIZE) else {
+            return Ok(brk.current);
+        };
+        if new_end > mm.maximum_valid_user_address {
+            return Ok(brk.current);
+        }
 
         match new_end.cmp(&old_end) {
             std::cmp::Ordering::Less => {
@@ -6569,9 +6576,25 @@ impl MemoryManager {
     }
 
     pub fn initialize_brk_origin(&self, executable_end: UserAddress) -> Result<(), Errno> {
-        self.state.write().brk_origin = executable_end
-            .checked_add(generate_random_offset_for_aslr())
-            .ok_or_else(|| errno!(EINVAL))?;
+        self.initialize_brk_origin_with_aslr(executable_end, generate_random_offset_for_aslr())
+    }
+
+    fn initialize_brk_origin_with_aslr(
+        &self,
+        executable_end: UserAddress,
+        aslr_offset: usize,
+    ) -> Result<(), Errno> {
+        if executable_end >= self.maximum_valid_user_address {
+            return error!(ENOMEM);
+        }
+        let max_offset = round_down_to_system_page_size(
+            (self.maximum_valid_user_address - executable_end).saturating_sub(1),
+        )?;
+        let clamped_offset = std::cmp::min(aslr_offset, max_offset);
+        let brk_origin =
+            executable_end.checked_add(clamped_offset).ok_or_else(|| errno!(ENOMEM))?;
+        debug_assert!(brk_origin < self.maximum_valid_user_address);
+        self.state.write().brk_origin = brk_origin;
         Ok(())
     }
 
@@ -8233,7 +8256,7 @@ mod tests {
     use starnix_uapi::user_address::{UserCString, UserRef};
     use starnix_uapi::{
         MAP_ANONYMOUS, MAP_FIXED, MAP_GROWSDOWN, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE,
-        PROT_READ, PROT_WRITE,
+        PROT_READ, PROT_WRITE, rlimit,
     };
     use test_case::test_case;
     use zerocopy::{FromBytes, Immutable, KnownLayout};
@@ -8548,6 +8571,142 @@ mod tests {
                 .expect("failed to drastically shrink brk to zero");
             assert_eq!(addr5, base_addr);
             assert_eq!(get_range(base_addr), None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_initialize_brk_origin_bounds() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let initial_brk_origin = mm.state.read().brk_origin;
+
+            // Executable end at or beyond the user address space limit must be rejected without
+            // modifying `brk_origin`.
+            assert_eq!(mm.initialize_brk_origin(mm.maximum_valid_user_address), error!(ENOMEM));
+            assert_eq!(mm.state.read().brk_origin, initial_brk_origin);
+            assert_eq!(
+                mm.initialize_brk_origin(UserAddress::from(0xffffff00_0000_0000)),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                mm.initialize_brk_origin(UserAddress::from(u64::MAX - 0x7ff)),
+                error!(ENOMEM)
+            );
+
+            // An executable end inside user space with an ASLR offset that would reach or exceed
+            // `maximum_valid_user_address` clamps the offset to the remaining page-aligned space.
+            let last_user_page = (mm.maximum_valid_user_address - *PAGE_SIZE).unwrap();
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(last_user_page, *PAGE_SIZE as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+            assert_eq!(mm.initialize_brk_origin_with_aslr(last_user_page, usize::MAX), Ok(()));
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+
+            let two_pages_below = (mm.maximum_valid_user_address - (*PAGE_SIZE * 2)).unwrap();
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(two_pages_below, (*PAGE_SIZE * 5) as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(two_pages_below, *PAGE_SIZE as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+
+            // `0` succeeds for ELFs with no `PT_LOAD` segments.
+            assert_eq!(mm.initialize_brk_origin(UserAddress::NULL), Ok(()));
+            assert!(mm.state.read().brk_origin < mm.maximum_valid_user_address);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_brk_top_page_overflow_does_not_panic() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            // Lower RLIMIT_DATA so `brk.base + rlimit_data` stays within `u64` in the top page
+            // and reaches page-rounding logic in `set_brk`.
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::DATA, rlimit { rlim_cur: 0x400, rlim_max: 0x400 });
+
+            // Unaligned `brk_origin` in the top page: `brk.current.round_up(*PAGE_SIZE)` fails.
+            let top_page_unaligned = UserAddress::from(u64::MAX - 0x7ff);
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = top_page_unaligned;
+            }
+            let requested = UserAddress::from(u64::MAX - 0x5ff);
+            assert_eq!(mm.set_brk(&current_task, requested), Ok(top_page_unaligned));
+
+            // Page-aligned `brk_origin` at the start of the top page: `brk.current.round_up`
+            // succeeds while `addr.round_up(*PAGE_SIZE)` fails.
+            let top_page_start = UserAddress::from(u64::MAX - (*PAGE_SIZE - 1));
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = top_page_start;
+            }
+            let requested_in_top_page = UserAddress::from(top_page_start.ptr() as u64 + 0x100);
+            assert_eq!(mm.set_brk(&current_task, requested_in_top_page), Ok(top_page_start));
+
+            // Out-of-user-space `brk_origin` below the top page must not advance `brk.current`
+            // even when `old_end == new_end`.
+            let non_canonical = UserAddress::from(0xffffff00_0000_0001);
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = non_canonical;
+            }
+            let requested_non_canonical = UserAddress::from(0xffffff00_0000_0100);
+            assert_eq!(mm.set_brk(&current_task, requested_non_canonical), Ok(non_canonical));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_brk_user_address_upper_bound() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let last_user_page = (mm.maximum_valid_user_address - *PAGE_SIZE).unwrap();
+            assert_eq!(mm.initialize_brk_origin_with_aslr(last_user_page, 0), Ok(()));
+            mm.state.write().brk = None;
+
+            // Ensure RLIMIT_DATA permits requests past `maximum_valid_user_address` so the
+            // rejection below is enforced by the user-space upper bound.
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::DATA, rlimit { rlim_cur: *PAGE_SIZE * 4, rlim_max: *PAGE_SIZE * 4 });
+
+            // Attempting to grow past `maximum_valid_user_address` from a valid origin is
+            // rejected without advancing `brk.current`.
+            let past_max = (mm.maximum_valid_user_address + 1u64).unwrap();
+            assert_eq!(mm.set_brk(&current_task, past_max), Ok(last_user_page));
+            assert_eq!(mm.set_brk(&current_task, UserAddress::NULL), Ok(last_user_page));
+
+            // Growing up to `maximum_valid_user_address` succeeds and maps the final user page.
+            assert_eq!(
+                mm.set_brk(&current_task, mm.maximum_valid_user_address),
+                Ok(mm.maximum_valid_user_address)
+            );
+            assert!(mm.state.read().mappings.get(last_user_page).is_some());
+
+            // Growing further past `maximum_valid_user_address` is rejected without advancing
+            // `brk.current`.
+            assert_eq!(mm.set_brk(&current_task, past_max), Ok(mm.maximum_valid_user_address));
+            assert_eq!(
+                mm.set_brk(&current_task, UserAddress::NULL),
+                Ok(mm.maximum_valid_user_address)
+            );
         })
         .await;
     }

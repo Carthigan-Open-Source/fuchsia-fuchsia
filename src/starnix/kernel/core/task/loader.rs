@@ -292,6 +292,41 @@ fn parse_elf_headers(
     Ok(headers)
 }
 
+/// Validates `PT_LOAD` segment arithmetic and address bounds before calling into
+/// `process_builder::elf_load`, whose helpers perform unchecked page-rounding and offset
+/// arithmetic and skip mapping zero-sized segments without validating their virtual addresses.
+fn validate_elf_load_segments(
+    headers: &elf_parse::Elf64Headers,
+    elf_type: elf_parse::ElfType,
+    mm: &MemoryManager,
+) -> Result<(), Errno> {
+    let page_size = *PAGE_SIZE as usize;
+    for hdr in headers.program_headers_with_type(elf_parse::SegmentType::Load) {
+        let memsz = usize::try_from(hdr.memsz).map_err(|_| errno!(ENOMEM))?;
+        let seg_end = hdr.vaddr.checked_add(memsz).ok_or_else(|| errno!(ENOMEM))?;
+        let page_aligned_end = round_up_to_system_page_size(seg_end).map_err(|_| errno!(ENOMEM))?;
+
+        let page_offset = hdr.offset % page_size;
+        if hdr.vaddr < page_offset {
+            return error!(EINVAL);
+        }
+        // `elf_parse` enforces `filesz <= memsz`, and `hdr.vaddr >= page_offset` implies
+        // `filesz + page_offset <= memsz + page_offset <= vaddr + memsz == seg_end`, so
+        // `map_elf_segments`'s page-rounding arithmetic cannot overflow once `page_aligned_end`
+        // succeeds.
+
+        if elf_type == elf_parse::ElfType::Executable {
+            if UserAddress::from_ptr(hdr.vaddr - page_offset) < mm.base_addr
+                || UserAddress::from_ptr(hdr.vaddr) >= mm.maximum_valid_user_address
+                || UserAddress::from_ptr(page_aligned_end) > mm.maximum_valid_user_address
+            {
+                return error!(ENOMEM);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_elf(
     current_task: &CurrentTask,
     elf_file: Arc<FileMapping>,
@@ -307,10 +342,18 @@ fn load_elf(
         MappingOptions::ELF_BINARY,
     )?;
     let vmo = elf_memory.as_vmo().ok_or_else(|| errno!(EINVAL))?;
+    let elf_type = match headers.file_header().elf_type() {
+        Ok(elf_type @ (elf_parse::ElfType::SharedObject | elf_parse::ElfType::Executable)) => {
+            elf_type
+        }
+        _ => return error!(EINVAL),
+    };
+    validate_elf_load_segments(&headers, elf_type, mm)?;
+
     let elf_info = elf_load::loaded_elf_info(&headers);
-    let length = elf_info.high - elf_info.low;
-    let file_base = match headers.file_header().elf_type() {
-        Ok(elf_parse::ElfType::SharedObject) => {
+    let length = elf_info.high.checked_sub(elf_info.low).ok_or_else(|| errno!(ENOMEM))?;
+    let file_base = match elf_type {
+        elf_parse::ElfType::SharedObject => {
             match usage {
                 // Location of main position-independent executable is subject to ASLR
                 LoadElfUsage::MainElf => mm.get_random_base_for_executable(length)?.ptr(),
@@ -323,8 +366,10 @@ fn load_elf(
                     .ptr(),
             }
         }
-        Ok(elf_parse::ElfType::Executable) => elf_info.low,
-        _ => return error!(EINVAL),
+        elf_parse::ElfType::Executable => elf_info.low,
+        elf_parse::ElfType::Unknown
+        | elf_parse::ElfType::Relocatable
+        | elf_parse::ElfType::Core => unreachable!(),
     };
     let vaddr_bias = file_base.wrapping_sub(elf_info.low);
     let mapper = Mapper { file: elf_file, mm: mm.clone(), elf_memory: elf_memory.clone() };
@@ -816,6 +861,7 @@ mod tests {
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::user_address::{UserCString, UserRef};
     use std::mem::MaybeUninit;
+    use zerocopy::IntoBytes;
 
     const TEST_STACK_ADDR: UserAddress = UserAddress::const_from(0x3000_0000);
 
@@ -1159,5 +1205,253 @@ mod tests {
             parse_interpreter_line(b"#!\t/bin/bash \t-l\n"),
             Ok(vec![CString::new("/bin/bash").unwrap(), CString::new("-l").unwrap(),])
         );
+    }
+
+    fn build_test_elf(
+        elf_type: elf_parse::ElfType,
+        phdrs: &[elf_parse::Elf64ProgramHeader],
+    ) -> Vec<u8> {
+        let page_size = *PAGE_SIZE as usize;
+        let ehdr = elf_parse::Elf64FileHeader {
+            ident: elf_parse::ElfIdent {
+                magic: elf_parse::ELF_MAGIC,
+                class: elf_parse::ElfClass::Elf64 as u8,
+                data: elf_parse::NATIVE_ENCODING as u8,
+                version: elf_parse::ElfVersion::Current as u8,
+                osabi: 0,
+                abiversion: 0,
+                pad: [0; 7],
+            },
+            elf_type: elf_type as u16,
+            machine: elf_parse::CURRENT_ARCH as u16,
+            version: elf_parse::ElfVersion::Current as u32,
+            entry: 0,
+            phoff: size_of::<elf_parse::Elf64FileHeader>(),
+            shoff: 0,
+            flags: 0,
+            ehsize: size_of::<elf_parse::Elf64FileHeader>() as u16,
+            phentsize: size_of::<elf_parse::Elf64ProgramHeader>() as u16,
+            phnum: phdrs.len() as u16,
+            shentsize: 0,
+            shnum: 0,
+            shstrndx: 0,
+        };
+        let mut bytes = vec![0u8; page_size];
+        bytes[..size_of::<elf_parse::Elf64FileHeader>()].copy_from_slice(ehdr.as_bytes());
+        let mut offset = size_of::<elf_parse::Elf64FileHeader>();
+        for phdr in phdrs {
+            let end = offset + size_of::<elf_parse::Elf64ProgramHeader>();
+            bytes[offset..end].copy_from_slice(phdr.as_bytes());
+            offset = end;
+        }
+        bytes
+    }
+
+    fn exec_memfd_elf(current_task: &mut CurrentTask, elf_bytes: &[u8]) -> Result<(), Errno> {
+        let elf_ro = {
+            let rw =
+                new_memfd(current_task, b"test_elf".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            let mut data = VecInputBuffer::new(elf_bytes);
+            rw.write(current_task, &mut data).expect("write test elf");
+            rw.name.open(current_task, OpenFlags::RDONLY).expect("reopen test elf read-only")
+        };
+        current_task.trigger_delayed_releaser();
+
+        let fd = current_task.add_file(elf_ro, FdFlags::empty()).expect("add test elf fd");
+        let executable = current_task
+            .open_file_for_exec(fd, "".into(), OpenFlags::empty())
+            .expect("open test elf for exec");
+        let path = CString::new("/tmp/test_elf").unwrap();
+        current_task.exec(executable, path.clone(), vec![path], vec![])
+    }
+
+    fn test_load_phdr(
+        vaddr: usize,
+        offset: usize,
+        filesz: u64,
+        memsz: u64,
+        flags: elf_parse::SegmentFlags,
+        align: u64,
+    ) -> elf_parse::Elf64ProgramHeader {
+        elf_parse::Elf64ProgramHeader {
+            segment_type: elf_parse::SegmentType::Load as u32,
+            flags: flags.bits(),
+            offset,
+            vaddr,
+            paddr: vaddr,
+            filesz,
+            memsz,
+            align,
+        }
+    }
+
+    fn test_code_phdr(vaddr: usize, page_size: u64) -> elf_parse::Elf64ProgramHeader {
+        test_load_phdr(
+            vaddr,
+            0,
+            page_size,
+            page_size,
+            elf_parse::SegmentFlags::READ | elf_parse::SegmentFlags::EXECUTE,
+            page_size,
+        )
+    }
+
+    fn test_zero_load_phdr(
+        vaddr: usize,
+        offset: usize,
+        align: u64,
+    ) -> elf_parse::Elf64ProgramHeader {
+        test_load_phdr(vaddr, offset, 0, 0, elf_parse::SegmentFlags::READ, align)
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_exec_rejects_high_zero_sized_pt_load() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let phdrs = [
+                test_code_phdr(0x400000, page_size),
+                test_zero_load_phdr(0xffffff00_0000_0000, 0, page_size),
+            ];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::Executable, &phdrs);
+            assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(ENOMEM));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_exec_rejects_top_page_zero_sized_pt_load() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let phdrs = [
+                test_code_phdr(0x400000, page_size),
+                test_zero_load_phdr(0xffffffff_fffff800, 0, 0),
+            ];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::Executable, &phdrs);
+            assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(ENOMEM));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_dyn_rejects_top_page_zero_sized_pt_load() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let phdrs =
+                [test_code_phdr(0, page_size), test_zero_load_phdr(0xffffffff_fffff800, 0, 0)];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::SharedObject, &phdrs);
+            assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(ENOMEM));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_exec_no_load_segments_succeeds() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let phdrs = [elf_parse::Elf64ProgramHeader {
+                segment_type: elf_parse::SegmentType::Unused as u32,
+                ..Default::default()
+            }];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::Executable, &phdrs);
+            exec_memfd_elf(current_task, &elf_bytes)
+                .expect("ET_EXEC with only PT_NULL should succeed");
+            let mm = current_task.mm().unwrap();
+            assert!(mm.state.read().brk_origin < mm.maximum_valid_user_address);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_rejects_vaddr_below_page_offset() {
+        let phdrs = [test_zero_load_phdr(0, 1, 0)];
+        for elf_type in [elf_parse::ElfType::Executable, elf_parse::ElfType::SharedObject] {
+            let elf_bytes = build_test_elf(elf_type, &phdrs);
+            spawn_kernel_and_run_with_pkgfs(async move |current_task| {
+                assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(EINVAL));
+            })
+            .await;
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_exec_rejects_zero_sized_pt_load_below_base_addr() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let below_base = (current_task.mm().unwrap().base_addr - page_size).unwrap().ptr();
+            let phdrs = [
+                test_zero_load_phdr(below_base, 0, page_size),
+                test_code_phdr(0x400000, page_size),
+            ];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::Executable, &phdrs);
+            assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(ENOMEM));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_exec_rejects_zero_sized_pt_load_at_max_user_addr() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let max_user_addr = current_task.mm().unwrap().maximum_valid_user_address.ptr();
+            let phdrs = [
+                test_code_phdr(0x400000, page_size),
+                test_zero_load_phdr(max_user_addr, 0, page_size),
+            ];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::Executable, &phdrs);
+            assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(ENOMEM));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_exec_rejects_pt_load_end_past_max_user_addr() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let half_page = (page_size / 2) as usize;
+            let max_user_addr = current_task.mm().unwrap().maximum_valid_user_address.ptr();
+            let phdrs = [
+                test_code_phdr(0x400000, page_size),
+                test_load_phdr(
+                    max_user_addr - half_page,
+                    half_page,
+                    0,
+                    page_size,
+                    elf_parse::SegmentFlags::READ,
+                    page_size,
+                ),
+            ];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::Executable, &phdrs);
+            assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(ENOMEM));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_exec_rejects_unaligned_offset_at_base_addr() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let base_addr = current_task.mm().unwrap().base_addr.ptr();
+            let phdrs = [test_zero_load_phdr(base_addr, 1, 0)];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::Executable, &phdrs);
+            assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(ENOMEM));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_et_dyn_rejects_memsz_page_rounding_overflow() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let phdrs = [test_load_phdr(
+                0x800,
+                0x800,
+                0,
+                u64::MAX - page_size + 1,
+                elf_parse::SegmentFlags::READ,
+                0,
+            )];
+            let elf_bytes = build_test_elf(elf_parse::ElfType::SharedObject, &phdrs);
+            assert_eq!(exec_memfd_elf(current_task, &elf_bytes), error!(ENOMEM));
+        })
+        .await;
     }
 }
