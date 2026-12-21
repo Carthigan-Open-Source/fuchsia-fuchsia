@@ -92,7 +92,7 @@ impl FfxMain for BootloaderTool {
     async fn main(self, mut writer: Self::Writer) -> fho::Result<()> {
         let handle = ffx_target::discover_single_default_target(&self.ctx)
             .await
-            .map_err(anyhow::Error::from)?;
+            .map_err(ffx_target::FfxTargetCrateError::into_command_error)?;
         let handle = match &handle.state {
             TargetState::Fastboot { .. } => {
                 // Nothing to do
@@ -113,7 +113,7 @@ Reboot the Target to the bootloader and re-run this command."
                 writer.flush().user_message("Error flushing writer buffer")?;
 
                 // Should probably get the serial number of the target just in case
-                let device = self.device_proxy.await.bug_context("Initializing device proxy")?;
+                let device = self.device_proxy.await?;
                 let info = device.get_info().await.bug_context("Getting target device info")?;
 
                 // Tell the target to reboot to the bootloader
@@ -503,7 +503,7 @@ mod test {
     use ffx_config::environment::test_init;
     use ffx_fastboot::common::vars::LOCKED_VAR;
     use ffx_fastboot_interface::test::setup;
-    use ffx_writer::Format;
+    use ffx_writer::{Format, TestBuffers};
     use tempfile::NamedTempFile;
 
     #[fuchsia::test]
@@ -646,5 +646,36 @@ mod test {
         );
 
         assert!(handle_fidl_connection_err(Error::InvalidHeader).is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_agent_ownership_denial_is_user_error() {
+        let mut builder = ffx_config::test_env();
+        let lock_dir = builder.isolate_root().join("agent-locks");
+        let env = builder
+            .runtime_config(ffx_config::keys::AGENT_TARGET_OWNERSHIP, true)
+            .runtime_config(ffx_config::keys::AGENT_LOCK_DIR, lock_dir.to_str().unwrap())
+            .runtime_config(ffx_config::keys::TARGET_DEFAULT_KEY, "id:UNCLAIMED")
+            .env_var("ANTIGRAVITY_AGENT", "1")
+            .env_var("ANTIGRAVITY_CONVERSATION_ID", "session-a")
+            .build()
+            .unwrap();
+        let tool = BootloaderTool {
+            cmd: BootloaderCommand {
+                manifest: None,
+                product: "Fuchsia".to_string(),
+                product_bundle: None,
+                skip_verify: false,
+                subcommand: Lock(LockCommand {}),
+            },
+            ctx: env.context.clone(),
+            power_proxy: fho::Deferred::from_output(Err(fho::bug!("unused"))),
+            device_proxy: fho::Deferred::from_output(Err(fho::bug!("unused"))),
+        };
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+        let err = tool.main(writer).await.unwrap_err();
+        assert!(matches!(err, fho::Error::User(_)), "expected Error::User, got {err:?}");
+        assert!(err.to_string().contains("ffx agent claim id:UNCLAIMED"), "{err}");
     }
 }
