@@ -1584,4 +1584,24 @@ mod tests {
         drop(child_fail);
         assert!(receiver.is_empty());
     }
+
+    #[fuchsia::test]
+    fn test_verifier_prepare_register_blob_supports_8_mib_metadata() {
+        let delivery_queue = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE).unwrap();
+        let verifier = Verifier::new(delivery_queue).unwrap();
+
+        // A 16 MiB delivery VMO exposes an 8 MiB maximum contiguous buddy allocation, covering
+        // Merkle metadata for blobs up to ~2 GiB uncompressed (262,144 * 32 B = 8 MiB).
+        let max_metadata_bytes = 8 * 1024 * 1024;
+        let reg = verifier
+            .prepare_register_blob(900, max_metadata_bytes)
+            .expect("8 MiB prepare_register_blob failed");
+        assert_eq!(reg.payload.remaining_len(), max_metadata_bytes);
+        drop(reg);
+
+        let err = verifier
+            .prepare_register_blob(901, max_metadata_bytes + zx::system_get_page_size() as usize)
+            .expect_err("reservation above 8 MiB must fail");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::NO_MEMORY));
+    }
 }

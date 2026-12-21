@@ -289,20 +289,22 @@ pub const DELIVERY_FAIL_BLOB_COMMAND: u32 = 5;
 pub const DELIVERY_FAIL_RANGE_COMMAND: u32 = 6;
 
 // The Delivery Queue ring buffer holds `RawDeliveryCommand` structures, which are 64 bytes each
-// (aligned to a 64-byte cache line). If we establish an 8MB (8,388,608 bytes) VMO with a capacity
-// of 256 pending delivery commands, the struct sizes and capacities stack dynamically bounding to
-// the exact VMO wall, aligning the payload naturally to a 4KB hardware page boundary for zero-copy
-// kernel transfers:
+// (aligned to a 64-byte cache line). With a 16 MiB (16,777,216 bytes) VMO and a capacity of 256
+// pending delivery commands, the struct sizes and capacities align the payload naturally to a
+// 4 KiB hardware page boundary for zero-copy kernel transfers:
 //
-// Offsets: 0        64            16,448                  20,480                          8,388,608
-// Layout:  | Header |  Cmd Slots  |  Padding to 4KB page  | Payload (Data & Merkle leaves)|
-// Sizes:   |  64 B  |  16,384 B   |       4,032 B         |         8,368,128 B           |
+// Offsets: 0        64            16,448                  20,480                         16,777,216
+// Layout:  | Header |  Cmd Slots  |  Padding to 4KB page  | Payload (Data & Merkle leaves)        |
+// Sizes:   |  64 B  |  16,384 B   |       4,032 B         |         16,756,736 B                  |
 //
 // Payload slices are variable-sized (`RegisterBlob` leaf hashes, or page-aligned `Data` chunks up
-// to the blob's `read_alignment`). At an 8MB VMO size, the 8,368,128 B payload region can hold an
-// average of ~32KB per command if all 256 command slots are occupied, or e.g. up to 63 full
-// 128KB (`TARGET_READ_AHEAD_SIZE`) data chunks before the payload buffer fills.
-pub const DELIVERY_VMO_SIZE: u64 = 8 * 1024 * 1024;
+// to the blob's `read_alignment`). At 16 MiB, the 16,756,736 B payload region holds an average of
+// ~64 KiB per command when all 256 slots are occupied (or up to 127 full 128 KiB
+// `TARGET_READ_AHEAD_SIZE` chunks), and the power-of-two `BuddyAllocator` allows a single
+// contiguous allocation up to 8 MiB, enough for `RegisterBlob` metadata on blobs up to ~2 GiB
+// uncompressed (at 8 KiB Merkle blocks and 32 B SHA-256 leaves, minus metadata framing and any
+// compression seek offsets).
+pub const DELIVERY_VMO_SIZE: u64 = 16 * 1024 * 1024;
 pub const PENDING_DELIVERY_COMMANDS_CAPACITY: u32 = 256;
 
 /// A command packet used by the driver to deliver merkle leaves and data chunks for verification.
