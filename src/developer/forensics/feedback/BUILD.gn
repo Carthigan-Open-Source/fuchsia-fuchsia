@@ -7,10 +7,7 @@
 ###############################################################################
 group("tests") {
   testonly = true
-  deps = [
-    "previous_boot_logs/tests",
-    "tests",
-  ]
+  deps = [ "tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
