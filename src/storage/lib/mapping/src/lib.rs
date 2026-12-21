@@ -10,6 +10,7 @@ pub mod protocol;
 pub mod reader;
 pub mod testing;
 
+pub use delivery_blob::{expected_merkle_leaf_bytes, expected_merkle_leaf_count};
 pub use extents::{DeviceExtent, Extent, Extents, ExtentsBuilder, ExtentsIterator};
 pub use file::{
     BlobRegistration, DEFAULT_VERIFICATION_ALIGNMENT, DecodedBlobMetadata, DeliveryHandler, File,

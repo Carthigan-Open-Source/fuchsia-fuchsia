@@ -16,7 +16,7 @@ use delivery_blob::compression::{
     ChunkInfo, ChunkedArchiveOptions, ChunkedDecompressor, CompressionAlgorithm,
     RAW_CHUNK_ALIGNMENT, decode_archive,
 };
-use delivery_blob::{DeliveryBlob, MINIMUM_HEADER_SIZE};
+use delivery_blob::{DeliveryBlob, MAX_BLOB_SIZE, MINIMUM_HEADER_SIZE};
 use fidl::endpoints::RequestStream as _;
 use fidl_fuchsia_fxfs::{BlobWriterRequest, BlobWriterRequestStream};
 use fuchsia_merkle::{BufferedMerkleRootBuilder, Hash};
@@ -647,6 +647,14 @@ impl DeliveryBlobWriter {
                 )
             });
         }
+        if !header.is_compressed && header.payload_length as u64 > MAX_BLOB_SIZE {
+            return Err(FxfsError::TooBig).with_context(|| {
+                format!(
+                    "Uncompressed blob size ({}) exceeds maximum supported size ({MAX_BLOB_SIZE})",
+                    header.payload_length
+                )
+            });
+        }
         let header_len = self.buffer.len() - payload.len();
         self.buffer.drain(..header_len);
         self.header = Some(header);
@@ -666,6 +674,14 @@ impl DeliveryBlobWriter {
             && !self.parent.store().filesystem().options().allow_type3_blobs
         {
             return Err(FxfsError::IntegrityError).context("Type 3 blobs are not enabled");
+        }
+        if decoded_archive.decompressed_size() as u64 > MAX_BLOB_SIZE {
+            return Err(FxfsError::TooBig).with_context(|| {
+                format!(
+                    "Decompressed blob size ({}) exceeds maximum supported size ({MAX_BLOB_SIZE})",
+                    decoded_archive.decompressed_size()
+                )
+            });
         }
         let matches_storage_format = decoded_archive.version() == 3
             && ((self.storage_format == BlobStorageFormat::Lz4
@@ -2401,6 +2417,88 @@ mod tests {
             let vmo = writer.get_vmo(delivery_data.len() as u64).unwrap();
             vmo.write(&delivery_data, 0).unwrap();
             assert!(writer.bytes_ready(delivery_data.len() as u64).await.is_err());
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_reject_oversized_uncompressed_blob() {
+        let fixture = new_blob_fixture().await;
+        let hash = fuchsia_merkle::root_from_slice(&[]);
+        let payload_length = (MAX_BLOB_SIZE + 1) as usize;
+        let header = Type1Blob { header: Type1Blob::HEADER, payload_length, is_compressed: false };
+        let header_bytes = header.header_bytes();
+        let total_size = header_bytes.len() as u64 + payload_length as u64;
+
+        {
+            let blob_dir =
+                fixture.volume().root().clone().into_any().downcast::<BlobDirectory>().unwrap();
+            let mut writer =
+                DeliveryBlobWriter::new(&blob_dir, hash, BlobStorageFormat::Lz4).await.unwrap();
+            let vmo = writer.get_vmo(total_size).unwrap();
+            vmo.write(&header_bytes, 0).unwrap();
+            let err = writer.bytes_ready(header_bytes.len() as u64).await.unwrap_err();
+            assert_eq!(map_to_status(err), Status::FILE_BIG);
+        }
+        fixture.close().await;
+    }
+
+    fn crc32_iso_hdlc(chunks: &[&[u8]]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for chunk in chunks {
+            for &byte in *chunk {
+                crc ^= byte as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+        }
+        !crc
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_reject_oversized_compressed_blob() {
+        let fixture = new_blob_fixture().await;
+        let hash = fuchsia_merkle::root_from_slice(&[]);
+
+        // Build a 1-entry V2 ChunkedArchiveHeader (32 B) + SeekTableEntry (32 B) claiming
+        // `decompressed_size = MAX_BLOB_SIZE + 1` and a 1-byte compressed payload.
+        let mut archive_header = [0u8; 32];
+        archive_header[0..8].copy_from_slice(&[0x46, 0x9b, 0x78, 0xef, 0x0f, 0xd0, 0xb2, 0x03]);
+        archive_header[8..10].copy_from_slice(&2u16.to_le_bytes());
+        archive_header[12..16].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut seek_entry = [0u8; 32];
+        seek_entry[0..8].copy_from_slice(&0u64.to_le_bytes());
+        seek_entry[8..16].copy_from_slice(&(MAX_BLOB_SIZE + 1).to_le_bytes());
+        seek_entry[16..24].copy_from_slice(&64u64.to_le_bytes());
+        seek_entry[24..32].copy_from_slice(&1u64.to_le_bytes());
+
+        let checksum =
+            crc32_iso_hdlc(&[&archive_header[0..16], &archive_header[20..32], &seek_entry]);
+        archive_header[16..20].copy_from_slice(&checksum.to_le_bytes());
+
+        let archive_length = archive_header.len() + seek_entry.len() + 1;
+        let header = Type1Blob {
+            header: Type1Blob::HEADER,
+            payload_length: archive_length,
+            is_compressed: true,
+        };
+        let mut delivery_data = header.header_bytes();
+        delivery_data.extend_from_slice(&archive_header);
+        delivery_data.extend_from_slice(&seek_entry);
+        delivery_data.push(0);
+
+        {
+            let blob_dir =
+                fixture.volume().root().clone().into_any().downcast::<BlobDirectory>().unwrap();
+            let mut writer =
+                DeliveryBlobWriter::new(&blob_dir, hash, BlobStorageFormat::Lz4).await.unwrap();
+            let vmo = writer.get_vmo(delivery_data.len() as u64).unwrap();
+            vmo.write(&delivery_data, 0).unwrap();
+            let err = writer.bytes_ready(delivery_data.len() as u64).await.unwrap_err();
+            assert_eq!(map_to_status(err), Status::FILE_BIG);
         }
         fixture.close().await;
     }

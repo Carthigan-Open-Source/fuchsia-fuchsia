@@ -8,7 +8,9 @@ use crate::serialized_types::{Version, Versioned, VersionedLatest};
 use anyhow::{Context, Error, bail};
 use fuchsia_merkle::{Hash, LeafHashCollector};
 
-pub use blob_metadata::{BlobFormat, BlobFormatV64, BlobMetadata, BlobMetadataV64, MerkleLeaves};
+pub use blob_metadata::{
+    BlobFormat, BlobFormatV64, BlobMetadata, BlobMetadataV64, MAX_BLOB_SIZE, MerkleLeaves,
+};
 pub(crate) use blob_metadata::{BlobMetadataV53, BlobMetadataV66};
 
 pub trait FxfsBlobMetadataExt: Sized {
@@ -89,6 +91,15 @@ impl FxfsBlobMetadataExt for BlobMetadata {
         uncompressed_size: u64,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send {
         async move {
+            if uncompressed_size > MAX_BLOB_SIZE {
+                return Err(FxfsError::TooBig).with_context(|| {
+                    format!(
+                        "Blob uncompressed size {uncompressed_size} exceeds maximum size of \
+                         {MAX_BLOB_SIZE} bytes"
+                    )
+                });
+            }
+
             // Don't write the attribute when there's no metadata.
             if self.is_empty() {
                 return Ok(());
@@ -172,7 +183,9 @@ impl LeafHashCollector for BlobMetadataLeafHashCollector {
 #[cfg(test)]
 mod tests {
     use super::{BlobFormatV64, BlobMetadata, BlobMetadataV64};
-    use crate::blob_metadata::{BlobFormat, BlobMetadataLeafHashCollector, FxfsBlobMetadataExt};
+    use crate::blob_metadata::{
+        BlobFormat, BlobMetadataLeafHashCollector, FxfsBlobMetadataExt, MAX_BLOB_SIZE,
+    };
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, OpenFxFilesystem};
     use crate::object_handle::{ObjectHandle as _, WriteObjectHandle as _};
@@ -563,4 +576,15 @@ mod tests {
 
     #[fuchsia::test]
     fn test_merkle_serialization() {}
+
+    #[fuchsia::test(threads = 3)]
+    async fn test_write_rejects_oversized_blob() {
+        let (fs, object) = test_filesystem_and_empty_object().await;
+        let err = BlobMetadata::empty()
+            .write_to(&object, MAX_BLOB_SIZE + 1)
+            .await
+            .expect_err("expected oversized blob metadata write to fail");
+        assert_matches!(err.root_cause().downcast_ref::<FxfsError>(), Some(FxfsError::TooBig));
+        fs.close().await.expect("close failed");
+    }
 }

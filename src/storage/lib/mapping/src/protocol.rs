@@ -26,6 +26,7 @@
 //!    transported via the delivery queue when the driver fetches and caches the metadata.
 
 use anyhow::{Error, anyhow};
+use delivery_blob::{MAX_BLOB_SIZE, expected_merkle_leaf_bytes};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 pub const MAPPINGS_COMMAND: u32 = 1;
@@ -301,9 +302,9 @@ pub const DELIVERY_FAIL_RANGE_COMMAND: u32 = 6;
 // to the blob's `read_alignment`). At 16 MiB, the 16,756,736 B payload region holds an average of
 // ~64 KiB per command when all 256 slots are occupied (or up to 127 full 128 KiB
 // `TARGET_READ_AHEAD_SIZE` chunks), and the power-of-two `BuddyAllocator` allows a single
-// contiguous allocation up to 8 MiB, enough for `RegisterBlob` metadata on blobs up to ~2 GiB
-// uncompressed (at 8 KiB Merkle blocks and 32 B SHA-256 leaves, minus metadata framing and any
-// compression seek offsets).
+// contiguous allocation up to 8 MiB, which holds the Merkle leaves for blobs up to
+// `delivery_blob::MAX_BLOB_SIZE` (2 GiB uncompressed at 8 KiB Merkle blocks and 32 B SHA-256
+// leaves).
 pub const DELIVERY_VMO_SIZE: u64 = 16 * 1024 * 1024;
 pub const PENDING_DELIVERY_COMMANDS_CAPACITY: u32 = 256;
 
@@ -332,6 +333,20 @@ pub struct RawDeliveryCommand {
 }
 
 const _: () = assert!(std::mem::size_of::<RawDeliveryCommand>() == 64);
+
+const _: () = {
+    // Match `vmo-fifo`'s header + command slot layout, aligned up to the largest supported page
+    // size so a `BuddyAllocator` block covering `MAX_BLOB_SIZE`'s Merkle leaves always fits.
+    const MAX_PAGE_SIZE: u64 = 64 * 1024;
+    const HEADER_SIZE: u64 = 64;
+    const QUEUE_BYTES: u64 = HEADER_SIZE
+        + PENDING_DELIVERY_COMMANDS_CAPACITY as u64
+            * std::mem::size_of::<RawDeliveryCommand>() as u64;
+    const MAX_PAYLOAD_OFFSET: u64 = QUEUE_BYTES.next_multiple_of(MAX_PAGE_SIZE);
+    const MIN_PAYLOAD_SIZE: u64 = DELIVERY_VMO_SIZE - MAX_PAYLOAD_OFFSET;
+    const MAX_LEAF_BYTES: u64 = expected_merkle_leaf_bytes(MAX_BLOB_SIZE);
+    assert!(MAX_LEAF_BYTES.next_power_of_two() <= MIN_PAYLOAD_SIZE);
+};
 
 impl RawDeliveryCommand {
     /// Attaches a Fuchsia trace flow ID to `self`.
@@ -771,5 +786,11 @@ mod tests {
                 status: zx::Status::IO,
             }
         );
+    }
+
+    #[test]
+    fn test_expected_merkle_leaf_bytes() {
+        assert_eq!(expected_merkle_leaf_bytes(0), 0);
+        assert_eq!(expected_merkle_leaf_bytes(MAX_BLOB_SIZE), 8 * 1024 * 1024);
     }
 }

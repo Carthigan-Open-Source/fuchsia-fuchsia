@@ -4,6 +4,7 @@
 
 pub mod zerocopy_serialization;
 
+pub use delivery_blob::MAX_BLOB_SIZE;
 use delivery_blob::compression::{ChunkedArchiveError, CompressionAlgorithm, CompressionInfo};
 use fprint::TypeFingerprint;
 use fxfs_macros::{Migrate, migrate_nodefault, migrate_to_version};

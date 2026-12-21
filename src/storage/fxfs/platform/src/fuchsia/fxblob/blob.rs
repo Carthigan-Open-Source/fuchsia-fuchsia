@@ -19,7 +19,7 @@ use fxfs::object_store::{
     ObjectValue, StoreObjectHandle,
 };
 use fxfs_macros::ToWeakNode;
-use mapping::{Extent as MappingExtent, ExtentsBuilder};
+use mapping::{Extent as MappingExtent, ExtentsBuilder, expected_merkle_leaf_count};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -152,12 +152,7 @@ impl FxBlob {
                 let (metadata, uncompressed_size) =
                     BlobMetadata::read_with_uncompressed_size(&self.handle).await?;
                 let uncompressed_size = uncompressed_size.unwrap_or(stored_size);
-                let expect_merkle_hashes = if uncompressed_size <= fuchsia_merkle::BLOCK_SIZE as u64
-                {
-                    0
-                } else {
-                    uncompressed_size.div_ceil(fuchsia_merkle::BLOCK_SIZE as u64)
-                };
+                let expect_merkle_hashes = expected_merkle_leaf_count(uncompressed_size);
                 ensure!(
                     metadata.merkle_leaves.len() as u64 == expect_merkle_hashes,
                     FxfsError::IntegrityError

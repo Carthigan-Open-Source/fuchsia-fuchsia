@@ -5,9 +5,9 @@
 #![recursion_limit = "256"]
 
 use anyhow::{Context, Error, anyhow};
-use delivery_blob::Type1Blob;
 pub use delivery_blob::compression::CompressionAlgorithm;
 use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveOptions};
+use delivery_blob::{MAX_BLOB_SIZE, Type1Blob};
 use fuchsia_async as fasync;
 use fuchsia_merkle::{Hash, MerkleRootBuilder};
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -308,10 +308,18 @@ impl BlobToInstall {
         fs_block_size: BlockSize,
         compression_algorithm: Option<CompressionAlgorithm>,
     ) -> Result<Self, Error> {
+        let uncompressed_size = data.len();
+        if uncompressed_size as u64 > MAX_BLOB_SIZE {
+            return Err(FxfsError::TooBig).with_context(|| {
+                format!(
+                    "Blob size {uncompressed_size} exceeds maximum supported size of \
+                     {MAX_BLOB_SIZE} bytes"
+                )
+            });
+        }
         let (hash, hashes) =
             MerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()).complete(&data);
 
-        let uncompressed_size = data.len();
         let data = if let Some(compression_algorithm) = compression_algorithm {
             maybe_compress(data, fs_block_size, compression_algorithm)
         } else {
@@ -346,10 +354,20 @@ impl BlobToInstall {
         fs_block_size: BlockSize,
         compression_algorithm: Option<CompressionAlgorithm>,
     ) -> Result<Self, Error> {
+        let mut file =
+            std::fs::File::open(&path).with_context(|| format!("Unable to open `{:?}'", path))?;
+        let file_size =
+            file.metadata().with_context(|| format!("Unable to stat `{:?}'", path))?.len();
+        if file_size > MAX_BLOB_SIZE {
+            return Err(FxfsError::TooBig).with_context(|| {
+                format!(
+                    "Blob `{path:?}' is {file_size} bytes, exceeding maximum supported size of \
+                     {MAX_BLOB_SIZE} bytes"
+                )
+            });
+        }
         let mut data = Vec::new();
-        std::fs::File::open(&path)
-            .with_context(|| format!("Unable to open `{:?}'", path))?
-            .read_to_end(&mut data)
+        file.read_to_end(&mut data)
             .with_context(|| format!("Unable to read contents of `{:?}'", path))?;
         let blob = Self::new(data, fs_block_size, compression_algorithm)?;
         Ok(Self { source: Some(path), ..blob })
@@ -578,10 +596,15 @@ pub async fn extract_blobs(image: PathBuf, out_dir: PathBuf) -> anyhow::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{BlobsJsonOutput, BlobsJsonOutputEntry, extract_blobs, make_blob_image};
+    use super::{
+        BLOCK_SIZE, BlobToInstall, BlobsJsonOutput, BlobsJsonOutputEntry, extract_blobs,
+        make_blob_image,
+    };
     use assert_matches::assert_matches;
+    use delivery_blob::MAX_BLOB_SIZE;
     use delivery_blob::compression::CompressionAlgorithm;
     use fxfs::blob_metadata::FxfsBlobMetadataExt;
+    use fxfs::errors::FxfsError;
     use fxfs::filesystem::FxFilesystem;
     use fxfs::object_store::StoreOptions;
     use fxfs::object_store::directory::Directory;
@@ -1147,5 +1170,19 @@ mod tests {
             }
         }
         assert!(found_meta, "meta.far entry should be present in blobs.json");
+    }
+
+    #[fuchsia::test]
+    fn test_blob_to_install_rejects_oversized_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("too_big.bin");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_BLOB_SIZE + 1).unwrap();
+        drop(file);
+
+        let err = BlobToInstall::new_from_file(path, BLOCK_SIZE, None)
+            .err()
+            .expect("expected oversized blob to be rejected");
+        assert_matches!(err.root_cause().downcast_ref::<FxfsError>(), Some(FxfsError::TooBig));
     }
 }

@@ -57,6 +57,7 @@ use fuchsia_sync::Mutex;
 use futures::TryStreamExt as _;
 use futures::lock::Mutex as AsyncMutex;
 use linked_hash_map::LinkedHashMap;
+use mapping::expected_merkle_leaf_count;
 use refaults_vmo::{AtomicBitVec, PageFaultCounter};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::ops::Range;
@@ -1188,17 +1189,6 @@ enum FailedBlob {
     // Referenced blob transitioned to `BlobState::Failed`; waiting readers on the parent and any
     // dependent child VMOs must be unblocked.
     Retained { blob: Arc<CachedBlob>, child_vmos: Vec<Arc<ChildVmo>> },
-}
-
-// Returns the number of Merkle leaf hashes expected in `RegisterBlob` for a blob of
-// `uncompressed_size` bytes. Single-block blobs (`<= BLOCK_SIZE`) omit the single leaf hash since
-// it equals the root hash.
-fn expected_merkle_leaf_count(uncompressed_size: u64) -> u64 {
-    if uncompressed_size <= BLOCK_SIZE as u64 {
-        0
-    } else {
-        uncompressed_size.div_ceil(BLOCK_SIZE as u64)
-    }
 }
 
 fn is_zeroed(slice: PtrByteSlice<'_>) -> bool {

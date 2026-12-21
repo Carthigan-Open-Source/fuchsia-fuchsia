@@ -5,10 +5,11 @@
 use crate::errors::BuildError;
 use crate::{MetaContents, MetaPackage, MetaPackageError, PackageBuildManifest, PackageManifest};
 use anyhow::Result;
+use delivery_blob::MAX_BLOB_SIZE;
 use fuchsia_merkle::Hash;
 use fuchsia_url::RelativePackageUrl;
 use std::collections::{BTreeMap, btree_map};
-use std::io::{Seek, SeekFrom};
+use std::io::{Read as _, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, io};
@@ -160,6 +161,7 @@ pub(crate) fn build_with_file_system<'a>(
 
     // Calculate the size of the meta-far.
     let meta_far_size = meta_far_file.as_file().metadata()?.len();
+    check_blob_size("meta/", &meta_far_path, meta_far_size)?;
 
     // Replace the existing meta-far with the new file.
     if let Err(err) = meta_far_file.persist(&meta_far_path) {
@@ -189,14 +191,40 @@ struct ExternalContentInfo<'a> {
 // and on-demand blob fetches on virtualized filesystems such as casfs.
 const MAX_HASHING_THREADS: usize = 32;
 
+fn check_blob_size(
+    resource_path: &str,
+    source_path: impl Into<PathBuf>,
+    size: u64,
+) -> Result<(), BuildError> {
+    if size > MAX_BLOB_SIZE {
+        return Err(BuildError::BlobTooBig {
+            path: resource_path.to_string(),
+            source_path: source_path.into(),
+            size,
+            max_size: MAX_BLOB_SIZE,
+        });
+    }
+    Ok(())
+}
+
 fn hash_external_content<'a, 'b>(
     resource_path: &'a str,
     source_path: &'a str,
     file_system: &'b impl FileSystem<'b>,
 ) -> Result<(String, ExternalContentInfo<'a>), BuildError> {
-    let mut file = file_system.open(source_path).map_err(|e| (e, source_path.into()))?;
+    let file = file_system.open(source_path).map_err(|e| (e, source_path.into()))?;
     let mut builder = fuchsia_merkle::BufferedMerkleRootBuilder::default();
-    let size = io::copy(&mut file, &mut builder).map_err(|e| (e, source_path.into()))?;
+    let size = io::copy(&mut file.take(MAX_BLOB_SIZE + 1), &mut builder)
+        .map_err(|e| (e, source_path.into()))?;
+    if size > MAX_BLOB_SIZE {
+        let reported_size = file_system.len(source_path).unwrap_or(size).max(size);
+        return Err(BuildError::BlobTooBig {
+            path: resource_path.to_string(),
+            source_path: source_path.into(),
+            size: reported_size,
+            max_size: MAX_BLOB_SIZE,
+        });
+    }
     let hash = builder.complete();
     Ok((resource_path.to_string(), ExternalContentInfo { source_path, size, hash }))
 }
@@ -273,14 +301,25 @@ fn get_external_content_infos<'a, 'b>(
     for (resource_path, source_path) in external_contents {
         if let Some(&(hash, expected_size)) = precomputed_blobs.get(resource_path) {
             match file_system.len(source_path) {
-                Ok(actual_size) if actual_size == expected_size => {
-                    results.insert(
-                        resource_path.clone(),
-                        ExternalContentInfo { source_path, size: expected_size, hash },
-                    );
-                    continue;
+                Ok(actual_size) => {
+                    if let Err(err) = check_blob_size(resource_path, source_path, actual_size) {
+                        if to_hash.is_empty() {
+                            return Err(err);
+                        }
+
+                        // Defer until earlier entries in `to_hash` are processed so errors remain
+                        // in strict `external_contents` key order.
+                        precomputed_err = Some(err);
+                        break;
+                    }
+                    if actual_size == expected_size {
+                        results.insert(
+                            resource_path.clone(),
+                            ExternalContentInfo { source_path, size: expected_size, hash },
+                        );
+                        continue;
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => {
                     let err = BuildError::from((e, source_path.into()));
                     if to_hash.is_empty() {
@@ -1046,6 +1085,7 @@ mod test_build {
     use crate::test::*;
     use proptest::prelude::*;
     use rand::SeedableRng as _;
+    use std::assert_matches;
     use std::io::Write;
     use tempfile::TempDir;
 
@@ -1146,5 +1186,66 @@ mod test_build {
                 prop_assert_eq!(expected_contents, actual_contents);
             }
         }
+    }
+
+    #[test]
+    fn test_reject_oversized_blob() {
+        assert!(check_blob_size("bin/ok", "host/ok", MAX_BLOB_SIZE).is_ok());
+
+        struct OversizedFileSystem {
+            meta_pkg_bytes: Vec<u8>,
+        }
+
+        impl<'a> FileSystem<'a> for OversizedFileSystem {
+            type File = &'a [u8];
+            fn open(&'a self, path: &str) -> Result<Self::File, io::Error> {
+                panic!("unexpected open of {path}");
+            }
+            fn len(&self, _path: &str) -> Result<u64, io::Error> {
+                Ok(MAX_BLOB_SIZE + 1)
+            }
+            fn read(&self, path: &str) -> Result<Vec<u8>, io::Error> {
+                if path == "host/meta/package" {
+                    Ok(self.meta_pkg_bytes.clone())
+                } else {
+                    panic!("unexpected read of {path}");
+                }
+            }
+        }
+
+        let mut meta_pkg_bytes = vec![];
+        MetaPackage::from_name_and_variant_zero("my-package-name".parse().unwrap())
+            .serialize(&mut meta_pkg_bytes)
+            .unwrap();
+        let fs = OversizedFileSystem { meta_pkg_bytes };
+        let creation_manifest = PackageBuildManifest::from_external_and_far_contents(
+            BTreeMap::from([("data/huge".to_string(), "host/huge".to_string())]),
+            BTreeMap::from([("meta/package".to_string(), "host/meta/package".to_string())]),
+        )
+        .unwrap();
+        let outdir = TempDir::new().unwrap();
+        let meta_far_path = outdir.path().join("meta.far");
+        let precomputed =
+            BTreeMap::from([("data/huge".to_string(), (Hash::from([0u8; 32]), MAX_BLOB_SIZE + 1))]);
+
+        let err = build_with_file_system(
+            &creation_manifest,
+            &meta_far_path,
+            "my-package-name",
+            vec![],
+            None,
+            FAKE_ABI_REVISION,
+            &precomputed,
+            &fs,
+        )
+        .unwrap_err();
+        assert_matches!(
+            err,
+            BuildError::BlobTooBig { path, source_path, size, max_size }
+                if path == "data/huge"
+                    && source_path == PathBuf::from("host/huge")
+                    && size == MAX_BLOB_SIZE + 1
+                    && max_size == MAX_BLOB_SIZE
+        );
     }
 }
