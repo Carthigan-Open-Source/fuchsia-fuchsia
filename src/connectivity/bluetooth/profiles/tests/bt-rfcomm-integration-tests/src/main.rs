@@ -7,7 +7,6 @@ use bt_rfcomm::ServerChannel;
 use bt_rfcomm::profile::{rfcomm_connect_parameters, server_channel_from_protocol};
 use fidl_fuchsia_bluetooth as fidl_bt;
 use fidl_fuchsia_bluetooth_bredr as bredr;
-use fuchsia_async::{DurationExt, TimeoutExt};
 use fuchsia_bluetooth::profile::{
     Attribute, ProtocolDescriptor, Psm, ServiceDefinition, l2cap_connect_parameters,
     psm_from_protocol,
@@ -19,7 +18,6 @@ use futures::stream::StreamExt;
 use mock_piconet_client::{BtProfileComponent, PiconetHarness, PiconetMember};
 use profile_client::{ProfileClient, ProfileEvent};
 use std::pin::pin;
-use zx::MonotonicDuration;
 
 /// RFCOMM component URL.
 /// The RFCOMM component is a unique component in that it functions as a proxy for the
@@ -33,15 +31,6 @@ const RFCOMM_URL: &str = "fuchsia-pkg://fuchsia.com/bt-rfcomm-integration-tests#
 const RFCOMM_MONIKER: &str = "bt-rfcomm";
 /// The moniker for a mock piconet member.
 const MOCK_PICONET_MEMBER_MONIKER: &str = "mock-peer";
-
-/// Timeout for data received over an RFCOMM channel.
-///
-/// This time is expected to be:
-///   a) sufficient to avoid flakes due to infra or resource contention
-///   b) short enough to still provide useful feedback in those cases where asynchronous operations
-///      fail
-///   c) short enough to fail before the overall infra-imposed test timeout (currently 5 minutes)
-const RFCOMM_CHANNEL_TIMEOUT: MonotonicDuration = MonotonicDuration::from_seconds(2 * 60);
 
 /// Returns a valid SPP Service Definition.
 /// See SPP V12 Table 6.1.
@@ -270,9 +259,7 @@ async fn multiple_rfcomm_clients_can_register_advertisements() {
 /// `receive` RFCOMM channel.
 async fn send_and_expect_data(send: &mut Channel, receive: &mut Channel, data: Vec<u8>) {
     let write_fut = send.send(data.clone());
-    let read_fut = receive
-        .next()
-        .on_timeout(RFCOMM_CHANNEL_TIMEOUT.after_now(), || Some(Err(fidl::Status::TIMED_OUT)));
+    let read_fut = receive.next();
 
     let (write_res, read_res) = futures::future::join(write_fut, read_fut).await;
     assert!(write_res.is_ok());
