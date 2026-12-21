@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <lib/async/cpp/executor.h>
 
+#include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -30,7 +31,7 @@ class ScreenCaptureBufferCollectionImporter : public allocation::BufferCollectio
       std::shared_ptr<flatland::Renderer> renderer);
   ~ScreenCaptureBufferCollectionImporter() override;
 
-  // |BufferCollectionImporter|
+  // `BufferCollectionImporter`. `*this` must outlive the returned promise.
   fpromise::promise<> ImportBufferCollection(
       allocation::GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
@@ -42,6 +43,13 @@ class ScreenCaptureBufferCollectionImporter : public allocation::BufferCollectio
                                allocation::BufferCollectionUsage usage) override;
 
   // Main thread only. Imports a render-target image into the renderer, falling back to readback.
+  // Nothing is registered with the renderer until the returned promise is first polled, and
+  // destroying the promise before it completes leaves no image or fallback collection registration
+  // behind. An image whose promise completed with `ok()` stays registered until
+  // `ReleaseBufferImage()`. `*this` must outlive the returned promise. Overlapping
+  // `ImportBufferImage()` calls for the same `collection_id` while a readback fallback is in
+  // flight fail immediately, so callers wanting later buffers to reuse a fallback must serialize
+  // them.
   // Virtual only so `screen_capture_unittest.cc` can mock both image methods.
   virtual fpromise::promise<> ImportBufferImage(const allocation::ImageMetadata& metadata);
 
@@ -63,12 +71,22 @@ class ScreenCaptureBufferCollectionImporter : public allocation::BufferCollectio
   const flatland::ValidatedSysmemImageConstraints* GetBufferCollectionConstraints(
       allocation::GlobalBufferCollectionId collection_id);
 
+  // Returns true if `collection_id` is currently imported with `generation`, false if it was
+  // released (even if `collection_id` was later re-imported under a newer generation).
+  bool IsCurrentCollectionGeneration(allocation::GlobalBufferCollectionId collection_id,
+                                     uint64_t generation) const;
+
   // Re-allocates and re-registers new render targets. Sometimes there is no overlap between the
   // client's constraints and renderer's render target constraints. As a fallback, we allocate
   // render target buffers by *only* using the renderer's render target constraints, which should
   // succeed. We then copy these render targets to the client's screen capture buffers.
+  //
+  // Requires live `kRenderTarget` and `kReadback` registrations for `metadata.collection_id`
+  // matching `generation` and a collection that has not been reset yet, so it runs at most once per
+  // collection; otherwise it fails without side effects. If the reset itself fails or is canceled,
+  // the collection keeps no renderer registrations, so later image imports for it fail.
   fpromise::promise<> ResetRenderTargetsForReadback(const allocation::ImageMetadata& metadata,
-                                                    uint32_t buffer_count);
+                                                    uint32_t buffer_count, uint64_t generation);
 
   // Allocator used to allocate readback images.
   fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator_;
@@ -91,8 +109,17 @@ class ScreenCaptureBufferCollectionImporter : public allocation::BufferCollectio
   // from that BufferCollection. This set keeps track of BufferCollections that have been reset.
   std::unordered_set<allocation::GlobalBufferCollectionId> reset_render_targets_;
 
-  // Store all registered buffer collections.
-  std::unordered_set<allocation::GlobalBufferCollectionId> buffer_collections_;
+  // Collections imported through `ImportBufferCollection()` and not yet released, mapped to a
+  // monotonic generation assigned on import so asynchronous continuations from an earlier
+  // registration of a reused `GlobalBufferCollectionId` cannot affect a newer one. After a failed
+  // readback fallback, such a collection has no renderer registration.
+  std::unordered_map<allocation::GlobalBufferCollectionId, uint64_t> buffer_collections_;
+  uint64_t next_collection_generation_ = 1;
+
+  // The subsets of `buffer_collections_` that currently have a `kRenderTarget` / `kReadback`
+  // registration in `renderer_`.
+  std::unordered_set<allocation::GlobalBufferCollectionId> render_target_collections_;
+  std::unordered_set<allocation::GlobalBufferCollectionId> readback_collections_;
 };
 
 }  // namespace screen_capture

@@ -1218,6 +1218,119 @@ VK_TEST_F(VulkanRendererTest, SameTokenTwiceTest) {
   SameTokenTwiceTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
 
+VK_TEST_F(VulkanRendererTest, ReleaseStandaloneReadbackImageAllowsReimport) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  const uint32_t kWidth = 64;
+  const uint32_t kHeight = 32;
+  fuchsia_sysmem2::BufferCollectionInfo collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  const auto bcid =
+      SetupBufferCollection(loop, 1, kWidth, kHeight, BufferCollectionUsage::kReadback,
+                            renderer.get(), sysmem_allocator, &collection_info, collection_ptr);
+
+  const ImageMetadata readback_metadata = {
+      .collection_id = bcid,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = kWidth,
+      .height = kHeight,
+  };
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(readback_metadata, BufferCollectionUsage::kReadback)));
+
+  // Re-importing the same `identifier` for `kReadback` while still registered must fail.
+  EXPECT_FALSE(RunPromise(
+      loop, renderer->ImportBufferImage(readback_metadata, BufferCollectionUsage::kReadback)));
+
+  // Releasing the standalone `kReadback` image (when no `kRenderTarget` image shares `identifier`)
+  // must erase it from `readback_image_map_` so a subsequent `kReadback` import succeeds.
+  renderer->ReleaseBufferImage(readback_metadata.identifier);
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(readback_metadata, BufferCollectionUsage::kReadback)));
+}
+
+VK_TEST_F(VulkanRendererTest, AbandonedImportBufferCollectionAllowsReimport) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  auto [dup_token, local_token] = SysmemTokens::Create(sysmem_allocator);
+  const auto bcid = allocation::GenerateUniqueBufferCollectionId();
+
+  // Drop the promise before `DuplicateSync()` replies: `VkRenderer` must release its sysmem tokens
+  // cleanly without registering `bcid` or failing the surviving logical sysmem collection.
+  {
+    auto abandoned =
+        renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(dup_token),
+                                         BufferCollectionUsage::kRenderTarget, std::nullopt);
+  }
+  loop.RunUntilIdle();
+
+  fidl::Arena arena;
+  auto [retry_token, retry_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  ASSERT_TRUE(
+      fidl::WireCall(local_token)
+          ->Duplicate(fuchsia_sysmem2::wire::BufferCollectionTokenDuplicateRequest::Builder(arena)
+                          .rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS)
+                          .token_request(std::move(retry_server))
+                          .Build())
+          .ok());
+  ASSERT_TRUE(fidl::WireCall(local_token)->Sync().ok());
+
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(retry_token),
+                                             BufferCollectionUsage::kRenderTarget, std::nullopt)));
+
+  std::vector<fuchsia_images2::PixelFormatModifier> additional_format_modifiers;
+  if (escher::VulkanIsSupported() && escher::test::GlobalEscherUsesVirtualGpu()) {
+    additional_format_modifiers.push_back(
+        fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal);
+  }
+  // Wait for allocation while running `loop`. The reply to the abandoned import's
+  // `DuplicateSync()` may not have been dispatched yet, and sysmem cannot allocate until
+  // `VkRenderer` handles that reply on `loop` and releases the duplicated tokens, so blocking this
+  // thread here could deadlock.
+  EXPECT_TRUE(RunPromise(
+      loop, SetClientConstraintsAndWaitForAllocatedAsync(
+                sysmem_allocator, std::move(local_token), loop.dispatcher(), /* image_count */ 1,
+                /* width */ 64, /* height */ 32, get_none_usage(), additional_format_modifiers)));
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage({.collection_id = bcid,
+                                         .identifier = allocation::GenerateUniqueImageId(),
+                                         .vmo_index = 0,
+                                         .width = 64,
+                                         .height = 32},
+                                        BufferCollectionUsage::kRenderTarget)));
+}
+
+VK_TEST_F(VulkanRendererTest, AbandonedImportBufferCollectionWithClosedPeerAllowsReimport) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+  const auto bcid = allocation::GenerateUniqueBufferCollectionId();
+
+  // Drop the promise, then close the token peer before `DuplicateSync()` can reply so the canceled
+  // callback takes the `!result.ok()` branch without aborting or registering `bcid`.
+  auto [token_client, token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  {
+    auto abandoned =
+        renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(token_client),
+                                         BufferCollectionUsage::kRenderTarget, std::nullopt);
+  }
+  token_server.reset();
+  loop.RunUntilIdle();
+
+  auto [dup_token, local_token] = SysmemTokens::Create(sysmem_allocator);
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(dup_token),
+                                             BufferCollectionUsage::kRenderTarget, std::nullopt)));
+}
+
 VK_TEST_F(VulkanRendererTest, BadImageInputTest) {
   async::TestLoop loop;
   auto [escher, renderer] = CreateEscherAndRenderer();

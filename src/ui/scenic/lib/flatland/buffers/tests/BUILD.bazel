@@ -18,6 +18,8 @@ fx_cc_test_binary(
         "//src/ui/scenic/lib/flatland:__pkg__",
     ],
     deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit-promise",
         "//src/lib/fsl",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
